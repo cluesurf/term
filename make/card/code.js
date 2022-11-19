@@ -26,6 +26,7 @@ function parseCodeCard(link, text, linkTree, base) {
     'face-mesh': {},
     'test-mesh': {},
     'bear-list': [],
+    'load-mesh': {},
     'show-tree-mesh': {},
     'show-form-mesh': {},
     'show-suit-mesh': {},
@@ -45,6 +46,11 @@ function parseCodeCard(link, text, linkTree, base) {
   // call it card.seed
   card.bind(seed)
 
+  // const state = {
+  //   seek: [],
+  //   find: [],
+  // }
+
   // console.log('CODE', link)
 
   linkTree.nest.forEach(nest => {
@@ -61,11 +67,19 @@ function parseCodeCard(link, text, linkTree, base) {
         case 'load': {
           const loadList = parseLoad(nest, card, dir)
           seed['load-list'].push(...loadList)
+          loadList.forEach(load => {
+            load.take.forEach(take => {
+              seed['load-mesh'][take['like-name']] ??= {}
+              seed['load-mesh'][take['like-name']][take.name] = load.link
+            })
+          })
           break
         }
         case 'fuse': {
           const fuse = parseFuse(nest, card, base)
           seed['tree-link'].link.push(fuse)
+          const link = seed['load-mesh'].tree?.[fuse.mesh.name] ?? seed.link
+          base.seek(link, 'tree', fuse.mesh.name, fuse.mesh, 'tree')
           // seed
           break
         }
@@ -73,6 +87,7 @@ function parseCodeCard(link, text, linkTree, base) {
           const tree = parseTree(nest, card, dir)
           seed['tree-mesh'][tree.mesh.name] = tree
           seed['show-tree-mesh'][tree.mesh.name] = tree
+          base.find(seed.link, 'tree', tree.mesh.name, tree)
           break
         }
         case 'face': {
@@ -91,18 +106,24 @@ function parseCodeCard(link, text, linkTree, base) {
           const form = parseForm(nest, card, dir)
           seed['form-mesh'][form.mesh.name] = form
           seed['show-form-mesh'][form.mesh.name] = form
+          base.find(seed.link, 'form', form.mesh.name, form)
+          base.load()
           break
         }
         case 'suit': {
           const suit = parseSuit(nest, card, dir)
           seed['suit-mesh'][suit.name] = suit
           seed['show-suit-mesh'][suit.name] = suit
+          base.find(seed.link, 'suit', suit.name, suit)
+          base.load()
           break
         }
         case 'task': {
           const task = parseTask(nest, card, dir)
           seed['task-mesh'][task.name] = task
           seed['show-task-mesh'][task.name] = task
+          base.find(seed.link, 'task', task.mesh.name, task)
+          base.load()
           break
         }
         case 'note': {
@@ -126,6 +147,13 @@ function parseCodeCard(link, text, linkTree, base) {
         parseCodeCard(load.link, loadText, tree, base)
       }
     }
+
+    // const loadCard = base.card(load.link)
+
+    // load.take.forEach(take => {
+    //   card.seed[`${take['save-like-name']}-mesh`][take['save-name']]
+    //     = loadCard.seed[`show-${take['like-name']}-mesh`][take.name]
+    // })
   })
 
   card.seed['bear-list'].forEach(link => {
@@ -135,7 +163,18 @@ function parseCodeCard(link, text, linkTree, base) {
       const tree = parse(loadText)
       parseCodeCard(link, loadText, tree, base)
     }
+    const bearCard = base.card(link)
+
+    shared.copyObject(bearCard.seed['show-tree-mesh'], card.seed['show-tree-mesh'])
+    shared.copyObject(bearCard.seed['show-form-mesh'], card.seed['show-form-mesh'])
+    shared.copyObject(bearCard.seed['show-suit-mesh'], card.seed['show-suit-mesh'])
+    shared.copyObject(bearCard.seed['show-task-mesh'], card.seed['show-task-mesh'])
+    shared.copyObject(bearCard.seed['show-host-mesh'], card.seed['show-host-mesh'])
+    shared.copyObject(bearCard.seed['show-face-mesh'], card.seed['show-face-mesh'])
+    shared.copyObject(bearCard.seed['show-test-mesh'], card.seed['show-test-mesh'])
   })
+
+  base.load()
 }
 
 function parseFuse(nest, card, base) {
@@ -203,7 +242,7 @@ function parseHost(nest, card, dir) {
       const term = shared.getSimpleTerm(nest)
       switch (term) {
         case 'like':
-          host.mesh.like = parseLike(nest, card.seed)
+          host.mesh.like = parseLike(nest, card)
           break
         case 'term':
           break
@@ -238,24 +277,28 @@ function parseHost(nest, card, dir) {
   return host
 }
 
-function parseLike(nest, seed) {
+function parseLike(nest, card) {
   const name = shared.getSimpleTerm(nest.nest[0])
   const like = {
     like: 'like',
     name,
-    form: {
-      like: 'find-link', // reference pending type
-      name
-    },
     bind: [],
   }
+
+  const link = card.seed['load-mesh'].form?.[name] ?? card.seed.link
+  // console.log(name, link, card.seed.link)
+  if (card.seed['show-form-mesh'][name]) {
+    console.log(name, link, card.seed.link)
+  }
+  card.seed.base.seek(link, 'form', name, like, 'form')
+  // console.log(like)
 
   nest.nest.slice(1).forEach(nest => {
     if (shared.isSimpleTerm(nest)) {
       const term = shared.getSimpleTerm(nest)
       switch (term) {
         case 'like':
-          like.bind.push(parseLike(nest))
+          like.bind.push(parseLike(nest, card))
           break
       }
     } else {
@@ -652,7 +695,6 @@ function parseLoad(nest, card, dir) {
     like: 'load',
     link: null,
     take: [],
-    load: [],
   }
   // console.log(JSON.stringify(nest.nest[0], null, 2))
   // console.log(dir, shared.getText(nest.nest[0]))
@@ -702,7 +744,7 @@ function parseTake(nest, card, dir) {
       const term = shared.getSimpleTerm(nest)
       switch (term) {
         case 'like':
-          take.like = parseLike(nest)
+          take.like = parseLike(nest, card)
           break
         case 'list':
           // TODO
@@ -759,8 +801,19 @@ function parseLoadTake(nest) {
   const scopeTerm = shared.getSimpleTerm(scope)
   const name = scope.nest[0]
   const nameTerm = shared.getSimpleTerm(name)
+  const save = nest.nest[1]
+  let saveScopeTerm
+  let saveNameTerm
+  if (save) {
+    saveScopeTerm = shared.getSimpleTerm(save.nest[0])
+    const saveName = save.nest[0].nest[0]
+    saveNameTerm = shared.getSimpleTerm(saveName)
+  }
   return {
-    like: scopeTerm,
-    name,
+    like: 'load-take',
+    'like-name': scopeTerm,
+    name: nameTerm,
+    'save-like-name': saveScopeTerm ?? scopeTerm,
+    'save-name': saveNameTerm ?? nameTerm
   }
 }

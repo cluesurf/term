@@ -41,6 +41,16 @@ function parseDeckCard(link, linkTree, base) {
     const bearText = fs.readFileSync(bearLink, 'utf-8')
     const bearLinkTree = parse(bearText)
     parseCodeCard(bearLink, bearText, bearLinkTree, base)
+
+    const bearCard = base.card(link)
+
+    // shared.copyObject(bearCard.seed['show-tree-mesh'], card.seed['show-tree-mesh'])
+    // shared.copyObject(bearCard.seed['show-form-mesh'], card.seed['show-form-mesh'])
+    // shared.copyObject(bearCard.seed['show-suit-mesh'], card.seed['show-suit-mesh'])
+    // shared.copyObject(bearCard.seed['show-task-mesh'], card.seed['show-task-mesh'])
+    // shared.copyObject(bearCard.seed['show-host-mesh'], card.seed['show-host-mesh'])
+    // shared.copyObject(bearCard.seed['show-face-mesh'], card.seed['show-face-mesh'])
+    // shared.copyObject(bearCard.seed['show-test-mesh'], card.seed['show-test-mesh'])
   }
 
   if (card.seed.deck.test) {
