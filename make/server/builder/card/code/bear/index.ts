@@ -1,6 +1,5 @@
 import { api } from '~server'
-import { Nest } from '~server/builder/nest'
-import { Scope, ScopeType } from '~server/type'
+import { Nest, Scope, ScopeType } from '~server/type'
 
 export function process_codeCard_bear(
   scope: ScopeType<Scope.Nest>,
@@ -11,12 +10,24 @@ export function process_codeCard_bear(
   })
 }
 
+export function process_codeCard_bear_hide(
+  scope: ScopeType<Scope.Nest>,
+): void {}
+
 export function process_codeCard_bear_nestedChildren(
   scope: ScopeType<Scope.Nest>,
 ): void {
   const type = api.determineNestType(scope)
   switch (type) {
     case Nest.StaticText:
+      break
+    case Nest.StaticTerm:
+      const term = api.resolveStaticTerm(scope)
+      switch (term) {
+        case 'hide':
+          api.process_codeCard_bear_hide(scope)
+          break
+      }
       break
     default:
       api.throwError(api.generateUnhandledTermCaseError(scope))
