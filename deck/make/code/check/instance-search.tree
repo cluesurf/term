@@ -1,0 +1,819 @@
+# Tabled, cycle-checked typeclass instance synthesis (`mask` / `wear` / `suit` / `need`).
+# Supports:
+#   - multiple `need` bounds per `head` (and multi-argument bounds like `need module, like r`)
+#   - multi-parent `like` mask inheritance and diamond sharing (superclass & subclass projections)
+#   - parameterized conditional `suit` instances (`suit pair / head a, need monoid / head b, need monoid / wear monoid`)
+#   - `mark out` (`outParam`) and `mark semi-out` (`semiOutParam`) parameter modes
+#   - `mark priority, bind priority, <n>` candidate ordering (default 100, higher priority wins)
+#   - tabled memoization (`cache`) and active-goal cycle detection (`active`, depth cap)
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load ../compile/node
+  find statement
+  find type
+  find generic-param
+  find trait-bound
+  find mask-parent
+
+# metadata for one declared `mask`
+form mask-meta
+  link name, like text
+  link heads, like list, like generic-param
+  link parents, like list, like mask-parent
+  link methods, like list, like text
+  link laws, like list, like text
+  link hold, like boolean
+  link param-modes, like list, like text
+
+# metadata for one declared `instance` (`wear` or `suit`)
+form instance-meta
+  link mask, like text
+  link target, like text
+  link generics, like list, like generic-param
+  link target-args, like list, like type
+  link mask-args, like list, like type
+  link methods, like list, like text
+  link laws, like list, like text
+  link priority, like number
+  link order, like number
+
+# one local hypothesis bound from an enclosing `head a, need m`
+form local-bound
+  link var-id, like number
+  link var-name, like text
+  link mask, like text
+  link args, like list, like type
+  link dict-var, like text
+
+# an instance synthesis goal: find an instance of `mask` at `args` (target type first, then extra mask args)
+form instance-goal
+  link mask, like text
+  link args, like list, like type
+
+# a synthesized instance evidence term (local dictionary, parent projection, or conditional instance application)
+form instance-solution
+  case local-dict
+    link dict-var, like text
+    link solved-args, like list, like type
+  case project-dict
+    link from-mask, like text
+    link to-mask, like text
+    link inner, like instance-solution
+    link solved-args, like list, like type
+  case apply-dict
+    link mask, like text
+    link target, like text
+    link priority, like number
+    link sub-solutions, like list, like instance-solution
+    link solved-args, like list, like type
+
+# program-wide tabled search state
+form search-table
+  mark shared
+  link masks, like hash, like text, like mask-meta
+  link instances, like list, like instance-meta
+  link children-of, like hash, like text, like list, like text
+  link cache, like hash, like text, like maybe, like instance-solution
+  link active, like hash, like text, like boolean
+
+# ---- helpers ----
+
+task effective-priority
+  take raw, like number
+  like number
+
+  fork test, is-equal(raw, 0)
+    hold
+      back 100
+  back raw
+
+# all `need` bounds declared on a `generic-param` (supports both multi-bound `bounds` and legacy single `need`)
+task all-generic-bounds
+  take generic, like generic-param
+  like list, like trait-bound
+
+  save out, make list
+  walk generic/bounds
+    take b
+    push(out, b)
+  fork test, and(is-equal(out/length, 0), is-unequal(generic/need, <>))
+    hold
+      save no-args, make list
+      save single
+        make trait-bound
+          bind mask, generic/need
+          bind args, no-args
+      push(out, single)
+  back out
+
+task text-in
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk items
+    take one
+    fork test, is-equal(one, wanted)
+      hold
+        back true
+  back false
+
+# canonical text for a type (used for memoization keys and pattern comparison)
+task type-key
+  take ty, like type
+  like text
+
+  sift ty
+    case number
+      back <number>
+    case float
+      back <float>
+    case string
+      back <text>
+    case boolean
+      back <boolean>
+    case void
+      back <void>
+    case never
+      back <never>
+    case unknown
+      back <unknown>
+    case dynamic
+      back <dynamic>
+    case variable
+      link id
+      back <?{id}>
+    case array
+      link element
+      back <list({type-key(element)})>
+    case map
+      link key
+      link value
+      back <hash({type-key(key)},{type-key(value)})>
+    case named
+      link name
+      link args
+      fork test, is-equal(args/length, 0)
+        hold
+          back name
+      save inner, <>
+      walk args
+        take a
+        take i
+        fork test, is-equal(i, 0)
+          hold
+            save inner, type-key(a)
+          miss
+            save inner, <{inner},{type-key(a)}>
+      back <{name}({inner})>
+    case function
+      link params
+      link result
+      save inner, <>
+      walk params
+        take p
+        take i
+        fork test, is-equal(i, 0)
+          hold
+            save inner, type-key(p)
+          miss
+            save inner, <{inner},{type-key(p)}>
+      back <fn({inner})-\>{type-key(result)}>
+    miss
+      back <?>
+
+task is-open-type
+  take ty, like type
+  like boolean
+  mark private
+
+  sift ty
+    case variable
+      back true
+    case unknown
+      back true
+    miss
+      back false
+
+# ---- table construction ----
+
+task build-search-table
+  take program, like list, like statement
+  like search-table
+
+  save masks, make hash
+  save raw-instances, make list
+  save children-of, make hash
+  save inst-order, 0
+
+  walk program
+    take one
+    sift one
+      case mask
+        save modes, make list
+        walk heads
+          take h
+          fork test, is-unequal(h/mode, <>)
+            hold
+              push(modes, h/mode)
+            miss
+              push(modes, <in>)
+        save h-copy, make list
+        walk heads
+          take h
+          push(h-copy, h)
+        save p-copy, make list
+        walk parents
+          take p
+          push(p-copy, p)
+        save m-copy, make list
+        walk methods
+          take m
+          push(m-copy, m)
+        save l-copy, make list
+        walk laws
+          take l
+          push(l-copy, l)
+        save meta
+          make mask-meta
+            bind name, name
+            bind heads, h-copy
+            bind parents, p-copy
+            bind methods, m-copy
+            bind laws, l-copy
+            bind hold, is-equal(hold, true)
+            bind param-modes, modes
+        save masks/{name}, meta
+        walk p-copy
+          take p
+          fork test, not(children-of/has(p/mask))
+            hold
+              save bucket, make list
+              save children-of/{p/mask}, bucket
+          save kids, children-of/get(p/mask)
+          fork test, not(text-in(kids, name))
+            hold
+              push(kids, name)
+      case instance
+        save g-copy, make list
+        walk generics
+          take g
+          push(g-copy, g)
+        save ta-copy, make list
+        walk target-args
+          take a
+          push(ta-copy, a)
+        save ma-copy, make list
+        walk mask-args
+          take a
+          push(ma-copy, a)
+        save m-copy, make list
+        walk methods
+          take m
+          push(m-copy, m)
+        save l-copy, make list
+        walk laws
+          take l
+          push(l-copy, l)
+        save imeta
+          make instance-meta
+            bind mask, mask
+            bind target, target
+            bind generics, g-copy
+            bind target-args, ta-copy
+            bind mask-args, ma-copy
+            bind methods, m-copy
+            bind laws, l-copy
+            bind priority, effective-priority(priority)
+            bind order, inst-order
+        push(raw-instances, imeta)
+        save inst-order, add(inst-order, 1)
+      miss
+        turn next
+
+  # sort instances by descending priority (ties broken by declaration order)
+  save sorted, make list
+  walk raw-instances
+    take inst
+    save inserted, false
+    save next-list, make list
+    walk sorted
+      take existing
+      fork test, and(not(inserted), is-above(inst/priority, existing/priority))
+        hold
+          push(next-list, inst)
+          save inserted, true
+      push(next-list, existing)
+    fork test, not(inserted)
+      hold
+        push(next-list, inst)
+    save sorted, next-list
+
+  back
+    make search-table
+      bind masks, masks
+      bind instances, sorted
+      bind children-of, children-of
+      bind cache, make hash
+      bind active, make hash
+
+# ---- parent-mask hierarchy & cycle detection ----
+
+task collect-ancestors
+  take table, like search-table
+  take current, like text
+  take visited, like hash, like text, like boolean
+  take out, like list, like text
+  mark private
+
+  fork test, not(table/masks/has(current))
+    hold
+      back
+  save meta, table/masks/get(current)
+  walk meta/parents
+    take p
+    fork test, not(visited/has(p/mask))
+      hold
+        save visited/{p/mask}, true
+        push(out, p/mask)
+        collect-ancestors(table, p/mask, visited, out)
+
+# all transitive parent masks of `mask-name` (deduplicated across diamonds, cycle-safe)
+task mask-ancestors
+  take table, like search-table
+  take mask-name, like text
+  like list, like text
+
+  save visited, make hash
+  save visited/{mask-name}, true
+  save out, make list
+  collect-ancestors(table, mask-name, visited, out)
+  back out
+
+# whether `mask-name` can reach itself via `like` parent edges
+task mask-has-cycle
+  take table, like search-table
+  take mask-name, like text
+  like boolean
+
+  fork test, not(table/masks/has(mask-name))
+    hold
+      back false
+  save visited, make hash
+  save stack, make list
+  save meta, table/masks/get(mask-name)
+  walk meta/parents
+    take p
+    push(stack, p/mask)
+  save pos, 0
+  walk test
+    hook test, is-below(pos, stack/length)
+    hook hold
+      save cur, get(stack, pos)
+      save pos, add(pos, 1)
+      fork test, is-equal(cur, mask-name)
+        hold
+          back true
+      fork test, not(visited/has(cur))
+        hold
+          save visited/{cur}, true
+          fork test, table/masks/has(cur)
+            hold
+              walk table/masks/get(cur)/parents
+                take p
+                push(stack, p/mask)
+  back false
+
+# whether a mask `have-mask` directly or transitively entails `want-mask`
+task mask-entails
+  take table, like search-table
+  take have-mask, like text
+  take want-mask, like text
+  like boolean
+
+  fork test, is-equal(have-mask, want-mask)
+    hold
+      back true
+  back text-in(mask-ancestors(table, have-mask), want-mask)
+
+# ---- pattern matching & substitution for conditional `suit` instances ----
+
+task param-mode-at
+  take table, like search-table
+  take mask-name, like text
+  take index, like number
+  like text
+  mark private
+
+  fork test, not(table/masks/has(mask-name))
+    hold
+      back <in>
+  save modes, table/masks/get(mask-name)/param-modes
+  fork test, is-below(index, modes/length)
+    hold
+      back get(modes, index)
+  back <in>
+
+# match pattern `pat` (whose generic names live in `gen-names`) against `actual`, recording bindings in `subst`
+task match-pattern
+  take pat, like type
+  take actual, like type
+  take gen-names, like hash, like text, like boolean
+  take subst, like hash, like text, like type
+  take mode, like text
+  like boolean
+  mark private
+
+  # outParam: skip matching input, will be filled from the instantiated pattern after premises succeed
+  fork test, is-equal(mode, <out>)
+    hold
+      back true
+  # semiOutParam: if actual is an open metavariable, leave it to be solved after matching
+  fork test, and(is-equal(mode, <semi-out>), is-open-type(actual))
+    hold
+      back true
+  sift pat
+    case named
+      link pat-name
+      link pat-args
+      # generic type parameter in pattern
+      fork test, and(is-equal(pat-args/length, 0), gen-names/has(pat-name))
+        hold
+          fork test, subst/has(pat-name)
+            hold
+              back is-equal(type-key(subst/get(pat-name)), type-key(actual))
+          save subst/{pat-name}, actual
+          back true
+      sift actual
+        case named
+          link act-name
+          link act-args
+          fork test, is-unequal(pat-name, act-name)
+            hold
+              back false
+          fork test, is-equal(pat-args/length, 0)
+            hold
+              back true
+          fork test, is-unequal(pat-args/length, act-args/length)
+            hold
+              back false
+          save i, 0
+          walk test
+            hook test, is-below(i, pat-args/length)
+            hook hold
+              fork test, not(match-pattern(get(pat-args, i), get(act-args, i), gen-names, subst, <in>))
+                hold
+                  back false
+              save i, add(i, 1)
+          back true
+        miss
+          back false
+    case array
+      link pat-el
+      sift actual
+        case array
+          link act-el
+          back match-pattern(pat-el, act-el, gen-names, subst, <in>)
+        miss
+          back false
+    case map
+      link pat-k
+      link pat-v
+      sift actual
+        case map
+          link act-k
+          link act-v
+          back and(match-pattern(pat-k, act-k, gen-names, subst, <in>), match-pattern(pat-v, act-v, gen-names, subst, <in>))
+        miss
+          back false
+    miss
+      back is-equal(type-key(pat), type-key(actual))
+
+# instantiate a pattern type using bindings in `subst`
+task instantiate-pattern
+  take ty, like type
+  take subst, like hash, like text, like type
+  like type
+
+  sift ty
+    case named
+      link name
+      link args
+      fork test, and(is-equal(args/length, 0), subst/has(name))
+        hold
+          back subst/get(name)
+      save out-args, make list
+      walk args
+        take a
+        push(out-args, instantiate-pattern(a, subst))
+      back
+        make type/named
+          bind name, name
+          bind args, out-args
+    case array
+      link element
+      back
+        make type/array
+          bind element, instantiate-pattern(element, subst)
+    case map
+      link key
+      link value
+      back
+        make type/map
+          bind key, instantiate-pattern(key, subst)
+          bind value, instantiate-pattern(value, subst)
+    case function
+      link params
+      link result
+      save out-p, make list
+      walk params
+        take p
+        push(out-p, instantiate-pattern(p, subst))
+      back
+        make type/function
+          bind params, out-p
+          bind result, instantiate-pattern(result, subst)
+    miss
+      back ty
+
+# ---- goal key & tabled recursive search ----
+
+task goal-key
+  take table, like search-table
+  take goal, like instance-goal
+  like text
+
+  save out, goal/mask
+  walk goal/args
+    take arg
+    take i
+    save mode, param-mode-at(table, goal/mask, i)
+    fork test, is-equal(mode, <out>)
+      hold
+        save out, <{out}|_>
+      miss
+        fork test, and(is-equal(mode, <semi-out>), is-open-type(arg))
+          hold
+            save out, <{out}|?>
+          miss
+            save out, <{out}|{type-key(arg)}>
+  back out
+
+task local-args-match
+  take table, like search-table
+  take mask-name, like text
+  take loc, like local-bound
+  take goal-args, like list, like type
+  like boolean
+  mark private
+
+  fork test, is-equal(goal-args/length, 0)
+    hold
+      back false
+  save first, get(goal-args, 0)
+  sift first
+    case variable
+      link vid
+      fork test, is-unequal(vid, loc/var-id)
+        hold
+          back false
+    miss
+      back false
+  # match any extra mask args beyond the primary type parameter
+  save i, 1
+  walk test
+    hook test, is-below(i, goal-args/length)
+    hook hold
+      save mode, param-mode-at(table, mask-name, i)
+      fork test, and(is-unequal(mode, <out>), not(and(is-equal(mode, <semi-out>), is-open-type(get(goal-args, i)))))
+        hold
+          save li, subtract(i, 1)
+          fork test, is-below(li, loc/args/length)
+            hold
+              fork test, is-unequal(type-key(get(loc/args, li)), type-key(get(goal-args, i)))
+                hold
+                  back false
+      save i, add(i, 1)
+  back true
+
+# check whether a local bound's type matches and its mask entails `goal/mask` (synthesizing superclass projections)
+task resolve-from-locals
+  take table, like search-table
+  take goal, like instance-goal
+  take locals, like list, like local-bound
+  like maybe, like instance-solution
+  mark private
+
+  walk locals
+    take loc
+    fork test, local-args-match(table, goal/mask, loc, goal/args)
+      hold
+        fork test, is-equal(loc/mask, goal/mask)
+          hold
+            save solved, make list
+            walk goal/args
+              take a
+              push(solved, a)
+            save base-sol
+              make instance-solution/local-dict
+                bind dict-var, loc/dict-var
+                bind solved-args, solved
+            back make(some, base-sol)
+        fork test, mask-entails(table, loc/mask, goal/mask)
+          hold
+            save solved, make list
+            walk goal/args
+              take a
+              push(solved, a)
+            save base-sol
+              make instance-solution/local-dict
+                bind dict-var, loc/dict-var
+                bind solved-args, solved
+            save proj-sol
+              make instance-solution/project-dict
+                bind from-mask, loc/mask
+                bind to-mask, goal/mask
+                bind inner, base-sol
+                bind solved-args, solved
+            back make(some, proj-sol)
+  back make none
+
+task resolve-at-depth
+  take table, like search-table
+  take goal, like instance-goal
+  take locals, like list, like local-bound
+  take depth, like number
+  like maybe, like instance-solution
+  mark private
+
+  # depth cap prevents runaway instantiation on non-terminating conditional instances
+  fork test, is-above(depth, 24)
+    hold
+      back make none
+  save key, goal-key(table, goal)
+  # cycle check: active goal on current call stack refuses loop cleanly
+  fork test, table/active/has(key)
+    hold
+      back make none
+  # Step 1: local hypotheses and their transitive superclass projections (checked before global cache because locals vary per task)
+  sift resolve-from-locals(table, goal, locals)
+    case some
+      link found-local
+      back make(some, found-local)
+    case none
+      save nothing, 0
+  # Step 2: tabled cache hit for global ground goals (no open type variables)
+  save ground, true
+  walk goal/args
+    take a
+    fork test, is-open-type(a)
+      hold
+        save ground, false
+  fork test, and(ground, table/cache/has(key))
+    hold
+      back table/cache/get(key)
+
+  save table/active/{key}, true
+
+  # Step 3: global instances in descending priority order
+  walk table/instances
+    take inst
+    fork test, is-unequal(inst/mask, goal/mask)
+      hold
+        turn next
+    fork test, is-equal(goal/args/length, 0)
+      hold
+        turn next
+    save gen-names, make hash
+    walk inst/generics
+      take g
+      save gen-names/{g/name}, true
+    save subst, make hash
+    save target-pat
+      make type/named
+        bind name, inst/target
+        bind args, inst/target-args
+    fork test, not(match-pattern(target-pat, get(goal/args, 0), gen-names, subst, param-mode-at(table, goal/mask, 0)))
+      hold
+        turn next
+    # match any extra mask arguments (`wear module, like r`)
+    save extra-ok, true
+    save ei, 0
+    walk test
+      hook test, and(extra-ok, is-below(ei, inst/mask-args/length))
+      hook hold
+        save goal-pos, add(ei, 1)
+        fork test, is-below(goal-pos, goal/args/length)
+          hold
+            fork test, not(match-pattern(get(inst/mask-args, ei), get(goal/args, goal-pos), gen-names, subst, param-mode-at(table, goal/mask, goal-pos)))
+              hold
+                save extra-ok, false
+        save ei, add(ei, 1)
+    fork test, not(extra-ok)
+      hold
+        turn next
+    # verify every conditional premise (`head a, need monoid`) recursively
+    save premises-ok, true
+    save sub-solutions, make list
+    walk inst/generics
+      take g
+      fork test, not(premises-ok)
+        hold
+          halt
+      save g-bounds, all-generic-bounds(g)
+      walk g-bounds
+        take b
+        fork test, not(premises-ok)
+          hold
+            halt
+        save p-args, make list
+        save g-var
+          make type/named
+            bind name, g/name
+            bind args, make list
+        push(p-args, instantiate-pattern(g-var, subst))
+        walk b/args
+          take ba
+          push(p-args, instantiate-pattern(ba, subst))
+        save sub-goal
+          make instance-goal
+            bind mask, b/mask
+            bind args, p-args
+        sift resolve-at-depth(table, sub-goal, locals, add(depth, 1))
+          case some
+            link sub-sol
+            push(sub-solutions, sub-sol)
+          case none
+            save premises-ok, false
+    fork test, premises-ok
+      hold
+        # construct solved argument list (instantiating `out` / `semi-out` outputs from the matched pattern!)
+        save solved, make list
+        push(solved, instantiate-pattern(target-pat, subst))
+        walk inst/mask-args
+          take ma
+          push(solved, instantiate-pattern(ma, subst))
+        save sol
+          make instance-solution/apply-dict
+            bind mask, inst/mask
+            bind target, inst/target
+            bind priority, inst/priority
+            bind sub-solutions, sub-solutions
+            bind solved-args, solved
+        save wrapped, make(some, sol)
+        table/active/remove(key)
+        fork test, ground
+          hold
+            save table/cache/{key}, wrapped
+        back wrapped
+
+  # Step 4: subclass fallback (an instance of a child mask C inheriting goal/mask projects to goal/mask)
+  fork test, table/children-of/has(goal/mask)
+    hold
+      walk table/children-of/get(goal/mask)
+        take child-mask
+        save child-goal
+          make instance-goal
+            bind mask, child-mask
+            bind args, goal/args
+        sift resolve-at-depth(table, child-goal, locals, add(depth, 1))
+          case some
+            link child-sol
+            save proj
+              make instance-solution/project-dict
+                bind from-mask, child-mask
+                bind to-mask, goal/mask
+                bind inner, child-sol
+                bind solved-args, goal/args
+            save wrapped, make(some, proj)
+            table/active/remove(key)
+            fork test, ground
+              hold
+                save table/cache/{key}, wrapped
+            back wrapped
+          case none
+            save nothing, 0
+
+  table/active/remove(key)
+  save failed, make none
+  fork test, ground
+    hold
+      save table/cache/{key}, failed
+  back failed
+
+# top-level entry point: resolve one typeclass goal against local bounds + global instances
+task resolve-instance
+  take table, like search-table
+  take goal, like instance-goal
+  take locals, like list, like local-bound
+  like maybe, like instance-solution
+
+  back resolve-at-depth(table, goal, locals, 0)
