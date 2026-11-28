@@ -38,6 +38,7 @@ load ../compile/node
   find proof
   find span
   find binary-op
+  find field-value
 
 load ./judging
   find judge-state
@@ -47,10 +48,18 @@ load ./judging
   find evaluate
   find quote
   find infer
+  find check
   find whnf
+  find force
   find are-convertible
   find convertible-modulo
   find show-term
+  find bind-context
+  find neutral-var
+  find apply-value
+  find close-over
+  find meta-mark
+  find meta-undo
 
 load ./ring
   find equation, name ring-equation
@@ -61,7 +70,10 @@ load ./ring
 load ./elaborating-data
   find field-info
   find constant
+  find variable
   find apply-term
+  find type-zero
+  find ctor-key
 
 load ./elaborating-rewrite
   find rewrite-rule
@@ -88,6 +100,14 @@ load ./elaborating-proof
   find lemma
   find lemma-rule
   find check-proof
+  find register-lemma-attrs
+  find make-id-term
+  find make-refl-term
+  find make-sym-term
+  find make-trans-term
+  find record-verified-proof
+  find rewrite-by-lemma-rule
+  find instance-of
 
 load ./elaborating-theorems
   find goal-sides
@@ -464,8 +484,7 @@ task prove-connective
     miss
       back false
 
-# `seek`: from the left side, each proven lemma applied as ONE rewrite per step, to depth three, until a term converts
-# to the right side
+# `seek`: prioritize `mark simp` lemmas (greedy simp normalization first), then local and proven lemmas to depth 3
 task seek
   take hs, like hold-state
   take l, like kernel-term
@@ -474,12 +493,43 @@ task seek
   like boolean
   mark private
 
+  save empty-local, make hash
+  back seek-with(hs, l, r, ctx, empty-local)
+
+task seek-with
+  take hs, like hold-state
+  take l, like kernel-term
+  take r, like kernel-term
+  take ctx, like context
+  take local-rules, like hash, like text, like lemma-rule
+  like boolean
+  mark private
+
   save ts, hs/is/ts
   save st, ts/st
+  save ls, hs/is/ls
+  save simp-list, make list
   save rules, make list
-  walk hs/is/ls/rules/keys()
-    take name
-    save stored, hs/is/ls/rules/get(name)
+  save added, make hash
+  # 1. `mark simp` rules first
+  walk ls/simp-rules/keys()
+    take sname
+    fork test, ls/rules/has(sname)
+      hold
+        save stored, ls/rules/get(sname)
+        save rule
+          make rewrite-rule
+            bind binder-count, stored/binder-count
+            bind lhs, stored/lhs
+            bind rhs, stored/rhs
+            bind holes, make hash
+        push(simp-list, rule)
+        push(rules, rule)
+        added/set(sname, true)
+  # 2. local `have` hypothesis rules
+  walk local-rules/keys()
+    take lname
+    save stored, local-rules/get(lname)
     save rule
       make rewrite-rule
         bind binder-count, stored/binder-count
@@ -487,9 +537,28 @@ task seek
         bind rhs, stored/rhs
         bind holes, make hash
     push(rules, rule)
-  save rhs, evaluate(st, ctx/env, r)
+  # 3. remaining proven global rules
+  walk ls/rules/keys()
+    take name
+    fork test, not(added/has(name))
+      hold
+        save stored, ls/rules/get(name)
+        save rule
+          make rewrite-rule
+            bind binder-count, stored/binder-count
+            bind lhs, stored/lhs
+            bind rhs, stored/rhs
+            bind holes, make hash
+        push(rules, rule)
+  save start-l, quote(st, ctx/level, evaluate(st, ctx/env, l))
+  save start-r, quote(st, ctx/level, evaluate(st, ctx/env, r))
+  fork test, is-above(simp-list/length, 0)
+    hold
+      save start-l, rewrite-with-lemmas(start-l, simp-list, 64)
+      save start-r, rewrite-with-lemmas(start-r, simp-list, 64)
+  save rhs, evaluate(st, ctx/env, start-r)
   save frontier, make list
-  push(frontier, quote(st, ctx/level, evaluate(st, ctx/env, l)))
+  push(frontier, start-l)
   save seen, make hash
   save closed, false
   save depth, 0
@@ -772,6 +841,23 @@ task settle
                   save cur-ty, fun
                 miss
                   halt
+          save hyps, make list
+          walk assumptions
+            take a
+            sift expr(ts, a/left, scope, ctx, no-value())
+              case some
+                link alt
+                sift expr(ts, a/right, scope, ctx, no-value())
+                  case some
+                    link art
+                    save pair, make list
+                    push(pair, evaluate(st, ctx/env, alt))
+                    push(pair, evaluate(st, ctx/env, art))
+                    push(hyps, pair)
+                  case none
+                    save nothing, 0
+              case none
+                save nothing, 0
           save agree, true
           walk infos
             take f
@@ -784,14 +870,19 @@ task settle
                 save pi, subtract(pi, 1)
             save l, evaluate(st, ctx/env, apply-term(projection, quote(st, ctx/level, left-value)))
             save r, evaluate(st, ctx/env, apply-term(projection, quote(st, ctx/level, right-value)))
-            fork test, is-equal(are-convertible(st, ctx/level, l, r), false)
+            save field-ok, are-convertible(st, ctx/level, l, r)
+            fork test, and(not(field-ok), is-above(hyps/length, 0))
+              hold
+                save field-ok, convertible-modulo(st, ctx/level, l, r, hyps)
+            fork test, is-equal(field-ok, false)
               hold
                 save agree, false
                 halt
           fork test, agree
             hold
               discharge(hs, statement)
-              record-lemma-rule(ts, is/ls, hold-name(statement), goal, scope, ctx, false)
+              record-lemma-rule(ts, is/ls, hold-name(statement), goal, scope, ctx, is-above(assumptions/length, 0))
+              register-lemma-attrs(is/ls, hold-name(statement))
               back true
   # the path's equations, as rewrites and as hypotheses
   fork test, is-above(assumptions/length, 0)
@@ -858,6 +949,14 @@ task settle
               bind lhs, quote(st, ctx/level, left-value)
               bind rhs, quote(st, ctx/level, right-value)
           is/ls/rules/set(name, rule)
+          register-lemma-attrs(is/ls, name)
+          save lt-quoted, quote(st, ctx/level, left-value)
+          save rt-quoted, quote(st, ctx/level, right-value)
+          fork test, are-convertible(st, ctx/level, left-value, right-value)
+            hold
+              save id-ty, make-id-term(quote(st, ctx/level, left-type), lt-quoted, rt-quoted)
+              save refl-pf, make-refl-term(quote(st, ctx/level, left-type), lt-quoted)
+              record-verified-proof(st, is/ls, name, ctx, refl-pf, id-ty)
       back true
   fork test, is-equal(verdict, <bad>)
     hold
@@ -887,6 +986,2091 @@ task settle
         miss
           save goal, goal
   back true
+
+# ---- Phase 2B unified kernel tactic engine ----
+
+task kernel-check-ok
+  take st, like judge-state
+  take ctx, like context
+  take term, like kernel-term
+  take expected, like kernel-value
+  like boolean
+  mark private
+
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+  fork
+    mark unsafe
+    check(st, ctx, term, expected)
+    back true
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+task some-value
+  take v, like kernel-value
+  like maybe, like kernel-value
+  mark private
+
+  back make(some, v)
+
+task copy-rules-map
+  take src, like hash, like text, like lemma-rule
+  like hash, like text, like lemma-rule
+  mark private
+
+  save out, make hash
+  walk src/keys()
+    take k
+    out/set(k, src/get(k))
+  back out
+
+task copy-pairs
+  take src, like list, like expression-pair
+  like list, like expression-pair
+  mark private
+
+  save out, make list
+  walk src
+    take p
+    push(out, p)
+  back out
+
+task copy-exprs
+  take src, like list, like expression
+  like list, like expression
+  mark private
+
+  save out, make list
+  walk src
+    take e
+    push(out, e)
+  back out
+
+task copied-kernel-values
+  take values, like list, like kernel-value
+  like list, like kernel-value
+  mark private
+
+  save out, make list
+  walk values
+    take v
+    push(out, v)
+  back out
+
+task subst-expr
+  take e, like expression
+  take sub, like hash, like text, like expression
+  like expression
+  mark private
+
+  sift e
+    case variable
+      link vname
+      fork test, sub/has(vname)
+        hold
+          back sub/get(vname)
+      back e
+    case binary
+      link op
+      link left
+      link right
+      link span
+      back
+        make expression/binary
+          bind op, op
+          bind left, subst-expr(left, sub)
+          bind right, subst-expr(right, sub)
+          bind span, span
+    case unary
+      link op
+      link operand
+      link span
+      back
+        make expression/unary
+          bind op, op
+          bind operand, subst-expr(operand, sub)
+          bind span, span
+    case call
+      link callee
+      link args
+      link span
+      save new-args, make list
+      walk args
+        take a
+        push(new-args, subst-expr(a, sub))
+      back
+        make expression/call
+          bind callee, subst-expr(callee, sub)
+          bind args, new-args
+          bind span, span
+    case member
+      link target
+      link name
+      link span
+      back
+        make expression/member
+          bind target, subst-expr(target, sub)
+          bind name, name
+          bind span, span
+    case record
+      link name
+      link fields
+      link span
+      save new-fields, make list
+      walk fields
+        take f
+        save nf
+          make field-value
+            bind name, f/name
+            bind value, subst-expr(f/value, sub)
+        push(new-fields, nf)
+      back
+        make expression/record
+          bind name, name
+          bind fields, new-fields
+          bind span, span
+    case array
+      link items
+      link span
+      save new-items, make list
+      walk items
+        take it
+        push(new-items, subst-expr(it, sub))
+      back
+        make expression/array
+          bind items, new-items
+          bind span, span
+    miss
+      back e
+
+task same-expr-shape
+  take a, like expression
+  take b, like expression
+  like boolean
+  mark private
+
+  sift a
+    case variable
+      link an
+      sift b
+        case variable
+          link bn
+          back is-equal(an, bn)
+        miss
+          back false
+    case integer
+      link av
+      sift b
+        case integer
+          link bv
+          back is-equal(av, bv)
+        miss
+          back false
+    case boolean
+      link av
+      sift b
+        case boolean
+          link bv
+          back is-equal(av, bv)
+        miss
+          back false
+    case binary
+      link aop
+      link al
+      link ar
+      sift b
+        case binary
+          link bop
+          link bl
+          link br
+          back and(is-equal(aop, bop), and(same-expr-shape(al, bl), same-expr-shape(ar, br)))
+        miss
+          back false
+    case unary
+      link aop
+      link ao
+      sift b
+        case unary
+          link bop
+          link bo
+          back and(is-equal(aop, bop), same-expr-shape(ao, bo))
+        miss
+          back false
+    case call
+      link ac
+      link aa
+      sift b
+        case call
+          link bc
+          link ba
+          fork test, or(not(same-expr-shape(ac, bc)), is-unequal(aa/length, ba/length))
+            hold
+              back false
+          walk aa
+            take one
+            take i
+            fork test, not(same-expr-shape(one, get(ba, i)))
+              hold
+                back false
+          back true
+        miss
+          back false
+    case member
+      link at
+      link an
+      sift b
+        case member
+          link bt
+          link bn
+          back and(is-equal(an, bn), same-expr-shape(at, bt))
+        miss
+          back false
+    miss
+      back false
+
+task match-expr-vars
+  take pat, like expression
+  take target, like expression
+  take vars, like hash, like text, like boolean
+  take matched, like hash, like text, like expression
+  like boolean
+  mark private
+
+  sift pat
+    case variable
+      link pname
+      fork test, vars/has(pname)
+        hold
+          fork test, matched/has(pname)
+            hold
+              back same-expr-shape(matched/get(pname), target)
+          matched/set(pname, target)
+          back true
+      sift target
+        case variable
+          link tname
+          back is-equal(pname, tname)
+        miss
+          back false
+    case binary
+      link pop
+      link pl
+      link pr
+      sift target
+        case binary
+          link top
+          link tl
+          link tr
+          fork test, is-unequal(pop, top)
+            hold
+              back false
+          back and(match-expr-vars(pl, tl, vars, matched), match-expr-vars(pr, tr, vars, matched))
+        miss
+          back false
+    case unary
+      link pop
+      link po
+      sift target
+        case unary
+          link top
+          link to
+          fork test, is-unequal(pop, top)
+            hold
+              back false
+          back match-expr-vars(po, to, vars, matched)
+        miss
+          back false
+    case call
+      link pc
+      link pa
+      sift target
+        case call
+          link tc
+          link ta
+          fork test, is-unequal(pa/length, ta/length)
+            hold
+              back false
+          fork test, not(match-expr-vars(pc, tc, vars, matched))
+            hold
+              back false
+          walk pa
+            take one
+            take i
+            fork test, not(match-expr-vars(one, get(ta, i), vars, matched))
+              hold
+                back false
+          back true
+        miss
+          back false
+    case member
+      link pt
+      link pn
+      sift target
+        case member
+          link tt
+          link tn
+          fork test, is-unequal(pn, tn)
+            hold
+              back false
+          back match-expr-vars(pt, tt, vars, matched)
+        miss
+          back false
+    miss
+      back same-expr-shape(pat, target)
+
+form rule-shape
+  link params, like list, like text
+  link guards, like list, like expression
+  link goal, like maybe, like expression
+
+task extract-rule-shape
+  take stmt, like statement
+  like rule-shape
+  mark private
+
+  save param-names, make list
+  save guards, make list
+  save found-goal, make none
+  sift stmt
+    case function
+      link params
+      link body
+      walk params
+        take p
+        push(param-names, p/name)
+      save steps, make list
+      walk body
+        take s
+        sift s
+          case let
+            link mutable
+            fork test, mutable
+              hold
+                push(steps, s)
+          case return
+            save nothing, 0
+          miss
+            push(steps, s)
+      walk test
+        hook test, is-equal(steps/length, 1)
+        hook hold
+          save only, get(steps, 0)
+          sift only
+            case hold
+              link hexpr
+              save found-goal, make(some, hexpr)
+              halt
+            case if
+              link branches
+              link otherwise
+              sift otherwise
+                case some
+                  halt
+                case none
+                  fork test, is-equal(branches/length, 1)
+                    hold
+                      push(guards, get(branches, 0)/cond)
+                      save steps, get(branches, 0)/body
+                    miss
+                      halt
+            miss
+              halt
+    miss
+      save nothing, 0
+  back
+    make rule-shape
+      bind params, param-names
+      bind guards, guards
+      bind goal, found-goal
+
+# elaborate a propositional `form` application (`is-even(zero)`, `exists(nat, p)`) or expression to a kernel type term
+task elaborate-prop-goal
+  take ts, like term-state
+  take goal, like expression
+  take scope, like hash, like text, like number
+  take ctx, like context
+  like maybe, like kernel-term
+  mark private
+
+  save st, ts/st
+  save data, ts/data
+  sift goal
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link fname
+          fork test, data/named-types/has(fname)
+            hold
+              save out, constant(fname)
+              walk args
+                take a
+                save elab-a, expr(ts, a, scope, ctx, no-value())
+                sift elab-a
+                  case some
+                    link at
+                    save out, apply-term(out, at)
+                  case none
+                    back make none
+              save fuel, st/unfold-fuel
+              save metas, meta-mark(st)
+              fork
+                mark unsafe
+                infer(st, ctx, out)
+                back make(some, out)
+              halt take
+                take problem
+                save st/unfold-fuel, fuel
+                meta-undo(st, metas)
+                back make none
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  back expr(ts, goal, scope, ctx, no-value())
+
+task try-record-ext
+  take hs, like hold-state
+  take left-value, like kernel-value
+  take right-value, like kernel-value
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  like boolean
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save left-term, quote(st, ctx/level, left-value)
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+  fork
+    mark unsafe
+    save left-type, infer(st, ctx, left-term)/type
+    save left-type-term, quote(st, ctx/level, left-type)
+    save record-name, head-name(left-type-term)
+    fork test, and(is-unequal(record-name, <>), ts/data/record-field-info/has(record-name))
+      hold
+        save infos, ts/data/record-field-info/get(record-name)
+        fork test, is-above(infos/length, 0)
+          hold
+            save param-args, make list
+            save cur-ty, left-type-term
+            walk test
+              hook test, true
+              hook hold
+                sift cur-ty
+                  case app
+                    link fun
+                    link arg
+                    push(param-args, arg)
+                    save cur-ty, fun
+                  miss
+                    halt
+            save hyps, make list
+            walk assumptions
+              take a
+              sift expr(ts, a/left, scope, ctx, no-value())
+                case some
+                  link alt
+                  sift expr(ts, a/right, scope, ctx, no-value())
+                    case some
+                      link art
+                      save pair, make list
+                      push(pair, evaluate(st, ctx/env, alt))
+                      push(pair, evaluate(st, ctx/env, art))
+                      push(hyps, pair)
+                    case none
+                      save nothing, 0
+                case none
+                  save nothing, 0
+            save agree, true
+            walk infos
+              take f
+              save projection, constant(<{record-name}__{f/name}>)
+              save pi, subtract(param-args/length, 1)
+              walk test
+                hook test, is-minimum(pi, 0)
+                hook hold
+                  save projection, apply-term(projection, get(param-args, pi))
+                  save pi, subtract(pi, 1)
+              save l, evaluate(st, ctx/env, apply-term(projection, quote(st, ctx/level, left-value)))
+              save r, evaluate(st, ctx/env, apply-term(projection, quote(st, ctx/level, right-value)))
+              save field-ok, are-convertible(st, ctx/level, l, r)
+              fork test, and(not(field-ok), is-above(hyps/length, 0))
+                hold
+                  save field-ok, convertible-modulo(st, ctx/level, l, r, hyps)
+              fork test, is-equal(field-ok, false)
+                hold
+                  save agree, false
+                  halt
+            back agree
+    back false
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+task try-ext-rule
+  take hs, like hold-state
+  take left-node, like expression
+  take right-node, like expression
+  take explicit-name, like text
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  like boolean
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save ls, hs/is/ls
+  save candidates, make list
+  fork test, filled(explicit-name)
+    hold
+      fork test, ls/rule-stmts/has(explicit-name)
+        hold
+          push(candidates, explicit-name)
+    miss
+      walk ls/ext-rules/keys()
+        take k
+        push(candidates, k)
+  walk candidates
+    take ename
+    fork test, not(ls/rule-stmts/has(ename))
+      hold
+        turn next
+    save shape, extract-rule-shape(ls/rule-stmts/get(ename))
+    fork test, or(is-below(shape/params/length, 2), is-equal(shape/guards/length, 0))
+      hold
+        turn next
+    sift shape/goal
+      case some
+        link gexpr
+        sift gexpr
+          case binary
+            link gop
+            link gl
+            link gr
+            sift gop
+              case equal
+                save p0, get(shape/params, 0)
+                save p1, get(shape/params, 1)
+                save matches-vars, false
+                sift gl
+                  case variable
+                    link gln
+                    sift gr
+                      case variable
+                        link grn
+                        fork test, or(and(is-equal(gln, p0), is-equal(grn, p1)), and(is-equal(gln, p1), is-equal(grn, p0)))
+                          hold
+                            save matches-vars, true
+                      miss
+                        save nothing, 0
+                  miss
+                    save nothing, 0
+                fork test, not(matches-vars)
+                  hold
+                    turn next
+                save sub, make hash
+                sub/set(p0, left-node)
+                sub/set(p1, right-node)
+                save all-ok, true
+                walk shape/guards
+                  take guard-expr
+                  save inst, subst-expr(guard-expr, sub)
+                  save guard-ok, false
+                  sift inst
+                    case binary
+                      link iop
+                      link il
+                      link ir
+                      sift iop
+                        case equal
+                          save sides, elaborate-goal-sides(ts, il, ir, scope, ctx)
+                          sift sides/left
+                            case some
+                              link lt
+                              sift sides/right
+                                case some
+                                  link rt
+                                  save lv, evaluate(st, ctx/env, lt)
+                                  save rv, evaluate(st, ctx/env, rt)
+                                  fork test, are-convertible(st, ctx/level, lv, rv)
+                                    hold
+                                      save guard-ok, true
+                                  fork test, and(not(guard-ok), seek-with(hs, lt, rt, ctx, local-rules))
+                                    hold
+                                      save guard-ok, true
+                                  fork test, and(not(guard-ok), is-above(assumptions/length, 0))
+                                    hold
+                                      save hyps, make list
+                                      save arules, make list
+                                      walk assumptions
+                                        take a
+                                        sift expr(ts, a/left, scope, ctx, no-value())
+                                          case some
+                                            link alt
+                                            sift expr(ts, a/right, scope, ctx, no-value())
+                                              case some
+                                                link art
+                                                save alv, evaluate(st, ctx/env, alt)
+                                                save arv, evaluate(st, ctx/env, art)
+                                                save hp, make list
+                                                push(hp, alv)
+                                                push(hp, arv)
+                                                push(hyps, hp)
+                                                save ar
+                                                  make rewrite-rule
+                                                    bind binder-count, 0
+                                                    bind lhs, quote(st, ctx/level, alv)
+                                                    bind rhs, quote(st, ctx/level, arv)
+                                                    bind holes, make hash
+                                                push(arules, ar)
+                                              case none
+                                                save nothing, 0
+                                          case none
+                                            save nothing, 0
+                                      save rl, evaluate(st, ctx/env, rewrite-with-lemmas(quote(st, ctx/level, lv), arules, 200))
+                                      save rr, evaluate(st, ctx/env, rewrite-with-lemmas(quote(st, ctx/level, rv), arules, 200))
+                                      fork test, convertible-modulo(st, ctx/level, rl, rr, hyps)
+                                        hold
+                                          save guard-ok, true
+                                case none
+                                  save nothing, 0
+                            case none
+                              save nothing, 0
+                        miss
+                          save nothing, 0
+                    miss
+                      save nothing, 0
+                  fork test, not(guard-ok)
+                    hold
+                      save all-ok, false
+                      halt
+                fork test, all-ok
+                  hold
+                    back true
+              miss
+                save nothing, 0
+          miss
+            save nothing, 0
+      case none
+        save nothing, 0
+  back false
+
+task is-literal-num
+  take e, like expression
+  like boolean
+  mark private
+
+  sift e
+    case integer
+      back true
+    case float
+      back true
+    case unary
+      link op
+      link operand
+      sift op
+        case negate
+          back is-literal-num(operand)
+        miss
+          back false
+    miss
+      back false
+
+task is-syntactically-linear
+  take e, like expression
+  like boolean
+  mark private
+
+  sift e
+    case variable
+      back true
+    case integer
+      back true
+    case float
+      back true
+    case member
+      back true
+    case unary
+      link op
+      link operand
+      sift op
+        case negate
+          back is-syntactically-linear(operand)
+        miss
+          back false
+    case binary
+      link op
+      link left
+      link right
+      sift op
+        case plus
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case minus
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case times
+          back or(and(is-literal-num(left), is-syntactically-linear(right)), and(is-literal-num(right), is-syntactically-linear(left)))
+        case below
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case at-most
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case above
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case at-least
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        case equal
+          back and(is-syntactically-linear(left), is-syntactically-linear(right))
+        miss
+          back false
+    miss
+      back false
+
+task check-order-single
+  take hs, like hold-state
+  take goal, like expression
+  take order-facts, like list, like expression
+  like boolean
+  mark private
+
+  walk order-facts
+    take fact
+    fork test, same-expr-shape(goal, fact)
+      hold
+        back true
+  fork test, and(is-syntactically-linear(goal), hs/is/order-follows(goal, order-facts))
+    hold
+      back true
+  sift goal
+    case binary
+      link op
+      link left
+      link right
+      link goal-span
+      save ul, hs/host/unfold-definitions(left)
+      save ur, hs/host/unfold-definitions(right)
+      save unfolded-goal
+        make expression/binary
+          bind op, op
+          bind left, ul
+          bind right, ur
+          bind span, goal-span
+      fork test, and(is-syntactically-linear(unfolded-goal), hs/is/order-follows(unfolded-goal, order-facts))
+        hold
+          back true
+      sift op
+        case at-least
+          back non-negative-difference(ul, ur)
+        case at-most
+          back non-negative-difference(ur, ul)
+        miss
+          back false
+    miss
+      back false
+
+task try-mono-rule
+  take hs, like hold-state
+  take goal, like expression
+  take explicit-name, like text
+  take order-facts, like list, like expression
+  like boolean
+  mark private
+
+  save ls, hs/is/ls
+  save candidates, make list
+  fork test, filled(explicit-name)
+    hold
+      fork test, ls/rule-stmts/has(explicit-name)
+        hold
+          push(candidates, explicit-name)
+    miss
+      walk ls/mono-rules/keys()
+        take k
+        push(candidates, k)
+  walk candidates
+    take mname
+    fork test, not(ls/rule-stmts/has(mname))
+      hold
+        turn next
+    save shape, extract-rule-shape(ls/rule-stmts/get(mname))
+    sift shape/goal
+      case some
+        link pat
+        save vars, make hash
+        walk shape/params
+          take pn
+          vars/set(pn, true)
+        save matched, make hash
+        fork test, match-expr-vars(pat, goal, vars, matched)
+          hold
+            save all-ok, true
+            walk shape/guards
+              take g
+              save inst, subst-expr(g, matched)
+              fork test, not(check-order-single(hs, inst, order-facts))
+                hold
+                  save all-ok, false
+                  halt
+            fork test, all-ok
+              hold
+                back true
+      case none
+        save nothing, 0
+  back false
+
+task seed-local-rules
+  take hs, like hold-state
+  take assumptions, like list, like expression-pair
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take base-local, like hash, like text, like lemma-rule
+  like hash, like text, like lemma-rule
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save out, copy-rules-map(base-local)
+  walk assumptions
+    take a
+    fork test, and(filled(a/name), is-equal(out/has(a/name), false))
+      hold
+        save sides, elaborate-goal-sides(ts, a/left, a/right, scope, ctx)
+        sift sides/left
+          case some
+            link lt
+            sift sides/right
+              case some
+                link rt
+                save lhs, quote(st, ctx/level, evaluate(st, ctx/env, lt))
+                save rhs, quote(st, ctx/level, evaluate(st, ctx/env, rt))
+                save lr
+                  make lemma-rule
+                    bind binder-count, 0
+                    bind lhs, lhs
+                    bind rhs, rhs
+                out/set(a/name, lr)
+              case none
+                save nothing, 0
+          case none
+            save nothing, 0
+  back out
+
+task has-case-children
+  take step, like proof
+  like boolean
+  mark private
+
+  walk step/children
+    take c
+    fork test, or(is-equal(c/head, <case>), is-equal(c/head, <miss>))
+      hold
+        back true
+  back false
+
+task is-rich-eq-proof
+  take ls, like lemma-state
+  take steps, like list, like proof
+  like boolean
+  mark private
+
+  fork test, is-above(steps/length, 1)
+    hold
+      back true
+  fork test, is-equal(steps/length, 0)
+    hold
+      back false
+  save first, get(steps, 0)
+  save h, first/head
+  fork test, or(is-equal(h, <back>), or(is-equal(h, <have>), or(is-equal(h, <sift>), is-equal(h, <find>))))
+    hold
+      back true
+  fork test, and(is-equal(h, <fold>), has-case-children(first))
+    hold
+      back true
+  fork test, and(is-equal(h, <cite>), or(is-above(first/args/length, 0), filled(first/target)))
+    hold
+      back true
+  fork test, and(is-equal(h, <turn>), is-above(first/children/length, 0))
+    hold
+      back true
+  fork test, and(is-equal(h, <link>), and(is-above(first/children/length, 0), is-equal(get(first/children, 0)/head, <base>)))
+    hold
+      back true
+  fork test, and(is-equal(h, <melt>), or(is-above(ls/ext-rules/keys()/length, 0), is-above(ls/simp-rules/keys()/length, 0)))
+    hold
+      back true
+  back false
+
+# check an equational `link` calc chain: `base e0 / line e1 (<just>) / ... / line ek (<just>)`
+task check-eq-calc
+  take hs, like hold-state
+  take start-val, like kernel-value
+  take end-val, like kernel-value
+  take items, like list, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  fork test, is-below(items/length, 2)
+    hold
+      back <fail>
+  save base-step, get(items, 0)
+  fork test, is-unequal(base-step/head, <base>)
+    hold
+      back <fail>
+  save cur-expr, make none
+  sift base-step/expr
+    case some
+      link be
+      save cur-expr, make(some, be)
+    case none
+      back <fail>
+  save prev-expr, get(items, 0)/expr
+  save prev-node
+    make expression/unit
+      bind span, base-step/span
+  sift prev-expr
+    case some
+      link pe
+      save prev-node, pe
+    case none
+      back <fail>
+  sift expr(ts, prev-node, scope, ctx, no-value())
+    case some
+      link bt
+      save bv, evaluate(st, ctx/env, bt)
+      fork test, is-equal(are-convertible(st, ctx/level, start-val, bv), false)
+        hold
+          back <fail>
+    case none
+      back <fail>
+  save i, 1
+  walk test
+    hook test, is-below(i, items/length)
+    hook hold
+      save line-step, get(items, i)
+      fork test, is-unequal(line-step/head, <line>)
+        hold
+          back <fail>
+      save next-node, prev-node
+      sift line-step/expr
+        case some
+          link ne
+          save next-node, ne
+        case none
+          back <fail>
+      save sub-verdict, run-eq-tactics(hs, prev-node, next-node, line-step/children, scope, ctx, assumptions, local-rules, order-facts)
+      fork test, is-unequal(sub-verdict, <ok>)
+        hold
+          back sub-verdict
+      save prev-node, next-node
+      save i, add(i, 1)
+  sift expr(ts, prev-node, scope, ctx, no-value())
+    case some
+      link et
+      save ev, evaluate(st, ctx/env, et)
+      fork test, are-convertible(st, ctx/level, ev, end-val)
+        hold
+          back <ok>
+      back <fail>
+    case none
+      back <fail>
+
+# check an order `link` calc chain (`below`, `at-most`, `above`, `at-least`): `base e0 / line e1 / ... / line ek`
+task check-order-calc
+  take hs, like hold-state
+  take op, like binary-op
+  take goal-left, like expression
+  take goal-right, like expression
+  take items, like list, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  fork test, is-below(items/length, 2)
+    hold
+      back <fail>
+  save base-step, get(items, 0)
+  fork test, is-unequal(base-step/head, <base>)
+    hold
+      back <fail>
+  save prev-node, goal-left
+  sift base-step/expr
+    case some
+      link be
+      save prev-node, be
+    case none
+      back <fail>
+  fork test, not(same-expr-shape(prev-node, goal-left))
+    hold
+      save sides, elaborate-goal-sides(ts, prev-node, goal-left, scope, ctx)
+      save ok-start, false
+      sift sides/left
+        case some
+          link lt
+          sift sides/right
+            case some
+              link rt
+              save ok-start, are-convertible(st, ctx/level, evaluate(st, ctx/env, lt), evaluate(st, ctx/env, rt))
+            case none
+              save ok-start, false
+        case none
+          save ok-start, false
+      fork test, not(ok-start)
+        hold
+          back <fail>
+  save is-strict, false
+  save relaxed-op, op
+  sift op
+    case below
+      save is-strict, true
+      save relaxed-op, make binary-op/at-most
+    case above
+      save is-strict, true
+      save relaxed-op, make binary-op/at-least
+    miss
+      save is-strict, false
+  save saw-strict, not(is-strict)
+  save i, 1
+  walk test
+    hook test, is-below(i, items/length)
+    hook hold
+      save line-step, get(items, i)
+      fork test, is-unequal(line-step/head, <line>)
+        hold
+          back <fail>
+      save next-node, prev-node
+      sift line-step/expr
+        case some
+          link ne
+          save next-node, ne
+        case none
+          back <fail>
+      save strict-goal
+        make expression/binary
+          bind op, op
+          bind left, prev-node
+          bind right, next-node
+          bind span, line-step/span
+      save relaxed-goal
+        make expression/binary
+          bind op, relaxed-op
+          bind left, prev-node
+          bind right, next-node
+          bind span, line-step/span
+      save step-ok, false
+      fork test, is-above(line-step/children/length, 0)
+        hold
+          save j0, get(line-step/children, 0)
+          fork test, is-equal(j0/head, <cite>)
+            hold
+              fork test, try-mono-rule(hs, strict-goal, j0/arg, order-facts)
+                hold
+                  save step-ok, true
+                  save saw-strict, true
+              fork test, and(not(step-ok), try-mono-rule(hs, relaxed-goal, j0/arg, order-facts))
+                hold
+                  save step-ok, true
+          fork test, not(step-ok)
+            hold
+              save eq-v, run-eq-tactics(hs, prev-node, next-node, line-step/children, scope, ctx, assumptions, local-rules, order-facts)
+              fork test, is-equal(eq-v, <ok>)
+                hold
+                  save step-ok, true
+      fork test, not(step-ok)
+        hold
+          fork test, check-order-single(hs, strict-goal, order-facts)
+            hold
+              save step-ok, true
+              save saw-strict, true
+          fork test, and(not(step-ok), check-order-single(hs, relaxed-goal, order-facts))
+            hold
+              save step-ok, true
+          fork test, and(not(step-ok), try-mono-rule(hs, strict-goal, <>, order-facts))
+            hold
+              save step-ok, true
+              save saw-strict, true
+          fork test, and(not(step-ok), try-mono-rule(hs, relaxed-goal, <>, order-facts))
+            hold
+              save step-ok, true
+      fork test, not(step-ok)
+        hold
+          back <fail>
+      save prev-node, next-node
+      save i, add(i, 1)
+  fork test, not(saw-strict)
+    hold
+      back <fail>
+  fork test, same-expr-shape(prev-node, goal-right)
+    hold
+      back <ok>
+  save end-sides, elaborate-goal-sides(ts, prev-node, goal-right, scope, ctx)
+  sift end-sides/left
+    case some
+      link lt
+      sift end-sides/right
+        case some
+          link rt
+          fork test, are-convertible(st, ctx/level, evaluate(st, ctx/env, lt), evaluate(st, ctx/env, rt))
+            hold
+              back <ok>
+          back <fail>
+        case none
+          back <fail>
+    case none
+      back <fail>
+
+task spine-args-of
+  take term, like kernel-term
+  like list, like kernel-term
+  mark private
+
+  save args, make list
+  save cur, term
+  walk test
+    hook test, is-app(cur)
+    hook hold
+      sift cur
+        case app
+          link fun
+          link arg
+          save fresh, make list
+          push(fresh, arg)
+          walk args
+            take one
+            push(fresh, one)
+          save args, fresh
+          save cur, fun
+        miss
+          halt
+  back args
+
+# wired `case <ctor>` branches under `fold <var>` (induction with `ih`) or `sift <var>` (case split)
+task check-branch-split
+  take hs, like hold-state
+  take goal-left, like expression
+  take goal-right, like expression
+  take step, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  take is-fold, like boolean
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save data, ts/data
+  save var-name, step/arg
+  fork test, is-equal(filled(var-name), false)
+    hold
+      sift step/expr
+        case some
+          link se
+          sift se
+            case variable
+              link vn
+              save var-name, vn
+            miss
+              back <fail>
+        case none
+          back <fail>
+  fork test, is-equal(scope/has(var-name), false)
+    hold
+      back <fail>
+  save var-level, scope/get(var-name)
+  save index, subtract(subtract(ctx/level, var-level), 1)
+  fork test, or(is-below(index, 0), is-minimum(index, ctx/types/length))
+    hold
+      back <fail>
+  save type-value, get(ctx/types, index)
+  save type-term, quote(st, ctx/level, type-value)
+  save type-head, head-name(type-term)
+  fork test, or(is-equal(type-head, <>), is-equal(data/variant-names/has(type-head), false))
+    hold
+      back <fail>
+  save variants, data/variant-names/get(type-head)
+  save branches, make hash
+  save miss-branch, make none
+  walk step/children
+    take child
+    fork test, and(is-equal(child/head, <case>), filled(child/arg))
+      hold
+        branches/set(child/arg, child/children)
+    fork test, is-equal(child/head, <miss>)
+      hold
+        save miss-steps, child/children
+        save miss-branch, make(some, miss-steps)
+  save arity, 0
+  fork test, data/type-former-arity/has(type-head)
+    hold
+      save arity, data/type-former-arity/get(type-head)
+  save type-spine, spine-args-of(type-term)
+  save witnesses, make list
+  walk type-spine
+    take sp
+    take si
+    fork test, is-below(si, arity)
+      hold
+        push(witnesses, sp)
+  walk variants
+    take variant
+    save fields, make list
+    save ckey, ctor-key(type-head, variant)
+    fork test, data/variant-field-info/has(ckey)
+      hold
+        save fields, data/variant-field-info/get(ckey)
+    save k, fields/length
+    save inner, ctx
+    save inner-scope, make hash
+    walk scope/keys()
+      take sk
+      inner-scope/set(sk, scope/get(sk))
+    save witness-vals, make list
+    walk witnesses
+      take w
+      save fresh-w, make list
+      push(fresh-w, evaluate(st, ctx/env, w))
+      walk witness-vals
+        take old-w
+        push(fresh-w, old-w)
+      save witness-vals, fresh-w
+    save field-vals, make list
+    walk fields
+      take f
+      save frame, make list
+      walk field-vals
+        take fv
+        push(frame, fv)
+      walk witness-vals
+        take wv
+        push(frame, wv)
+      walk ctx/env
+        take ev
+        push(frame, ev)
+      save fty, type-zero()
+      sift f/type
+        case some
+          link ft
+          save fty, ft
+        case none
+          back <fail>
+      save fty-val, evaluate(st, frame, fty)
+      inner-scope/set(f/name, inner/level)
+      save inner, bind-context(inner, <many>, fty-val, f/name)
+      save fresh-f, make list
+      push(fresh-f, neutral-var(subtract(inner/level, 1)))
+      walk field-vals
+        take old-f
+        push(fresh-f, old-f)
+      save field-vals, fresh-f
+    save cons-term, constant(ckey)
+    walk witnesses
+      take w
+      save cons-term, apply-term(cons-term, w)
+    walk fields
+      take f
+      take j
+      save cons-term, apply-term(cons-term, variable(subtract(subtract(k, 1), j)))
+    save cons-value, evaluate(st, inner/env, cons-term)
+    save sides, elaborate-goal-sides(ts, goal-left, goal-right, inner-scope, inner)
+    save lt, type-zero()
+    save rt, type-zero()
+    sift sides/left
+      case some
+        link found-l
+        save lt, found-l
+      case none
+        back <fail>
+    sift sides/right
+      case some
+        link found-r
+        save rt, found-r
+      case none
+        back <fail>
+    save subject-idx, add(index, k)
+    save case-env, copied-kernel-values(inner/env)
+    save case-env/{subject-idx}, cons-value
+    # check if any path assumption makes this variant vacuous
+    save vacuous, false
+    walk assumptions
+      take a
+      sift expr(ts, a/left, inner-scope, inner, no-value())
+        case some
+          link alt
+          sift expr(ts, a/right, inner-scope, inner, no-value())
+            case some
+              link art
+              save alv, evaluate(st, case-env, alt)
+              save arv, evaluate(st, case-env, art)
+              fork test, equation-absurd(st, data, inner, alt, alv, arv)
+                hold
+                  save vacuous, true
+            case none
+              save nothing, 0
+        case none
+          save nothing, 0
+    fork test, vacuous
+      hold
+        turn next
+    # find the branch steps for this variant (exact `case <variant>`, else `miss`, else fail non-exhaustive)
+    save has-branch, false
+    save branch-steps, make list
+    fork test, branches/has(variant)
+      hold
+        save has-branch, true
+        save branch-steps, branches/get(variant)
+      miss
+        sift miss-branch
+          case some
+            link ms
+            save has-branch, true
+            save branch-steps, ms
+          case none
+            save has-branch, false
+    fork test, not(has-branch)
+      hold
+        back <fail>
+    # build case context with substituted scrutinee environment + `ih` rules for recursive fields when `fold`
+    save case-ctx
+      make context
+        bind globals, inner/globals
+        bind types, inner/types
+        bind env, case-env
+        bind level, inner/level
+        bind names, inner/names
+        bind mults, inner/mults
+    save branch-rules, copy-rules-map(local-rules)
+    fork test, is-fold
+      hold
+        save ih-count, 0
+        walk fields
+          take f
+          take j
+          sift f/type
+            case some
+              link ft
+              fork test, is-equal(head-name(ft), type-head)
+                hold
+                  save ih-env, copied-kernel-values(inner/env)
+                  save ih-env/{subject-idx}, get(inner/env, subtract(subtract(k, 1), j))
+                  save ih-l, quote(st, inner/level, evaluate(st, ih-env, lt))
+                  save ih-r, quote(st, inner/level, evaluate(st, ih-env, rt))
+                  save ih-rule
+                    make lemma-rule
+                      bind binder-count, 0
+                      bind lhs, ih-l
+                      bind rhs, ih-r
+                  fork test, is-equal(ih-count, 0)
+                    hold
+                      branch-rules/set(<ih>, ih-rule)
+                  branch-rules/set(<ih_{ih-count}>, ih-rule)
+                  save ih-count, add(ih-count, 1)
+            case none
+              save nothing, 0
+    save case-left-val, evaluate(st, case-env, lt)
+    save case-right-val, evaluate(st, case-env, rt)
+    save bv, run-eq-vals(hs, goal-left, goal-right, case-left-val, case-right-val, branch-steps, inner-scope, case-ctx, assumptions, branch-rules, order-facts)
+    fork test, is-unequal(bv, <ok>)
+      hold
+        back bv
+  back <ok>
+
+# `find <witness> / <sub-steps>` discharging an existential form (`exists(...)`) or `sigma` goal
+task check-find-tactic
+  take hs, like hold-state
+  take goal, like expression
+  take step, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save data, ts/data
+  save witness-expr, goal
+  sift step/expr
+    case some
+      link we
+      save witness-expr, we
+    case none
+      back <fail>
+  sift expr(ts, witness-expr, scope, ctx, no-value())
+    case some
+      link w-term
+      save w-val, evaluate(st, ctx/env, w-term)
+      sift goal
+        case call
+          link callee
+          link args
+          sift callee
+            case variable
+              link fname
+              fork test, data/variant-names/has(fname)
+                hold
+                  save variants, data/variant-names/get(fname)
+                  fork test, is-unequal(variants/length, 1)
+                    hold
+                      back <fail>
+                  save vname, get(variants, 0)
+                  save ckey, ctor-key(fname, vname)
+                  fork test, is-equal(ctx/globals/has(ckey), false)
+                    hold
+                      back <fail>
+                  save cur-ty, force(st, ctx/globals/get(ckey))
+                  # apply the form's type/predicate args from `goal`
+                  walk args
+                    take ga
+                    sift expr(ts, ga, scope, ctx, no-value())
+                      case some
+                        link gat
+                        sift cur-ty
+                          case pi
+                            link domain
+                            link codomain
+                            save cur-ty, force(st, close-over(st, codomain, evaluate(st, ctx/env, gat)))
+                          miss
+                            back <fail>
+                      case none
+                        back <fail>
+                  # next Pi domain is the witness type; check `w-term` against it
+                  sift cur-ty
+                    case pi
+                      link domain
+                      link codomain
+                      fork test, not(kernel-check-ok(st, ctx, w-term, domain))
+                        hold
+                          back <fail>
+                      save after-w, force(st, close-over(st, codomain, w-val))
+                      # next Pi domain is the proof obligation `P(witness)`
+                      sift after-w
+                        case pi
+                          link domain
+                          link codomain
+                          save proof-domain, domain
+                          # check `step/children` against `proof-domain`
+                          fork test, is-equal(step/children/length, 0)
+                            hold
+                              # try reflexivity if `proof-domain` is an identity with convertible sides
+                              sift proof-domain
+                                case id
+                                  link id-t
+                                  link id-l
+                                  link id-r
+                                  fork test, are-convertible(st, ctx/level, id-l, id-r)
+                                    hold
+                                      back <ok>
+                                  back <fail>
+                                miss
+                                  back <fail>
+                          save c0, get(step/children, 0)
+                          fork test, is-equal(c0/head, <back>)
+                            hold
+                              sift c0/expr
+                                case some
+                                  link pe
+                                  sift expr(ts, pe, scope, ctx, some-value(proof-domain))
+                                    case some
+                                      link pt
+                                      fork test, kernel-check-ok(st, ctx, pt, proof-domain)
+                                        hold
+                                          back <ok>
+                                      back <fail>
+                                    case none
+                                      back <fail>
+                                case none
+                                  back <fail>
+                          # if `proof-domain` reduces to `equal(T, l, r)` or `id(T, l, r)`, run equality tactics
+                          sift proof-domain
+                            case id
+                              link id-t
+                              link id-l
+                              link id-r
+                              back run-eq-vals(hs, goal, goal, id-l, id-r, step/children, scope, ctx, assumptions, local-rules, order-facts)
+                            miss
+                              save qpd, quote(st, ctx/level, proof-domain)
+                              save sp, spine-args-of(qpd)
+                              save hname, head-name(qpd)
+                              fork test, and(is-equal(hname, <equal>), is-minimum(sp/length, 2))
+                                hold
+                                  save el, evaluate(st, ctx/env, get(sp, subtract(sp/length, 2)))
+                                  save er, evaluate(st, ctx/env, get(sp, subtract(sp/length, 1)))
+                                  back run-eq-vals(hs, goal, goal, el, er, step/children, scope, ctx, assumptions, local-rules, order-facts)
+                              back <fail>
+                        miss
+                          back <fail>
+                    miss
+                      back <fail>
+            miss
+              back <fail>
+        miss
+          back <fail>
+    case none
+      back <fail>
+  back <fail>
+
+task verify-claim
+  take hs, like hold-state
+  take claim, like expression
+  take steps, like list, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take local-rules, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  sift claim
+    case binary
+      link op
+      link left
+      link right
+      sift op
+        case equal
+          fork test, is-equal(steps/length, 0)
+            hold
+              fork test, ring-equal(left, right)
+                hold
+                  back <ok>
+              save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
+              sift sides/left
+                case some
+                  link lt
+                  sift sides/right
+                    case some
+                      link rt
+                      fork test, are-convertible(st, ctx/level, evaluate(st, ctx/env, lt), evaluate(st, ctx/env, rt))
+                        hold
+                          back <ok>
+                      back <fail>
+                    case none
+                      back <fail>
+                case none
+                  back <fail>
+          back run-eq-tactics(hs, left, right, steps, scope, ctx, assumptions, local-rules, order-facts)
+        miss
+          fork test, is-order-goal(claim)
+            hold
+              fork test, is-equal(steps/length, 0)
+                hold
+                  fork test, check-order-single(hs, claim, order-facts)
+                    hold
+                      back <ok>
+                  back <fail>
+              save s0, get(steps, 0)
+              fork test, is-equal(s0/head, <link>)
+                hold
+                  back check-order-calc(hs, op, left, right, s0/children, scope, ctx, assumptions, local-rules, order-facts)
+              fork test, is-equal(s0/head, <cite>)
+                hold
+                  fork test, try-mono-rule(hs, claim, s0/arg, order-facts)
+                    hold
+                      back <ok>
+                  back <open>
+              fork test, is-equal(s0/head, <calm>)
+                hold
+                  fork test, check-order-single(hs, claim, order-facts)
+                    hold
+                      back <ok>
+                  back <open>
+              back <fail>
+    miss
+      save nothing, 0
+  # general propositional claim (e.g. `is-even(zero)`, `exists(nat, p)`)
+  fork test, is-equal(steps/length, 0)
+    hold
+      back <fail>
+  save s0, get(steps, 0)
+  fork test, is-equal(s0/head, <find>)
+    hold
+      back check-find-tactic(hs, claim, s0, scope, ctx, assumptions, local-rules, order-facts)
+  fork test, is-equal(s0/head, <back>)
+    hold
+      sift s0/expr
+        case some
+          link pe
+          sift elaborate-prop-goal(ts, claim, scope, ctx)
+            case some
+              link gterm
+              save gval, evaluate(st, ctx/env, gterm)
+              sift expr(ts, pe, scope, ctx, some-value(gval))
+                case some
+                  link pterm
+                  fork test, kernel-check-ok(st, ctx, pterm, gval)
+                    hold
+                      back <ok>
+                  back <fail>
+                case none
+                  back <fail>
+            case none
+              back <fail>
+        case none
+          back <fail>
+  back <fail>
+
+task run-eq-tactics
+  take hs, like hold-state
+  take goal-left, like expression
+  take goal-right, like expression
+  take steps, like list, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take base-local, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save sides, elaborate-goal-sides(ts, goal-left, goal-right, scope, ctx)
+  save lt, type-zero()
+  save rt, type-zero()
+  sift sides/left
+    case some
+      link found-l
+      save lt, found-l
+    case none
+      back <fail>
+  sift sides/right
+    case some
+      link found-r
+      save rt, found-r
+    case none
+      back <fail>
+  save lv, evaluate(st, ctx/env, lt)
+  save rv, evaluate(st, ctx/env, rt)
+  back run-eq-vals(hs, goal-left, goal-right, lv, rv, steps, scope, ctx, assumptions, base-local, order-facts)
+
+task run-eq-vals
+  take hs, like hold-state
+  take goal-left, like expression
+  take goal-right, like expression
+  take start-left, like kernel-value
+  take start-right, like kernel-value
+  take steps, like list, like proof
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take assumptions, like list, like expression-pair
+  take base-local, like hash, like text, like lemma-rule
+  take order-facts, like list, like expression
+  like text
+  mark private
+
+  save ts, hs/is/ts
+  save st, ts/st
+  save ls, hs/is/ls
+  save cur-left, start-left
+  save cur-right, start-right
+  save cur-assumptions, copy-pairs(assumptions)
+  save cur-orders, copy-exprs(order-facts)
+  save lrules, seed-local-rules(hs, assumptions, scope, ctx, base-local)
+  fork test, is-equal(steps/length, 0)
+    hold
+      fork test, are-convertible(st, ctx/level, cur-left, cur-right)
+        hold
+          back <ok>
+      back <fail>
+  save closed, false
+  walk steps
+    take step
+    fork test, closed
+      hold
+        halt
+    save h, step/head
+    fork test, is-equal(h, <back>)
+      hold
+        sift step/expr
+          case some
+            link pe
+            save lq, quote(st, ctx/level, cur-left)
+            save rq, quote(st, ctx/level, cur-right)
+            save fuel, st/unfold-fuel
+            save metas, meta-mark(st)
+            save checked-id, false
+            fork
+              mark unsafe
+              save lty, infer(st, ctx, lq)/type
+              save id-ty, evaluate(st, ctx/env, make-id-term(quote(st, ctx/level, lty), lq, rq))
+              sift expr(ts, pe, scope, ctx, some-value(id-ty))
+                case some
+                  link pt
+                  check(st, ctx, pt, id-ty)
+                  save checked-id, true
+                case none
+                  save checked-id, false
+            halt take
+              take problem
+              save st/unfold-fuel, fuel
+              meta-undo(st, metas)
+              save checked-id, false
+            fork test, checked-id
+              hold
+                save closed, true
+                turn next
+            # also accept direct reference or application of a proven lemma `back my-lemma(args...)`
+            save ref-name, <>
+            save ref-args, make list
+            sift pe
+              case variable
+                link vn
+                save ref-name, vn
+              case call
+                link rc
+                link ra
+                sift rc
+                  case variable
+                    link vn
+                    save ref-name, vn
+                    save ref-args, ra
+                  miss
+                    save nothing, 0
+              miss
+                save nothing, 0
+            fork test, filled(ref-name)
+              hold
+                save found-rule, make none
+                fork test, lrules/has(ref-name)
+                  hold
+                    save fr, lrules/get(ref-name)
+                    save found-rule, make(some, fr)
+                  miss
+                    fork test, ls/rules/has(ref-name)
+                      hold
+                        save fr, ls/rules/get(ref-name)
+                        save found-rule, make(some, fr)
+                sift found-rule
+                  case some
+                    link rule
+                    save elab-args, make list
+                    save args-ok, true
+                    walk ref-args
+                      take ra-one
+                      sift expr(ts, ra-one, scope, ctx, no-value())
+                        case some
+                          link rat
+                          push(elab-args, rat)
+                        case none
+                          save args-ok, false
+                    fork test, args-ok
+                      hold
+                        sift rewrite-by-lemma-rule(st, ctx/level, ctx/env, rule, elab-args, false, cur-left)
+                          case some
+                            link nl
+                            fork test, are-convertible(st, ctx/level, evaluate(st, ctx/env, nl), cur-right)
+                              hold
+                                save closed, true
+                                turn next
+                          case none
+                            save nothing, 0
+                        fork test, and(is-equal(elab-args/length, 0), instance-of(st, ctx/level, cur-left, cur-right, rule))
+                          hold
+                            save closed, true
+                            turn next
+                  case none
+                    save nothing, 0
+            back <fail>
+          case none
+            back <fail>
+    fork test, is-equal(h, <have>)
+      hold
+        save hname, step/arg
+        sift step/expr
+          case some
+            link hclaim
+            save hv, verify-claim(hs, hclaim, step/children, scope, ctx, cur-assumptions, lrules, cur-orders)
+            fork test, is-unequal(hv, <ok>)
+              hold
+                back hv
+            sift hclaim
+              case binary
+                link hop
+                link hl
+                link hr
+                sift hop
+                  case equal
+                    save hp
+                      make expression-pair
+                        bind left, hl
+                        bind right, hr
+                        bind name, hname
+                    push(cur-assumptions, hp)
+                    save hsides, elaborate-goal-sides(ts, hl, hr, scope, ctx)
+                    sift hsides/left
+                      case some
+                        link hlt
+                        sift hsides/right
+                          case some
+                            link hrt
+                            save hlr
+                              make lemma-rule
+                                bind binder-count, 0
+                                bind lhs, quote(st, ctx/level, evaluate(st, ctx/env, hlt))
+                                bind rhs, quote(st, ctx/level, evaluate(st, ctx/env, hrt))
+                            fork test, filled(hname)
+                              hold
+                                lrules/set(hname, hlr)
+                          case none
+                            save nothing, 0
+                      case none
+                        save nothing, 0
+                  miss
+                    fork test, is-order-goal(hclaim)
+                      hold
+                        push(cur-orders, hclaim)
+              miss
+                save nothing, 0
+            turn next
+          case none
+            back <fail>
+    fork test, or(is-equal(h, <cite>), is-equal(h, <turn>))
+      hold
+        save reverse, is-equal(h, <turn>)
+        save lname, step/arg
+        save arg-exprs, step/args
+        save in-target, step/target
+        fork test, and(reverse, and(is-equal(filled(lname), false), is-above(step/children/length, 0)))
+          hold
+            save c0, get(step/children, 0)
+            fork test, is-equal(c0/head, <cite>)
+              hold
+                save lname, c0/arg
+                save arg-exprs, c0/args
+                save in-target, c0/target
+        fork test, is-equal(filled(lname), false)
+          hold
+            back <bad>
+        save has-rule, false
+        save rule
+          make lemma-rule
+            bind binder-count, 0
+            bind lhs, type-zero()
+            bind rhs, type-zero()
+        fork test, lrules/has(lname)
+          hold
+            save has-rule, true
+            save rule, lrules/get(lname)
+          miss
+            fork test, ls/rules/has(lname)
+              hold
+                save has-rule, true
+                save rule, ls/rules/get(lname)
+        fork test, not(has-rule)
+          hold
+            fork test, ls/theorems/has(lname)
+              hold
+                back <open>
+            back <bad>
+        save elab-args, make list
+        walk arg-exprs
+          take ae
+          sift expr(ts, ae, scope, ctx, no-value())
+            case some
+              link aterm
+              push(elab-args, aterm)
+            case none
+              back <fail>
+        # `cite lemma in <hyp>`: rewrite the named hypothesis in `lrules`
+        fork test, filled(in-target)
+          hold
+            fork test, not(lrules/has(in-target))
+              hold
+                back <bad>
+            save hyp-rule, lrules/get(in-target)
+            save hlv, evaluate(st, ctx/env, hyp-rule/lhs)
+            save hrv, evaluate(st, ctx/env, hyp-rule/rhs)
+            sift rewrite-by-lemma-rule(st, ctx/level, ctx/env, rule, elab-args, reverse, hlv)
+              case some
+                link new-hl
+                save updated
+                  make lemma-rule
+                    bind binder-count, 0
+                    bind lhs, new-hl
+                    bind rhs, hyp-rule/rhs
+                lrules/set(in-target, updated)
+                turn next
+              case none
+                sift rewrite-by-lemma-rule(st, ctx/level, ctx/env, rule, elab-args, reverse, hrv)
+                  case some
+                    link new-hr
+                    save updated
+                      make lemma-rule
+                        bind binder-count, 0
+                        bind lhs, hyp-rule/lhs
+                        bind rhs, new-hr
+                    lrules/set(in-target, updated)
+                    turn next
+                  case none
+                    back <fail>
+        # direct instance match when no explicit args were given
+        fork test, is-equal(elab-args/length, 0)
+          hold
+            fork test, and(not(reverse), instance-of(st, ctx/level, cur-left, cur-right, rule))
+              hold
+                save closed, true
+                turn next
+            fork test, and(reverse, instance-of(st, ctx/level, cur-right, cur-left, rule))
+              hold
+                save closed, true
+                turn next
+        # rewrite left side, else right side, modulo conversion
+        sift rewrite-by-lemma-rule(st, ctx/level, ctx/env, rule, elab-args, reverse, cur-left)
+          case some
+            link new-l
+            save cur-left, evaluate(st, ctx/env, new-l)
+          case none
+            sift rewrite-by-lemma-rule(st, ctx/level, ctx/env, rule, elab-args, reverse, cur-right)
+              case some
+                link new-r
+                save cur-right, evaluate(st, ctx/env, new-r)
+              case none
+                back <fail>
+        fork test, are-convertible(st, ctx/level, cur-left, cur-right)
+          hold
+            save closed, true
+        turn next
+    fork test, is-equal(h, <calm>)
+      hold
+        fork test, and(filled(step/arg), and(is-unequal(step/arg, <hold>), is-unequal(step/arg, <miss>)))
+          hold
+            back <fail>
+        fork test, are-convertible(st, ctx/level, cur-left, cur-right)
+          hold
+            save closed, true
+            turn next
+        back <fail>
+    fork test, is-equal(h, <melt>)
+      hold
+        fork test, are-convertible(st, ctx/level, cur-left, cur-right)
+          hold
+            save closed, true
+            turn next
+        fork test, try-ext-rule(hs, goal-left, goal-right, step/arg, scope, ctx, cur-assumptions, lrules)
+          hold
+            save closed, true
+            turn next
+        fork test, try-record-ext(hs, cur-left, cur-right, scope, ctx, cur-assumptions)
+          hold
+            save closed, true
+            turn next
+        save simp-list, make list
+        walk ls/simp-rules/keys()
+          take sname
+          fork test, ls/rules/has(sname)
+            hold
+              save sr, ls/rules/get(sname)
+              save rr
+                make rewrite-rule
+                  bind binder-count, sr/binder-count
+                  bind lhs, sr/lhs
+                  bind rhs, sr/rhs
+                  bind holes, make hash
+              push(simp-list, rr)
+        walk lrules/keys()
+          take lname
+          save lr, lrules/get(lname)
+          save rr
+            make rewrite-rule
+              bind binder-count, lr/binder-count
+              bind lhs, lr/lhs
+              bind rhs, lr/rhs
+              bind holes, make hash
+          push(simp-list, rr)
+        fork test, is-above(simp-list/length, 0)
+          hold
+            save ql, quote(st, ctx/level, cur-left)
+            save qr, quote(st, ctx/level, cur-right)
+            save nl, rewrite-with-lemmas(ql, simp-list, 64)
+            save nr, rewrite-with-lemmas(qr, simp-list, 64)
+            save nlv, evaluate(st, ctx/env, nl)
+            save nrv, evaluate(st, ctx/env, nr)
+            fork test, are-convertible(st, ctx/level, nlv, nrv)
+              hold
+                save closed, true
+                turn next
+            fork test, or(is-unequal(show-term(nl), show-term(ql)), is-unequal(show-term(nr), show-term(qr)))
+              hold
+                save cur-left, nlv
+                save cur-right, nrv
+                turn next
+        back <fail>
+    fork test, is-equal(h, <seek>)
+      hold
+        save ql, quote(st, ctx/level, cur-left)
+        save qr, quote(st, ctx/level, cur-right)
+        fork test, seek-with(hs, ql, qr, ctx, lrules)
+          hold
+            save closed, true
+            turn next
+        back <fail>
+    fork test, is-equal(h, <link>)
+      hold
+        fork test, is-equal(step/children/length, 0)
+          hold
+            back <fail>
+        fork test, is-equal(get(step/children, 0)/head, <base>)
+          hold
+            save cv, check-eq-calc(hs, cur-left, cur-right, step/children, scope, ctx, cur-assumptions, lrules, cur-orders)
+            fork test, is-equal(cv, <ok>)
+              hold
+                save closed, true
+                turn next
+            back cv
+        # legacy `link / cite a / cite b`: run child steps sequentially
+        save lv, run-eq-vals(hs, goal-left, goal-right, cur-left, cur-right, step/children, scope, ctx, cur-assumptions, lrules, cur-orders)
+        fork test, is-equal(lv, <ok>)
+          hold
+            save closed, true
+            turn next
+        back lv
+    fork test, or(is-equal(h, <sift>), and(is-equal(h, <fold>), has-case-children(step)))
+      hold
+        save sv, check-branch-split(hs, goal-left, goal-right, step, scope, ctx, cur-assumptions, lrules, cur-orders, is-equal(h, <fold>))
+        fork test, is-equal(sv, <ok>)
+          hold
+            save closed, true
+            turn next
+        back sv
+    fork test, is-equal(steps/length, 1)
+      hold
+        back <open>
+    back <fail>
+  fork test, or(closed, are-convertible(st, ctx/level, cur-left, cur-right))
+    hold
+      back <ok>
+  back <fail>
 
 # check one `hold` proof obligation by the KERNEL
 task check-hold
@@ -978,6 +3162,57 @@ task check-hold
           save head, head
     miss
       save head, head
+  # non-equality goals with explicit Phase 2B proofs (`back`, `find`, order `link`, `cite <mono>`, `have`)
+  save all-steps, proof-of(statement)
+  save goal-is-eq, false
+  sift goal
+    case binary
+      link gop
+      sift gop
+        case equal
+          save goal-is-eq, true
+        miss
+          save goal-is-eq, false
+    miss
+      save goal-is-eq, false
+  fork test, and(not(goal-is-eq), is-above(all-steps/length, 0))
+    hold
+      save s0, get(all-steps, 0)
+      save h0, s0/head
+      save handle-general, or(is-equal(h0, <back>), or(is-equal(h0, <find>), is-equal(h0, <have>)))
+      fork test, and(not(handle-general), is-order-goal(goal))
+        hold
+          fork test, or(and(is-equal(h0, <link>), and(is-above(s0/children/length, 0), is-equal(get(s0/children, 0)/head, <base>))), or(and(is-equal(h0, <cite>), and(filled(s0/arg), is/ls/mono-rules/has(s0/arg))), is-equal(h0, <calm>)))
+            hold
+              save handle-general, true
+      fork test, handle-general
+        hold
+          save order-facts, make list
+          sift rule-guards(hs/within)
+            case some
+              link g-list
+              walk g-list
+                take g-one
+                fork test, is-order-goal(g-one)
+                  hold
+                    push(order-facts, g-one)
+            case none
+              save nothing, 0
+          save empty-local, make hash
+          save gverdict, verify-claim(hs, goal, all-steps, scope, ctx, assumptions, empty-local, order-facts)
+          fork test, is-equal(gverdict, <ok>)
+            hold
+              discharge(hs, statement)
+              register-lemma-attrs(is/ls, hold-name(statement))
+              back
+          fork test, is-equal(gverdict, <bad>)
+            hold
+              refuse(hs, statement, <this proof cites a lemma that does not exist>, <>)
+              back
+          fork test, is-equal(gverdict, <fail>)
+            hold
+              refuse(hs, statement, <this proof does not establish the goal>, <>)
+              back
   sift goal
     case binary
       link op
@@ -1022,6 +3257,40 @@ task check-hold
         miss
           save op, op
       save has-proof, is-above(proof-of(statement)/length, 0)
+      # Phase 2B rich equality tactics: multi-step blocks, `back`, `have`, `cite(args)`/`turn cite`/`in hyp`, `link` calc chains, wired `case` branches under `fold`/`sift`, `melt` with `ext`/`simp`
+      sift op
+        case equal
+          fork test, is-rich-eq-proof(is/ls, all-steps)
+            hold
+              save order-facts, make list
+              sift rule-guards(hs/within)
+                case some
+                  link g-list
+                  walk g-list
+                    take g-one
+                    fork test, is-order-goal(g-one)
+                      hold
+                        push(order-facts, g-one)
+                case none
+                  save nothing, 0
+              save empty-local, make hash
+              save rverdict, run-eq-tactics(hs, left, right, all-steps, scope, ctx, assumptions, empty-local, order-facts)
+              fork test, is-equal(rverdict, <ok>)
+                hold
+                  discharge(hs, statement)
+                  record-lemma-rule(ts, is/ls, hold-name(statement), goal, scope, ctx, is-above(assumptions/length, 0))
+                  register-lemma-attrs(is/ls, hold-name(statement))
+                  back
+              fork test, is-equal(rverdict, <bad>)
+                hold
+                  refuse(hs, statement, <this proof cites a lemma that does not exist>, <>)
+                  back
+              fork test, is-equal(rverdict, <fail>)
+                hold
+                  refuse(hs, statement, <this proof does not establish the equality>, <>)
+                  back
+        miss
+          save nothing, 0
       # `seek`: rewriting by every proven lemma
       fork test, is-equal(head, <seek>)
         hold
@@ -1123,11 +3392,13 @@ task check-hold
               fork test, non-negative-difference(order-left, order-right)
                 hold
                   discharge(hs, statement)
+                  register-lemma-attrs(is/ls, hold-name(statement))
                   back
             case at-most
               fork test, non-negative-difference(order-right, order-left)
                 hold
                   discharge(hs, statement)
+                  register-lemma-attrs(is/ls, hold-name(statement))
                   back
             miss
               save op, op

@@ -27,6 +27,7 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find index-of
   find substring
   find last-index-of
 
@@ -54,6 +55,7 @@ load ./judging
   find evaluate
   find quote
   find whnf
+  find force
   find infer
   find check
   find fresh-meta
@@ -84,6 +86,7 @@ load ./elaborating-data
 
 load ./elaborating-rewrite
   find substitute-vars
+  find free-var-indices
 
 load ./elaborating-cases
   find attempt-term
@@ -1092,6 +1095,19 @@ task call-term
           back some-term(out)
       fork test, is-equal(data/function-type/has(callee-name), false)
         hold
+          # a type former applied to arguments inside a type-returning task (`call accessible / read m`)
+          fork test, data/named-types/has(callee-name)
+            hold
+              save out, constant(callee-name)
+              walk args
+                take argument
+                sift expr(ts, argument, scope, ctx, no-value())
+                  case some
+                    link term
+                    save out, apply-term(out, term)
+                  case none
+                    back no-term()
+              back some-term(out)
           back no-term()
       # a generic call gets a fresh metavariable per type parameter, before anything else
       save type-arguments, make list
@@ -1249,12 +1265,19 @@ task record-term
 
   save st, ts/st
   save data, ts/data
-  fork test, data/variant-to-enum/has(name)
+  save raw-name, name
+  save qualified-owner, <>
+  save slash-at, index-of(raw-name, </>)
+  fork test, is-above(slash-at, 0)
     hold
-      save owners, data/variant-to-enum/get(name)
+      save qualified-owner, substring(raw-name, 0, slash-at)
+      save raw-name, substring(raw-name, add(slash-at, 1), raw-name/length)
+  fork test, data/variant-to-enum/has(raw-name)
+    hold
+      save owners, data/variant-to-enum/get(raw-name)
       # the owner the surface checker already resolved, when the construction's type names one
-      save typed-name, <>
-      save typed, false
+      save typed-name, qualified-owner
+      save typed, is-unequal(qualified-owner, <>)
       sift node
         case record
           link type
@@ -1267,11 +1290,11 @@ task record-term
                   save typed-name, written-name
                   save typed, true
                 miss
-                  save typed, false
+                  save nothing, 0
             case none
-              save typed, false
+              save nothing, 0
         miss
-          save typed, false
+          save nothing, 0
       save settled, <>
       fork test, and(typed, has-text(owners, typed-name))
         hold
@@ -1279,9 +1302,9 @@ task record-term
       # a construction the checker typed as a form declaring the case but which the kernel did not encode
       fork test, and(and(is-equal(settled, <>), typed), is-equal(has-text(owners, typed-name), false))
         hold
-          fork test, data/declared-owners/has(name)
+          fork test, data/declared-owners/has(raw-name)
             hold
-              save declaring, data/declared-owners/get(name)
+              save declaring, data/declared-owners/get(raw-name)
               fork test, declaring/has(typed-name)
                 hold
                   back no-term()
@@ -1323,7 +1346,7 @@ task record-term
       fork test, is-equal(enum-name, <>)
         hold
           back no-term()
-      save declared, variant-fields(data, ctor-key(enum-name, name))
+      save declared, variant-fields(data, ctor-key(enum-name, raw-name))
       # a construction leaving a declared field out is a function of the rest, which is not the case: decline
       walk declared
         take d
@@ -1410,7 +1433,7 @@ task record-term
                 back no-term()
           case none
             back no-term()
-      save out, constant(ctor-key(enum-name, name))
+      save out, constant(ctor-key(enum-name, raw-name))
       walk witnesses
         take t
         save out, apply-term(out, t)
@@ -3216,6 +3239,17 @@ task match-term
     hold
       save discrim-pos, headed-pos
       save subject-index-head, headed-head
+  # CONVOY-FREE DEPENDENT SIFT: when outer locals depend on the scrutinee or its value indices (or the return
+  # type depends on a plain scrutinee), generalize them into the motive's Pi-telescope, elaborate each branch
+  # against its kernel-refined field + convoy + expected types, and re-apply the outer locals to the eliminator.
+  fork test, and(not(has-join), and(not(use-inversion), not(refine-at-head)))
+    hold
+      sift try-convoy-match(ts, enum-name, subject, subject-type-args, index-count, order, cases, scope, ctx, result-value, target-is-prop, joined, join)
+        case some
+          link convoy-term
+          back some-term(convoy-term)
+        case none
+          save nothing, 0
   save branches, make list
   walk order
     take variant
@@ -3493,3 +3527,303 @@ task indexed-match
       back some-term(apply-term(out, subject))
     case none
       back no-term()
+
+# ---- Phase 2D: convoy-free dependent `sift` ----
+
+form convoy-local
+  link name, like text
+  link level, like number
+
+task term-mentions-level
+  take term, like kernel-term
+  take depth, like number
+  take target-levels, like hash, like number, like boolean
+  like boolean
+  mark private
+
+  save free, make hash
+  free-var-indices(term, 0, free)
+  walk free/keys()
+    take idx
+    save lv, subtract(subtract(depth, idx), 1)
+    fork test, target-levels/has(lv)
+      hold
+        back true
+  back false
+
+task convoy-subst-map
+  take depth, like number
+  take ctx-level, like number
+  take index-count, like number
+  take index-args, like list, like kernel-term
+  take subject-level, like number
+  take convoys, like list, like convoy-local
+  take bound-count, like number
+  like hash, like number, like number
+  mark private
+
+  save sub, make hash
+  save t, 0
+  walk test
+    hook test, is-below(t, index-count)
+    hook hold
+      fork test, is-below(t, index-args/length)
+        hold
+          sift get(index-args, t)
+            case var
+              link ix
+              save lv, subtract(subtract(ctx-level, ix), 1)
+              sub/set(subtract(subtract(depth, lv), 1), add(subtract(index-count, t), bound-count))
+            miss
+              save nothing, 0
+      save t, add(t, 1)
+  fork test, is-minimum(subject-level, 0)
+    hold
+      sub/set(subtract(subtract(depth, subject-level), 1), bound-count)
+  save r, 0
+  walk test
+    hook test, is-below(r, bound-count)
+    hook hold
+      save cr, get(convoys, r)
+      sub/set(subtract(subtract(depth, cr/level), 1), subtract(subtract(bound-count, 1), r))
+      save r, add(r, 1)
+  back sub
+
+task try-convoy-match
+  take ts, like term-state
+  take enum-name, like text
+  take subject, like kernel-term
+  take subject-type-args, like list, like kernel-term
+  take index-count, like number
+  take order, like list, like text
+  take cases, like list, like match-case
+  take scope, like hash, like text, like number
+  take ctx, like context
+  take result-value, like kernel-value
+  take target-is-prop, like boolean
+  take joined, like hash, like text, like boolean
+  take join, like maybe, like join-point
+  like maybe, like kernel-term
+  mark private
+
+  save st, ts/st
+  save data, ts/data
+  save witness-count, subtract(subject-type-args/length, index-count)
+  fork test, is-below(witness-count, 0)
+    hold
+      back no-term()
+  save type-witnesses, make list
+  save index-arguments, make list
+  walk subject-type-args
+    take a
+    take i
+    fork test, is-below(i, witness-count)
+      hold
+        push(type-witnesses, a)
+      miss
+        push(index-arguments, a)
+  # collect every level refined by this match: variable indices plus the scrutinee variable itself
+  save refined-levels, make hash
+  save subject-level, -1
+  sift subject
+    case var
+      link sidx
+      save subject-level, subtract(subtract(ctx/level, sidx), 1)
+      refined-levels/set(subject-level, true)
+    miss
+      save nothing, 0
+  walk index-arguments
+    take ia
+    sift ia
+      case var
+        link ix
+        save lv, subtract(subtract(ctx/level, ix), 1)
+        refined-levels/set(lv, true)
+      miss
+        save nothing, 0
+  fork test, is-equal(refined-levels/keys()/length, 0)
+    hold
+      back no-term()
+  # find outer locals whose types depend on any refined level (sorted by ascending level so dependencies stay ordered)
+  save convoys, make list
+  walk scope/keys()
+    take lname
+    save lv, scope/get(lname)
+    fork test, and(is-minimum(lv, 0), and(not(refined-levels/has(lv)), not(joined/has(lname))))
+      hold
+        save tidx, subtract(subtract(ctx/level, lv), 1)
+        fork test, and(is-minimum(tidx, 0), is-below(tidx, ctx/types/length))
+          hold
+            save lt, quote(st, ctx/level, get(ctx/types, tidx))
+            fork test, term-mentions-level(lt, ctx/level, refined-levels)
+              hold
+                save cl
+                  make convoy-local
+                    bind name, lname
+                    bind level, lv
+                push(convoys, cl)
+  # insertion-sort convoys by ascending binder level
+  save si, 1
+  walk test
+    hook test, is-below(si, convoys/length)
+    hook hold
+      save cur, get(convoys, si)
+      save sj, subtract(si, 1)
+      walk test
+        hook test, and(is-minimum(sj, 0), is-above(get(convoys, sj)/level, cur/level))
+        hook hold
+          save convoys/{add(sj, 1)}, get(convoys, sj)
+          save sj, subtract(sj, 1)
+      save convoys/{add(sj, 1)}, cur
+      save si, add(si, 1)
+  save res-mentions, term-mentions-level(quote(st, ctx/level, result-value), ctx/level, refined-levels)
+  # only engage convoy elaboration when there is an outer dependent local (or plain dependent return type)
+  fork test, and(is-equal(convoys/length, 0), or(is-above(index-count, 0), not(res-mentions)))
+    hold
+      back no-term()
+  # select the eliminator
+  save elim-name, <match__{enum-name}>
+  fork test, is-equal(index-count, 0)
+    hold
+      fork test, not(ctx/globals/has(<matchType__{enum-name}>))
+        hold
+          back no-term()
+      save elim-name, <matchType__{enum-name}>
+    miss
+      fork test, and(target-is-prop, ctx/globals/has(<matchProp__{enum-name}>))
+        hold
+          save elim-name, <matchProp__{enum-name}>
+  fork test, not(ctx/globals/has(elim-name))
+    hold
+      back no-term()
+  # build the convoy Pi-motive: `\i0.. \s. (c0 : T0) -> ... -> (cm-1 : Tm-1) -> R`
+  save m, convoys/length
+  save motive-binders, add(index-count, 1)
+  save motive-depth, add(ctx/level, motive-binders)
+  save domains, make list
+  save j, 0
+  walk test
+    hook test, is-below(j, m)
+    hook hold
+      save cj, get(convoys, j)
+      save dj, add(motive-depth, j)
+      save tidx, subtract(subtract(ctx/level, cj/level), 1)
+      save raw-dom, quote(st, dj, get(ctx/types, tidx))
+      save sub-j, convoy-subst-map(dj, ctx/level, index-count, index-arguments, subject-level, convoys, j)
+      push(domains, substitute-vars(raw-dom, sub-j, 0))
+      save j, add(j, 1)
+  save dm, add(motive-depth, m)
+  save raw-res, quote(st, dm, result-value)
+  save sub-m, convoy-subst-map(dm, ctx/level, index-count, index-arguments, subject-level, convoys, m)
+  save motive-body, substitute-vars(raw-res, sub-m, 0)
+  save dj-idx, subtract(m, 1)
+  walk test
+    hook test, is-minimum(dj-idx, 0)
+    hook hold
+      save motive-body, arrow(get(domains, dj-idx), motive-body)
+      save dj-idx, subtract(dj-idx, 1)
+  save motive, lambdas(motive-binders, motive-body)
+  # peel the exact kernel branch types from `elim-name`'s type applied to witnesses and `motive`
+  save elim-ty, whnf(st, ctx/globals/get(elim-name))
+  walk type-witnesses
+    take w
+    sift elim-ty
+      case pi
+        link codomain
+        save elim-ty, whnf(st, close-over(st, codomain, evaluate(st, ctx/env, w)))
+      miss
+        back no-term()
+  sift elim-ty
+    case pi
+      link codomain
+      save elim-ty, whnf(st, close-over(st, codomain, evaluate(st, ctx/env, motive)))
+    miss
+      back no-term()
+  save branches, make list
+  walk order
+    take variant
+    save branch-ty, elim-ty
+    sift elim-ty
+      case pi
+        link domain
+        link codomain
+        save branch-ty, whnf(st, domain)
+        save elim-ty, whnf(st, close-over(st, codomain, neutral-var(ctx/level)))
+      miss
+        back no-term()
+    save field-infos, variant-fields(data, ctor-key(enum-name, variant))
+    sift find-arm(cases, variant)
+      case some
+        link arm
+        save branch-scope, scope
+        save branch-ctx, ctx
+        # bind variant fields at their kernel-refined types peeled from `branch-ty`
+        walk field-infos
+          take field
+          take field-index
+          save local-name, arm-name(arm, field-index, field)
+          fork test, joined/has(local-name)
+            hold
+              back no-term()
+          sift branch-ty
+            case pi
+              link mult
+              link fdom
+              link fcod
+              save branch-scope, scope-with(branch-scope, local-name, branch-ctx/level)
+              save branch-ctx, bind-in(st, branch-ctx, mult, fdom, local-name)
+              save branch-ty, whnf(st, close-over(st, fcod, get(branch-ctx/env, 0)))
+            miss
+              back no-term()
+        # bind convoy locals at their kernel-refined types peeled from `branch-ty` (shadowing outer locals)
+        walk convoys
+          take cj
+          sift branch-ty
+            case pi
+              link mult
+              link cdom
+              link ccod
+              save branch-scope, scope-with(branch-scope, cj/name, branch-ctx/level)
+              save branch-ctx, bind-in(st, branch-ctx, mult, cdom, cj/name)
+              save branch-ty, whnf(st, close-over(st, ccod, get(branch-ctx/env, 0)))
+            miss
+              back no-term()
+        # elaborate branch body against the kernel-refined expected type `branch-ty`
+        sift body-in(ts, arm/body, branch-scope, branch-ctx, branch-ty, join)
+          case some
+            link inner
+            save term, inner
+            save ci, subtract(m, 1)
+            walk test
+              hook test, is-minimum(ci, 0)
+              hook hold
+                save term, named-lam(term, get(convoys, ci)/name)
+                save ci, subtract(ci, 1)
+            save w, subtract(field-infos/length, 1)
+            walk test
+              hook test, is-minimum(w, 0)
+              hook hold
+                save term, named-lam(term, arm-name(arm, w, get(field-infos, w)))
+                save w, subtract(w, 1)
+            push(branches, term)
+          case none
+            back no-term()
+      case none
+        back no-term()
+  # assemble `elim-name witnesses... motive branches... [index-args...] subject outer-convoys...`
+  save out, constant(elim-name)
+  walk type-witnesses
+    take w
+    save out, apply-term(out, w)
+  save out, apply-term(out, motive)
+  walk branches
+    take b
+    save out, apply-term(out, b)
+  walk index-arguments
+    take ia
+    save out, apply-term(out, ia)
+  save out, apply-term(out, subject)
+  walk convoys
+    take cj
+    save out, apply-term(out, variable(subtract(subtract(ctx/level, cj/level), 1)))
+  back some-term(out)

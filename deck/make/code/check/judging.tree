@@ -51,6 +51,12 @@ form struct-eta-info
   link param-count, like number
   link projections, like list, like text
 
+# reverse lookup for struct projection beta-reduction and guarded cofix unfolding
+form struct-proj-info
+  link struct-name, like text
+  link param-count, like number
+  link field-index, like number
+
 form judge-state
   mark shared
   link meta-type, like hash, like number, like kernel-value
@@ -65,6 +71,8 @@ form judge-state
   link prop-types, like hash, like text, like boolean
   link structs, like hash, like text, like struct-eta-info
   link struct-ctors, like hash, like text, like text
+  link struct-projs, like hash, like text, like struct-proj-info
+  link cofix, like hash, like text, like boolean
 
 task new-state
   like judge-state
@@ -83,6 +91,8 @@ task new-state
       bind prop-types, make hash
       bind structs, make hash
       bind struct-ctors, make hash
+      bind struct-projs, make hash
+      bind cofix, make hash
 
 task define-constant
   take st, like judge-state
@@ -90,6 +100,15 @@ task define-constant
   take val, like kernel-value
 
   st/definition/set(name, val)
+
+# register a guarded corecursive definition: never unfolded blindly by `whnf`, unfolded 1 step only when forced by an eliminator
+task define-cofix
+  take st, like judge-state
+  take name, like text
+  take val, like kernel-value
+
+  st/definition/set(name, val)
+  st/cofix/set(name, true)
 
 task register-truncation
   take st, like judge-state
@@ -127,6 +146,15 @@ task register-struct-eta
       bind projections, projections
   st/structs/set(name, info)
   st/struct-ctors/set(ctor, name)
+  walk projections
+    take proj-name
+    take fi
+    save pinfo
+      make struct-proj-info
+        bind struct-name, name
+        bind param-count, param-count
+        bind field-index, fi
+    st/struct-projs/set(proj-name, pinfo)
 
 task is-prop-const
   take st, like judge-state
@@ -161,6 +189,10 @@ task reset-definitions
   save st/circle, false
   save st/prop-consts, make hash
   save st/prop-types, make hash
+  save st/structs, make hash
+  save st/struct-ctors, make hash
+  save st/struct-projs, make hash
+  save st/cofix, make hash
 
 task reset-metas
   take st, like judge-state
@@ -1204,7 +1236,7 @@ task whnf
       sift rigid-name(current)
         case some
           link name
-          fork test, is-equal(st/definition/has(name), false)
+          fork test, or(is-equal(st/definition/has(name), false), st/cofix/has(name))
             hold
               back current
           fork test, is-maximum(fuel, 0)
@@ -1862,6 +1894,13 @@ task apply-value
           back lifted
         case none
           save nothing, 0
+      # struct projection beta-reduction with 1-step guarded cofix unfolding
+      sift reduce-struct-proj(st, name, spine, x)
+        case some
+          link projected
+          back projected
+        case none
+          save nothing, 0
       # the list eliminator's, on a list built by its two constructors
       sift reduce-array(st, name, spine, x)
         case some
@@ -1881,6 +1920,63 @@ task apply-value
         case none
           halt <kernel-fault:applied a non-function>
   halt <kernel-fault:applied a non-function>
+
+# unfold a guarded cofix constant by exactly ONE step when forced by an eliminator
+task unfold-cofix-once
+  take st, like judge-state
+  take val, like kernel-value
+  like kernel-value
+  mark private
+
+  save forced, force(st, val)
+  sift forced
+    case rigid
+      link name
+      link spine
+      fork test, and(st/cofix/has(name), st/definition/has(name))
+        hold
+          back force(st, unfold-rigid(st, name, spine))
+      back whnf(st, forced)
+    miss
+      back forced
+
+# struct projection beta-reduction: `S__field p.. (make__S p.. f0..fk-1) --> f_i`, unfolding a guarded cofix 1 step
+task reduce-struct-proj
+  take st, like judge-state
+  take name, like text
+  take sp, like list, like kernel-elim
+  take x, like kernel-value
+  like maybe, like kernel-value
+  mark private
+
+  fork test, is-equal(st/struct-projs/has(name), false)
+    hold
+      back make none
+  save pinfo, st/struct-projs/get(name)
+  fork test, is-unequal(sp/length, pinfo/param-count)
+    hold
+      back make none
+  fork test, is-equal(st/structs/has(pinfo/struct-name), false)
+    hold
+      back make none
+  save sinfo, st/structs/get(pinfo/struct-name)
+  save target, unfold-cofix-once(st, x)
+  sift target
+    case rigid
+      link ctor-name
+      link ctor-sp
+      fork test, and(is-equal(ctor-name, sinfo/ctor), is-equal(ctor-sp/length, add(sinfo/param-count, sinfo/projections/length)))
+        hold
+          save at, add(sinfo/param-count, pinfo/field-index)
+          sift get(ctor-sp, at)
+            case app
+              link field-val
+              back make(some, field-val)
+            miss
+              back make none
+      back make none
+    miss
+      back make none
 
 # the circle's rules: `circleRec A b l circleBase --> b` and `circleApLoop A b l --> l`, none when the application is no
 # complete redex
@@ -2217,7 +2313,7 @@ task is-defined-rigid
   sift val
     case rigid
       link name
-      back st/definition/has(name)
+      back and(st/definition/has(name), not(st/cofix/has(name)))
     miss
       back false
 
@@ -2267,7 +2363,7 @@ task head-normal
       sift rigid-name(current)
         case some
           link name
-          fork test, or(is-equal(st/definition/has(name), false), opaque(name))
+          fork test, or(or(is-equal(st/definition/has(name), false), st/cofix/has(name)), opaque(name))
             hold
               back current
           fork test, is-maximum(fuel, 0)
