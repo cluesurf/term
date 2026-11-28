@@ -48,9 +48,11 @@ async function main(): Promise<void> {
   head x, like a
   head y, like a
   case refl
-    head c, like a
-    head / read c
-    head / read c
+    link c, like a
+    head
+      read c
+    head
+      read c
 
 form pair
   head a
@@ -61,15 +63,26 @@ form pair
 rule poly-pair-eta
   head a
   head b
-  take p, like pair(a, b)
-  like equal(pair(a, b), p, make pair(p/left, p/right))
+  take p
+    like pair
+      like a
+      like b
+  like equal
+    like pair
+      like a
+      like b
+    head
+      read p
+    head
+      make pair
+        bind left, read p/left
+        bind right, read p/right
 
 task poly-pair-eta
-  head a
-  head b
-  take p, like pair(a, b)
-  like equal(pair(a, b), p, make pair(p/left, p/right))
-  back make refl(p)
+  take p
+  send back
+    make equal/refl
+      bind c, read p
 `)
     ok('definitional structure eta in judging.tree proves polymorphic pair eta by refl', etaClaim.ok, etaClaim.diagnostics.join(' | '))
 
@@ -83,9 +96,11 @@ form equal
   head x, like a
   head y, like a
   case refl
-    head c, like a
-    head / read c
-    head / read c
+    link c, like a
+    head
+      read c
+    head
+      read c
 
 form bpair
   link left, like bit
@@ -93,12 +108,19 @@ form bpair
 
 rule bad-eta
   take p, like bpair
-  like equal(bpair, p, make bpair(p/right, p/left))
+  like equal bpair
+    head
+      read p
+    head
+      make bpair
+        bind left, read p/right
+        bind right, read p/left
 
 task bad-eta
-  take p, like bpair
-  like equal(bpair, p, make bpair(p/right, p/left))
-  back make refl(p)
+  take p
+  send back
+    make equal/refl
+      bind c, read p
 `)
     ok('definitional structure eta refuses swapped fields', !etaBad.ok)
 
@@ -613,10 +635,9 @@ task run
 
     // ---- 7b. Direct unit check of tabled instance-search priority ordering & outParam solving ----
     const searchMod = await import('@term/make/code/check/instance-search')
+    const { parse } = await import('@term/make/code/parser/tree')
     const { mill } = await import('@term/make/code/compile/mill')
-    const prioMilled = mill({
-      file: 'prio.tree',
-      text: `mask show-it
+    const prioText = `mask show-it
   head m
   head out-t
     mark out
@@ -635,8 +656,9 @@ suit box
     bind priority, 250
   wear show-it
     like number
-`,
-    })
+`
+    const prioParsed = parse({ file: 'prio.tree', text: prioText })
+    const prioMilled = mill(prioParsed.tree, 'prio.tree')
     ok('priority + outParam program mills cleanly', prioMilled.ok)
     if (prioMilled.ok) {
       const table = searchMod.buildSearchTable(prioMilled.program)
@@ -645,8 +667,8 @@ suit box
         {
           mask: 'show-it',
           args: [
-            { form: 'named', name: 'box', args: [] },
-            { form: 'variable', id: 99 },
+            { kind: 'named', name: 'box', args: [] },
+            { kind: 'variable', id: 99 },
           ],
         },
         [],
@@ -655,7 +677,7 @@ suit box
         sol.form === 'some' &&
           sol.value.form === 'apply-dict' &&
           sol.value.priority === 250 &&
-          sol.value.solvedArgs[1]?.form === 'number',
+          sol.value.solvedArgs[1]?.kind === 'number',
         JSON.stringify(sol),
       )
     }

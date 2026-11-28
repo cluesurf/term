@@ -117,13 +117,13 @@ load ./checker-switches
 load ./substitution
   find holds-loose-clash
 
-load ./inferring-state
-  find infer-state
-
 load ./instance-search
   find instance-goal
   find local-bound
   find resolve-instance
+
+load ./inferring-state
+  find infer-state
   find hole
   find arrangement
   find task-signature
@@ -371,9 +371,53 @@ task check-statement
       link held-name
       link held-proof
       link held-span
+      # a `hold` may state a boolean claim OR a propositional `form` application (e.g. `is-even(x)`, `exists(nat, p)`)
+      save is-prop-call, false
+      sift held-expr
+        case call
+          link prop-callee
+          link prop-args
+          sift prop-callee
+            case variable
+              link prop-name
+              fork test, or(st/records/has(prop-name), st/enums/has(prop-name))
+                hold
+                  save is-prop-call, true
+                  walk prop-args
+                    take pa
+                    save pa-is-type, false
+                    sift pa
+                      case variable
+                        link pan
+                        fork test, or(st/records/has(pan), st/enums/has(pan))
+                          hold
+                            save pa-is-type, true
+                      miss
+                        save nothing, 0
+                    fork test, not(pa-is-type)
+                      hold
+                        infer-expression(st, pa, env)
+            miss
+              save nothing, 0
+        miss
+          save nothing, 0
+      fork test, is-prop-call
+        hold
+          back node
       save held-found, infer-expression(st, held-expr, env)
       save node/expr, held-found/node
-      expect(st, held-found/type, boolean-type(), held-span, <hold condition>)
+      save accept-prop, false
+      sift held-found/type
+        case named
+          link htn
+          fork test, or(st/records/has(htn), st/enums/has(htn))
+            hold
+              save accept-prop, true
+        miss
+          save nothing, 0
+      fork test, not(accept-prop)
+        hold
+          expect(st, held-found/type, boolean-type(), held-span, <hold condition>)
       back node
     case throw
       link thrown-value
@@ -2628,6 +2672,81 @@ task is-unit-expression
 # A `save` or `host`. The annotation is a milled type and is seeded like any other before it is compared, before the
 # initializer is inferred, so a list literal declared a list of a width is built at it. An annotation types the binding
 # (its initializer checked against it, an ambient one's unit placeholder not); a bare `save x` is declared now and typed
+# ---- Phase 2D: kernel-explicit coercions (`mask cast`, `mask call`) ----
+
+task coerce-type-name
+  take t, like type
+  like text
+  mark private
+
+  sift t
+    case named
+      link name
+      back name
+    case number
+      back <number>
+    case string
+      back <text>
+    case boolean
+      back <boolean>
+    miss
+      back <>
+
+# if an explicit `mask cast` instance maps `actual` to `expected`, wrap `expr-node` in `<from>_cast(expr-node)`
+task try-coerce-cast
+  take st, like infer-state
+  take expr-node, like expression
+  take actual-type, like type
+  take expected-type, like type
+  take where, like span
+  like maybe, like expression
+  mark private
+
+  save actual, unfold-held(st, resolve-held(st, actual-type))
+  save expected, unfold-held(st, resolve-held(st, expected-type))
+  save from-name, coerce-type-name(actual)
+  save to-name, coerce-type-name(expected)
+  fork test, or(or(is-equal(from-name, <>), is-equal(to-name, <>)), is-equal(from-name, to-name))
+    hold
+      back make none
+  fork test, not(st/instances/has(<cast:{from-name}>))
+    hold
+      back make none
+  fork test, not(st/method-table/has(from-name))
+    hold
+      back make none
+  save from-methods, st/method-table/get(from-name)
+  fork test, not(from-methods/has(<cast>))
+    hold
+      back make none
+  save mangled, from-methods/get(<cast>)
+  fork test, not(st/functions/has(mangled))
+    hold
+      back make none
+  save sig, instantiate(st/functions/get(mangled), st/sub)
+  fork test, is-unequal(sig/params/length, 1)
+    hold
+      back make none
+  save sig-res, unfold-held(st, resolve-held(st, sig/result))
+  fork test, is-unequal(coerce-type-name(sig-res), to-name)
+    hold
+      back make none
+  unify-at(st, actual, get(sig/params, 0), where)
+  unify-at(st, expected, sig-res, where)
+  save cast-callee
+    make expression/variable
+      bind name, mangled
+      bind span, where
+  save cast-args, make list
+  push(cast-args, expr-node)
+  save wrapped
+    make expression/call
+      bind callee, cast-callee
+      bind args, cast-args
+      bind span, where
+      bind type, make(some, expected)
+  back make(some, wrapped)
+
 # by its first assignment; anything else takes its initializer's type, generalized when it is an immutable value
 task check-let
   take st, like infer-state
@@ -2661,7 +2780,12 @@ task check-let
           link declared
           fork test, not(is-unit-expression(init-node))
             hold
-              expect(st, init-type, declared, let-span, <binding>)
+              sift try-coerce-cast(st, init-node, init-type, declared, let-span)
+                case some
+                  link coerced
+                  save node/init, coerced
+                case none
+                  expect(st, init-type, declared, let-span, <binding>)
           save env/{let-name}, plain-scheme(st, declared)
           back node
         case none
@@ -2739,8 +2863,13 @@ task check-return
           link returned
           save wanted-result, make(some, result)
           save returned-found, infer-wanted(st, returned, wanted-result, env)
-          save node/value, make(some, returned-found/node)
-          expect(st, returned-found/type, result, returned-span, <return value>)
+          sift try-coerce-cast(st, returned-found/node, returned-found/type, result, returned-span)
+            case some
+              link coerced
+              save node/value, make(some, coerced)
+            case none
+              save node/value, make(some, returned-found/node)
+              expect(st, returned-found/type, result, returned-span, <return value>)
         case none
           save held-result, resolve-held(st, result)
           sift held-result
@@ -6436,7 +6565,13 @@ task infer-call
                 save raw-why, raw-entry-refusal(st, get(args, at), get(signature/params, at), name)
                 fork test, is-equal(raw-why, <>)
                   hold
-                    expect(st, arg-type, get(signature/params, at), expression-span(get(args, at)), <argument>)
+                    sift try-coerce-cast(st, get(args, at), arg-type, get(signature/params, at), expression-span(get(args, at)))
+                      case some
+                        link coerced
+                        save args/{at}, coerced
+                        save current, with-arguments(current, args)
+                      case none
+                        expect(st, arg-type, get(signature/params, at), expression-span(get(args, at)), <argument>)
                   miss
                     say(st, make(type-mismatch), expression-span(get(args, at)), raw-why)
             save at, add(at, 1)
@@ -6444,14 +6579,14 @@ task infer-call
       save locals, make list
       walk st/current-bounds
         take enclosing-bound
-        save enc-var, resolve-held(st, enclosing-bound/variable)
+        save enc-var, resolve-deep(st, enclosing-bound/variable)
         sift enc-var
           case variable
             link enc-id
             save enc-args, make list
             walk enclosing-bound/args
               take ea
-              push(enc-args, resolve-held(st, ea))
+              push(enc-args, resolve-deep(st, ea))
             save loc
               make local-bound
                 bind var-id, enc-id
@@ -6464,12 +6599,12 @@ task infer-call
             save nothing, 0
       walk signature/bounds
         take bound
-        save concrete, resolve-held(st, bound/variable)
+        save concrete, resolve-deep(st, bound/variable)
         save goal-args, make list
         push(goal-args, concrete)
         walk bound/args
           take ba
-          push(goal-args, resolve-held(st, ba))
+          push(goal-args, resolve-deep(st, ba))
         save goal
           make instance-goal
             bind mask, bound/mask
@@ -6480,25 +6615,25 @@ task infer-call
             sift resolve-instance(st/search-table, goal, locals)
               case some
                 link sol
-                save solved-args, make list
+                save out-args, make list
                 sift sol
                   case local-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                   case project-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                   case apply-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                 # propagate `out` / `semi-out` solved type arguments back into the call site's bound args
                 save bi, 0
                 walk bound/args
                   take ba
                   save si, add(bi, 1)
-                  fork test, is-below(si, solved-args/length)
+                  fork test, is-below(si, out-args/length)
                     hold
-                      unify(st, ba, get(solved-args, si))
+                      unify-at(st, ba, get(out-args, si), call-span)
                   save bi, add(bi, 1)
               case none
                 say(st, make(no-instance), call-span, <no "{bound/mask}" instance for "{concrete-name}">)
@@ -6506,24 +6641,24 @@ task infer-call
             sift resolve-instance(st/search-table, goal, locals)
               case some
                 link sol
-                save solved-args, make list
+                save out-args, make list
                 sift sol
                   case local-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                   case project-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                   case apply-dict
-                    link sa
-                    save solved-args, sa
+                    link solved-args
+                    save out-args, solved-args
                 save bi, 0
                 walk bound/args
                   take ba
                   save si, add(bi, 1)
-                  fork test, is-below(si, solved-args/length)
+                  fork test, is-below(si, out-args/length)
                     hold
-                      unify(st, ba, get(solved-args, si))
+                      unify-at(st, ba, get(out-args, si), call-span)
                   save bi, add(bi, 1)
               case none
                 say(st, make(no-instance), call-span, <the type variable here is not known to implement "{bound/mask}"; add a "need {bound/mask}" bound>)
@@ -6616,9 +6751,78 @@ task infer-call
     case variable
       back infer-masked(st, current, env, arg-types, native-result)
     miss
+      # `mask call` (CoeFun): calling a non-function value whose form wears `mask call` rewrites to explicit `<form>_apply(f, args...)`
+      save fn-form, coerce-type-name(callee-type)
+      fork test, and(is-unequal(fn-form, <>), and(st/instances/has(<call:{fn-form}>), st/method-table/has(fn-form)))
+        hold
+          save fn-methods, st/method-table/get(fn-form)
+          fork test, fn-methods/has(<apply>)
+            hold
+              save apply-mangled, fn-methods/get(<apply>)
+              fork test, st/functions/has(apply-mangled)
+                hold
+                  save apply-sig, instantiate(st/functions/get(apply-mangled), st/sub)
+                  fork test, is-equal(add(arg-types/length, 1), apply-sig/params/length)
+                    hold
+                      expect(st, callee-type, get(apply-sig/params, 0), expression-span(callee-found/node), <receiver>)
+                      save ai, 0
+                      walk arg-types
+                        take aty
+                        expect(st, aty, get(apply-sig/params, add(ai, 1)), expression-span(get(args, ai)), <argument>)
+                        save ai, add(ai, 1)
+                      save apply-callee
+                        make expression/variable
+                          bind name, apply-mangled
+                          bind span, expression-span(callee-found/node)
+                      save apply-args, make list
+                      push(apply-args, callee-found/node)
+                      walk args
+                        take a
+                        push(apply-args, a)
+                      save rewritten, with-callee(current, apply-callee)
+                      save rewritten, with-arguments(rewritten, apply-args)
+                      back inferred-of(apply-sig/result, with-type(rewritten, apply-sig/result))
       say(st, make(type-mismatch), expression-span(callee-found/node), <this value is not callable (it has type {show-type(callee-type)})>)
       save found-type, unknown-type()
       back inferred-of(found-type, with-type(current, found-type))
+
+# recursively zonk every type variable inside `ty` so conditional `suit` matching sees concrete nested args like `pair(box, pair(box, box))`
+task resolve-deep
+  take st, like infer-state
+  take ty, like type
+  like type
+  mark private
+
+  save cur, resolve-held(st, ty)
+  sift cur
+    case named
+      link name
+      link args
+      fork test, is-equal(args/length, 0)
+        hold
+          back cur
+      save new-args, make list
+      walk args
+        take a
+        push(new-args, resolve-deep(st, a))
+      back
+        make type/named
+          bind name, name
+          bind args, new-args
+    case array
+      link element
+      back
+        make type/array
+          bind element, resolve-deep(st, element)
+    case map
+      link key
+      link value
+      back
+        make type/map
+          bind key, resolve-deep(st, key)
+          bind value, resolve-deep(st, value)
+    miss
+      back cur
 
 # A MASK'S TASK called on a type that needs the mask: typed by the signature the mask declares, its arguments after
 # `self` held to their declared types, `like self` the type of the first argument. Gradual otherwise, unless a native

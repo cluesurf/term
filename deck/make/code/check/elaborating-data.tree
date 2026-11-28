@@ -30,6 +30,8 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find index-of
+  find substring
 
 load ../compile/node
   find statement
@@ -500,6 +502,11 @@ form alias-state
   link aliases, like hash, like text, like type-alias
   link open, like hash, like text, like boolean
   link callable, like hash, like text, like list, like text
+  link record-fields, like hash, like text, like list, like text
+  link type-former-arity, like hash, like text, like number
+  link type-former-indices, like hash, like text, like list, like kernel-term
+  link value-types, like hash, like text, like kernel-term
+  link value-type-depths, like hash, like text, like number
 
 task new-alias-state
   take aliases, like hash, like text, like type-alias
@@ -510,21 +517,164 @@ task new-alias-state
       bind aliases, aliases
       bind open, make hash
       bind callable, make hash
+      bind record-fields, make hash
+      bind type-former-arity, make hash
+      bind type-former-indices, make hash
+      bind value-types, make hash
+      bind value-type-depths, make hash
 
-# a value index (a variable an enclosing telescope binds, a literal, a construction, a call of a function value in
-# scope, a call of a task `callable` names) as a kernel term at binder `depth`, none for anything else. `value-scope`
-# maps a name to its binder level.
-# A CALLED TASK is its constant applied to the arguments. The kernel unfolds the constant only when it checked the
-# task's body as one pure, terminating term (check/elaborating-main.tree `check-task`, `define-constant`); any other
-# task stays an opaque constant, so a claim about it can be proven only of every function of its type, never by an
-# unchecked body. A task with generics is not callable here: its constant takes its type arguments first
-task index-term-at
+task shift-index-term
+  take term, like kernel-term
+  take delta, like number
+  take cutoff, like number
+  like kernel-term
+  mark private
+
+  fork test, is-equal(delta, 0)
+    hold
+      back term
+  sift term
+    case var
+      link idx
+      fork test, is-minimum(idx, cutoff)
+        hold
+          back variable(add(idx, delta))
+      back term
+    case app
+      link fun
+      link arg
+      back apply-term(shift-index-term(fun, delta, cutoff), shift-index-term(arg, delta, cutoff))
+    case lam
+      link body
+      back lam-term(shift-index-term(body, delta, add(cutoff, 1)))
+    case pi
+      link mult
+      link domain
+      link codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, shift-index-term(domain, delta, cutoff)
+          bind codomain, shift-index-term(codomain, delta, add(cutoff, 1))
+    miss
+      back term
+
+task head-const-of
+  take term, like kernel-term
+  like text
+  mark private
+
+  save cur, term
+  walk test
+    hook test, true
+    hook hold
+      sift cur
+        case app
+          link fun
+          save cur, fun
+        case const
+          link cname
+          back cname
+        miss
+          back <>
+  back <>
+
+task spine-args-of-term
+  take term, like kernel-term
+  like list, like kernel-term
+  mark private
+
+  save rev, make list
+  save cur, term
+  walk test
+    hook test, true
+    hook hold
+      sift cur
+        case app
+          link fun
+          link arg
+          push(rev, arg)
+          save cur, fun
+        miss
+          halt
+  save out, make list
+  save i, subtract(rev/length, 1)
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      push(out, get(rev, i))
+      save i, subtract(i, 1)
+  back out
+
+task instantiate-index-type
+  take term, like kernel-term
+  take depth, like number
+  take param-count, like number
+  take index-pos, like number
+  take type-args, like list, like kernel-term
+  like kernel-term
+  mark private
+
+  sift term
+    case var
+      link idx
+      save base, subtract(idx, depth)
+      fork test, is-minimum(base, 0)
+        hold
+          save level, subtract(subtract(add(param-count, index-pos), base), 1)
+          fork test, and(is-minimum(level, 0), is-below(level, type-args/length))
+            hold
+              back shift-index-term(get(type-args, level), depth, 0)
+      back term
+    case app
+      link fun
+      link arg
+      back apply-term(instantiate-index-type(fun, depth, param-count, index-pos, type-args), instantiate-index-type(arg, depth, param-count, index-pos, type-args))
+    case lam
+      link body
+      back lam-term(instantiate-index-type(body, add(depth, 1), param-count, index-pos, type-args))
+    case pi
+      link mult
+      link domain
+      link codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, instantiate-index-type(domain, depth, param-count, index-pos, type-args)
+          bind codomain, instantiate-index-type(codomain, add(depth, 1), param-count, index-pos, type-args)
+    miss
+      back term
+
+task value-type-at-depth
+  take target, like expression
+  take depth, like number
+  take state, like alias-state
+  like maybe, like kernel-term
+  mark private
+
+  sift target
+    case variable
+      link vname
+      fork test, and(state/value-types/has(vname), state/value-type-depths/has(vname))
+        hold
+          save vty, state/value-types/get(vname)
+          save vdep, state/value-type-depths/get(vname)
+          save shifted, shift-index-term(vty, subtract(depth, vdep), 0)
+          back make(some, shifted)
+      back make none
+    miss
+      back make none
+
+task index-term-with
   take node, like expression
   take depth, like number
   take value-scope, like hash, like text, like number
   take owners, like hash, like text, like list, like text
   take callable, like hash, like text, like list, like text
+  take state, like alias-state
+  take expected, like maybe, like kernel-term
   like maybe, like kernel-term
+  mark private
 
   sift node
     case variable
@@ -537,20 +687,114 @@ task index-term-at
     case integer
       save found, constant(number-literal-constant(integer-text(node)))
       back make(some, found)
+    case member
+      link target
+      link field-name
+      sift index-term-with(target, depth, value-scope, owners, callable, state, make none)
+        case some
+          link target-term
+          sift value-type-at-depth(target, depth, state)
+            case some
+              link tty
+              save sp-head, head-const-of(tty)
+              fork test, and(is-unequal(sp-head, <>), state/record-fields/has(sp-head))
+                hold
+                  fork test, names-include(state/record-fields/get(sp-head), field-name)
+                    hold
+                      save proj, constant(<{sp-head}__{field-name}>)
+                      save arity, 0
+                      fork test, state/type-former-arity/has(sp-head)
+                        hold
+                          save arity, state/type-former-arity/get(sp-head)
+                      save sp-args, spine-args-of-term(tty)
+                      fork test, is-minimum(sp-args/length, arity)
+                        hold
+                          walk sp-args
+                            take sa
+                            take si
+                            fork test, is-below(si, arity)
+                              hold
+                                save proj, apply-term(proj, sa)
+                          save applied, apply-term(proj, target-term)
+                          back make(some, applied)
+              back make none
+            case none
+              back make none
+        case none
+          back make none
     case record
       link name
       link fields
       save head, <make__{name}>
-      sift resolve-in(owners, name)
-        case some
-          link resolved
-          save head, resolved
-        case none
-          save head, head
+      save owner-name, name
+      save is-struct, state/record-fields/has(name)
+      save slash-at, index-of(name, </>)
+      fork test, is-above(slash-at, 0)
+        hold
+          save q-owner, substring(name, 0, slash-at)
+          save q-variant, substring(name, add(slash-at, 1), name/length)
+          save head, ctor-key(q-owner, q-variant)
+          save owner-name, q-owner
+          save is-struct, false
+        miss
+          sift resolve-in(owners, name)
+            case some
+              link resolved
+              save head, resolved
+              save owner-name, get(owners/get(name), 0)
+              save is-struct, false
+            case none
+              save head, head
       save term, constant(head)
+      save arity, 0
+      fork test, state/type-former-arity/has(owner-name)
+        hold
+          save arity, state/type-former-arity/get(owner-name)
+      fork test, is-above(arity, 0)
+        hold
+          save got-witnesses, false
+          sift expected
+            case some
+              link exp
+              save exp-head, head-const-of(exp)
+              save exp-args, spine-args-of-term(exp)
+              fork test, and(is-equal(exp-head, owner-name), is-minimum(exp-args/length, arity))
+                hold
+                  walk exp-args
+                    take ea
+                    take ei
+                    fork test, is-below(ei, arity)
+                      hold
+                        save term, apply-term(term, ea)
+                  save got-witnesses, true
+            case none
+              save got-witnesses, false
+          fork test, is-equal(got-witnesses, false)
+            hold
+              back make none
+      fork test, is-struct
+        hold
+          walk state/record-fields/get(name)
+            take fname
+            save matched-field, false
+            walk fields
+              take field
+              fork test, is-equal(field/name, fname)
+                hold
+                  sift index-term-with(field/value, depth, value-scope, owners, callable, state, make none)
+                    case some
+                      link argument
+                      save term, apply-term(term, argument)
+                      save matched-field, true
+                    case none
+                      back make none
+            fork test, is-equal(matched-field, false)
+              hold
+                back make none
+          back make(some, term)
       walk fields
         take field
-        sift index-term-at(field/value, depth, value-scope, owners, callable)
+        sift index-term-with(field/value, depth, value-scope, owners, callable, state, make none)
           case some
             link argument
             save term, apply-term(term, argument)
@@ -606,7 +850,7 @@ task index-term-at
               save call-args, call-args
           walk call-args
             take arg
-            sift index-term-at(arg, depth, value-scope, owners, callable)
+            sift index-term-with(arg, depth, value-scope, owners, callable, state, make none)
               case some
                 link argument
                 save term, apply-term(term, argument)
@@ -617,6 +861,24 @@ task index-term-at
           back make none
     miss
       back make none
+
+# a value index (a variable an enclosing telescope binds, a literal, a construction, a call of a function value in
+# scope, a call of a task `callable` names) as a kernel term at binder `depth`, none for anything else. `value-scope`
+# maps a name to its binder level.
+# A CALLED TASK is its constant applied to the arguments. The kernel unfolds the constant only when it checked the
+# task's body as one pure, terminating term (check/elaborating-main.tree `check-task`, `define-constant`); any other
+# task stays an opaque constant, so a claim about it can be proven only of every function of its type, never by an
+# unchecked body. A task with generics is not callable here: its constant takes its type arguments first
+task index-term-at
+  take node, like expression
+  take depth, like number
+  take value-scope, like hash, like text, like number
+  take owners, like hash, like text, like list, like text
+  take callable, like hash, like text, like list, like text
+  like maybe, like kernel-term
+
+  save empty-st, new-alias-state(make hash)
+  back index-term-with(node, depth, value-scope, owners, callable, empty-st, make none)
 
 task names-include
   take names, like list, like text
@@ -910,7 +1172,7 @@ task kernel-type-at
               save family, variable(subtract(subtract(depth, value-scope/get(name)), 1))
               walk index-args
                 take value-arg
-                sift index-term-at(value-arg, depth, value-scope, owners, state/callable)
+                sift index-term-with(value-arg, depth, value-scope, owners, state/callable, state, make none)
                   case some
                     link arg-term
                     save family, apply-term(family, arg-term)
@@ -922,7 +1184,7 @@ task kernel-type-at
               save found, variable(subtract(subtract(depth, generics/get(name)), 1))
               walk index-args
                 take value-arg
-                sift index-term-at(value-arg, depth, value-scope, owners, state/callable)
+                sift index-term-with(value-arg, depth, value-scope, owners, state/callable, state, make none)
                   case some
                     link arg-term
                     save found, apply-term(found, arg-term)
@@ -945,6 +1207,7 @@ task kernel-type-at
               back make none
           save base, constant(name)
           save is-exists-form, or(is-equal(name, <exists>), starts-with(name, <exists__in>))
+          save elab-type-args, make list
           walk type-args
             take arg
             take ti
@@ -963,7 +1226,9 @@ task kernel-type-at
                         sift kernel-type-at(state, make(some, fn-result), add(depth, 1), generics, known, scope-with(value-scope, fn-names, depth, 1), owners)
                           case some
                             link body-term
-                            save base, apply-term(base, lam-term(body-term))
+                            save lam-pred, lam-term(body-term)
+                            save base, apply-term(base, lam-pred)
+                            push(elab-type-args, lam-pred)
                             save lowered-pred, true
                           case none
                             back make none
@@ -975,11 +1240,28 @@ task kernel-type-at
                   case some
                     link arg-term
                     save base, apply-term(base, arg-term)
+                    push(elab-type-args, arg-term)
                   case none
                     back make none
+          save formal-arity, 0
+          fork test, state/type-former-arity/has(name)
+            hold
+              save formal-arity, state/type-former-arity/get(name)
+          save formal-indices, make list
+          fork test, state/type-former-indices/has(name)
+            hold
+              save formal-indices, state/type-former-indices/get(name)
+          save type-args-count, elab-type-args/length
           walk index-args
             take value-arg
-            sift index-term-at(value-arg, depth, value-scope, owners, state/callable)
+            take vi
+            save expected-ix, make none
+            save ix-pos, subtract(vi, subtract(formal-arity, type-args-count))
+            fork test, and(is-minimum(ix-pos, 0), is-below(ix-pos, formal-indices/length))
+              hold
+                save inst-ix, instantiate-index-type(get(formal-indices, ix-pos), 0, formal-arity, ix-pos, elab-type-args)
+                save expected-ix, make(some, inst-ix)
+            sift index-term-with(value-arg, depth, value-scope, owners, state/callable, state, expected-ix)
               case some
                 link arg-term
                 save base, apply-term(base, arg-term)
@@ -1007,6 +1289,7 @@ task kernel-type-at
                   case some
                     link arg-term
                     save base, apply-term(base, arg-term)
+                    push(elab-type-args, arg-term)
                   case none
                     back make none
           back make(some, base)
@@ -2564,6 +2847,7 @@ task encode-mask
           push(param-kinds, type-zero())
       save m, param-names/length
       save data-generics, make hash
+      save empty-scope, make hash
       walk param-names
         take p
         take i
@@ -2583,10 +2867,10 @@ task encode-mask
               make type/named
                 bind name, parent/mask
                 bind args, parent/args
-            sift kernel-type-at(state, some-type(p-ty), add(m, fi), data-generics, data/named-types, make hash, data/variant-to-enum)
+            sift kernel-type-at(state, some-type(p-ty), add(m, fi), data-generics, data/named-types, empty-scope, data/variant-to-enum)
               case some
                 link found
-                sift kernel-type-at(state, some-type(p-ty), add(m, 1), data-generics, data/named-types, make hash, data/variant-to-enum)
+                sift kernel-type-at(state, some-type(p-ty), add(m, 1), data-generics, data/named-types, empty-scope, data/variant-to-enum)
                   case some
                     link found-p
                     push(field-names, <parent__{parent/mask}>)
@@ -2601,10 +2885,10 @@ task encode-mask
       # 2. explicit `link` data fields
       walk fields
         take field
-        sift kernel-type-at(state, some-type(field/type), add(m, fi), data-generics, data/named-types, make hash, data/variant-to-enum)
+        sift kernel-type-at(state, some-type(field/type), add(m, fi), data-generics, data/named-types, empty-scope, data/variant-to-enum)
           case some
             link found
-            sift kernel-type-at(state, some-type(field/type), add(m, 1), data-generics, data/named-types, make hash, data/variant-to-enum)
+            sift kernel-type-at(state, some-type(field/type), add(m, 1), data-generics, data/named-types, empty-scope, data/variant-to-enum)
               case some
                 link found-p
                 push(field-names, field/name)
@@ -2628,13 +2912,13 @@ task encode-mask
           sift mp/type
             case some
               link pt
-              sift kernel-type-at(state, some-type(pt), add(m, fi), data-generics, data/named-types, make hash, data/variant-to-enum)
+              sift kernel-type-at(state, some-type(pt), add(m, fi), data-generics, data/named-types, empty-scope, data/variant-to-enum)
                 case some
                   link found-p
                   push(ptys, found-p)
                 case none
                   save mt-ok, false
-              sift kernel-type-at(state, some-type(pt), add(m, 1), data-generics, data/named-types, make hash, data/variant-to-enum)
+              sift kernel-type-at(state, some-type(pt), add(m, 1), data-generics, data/named-types, empty-scope, data/variant-to-enum)
                 case some
                   link found-pp
                   push(pptys, found-pp)
@@ -2649,8 +2933,8 @@ task encode-mask
         sift mt-sig/result
           case some
             link rt
-            save rty, kernel-type-at(state, some-type(rt), add(m, fi), data-generics, data/named-types, make hash, data/variant-to-enum)
-            save prty, kernel-type-at(state, some-type(rt), add(m, 1), data-generics, data/named-types, make hash, data/variant-to-enum)
+            save rty, kernel-type-at(state, some-type(rt), add(m, fi), data-generics, data/named-types, empty-scope, data/variant-to-enum)
+            save prty, kernel-type-at(state, some-type(rt), add(m, 1), data-generics, data/named-types, empty-scope, data/variant-to-enum)
           case none
             save mt-ok, false
         sift rty
@@ -2880,7 +3164,8 @@ task encode-functions
               push(declared-params, p)
           case none
             save declared-result, declared-result
-        save result-type, kernel-type-at(state, faithful(declared-result, result, same-value-args), arity, generic-levels, data/named-types, value-param-scope(params, type-generic-count, params/length), data/variant-to-enum)
+        save state/value-types, make hash
+        save state/value-type-depths, make hash
         save param-types, make list
         save unread, -1
         walk params
@@ -2890,14 +3175,20 @@ task encode-functions
           fork test, is-below(i, declared-params/length)
             hold
               save declared-type, get(declared-params, i)/type
-          sift kernel-type-at(state, faithful(declared-type, p/type, same-value-args), add(type-generic-count, i), generic-levels, data/named-types, value-param-scope(params, type-generic-count, i), data/variant-to-enum)
+          save p-depth, add(type-generic-count, i)
+          sift kernel-type-at(state, faithful(declared-type, p/type, same-value-args), p-depth, generic-levels, data/named-types, value-param-scope(params, type-generic-count, i), data/variant-to-enum)
             case some
               link found
               push(param-types, found)
+              state/value-types/set(p/name, found)
+              state/value-type-depths/set(p/name, p-depth)
             case none
               fork test, is-below(unread, 0)
                 hold
                   save unread, i
+        save result-type, kernel-type-at(state, faithful(declared-result, result, same-value-args), arity, generic-levels, data/named-types, value-param-scope(params, type-generic-count, params/length), data/variant-to-enum)
+        save state/value-types, make hash
+        save state/value-type-depths, make hash
         save readable, true
         sift result-type
           case none
@@ -3108,5 +3399,8 @@ task elaboration-data-of
     take entry
     push(assembled, entry)
   save data/signature, assembled
+  save state/record-fields, data/record-fields
+  save state/type-former-arity, data/type-former-arity
+  save state/type-former-indices, data/type-former-indices
   encode-functions(data, state, program, same-value-args)
   back data
