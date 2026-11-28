@@ -1322,6 +1322,196 @@ for (const pair of VIEW_PAIRS) {
   )
 }
 
+// ---- chained calls: f(a)(b), f(a)(), f(a)(b)(c) (lean-0046) ----
+
+const CHAIN_PAIRS: Pair[] = [
+  {
+    name: 'lean-0046: chained call f(a)(b)',
+    lean: `
+task add-curried
+  take x, like number
+  like task
+    take y, like number
+    like number
+  send back
+    task
+      take y, like number
+      like number
+      send back, add(x, y)
+
+task go
+  like number
+  send back, add-curried(2)(3)
+`,
+    long: `
+task add-curried
+  take x, like number
+  like task
+    take y, like number
+    like number
+  send back
+    task
+      take y, like number
+      like number
+      send back
+        call add
+          read x
+          read y
+
+task go
+  like number
+  save f
+    call add-curried
+      code 2
+  send back
+    call f
+      code 3
+`,
+  },
+  {
+    name: 'lean-0046: empty chained call f(a)()',
+    lean: `
+task thunk
+  take x, like number
+  like task
+    like number
+  send back
+    task
+      like number
+      send back, read x
+
+task go
+  like number
+  send back, thunk(7)()
+`,
+    long: `
+task thunk
+  take x, like number
+  like task
+    like number
+  send back
+    task
+      like number
+      send back, read x
+
+task go
+  like number
+  save f
+    call thunk
+      code 7
+  send back
+    call f
+`,
+  },
+  {
+    name: 'lean-0046: triple chained call f(a)(b)(c)',
+    lean: `
+task tri
+  take a, like number
+  like task
+    take b, like number
+    like task
+      take c, like number
+      like number
+  send back
+    task
+      take b, like number
+      like task
+        take c, like number
+        like number
+      send back
+        task
+          take c, like number
+          like number
+          send back, add(a, add(b, c))
+
+task go
+  like number
+  send back, tri(1)(2)(3)
+`,
+    long: `
+task tri
+  take a, like number
+  like task
+    take b, like number
+    like task
+      take c, like number
+      like number
+  send back
+    task
+      take b, like number
+      like task
+        take c, like number
+        like number
+      send back
+        task
+          take c, like number
+          like number
+          send back
+            call add
+              read a
+              call add
+                read b
+                read c
+
+task go
+  like number
+  save f
+    call tri
+      code 1
+  save g
+    call f
+      code 2
+  send back
+    call g
+      code 3
+`,
+  },
+]
+
+for (const pair of CHAIN_PAIRS) {
+  const leanOut = emit(pair.lean, true)
+  const longOut = emit(pair.long, false)
+  ok(
+    pair.name,
+    !leanOut.startsWith('DIAGNOSTICS') && !longOut.startsWith('DIAGNOSTICS'),
+    leanOut.startsWith('DIAGNOSTICS') ? leanOut : longOut,
+  )
+}
+
+// lean-0046 exact reproducer: chained call as first operand before a comma inside a rule
+{
+  const source = `
+form relation
+  like task
+    take x, like integer
+    take y, like integer
+    like integer
+
+task converse
+  take r, like relation
+  like relation
+  back
+    task
+      take x, like integer
+      take y, like integer
+      like integer
+      back r(y, x)
+
+rule converse-twice
+  seat r, like relation
+  seat x, like integer
+  seat y, like integer
+  show hold, is-equal converse(converse(r))(x, y), r(x, y)
+`
+  const out = emit(source, true)
+  ok(
+    'lean-0046: converse(converse(r))(x, y) inside rule compiles and proves',
+    !out.startsWith('DIAGNOSTICS'),
+    out,
+  )
+}
+
 console.log(`\nlean: ${pass} pass, ${fail} fail`)
 
 if (fail > 0) {

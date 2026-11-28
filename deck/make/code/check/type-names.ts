@@ -56,6 +56,9 @@ const GIVEN = new Set([
   'natural',
   'self',
   'type',
+  'hold',
+  'rank',
+  'sort',
   'size',
 ])
 
@@ -113,7 +116,12 @@ export function checkTypeNames(
     if (s.form === 'function') {
       const result = s.declared?.result ?? s.result
 
-      if (result?.kind === 'named' && result.name === 'type') {
+      if (
+        result?.kind === 'named' &&
+        (result.name === 'type' ||
+          result.name === 'hold' ||
+          result.name === 'sort')
+      ) {
         known.add(s.name)
       }
     }

@@ -260,5 +260,107 @@ ok(
   JSON.stringify(codes(restingOnLoop)),
 )
 
+// term-proof-0005: a file loading any name from a unit that holds a filled claim sees that claim as proven, not open
+const PROVEN_UNIT = `form flag
+  case yes
+  case no
+
+task flip
+  take g, like flag
+  like flag
+  sift g
+    case yes
+      send back, make no
+    case no
+      send back, make yes
+
+${EQUAL}
+rule flip-twice
+  take g, like flag
+  like equal flag
+    head
+      flip(flip(g))
+    head
+      read g
+
+task flip-twice
+  take g
+  sift g
+    case yes
+      send back
+        make refl
+          bind c, make yes
+    case no
+      send back
+        make refl
+          bind c, make no
+`
+
+const LOAD_FLAG_ONLY = `load ./model
+  find flag
+
+task id-flag
+  take g, like flag
+  like flag
+  send back, read g
+`
+
+const CALL_PROVEN_CLAIM = `load ./model
+  find flag
+  find flip-twice
+
+task use-claim
+  take g, like flag
+  like equal flag
+    head
+      flip(flip(g))
+    head
+      read g
+  send back, flip-twice(g)
+`
+
+const OPEN_CLAIM_UNIT = `form flag
+  case yes
+  case no
+
+rule magic
+  mark open
+  take g, like flag
+  like flag
+`
+
+const CALL_OPEN_CLAIM = `load ./model
+  find flag
+  find magic
+
+task use-open
+  take g, like flag
+  like flag
+  send back, magic(g)
+`
+
+const loadedFromProven = build(
+  LOAD_FLAG_ONLY,
+  PROVEN_UNIT,
+  new CompileCache(),
+)
+ok(
+  'term-proof-0005: loading a form from a unit with filled claims does not raise open-claim',
+  loadedFromProven.ok,
+  JSON.stringify(codes(loadedFromProven)),
+)
+
+const calledOpen = build(
+  CALL_OPEN_CLAIM,
+  OPEN_CLAIM_UNIT,
+  new CompileCache(),
+)
+ok(
+  'term-proof-0005 control: calling an imported open claim is still refused as open-claim-used',
+  !calledOpen.ok &&
+    calledOpen.diagnostics.some(d => d.name === 'open-claim-used'),
+  JSON.stringify(codes(calledOpen)),
+)
+
 console.log(`\nclaim-across-units: ${pass} pass, ${fail} fail`)
 process.exit(fail > 0 ? 1 : 0)

@@ -63,7 +63,11 @@ export function projectRoleOf(root: string): RoleOf {
 export function projectLeanOf(root: string): (file: string) => boolean {
   const ruleOf = projectRuleOf(root)
 
-  return file => ruleOf(file)?.mark.includes('lean') ?? false
+  return file => {
+    const marks = ruleOf(file)?.mark
+
+    return (marks?.includes('trim') || marks?.includes('lean')) ?? false
+  }
 }
 
 /**
