@@ -54,6 +54,8 @@ form judge-state
   link unfold-fuel, like number
   link truncation, like hash, like text, like number
   link circle, like boolean
+  link prop-consts, like hash, like text, like number
+  link prop-types, like hash, like text, like boolean
 
 task new-state
   like judge-state
@@ -68,6 +70,8 @@ task new-state
       bind unfold-fuel, 0
       bind truncation, make hash
       bind circle, false
+      bind prop-consts, make hash
+      bind prop-types, make hash
 
 task define-constant
   take st, like judge-state
@@ -90,6 +94,33 @@ task is-truncation-constructor
 
   back st/truncation/has(name)
 
+task register-prop-const
+  take st, like judge-state
+  take name, like text
+  take arity, like number
+
+  st/prop-consts/set(name, arity)
+
+task is-prop-const
+  take st, like judge-state
+  take name, like text
+  like boolean
+
+  back st/prop-consts/has(name)
+
+task register-prop-type
+  take st, like judge-state
+  take name, like text
+
+  st/prop-types/set(name, true)
+
+task is-prop-type
+  take st, like judge-state
+  take name, like text
+  like boolean
+
+  back st/prop-types/has(name)
+
 task enable-circle
   take st, like judge-state
 
@@ -101,6 +132,8 @@ task reset-definitions
   save st/definition, make hash
   save st/truncation, make hash
   save st/circle, false
+  save st/prop-consts, make hash
+  save st/prop-types, make hash
 
 task reset-metas
   take st, like judge-state
@@ -213,9 +246,47 @@ task kernel-call
 
 # ---- universe levels ----
 
+# an unresolved impredicative max `imax(domain, codomain) + offset` (`lock` in surface syntax)
+form level-pair
+  link domain, like level
+  link codomain, like level
+  link offset, like number
+
 form level
   link constant, like number
   link vars, like hash, like text, like number
+  link imaxes
+    like list, like level-pair
+    need false
+
+task imaxes-of
+  take lev, like level
+  like list, like level-pair
+
+  save out, make list
+  walk lev/imaxes
+    take one
+    push(out, one)
+  back out
+
+task make-level
+  take constant, like number
+  take vars, like hash, like text, like number
+  take imaxes, like list, like level-pair
+  like level
+  mark private
+
+  fork test, is-above(imaxes/length, 0)
+    hold
+      back
+        make level
+          bind constant, constant
+          bind vars, vars
+          bind imaxes, imaxes
+  back
+    make level
+      bind constant, constant
+      bind vars, vars
 
 task lit-level
   take n, like number
@@ -237,19 +308,87 @@ task var-level
       bind constant, 0
       bind vars, vars
 
+task is-zero-level
+  take lev, like level
+  like boolean
+
+  back and(and(is-equal(lev/constant, 0), is-equal(lev/vars/keys()/length, 0)), is-equal(imaxes-of(lev)/length, 0))
+
+task is-positive-level
+  take lev, like level
+  like boolean
+
+  fork test, is-minimum(lev/constant, 1)
+    hold
+      back true
+  walk lev/vars/keys()
+    take key
+    fork test, is-minimum(lev/vars/get(key), 1)
+      hold
+        back true
+  walk imaxes-of(lev)
+    take pair
+    fork test, is-minimum(pair/offset, 1)
+      hold
+        back true
+  back false
+
+# whether every term of `lev` has offset >= 1 (so Sort lev == Type (unshift lev 1))
+task can-unshift-level
+  take lev, like level
+  like boolean
+  mark private
+
+  fork test, is-below(lev/constant, 1)
+    hold
+      back false
+  fork test, is-above(imaxes-of(lev)/length, 0)
+    hold
+      back false
+  walk lev/vars/keys()
+    take key
+    fork test, is-below(lev/vars/get(key), 1)
+      hold
+        back false
+  back true
+
+task unshift-level
+  take lev, like level
+  take by, like number
+  like level
+  mark private
+
+  save vars, make hash
+  walk lev/vars/keys()
+    take key
+    vars/set(key, subtract(lev/vars/get(key), by))
+  back
+    make level
+      bind constant, subtract(lev/constant, by)
+      bind vars, vars
+
 task shift-level
   take lev, like level
   take by, like number
   like level
 
+  fork test, is-equal(by, 0)
+    hold
+      back lev
   save vars, make hash
   walk lev/vars/keys()
     take key
     vars/set(key, add(lev/vars/get(key), by))
-  back
-    make level
-      bind constant, add(lev/constant, by)
-      bind vars, vars
+  save imaxes, make list
+  walk imaxes-of(lev)
+    take pair
+    save shifted
+      make level-pair
+        bind domain, pair/domain
+        bind codomain, pair/codomain
+        bind offset, add(pair/offset, by)
+    push(imaxes, shifted)
+  back make-level(add(lev/constant, by), vars, imaxes)
 
 task succ-level
   take lev, like level
@@ -268,6 +407,23 @@ task larger
       back b
   back a
 
+task add-imax-pair
+  take out, like list, like level-pair
+  take base, like level
+  take pair, like level-pair
+  mark private
+
+  # drop any pair already dominated by the non-imax part: imax(d, c) + off <= max(d, c) + off <= base
+  fork test, leq-level(shift-level(max-level(pair/domain, pair/codomain), pair/offset), base)
+    hold
+      back
+  walk out
+    take existing
+    fork test, and(and(eq-level(existing/domain, pair/domain), eq-level(existing/codomain, pair/codomain)), is-minimum(existing/offset, pair/offset))
+      hold
+        back
+  push(out, pair)
+
 task max-level
   take a, like level
   take b, like level
@@ -284,18 +440,55 @@ task max-level
         vars/set(key, larger(vars/get(key), b/vars/get(key)))
       miss
         vars/set(key, b/vars/get(key))
-  back
+  save base
     make level
       bind constant, larger(a/constant, b/constant)
       bind vars, vars
+  save imaxes, make list
+  walk imaxes-of(a)
+    take pair
+    add-imax-pair(imaxes, base, pair)
+  walk imaxes-of(b)
+    take pair
+    add-imax-pair(imaxes, base, pair)
+  back make-level(base/constant, base/vars, imaxes)
 
-# the bottom universe is impredicative: a level is literally Type 0 (constant 0, no variables)
+# impredicative max (`lock` in surface syntax, Lean's `Level.imax`):
+#   imax(a, 0) = 0; imax(a, b) = max(a, b) when b >= 1; imax(u, u) = u; imax(0, b) = b
+task imax-level
+  take a, like level
+  take b, like level
+  like level
+
+  fork test, is-zero-level(b)
+    hold
+      back lit-level(0)
+  fork test, is-positive-level(b)
+    hold
+      back max-level(a, b)
+  fork test, eq-level(a, b)
+    hold
+      back a
+  fork test, is-zero-level(a)
+    hold
+      back b
+  save pairs, make list
+  save pair
+    make level-pair
+      bind domain, a
+      bind codomain, b
+      bind offset, 0
+  push(pairs, pair)
+  save empty-vars, make hash
+  back make-level(0, empty-vars, pairs)
+
+# the bottom universe is impredicative: a level is literally Type 0 (constant 0, no variables, no imaxes)
 task is-bottom-level
   take lev, like level
   like boolean
   mark private
 
-  back and(is-equal(lev/constant, 0), is-equal(lev/vars/keys()/length, 0))
+  back is-zero-level(lev)
 
 task pi-level
   take domain-level, like level
@@ -325,6 +518,24 @@ task leq-level
     fork test, is-below(b/vars/get(key), a/vars/get(key))
       hold
         back false
+  save b-imaxes, imaxes-of(b)
+  walk imaxes-of(a)
+    take pair
+    save covered, false
+    # imax(d, c) + off <= max(d, c) + off <= b
+    fork test, leq-level(shift-level(max-level(pair/domain, pair/codomain), pair/offset), b)
+      hold
+        save covered, true
+    fork test, is-equal(covered, false)
+      hold
+        walk b-imaxes
+          take bpair
+          fork test, and(and(leq-level(pair/domain, bpair/domain), leq-level(pair/codomain, bpair/codomain)), is-maximum(pair/offset, bpair/offset))
+            hold
+              save covered, true
+    fork test, is-equal(covered, false)
+      hold
+        back false
   back true
 
 task eq-level
@@ -348,6 +559,14 @@ task show-level
         push(atoms, key)
       miss
         push(atoms, <{key}+{offset}>)
+  walk imaxes-of(lev)
+    take pair
+    save inner, <imax({show-level(pair/domain)}, {show-level(pair/codomain)})>
+    fork test, is-equal(pair/offset, 0)
+      hold
+        push(atoms, inner)
+      miss
+        push(atoms, <{inner}+{pair/offset}>)
   fork test, is-equal(atoms/length, 0)
     hold
       back <{lev/constant}>
@@ -396,6 +615,11 @@ task subst-level
         save result, max-level(result, shift-level(replacement, offset))
       miss
         save result, max-level(result, one-var-level(key, offset))
+  walk imaxes-of(lev)
+    take pair
+    save new-dom, subst-level(pair/domain, name, replacement)
+    save new-cod, subst-level(pair/codomain, name, replacement)
+    save result, max-level(result, shift-level(imax-level(new-dom, new-cod), pair/offset))
   back result
 
 # ---- multiplicities: the original's values, `0`, `1` and `'many'` ----
@@ -478,6 +702,9 @@ form kernel-term
   case const
     link name, like text
   case type
+    link level, like level
+  case prop
+  case sort
     link level, like level
   case pi
     link mult, like unknown
@@ -563,6 +790,9 @@ form kernel-value
   mark tag, name v
   case type
     link level, like level
+  case prop
+  case sort
+    link level, like level
   case pi
     link mult, like unknown
     link domain, like kernel-value
@@ -572,6 +802,9 @@ form kernel-value
   case neutral
     link head, like number
     link spine, like list, like kernel-elim
+    link proof
+      like boolean
+      need false
   # a rigid constant from the signature, stuck like a neutral
   case rigid
     link name, like text
@@ -633,6 +866,19 @@ task t-type
 
   back
     make kernel-term/type
+      bind level, lev
+
+task t-prop
+  like kernel-term
+
+  back make kernel-term/prop
+
+task t-sort
+  take lev, like level
+  like kernel-term
+
+  back
+    make kernel-term/sort
       bind level, lev
 
 task t-app
@@ -698,6 +944,17 @@ task neutral-var
       bind head, lv
       bind spine, sp
 
+task neutral-proof-var
+  take lv, like number
+  like kernel-value
+
+  save sp, make list
+  back
+    make kernel-value/neutral
+      bind head, lv
+      bind spine, sp
+      bind proof, true
+
 task v-type
   take lev, like level
   like kernel-value
@@ -705,6 +962,26 @@ task v-type
 
   back
     make kernel-value/type
+      bind level, lev
+
+task v-prop
+  like kernel-value
+
+  back make kernel-value/prop
+
+# canonical Sort u: Sort 0 => Prop, Sort (l+1) => Type l, else Sort u
+task v-sort
+  take lev, like level
+  like kernel-value
+
+  fork test, is-zero-level(lev)
+    hold
+      back v-prop()
+  fork test, can-unshift-level(lev)
+    hold
+      back v-type(unshift-level(lev, 1))
+  back
+    make kernel-value/sort
       bind level, lev
 
 task v-lam
@@ -784,6 +1061,15 @@ task extend-stuck
     case neutral
       link head
       link spine
+      link proof
+      fork test, is-equal(proof, true)
+        hold
+          save made
+            make kernel-value/neutral
+              bind head, head
+              bind spine, with-elim(spine, el)
+              bind proof, true
+          back make(some, made)
       save made
         make kernel-value/neutral
           bind head, head
@@ -1012,6 +1298,11 @@ task rename-value
     case type
       link level
       back t-type(level)
+    case prop
+      back t-prop()
+    case sort
+      link level
+      back t-sort(level)
     case flex
       link id
       link spine
@@ -1220,6 +1511,11 @@ task evaluate
     case type
       link level
       back v-type(level)
+    case prop
+      back v-prop()
+    case sort
+      link level
+      back v-sort(level)
     case pi
       link mult
       link domain
@@ -1532,6 +1828,13 @@ task apply-value
           back circle
         case none
           save nothing, 0
+      # the quotient eliminator's computation rule: `quotLift A r B f h (quotMk A r a) --> f a`
+      sift reduce-quotient(st, name, spine, x)
+        case some
+          link lifted
+          back lifted
+        case none
+          save nothing, 0
       # the list eliminator's, on a list built by its two constructors
       sift reduce-array(st, name, spine, x)
         case some
@@ -1652,6 +1955,45 @@ task reduce-array
     miss
       back make none
 
+# THE QUOTIENT ELIMINATOR's rule (Lean 4 `Quot.lift` computation):
+#   quotLift A r B f h (quotMk A r a)  -->  f a
+# Sound because `quotLift` checks `h : (x y : A) -> r x y -> Id B (f x) (f y)` before typing.
+task reduce-quotient
+  take st, like judge-state
+  take name, like text
+  take sp, like list, like kernel-elim
+  take x, like kernel-value
+  like maybe, like kernel-value
+  mark private
+
+  fork test, or(is-unequal(name, <quotLift>), is-unequal(sp/length, 5))
+    hold
+      back make none
+  save major, whnf(st, x)
+  sift major
+    case rigid
+      link ctor-name
+      link ctor-spine
+      fork test, and(is-equal(ctor-name, <quotMk>), is-equal(ctor-spine/length, 3))
+        hold
+          save fun-elim, get(sp, 3)
+          save elem-elim, get(ctor-spine, 2)
+          sift fun-elim
+            case app
+              link f-val
+              sift elem-elim
+                case app
+                  link a-val
+                  save reduced, apply-value(st, f-val, a-val)
+                  back make(some, reduced)
+                miss
+                  back make none
+            miss
+              back make none
+      back make none
+    miss
+      back make none
+
 task apply-j
   take st, like judge-state
   take given, like kernel-value
@@ -1711,6 +2053,11 @@ task quote
     case type
       link level
       back t-type(level)
+    case prop
+      back t-prop()
+    case sort
+      link level
+      back t-sort(level)
     case flex
       link id
       link spine
@@ -2122,6 +2469,27 @@ task kind-of
 
   back val/v
 
+# whether a value is a proof (an inhabitant of a proposition P : Prop), subject to definitional proof irrelevance
+task is-proof-value
+  take st, like judge-state
+  take val, like kernel-value
+  like boolean
+  mark private
+
+  sift val
+    case neutral
+      link proof
+      back is-equal(proof, true)
+    case rigid
+      link name
+      link spine
+      fork test, and(st/prop-consts/has(name), is-minimum(spine/length, st/prop-consts/get(name)))
+        hold
+          back true
+      back false
+    miss
+      back false
+
 task convert
   take st, like judge-state
   take lv, like number
@@ -2165,6 +2533,17 @@ task convert
     miss
       save nothing, 0
 
+  # DEFINITIONAL PROOF IRRELEVANCE for Prop (`hold`): any two proofs of a proposition convert
+  fork test, and(is-proof-value(st, a), is-proof-value(st, b))
+    hold
+      back true
+
+  fork test, and(is-equal(ka, <prop>), is-equal(kb, <prop>))
+    hold
+      back true
+  fork test, and(is-equal(ka, <sort>), is-equal(kb, <sort>))
+    hold
+      back eq-level(level-of(a), level-of(b))
   fork test, and(is-equal(ka, <type>), is-equal(kb, <type>))
     hold
       back eq-level(level-of(a), level-of(b))
@@ -2255,6 +2634,9 @@ task level-of
 
   sift val
     case type
+      link level
+      back level
+    case sort
       link level
       back level
     miss
@@ -2803,7 +3185,7 @@ task convertible-modulo
       meta-undo(st, metas)
   back answer
 
-# subtyping with universe cumulativity
+# subtyping with universe cumulativity (Prop is strict and NOT cumulative into Type)
 task subtype
   take st, like judge-state
   take lv, like number
@@ -2819,6 +3201,12 @@ task subtype
   fork test, or(is-equal(ka, <flex>), is-equal(kb, <flex>))
     hold
       back convert(st, lv, a, b)
+  fork test, and(is-equal(ka, <prop>), is-equal(kb, <prop>))
+    hold
+      back true
+  fork test, and(is-equal(ka, <sort>), is-equal(kb, <sort>))
+    hold
+      back leq-level(level-of(a), level-of(b))
   fork test, and(is-equal(ka, <type>), is-equal(kb, <type>))
     hold
       back leq-level(level-of(a), level-of(b))
@@ -2878,15 +3266,17 @@ task context-with-signature
       bind names, make list
       bind globals, globals
 
-task bind-context
+task bind-context-var
   take ctx, like context
   take m, like unknown
   take ty, like kernel-value
   take name, like text
+  take bound-var, like kernel-value
   like context
+  mark private
 
   save env, make list
-  push(env, neutral-var(ctx/level))
+  push(env, bound-var)
   walk ctx/env
     take one
     push(env, one)
@@ -2913,6 +3303,78 @@ task bind-context
       bind mults, mults
       bind names, names
       bind globals, ctx/globals
+
+task bind-context
+  take ctx, like context
+  take m, like unknown
+  take ty, like kernel-value
+  take name, like text
+  like context
+
+  back bind-context-var(ctx, m, ty, name, neutral-var(ctx/level))
+
+# whether a type value inhabits Prop (`hold`), safely without modifying metavariables
+task value-is-prop
+  take st, like judge-state
+  take ctx, like context
+  take ty, like kernel-value
+  like boolean
+
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+  fork
+    mark unsafe
+    save forced, whnf(st, ty)
+    sift forced
+      case prop
+        save st/unfold-fuel, fuel
+        meta-undo(st, metas)
+        back false
+      case type
+        save st/unfold-fuel, fuel
+        meta-undo(st, metas)
+        back false
+      case sort
+        save st/unfold-fuel, fuel
+        meta-undo(st, metas)
+        back false
+      case rigid
+        link name
+        fork test, st/prop-types/has(name)
+          hold
+            save st/unfold-fuel, fuel
+            meta-undo(st, metas)
+            back true
+      miss
+        save nothing, 0
+    save got, infer(st, ctx, quote(st, ctx/level, forced))
+    meta-undo(st, metas)
+    save st/unfold-fuel, fuel
+    sift force(st, got/type)
+      case prop
+        back true
+      miss
+        back false
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+# bind a variable in `ctx`, marking its neutral value as a proof whenever `ty : Prop`
+task bind-in
+  take st, like judge-state
+  take ctx, like context
+  take m, like unknown
+  take ty, like kernel-value
+  take name, like text
+  like context
+
+  fork test, value-is-prop(st, ctx, ty)
+    hold
+      back bind-context-var(ctx, m, ty, name, neutral-proof-var(ctx/level))
+  back bind-context-var(ctx, m, ty, name, neutral-var(ctx/level))
 
 task zero-usage
   take n, like number
@@ -3015,13 +3477,18 @@ task infer
     case type
       link level
       back inferred-of(v-type(succ-level(level)), zero-usage(ctx/level))
+    case prop
+      back inferred-of(v-type(lit-level(0)), zero-usage(ctx/level))
+    case sort
+      link level
+      back inferred-of(v-type(level), zero-usage(ctx/level))
     case pi
       link domain
       link codomain
-      save domain-level, infer-universe(st, ctx, domain)
-      save inner, bind-context(ctx, mult-many(), evaluate(st, ctx/env, domain), <>)
-      save codomain-level, infer-universe(st, inner, codomain)
-      back inferred-of(v-type(pi-level(domain-level, codomain-level)), zero-usage(ctx/level))
+      save domain-sort, infer-sort(st, ctx, domain)
+      save inner, bind-in(st, ctx, mult-many(), evaluate(st, ctx/env, domain), <>)
+      save codomain-sort, infer-sort(st, inner, codomain)
+      back inferred-of(pi-sort(domain-sort, codomain-sort), zero-usage(ctx/level))
     case app
       link fun
       link arg
@@ -3047,22 +3514,22 @@ task infer
     case ann
       link term
       link type
-      infer-universe(st, ctx, type)
+      infer-sort(st, ctx, type)
       save ty, evaluate(st, ctx/env, type)
       back inferred-of(ty, check(st, ctx, term, ty))
     case id
       link type
       link left
       link right
-      save lev, infer-universe(st, ctx, type)
+      save sort, infer-sort(st, ctx, type)
       save ty, evaluate(st, ctx/env, type)
       check(st, ctx, left, ty)
       check(st, ctx, right, ty)
-      back inferred-of(v-type(lev), zero-usage(ctx/level))
+      back inferred-of(sort, zero-usage(ctx/level))
     case refl
       link type
       link value
-      infer-universe(st, ctx, type)
+      infer-sort(st, ctx, type)
       save ty, evaluate(st, ctx/env, type)
       check(st, ctx, value, ty)
       save val, evaluate(st, ctx/env, value)
@@ -3097,10 +3564,10 @@ task infer
     case sigma
       link domain
       link codomain
-      save domain-level, infer-universe(st, ctx, domain)
-      save inner, bind-context(ctx, mult-many(), evaluate(st, ctx/env, domain), <>)
-      save codomain-level, infer-universe(st, inner, codomain)
-      back inferred-of(v-type(max-level(domain-level, codomain-level)), zero-usage(ctx/level))
+      save domain-sort, infer-sort(st, ctx, domain)
+      save inner, bind-in(st, ctx, mult-many(), evaluate(st, ctx/env, domain), <>)
+      save codomain-sort, infer-sort(st, inner, codomain)
+      back inferred-of(sigma-sort(domain-sort, codomain-sort), zero-usage(ctx/level))
     case fst
       link pair
       save got, infer(st, ctx, pair)
@@ -3132,13 +3599,13 @@ task infer
           halt <kernel-type:snd of a non-pair>
     case self
       link body
-      # formation: Self x. T : Type i, where T is typed with x standing for the self type itself
+      # formation: Self x. T : s, where T is typed with x standing for the self type itself
       save self-type
         make kernel-value/self
           bind body, term-closure(ctx/env, body)
       save inner, bind-context(ctx, mult-many(), self-type, <>)
-      save lev, infer-universe(st, inner, body)
-      back inferred-of(v-type(lev), zero-usage(ctx/level))
+      save sort, infer-sort(st, inner, body)
+      back inferred-of(sort, zero-usage(ctx/level))
     case pair
       halt <kernel-type:cannot infer a bare pair; annotate it or check it against a sigma type>
     case lam
@@ -3248,8 +3715,8 @@ task check
           link mult
           link domain
           link codomain
-          save inner, bind-context(ctx, mult, domain, lam-name(trm))
-          save body-type, close-over(st, codomain, neutral-var(ctx/level))
+          save inner, bind-in(st, ctx, mult, domain, lam-name(trm))
+          save body-type, close-over(st, codomain, get(inner/env, 0))
           save body-usage, check(st, inner, lam-body(trm), body-type)
           save first-use, get(body-usage, 0)
           fork test, is-equal(fits-mult(first-use, mult), false)
@@ -3278,27 +3745,31 @@ task check
           link type
           link left
           link right
-          fork test, is-equal(convert(st, ctx/level, left, right), false)
-            hold
-              halt <kernel-type:refl: the two sides of the identity are not definitionally equal>
-          # a refl is typed here as infer types it, and then must name the goal: a kernel never accepts a term it cannot
-          # type, and a J over a refl of another value would lose subject reduction (term-self-host-001-0758). A checked
-          # refl used to read neither its written type nor its value's identity. The fields are read by position: `type`
-          # above is the goal's
+          save is-prop-id, false
           sift trm
             case refl
               link written
               link value
-              infer-universe(st, ctx, written)
+              save written-sort, infer-sort(st, ctx, written)
+              fork test, is-equal(kind-of(written-sort), <prop>)
+                hold
+                  save is-prop-id, true
               fork test, is-equal(convert(st, ctx/level, evaluate(st, ctx/env, written), type), false)
                 hold
                   halt <kernel-type:refl: the written type is not the identity's type>
               check(st, ctx, value, type)
-              fork test, is-equal(convert(st, ctx/level, evaluate(st, ctx/env, value), left), false)
+              fork test, is-equal(is-prop-id, false)
                 hold
-                  halt <kernel-type:refl: the value is not a side of the identity>
+                  fork test, is-equal(convert(st, ctx/level, left, right), false)
+                    hold
+                      halt <kernel-type:refl: the two sides of the identity are not definitionally equal>
+                  fork test, is-equal(convert(st, ctx/level, evaluate(st, ctx/env, value), left), false)
+                    hold
+                      halt <kernel-type:refl: the value is not a side of the identity>
             miss
-              save nothing, 0
+              fork test, is-equal(convert(st, ctx/level, left, right), false)
+                hold
+                  halt <kernel-type:refl: the two sides of the identity are not definitionally equal>
           back zero-usage(ctx/level)
         miss
           halt <kernel-type:refl must be checked against an identity type>
@@ -3342,6 +3813,89 @@ task check
       halt <kernel-type:type mismatch:\n  expected {show-value(st, ctx, expected)}\n  found    {show-value(st, ctx, actual/type)}>
   back actual/usage
 
+task sort-level
+  take val, like kernel-value
+  like level
+  mark private
+
+  sift val
+    case prop
+      back lit-level(0)
+    case type
+      link level
+      back succ-level(level)
+    case sort
+      link level
+      back level
+    miss
+      back lit-level(0)
+
+# the sort of a Pi type:
+#   codomain : Prop            -> Prop (impredicative)
+#   Prop -> Type v             -> Type v
+#   Type u -> Type v           -> Type (pi-level u v) (preserves impredicative Type 0 bottom)
+#   Sort u -> Sort v (general) -> Sort (imax u v)
+task pi-sort
+  take dom, like kernel-value
+  take cod, like kernel-value
+  like kernel-value
+  mark private
+
+  save kd, kind-of(dom)
+  save kc, kind-of(cod)
+  fork test, is-equal(kc, <prop>)
+    hold
+      back v-prop()
+  fork test, and(is-equal(kd, <prop>), is-equal(kc, <type>))
+    hold
+      back cod
+  fork test, and(is-equal(kd, <type>), is-equal(kc, <type>))
+    hold
+      back v-type(pi-level(level-of(dom), level-of(cod)))
+  back v-sort(imax-level(sort-level(dom), sort-level(cod)))
+
+# the sort of a Sigma type (predicative on Type, Prop x Prop -> Prop, Type u x Prop -> Type u)
+task sigma-sort
+  take dom, like kernel-value
+  take cod, like kernel-value
+  like kernel-value
+  mark private
+
+  save kd, kind-of(dom)
+  save kc, kind-of(cod)
+  fork test, and(is-equal(kd, <prop>), is-equal(kc, <prop>))
+    hold
+      back v-prop()
+  fork test, and(is-equal(kd, <prop>), is-equal(kc, <type>))
+    hold
+      back cod
+  fork test, and(is-equal(kd, <type>), is-equal(kc, <prop>))
+    hold
+      back dom
+  fork test, and(is-equal(kd, <type>), is-equal(kc, <type>))
+    hold
+      back v-type(max-level(level-of(dom), level-of(cod)))
+  back v-sort(max-level(sort-level(dom), sort-level(cod)))
+
+task infer-sort
+  take st, like judge-state
+  take ctx, like context
+  take trm, like kernel-term
+  like kernel-value
+  mark private
+
+  save got, infer(st, ctx, trm)
+  save ty, force(st, got/type)
+  sift ty
+    case prop
+      back ty
+    case type
+      back ty
+    case sort
+      back ty
+    miss
+      halt <kernel-type:expected a type>
+
 task infer-universe
   take st, like judge-state
   take ctx, like context
@@ -3350,7 +3904,7 @@ task infer-universe
   mark private
 
   save got, infer(st, ctx, trm)
-  sift got/type
+  sift force(st, got/type)
     case type
       link level
       back level
@@ -3558,6 +4112,11 @@ task show-term
     case type
       link level
       back <Type {show-level(level)}>
+    case prop
+      back <Prop>
+    case sort
+      link level
+      back <Sort {show-level(level)}>
     case pi
       link mult
       link domain
@@ -3614,6 +4173,11 @@ task instantiate-level
     case type
       link level
       back t-type(subst-level(level, name, replacement))
+    case prop
+      back t-prop()
+    case sort
+      link level
+      back t-sort(subst-level(level, name, replacement))
     case pi
       link mult
       link domain
@@ -3707,7 +4271,7 @@ task checks
   like boolean
 
   save ctx, empty-context()
-  infer-universe(st, ctx, ty)
+  infer-sort(st, ctx, ty)
   save empty, make list
   check(st, ctx, trm, evaluate(st, empty, ty))
   back true

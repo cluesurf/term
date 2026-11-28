@@ -60,6 +60,8 @@ load ./judging
   find close-over
   find convertible-modulo
   find bind-context
+  find bind-in
+  find value-is-prop
   find neutral-var
   find show-term
   find kernel-closure
@@ -346,6 +348,27 @@ task attempt-type
   fork
     mark unsafe
     save found, infer(st, ctx, term)/type
+    back make(some, found)
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back make none
+  back make none
+
+# evaluate a field type in a partial environment, returning none on any raise
+task attempt-eval
+  take st, like judge-state
+  take env, like list, like kernel-value
+  take term, like kernel-term
+  like maybe, like kernel-value
+  mark private
+
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+  fork
+    mark unsafe
+    save found, evaluate(st, env, term)
     back make(some, found)
   halt take
     take problem
@@ -643,7 +666,8 @@ task expr
           sift attempt-quoted-type(ts, ctx, target-term)
             case some
               link quoted
-              sift const-name(quoted)
+              save spine, spine-of(quoted)
+              sift const-name(spine/head)
                 case some
                   link record-name
                   fork test, is-equal(data/record-fields/has(record-name), false)
@@ -658,7 +682,20 @@ task expr
                   fork test, is-equal(found, false)
                     hold
                       back no-term()
-                  back some-term(apply-term(constant(<{record-name}__{name}>), target-term))
+                  fork test, and(ts/data/large-forms/has(record-name), not(ctx/globals/has(<{record-name}__{name}>)))
+                    hold
+                      save form-name, scope-free(record-name)
+                      save large-field, ts/data/large-forms/get(record-name)
+                      halt <kernel-type:form {form-name} is large (its field {large-field} carries a type), so reading it cannot return a type: that would make type a retract of {form-name} and prove false (Hurkens, see test/check/paradox.ts)>
+                  save proj, constant(<{record-name}__{name}>)
+                  save arity, former-arity(data, record-name)
+                  walk spine/args
+                    take arg
+                    take ai
+                    fork test, is-below(ai, arity)
+                      hold
+                        save proj, apply-term(proj, arg)
+                  back some-term(apply-term(proj, target-term))
                 case none
                   back no-term()
             case none
@@ -696,10 +733,27 @@ task closure-term
   save closure-scope, scope
   save value-scope, scope
   save outer-generics, ts/generics
-  # each parameter's type as a term in the context of the ones before it, the domains of the closure's own pi type
+  # peel dependent Pi domains from `expected` when available, so unannotated closure params (`task / take x / take h`)
+  # inherit their exact dependent types (including `Prop` hypotheses) and proof-irrelevant binders
+  save remaining, expected
   save domains, make list
   walk params
     take param
+    save expected-domain, no-value()
+    save expected-codomain, make none
+    sift remaining
+      case some
+        link rem
+        sift whnf(st, rem)
+          case pi
+            link domain
+            link codomain
+            save expected-domain, some-value(domain)
+            save expected-codomain, make(some, codomain)
+          miss
+            save remaining, no-value()
+      case none
+        save remaining, no-value()
     save type-term, no-term()
     sift param/type
       case some
@@ -707,14 +761,32 @@ task closure-term
         save type-term, kernel-type-in(ts, some-type(written), closure-ctx/level, outer-generics, value-scope)
       case none
         save type-term, no-term()
+    save param-type, no-value()
     sift type-term
       case some
         link found
         push(domains, found)
-        save param-type, evaluate(st, closure-ctx/env, found)
+        save param-type, some-value(evaluate(st, closure-ctx/env, found))
+      case none
+        sift expected-domain
+          case some
+            link dom-val
+            push(domains, quote(st, closure-ctx/level, dom-val))
+            save param-type, some-value(dom-val)
+          case none
+            back no-term()
+    sift param-type
+      case some
+        link pval
         save closure-scope, scope-with(closure-scope, param/name, closure-ctx/level)
         save value-scope, scope-with(value-scope, param/name, closure-ctx/level)
-        save closure-ctx, bind-context(closure-ctx, <many>, param-type, param/name)
+        save closure-ctx, bind-in(st, closure-ctx, <many>, pval, param/name)
+        sift expected-codomain
+          case some
+            link cod
+            save remaining, some-value(close-over(st, cod, get(closure-ctx/env, 0)))
+          case none
+            save remaining, no-value()
       case none
         back no-term()
   save result-value, no-value()
@@ -735,19 +807,24 @@ task closure-term
       link found
       save result-value, some-value(evaluate(st, closure-ctx/env, found))
     case none
-      sift expected
+      sift remaining
         case some
-          link want
-          save pit, quote(st, ctx/level, want)
-          save i, 0
-          walk test
-            hook test, and(is-below(i, params/length), is-pi(pit))
-            hook hold
-              save pit, pi-codomain(pit)
-              save i, add(i, 1)
-          save result-value, some-value(evaluate(st, closure-ctx/env, pit))
+          link rem-val
+          save result-value, some-value(rem-val)
         case none
-          save result-value, no-value()
+          sift expected
+            case some
+              link want
+              save pit, quote(st, ctx/level, want)
+              save i, 0
+              walk test
+                hook test, and(is-below(i, params/length), is-pi(pit))
+                hook hold
+                  save pit, pi-codomain(pit)
+                  save i, add(i, 1)
+              save result-value, some-value(evaluate(st, closure-ctx/env, pit))
+            case none
+              save result-value, no-value()
   sift result-value
     case some
       link value
@@ -1089,7 +1166,26 @@ task call-term
         save out, apply-term(out, v)
       back some-term(out)
     miss
-      back no-term()
+      # a higher-order / chained call `f(a)(b)` (lean-0046): elaborate the callee expression and apply each argument
+      fork test, is-above(ts/guards/length, 0)
+        hold
+          note-miss(ts, <a call that may raise inside a guarded fork>)
+          back no-term()
+      sift expr(ts, callee, scope, ctx, no-value())
+        case some
+          link fun-term
+          save out, fun-term
+          walk args
+            take argument
+            sift expr(ts, argument, scope, ctx, no-value())
+              case some
+                link arg-term
+                save out, apply-term(out, arg-term)
+              case none
+                back no-term()
+          back some-term(out)
+        case none
+          back no-term()
 
 task is-const
   take term, like kernel-term
@@ -1118,6 +1214,10 @@ task is-erased-universe-pi
           back false
       sift whnf(st, domain)
         case type
+          back true
+        case prop
+          back true
+        case sort
           back true
         miss
           back false
@@ -1230,30 +1330,6 @@ task record-term
         fork test, is-equal(has-field(fields, d/name), false)
           hold
             back no-term()
-      save values, make list
-      walk fields
-        take field
-        save guide, no-value()
-        walk declared
-          take d
-          fork test, is-equal(d/name, field/name)
-            hold
-              sift d/type
-                case some
-                  link field-type
-                  fork test, is-equal(has-free-var(field-type, 0), false)
-                    hold
-                      save no-env, no-values()
-                      save guide, some-value(evaluate(st, no-env, field-type))
-                case none
-                  save guide, no-value()
-              halt
-        sift expr(ts, field/value, scope, ctx, guide)
-          case some
-            link value
-            push(values, value)
-          case none
-            back no-term()
       # the erased type parameters first: contextual metavariables, or the expected type's own arguments
       save arity, former-arity(data, enum-name)
       save witnesses, make list
@@ -1263,6 +1339,7 @@ task record-term
         hook hold
           push(witnesses, contextual-type-meta(ts, ctx))
           save w, add(w, 1)
+      save has-expected-witnesses, false
       fork test, is-above(arity, 0)
         hold
           sift expected
@@ -1282,10 +1359,57 @@ task record-term
                           hold
                             push(taken, a)
                       save witnesses, taken
+                      save has-expected-witnesses, true
                 case none
                   save arity, arity
             case none
               save arity, arity
+      # propagate expected field types (including dependent fields like `exists/witness-of` `proof : p(witness)`)
+      save field-env, no-values()
+      fork test, has-expected-witnesses
+        hold
+          save wi, subtract(witnesses/length, 1)
+          walk test
+            hook test, is-minimum(wi, 0)
+            hook hold
+              push(field-env, evaluate(st, ctx/env, get(witnesses, wi)))
+              save wi, subtract(wi, 1)
+      save values, make list
+      walk declared
+        take d
+        sift field-named(fields, d/name)
+          case some
+            link field-expr
+            save guide, no-value()
+            sift d/type
+              case some
+                link field-type
+                fork test, is-equal(has-free-var(field-type, 0), false)
+                  hold
+                    save no-env, no-values()
+                    save guide, some-value(evaluate(st, no-env, field-type))
+                  miss
+                    fork test, has-expected-witnesses
+                      hold
+                        save guide, attempt-eval(st, field-env, field-type)
+              case none
+                save guide, no-value()
+            sift expr(ts, field-expr, scope, ctx, guide)
+              case some
+                link value
+                push(values, value)
+                fork test, has-expected-witnesses
+                  hold
+                    save next-env, no-values()
+                    push(next-env, evaluate(st, ctx/env, value))
+                    walk field-env
+                      take fv
+                      push(next-env, fv)
+                    save field-env, next-env
+              case none
+                back no-term()
+          case none
+            back no-term()
       save out, constant(ctor-key(enum-name, name))
       walk witnesses
         take t
@@ -1294,11 +1418,45 @@ task record-term
         take v
         save out, apply-term(out, v)
       back some-term(out)
-  # a struct, by make__r over its fields in declaration order
+  # a struct, by make__r over its erased parameters (when polymorphic) and its fields in declaration order
   fork test, is-equal(data/record-fields/has(name), false)
     hold
       back no-term()
   save out, constant(<make__{name}>)
+  save struct-arity, former-arity(data, name)
+  fork test, is-above(struct-arity, 0)
+    hold
+      save witnesses, make list
+      save sw, 0
+      walk test
+        hook test, is-below(sw, struct-arity)
+        hook hold
+          push(witnesses, contextual-type-meta(ts, ctx))
+          save sw, add(sw, 1)
+      sift expected
+        case some
+          link want-value
+          save spine, spine-of(quote(st, ctx/level, want-value))
+          sift const-name(spine/head)
+            case some
+              link head-name
+              fork test, and(is-equal(head-name, name), is-minimum(spine/args/length, struct-arity))
+                hold
+                  save taken, make list
+                  walk spine/args
+                    take a
+                    take i
+                    fork test, is-below(i, struct-arity)
+                      hold
+                        push(taken, a)
+                  save witnesses, taken
+            case none
+              save struct-arity, struct-arity
+        case none
+          save struct-arity, struct-arity
+      walk witnesses
+        take t
+        save out, apply-term(out, t)
   walk data/record-fields/get(name)
     take field-name
     save given, field-named(fields, field-name)
@@ -2877,8 +3035,8 @@ task is-identity-form
       back false
   back is-equal(variant-fields(data, ctor-key(name, get(variants, 0)))/length, 1)
 
-# whether a match's result type is a proposition a truncation may eliminate into: a mark prop form, `equal` or an
-# empty form, applied to anything
+# whether a match's result type is a proposition a truncation may eliminate into: a mark prop form, a mark hold form,
+# `equal`, or an empty form, applied to anything
 task is-proposition-type
   take data, like elaboration-data
   take type, like kernel-term
@@ -2888,6 +3046,9 @@ task is-proposition-type
   sift const-name(spine-of(type)/head)
     case some
       link head
+      fork test, data/prop-types/has(head)
+        hold
+          back true
       fork test, is-equal(data/variant-names/has(head), false)
         hold
           back false
@@ -2960,10 +3121,17 @@ task match-term
   # indexed eliminators alike, a branch that returns a constant of data included
   fork test, is-truncation-form(data, enum-name)
     hold
-      fork test, is-equal(is-proposition-type(data, quote(st, ctx/level, result-value)), false)
+      fork test, and(is-equal(is-proposition-type(data, quote(st, ctx/level, result-value)), false), is-equal(value-is-prop(st, ctx, result-value), false))
         hold
           save form-name, scope-free(enum-name)
           halt <kernel-type:form {form-name} is mark prop, so a match on it can only return a proposition (a mark prop form, equal or an empty form): returning data would read back a field the kernel treats as irrelevant (see test/check/subsingleton-elimination.tree)>
+  # SUBSINGLETON ELIMINATION for `mark hold` (Prop): a non-subsingleton proposition (2+ cases like `or`, or a data
+  # field like `exists`) may eliminate ONLY into Prop, never into data (`Type`)
+  save target-is-prop, value-is-prop(st, ctx, result-value)
+  fork test, and(data/non-subsingleton-hold/has(enum-name), is-equal(target-is-prop, false))
+    hold
+      save form-name, scope-free(enum-name)
+      halt <kernel-type:form {form-name} is mark hold and not a subsingleton, so a match on it can only return a proposition (hold), not data>
   save index-count, 0
   fork test, data/type-former-indices/has(enum-name)
     hold
@@ -3061,6 +3229,19 @@ task match-term
         link arm
         save branch-scope, scope
         save branch-ctx, ctx
+        save arity, 0
+        fork test, data/type-former-arity/has(enum-name)
+          hold
+            save arity, data/type-former-arity/get(enum-name)
+        save field-env, no-values()
+        save p, subtract(arity, 1)
+        walk test
+          hook test, is-minimum(p, 0)
+          hook hold
+            fork test, is-below(p, subject-type-args/length)
+              hold
+                push(field-env, evaluate(st, ctx/env, get(subject-type-args, p)))
+            save p, subtract(p, 1)
         walk field-infos
           take field
           take field-index
@@ -3070,9 +3251,14 @@ task match-term
               note-miss(ts, <an arm that binds a name the task already has>)
               back no-term()
           save branch-scope, scope-with(branch-scope, local-name, branch-ctx/level)
-          save no-env, no-values()
-          save field-value, evaluate(st, no-env, read-field-type(field/type))
-          save branch-ctx, bind-context(branch-ctx, <many>, field-value, local-name)
+          save field-value, evaluate(st, field-env, read-field-type(field/type))
+          save branch-ctx, bind-in(st, branch-ctx, <many>, field-value, local-name)
+          save next-field-env, no-values()
+          push(next-field-env, get(branch-ctx/env, 0))
+          walk field-env
+            take fv
+            push(next-field-env, fv)
+          save field-env, next-field-env
         sift body-in(ts, arm/body, branch-scope, branch-ctx, result-value, join)
           case some
             link inner
@@ -3141,7 +3327,11 @@ task match-term
       back some-term(apply-term(out, subject))
     miss
       save result-term, result-term
-  save out, constant(<match__{enum-name}>)
+  save elim-name, <match__{enum-name}>
+  fork test, and(target-is-prop, ctx/globals/has(<matchProp__{enum-name}>))
+    hold
+      save elim-name, <matchProp__{enum-name}>
+  save out, constant(elim-name)
   walk subject-type-args
     take a
     save out, apply-term(out, a)
@@ -3285,7 +3475,11 @@ task indexed-match
   sift motive
     case some
       link found
-      save out, constant(<match__{enum-name}>)
+      save elim-name, <match__{enum-name}>
+      fork test, and(value-is-prop(st, ctx, result-value), ctx/globals/has(<matchProp__{enum-name}>))
+        hold
+          save elim-name, <matchProp__{enum-name}>
+      save out, constant(elim-name)
       walk type-witnesses
         take w
         save out, apply-term(out, w)

@@ -39,6 +39,7 @@ load ../compile/node
   find form-field
   find variant-field
   find function-param
+  find type-index
 
 load ../compile/type-text
   find integer-text
@@ -56,6 +57,12 @@ load ./judging
   find signature-entry
   find level
   find lit-level
+  find var-level
+  find succ-level
+  find max-level
+  find imax-level
+  find t-prop
+  find t-sort
 
 # ---- term builders ----
 
@@ -230,13 +237,20 @@ task has-free-var
     miss
       back false
 
-# does a term mention a universe anywhere? A form with such a field is LARGE, and gets no large eliminator (paradox K0)
+# does a term mention a LARGE universe (`Type l` or `Sort u`) anywhere?
+# A form with such a field is LARGE and gets no large eliminator (paradox K0).
+# `Prop` (`hold`) lives in `Type 0`, so `Prop`-carrying structs like `setoid`, `preorder`, and `topological-space`
+# live in `Type 0` and are SMALL (just as in Lean 4).
 task mentions-universe
   take term, like kernel-term
   like boolean
 
   sift term
     case type
+      back true
+    case prop
+      back false
+    case sort
       back true
     case app
       link fun
@@ -392,7 +406,65 @@ task base-signature
   # and its eliminator, which computes on the two constructors (check/judging.tree `reduce-array`, decision 001 of
   # note/project/term/proof): a walk over a list is a fold that ends because the list does
   push(out, signature-of(<arrayElim>, array-eliminator-type()))
+  # kernel quotients (Lean 4 Quot / Quot.mk / Quot.lift / Quot.ind): `quotLift` computes on `quotMk` in
+  # check/judging.tree (`reduce-quotient`), and `quotInd` produces a Prop inhabitant
+  push(out, signature-of(<Quot>, quotient-former-type()))
+  push(out, signature-of(<quotMk>, quotient-mk-type()))
+  push(out, signature-of(<quotLift>, quotient-lift-type()))
+  push(out, signature-of(<quotInd>, quotient-ind-type()))
   back out
+
+# a binary Prop-valued relation `(x : A) -> (y : A) -> Prop`, under binder `A` at depth 1
+task quotient-relation-type
+  like kernel-term
+  mark private
+
+  back arrow(variable(0), arrow(variable(1), t-prop()))
+
+# Quot : (A : Type 0) -> (r : A -> A -> Prop) -> Type 0
+task quotient-former-type
+  like kernel-term
+  mark private
+
+  back arrow(type-zero(), arrow(quotient-relation-type(), type-zero()))
+
+# quotMk : (0 A : Type 0) -> (0 r : A -> A -> Prop) -> A -> Quot A r
+task quotient-mk-type
+  like kernel-term
+  mark private
+
+  save q-res, apply-term(apply-term(constant(<Quot>), variable(2)), variable(1))
+  back erased-pi(type-zero(), erased-pi(quotient-relation-type(), arrow(variable(1), q-res)))
+
+# quotLift : (0 A : Type 0) -> (0 r : A -> A -> Prop) -> (0 B : Type 0) -> (f : A -> B)
+#   -> ((a : A) -> (b : A) -> r a b -> Id B (f a) (f b)) -> Quot A r -> B
+task quotient-lift-type
+  like kernel-term
+  mark private
+
+  save f-type, arrow(variable(2), variable(1))
+  save id-body
+    make id
+      bind type, variable(4)
+      bind left, apply-term(variable(3), variable(2))
+      bind right, apply-term(variable(3), variable(1))
+  save r-a-b, apply-term(apply-term(variable(4), variable(1)), variable(0))
+  save compat, arrow(variable(3), arrow(variable(4), arrow(r-a-b, id-body)))
+  save q-arg, apply-term(apply-term(constant(<Quot>), variable(4)), variable(3))
+  back erased-pi(type-zero(), erased-pi(quotient-relation-type(), erased-pi(type-zero(), arrow(f-type, arrow(compat, arrow(q-arg, variable(3)))))))
+
+# quotInd : (0 A : Type 0) -> (0 r : A -> A -> Prop) -> (0 P : Quot A r -> Prop)
+#   -> ((a : A) -> P (quotMk A r a)) -> (q : Quot A r) -> P q
+task quotient-ind-type
+  like kernel-term
+  mark private
+
+  save motive, arrow(apply-term(apply-term(constant(<Quot>), variable(1)), variable(0)), t-prop())
+  save mk-a, apply-term(apply-term(apply-term(constant(<quotMk>), variable(3)), variable(2)), variable(0))
+  save step, arrow(variable(2), apply-term(variable(1), mk-a))
+  save q-arg, apply-term(apply-term(constant(<Quot>), variable(3)), variable(2))
+  save result, apply-term(variable(2), variable(0))
+  back erased-pi(type-zero(), erased-pi(quotient-relation-type(), erased-pi(motive, arrow(step, arrow(q-arg, result)))))
 
 # arrayElim : (0 A : Type 0) -> (0 P : Array A -> Type 0) -> P (arrayEmpty A)
 #   -> ((xs : Array A) -> (x : A) -> P xs -> P (arrayPush A xs x)) -> (a : Array A) -> P a
@@ -667,6 +739,101 @@ task scope-with
       save p, add(p, 1)
   back scope
 
+# a universe level expression (`0`, `1`, `u`, `rise(u)`, `lead(u, v)`, `lock(u, v)`) as a kernel `level`
+task level-of-expr
+  take node, like expression
+  like maybe, like level
+
+  sift node
+    case integer
+      link value
+      save found, lit-level(value)
+      back make(some, found)
+    case variable
+      link name
+      save found, var-level(name)
+      back make(some, found)
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link op
+          fork test, and(is-equal(op, <rise>), is-equal(args/length, 1))
+            hold
+              sift level-of-expr(get(args, 0))
+                case some
+                  link inner
+                  save found, succ-level(inner)
+                  back make(some, found)
+                case none
+                  back make none
+          fork test, and(is-equal(op, <lead>), is-equal(args/length, 2))
+            hold
+              sift level-of-expr(get(args, 0))
+                case some
+                  link left
+                  sift level-of-expr(get(args, 1))
+                    case some
+                      link right
+                      save found, max-level(left, right)
+                      back make(some, found)
+                    case none
+                      back make none
+                case none
+                  back make none
+          fork test, and(is-equal(op, <lock>), is-equal(args/length, 2))
+            hold
+              sift level-of-expr(get(args, 0))
+                case some
+                  link left
+                  sift level-of-expr(get(args, 1))
+                    case some
+                      link right
+                      save found, imax-level(left, right)
+                      back make(some, found)
+                    case none
+                      back make none
+                case none
+                  back make none
+          back make none
+        miss
+          back make none
+    miss
+      back make none
+
+# a primitive type word when written inside a parenthesized type application (`like equal(number, x, y)`)
+task primitive-kernel-type
+  take name, like text
+  like maybe, like kernel-term
+  mark private
+
+  fork test, or(is-equal(name, <number>), is-equal(name, <integer>))
+    hold
+      save found, number-term()
+      back make(some, found)
+  fork test, is-equal(name, <boolean>)
+    hold
+      save found, boolean-term()
+      back make(some, found)
+  fork test, or(is-equal(name, <text>), is-equal(name, <string>))
+    hold
+      save found, constant(<String>)
+      back make(some, found)
+  fork test, or(is-equal(name, <void>), is-equal(name, <unit>))
+    hold
+      save found, constant(<Unit>)
+      back make(some, found)
+  fork test, is-equal(name, <hold>)
+    hold
+      save found, t-prop()
+      back make(some, found)
+  fork test, is-equal(name, <type>)
+    hold
+      save found, type-zero()
+      back make(some, found)
+  back make none
+
 # a surface type as a kernel type term at binder `depth`: a generic by its de Bruijn variable, a value parameter used as
 # a type family applied to its value arguments, a transparent alias as the type it names, a known named type as its
 # constant applied to its type and value arguments, an array, a function type as an arrow chain. None for anything else
@@ -700,18 +867,44 @@ task kernel-type-at
           back make(some, found)
         case named
           link name
-          # `type` is the UNIVERSE (Type0): the type of types
-          fork test, is-equal(name, <type>)
-            hold
-              save found, type-zero()
-              back make(some, found)
-          fork test, generics/has(name)
-            hold
-              save found, variable(subtract(subtract(depth, generics/get(name)), 1))
-              back make(some, found)
           save type-args, type-args-of(one)
           save index-args, value-args-of(one)
-          # A TYPE FAMILY: a value parameter used as a type, applied to values
+          # `hold` is Prop (Sort 0)
+          fork test, is-equal(name, <hold>)
+            hold
+              save found, t-prop()
+              back make(some, found)
+          # `type` (or bare `like`) is Type 0, and `like, rank u` is Type u
+          fork test, is-equal(name, <type>)
+            hold
+              fork test, is-above(index-args/length, 0)
+                hold
+                  sift level-of-expr(get(index-args, 0))
+                    case some
+                      link lev
+                      save leveled
+                        make kernel-term/type
+                          bind level, lev
+                      back make(some, leveled)
+                    case none
+                      back make none
+              save found, type-zero()
+              back make(some, found)
+          # `sort` (`like sort u` / `like sort, rank u`) is Sort u
+          fork test, is-equal(name, <sort>)
+            hold
+              fork test, is-above(index-args/length, 0)
+                hold
+                  sift level-of-expr(get(index-args, 0))
+                    case some
+                      link lev
+                      save found, t-sort(lev)
+                      back make(some, found)
+                    case none
+                      back make none
+              save found, t-sort(lit-level(0))
+              back make(some, found)
+          # A TYPE FAMILY: a value parameter used as a type, applied to values (`like p(value)` / `like p, bind x, read value`)
           fork test, and(value-scope/has(name), is-equal(type-args/length, 0))
             hold
               save family, variable(subtract(subtract(depth, value-scope/get(name)), 1))
@@ -724,6 +917,18 @@ task kernel-type-at
                   case none
                     back make none
               back make(some, family)
+          fork test, generics/has(name)
+            hold
+              save found, variable(subtract(subtract(depth, generics/get(name)), 1))
+              walk index-args
+                take value-arg
+                sift index-term-at(value-arg, depth, value-scope, owners, state/callable)
+                  case some
+                    link arg-term
+                    save found, apply-term(found, arg-term)
+                  case none
+                    back make none
+              back make(some, found)
           # a TRANSPARENT ALIAS is the type it names, unless it is being read through right now
           fork test, is-equal(state/open/has(name), false)
             hold
@@ -739,14 +944,39 @@ task kernel-type-at
             hold
               back make none
           save base, constant(name)
+          save is-exists-form, or(is-equal(name, <exists>), starts-with(name, <exists__in>))
           walk type-args
             take arg
-            sift kernel-type-at(state, make(some, arg), depth, generics, known, value-scope, owners)
-              case some
-                link arg-term
-                save base, apply-term(base, arg-term)
-              case none
-                back make none
+            take ti
+            # for existential quantifiers `exists(a, \x. B)` minted from `find x, like a / like B`, the second
+            # argument is a single-binder predicate function type lowered to a kernel predicate lambda `\x. B`
+            save lowered-pred, false
+            fork test, and(is-exists-form, is-equal(ti, 1))
+              hold
+                sift arg
+                  case function
+                    link fn-params
+                    link fn-result
+                    fork test, is-equal(fn-params/length, 1)
+                      hold
+                        save fn-names, param-names-of(arg)
+                        sift kernel-type-at(state, make(some, fn-result), add(depth, 1), generics, known, scope-with(value-scope, fn-names, depth, 1), owners)
+                          case some
+                            link body-term
+                            save base, apply-term(base, lam-term(body-term))
+                            save lowered-pred, true
+                          case none
+                            back make none
+                  miss
+                    save lowered-pred, false
+            fork test, is-equal(lowered-pred, false)
+              hold
+                sift kernel-type-at(state, make(some, arg), depth, generics, known, value-scope, owners)
+                  case some
+                    link arg-term
+                    save base, apply-term(base, arg-term)
+                  case none
+                    back make none
           walk index-args
             take value-arg
             sift index-term-at(value-arg, depth, value-scope, owners, state/callable)
@@ -754,7 +984,31 @@ task kernel-type-at
                 link arg-term
                 save base, apply-term(base, arg-term)
               case none
-                back make none
+                # in trim dependent application (`like equal(a, x, y)` or `like equal(number, x, y)`), a type
+                # argument rides in `value-args` alongside value arguments
+                save resolved-type, make none
+                sift value-arg
+                  case variable
+                    link arg-name
+                    fork test, generics/has(arg-name)
+                      hold
+                        save resolved-var, variable(subtract(subtract(depth, generics/get(arg-name)), 1))
+                        save resolved-type, make(some, resolved-var)
+                      miss
+                        fork test, known/has(arg-name)
+                          hold
+                            save resolved-const, constant(arg-name)
+                            save resolved-type, make(some, resolved-const)
+                          miss
+                            save resolved-type, primitive-kernel-type(arg-name)
+                  miss
+                    save resolved-type, make none
+                sift resolved-type
+                  case some
+                    link arg-term
+                    save base, apply-term(base, arg-term)
+                  case none
+                    back make none
           back make(some, base)
         case array
           link element
@@ -857,6 +1111,11 @@ task lost-in
               fork test, is-above(d-args/length, c-args/length)
                 hold
                   back true
+              # trim dependent application (`like my-subtype(a, p)`) carries all arguments in `value-args` with
+              # `args = []`; seeding synthesizes fresh type args in `args`, so keep the written `declared` type
+              fork test, and(is-equal(d-args/length, 0), and(is-above(value-args-of(declared)/length, 0), is-above(c-args/length, 0)))
+                hold
+                  back true
               # value arguments are expressions the programmer wrote, and any change at all means the written type is
               # the faithful one
               fork test, is-equal(same-value-args(declared, seeded), false)
@@ -946,6 +1205,11 @@ form elaboration-data
   link family-index-types, like hash, like text, like list, like maybe, like text
   link variant-index-heads, like hash, like text, like list, like maybe, like text
   link truncations, like list, like truncation-entry
+  link prop-types, like hash, like text, like boolean
+  link prop-consts, like list, like truncation-entry
+  link non-subsingleton-hold, like hash, like text, like boolean
+  link type-former-level, like hash, like text, like level
+  link type-former-param-kinds, like hash, like text, like list, like kernel-term
   link function-type, like hash, like text, like kernel-term
   link function-generics, like hash, like text, like number
   link representable, like hash, like text, like boolean
@@ -1008,6 +1272,333 @@ task with-params
       save out, erased-pi(type-zero(), out)
       save p, add(p, 1)
   back out
+
+# erased parameters with explicit kinds (`Prop`, `Type u`, `a -> Prop`, ...) around a term
+task with-param-kinds
+  take kinds, like list, like kernel-term
+  take inner, like kernel-term
+  like kernel-term
+  mark private
+
+  save out, inner
+  save i, subtract(kinds/length, 1)
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      save out, erased-pi(get(kinds, i), out)
+      save i, subtract(i, 1)
+  back out
+
+# ---- form head classification, universe calculation, Prop/subsingleton checks ----
+
+task is-rank-surface-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      link name
+      back is-equal(name, <rank>)
+    miss
+      back false
+
+task is-universe-or-family-type
+  take given, like type
+  like boolean
+  mark private
+
+  sift given
+    case named
+      link name
+      back or(is-equal(name, <type>), or(is-equal(name, <hold>), is-equal(name, <sort>)))
+    case function
+      link result
+      back is-universe-or-family-type(result)
+    miss
+      back false
+
+form form-heads
+  link rank-count, like number
+  link param-names, like list, like text
+  link param-types, like list, like maybe, like type
+  link value-indices, like list, like type-index
+
+# partition a form's `head` declarations into universe rank params, uniform typed params, and varying value indices
+task split-form-heads
+  take one, like statement
+  like form-heads
+  mark private
+
+  save rank-count, 0
+  save param-names, make list
+  save param-types, make list
+  save value-indices, make list
+  sift one
+    case record-type
+      link params
+      link variants
+      walk params
+        take p
+        push(param-names, p)
+        push(param-types, make none)
+      save has-index-values, false
+      walk variants
+        take v
+        walk v/index-values
+          take iv
+          save has-index-values, true
+      walk one/indices
+        take ix
+        fork test, is-rank-surface-type(ix/type)
+          hold
+            save rank-count, add(rank-count, 1)
+          miss
+            fork test, or(is-universe-or-family-type(ix/type), is-equal(has-index-values, false))
+              hold
+                push(param-names, ix/name)
+                push(param-types, make(some, ix/type))
+              miss
+                push(value-indices, ix)
+    miss
+      save rank-count, 0
+  back
+    make form-heads
+      bind rank-count, rank-count
+      bind param-names, param-names
+      bind param-types, param-types
+      bind value-indices, value-indices
+
+# elaborate each uniform parameter's kind in order (earlier params in scope for `head a / head p : a -> hold`)
+task resolve-param-kinds
+  take data, like elaboration-data
+  take state, like alias-state
+  take param-names, like list, like text
+  take param-types, like list, like maybe, like type
+  like maybe, like list, like kernel-term
+  mark private
+
+  save kinds, make list
+  save generics, make hash
+  save scope, make hash
+  walk param-names
+    take pname
+    take i
+    save written, get(param-types, i)
+    sift written
+      case none
+        push(kinds, type-zero())
+      case some
+        link t
+        sift kernel-type-at(state, make(some, t), i, generics, data/named-types, scope, data/variant-to-enum)
+          case some
+            link kt
+            push(kinds, kt)
+          case none
+            back make none
+    generics/set(pname, i)
+    scope/set(pname, i)
+  back make(some, kinds)
+
+# whether a kernel type kind ends in Prop (e.g. `Prop` or `a -> Prop`)
+task kind-ends-in-prop
+  take term, like kernel-term
+  like boolean
+  mark private
+
+  sift term
+    case prop
+      back true
+    case pi
+      link codomain
+      back kind-ends-in-prop(codomain)
+    miss
+      back false
+
+# binder levels (0..m-1) among a form's params whose own type is Prop or `... -> Prop`
+task prop-param-levels
+  take kinds, like list, like kernel-term
+  like hash, like number, like boolean
+  mark private
+
+  save out, make hash
+  walk kinds
+    take k
+    take i
+    fork test, kind-ends-in-prop(k)
+      hold
+        out/set(i, true)
+  back out
+
+# whether a kernel type term (at binder `depth`) inhabits Prop
+task term-inhabits-prop
+  take term, like kernel-term
+  take prop-binders, like hash, like number, like boolean
+  take prop-types, like hash, like text, like boolean
+  take depth, like number
+  like boolean
+  mark private
+
+  sift term
+    case pi
+      link codomain
+      back term-inhabits-prop(codomain, prop-binders, prop-types, add(depth, 1))
+    case app
+      link fun
+      back term-inhabits-prop(fun, prop-binders, prop-types, depth)
+    case var
+      link index
+      save level, subtract(subtract(depth, index), 1)
+      back prop-binders/has(level)
+    case const
+      link name
+      back prop-types/has(name)
+    miss
+      back false
+
+# whether a field name appears directly as one of a variant's output index expressions (e.g. `equal/refl`'s `c`)
+task field-in-index-values
+  take field-name, like text
+  take index-values, like list, like expression
+  like boolean
+  mark private
+
+  walk index-values
+    take expr
+    sift expr
+      case variable
+        link name
+        fork test, is-equal(name, field-name)
+          hold
+            back true
+      miss
+        save field-name, field-name
+  back false
+
+# the universe level inhabited by a field's type (for rank-polymorphic structs like `form category`):
+#   Type u -> u+1, Sort u -> u, Prop -> 0, A -> B -> max(level(A), level(B))
+task field-universe-level
+  take term, like kernel-term
+  like level
+  mark private
+
+  sift term
+    case type
+      link level
+      back succ-level(level)
+    case prop
+      back lit-level(0)
+    case sort
+      link level
+      back level
+    case pi
+      link domain
+      link codomain
+      back max-level(field-universe-level(domain), field-universe-level(codomain))
+    case sigma
+      link domain
+      link codomain
+      back max-level(field-universe-level(domain), field-universe-level(codomain))
+    miss
+      back lit-level(0)
+
+# record-field scope for dependent struct fields: fields 0..count-1 at levels base..base+count-1
+task record-field-scope
+  take fields, like list, like form-field
+  take count, like number
+  take base, like number
+  like hash, like text, like number
+  mark private
+
+  save scope, make hash
+  walk fields
+    take field
+    take i
+    fork test, is-below(i, count)
+      hold
+        scope/set(field/name, add(base, i))
+  back scope
+
+# substitute references to earlier fields f_0..f_{i-1} in a struct field type F_i (at depth m + i)
+# with projection calls `S__fj p_0..p_{m-1} s`, shifting param references to depth `depth + m + 1`
+task subst-struct-field-refs
+  take term, like kernel-term
+  take depth, like number
+  take m, like number
+  take i, like number
+  take name, like text
+  take fields, like list, like form-field
+  like kernel-term
+  mark private
+
+  sift term
+    case var
+      link index
+      fork test, is-below(index, depth)
+        hold
+          back term
+      save rel, subtract(index, depth)
+      fork test, is-below(rel, i)
+        hold
+          save j, subtract(subtract(i, 1), rel)
+          save proj, constant(<{name}__{get(fields, j)/name}>)
+          save p, 0
+          walk test
+            hook test, is-below(p, m)
+            hook hold
+              save proj, apply-term(proj, variable(add(depth, subtract(m, p))))
+              save p, add(p, 1)
+          back apply-term(proj, variable(depth))
+      # param reference: was at rel = i + (m - 1 - q), now at depth + (m - q) = depth + 1 + (rel - i)
+      back variable(add(add(depth, 1), subtract(rel, i)))
+    case app
+      link fun
+      link arg
+      back apply-term(subst-struct-field-refs(fun, depth, m, i, name, fields), subst-struct-field-refs(arg, depth, m, i, name, fields))
+    case pi
+      link mult
+      link domain
+      link codomain
+      back
+        make pi
+          bind mult, mult
+          bind domain, subst-struct-field-refs(domain, depth, m, i, name, fields)
+          bind codomain, subst-struct-field-refs(codomain, add(depth, 1), m, i, name, fields)
+    case sigma
+      link mult
+      link domain
+      link codomain
+      back
+        make sigma
+          bind mult, mult
+          bind domain, subst-struct-field-refs(domain, depth, m, i, name, fields)
+          bind codomain, subst-struct-field-refs(codomain, add(depth, 1), m, i, name, fields)
+    case lam
+      link body
+      back lam-term(subst-struct-field-refs(body, add(depth, 1), m, i, name, fields))
+    case id
+      link type
+      link left
+      link right
+      back
+        make id
+          bind type, subst-struct-field-refs(type, depth, m, i, name, fields)
+          bind left, subst-struct-field-refs(left, depth, m, i, name, fields)
+          bind right, subst-struct-field-refs(right, depth, m, i, name, fields)
+    miss
+      back term
+
+task push-prop-const
+  take data, like elaboration-data
+  take name, like text
+  take arity, like number
+  mark private
+
+  save entry
+    make truncation-entry
+      bind name, name
+      bind arity, arity
+  push(data/prop-consts, entry)
 
 # the first `count` fields of a variant, each at level `base + i`
 task field-scope
@@ -1087,6 +1678,39 @@ task empty-scope
 
   back make hash
 
+# the encoding of an empty `mark hold` form (0 variants, 0 fields, e.g. `form false / mark hold`):
+# subsingleton by vacuity, so it eliminates into Prop, Type 0, and Type 1
+task encode-empty-hold
+  take data, like elaboration-data
+  take state, like alias-state
+  take one, like statement
+  mark private
+
+  sift one
+    case record-type
+      link name
+      save heads, split-form-heads(one)
+      save m, heads/param-names/length
+      sift resolve-param-kinds(data, state, heads/param-names, heads/param-types)
+        case none
+          back
+        case some
+          link param-kinds
+          save empty-variants, make list
+          data/variant-names/set(name, empty-variants)
+          data/type-former-arity/set(name, m)
+          data/type-former-param-kinds/set(name, param-kinds)
+          save prop-elim, with-param-kinds(param-kinds, erased-pi(t-prop(), arrow(applied-self(name, m, add(m, 1), no-terms()), variable(1))))
+          save type-elim, with-param-kinds(param-kinds, erased-pi(type-zero(), arrow(applied-self(name, m, add(m, 1), no-terms()), variable(1))))
+          save large-motive, arrow(applied-self(name, m, m, no-terms()), type-one())
+          save large-elim, with-param-kinds(param-kinds, arrow(large-motive, arrow(applied-self(name, m, add(m, 1), no-terms()), apply-term(variable(1), variable(0)))))
+          push(data/signature, signature-of(<matchProp__{name}>, prop-elim))
+          push-prop-const(data, <matchProp__{name}>, add(m, 2))
+          push(data/signature, signature-of(<match__{name}>, type-elim))
+          push(data/signature, signature-of(<matchType__{name}>, large-elim))
+    miss
+      back
+
 # the encoding of one form with cases (an enum, polymorphic or an indexed family): its constructors, its eliminators and
 # their computing definitions, or nothing when it cannot be encoded soundly
 task encode-enum
@@ -1098,19 +1722,25 @@ task encode-enum
   sift one
     case record-type
       link name
-      link params
       link variants
       link truncation
-      save m, params/length
+      save is-hold, is-equal(one/hold, true)
+      save heads, split-form-heads(one)
+      save param-names, heads/param-names
+      save m, param-names/length
+      save param-kinds, make list
+      sift resolve-param-kinds(data, state, param-names, heads/param-types)
+        case some
+          link resolved
+          save param-kinds, resolved
+        case none
+          back
       save data-generics, make hash
-      walk params
+      walk param-names
         take p
         take i
         data-generics/set(p, i)
-      save indices, make list
-      walk one/indices
-        take ix
-        push(indices, ix)
+      save indices, heads/value-indices
       save l, indices/length
       save n, variants/length
 
@@ -1191,7 +1821,7 @@ task encode-enum
         fork test, is-equal(sound, false)
           hold
             turn next
-        save ctor-type, with-params(m, ctor-type)
+        save ctor-type, with-param-kinds(param-kinds, ctor-type)
         fork test, has-free-var(ctor-type, 0)
           hold
             save sound, false
@@ -1199,9 +1829,9 @@ task encode-enum
 
       fork test, is-above(l, 0)
         hold
-          encode-family(data, state, one, ctor-types, sound, index-types)
+          encode-family(data, state, one, ctor-types, sound, index-types, param-names, param-kinds, indices, is-hold)
           back
-      encode-plain-enum(data, state, one, ctor-types, sound)
+      encode-plain-enum(data, state, one, ctor-types, sound, param-names, param-kinds, is-hold)
     miss
       back
 
@@ -1227,7 +1857,7 @@ task variant-field-infos
   back out
 
 # AN INDEXED FAMILY: the index-carrying constructor types, their computing definitions, the inversion data, and the fully
-# dependent eliminator `match__T`
+# dependent eliminator `match__T` (plus `matchProp__T` targeting Prop)
 task encode-family
   take data, like elaboration-data
   take state, like alias-state
@@ -1235,6 +1865,10 @@ task encode-family
   take ctor-types, like list, like signature-entry
   take sound, like boolean
   take index-types, like list, like kernel-term
+  take param-names, like list, like text
+  take param-kinds, like list, like kernel-term
+  take indices, like list, like type-index
+  take is-hold, like boolean
   mark private
 
   fork test, is-equal(sound, false)
@@ -1243,19 +1877,14 @@ task encode-family
   sift one
     case record-type
       link name
-      link params
       link variants
-      save m, params/length
+      save m, param-names/length
       save n, variants/length
       save data-generics, make hash
-      walk params
+      walk param-names
         take p
         take i
         data-generics/set(p, i)
-      save indices, make list
-      walk one/indices
-        take ix
-        push(indices, ix)
       save l, indices/length
 
       walk ctor-types
@@ -1265,12 +1894,16 @@ task encode-family
         take variant
         push-owner(data/variant-to-enum, variant/name, name)
         data/variant-field-info/set(ctor-key(name, variant/name), variant-field-infos(data, state, variant/fields, m, data-generics))
+        fork test, is-hold
+          hold
+            push-prop-const(data, ctor-key(name, variant/name), add(m, variant/fields/length))
       save names, make list
       walk variants
         take variant
         push(names, variant/name)
       data/variant-names/set(name, names)
       data/type-former-arity/set(name, m)
+      data/type-former-param-kinds/set(name, param-kinds)
 
       # MULTI-INDEX inversion data
       save index-type-names, make list
@@ -1342,6 +1975,7 @@ task encode-family
           push(motive-index-vars, variable(subtract(subtract(l, t), 1)))
           save t, add(t, 1)
       save motive-type, arrow(applied-self(name, m, add(m, l), motive-index-vars), type-zero())
+      save prop-motive-type, arrow(applied-self(name, m, add(m, l), motive-index-vars), t-prop())
       save t, subtract(l, 1)
       walk test
         hook test, is-minimum(t, 0)
@@ -1350,6 +1984,7 @@ task encode-family
             case some
               link index-type
               save motive-type, arrow(index-type, motive-type)
+              save prop-motive-type, arrow(index-type, prop-motive-type)
             case none
               save eliminator-sound, false
           save t, subtract(t, 1)
@@ -1463,12 +2098,43 @@ task encode-family
         hook hold
           save dependent, arrow(get(branch-types, v), dependent)
           save v, subtract(v, 1)
-      save dependent, arrow(motive-type, dependent)
-      save dependent, with-params(m, dependent)
+      save base-dependent, dependent
+      save dependent, arrow(motive-type, base-dependent)
+      save dependent, with-param-kinds(param-kinds, dependent)
+      save prop-dependent, arrow(prop-motive-type, base-dependent)
+      save prop-dependent, with-param-kinds(param-kinds, prop-dependent)
       fork test, has-free-var(dependent, 0)
         hold
           back
-      push(data/signature, signature-of(<match__{name}>, dependent))
+      # subsingleton check for indexed `mark hold` families: 1 variant whose every field is in Prop or forced by an output index
+      save subsingleton, true
+      fork test, is-hold
+        hold
+          fork test, is-above(n, 1)
+            hold
+              save subsingleton, false
+            miss
+              fork test, is-equal(n, 1)
+                hold
+                  save v0, get(variants, 0)
+                  save prop-binders, prop-param-levels(param-kinds)
+                  save v0-indices, make list
+                  walk v0/index-values
+                    take iv
+                    push(v0-indices, iv)
+                  walk v0/fields
+                    take field
+                    take fi
+                    fork test, is-equal(field-in-index-values(field/name, v0-indices), false)
+                      hold
+                        sift kernel-type-at(state, some-type(field/type), add(m, fi), data-generics, data/named-types, field-scope(v0/fields, fi, m), data/variant-to-enum)
+                          case some
+                            link ft
+                            fork test, is-equal(term-inhabits-prop(ft, prop-binders, data/prop-types, add(m, fi)), false)
+                              hold
+                                save subsingleton, false
+                          case none
+                            save subsingleton, false
       save dependent-body, apply-term(variable(0), variable(add(add(l, n), 1)))
       save v, 0
       walk test
@@ -1476,30 +2142,41 @@ task encode-family
         hook hold
           save dependent-body, apply-term(dependent-body, variable(subtract(add(l, n), v)))
           save v, add(v, 1)
-      push(data/enum-defs, named-term-of(<match__{name}>, lambdas(add(add(add(m, n), l), 2), dependent-body)))
+      save elim-def, lambdas(add(add(add(m, n), l), 2), dependent-body)
+      push(data/signature, signature-of(<matchProp__{name}>, prop-dependent))
+      push(data/enum-defs, named-term-of(<matchProp__{name}>, elim-def))
+      push-prop-const(data, <matchProp__{name}>, add(add(add(m, n), l), 2))
+      fork test, or(is-equal(is-hold, false), subsingleton)
+        hold
+          push(data/signature, signature-of(<match__{name}>, dependent))
+          push(data/enum-defs, named-term-of(<match__{name}>, elim-def))
+        miss
+          data/non-subsingleton-hold/set(name, true)
     miss
       back
 
-# A MONOMORPHIC OR POLYMORPHIC ENUM (no value indices): the eliminator `match__T`, the large eliminator `matchType__T`
-# when no field carries a type, the self-type encoding when it has no parameters, and the computing definitions
+# A MONOMORPHIC OR POLYMORPHIC ENUM (no value indices): the eliminator `match__T`, `matchProp__T` targeting Prop, the
+# large eliminator `matchType__T` when small and subsingleton, the self-type encoding, and the computing definitions
 task encode-plain-enum
   take data, like elaboration-data
   take state, like alias-state
   take one, like statement
   take ctor-types, like list, like signature-entry
   take sound, like boolean
+  take param-names, like list, like text
+  take param-kinds, like list, like kernel-term
+  take is-hold, like boolean
   mark private
 
   sift one
     case record-type
       link name
-      link params
       link variants
       link truncation
-      save m, params/length
+      save m, param-names/length
       save n, variants/length
       save data-generics, make hash
-      walk params
+      walk param-names
         take p
         take i
         data-generics/set(p, i)
@@ -1528,13 +2205,38 @@ task encode-plain-enum
               save j, subtract(j, 1)
           save eliminator, arrow(branch, eliminator)
           save i, subtract(i, 1)
-      save eliminator, with-params(m, erased-pi(type-zero(), arrow(applied-self(name, m, add(m, 1), no-terms()), eliminator)))
+      save prop-eliminator, with-param-kinds(param-kinds, erased-pi(t-prop(), arrow(applied-self(name, m, add(m, 1), no-terms()), eliminator)))
+      save eliminator, with-param-kinds(param-kinds, erased-pi(type-zero(), arrow(applied-self(name, m, add(m, 1), no-terms()), eliminator)))
       fork test, has-free-var(eliminator, 0)
         hold
           save sound, false
       fork test, is-equal(sound, false)
         hold
           back
+
+      # subsingleton check for `mark hold` plain enums: 0 cases, or 1 case whose every field inhabits Prop
+      save subsingleton, true
+      fork test, is-hold
+        hold
+          fork test, is-above(n, 1)
+            hold
+              save subsingleton, false
+            miss
+              fork test, is-equal(n, 1)
+                hold
+                  save v0, get(variants, 0)
+                  save prop-binders, prop-param-levels(param-kinds)
+                  walk v0/fields
+                    take field
+                    take fi
+                    sift kernel-type-at(state, some-type(field/type), add(m, fi), data-generics, data/named-types, field-scope(v0/fields, fi, m), data/variant-to-enum)
+                      case some
+                        link ft
+                        fork test, is-equal(term-inhabits-prop(ft, prop-binders, data/prop-types, add(m, fi)), false)
+                          hold
+                            save subsingleton, false
+                      case none
+                        save subsingleton, false
 
       walk ctor-types
         take ctor
@@ -1543,16 +2245,27 @@ task encode-plain-enum
         take variant
         push-owner(data/variant-to-enum, variant/name, name)
         data/variant-field-info/set(ctor-key(name, variant/name), variant-field-infos(data, state, variant/fields, m, data-generics))
+        fork test, is-hold
+          hold
+            push-prop-const(data, ctor-key(name, variant/name), add(m, variant/fields/length))
       save names, make list
       walk variants
         take variant
         push(names, variant/name)
       data/variant-names/set(name, names)
       data/type-former-arity/set(name, m)
-      push(data/signature, signature-of(<match__{name}>, eliminator))
+      data/type-former-param-kinds/set(name, param-kinds)
+      push(data/signature, signature-of(<matchProp__{name}>, prop-eliminator))
+      push-prop-const(data, <matchProp__{name}>, add(add(m, n), 2))
+      save allow-data-elim, or(is-equal(is-hold, false), subsingleton)
+      fork test, allow-data-elim
+        hold
+          push(data/signature, signature-of(<match__{name}>, eliminator))
+        miss
+          data/non-subsingleton-hold/set(name, true)
 
-      # the LARGE eliminator matchType__T, into Type1
-      save large-sound, true
+      # the LARGE eliminator matchType__T, into Type1 (only when data elimination is permitted)
+      save large-sound, allow-data-elim
       save large-motive, arrow(applied-self(name, m, m, no-terms()), type-one())
       save large-branches, make list
       walk variants
@@ -1608,7 +2321,7 @@ task encode-plain-enum
               save large, arrow(get(large-branches, v), large)
               save v, subtract(v, 1)
           save large, arrow(large-motive, large)
-          save large, with-params(m, large)
+          save large, with-param-kinds(param-kinds, large)
           fork test, is-equal(has-free-var(large, 0), false)
             hold
               push(data/signature, signature-of(<matchType__{name}>, large))
@@ -1621,8 +2334,8 @@ task encode-plain-enum
                   save v, add(v, 1)
               push(data/enum-defs, named-term-of(<matchType__{name}>, lambdas(add(add(m, n), 2), large-body)))
 
-      # the self-type encoding, for a param-less enum
-      fork test, is-equal(m, 0)
+      # the self-type encoding, for a param-less non-hold enum
+      fork test, and(is-equal(m, 0), is-equal(is-hold, false))
         hold
           save body, apply-term(variable(n), variable(add(n, 1)))
           save i, subtract(n, 1)
@@ -1662,11 +2375,16 @@ task encode-plain-enum
         hook hold
           save ebody, apply-term(ebody, variable(subtract(subtract(n, 1), j)))
           save j, add(j, 1)
-      push(data/enum-defs, named-term-of(<match__{name}>, lambdas(add(add(m, n), 2), ebody)))
+      save elim-lam, lambdas(add(add(m, n), 2), ebody)
+      push(data/enum-defs, named-term-of(<matchProp__{name}>, elim-lam))
+      fork test, allow-data-elim
+        hold
+          push(data/enum-defs, named-term-of(<match__{name}>, elim-lam))
     miss
       back
 
-# A STRUCT: a constructor and one projection per field, with their computing definitions
+# A STRUCT: a constructor and one projection per field (supporting type/family parameters, dependent fields,
+# `mark hold` structs, and universe-polymorphic structs like `form category` with `head u, like rank`)
 task encode-struct
   take data, like elaboration-data
   take state, like alias-state
@@ -1677,28 +2395,86 @@ task encode-struct
     case record-type
       link name
       link fields
+      save is-hold, is-equal(one/hold, true)
+      save heads, split-form-heads(one)
+      save param-names, heads/param-names
+      save m, param-names/length
+      save has-ranks, is-above(heads/rank-count, 0)
+      save param-kinds, make list
+      sift resolve-param-kinds(data, state, param-names, heads/param-types)
+        case some
+          link resolved
+          save param-kinds, resolved
+        case none
+          back
+      save data-generics, make hash
+      walk param-names
+        take p
+        take i
+        data-generics/set(p, i)
       save field-types, make list
+      save large, false
+      save struct-level, lit-level(0)
+      save has-universe-field, false
       walk fields
         take field
-        sift kernel-type(state, field/type, data/named-types)
+        take i
+        save fscope, record-field-scope(fields, i, m)
+        sift kernel-type-at(state, some-type(field/type), add(m, i), data-generics, data/named-types, fscope, data/variant-to-enum)
           case some
             link found
+            fork test, mentions-universe(found)
+              hold
+                save has-universe-field, true
+                save struct-level, max-level(struct-level, field-universe-level(found))
+                fork test, and(is-equal(has-ranks, false), is-equal(large, false))
+                  hold
+                    save large, true
+                    data/large-forms/set(name, field/name)
             push(field-types, found)
           case none
             back
-      save self, constant(name)
-      save ctor, self
-      save i, subtract(field-types/length, 1)
+      data/type-former-arity/set(name, m)
+      data/type-former-param-kinds/set(name, param-kinds)
+      # a rank-polymorphic struct (`form category` with `head u, like rank`) elevates to Type(max of field universes),
+      # strictly above every field's universe, so projecting its type-carrying fields is sound (no Hurkens paradox)
+      fork test, and(has-ranks, has-universe-field)
+        hold
+          data/type-former-level/set(name, struct-level)
+      save k, fields/length
+      save self-ctor, applied-self(name, m, add(m, k), no-terms())
+      save ctor, self-ctor
+      save i, subtract(k, 1)
       walk test
         hook test, is-minimum(i, 0)
         hook hold
           save ctor, arrow(get(field-types, i), ctor)
           save i, subtract(i, 1)
+      save ctor, with-param-kinds(param-kinds, ctor)
+      fork test, has-free-var(ctor, 0)
+        hold
+          back
       push(data/signature, signature-of(<make__{name}>, ctor))
+      fork test, is-hold
+        hold
+          push-prop-const(data, <make__{name}>, add(m, k))
+      save prop-binders, prop-param-levels(param-kinds)
+      save self-proj, applied-self(name, m, m, no-terms())
       walk fields
         take field
         take i
-        push(data/signature, signature-of(<{name}__{field/name}>, arrow(self, get(field-types, i))))
+        save ftype, get(field-types, i)
+        save blocked-large, and(is-equal(has-ranks, false), mentions-universe(ftype))
+        fork test, not(blocked-large)
+          hold
+            save proj-ret, subst-struct-field-refs(ftype, 0, m, i, name, fields)
+            save proj-type, with-param-kinds(param-kinds, arrow(self-proj, proj-ret))
+            fork test, is-equal(has-free-var(proj-type, 0), false)
+              hold
+                push(data/signature, signature-of(<{name}__{field/name}>, proj-type))
+                fork test, term-inhabits-prop(ftype, prop-binders, data/prop-types, add(m, i))
+                  hold
+                    push-prop-const(data, <{name}__{field/name}>, add(m, 1))
       save names, make list
       walk fields
         take field
@@ -1714,41 +2490,63 @@ task encode-struct
             bind type, some-term(get(field-types, i))
         push(infos, info)
       data/record-field-info/set(name, infos)
-      save k, fields/length
-      push(data/enum-defs, named-term-of(<make__{name}>, constructor-encoding(0, k, 1, 0)))
+      push(data/enum-defs, named-term-of(<make__{name}>, constructor-encoding(0, k, 1, m)))
       walk fields
         take field
         take i
-        save selector, lambdas(k, variable(subtract(subtract(k, 1), i)))
-        save motive
-          make lam
-            bind body, get(field-types, i)
-        push(data/enum-defs, named-term-of(<{name}__{field/name}>, lambdas(1, apply-term(apply-term(variable(0), motive), selector))))
+        save ftype, get(field-types, i)
+        save blocked-large, and(is-equal(has-ranks, false), mentions-universe(ftype))
+        fork test, not(blocked-large)
+          hold
+            save selector, lambdas(k, variable(subtract(subtract(k, 1), i)))
+            save motive
+              make lam
+                bind body, subst-struct-field-refs(ftype, 0, m, i, name, fields)
+            push(data/enum-defs, named-term-of(<{name}__{field/name}>, lambdas(add(m, 1), apply-term(apply-term(variable(0), motive), selector))))
     miss
       back
 
-# the type former's kind: `Type0 -> .. -> nat -> .. -> Type0`, a type parameter per arrow and then a value index
+# the type former's kind: `K_0 -> .. -> I_0 -> .. -> Prop | Type l | Type 0`
 task former-type
   take data, like elaboration-data
   take name, like text
   like kernel-term
   mark private
 
-  save arity, 0
-  fork test, data/type-former-arity/has(name)
-    hold
-      save arity, data/type-former-arity/get(name)
   save index-kinds, make list
   fork test, data/type-former-indices/has(name)
     hold
       save index-kinds, data/type-former-indices/get(name)
   save type, type-zero()
+  fork test, data/prop-types/has(name)
+    hold
+      save type, t-prop()
+    miss
+      fork test, data/type-former-level/has(name)
+        hold
+          save type
+            make kernel-term/type
+              bind level, data/type-former-level/get(name)
   save i, subtract(index-kinds/length, 1)
   walk test
     hook test, is-minimum(i, 0)
     hook hold
       save type, arrow(get(index-kinds, i), type)
       save i, subtract(i, 1)
+  fork test, data/type-former-param-kinds/has(name)
+    hold
+      save param-kinds, data/type-former-param-kinds/get(name)
+      save p, subtract(param-kinds/length, 1)
+      walk test
+        hook test, is-minimum(p, 0)
+        hook hold
+          save type, arrow(get(param-kinds, p), type)
+          save p, subtract(p, 1)
+      back type
+  save arity, 0
+  fork test, data/type-former-arity/has(name)
+    hold
+      save arity, data/type-former-arity/get(name)
   save p, 0
   walk test
     hook test, is-below(p, arity)
@@ -1808,11 +2606,20 @@ task encode-functions
         link params
         link result
         save generic-levels, make hash
+        save generic-kinds, make list
+        save type-generic-count, 0
         walk generics
           take g
-          take i
-          generic-levels/set(g/name, i)
-        save arity, add(generics/length, params/length)
+          fork test, is-unequal(g/index, <rank>)
+            hold
+              generic-levels/set(g/name, type-generic-count)
+              fork test, is-equal(g/index, <hold>)
+                hold
+                  push(generic-kinds, t-prop())
+                miss
+                  push(generic-kinds, type-zero())
+              save type-generic-count, add(type-generic-count, 1)
+        save arity, add(type-generic-count, params/length)
         save declared-result, make none
         save declared-params, make list
         sift one/declared
@@ -1824,7 +2631,7 @@ task encode-functions
               push(declared-params, p)
           case none
             save declared-result, declared-result
-        save result-type, kernel-type-at(state, faithful(declared-result, result, same-value-args), arity, generic-levels, data/named-types, value-param-scope(params, generics/length, params/length), data/variant-to-enum)
+        save result-type, kernel-type-at(state, faithful(declared-result, result, same-value-args), arity, generic-levels, data/named-types, value-param-scope(params, type-generic-count, params/length), data/variant-to-enum)
         save param-types, make list
         save unread, -1
         walk params
@@ -1834,7 +2641,7 @@ task encode-functions
           fork test, is-below(i, declared-params/length)
             hold
               save declared-type, get(declared-params, i)/type
-          sift kernel-type-at(state, faithful(declared-type, p/type, same-value-args), add(generics/length, i), generic-levels, data/named-types, value-param-scope(params, generics/length, i), data/variant-to-enum)
+          sift kernel-type-at(state, faithful(declared-type, p/type, same-value-args), add(type-generic-count, i), generic-levels, data/named-types, value-param-scope(params, type-generic-count, i), data/variant-to-enum)
             case some
               link found
               push(param-types, found)
@@ -1866,13 +2673,22 @@ task encode-functions
               hook hold
                 save type, arrow(get(param-types, i), type)
                 save i, subtract(i, 1)
-            walk generics
-              take g
-              save type, erased-pi(type-zero(), type)
+            save type, with-param-kinds(generic-kinds, type)
             data/function-type/set(name, type)
-            data/function-generics/set(name, generics/length)
+            data/function-generics/set(name, type-generic-count)
             data/representable/set(name, true)
             push(data/signature, signature-of(name, type))
+            # if the task returns a proposition (`Prop`), register it as a proof-producing constant for proof irrelevance
+            save task-prop-binders, prop-param-levels(generic-kinds)
+            walk param-types
+              take pt
+              take pi
+              fork test, kind-ends-in-prop(pt)
+                hold
+                  task-prop-binders/set(add(type-generic-count, pi), true)
+            fork test, term-inhabits-prop(found-result, task-prop-binders, data/prop-types, arity)
+              hold
+                push-prop-const(data, name, arity)
           case none
             turn next
       miss
@@ -1930,18 +2746,26 @@ task elaboration-data-of
       bind family-index-types, make hash
       bind variant-index-heads, make hash
       bind truncations, make list
+      bind prop-types, make hash
+      bind prop-consts, make list
+      bind non-subsingleton-hold, make hash
+      bind type-former-level, make hash
+      bind type-former-param-kinds, make hash
       bind function-type, make hash
       bind function-generics, make hash
       bind representable, make hash
       bind unreadable, make hash
 
-  # the named types: each form, and each task answering `type` (a type former the program may apply)
+  # the named types: each form, and each task answering `type`, `hold`, or `sort` (a type former or predicate)
   walk program
     take one
     sift one
       case record-type
         link name
         data/named-types/set(name, true)
+        fork test, is-equal(one/hold, true)
+          hold
+            data/prop-types/set(name, true)
       case function
         link name
         link result
@@ -1951,7 +2775,7 @@ task elaboration-data-of
             sift written
               case named
                 link result-name
-                fork test, is-equal(result-name, <type>)
+                fork test, or(is-equal(result-name, <type>), or(is-equal(result-name, <hold>), is-equal(result-name, <sort>)))
                   hold
                     data/named-types/set(name, true)
               miss
@@ -1978,16 +2802,16 @@ task elaboration-data-of
       miss
         turn next
 
-  # every polymorphic form's former takes its type parameters, a struct's included
+  # every polymorphic form's former takes its uniform parameters, a struct's included
   walk program
     take one
     sift one
       case record-type
         link name
-        link params
-        fork test, is-above(params/length, 0)
+        save heads, split-form-heads(one)
+        fork test, is-above(heads/param-names/length, 0)
           hold
-            data/type-former-arity/set(name, params/length)
+            data/type-former-arity/set(name, heads/param-names/length)
       miss
         turn next
 
@@ -1996,17 +2820,24 @@ task elaboration-data-of
     take one
     sift one
       case record-type
+        link fields
         link variants
         fork test, is-above(variants/length, 0)
           hold
             encode-enum(data, state, one)
           miss
-            encode-struct(data, state, one)
+            fork test, and(is-equal(one/hold, true), is-equal(fields/length, 0))
+              hold
+                encode-empty-hold(data, state, one)
+              miss
+                encode-struct(data, state, one)
       miss
         turn next
   save encoded, data/signature
 
   save assembled, base-signature()
+  # `quotInd` produces proofs in Prop, subject to definitional proof irrelevance
+  push-prop-const(data, <quotInd>, 5)
   walk literals
     take value
     push(assembled, signature-of(number-literal-constant(value), number-term()))

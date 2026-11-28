@@ -670,6 +670,66 @@ ${decodes(
   )
 }
 
+// a plain struct with a field typed `type` would also make Type0 a retract via its computing projection `box__t`
+{
+  const result = compiles(`${TYPES}
+form box
+  link t, like type
+
+task unwrap
+  take b, like box
+  like type
+  send back
+    read b/t
+${decodes(
+  `      call unwrap
+        make box
+          bind t
+            read nat`,
+  'nat',
+)}`)
+
+  ok(
+    'a struct with a field typed `type` gets no computing projection: unwrap (make box nat) == nat is refused',
+    !result.ok && result.large,
+    result.ok
+      ? 'unwrap (make box nat) == nat checked, so Type0 is a retract of box and part 2 applies'
+      : result.codes,
+  )
+}
+
+{
+  const result = compiles(`${TYPES}
+form pair
+  link a, like nat
+  link b, like bool
+
+task first
+  take p, like pair
+  like nat
+  send back
+    read p/a
+
+rule first-computes
+  show hold
+    call is-equal
+      call first
+        make pair
+          bind a
+            make zero
+          bind b
+            make true
+      make zero
+  calm hold
+`)
+
+  ok(
+    'small: a plain struct with small fields still computes its projections (first (pair zero true) == zero)',
+    result.ok,
+    result.codes,
+  )
+}
+
 // ---- 4. proof irrelevance holds for a truncation's constructor at its own arity, and nowhere past it ----
 // `mark prop` makes any two `wrap x` equal. The eliminator's computing rule applies `wrap x` to a motive and branches,
 // and then the LAST argument is a branch: `out1 (wrap true)` (branch \v. true) and `out2 (wrap true)` (branch \v. false)

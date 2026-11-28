@@ -10,8 +10,13 @@
 import * as judging from '@term/make/code/check/judging'
 import * as judgeCall from '@term/make/code/check/judge-call'
 
-// universe levels, max(constant, max over (variable + offset)), and multiplicities, the {0, 1, ω} semiring
-export type Level = { constant: number; vars: Map<string, number> }
+// universe levels, max(constant, max over (variable + offset), imax pairs), and multiplicities, the {0, 1, ω} semiring
+export type LevelPair = { domain: Level; codomain: Level; offset: number }
+export type Level = {
+  constant: number
+  vars: Map<string, number>
+  imaxes?: LevelPair[]
+}
 export type Mult = 0 | 1 | 'many'
 
 // ---- terms (de Bruijn indices). A lam's `name` is read only to print an error ----
@@ -20,6 +25,8 @@ export type Term =
   | { tag: 'meta'; id: number }
   | { tag: 'const'; name: string }
   | { tag: 'type'; level: Level }
+  | { tag: 'prop' }
+  | { tag: 'sort'; level: Level }
   | { tag: 'pi'; mult: Mult; domain: Term; codomain: Term }
   | { tag: 'lam'; body: Term; name?: string }
   | { tag: 'app'; fun: Term; arg: Term }
@@ -41,9 +48,11 @@ type Elim =
   | { e: 'snd' }
 export type Value =
   | { v: 'type'; level: Level }
+  | { v: 'prop' }
+  | { v: 'sort'; level: Level }
   | { v: 'pi'; mult: Mult; domain: Value; codomain: Closure }
   | { v: 'lam'; body: Closure }
-  | { v: 'neutral'; head: number; spine: Elim[] }
+  | { v: 'neutral'; head: number; spine: Elim[]; proof?: boolean }
   | { v: 'rigid'; name: string; spine: Elim[] }
   | { v: 'flex'; id: number; spine: Elim[] }
   | { v: 'id'; type: Value; left: Value; right: Value }
@@ -109,24 +118,34 @@ export const varLevel = (name: string): Level => judging.varLevel(name)
 export const succLevel = (level: Level): Level =>
   judging.succLevel(level)
 export const maxLevel = (a: Level, b: Level): Level =>
-  judging.maxLevel(a, b)
+  judging.maxLevel(a as never, b as never) as Level
+export const imaxLevel = (a: Level, b: Level): Level =>
+  judging.imaxLevel(a as never, b as never) as Level
 // the universe a Pi inhabits: impredicative at the bottom (literally Type 0), predicative above
 export const piLevel = (
   domainLevel: Level,
   codomainLevel: Level,
-): Level => judging.piLevel(domainLevel, codomainLevel)
+): Level => judging.piLevel(domainLevel as never, codomainLevel as never) as Level
 export const eqLevel = (a: Level, b: Level): boolean =>
-  judging.eqLevel(a, b)
+  judging.eqLevel(a as never, b as never)
 export const neutralVar = (level: number): Value =>
   judging.neutralVar(level) as Value
 
-// transparent definitions (delta reduction), truncations WITH their arity, the circle's computation rules
+// transparent definitions (delta reduction), truncations WITH their arity, Prop constants/types, the circle's rules
 export const defineConstant = (name: string, value: Value): void =>
   judging.defineConstant(state, name, value as never)
 export const registerTruncation = (name: string, arity: number): void =>
   judging.registerTruncation(state, name, arity)
 export const isTruncationConstructor = (name: string): boolean =>
   judging.isTruncationConstructor(state, name)
+export const registerPropConst = (name: string, arity: number): void =>
+  judging.registerPropConst(state, name, arity)
+export const isPropConst = (name: string): boolean =>
+  judging.isPropConst(state, name)
+export const registerPropType = (name: string): void =>
+  judging.registerPropType(state, name)
+export const isPropType = (name: string): boolean =>
+  judging.isPropType(state, name)
 export const enableCircle = (): void => judging.enableCircle(state)
 export const resetDefinitions = (): void =>
   judging.resetDefinitions(state)
@@ -218,7 +237,8 @@ export const bind = (
   type: Value,
   name = '',
 ): Context =>
-  judging.bindContext(
+  judging.bindIn(
+    state,
     context as never,
     mult,
     type as never,

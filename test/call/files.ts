@@ -291,6 +291,47 @@ ok(
   )
 }
 
+// ---- `mark trim` (and transitional `mark lean`) in role.tree ----
+
+{
+  const { projectLeanOf } = await import('@term/call/code/role-of')
+
+  const trimRoot = tempDir('term-role-trim-')
+  const put3 = (name: string, text: string): void => {
+    mkdirSync(dirname(join(trimRoot, name)), { recursive: true })
+    writeFileSync(join(trimRoot, name), text)
+  }
+
+  put3('deck.tree', 'deck @term/probe\n  code <0.0.1>\n')
+  put3(
+    'base/role.tree',
+    'role code\n  mark trim\n  take @/code/trim/**/*.tree\n\nrole code\n  mark lean\n  take @/code/legacy/**/*.tree\n\nrole code\n  take @/code/long/**/*.tree\n',
+  )
+  put3('code/trim/a.tree', 'task t\n')
+  put3('code/legacy/b.tree', 'task t\n')
+  put3('code/long/c.tree', 'task t\n')
+
+  const leanOf = projectLeanOf(trimRoot)
+
+  ok(
+    '`mark trim` enables minimal mode in role.tree',
+    leanOf(join(trimRoot, 'code/trim/a.tree')) === true,
+    String(leanOf(join(trimRoot, 'code/trim/a.tree'))),
+  )
+
+  ok(
+    '`mark lean` remains accepted during the transition',
+    leanOf(join(trimRoot, 'code/legacy/b.tree')) === true,
+    String(leanOf(join(trimRoot, 'code/legacy/b.tree'))),
+  )
+
+  ok(
+    'a role rule without `mark trim` or `mark lean` stays in long mode',
+    leanOf(join(trimRoot, 'code/long/c.tree')) === false,
+    String(leanOf(join(trimRoot, 'code/long/c.tree'))),
+  )
+}
+
 console.log(`\nfiles: ${pass} pass, ${fail} fail`)
 
 if (fail > 0) {
