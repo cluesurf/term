@@ -119,8 +119,9 @@ form term-state
   link data, like elaboration-data
   link aliases, like alias-state
   link declared-arity, like hash, like text, like arity
-  # the context levels of the task being checked's erased generic binders, and the same binders by name
+  # the context levels and sorts (`Type 0` or `Prop`) of the task being checked's erased generic binders, and by name
   link generic-levels, like list, like number
+  link generic-kinds, like list, like kernel-term
   link generics, like hash, like text, like number
   link type0-value, like kernel-value
   # the names a closure in the task being checked reads or writes, which the face sets: a closure reads a variable when
@@ -195,6 +196,7 @@ task new-term-state
       bind aliases, aliases
       bind declared-arity, arities
       bind generic-levels, make list
+      bind generic-kinds, make list
       bind generics, make hash
       bind type0-value, type0-value
       bind captured, make hash
@@ -552,28 +554,84 @@ task is-digit
 
 # ---- metavariables ----
 
-# a fresh type metavariable for one erased generic argument at a call site. Inside a generic task's body it is
-# abstracted over the enclosing generic binders and applied to them (a contextual metavariable), so unification can
-# solve it TO an enclosing generic
-task contextual-type-meta
+# a fresh type/prop metavariable of sort `target-sort` (`Type 0` or `Prop`) for one erased generic argument at a call
+# site. Inside a generic task's body it is abstracted over the enclosing generic binders (preserving each binder's
+# actual sort: `Prop` for `head p, like hold`, `Type 0` for `head a`) and applied to them, so unification can solve it
+# a fresh metavariable abstracted over the full local context `ctx` (with erased binders, so it can solve against any
+# in-scope generic, local parameter, or pattern binder without consuming linear multiplicities).
+task contextual-meta-of
   take ts, like term-state
   take ctx, like context
+  take target-sort, like kernel-term
   like kernel-term
 
   save st, ts/st
+  save no-env, no-values()
+  fork test, is-equal(ctx/level, 0)
+    hold
+      back fresh-meta(st, evaluate(st, no-env, target-sort))
+  fork test, is-equal(ctx/types/length, ctx/level)
+    hold
+      save pi, target-sort
+      save k, 0
+      walk test
+        hook test, is-below(k, ctx/types/length)
+        hook hold
+          save lv, subtract(subtract(ctx/level, k), 1)
+          save dom, quote(st, lv, get(ctx/types, k))
+          save pi, erased-pi(dom, pi)
+          save k, add(k, 1)
+      save out, fresh-meta(st, evaluate(st, no-env, pi))
+      save l, 0
+      walk test
+        hook test, is-below(l, ctx/level)
+        hook hold
+          save out, apply-term(out, variable(subtract(subtract(ctx/level, l), 1)))
+          save l, add(l, 1)
+      back out
   fork test, is-equal(ts/generic-levels/length, 0)
     hold
-      back fresh-meta(st, ts/type0-value)
-  save pi, type-zero()
-  walk ts/generic-levels
-    take one
-    save pi, erased-pi(type-zero(), pi)
-  save no-env, no-values()
+      back fresh-meta(st, evaluate(st, no-env, target-sort))
+  save pi, target-sort
+  save gi, subtract(ts/generic-levels/length, 1)
+  walk test
+    hook test, is-minimum(gi, 0)
+    hook hold
+      save bkind, type-zero()
+      fork test, is-below(gi, ts/generic-kinds/length)
+        hold
+          save bkind, get(ts/generic-kinds, gi)
+      save pi, erased-pi(bkind, pi)
+      save gi, subtract(gi, 1)
   save out, fresh-meta(st, evaluate(st, no-env, pi))
   walk ts/generic-levels
     take l
     save out, apply-term(out, variable(subtract(subtract(ctx/level, l), 1)))
   back out
+
+task contextual-type-meta
+  take ts, like term-state
+  take ctx, like context
+  like kernel-term
+
+  back contextual-meta-of(ts, ctx, type-zero())
+
+task pi-domain-sort
+  take st, like judge-state
+  take value, like kernel-value
+  like kernel-term
+  mark private
+
+  sift value
+    case pi
+      link domain
+      sift whnf(st, domain)
+        case prop
+          back make kernel-term/prop
+        miss
+          back type-zero()
+    miss
+      back type-zero()
 
 task kernel-type-in
   take ts, like term-state
@@ -1083,7 +1141,7 @@ task call-term
               walk test
                 hook test, is-erased-universe-pi(st, peeled)
                 hook hold
-                  push(witnesses, contextual-type-meta(ts, ctx))
+                  push(witnesses, contextual-meta-of(ts, ctx, pi-domain-sort(st, peeled)))
                   save peeled, whnf(st, close-over(st, pi-closure(peeled), neutral-var(ctx/level)))
           save out, variable(local-index)
           walk witnesses
@@ -1115,11 +1173,19 @@ task call-term
       fork test, data/function-generics/has(callee-name)
         hold
           save generic-count, data/function-generics/get(callee-name)
+      save callee-kinds, make list
+      fork test, data/function-generic-kinds/has(callee-name)
+        hold
+          save callee-kinds, data/function-generic-kinds/get(callee-name)
       save g, 0
       walk test
         hook test, is-below(g, generic-count)
         hook hold
-          push(type-arguments, contextual-type-meta(ts, ctx))
+          save gsort, type-zero()
+          fork test, is-below(g, callee-kinds/length)
+            hold
+              save gsort, get(callee-kinds, g)
+          push(type-arguments, contextual-meta-of(ts, ctx, gsort))
           save g, add(g, 1)
       # the value-parameter types past the erased binders, a closed one kept as a guide for its argument
       save domains, make list
@@ -1355,12 +1421,20 @@ task record-term
             back no-term()
       # the erased type parameters first: contextual metavariables, or the expected type's own arguments
       save arity, former-arity(data, enum-name)
+      save enum-kinds, make list
+      fork test, data/type-former-param-kinds/has(enum-name)
+        hold
+          save enum-kinds, data/type-former-param-kinds/get(enum-name)
       save witnesses, make list
       save w, 0
       walk test
         hook test, is-below(w, arity)
         hook hold
-          push(witnesses, contextual-type-meta(ts, ctx))
+          save wsort, type-zero()
+          fork test, is-below(w, enum-kinds/length)
+            hold
+              save wsort, get(enum-kinds, w)
+          push(witnesses, contextual-meta-of(ts, ctx, wsort))
           save w, add(w, 1)
       save has-expected-witnesses, false
       fork test, is-above(arity, 0)
@@ -1449,12 +1523,20 @@ task record-term
   save struct-arity, former-arity(data, name)
   fork test, is-above(struct-arity, 0)
     hold
+      save struct-kinds, make list
+      fork test, data/type-former-param-kinds/has(name)
+        hold
+          save struct-kinds, data/type-former-param-kinds/get(name)
       save witnesses, make list
       save sw, 0
       walk test
         hook test, is-below(sw, struct-arity)
         hook hold
-          push(witnesses, contextual-type-meta(ts, ctx))
+          save ssort, type-zero()
+          fork test, is-below(sw, struct-kinds/length)
+            hold
+              save ssort, get(struct-kinds, sw)
+          push(witnesses, contextual-meta-of(ts, ctx, ssort))
           save sw, add(sw, 1)
       sift expected
         case some
@@ -3312,11 +3394,15 @@ task match-term
   fork test, is-above(index-count, 0)
     hold
       back indexed-match(ts, enum-name, subject, subject-type-args, index-count, branches, use-inversion, refine-at-head, discrim-pos, subject-index-head, ctx, result-value)
-  # A DEPENDENT MATCH on a plain form: the large eliminator with the motive `\x. A[subject := x]`
+  # A DEPENDENT MATCH on a plain form: `matchDepProp__T` when targeting `Prop`, else `matchType__T`
   sift subject
     case var
       link index
-      fork test, ctx/globals/has(<matchType__{enum-name}>)
+      save dep-elim, <matchType__{enum-name}>
+      fork test, and(target-is-prop, ctx/globals/has(<matchDepProp__{enum-name}>))
+        hold
+          save dep-elim, <matchDepProp__{enum-name}>
+      fork test, ctx/globals/has(dep-elim)
         hold
           save subject-level, subtract(subtract(ctx/level, index), 1)
           save motive-depth, add(ctx/level, 1)
@@ -3330,7 +3416,7 @@ task match-term
                 hold
                   note-miss(ts, <a dependent match that falls through>)
                   back no-term()
-              save out, constant(<matchType__{enum-name}>)
+              save out, constant(dep-elim)
               walk subject-type-args
                 take a
                 save out, apply-term(out, a)
@@ -3685,10 +3771,14 @@ task try-convoy-match
   save elim-name, <match__{enum-name}>
   fork test, is-equal(index-count, 0)
     hold
-      fork test, not(ctx/globals/has(<matchType__{enum-name}>))
+      fork test, and(target-is-prop, ctx/globals/has(<matchDepProp__{enum-name}>))
         hold
-          back no-term()
-      save elim-name, <matchType__{enum-name}>
+          save elim-name, <matchDepProp__{enum-name}>
+        miss
+          fork test, not(ctx/globals/has(<matchType__{enum-name}>))
+            hold
+              back no-term()
+          save elim-name, <matchType__{enum-name}>
     miss
       fork test, and(target-is-prop, ctx/globals/has(<matchProp__{enum-name}>))
         hold

@@ -1099,6 +1099,83 @@ task primitive-kernel-type
 # a surface type as a kernel type term at binder `depth`: a generic by its de Bruijn variable, a value parameter used as
 # a type family applied to its value arguments, a transparent alias as the type it names, a known named type as its
 # constant applied to its type and value arguments, an array, a function type as an arrow chain. None for anything else
+task resolve-type-arg-expr
+  take state, like alias-state
+  take value-arg, like expression
+  take depth, like number
+  take generics, like hash, like text, like number
+  take known, like hash, like text, like boolean
+  take value-scope, like hash, like text, like number
+  take owners, like hash, like text, like list, like text
+  like maybe, like kernel-term
+  mark private
+
+  sift value-arg
+    case variable
+      link arg-name
+      fork test, is-equal(arg-name, <hold>)
+        hold
+          save found, t-prop()
+          back make(some, found)
+      fork test, is-equal(arg-name, <type>)
+        hold
+          save found, type-zero()
+          back make(some, found)
+      fork test, generics/has(arg-name)
+        hold
+          save resolved-var, variable(subtract(subtract(depth, generics/get(arg-name)), 1))
+          back make(some, resolved-var)
+      fork test, known/has(arg-name)
+        hold
+          save resolved-const, constant(arg-name)
+          back make(some, resolved-const)
+      back primitive-kernel-type(arg-name)
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link callee-name
+          save head-found, make none
+          fork test, generics/has(callee-name)
+            hold
+              save hv, variable(subtract(subtract(depth, generics/get(callee-name)), 1))
+              save head-found, make(some, hv)
+            miss
+              fork test, value-scope/has(callee-name)
+                hold
+                  save hv, variable(subtract(subtract(depth, value-scope/get(callee-name)), 1))
+                  save head-found, make(some, hv)
+                miss
+                  fork test, or(known/has(callee-name), state/callable/has(callee-name))
+                    hold
+                      save hc, constant(callee-name)
+                      save head-found, make(some, hc)
+          sift head-found
+            case none
+              back make none
+            case some
+              link base-term
+              save cur, base-term
+              walk args
+                take sub
+                sift index-term-with(sub, depth, value-scope, owners, state/callable, state, make none)
+                  case some
+                    link vterm
+                    save cur, apply-term(cur, vterm)
+                  case none
+                    sift resolve-type-arg-expr(state, sub, depth, generics, known, value-scope, owners)
+                      case some
+                        link tterm
+                        save cur, apply-term(cur, tterm)
+                      case none
+                        back make none
+              back make(some, cur)
+        miss
+          back make none
+    miss
+      back make none
+
 task kernel-type-at
   take state, like alias-state
   take given, like maybe, like type
@@ -1166,18 +1243,34 @@ task kernel-type-at
                       back make none
               save found, t-sort(lit-level(0))
               back make(some, found)
-          # A TYPE FAMILY: a value parameter used as a type, applied to values (`like p(value)` / `like p, bind x, read value`)
-          fork test, and(value-scope/has(name), is-equal(type-args/length, 0))
+          # A TYPE FAMILY: a value parameter used as a type, applied to values (`like p(value)` / `like r(x, y)`)
+          fork test, value-scope/has(name)
             hold
               save family, variable(subtract(subtract(depth, value-scope/get(name)), 1))
-              walk index-args
-                take value-arg
-                sift index-term-with(value-arg, depth, value-scope, owners, state/callable, state, make none)
-                  case some
-                    link arg-term
-                    save family, apply-term(family, arg-term)
-                  case none
-                    back make none
+              fork test, is-above(index-args/length, 0)
+                hold
+                  walk index-args
+                    take value-arg
+                    sift index-term-with(value-arg, depth, value-scope, owners, state/callable, state, make none)
+                      case some
+                        link arg-term
+                        save family, apply-term(family, arg-term)
+                      case none
+                        sift resolve-type-arg-expr(state, value-arg, depth, generics, known, value-scope, owners)
+                          case some
+                            link arg-term
+                            save family, apply-term(family, arg-term)
+                          case none
+                            back make none
+                miss
+                  walk type-args
+                    take targ
+                    sift kernel-type-at(state, make(some, targ), depth, generics, known, value-scope, owners)
+                      case some
+                        link arg-term
+                        save family, apply-term(family, arg-term)
+                      case none
+                        back make none
               back make(some, family)
           fork test, generics/has(name)
             hold
@@ -1252,11 +1345,20 @@ task kernel-type-at
             hold
               save formal-indices, state/type-former-indices/get(name)
           save type-args-count, elab-type-args/length
+          save total-expected, add(formal-arity, formal-indices/length)
+          save skip-prefix, 0
+          fork test, and(is-above(formal-arity, 0), and(is-above(type-args-count, 0), is-above(add(type-args-count, index-args/length), total-expected)))
+            hold
+              save skip-prefix, subtract(add(type-args-count, index-args/length), total-expected)
           walk index-args
             take value-arg
             take vi
+            fork test, is-below(vi, skip-prefix)
+              hold
+                turn next
+            save adj-vi, subtract(vi, skip-prefix)
             save expected-ix, make none
-            save ix-pos, subtract(vi, subtract(formal-arity, type-args-count))
+            save ix-pos, subtract(adj-vi, subtract(formal-arity, type-args-count))
             fork test, and(is-minimum(ix-pos, 0), is-below(ix-pos, formal-indices/length))
               hold
                 save inst-ix, instantiate-index-type(get(formal-indices, ix-pos), 0, formal-arity, ix-pos, elab-type-args)
@@ -1266,26 +1368,9 @@ task kernel-type-at
                 link arg-term
                 save base, apply-term(base, arg-term)
               case none
-                # in trim dependent application (`like equal(a, x, y)` or `like equal(number, x, y)`), a type
-                # argument rides in `value-args` alongside value arguments
-                save resolved-type, make none
-                sift value-arg
-                  case variable
-                    link arg-name
-                    fork test, generics/has(arg-name)
-                      hold
-                        save resolved-var, variable(subtract(subtract(depth, generics/get(arg-name)), 1))
-                        save resolved-type, make(some, resolved-var)
-                      miss
-                        fork test, known/has(arg-name)
-                          hold
-                            save resolved-const, constant(arg-name)
-                            save resolved-type, make(some, resolved-const)
-                          miss
-                            save resolved-type, primitive-kernel-type(arg-name)
-                  miss
-                    save resolved-type, make none
-                sift resolved-type
+                # in trim dependent application (`like equal(a, x, y)`, `like conj(conj(p, q), r)`, etc.),
+                # type and prop arguments (including nested applications) ride in `value-args`
+                sift resolve-type-arg-expr(state, value-arg, depth, generics, known, value-scope, owners)
                   case some
                     link arg-term
                     save base, apply-term(base, arg-term)
@@ -1504,6 +1589,7 @@ form elaboration-data
   link mask-names, like hash, like text, like boolean
   link function-type, like hash, like text, like kernel-term
   link function-generics, like hash, like text, like number
+  link function-generic-kinds, like hash, like text, like list, like kernel-term
   link representable, like hash, like text, like boolean
   link unreadable, like hash, like text, like text
 
@@ -2556,14 +2642,17 @@ task encode-plain-enum
         miss
           data/non-subsingleton-hold/set(name, true)
 
-      # the LARGE eliminator matchType__T, into Type1 (only when data elimination is permitted)
+      # the dependent Prop eliminator `matchDepProp__T` (motive `T -> Prop`) and the LARGE eliminator `matchType__T`
+      # (motive `T -> Type 1`, only when data elimination is permitted and no field mentions a universe)
+      save dep-sound, true
       save large-sound, allow-data-elim
+      save dep-prop-motive, arrow(applied-self(name, m, m, no-terms()), t-prop())
       save large-motive, arrow(applied-self(name, m, m, no-terms()), type-one())
       save large-branches, make list
       walk variants
         take variant
         take v
-        fork test, is-equal(large-sound, false)
+        fork test, is-equal(dep-sound, false)
           hold
             halt
         save fields, variant/fields
@@ -2595,36 +2684,53 @@ task encode-plain-enum
                   hold
                     data/large-forms/set(name, get(fields, j)/name)
                     save large-sound, false
-                    halt
                 save branch, arrow(field-type, branch)
               case none
+                save dep-sound, false
                 save large-sound, false
                 halt
             save j, subtract(j, 1)
         push(large-branches, branch)
-      fork test, large-sound
+      fork test, dep-sound
         hold
-          save large, apply-term(variable(add(n, 1)), variable(0))
-          save large, arrow(applied-self(name, m, add(add(m, n), 1), no-terms()), large)
-          save v, subtract(n, 1)
+          save dep-body, apply-term(variable(0), variable(add(n, 1)))
+          save dv, 0
           walk test
-            hook test, is-minimum(v, 0)
+            hook test, is-below(dv, n)
             hook hold
-              save large, arrow(get(large-branches, v), large)
-              save v, subtract(v, 1)
-          save large, arrow(large-motive, large)
-          save large, with-param-kinds(param-kinds, large)
-          fork test, is-equal(has-free-var(large, 0), false)
+              save dep-body, apply-term(dep-body, variable(subtract(n, dv)))
+              save dv, add(dv, 1)
+          save dep-prop, apply-term(variable(add(n, 1)), variable(0))
+          save dep-prop, arrow(applied-self(name, m, add(add(m, n), 1), no-terms()), dep-prop)
+          save pv, subtract(n, 1)
+          walk test
+            hook test, is-minimum(pv, 0)
+            hook hold
+              save dep-prop, arrow(get(large-branches, pv), dep-prop)
+              save pv, subtract(pv, 1)
+          save dep-prop, arrow(dep-prop-motive, dep-prop)
+          save dep-prop, with-param-kinds(param-kinds, dep-prop)
+          fork test, is-equal(has-free-var(dep-prop, 0), false)
             hold
-              push(data/signature, signature-of(<matchType__{name}>, large))
-              save large-body, apply-term(variable(0), variable(add(n, 1)))
-              save v, 0
+              push(data/signature, signature-of(<matchDepProp__{name}>, dep-prop))
+              push-prop-const(data, <matchDepProp__{name}>, add(add(m, n), 2))
+              push(data/enum-defs, named-term-of(<matchDepProp__{name}>, lambdas(add(add(m, n), 2), dep-body)))
+          fork test, large-sound
+            hold
+              save large, apply-term(variable(add(n, 1)), variable(0))
+              save large, arrow(applied-self(name, m, add(add(m, n), 1), no-terms()), large)
+              save v, subtract(n, 1)
               walk test
-                hook test, is-below(v, n)
+                hook test, is-minimum(v, 0)
                 hook hold
-                  save large-body, apply-term(large-body, variable(subtract(n, v)))
-                  save v, add(v, 1)
-              push(data/enum-defs, named-term-of(<matchType__{name}>, lambdas(add(add(m, n), 2), large-body)))
+                  save large, arrow(get(large-branches, v), large)
+                  save v, subtract(v, 1)
+              save large, arrow(large-motive, large)
+              save large, with-param-kinds(param-kinds, large)
+              fork test, is-equal(has-free-var(large, 0), false)
+                hold
+                  push(data/signature, signature-of(<matchType__{name}>, large))
+                  push(data/enum-defs, named-term-of(<matchType__{name}>, lambdas(add(add(m, n), 2), dep-body)))
 
       # the self-type encoding, for a param-less non-hold enum
       fork test, and(is-equal(m, 0), is-equal(is-hold, false))
@@ -3121,7 +3227,7 @@ task encode-functions
         link name
         link generics
         link params
-        fork test, and(is-equal(generics/length, 0), is-equal(claims/has(name), false))
+        fork test, is-equal(claims/has(name), false)
           hold
             save names, make list
             walk params
@@ -3216,6 +3322,7 @@ task encode-functions
             save type, with-param-kinds(generic-kinds, type)
             data/function-type/set(name, type)
             data/function-generics/set(name, type-generic-count)
+            data/function-generic-kinds/set(name, generic-kinds)
             data/representable/set(name, true)
             push(data/signature, signature-of(name, type))
             # if the task returns a proposition (`Prop`), register it as a proof-producing constant for proof irrelevance
@@ -3295,6 +3402,7 @@ task elaboration-data-of
       bind mask-names, make hash
       bind function-type, make hash
       bind function-generics, make hash
+      bind function-generic-kinds, make hash
       bind representable, make hash
       bind unreadable, make hash
 
