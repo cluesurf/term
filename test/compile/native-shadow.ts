@@ -140,10 +140,13 @@ const namesAt = (env: Env, arity: number): string[] =>
   arity === TYPED_LAYER ? Object.keys(SWIFT_TYPED) : NAMES[env]
 
 // The stdlib modules whose runtimes the program reaches. Rust's regex, json and random runtimes need crates this
-// harness does not add, and they live in their own `mod`, as every Rust runtime does.
+// harness does not add, and they live in their own `mod`, as every Rust runtime does. The cryptography API is the
+// folder code/cryptography/, one module per runtime (crypto, cipher, eddsa, x25519): code/cryptography.tree is shelved
+// (mark draft), reaches no runtime, and the driver refuses it (term-self-host-001-1704).
+const CRYPTOGRAPHY = ['cryptography/digest', 'cryptography/cipher', 'cryptography/signature', 'cryptography/key-agreement']
 const LOADS: Record<Env, string[]> = {
-  kotlin: ['uuid', 'time', 'random', 'regex', 'json', 'path', 'cryptography', 'bytes'],
-  swift: ['uuid', 'time', 'random', 'regex', 'json', 'path', 'cryptography', 'bytes'],
+  kotlin: ['uuid', 'time', 'random', 'regex', 'json', 'path', ...CRYPTOGRAPHY, 'bytes'],
+  swift: ['uuid', 'time', 'random', 'regex', 'json', 'path', ...CRYPTOGRAPHY, 'bytes'],
   rust: ['time', 'path'],
 }
 

@@ -170,4 +170,25 @@ enum blocking {
       return false
     }
   }
+
+  // readlink(2): the target as written, never resolved, or "" when the path is no link (EINVAL) or not there. The
+  // buffer grows until the target fits, since readlink cuts a longer one without saying so
+  static func readLinkPath(_ path: String) -> String {
+    var size = 1024
+
+    while true {
+      var buffer = [CChar](repeating: 0, count: size)
+      #if canImport(Darwin)
+      let count = Darwin.readlink(path, &buffer, size)
+      #else
+      let count = Glibc.readlink(path, &buffer, size)
+      #endif
+      if count < 0 { return "" }
+      if count < size {
+        let bytes = buffer[0..<count].map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+      }
+      size *= 2
+    }
+  }
 }

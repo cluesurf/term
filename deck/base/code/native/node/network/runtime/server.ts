@@ -12,7 +12,7 @@ type SeedRequest = {
   url: string
   path: string
   query: string
-  headers: Record<string, string | string[] | undefined>
+  headers: Map<string, string>
   body: string
   dock: nodeHttp.IncomingMessage
 }
@@ -50,12 +50,21 @@ const server = {
         raw.on('end', () => {
           const body = Buffer.concat(chunks).toString('utf8')
           const url = new URL(raw.url ?? '/', 'http://localhost')
+          // the request's `headers` is a Term hash of text to text, which is a Map on node: node's own record of them
+          // answered no hash call (`has`, `get`), so a handler that read a header stopped the program (item
+          // term-self-host-001-1050). Names are node's, in lower case; a header sent twice is node's one value
+          const headers = new Map<string, string>()
+          for (const [name, value] of Object.entries(raw.headers)) {
+            if (value !== undefined) {
+              headers.set(name, Array.isArray(value) ? value.join(', ') : value)
+            }
+          }
           const request: SeedRequest = {
             method: raw.method ?? 'GET',
             url: raw.url ?? '/',
             path: url.pathname,
             query: url.search.replace(/^\?/, ''),
-            headers: raw.headers,
+            headers,
             body,
             dock: raw,
           }

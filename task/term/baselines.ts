@@ -342,10 +342,13 @@ async function main(): Promise<void> {
     process.exit(3)
   }
 
-  // --hold: run this whole command again inside the line lock. make:line inside passes through on the token
+  // --hold: run this whole command again inside the line lock. make:line inside passes through on the token. Both
+  // children are .ts files, so each gets this process's node flags (--experimental-strip-types before node 22.18, item
+  // term-self-host-001-1453)
   if (hold && !process.env.TERM_LINE_LOCK) {
     const inner = args.filter(arg => arg !== '--hold')
-    const result = spawnSync(process.execPath, [LOCK, 'run', '--by', 'baselines', '--', process.execPath, __filename, '--held', ...inner], { stdio: 'inherit' })
+    const flags = process.execArgv
+    const result = spawnSync(process.execPath, [...flags, LOCK, 'run', '--by', 'baselines', '--', process.execPath, ...flags, __filename, '--held', ...inner], { stdio: 'inherit' })
     process.exit(result.status ?? 1)
   }
 

@@ -531,8 +531,10 @@ async function run(): Promise<void> {
     process.exit(3)
   }
 
-  // A shifting tree copies as no tree ever stood: say who holds the line lock as the copy starts
-  const holder = spawnSync(process.execPath, [join(TERM_ROOT, 'task', 'term', 'line-lock.ts'), 'show'], { encoding: 'utf8', cwd: TERM_ROOT })
+  // A shifting tree copies as no tree ever stood: say who holds the line lock as the copy starts. The child is a .ts
+  // file, so it gets this process's node flags (tsx's loader, or --experimental-strip-types before node 22.18, item
+  // term-self-host-001-1453)
+  const holder = spawnSync(process.execPath, [...process.execArgv, join(TERM_ROOT, 'task', 'term', 'line-lock.ts'), 'show'], { encoding: 'utf8', cwd: TERM_ROOT })
   say(`${clock()} copy ${TERM_ROOT} to ${tree} (${(holder.stdout ?? '').trim() || 'line lock: unknown'})`)
 
   try {

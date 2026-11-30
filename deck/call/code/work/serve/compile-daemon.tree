@@ -1,6 +1,7 @@
 # The term daemon (Tier 4): a long-lived process holding a warm compiler, so several clients (the language server,
-# `term feed`, the command line) can share one instead of each cold-starting its own. The transport is hono over HTTP
-# (decision 002). Ported from call/code/dev/daemon.ts, term-cli-in-term-0064.
+# `term feed`, the command line) can share one instead of each cold-starting its own. The transport is HTTP on
+# @term/base network/server (decision 130 section 2, item term-self-host-001-1050), where it was hono (decision 002).
+# Ported from call/code/dev/daemon.ts, term-cli-in-term-0064.
 #
 # IT BUILDS THROUGH THE BUILD'S OWN ENGINE (decision 077 section 3, item term-self-host-001-0414): one build graph for
 # the daemon's life (work/build/build-graph.tree), asked in document mode, with the machine store. A question's text is
@@ -12,9 +13,11 @@
 #
 # `POST /analyze {file, text}` answers that document's diagnostics, the build's errors or, when it builds, its own
 # warnings, placed as `term make` places them. `POST /close {file}` drops a document's warm state and its overlay
-# entry. `GET /health` reports liveness and how many documents are warm. Docked: hono, @hono/node-server. The project
-# root is found by the boot lane's port (boot/entry-finding.tree, loaded since term-cli-in-term-0066), and a resolver
-# for an env other than node is the build lane's port (term-cli-in-term-0214).
+# entry. `GET /health` reports liveness and how many documents are warm. Any other request is a 404. A body that is no
+# JSON object reads as one with no fields, so `/analyze` answers it 400 as it answers a missing field, and a build that
+# raises answers 500 with its note, where hono answered both 500. Every answer is JSON. The project root is found by the
+# boot lane's port (boot/entry-finding.tree, loaded since term-cli-in-term-0066), and a resolver for an env other than
+# node is the build lane's port (term-cli-in-term-0214).
 
 load ../boot/entry-finding
   find find-project-root
@@ -38,9 +41,20 @@ load ../build/build-graph
 load ../cache/compile-store
   find project-cache
 
+load @term/base/network/server
+  find start, name start-server
+  find stop, name stop-server
+  find server
+
+load @term/base/network/server/request
+  find request
+
+load @term/base/network/server/response
+  find response
+  find make, name make-response
+  find with-header
+
 dock load
-  load <hono>, name hono-module
-  load <@hono/node-server>, name node-server
   load <node:path>, name node-path
   load <node:fs>, name node-file
 
@@ -53,12 +67,6 @@ bind daemon-or
   like dynamic
   case node
     text <($value ?? $fallback)>
-
-bind daemon-new-hono
-  take module, like dynamic
-  like dynamic
-  case node
-    text <new $module.Hono()>
 
 bind daemon-new-set
   like dynamic
@@ -91,13 +99,6 @@ bind daemon-is-text
   case node
     text <(typeof $value === "string")>
 
-# a promise awaited
-bind daemon-await
-  take value, like dynamic
-  like dynamic
-  case node
-    text <(await $value)>
-
 bind daemon-health
   take warm, like number
   like dynamic
@@ -120,6 +121,13 @@ bind daemon-diagnostics
   case node
     text <(\{ diagnostics: $diagnostics \})>
 
+# a build that raised, answered with its note
+bind daemon-failed
+  take note, like text
+  like dynamic
+  case node
+    text <(\{ error: $note \})>
+
 # a grammar the build refuses (build-input.tree `refused`), answered as an error of the document
 bind daemon-fault
   take message, like text
@@ -127,39 +135,20 @@ bind daemon-fault
   case node
     text <(\{ severity: "error", message: $message \})>
 
-# the answer closes its connection
-bind daemon-close-after
-  take context, like dynamic
-  like void
-  case node
-    text <void $context.header("connection", "close")>
-
-bind daemon-json
-  take context, like dynamic
-  take value, like dynamic
-  like dynamic
-  case node
-    text <$context.json($value)>
-
-bind daemon-json-status
-  take context, like dynamic
-  take value, like dynamic
-  take status, like number
-  like dynamic
-  case node
-    text <$context.json($value, $status)>
-
+# the request body's JSON object, an object with no fields when the body is no JSON object (hono's `req.json()` threw)
 bind daemon-body
-  take context, like dynamic
+  take text, like text
   like dynamic
   case node
-    text <$context.req.json()>
+    text <(() =\> \{ try \{ const read = JSON.parse($text); return read !== null && typeof read === "object" ? read : \{\} \} catch \{ return \{\} \} \})()>
+
+bind daemon-json-text
+  take value, like dynamic
+  like text
+  case node
+    text <JSON.stringify($value)>
 
 # ---- the shapes ----
-
-form serve-ask
-  link fetch, like dynamic
-  link port, like number
 
 form daemon
   link port, like number
@@ -228,72 +217,97 @@ task analyze-document
       save skipped, true
   back diagnostics
 
-# start the daemon. `options` is the original's record: root, and port and env when given
+# a JSON answer: `value` as its text, with `status`
+task json-answer
+  take value, like dynamic
+  take status, like number
+  like response
+  mark private
+
+  back with-header(make-response(status, daemon-json-text(value)), <content-type>, <application/json>)
+
+# what every question reads: the project, the env, the one build graph and store, and the documents warm
+form daemon-state
+  link project-root, like text
+  link env, like text
+  link graph, like build-graph
+  link store, like dynamic
+  link warm, like dynamic
+
+# one request answered: GET /health, POST /analyze, POST /close, else 404
+task answer-asked
+  take asked, like request
+  take state, like daemon-state
+  like response
+  mark private
+
+  fork test, and(is-equal(asked/method, <GET>), is-equal(asked/path, </health>))
+    hold
+      back json-answer(daemon-health(daemon-set-size(state/warm)), 200)
+  fork test, and(is-equal(asked/method, <POST>), is-equal(asked/path, </analyze>))
+    hold
+      save body, daemon-body(asked/body)
+      fork test, or(not(daemon-is-text(body/file)), not(daemon-is-text(body/text)))
+        hold
+          back json-answer(daemon-required(), 400)
+      # a file named relative to the project, as a client in it writes one
+      save file, node-path/resolve(state/project-root, body/file)
+      daemon-set-add(state/warm, file)
+      save diagnostics, analyze-document(state/graph, state/store, file, body/text, resolver-for-env(state/project-root, state/env))
+      # one connection per question (trap, decision 130 section 2). A kept-alive socket is closed by the server after
+      # 5 s idle, and a client whose own thread was busy past that (the language server mid-build) writes its next
+      # question into the closed socket and reads ECONNRESET (item 0424, tmp/self-host/0424/reset.ts: 2 of 12). A local
+      # connect costs well under a ms
+      back with-header(json-answer(daemon-diagnostics(diagnostics), 200), <connection>, <close>)
+  # drop a document's warm state and its overlay entry (the editor closed it)
+  fork test, and(is-equal(asked/method, <POST>), is-equal(asked/path, </close>))
+    hold
+      save body, daemon-body(asked/body)
+      fork test, daemon-is-text(body/file)
+        hold
+          save closed, node-path/resolve(state/project-root, body/file)
+          daemon-set-delete(state/warm, closed)
+          drop-overlay(state/graph, closed)
+      back json-answer(daemon-closed(), 200)
+  back make-response(404, <>)
+
+# start the daemon. `options` is the original's record: root, and port and env when given. Answers once its port is
+# bound
 task start-daemon
   take options, like dynamic
   like daemon
+  mark async
 
   save project-root, find-project-root(options/root)
-  save env, daemon-or(options/env, <node>)
+  # one build graph and one store for every document: a second question reads again only what its text moved; and the
+  # documents asked about and not closed
+  save state, make(daemon-state, bind(project-root, project-root), bind(env, daemon-or(options/env, <node>)), bind(graph, make-build-graph(project-root)), bind(store, project-cache(project-root)), bind(warm, daemon-new-set()))
   save port, daemon-or(options/port, 5179)
-  # one build graph and one store for every document: a second question reads again only what its text moved
-  save graph, make-build-graph(project-root)
-  save store, project-cache(project-root)
-  # the documents asked about and not closed
-  save warm, daemon-new-set()
 
-  save app, daemon-new-hono(hono-module)
+  # a handler raises nothing: a request whose answer raised (a build that failed) is a 500 with the raise's note
+  save running
+    start-server
+      port
+      <0.0.0.0>
+      task
+        take asked, like request
+        like response
+        fork
+          mark unsafe
+          back answer-asked(asked, state)
+        halt take
+          take problem
+          back with-header(json-answer(daemon-failed(problem/note), 500), <connection>, <close>)
 
-  save health
-    task
-      take context, like dynamic
-      like dynamic
-      back daemon-json(context, daemon-health(daemon-set-size(warm)))
-  app/get(</health>, health)
-
-  save analyze
-    task
-      take context, like dynamic
-      like dynamic
-      mark async
-      save body, daemon-await(daemon-body(context))
-      fork test, or(not(daemon-is-text(body/file)), not(daemon-is-text(body/text)))
-        hold
-          back daemon-json-status(context, daemon-required(), 400)
-      # a file named relative to the project, as a client in it writes one
-      save file, node-path/resolve(project-root, body/file)
-      daemon-set-add(warm, file)
-      save diagnostics, analyze-document(graph, store, file, body/text, resolver-for-env(project-root, env))
-      # one connection per question. A kept-alive socket is closed by the server after 5 s idle, and a client whose
-      # own thread was busy past that (the language server mid-build) writes its next question into the closed socket
-      # and reads ECONNRESET (item 0424, tmp/self-host/0424/reset.ts: 2 of 12). A local connect costs well under a ms
-      daemon-close-after(context)
-      back daemon-json(context, daemon-diagnostics(diagnostics))
-  app/post(</analyze>, analyze)
-
-  # drop a document's warm state and its overlay entry (the editor closed it)
-  save forget
-    task
-      take context, like dynamic
-      like dynamic
-      mark async
-      save body, daemon-await(daemon-body(context))
-      fork test, daemon-is-text(body/file)
-        hold
-          save closed, node-path/resolve(project-root, body/file)
-          daemon-set-delete(warm, closed)
-          drop-overlay(graph, closed)
-      back daemon-json(context, daemon-closed())
-  app/post(</close>, forget)
-
-  save server, node-server/serve(make(serve-ask, bind(fetch, app/fetch), bind(port, port)))
-
+  save warm, state/warm
   save count
     task
       like number
       back daemon-set-size(warm)
+  # stop the server, answering once its port is free
   save close
     task
-      like dynamic
-      back server/close()
-  back make(daemon, bind(port, port), bind(warm, count), bind(close, close))
+      like void
+      mark async
+      stop-server(running)
+  back make(daemon, bind(port, running/port), bind(warm, count), bind(close, close))

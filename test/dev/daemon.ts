@@ -17,7 +17,7 @@ const HOME = mkdtempSync(path.join(tmpdir(), 'term-daemon-home-'))
 process.env.TERM_CACHE_HOME = HOME
 
 const { startDaemon } = (await import(process.env.DAEMON_PORT ?? '@term/call/code/dev/daemon')) as {
-  startDaemon: (options: { root: string; port?: number; env?: string }) => { port: number; warm: () => number; close: () => void }
+  startDaemon: (options: { root: string; port?: number; env?: string }) => Promise<{ port: number; warm: () => number; close: () => Promise<void> }>
 }
 
 let pass = 0
@@ -73,8 +73,7 @@ function filesUnder(dir: string): number {
 }
 
 async function main(): Promise<void> {
-  const daemon = startDaemon({ root: SEED, port: PORT, env: 'node' })
-  await new Promise(r => setTimeout(r, 250))
+  const daemon = await startDaemon({ root: SEED, port: PORT, env: 'node' })
 
   // a clean document: no diagnostics
   const clean = await post('/analyze', { file: FILE, text: `${helperOk}\n${callerSrc}` })
@@ -112,8 +111,7 @@ async function main(): Promise<void> {
     const reach = 'load ./secret\n  find scale\n\ntask tripled\n  like number\n\n  back scale(4)\n'
     writeFileSync(path.join(project, 'code/reach.tree'), reach)
 
-    const private_ = startDaemon({ root: project, port: PORT + 1, env: 'node' })
-    await new Promise(r => setTimeout(r, 250))
+    const private_ = await startDaemon({ root: project, port: PORT + 1, env: 'node' })
 
     const answer = (await postTo(PORT + 1, '/analyze', { file: 'code/reach.tree', text: reach })).json as Diagnostics
 
@@ -164,7 +162,7 @@ async function main(): Promise<void> {
     const after = filesUnder(units)
     ok('after the namespace is removed while the daemon runs, its next build is written again', after > 0, `${after} files under ${units}`)
 
-    private_.close()
+    await private_.close()
     rmSync(project, { recursive: true, force: true })
   }
 
@@ -178,7 +176,7 @@ async function main(): Promise<void> {
   const health3 = await get('/health')
   ok('closing a document drops its warm state', health3.warm === 0)
 
-  daemon.close()
+  await daemon.close()
   rmSync(HOME, { recursive: true, force: true })
   console.log(`\ndev/daemon: ${pass} pass, ${fail} fail`)
   process.exit(fail === 0 ? 0 : 1)

@@ -16,6 +16,15 @@ mod file_create {
         }
     }
 
+    // ONE mkdir(2), never of the folders above it, as node's mkdirSync without options: anything already at the
+    // path, a folder included, is EEXIST, and a missing folder above it ENOENT
+    pub fn make_one_folder_path(path: String) -> Vec<String> {
+        match std::fs::create_dir(&path) {
+            Ok(_) => carried(),
+            Err(failure) => refused(&failure, "mkdir"),
+        }
+    }
+
     // open(2) with O_CREAT and O_EXCL (node's `wx`) is the `open` step, mode 0666 before the umask as node's, and the
     // writes the `write` step
     pub fn write_new_path(path: String, body: String) -> Vec<String> {

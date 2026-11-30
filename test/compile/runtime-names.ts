@@ -3,7 +3,10 @@
 // so a program that reached both, face's select joining its options with text/util's `join`, failed swiftc with
 // `invalid redeclaration of 'text'`. It is `strings` now. The render task is `make-text` since tasks became verbs, so
 // the program here defines the noun itself, a `view text` component like the vocabulary's word, and places it beside
-// text/util's `join`: the collision stays exercised. Skips without swiftc. Run: npx tsx test/compile/runtime-names.ts
+// text/util's `join`. Since decision 132 (2026-11-11) the swift string ops are binds, one host expression each, so
+// `join` reaches no `strings` runtime and nothing docks it: the program's prelude holds the runtimes it does reach (time,
+// log), and the test holds that none of them is named `text` (term-self-host-001-1703). Skips without swiftc.
+// Run: npx tsx test/compile/runtime-names.ts
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
@@ -129,8 +132,9 @@ if (result.ok) {
     swift,
   )
   ok(
-    'the string runtime is in it, as `strings`',
-    prelude.includes('enum strings'),
+    'its runtimes are in it, none of them named `text`',
+    /^enum [a-z]+ \{/m.test(prelude) && !/^enum text\b/m.test(prelude),
+    prelude.match(/^enum [a-z]+/gm)?.join(' ') ?? 'no runtime',
   )
   const file = join(dir, 'names.swift')
   // the shared main: `run` joins through the docked string runtime, so it can raise `failure` (term/compiler decision

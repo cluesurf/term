@@ -33,4 +33,17 @@ enum machine {
     static func runtime() -> String {
         "swift"
     }
+
+    // the host name as node's `os.hostname()` answers it: gethostname(2), never ProcessInfo's hostName, which may
+    // answer a name looked up in DNS. Windows names it in COMPUTERNAME, as libuv reads it there
+    static func hostname() -> String {
+        #if os(Windows)
+        return Foundation.ProcessInfo.processInfo.environment["COMPUTERNAME"] ?? ""
+        #else
+        // 256 holds any host name: POSIX caps it at HOST_NAME_MAX, 255 on macOS and 64 on Linux
+        var buffer = [CChar](repeating: 0, count: 256)
+        guard gethostname(&buffer, buffer.count) == 0 else { return "" }
+        return String(cString: buffer)
+        #endif
+    }
 }

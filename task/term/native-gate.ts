@@ -365,7 +365,10 @@ signal-hook = "0.3"
 libc = "0.2"
 # "blocking": the http shim's request is reqwest's blocking client handed back to the loop (decision 001)
 reqwest = { version = "0.12", features = ["rustls-tls", "blocking"] }
-serde_json = "1"
+# the features of deck/base/code/native/rust/Cargo.toml, which term test --env rust builds with: keys in the order they
+# were set (preserve_order) and the nearest float (float_roundtrip). With a bare "1" the gates wrote keys sorted and
+# read a 21-digit whole number one float off where term test did not (item 1696)
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 # "full", matching deck/base/code/native/rust/Cargo.toml and the two test harnesses. A DIFFERENT feature set is a
 # different build of tokio, and everything here shares one CARGO_TARGET_DIR, so a narrower list here does not save
 # a build, it adds one.

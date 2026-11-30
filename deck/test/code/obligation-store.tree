@@ -7,25 +7,71 @@
 # Ported from deck/test/code/obligation-cache.ts (term-cli-in-term-0113): memoryObligationCache and
 # diskObligationCache. Its obligationKey is obligation-key.tree's `obligation-key(source, deps, version)`, loaded by
 # whoever keys. A store keeps the original's ObligationCache shape, a record of four tasks (`get`, `set`, `save`,
-# `size`), so a caller takes it unchanged; a verdict is the host value the caller recorded, handed back as it was.
+# `size`). A verdict is a `hold-verdict`, what incremental-hold.tree records for a file, and the disk store writes it
+# and reads it back through @term/base/json, the same on every backend.
 
 load @term/base/list
   find list
 
-dock load
-  load <node:fs>, name obligation-fs
-  load <node:path>, name obligation-path
-  load <global:process>, name obligation-process
+load @term/base/maybe
+  find maybe
+
+load @term/base/path
+  find join, name path-join
+
+# readFileSync, writeFileSync and renameSync on node
+load @term/base/file/blocking
+  find read, name read-path
+  find write-path
+  find rename-path
+
+# mkdirSync with `recursive`
+load @term/base/file/create
+  find make-folder
+
+load @term/base/process/current
+  find read, name read-current
+
+load @term/base/json
+  find parse, name parse-json
+  find stringify, name json-text
+  find object-keys
+  find get-field
+  find field-boolean
+  find field-text
+  find is-array
+  find array-size
+  find array-item
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-boolean
+
+# one backend of a file's cross-backend differential, and whether it emitted (file-proof.tree's report holds a list of
+# them, in emit order)
+form backend-verdict
+  link name, like text
+  link ok, like boolean
+
+# what the cache keeps for a file: whether it held, which file, the backends of its differential (none when it did not
+# run)
+form hold-verdict
+  link ok, like boolean
+  link label, like text
+  link backends, like list, like backend-verdict
 
 form obligation-cache
+  # the verdict kept for a key, none for a key never set
   link get
     like task
       take key, like text
-      like dynamic
+      like maybe, like hold-verdict
   link set
     like task
       take key, like text
-      take verdict, like dynamic
+      take verdict, like hold-verdict
       like void
   link save
     like task
@@ -34,64 +80,113 @@ form obligation-cache
     like task
       like number
 
-form obligation-folder-ask
-  link recursive, like boolean
+# one entry of the store's file: a key and the verdict kept for it
+form obligation-entry
+  link key, like text
+  link verdict, like hold-verdict
 
-# `map.get(key)`: undefined for a key never set
-bind obligation-absent
-  take seed, like number
+# ---- a verdict as JSON, and back ----
+
+task verdict-json
+  take verdict, like hold-verdict
   like dynamic
-  case node
-    text <undefined>
+  mark private
 
-bind obligation-parsed-entries
-  take json, like text
-  like list, like dynamic
-  case node
-    text <Object.entries(JSON.parse($json))>
+  # each set-field and push-item answer is kept: on rust a JSON value is copied into the call, so the container passed
+  # in is left as it was and only the answer holds the field
+  save backends, make-array()
+  walk verdict/backends
+    take backend
+    save shown, make-object()
+    save shown, set-field(shown, <name>, from-text(backend/name))
+    save shown, set-field(shown, <ok>, from-boolean(backend/ok))
+    save backends, push-item(backends, shown)
+  save record, make-object()
+  save record, set-field(record, <ok>, from-boolean(verdict/ok))
+  save record, set-field(record, <label>, from-text(verdict/label))
+  save record, set-field(record, <backends>, backends)
+  back record
 
-bind obligation-entry-key
-  take entry, like dynamic
-  like text
-  case node
-    text <$entry[0]>
+# the backends of a JSON array from `at` on, onto `into`
+task backends-from
+  take given, like dynamic
+  take at, like number
+  take into, like list, like backend-verdict
+  like void
+  mark private
 
-bind obligation-entry-value
-  take entry, like dynamic
-  like dynamic
-  case node
-    text <$entry[1]>
+  fork test, is-below(at, array-size(given))
+    hold
+      save item, array-item(given, at)
+      into/push(make(backend-verdict, bind(name, field-text(item, <name>)), bind(ok, field-boolean(item, <ok>))))
+      backends-from(given, add(at, 1), into)
 
-bind obligation-count
-  take kept, like hash, like text, like dynamic
-  like number
-  case node
-    text <$kept.size>
+# a field of the wrong kind raises `mismatch`, which makes the whole file corrupt; `backends` that is not a list holds
+# none
+task verdict-of-json
+  take value, like dynamic
+  like hold-verdict
+  mark private
 
-bind obligation-json-of
-  take kept, like hash, like text, like dynamic
-  like text
-  case node
-    text <JSON.stringify(Object.fromEntries($kept), null, 0)>
+  host backends, make list
+  save given, get-field(value, <backends>)
+  fork test, is-array(given)
+    hold
+      backends-from(given, 0, backends)
+  back
+    make hold-verdict
+      bind ok, field-boolean(value, <ok>)
+      bind label, field-text(value, <label>)
+      bind backends, backends
 
-bind obligation-temp-name
-  take file, like text
-  take pid, like number
-  like text
-  case node
-    text <`$\{$file\}.$\{$pid\}.tmp`>
+# the entries of the store's file, in the file's order. Text that is not JSON, or an entry of the wrong shape, raises;
+# JSON that is not an object holds none
+task obligation-entries
+  take text, like text
+  like list, like obligation-entry
+  mark private
 
+  save parsed, parse-json(text)
+  host entries, make list
+  walk object-keys(parsed)
+    take key
+    entries/push(make(obligation-entry, bind(key, key), bind(verdict, verdict-of-json(get-field(parsed, key)))))
+  back entries
+
+# ---- the stores ----
+
+# Diverges: original, a key never set read `undefined`; new, none. Reason: a typed verdict, which the caller sifts
 task obligation-lookup
-  take kept, like hash, like text, like dynamic
+  take kept, like hash, like text, like hold-verdict
   take key, like text
-  like dynamic
+  like maybe, like hold-verdict
   mark private
 
   fork test, kept/has(key)
     hold
-      back kept/get(key)
+      back make(some, kept/get(key))
 
-  back obligation-absent(0)
+  back make none
+
+task obligation-count
+  take kept, like hash, like text, like hold-verdict
+  like number
+  mark private
+
+  save keys, kept/keys()
+  back keys/length
+
+# the whole map as one JSON object, in the order the keys were first set
+task obligation-json
+  take kept, like hash, like text, like hold-verdict
+  like text
+  mark private
+
+  save record, make-object()
+  walk kept/keys()
+    take key
+    save record, set-field(record, key, verdict-json(kept/get(key)))
+  back json-text(record)
 
 # a store held in memory: nothing is persisted, `save` does nothing
 task memory-obligation-cache
@@ -101,20 +196,20 @@ task memory-obligation-cache
   save lookup
     task
       take key, like text
-      like dynamic
+      like maybe, like hold-verdict
       back obligation-lookup(kept, key)
 
   save record
     task
       take key, like text
-      take verdict, like dynamic
+      take verdict, like hold-verdict
       like void
       save kept/{key}, verdict
 
   save persist
     task
       like void
-      back
+      obligation-keep-nothing()
 
   save count
     task
@@ -128,20 +223,56 @@ task memory-obligation-cache
       bind save, persist
       bind size, count
 
-# the entries of the store's file into `kept`; a missing or corrupt file leaves it empty
+# the memory store's `save`. A task of its own, as is the disk store's: a bare `back` inside a task value is Kotlin's
+# `return` in a lambda, which kotlinc refuses
+task obligation-keep-nothing
+  like void
+  mark private
+
+  back
+
+# the folder made, the map written to a temporary file named for this process, then renamed over the file. A step that
+# fails stops the rest, and the store stays dirty. Nothing is written while nothing changed
+task obligation-persist
+  take folder, like text
+  take file, like text
+  take kept, like hash, like text, like hold-verdict
+  take changes, like hash, like text, like boolean
+  take dirty, like text
+  like void
+  mark private
+
+  fork test, not(changes/get(dirty))
+    hold
+      back
+  fork
+    mark unsafe
+    make-folder(folder)
+    save info, read-current()
+    save temp, <{file}.{info/id}.tmp>
+    fork test, write-path(temp, obligation-json(kept))
+      hold
+        fork test, rename-path(temp, file)
+          hold
+            save changes/{dirty}, false
+  halt take
+    take problem
+    back
+
+# the entries of the store's file into `kept`; a missing or corrupt file leaves it empty (every entry is read before
+# any is kept)
 task obligation-load
   take file, like text
-  take kept, like hash, like text, like dynamic
+  take kept, like hash, like text, like hold-verdict
   like void
   mark private
 
   fork
     mark unsafe
-    host text, obligation-fs/read-file-sync(file, <utf8>)
-    walk obligation-parsed-entries(text)
+    walk obligation-entries(read-path(file))
       take entry
-      host entry-key, obligation-entry-key(entry)
-      save kept/{entry-key}, obligation-entry-value(entry)
+      save entry-key, entry/key
+      save kept/{entry-key}, entry/verdict
   halt take
     take problem
     back
@@ -151,7 +282,7 @@ task disk-obligation-cache
   take folder, like text
   like obligation-cache
 
-  host file, obligation-path/join(folder, <obligations.json>)
+  host file, path-join(folder, <obligations.json>)
   host kept, make hash
   # `dirty` as the one entry of a second hash, so the closures below share it
   host changes, make hash
@@ -162,13 +293,13 @@ task disk-obligation-cache
   save lookup
     task
       take key, like text
-      like dynamic
+      like maybe, like hold-verdict
       back obligation-lookup(kept, key)
 
   save record
     task
       take key, like text
-      take verdict, like dynamic
+      take verdict, like hold-verdict
       like void
       save kept/{key}, verdict
       save changes/{dirty}, true
@@ -181,19 +312,7 @@ task disk-obligation-cache
   save persist
     task
       like void
-      fork test, not(changes/get(dirty))
-        hold
-          back
-      fork
-        mark unsafe
-        obligation-fs/mkdir-sync(folder, make(obligation-folder-ask, bind(recursive, true)))
-        host temp, obligation-temp-name(file, obligation-process/pid)
-        obligation-fs/write-file-sync(temp, obligation-json-of(kept))
-        obligation-fs/rename-sync(temp, file)
-        save changes/{dirty}, false
-      halt take
-        take problem
-        back
+      obligation-persist(folder, file, kept, changes, dirty)
 
   back
     make obligation-cache
