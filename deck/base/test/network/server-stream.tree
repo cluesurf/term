@@ -1,0 +1,226 @@
+# An event stream of @term/base/network/server (server-sent events, term-self-host-001-1048, the lead's ruling on
+# 1829), the same on every backend: a handler opens a stream and answers with it, the connection stays open after the
+# handler returns, and code outside the handler writes events to it later and ends it. The peer reads the events in the
+# order they were sent, framed as `event:` and `data:` lines, after the `: open` comment every stream starts with. One
+# server holds two peers' streams and writes to both (a broadcast). A peer that leaves is heard both ways: `send-event`
+# to it raises `failure`, and `stream-ended` answers; `end-stream` is heard the same way. Held by `pnpm term:base-gate`;
+# a page has no server, so not in the browser.
+#
+# Every request goes to this program's own server on 127.0.0.1, port 0: nothing reaches the network. The peer is
+# network/http's exchange, which reads a body whole, so each case ends its streams before the peer reads.
+
+load @term/base/network/server
+  find start, name start-server
+  find stop, name stop-server
+  find open-stream
+  find send-event
+  find end-stream
+  find stream-ended
+
+load @term/base/network/server/request
+  find request
+
+load @term/base/network/server/response
+  find response
+  find event-stream
+  find make-stream
+
+load @term/base/network/http
+  find open-exchange
+  find read-exchange
+  find cancel-exchange
+  find http-exchange
+
+load @term/base/bytes
+  find from-byte-list
+  find to-text, name bytes-text
+
+load @term/base/clock
+  find sleep
+
+load @term/base/task
+  find spawn
+  find handle
+
+load @term/base/list
+  find push
+
+# the streams the server's handler opened, in the order their requests came
+form held-streams
+  link streams, like list, like event-stream
+
+task new-held
+  like held-streams
+
+  back make(held-streams, bind(streams, make list))
+
+# what every peer reads: the open comment, then the three events the cases send
+task three-events
+  like text
+
+  back <: open\n\nevent: first\ndata: one\n\ndata: two\ndata: lines\n\nevent: third\ndata: 3\n\n>
+
+# the three events: a named one, an unnamed one of two lines, a named one
+task send-three
+  take stream, like event-stream
+  like void
+
+  fork
+    mark unsafe
+    send-event(stream, <first>, <one>)
+    send-event(stream, <>, <two\nlines>)
+    send-event(stream, <third>, <3>)
+  halt take
+    take problem
+
+# a GET of this program's server on `port`, its body unread: answered once the head has come
+task open-peer
+  take port, like number
+  like http-exchange
+  mark async
+
+  back open-exchange(<GET>, <http://127.0.0.1:{port}/events>, from-byte-list(make list))
+
+# the whole body a peer reads, as text
+task body-of
+  take peer, like http-exchange
+  like text
+  mark async
+
+  back bytes-text(read-exchange(peer, 100000))
+
+# whether `send-event` to `stream` raised within `tries` writes 25 ms apart (a closed socket takes the first write into
+# its buffer, so the one that raises may come after it)
+task raised-within
+  take stream, like event-stream
+  take tries, like number
+  like boolean
+  mark async
+
+  save left, tries
+  walk test
+    hook test, is-above(left, 0)
+    hook hold
+      save raised, false
+      fork
+        mark unsafe
+        send-event(stream, <beat>, <{left}>)
+      halt take
+        take problem
+        save raised, true
+      fork test, raised
+        hold
+          back true
+      sleep(25)
+      save left, subtract(left, 1)
+  back false
+
+# whether `stream-ended` of `stream` answered within 5 s
+task ended-within
+  take stream, like event-stream
+  like boolean
+  mark async
+
+  save job, tick stream-ended(stream)
+  save ended, false
+  fork
+    mark unsafe
+    job/wait-within(5000)
+    save ended, true
+  halt take
+    take problem
+  back ended
+
+test <a peer reads the events in the order they were sent, framed, after the open comment>
+  save held, new-held()
+  save running
+    start-server
+      0
+      <127.0.0.1>
+      task
+        take asked, like request
+        like response
+        save stream, open-stream(asked)
+        held/streams/push(stream)
+        back make-stream(stream)
+  save peer, open-peer(running/port)
+  save stream, held/streams/0
+  send-three(stream)
+  end-stream(stream)
+  save said, body-of(peer)
+  stop-server(running)
+  want hold, is-equal(peer/status, 200)
+  want hold, is-equal(peer/headers/get(<content-type>), <text/event-stream>)
+  want hold, is-equal(said, three-events())
+
+test <one server writes the same events to two peers, each its own stream>
+  save held, new-held()
+  save running
+    start-server
+      0
+      <127.0.0.1>
+      task
+        take asked, like request
+        like response
+        save stream, open-stream(asked)
+        held/streams/push(stream)
+        back make-stream(stream)
+  save first, open-peer(running/port)
+  save second, open-peer(running/port)
+  walk held/streams
+    take stream
+    send-three(stream)
+  walk held/streams
+    take stream
+    end-stream(stream)
+  save first-said, body-of(first)
+  save second-said, body-of(second)
+  stop-server(running)
+  want hold, is-equal(held/streams/length, 2)
+  want hold, is-unequal(held/streams/0/id, held/streams/1/id)
+  want hold, is-equal(first-said, three-events())
+  want hold, is-equal(second-said, three-events())
+
+test <a peer that left is heard both ways: a write raises failure, and stream-ended answers>
+  save held, new-held()
+  save running
+    start-server
+      0
+      <127.0.0.1>
+      task
+        take asked, like request
+        like response
+        save stream, open-stream(asked)
+        held/streams/push(stream)
+        back make-stream(stream)
+  save peer, open-peer(running/port)
+  save stream, held/streams/0
+  cancel-exchange(peer)
+  save raised, raised-within(stream, 200)
+  save ended, ended-within(stream)
+  stop-server(running)
+  want hold, raised
+  want hold, ended
+
+test <an ended stream is heard the same way, and its peer reads the end>
+  save held, new-held()
+  save running
+    start-server
+      0
+      <127.0.0.1>
+      task
+        take asked, like request
+        like response
+        save stream, open-stream(asked)
+        held/streams/push(stream)
+        back make-stream(stream)
+  save peer, open-peer(running/port)
+  save stream, held/streams/0
+  end-stream(stream)
+  save ended, ended-within(stream)
+  save raised, raised-within(stream, 1)
+  save said, body-of(peer)
+  stop-server(running)
+  want hold, ended
+  want hold, raised
+  want hold, is-equal(said, <: open\n\n>)

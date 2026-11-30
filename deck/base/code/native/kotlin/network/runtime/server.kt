@@ -7,6 +7,7 @@
 // write. It also passed an EMPTY header map to the handler, so no Term handler could read a header at all.
 //
 // Reached only through the public network/server API. See note/project/term/stdlib/native-async-file-and-server.md.
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.call
 import io.ktor.server.application.install
@@ -20,16 +21,19 @@ import io.ktor.server.request.receiveText
 import io.ktor.server.request.uri
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
+import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Routing
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import io.ktor.utils.io.writeFully
 
 // NO TERM FORM IS NAMED HERE (item term-self-host-001-1218). This file is spliced into the emitted program as source,
 // and a form's name there is not its own: loaded beside network/http, the server's `response` is `Response__in0_1`.
 // The handler is the native module's `answer-plain` over the program's (network/server/plain): the request goes in
 // as its parts (method, url, path, query, headers, body, dock), the response comes back as
-// `[status, body, hex, name, value, ...]`, `hex` a bytes body (item 1326).
+// `[status, body, hex, stream, name, value, ...]`, `hex` a bytes body (item 1326), `stream` the number of an event
+// stream that is the body, empty for none (item 1048).
 typealias ServerHandler =
   (String, String, String, String, MutableMap<String, String>, String, Any) -> MutableList<String>
 
@@ -38,7 +42,82 @@ object runtime {
   class Running(
     val engine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>?,
     val port: Int,
+    // the handler its requests are answered by, which owns the event streams they opened (item 1048)
+    val owner: Any? = null,
   )
+
+  // THE EVENT STREAMS (network/server `open-stream`, item term-self-host-001-1048). A stream is a channel of chunks:
+  // the program's writes send into it from its own thread, and the answer that names it writes them to the peer as
+  // they come (respondBytesWriter), until the channel is closed. It is over once it is shut, or once a write to its
+  // peer threw (the peer left), which closes it, so a later send fails
+  class Flow {
+    val chunks = kotlinx.coroutines.channels.Channel<ByteArray>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    @Volatile var over = false
+    @Volatile var taken = false
+    @Volatile var owner: Any? = null
+  }
+
+  private val flows = java.util.concurrent.ConcurrentHashMap<Long, Flow>()
+  private val flowNext = java.util.concurrent.atomic.AtomicLong(1L)
+
+  // a new stream's number
+  fun flow(): Long {
+    val id = flowNext.getAndIncrement()
+    flows[id] = Flow()
+
+    return id
+  }
+
+  // write a chunk: false once the stream is over
+  fun feed(id: Long, chunk: String): Boolean {
+    val flow = flows[id] ?: return false
+    if (flow.over) {
+      return false
+    }
+    if (!flow.chunks.trySend(chunk.toByteArray(Charsets.UTF_8)).isSuccess) {
+      flow.over = true
+      flows.remove(id)
+
+      return false
+    }
+
+    return true
+  }
+
+  // close the stream: its body ends once what came before is written
+  fun shut(id: Long) {
+    val flow = flows.remove(id) ?: return
+    flow.over = true
+    flow.chunks.close()
+  }
+
+  // whether the stream is over
+  fun gone(id: Long): Boolean {
+    val flow = flows[id] ?: return true
+
+    return flow.over
+  }
+
+  // the stream `id` names, taken once by the answer that is its body
+  private fun taken(id: Long, owner: Any): Flow? {
+    val flow = flows[id] ?: return null
+    synchronized(flow) {
+      if (flow.over || flow.taken) {
+        return null
+      }
+      flow.taken = true
+      flow.owner = owner
+    }
+
+    return flow
+  }
+
+  // a write to the peer threw: the stream is over
+  private fun lost(flow: Flow) {
+    flow.over = true
+    flows.entries.removeIf { it.value === flow }
+    flow.chunks.close()
+  }
 
   // Run the server and block for the life of the process: the entry point of a server binary.
   fun serve(
@@ -67,7 +146,7 @@ object runtime {
     // the port it is bound to, which is the OS's choice when port 0 was asked (item 1326)
     val bound = engine.engine.resolvedConnectors().firstOrNull()?.port ?: port.toInt()
 
-    return Running(engine, bound)
+    return Running(engine, bound, handler)
   }
 
   // the port a started server is bound to: the OS's choice when `start` asked for port 0 (item 1326)
@@ -75,7 +154,16 @@ object runtime {
     return server.port.toLong()
   }
 
+  // An event stream still open on it is shut first, as on every backend: its request never ends on its own
   suspend fun stop(server: Running) {
+    val owner = server.owner
+    if (owner != null) {
+      for ((id, flow) in flows.entries.toList()) {
+        if (flow.owner === owner) {
+          shut(id)
+        }
+      }
+    }
     server.engine?.stop(1000L, 2000L)
   }
 
@@ -140,16 +228,43 @@ object runtime {
                 0L,
               )
 
-            // `[status, body, hex, name, value, ...]`; a status that does not read as one is a 500
+            // `[status, body, hex, stream, name, value, ...]`; a status that does not read as one is a 500
             val read = said.getOrNull(0)?.trim()?.toDoubleOrNull()
             val status = if (read != null && read >= 100.0 && read <= 999.0) read.toInt() else 500
+            // an event stream's number: its chunks are the body, written as they come until it is shut or its peer
+            // leaves (item 1048)
+            val flow = said.getOrNull(3)?.trim()?.toDoubleOrNull()?.let { taken(it.toLong(), handler) }
+            var type: String? = null
 
             // appended, not set, so repeats survive: several set-cookie headers is the ordinary case and the
-            // reason the Term response holds a LIST of headers rather than a map
-            var at = 3
+            // reason the Term response holds a LIST of headers rather than a map. A stream's content-type is Ktor's
+            // to set, so it goes to respondBytesWriter instead
+            var at = 4
             while (at + 1 < said.size) {
-              call.response.header(said[at], said[at + 1])
+              if (flow != null && said[at].equals("content-type", ignoreCase = true)) {
+                type = said[at + 1]
+              } else {
+                call.response.header(said[at], said[at + 1])
+              }
               at += 2
+            }
+
+            if (flow != null) {
+              call.respondBytesWriter(
+                contentType = type?.let { ContentType.parse(it) },
+                status = HttpStatusCode.fromValue(status),
+              ) {
+                try {
+                  for (chunk in flow.chunks) {
+                    writeFully(chunk)
+                    flush()
+                  }
+                } catch (error: Throwable) {
+                  lost(flow)
+                }
+              }
+
+              return@handle
             }
 
             // a bytes body comes as hex, two digits a byte, and is sent as those bytes; a text body as text

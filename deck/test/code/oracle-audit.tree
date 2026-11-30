@@ -17,11 +17,18 @@
 #   - the original handed each compile's time to an optional `timed` callback; here the private `emit-run` and
 #     `deterministic-run` answer the times with their verdicts, and `audit-corpus` keeps the fastest
 #   - `EMIT_BACKENDS` is `emit-backends`, a list of named tasks; `auditCorpus`'s options are the record `audit-ask`,
-#     whose `perf-budget-ms` is read as the host value it is, since an absent budget means no perf check
-#   - a message and every number printed into a detail is a host bind, the original's own expression
+#     whose `perf-budget-ms` falls to -1 when left out, which means no perf check (a budget is never below 0); in
+#     `check-ask` it falls to the original's 1000
+#   - a caught throw is printed by its note, and a time is the clock's whole milliseconds
+#   - what the compiler and the emitters answer is read in binds (they are kept @term/make docks, decision 135)
 
 load @term/base/list
   find list
+  find sort-by
+  find take-first
+
+load @term/base/clock
+  find now, name oracle-now
 
 load @term/base/maybe
   find maybe
@@ -91,9 +98,7 @@ form print-attempt
 form check-ask
   link text, like text
   link resolve, like dynamic
-  link perf-budget-ms
-    like number
-    need false
+  link perf-budget-ms, like number, fall 1000
 
 form audit-ask
   link files, like list, like text
@@ -106,9 +111,8 @@ form audit-ask
     like task
       take source, like dynamic
       like dynamic
-  link perf-budget-ms
-    like number
-    need false
+  # -1, left out, holds no compile to a budget
+  link perf-budget-ms, like number, fall -1
 
 form file-violation
   link file, like text
@@ -128,33 +132,13 @@ form corpus-audit
   link violations, like list, like file-violation
   link slowest, like list, like file-time
 
-bind oracle-message
-  take problem, like dynamic
-  like text
-  case node
-    text <($problem instanceof Error ? $problem.message : String($problem))>
-
-bind oracle-clock
-  like number
-  case node
-    text <performance.now()>
-
-bind oracle-endless
-  like number
-  case node
-    text <Number.POSITIVE_INFINITY>
-
+# what the compiler and the emitters answer (kept @term/make docks, decision 135): whether it compiled, its program and
+# wake, its TypeScript, and whether an emitter gave no code
 bind oracle-ok
   take result, like dynamic
   like boolean
   case node
     text <Boolean($result.ok)>
-
-bind oracle-raw-ok
-  take result, like dynamic
-  like dynamic
-  case node
-    text <$result.ok>
 
 bind oracle-program-of
   take result, like dynamic
@@ -168,26 +152,11 @@ bind oracle-wake-of
   case node
     text <$result.wake>
 
-bind oracle-ok-differs
-  take first, like dynamic
-  take second, like dynamic
-  like boolean
-  case node
-    text <($first.ok !== $second.ok)>
-
-bind oracle-typescript-differs
-  take first, like dynamic
-  take second, like dynamic
-  like boolean
-  case node
-    text <($first.ok && $second.ok && $first.typescript !== $second.typescript)>
-
-bind oracle-ok-detail
-  take first, like dynamic
-  take second, like dynamic
+bind oracle-typescript-of
+  take result, like dynamic
   like text
   case node
-    text <"compile ok differs across runs (" + $first.ok + " vs " + $second.ok + ")">
+    text <$result.typescript>
 
 bind oracle-empty-emit
   take emitted, like dynamic
@@ -195,38 +164,36 @@ bind oracle-empty-emit
   case node
     text <(typeof $emitted !== "string" || $emitted.length === 0)>
 
-bind oracle-perf-detail
-  take ms, like number
-  take budget, like number
-  like text
-  case node
-    text <"compile took " + $ms.toFixed(0) + "ms (budget " + $budget + "ms)">
-
-bind oracle-fastest-detail
-  take ms, like number
-  take budget, like number
-  like text
-  case node
-    text <"compile took " + $ms.toFixed(0) + "ms, the fastest of three (budget " + $budget + "ms)">
-
-bind oracle-has-budget
-  take asked, like dynamic
-  like boolean
-  case node
-    text <($asked.perfBudgetMs !== undefined)>
-
-bind oracle-budget-or
-  take asked, like dynamic
-  take fallback, like number
+# the clock, in whole milliseconds; only the difference of two readings means anything
+task oracle-clock
   like number
-  case node
-    text <($asked.perfBudgetMs ?? $fallback)>
+  mark private
 
-bind oracle-slowest
+  back oracle-now()
+
+# whether a budget was given: one left out falls to -1
+task oracle-has-budget
+  take budget-ms, like number
+  like boolean
+  mark private
+
+  back not(is-below(budget-ms, 0))
+
+# the key that puts the slowest file first; files as slow as each other keep their order, as the original's sort did
+task oracle-slower-first
+  take one, like file-time
+  like number
+  mark private
+
+  back subtract(0, one/ms)
+
+# the five slowest files, the slowest first
+task oracle-slowest
   take found, like list, like file-time
   like list, like file-time
-  case node
-    text <$found.sort((timeA, timeB) =\> timeB.ms - timeA.ms).slice(0, 5)>
+  mark private
+
+  back take-first(sort-by(found, oracle-slower-first), 5)
 
 task emit-with-type-script
   take program, like dynamic
@@ -295,7 +262,7 @@ task parse-attempt-of
     back make(parse-attempt, bind(threw, false), bind(message, <>), bind(parsed, make(some, parsed)))
   halt take
     take problem
-    back make(parse-attempt, bind(threw, true), bind(message, oracle-message(problem)), bind(parsed, make none))
+    back make(parse-attempt, bind(threw, true), bind(message, problem/note), bind(parsed, make none))
 
 task print-attempt-of
   take found, like parse-result
@@ -308,7 +275,7 @@ task print-attempt-of
     back make(print-attempt, bind(threw, false), bind(message, <>), bind(printed, printed))
   halt take
     take problem
-    back make(print-attempt, bind(threw, true), bind(message, oracle-message(problem)), bind(printed, <>))
+    back make(print-attempt, bind(threw, true), bind(message, problem/note), bind(printed, <>))
 
 # canonical-form fixpoint: re-parsing the printed tree must be stable. Only a valid program has a form to compare
 task check-round-trip
@@ -380,16 +347,18 @@ task deterministic-run
     host again, oracle-clock()
     host second, compile-once(text, resolve, file)
     times/push(subtract(oracle-clock(), again))
-    fork test, oracle-ok-differs(first, second)
+    host first-ok, oracle-ok(first)
+    host second-ok, oracle-ok(second)
+    fork test, is-unequal(first-ok, second-ok)
       hold
-        back make(timed-checks, bind(compiled, true), bind(violations, violation-of(<deterministic>, oracle-ok-detail(first, second), text)), bind(times, times))
-    fork test, oracle-typescript-differs(first, second)
+        back make(timed-checks, bind(compiled, true), bind(violations, violation-of(<deterministic>, <compile ok differs across runs ({first-ok} vs {second-ok})>, text)), bind(times, times))
+    fork test, and(first-ok, is-unequal(oracle-typescript-of(first), oracle-typescript-of(second)))
       hold
         back make(timed-checks, bind(compiled, true), bind(violations, violation-of(<deterministic>, <emitted TypeScript differs across identical runs>, text)), bind(times, times))
     back make(timed-checks, bind(compiled, true), bind(violations, make list), bind(times, times))
   halt take
     take problem
-    back make(timed-checks, bind(compiled, false), bind(violations, violation-of(<crash>, <compile threw: {oracle-message(problem)}>, text)), bind(times, times))
+    back make(timed-checks, bind(compiled, false), bind(violations, violation-of(<crash>, <compile threw: {problem/note}>, text)), bind(times, times))
 
 # compiling twice must give byte-identical output
 task check-deterministic
@@ -418,7 +387,7 @@ task emit-run
     times/push(subtract(oracle-clock(), started))
   halt take
     take problem
-    back make(timed-checks, bind(compiled, false), bind(violations, violation-of(<crash>, <compile threw: {oracle-message(problem)}>, text)), bind(times, times))
+    back make(timed-checks, bind(compiled, false), bind(violations, violation-of(<crash>, <compile threw: {problem/note}>, text)), bind(times, times))
 
   fork test, not(oracle-ok(compiled))
     hold
@@ -437,7 +406,7 @@ task emit-run
           found/push(make(oracle-violation, bind(oracle, <backend-emit>), bind(detail, <{backend/name} emitted nothing for a well-typed program>), bind(input, text)))
     halt take
       take problem
-      found/push(make(oracle-violation, bind(oracle, <backend-emit>), bind(detail, <{backend/name} emit threw on a well-typed program: {oracle-message(problem)}>), bind(input, text)))
+      found/push(make(oracle-violation, bind(oracle, <backend-emit>), bind(detail, <{backend/name} emit threw on a well-typed program: {problem/note}>), bind(input, text)))
 
   back make(timed-checks, bind(compiled, true), bind(violations, found), bind(times, times))
 
@@ -479,7 +448,7 @@ task check-perf
   host ms, subtract(oracle-clock(), started)
   fork test, is-above(ms, budget-ms)
     hold
-      back violation-of(<perf>, oracle-perf-detail(ms, budget-ms), text)
+      back violation-of(<perf>, <compile took {ms}ms (budget {budget-ms}ms)>, text)
   back none
 
 # every oracle on one input
@@ -497,7 +466,7 @@ task check-all
   walk check-backend-emit(ask/text, ask/resolve, <o.tree>)
     take each
     out/push(each)
-  walk check-perf(ask/text, ask/resolve, oracle-budget-or(ask, 1000))
+  walk check-perf(ask/text, ask/resolve, ask/perf-budget-ms)
     take each
     out/push(each)
   back out
@@ -517,7 +486,7 @@ task check-tolerant
     call(parse-tolerant, make(oracle-source, bind(file, <o.tree>), bind(text, text)))
   halt take
     take problem
-    back violation-of(<crash>, <parseTolerant threw (editor would crash): {oracle-message(problem)}>, text)
+    back violation-of(<crash>, <parseTolerant threw (editor would crash): {problem/note}>, text)
   back none
 
 task already-found
@@ -543,8 +512,8 @@ task audit-corpus
   host violations, make list
   host timings, make list
   host unreadable, make list
-  host has-budget, oracle-has-budget(ask)
-  host budget, oracle-budget-or(ask, 0)
+  host budget, ask/perf-budget-ms
+  host has-budget, oracle-has-budget(budget)
   save compiled, 0
 
   walk ask/files
@@ -564,22 +533,26 @@ task audit-corpus
         host started, oracle-clock()
         # the FASTEST of the file's three compiles (one to emit, two for determinism) is held to the budget: the first
         # pays for loading the file's imports, and a budget is about the compiler, not a cold cache
-        save fastest, oracle-endless()
+        # none timed yet is the original's infinity: above any budget
+        save timed, false
+        save fastest, 0
         host emitted, emit-run(text, ask/resolve, file)
         walk emitted/times
           take ms
-          fork test, is-below(ms, fastest)
+          fork test, or(not(timed), is-below(ms, fastest))
             hold
               save fastest, ms
+              save timed, true
         fork test, emitted/compiled
           hold
             save compiled, add(compiled, 1)
         host deterministic, deterministic-run(text, ask/resolve, file)
         walk deterministic/times
           take ms
-          fork test, is-below(ms, fastest)
+          fork test, or(not(timed), is-below(ms, fastest))
             hold
               save fastest, ms
+              save timed, true
 
         host checks, make list
         walk check-round-trip(text)
@@ -594,9 +567,13 @@ task audit-corpus
         walk check-tolerant(text, ask/parse-tolerant)
           take each
           checks/push(each)
-        fork test, and(has-budget, is-above(fastest, budget))
+        fork test, and(has-budget, or(not(timed), is-above(fastest, budget)))
           hold
-            checks/push(make(oracle-violation, bind(oracle, <perf>), bind(detail, oracle-fastest-detail(fastest, budget)), bind(input, text)))
+            save shown, <Infinity>
+            fork test, timed
+              hold
+                save shown, <{fastest}>
+            checks/push(make(oracle-violation, bind(oracle, <perf>), bind(detail, <compile took {shown}ms, the fastest of three (budget {budget}ms)>), bind(input, text)))
 
         # two oracles that both compile see the same throw; report it once per file
         walk checks

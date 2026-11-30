@@ -10,12 +10,23 @@ load @term/base/native/{platform}/network/server
   find server-stop
   find server-serve
   find server-dock
+  find stream-open
+  find stream-write
+  find stream-close
+  find stream-gone
 
 load @term/base/network/server/request
   find request
 
 load @term/base/network/server/response
   find response
+  find event-stream
+
+load @term/base/text
+  find split
+
+load @term/base/clock
+  find sleep
 
 # a running server: the platform server object lives in the opaque `dock` handle, plus the bound host and port. `port`
 # is the port the server is bound to, which for a `start` on port 0 is the free one the OS chose (item
@@ -105,3 +116,89 @@ task serve
     read secure
     read certificate
     read key
+
+# THE EVENT STREAM (server-sent events, item term-self-host-001-1048, the lead's ruling on 1829). A handler opens a
+# stream for its request and answers `make-stream` of it (network/server/response): the head goes out and the
+# connection stays open after the handler returns. Any code may then write to it with `send-event` and close it with
+# `end-stream`, so one server can hold many streams and write to each of them later (a broadcast). The backend keeps the
+# native stream by the number `event-stream` holds, and knows only a chunked write, a close and whether the stream is
+# over; the framing is here, written once. A peer that left is heard two ways, alike on every backend: `send-event` to
+# it raises `failure`, and `stream-ended` answers. A peer is heard to have left when the backend hears it, which is at
+# the latest the write after the one its going made fail: a closed socket takes the first write into its buffer.
+
+# open an event stream for `request`, to answer with `make-stream`. It starts with the comment line `: open` (which
+# every reader skips), so the head is sent at once on every backend, before the first event. It raises nothing, so a
+# handler can open one: a backend that could not open a stream answers number 0, which no stream has, so the stream is
+# over from the start (every write raises, `stream-ended` answers at once)
+task open-stream
+  take request, like request
+  like event-stream
+  save id, code 0
+  fork
+    mark unsafe
+    save id
+      call stream-open
+    call stream-write
+      read id
+      text <: open\n\n>
+  halt take
+    take problem
+  send back
+    make event-stream
+      bind id, read id
+
+# write one event to `stream`: `event: <name>` when `name` is not empty, a `data:` line for each line of `data`, then
+# an empty line. Raises `failure` when the stream is over: its peer left, or `end-stream` closed it
+task send-event
+  take stream, like event-stream
+  take name, like text
+  take data, like text
+  like void
+  save frame, text <>
+  fork test
+    hook test
+      call is-unequal
+        read name
+        text <>
+    hook hold
+      save frame, text <event: {name}\n>
+  walk list
+    call split
+      read data
+      text <\n>
+    hook next
+      take site, name line
+      save frame, text <{frame}data: {line}\n>
+  save frame, text <{frame}\n>
+  save written
+    call stream-write
+      read stream/id
+      read frame
+  fork test
+    hook test
+      call not
+        read written
+    hook hold
+      halt <the event stream {stream/id} is over: its peer left, or it was ended>
+
+# close `stream`: its peer reads the end of the body. Closing one already over does nothing
+task end-stream
+  take stream, like event-stream
+  like void
+  call stream-close
+    read stream/id
+
+# answers once `stream` is over: its peer left, or `end-stream` closed it. Asked every 20 ms
+task stream-ended
+  mark async
+  take stream, like event-stream
+  like void
+  walk test
+    hook test
+      call not
+        call stream-gone
+          read stream/id
+    hook hold
+      call sleep
+        code 20
+        wait true
