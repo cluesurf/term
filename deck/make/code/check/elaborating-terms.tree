@@ -554,11 +554,81 @@ task is-digit
 
 # ---- metavariables ----
 
-# a fresh type/prop metavariable of sort `target-sort` (`Type 0` or `Prop`) for one erased generic argument at a call
-# site. Inside a generic task's body it is abstracted over the enclosing generic binders (preserving each binder's
-# actual sort: `Prop` for `head p, like hold`, `Type 0` for `head a`) and applied to them, so unification can solve it
-# a fresh metavariable abstracted over the full local context `ctx` (with erased binders, so it can solve against any
-# in-scope generic, local parameter, or pattern binder without consuming linear multiplicities).
+# is a kernel value a universe (`Type u`, `Prop`) or a type/predicate family (`... -> Type u` / `... -> Prop`)?
+task is-type-or-pred-sort
+  take st, like judge-state
+  take ty, like kernel-value
+  like boolean
+  mark private
+
+  save forced, whnf(st, ty)
+  sift forced
+    case type
+      back true
+    case prop
+      back true
+    case pi
+      back is-type-or-pred-sort(st, close-over(st, pi-closure(forced), neutral-var(0)))
+    miss
+      back false
+
+# does a kernel term mention any unsolved metavariable?
+task term-has-meta
+  take term, like kernel-term
+  like boolean
+  mark private
+
+  sift term
+    case meta
+      back true
+    case app
+      link fun
+      link arg
+      back or(term-has-meta(fun), term-has-meta(arg))
+    case lam
+      link body
+      back term-has-meta(body)
+    case pi
+      link domain
+      link codomain
+      back or(term-has-meta(domain), term-has-meta(codomain))
+    case sigma
+      link domain
+      link codomain
+      back or(term-has-meta(domain), term-has-meta(codomain))
+    case pair
+      link first
+      link second
+      back or(term-has-meta(first), term-has-meta(second))
+    case fst
+      link pair
+      back term-has-meta(pair)
+    case snd
+      link pair
+      back term-has-meta(pair)
+    case id
+      link type
+      link left
+      link right
+      back or(term-has-meta(type), or(term-has-meta(left), term-has-meta(right)))
+    case refl
+      link type
+      link value
+      back or(term-has-meta(type), term-has-meta(value))
+    case self
+      link body
+      back term-has-meta(body)
+    case ann
+      link inner
+      link type
+      back or(term-has-meta(inner), term-has-meta(type))
+    miss
+      back false
+
+# a fresh metavariable of sort `target-sort` (`Type 0` or `Prop`) abstracted over the relevant local context binders
+# (with erased binders, cleanly re-indexed). For `Type`-sorted metas, keeps only `Type`/`Prop`/type-family/predicate
+# binders (so runtime values like induction scrutinees or mutable lists never pollute the Miller pattern spine); for
+# `Prop`/value-sorted metas, keeps all meta-free local binders so propositions like `s(x)` solve cleanly.
 task contextual-meta-of
   take ts, like term-state
   take ctx, like context
@@ -570,24 +640,71 @@ task contextual-meta-of
   fork test, is-equal(ctx/level, 0)
     hold
       back fresh-meta(st, evaluate(st, no-env, target-sort))
+  save target-is-type, false
+  sift target-sort
+    case type
+      save target-is-type, true
+    miss
+      save target-is-type, false
   fork test, is-equal(ctx/types/length, ctx/level)
     hold
+      save kept-levels, make list
+      save kept-doms, make list
+      save level-to-pos, make hash
+      save kept-count, 0
+      save lv, 0
+      walk test
+        hook test, is-below(lv, ctx/level)
+        hook hold
+          save ty, get(ctx/types, subtract(subtract(ctx/level, lv), 1))
+          save keep, true
+          fork test, target-is-type
+            hold
+              fork test, is-equal(is-type-or-pred-sort(st, ty), false)
+                hold
+                  save keep, false
+          fork test, keep
+            hold
+              save dom, quote(st, lv, ty)
+              fork test, term-has-meta(dom)
+                hold
+                  save keep, false
+                miss
+                  save free, make hash
+                  free-var-indices(dom, 0, free)
+                  save remap, make hash
+                  save deps-ok, true
+                  walk free/keys()
+                    take idx
+                    save ref-lv, subtract(subtract(lv, idx), 1)
+                    fork test, level-to-pos/has(ref-lv)
+                      hold
+                        save new-pos, level-to-pos/get(ref-lv)
+                        remap/set(idx, variable(subtract(subtract(kept-count, new-pos), 1)))
+                      miss
+                        save deps-ok, false
+                  fork test, deps-ok
+                    hold
+                      save remapped, dom
+                      fork test, is-above(free/keys()/length, 0)
+                        hold
+                          save remapped, substitute-vars(dom, remap, 0)
+                      level-to-pos/set(lv, kept-count)
+                      push(kept-levels, lv)
+                      push(kept-doms, remapped)
+                      save kept-count, add(kept-count, 1)
+          save lv, add(lv, 1)
       save pi, target-sort
-      save k, 0
+      save j, subtract(kept-doms/length, 1)
       walk test
-        hook test, is-below(k, ctx/types/length)
+        hook test, is-minimum(j, 0)
         hook hold
-          save lv, subtract(subtract(ctx/level, k), 1)
-          save dom, quote(st, lv, get(ctx/types, k))
-          save pi, erased-pi(dom, pi)
-          save k, add(k, 1)
+          save pi, erased-pi(get(kept-doms, j), pi)
+          save j, subtract(j, 1)
       save out, fresh-meta(st, evaluate(st, no-env, pi))
-      save l, 0
-      walk test
-        hook test, is-below(l, ctx/level)
-        hook hold
-          save out, apply-term(out, variable(subtract(subtract(ctx/level, l), 1)))
-          save l, add(l, 1)
+      walk kept-levels
+        take kl
+        save out, apply-term(out, variable(subtract(subtract(ctx/level, kl), 1)))
       back out
   fork test, is-equal(ts/generic-levels/length, 0)
     hold
