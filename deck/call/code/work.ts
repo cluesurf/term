@@ -24,7 +24,7 @@ export async function callWork(input: {
 
   try {
     const port = input.port ?? 5179
-    const daemon = startDaemon({
+    const daemon = await startDaemon({
       root: input.root,
       port,
       env,
@@ -44,7 +44,7 @@ export async function callWork(input: {
       ],
     })
     process.on('SIGINT', () => {
-      daemon.close()
+      void daemon.close()
       // Ctrl-C: ○ and exit 130 (section 18), as `term boot` and `term feed` end
       process.exit(
         closeRun({

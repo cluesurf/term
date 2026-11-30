@@ -1,6 +1,10 @@
 mod json {
     // A JSON value is a boxed dynamic like any other (decision term/compiler/011). A text, number, boolean or null is the
     // Term value itself in the box, an array or object is the serde_json::Value in the box, read through these accessors.
+    // An array or object this module makes or parses is held in a RefCell, so set-field and push-item change the value
+    // they are handed and answer it, as node's binding does: a call whose answer is dropped still changes the
+    // container (item 1790; the copy it made before left a statement's container empty, T-1768). A field read out of a
+    // container is a copy of it, so a change to that read does not reach the container it came from.
     use serde_json::Value;
     use std::any::Any;
     use std::cell::RefCell;
@@ -15,7 +19,7 @@ mod json {
                 Some(i) => Rc::new(i),
                 None => Rc::new(n.as_f64().unwrap_or(0.0)),
             },
-            other => Rc::new(other),
+            other => Rc::new(RefCell::new(other)),
         }
     }
     // a whole float writes as a whole number, as it does on TypeScript. Negative zero stays a float, so a read keeps its sign
@@ -38,6 +42,7 @@ mod json {
             Some(inner) => inner.as_ref(),
             None => v,
         };
+        if let Some(json) = v.downcast_ref::<RefCell<Value>>() { return json.borrow().clone() }
         if let Some(json) = v.downcast_ref::<Value>() { return json.clone() }
         if let Some(s) = v.downcast_ref::<String>() { return Value::String(s.clone()) }
         if let Some(n) = v.downcast_ref::<i64>() { return Value::from(*n) }
@@ -62,17 +67,36 @@ mod json {
     pub fn as_text<T: 'static>(value: T) -> String { json_of(&value).as_str().map(|s| s.to_string()).unwrap_or_default() }
     pub fn as_boolean<T: 'static>(value: T) -> bool { json_of(&value).as_bool().unwrap_or(false) }
     pub fn is_null<T: 'static>(value: T) -> bool { json_of(&value).is_null() }
-    pub fn make_object() -> Boxed { Rc::new(Value::Object(serde_json::Map::new())) }
-    pub fn set_field(value: Boxed, key: String, field: Boxed) -> Boxed {
-        let mut held = json_of(&value);
-        if let Value::Object(map) = &mut held { map.insert(key, json_of(&field)); }
-        Rc::new(held)
+    pub fn make_object() -> Boxed { Rc::new(RefCell::new(Value::Object(serde_json::Map::new()))) }
+    // the container this module holds in a cell, when `value` is one (through a box of a box too)
+    fn cell_of(value: &Boxed) -> Option<&RefCell<Value>> {
+        let v: &dyn Any = match value.downcast_ref::<Boxed>() {
+            Some(inner) => inner.as_ref(),
+            None => value.as_ref(),
+        };
+        v.downcast_ref::<RefCell<Value>>()
     }
-    pub fn make_array() -> Boxed { Rc::new(Value::Array(Vec::new())) }
-    pub fn push_item(value: Boxed, item: Boxed) -> Boxed {
+    // the field is read before the cell is borrowed, so a container set into itself is its copy, never a double borrow
+    pub fn set_field(value: Boxed, key: String, field: Boxed) -> Boxed {
+        let inner = json_of(&field);
+        if let Some(cell) = cell_of(&value) {
+            if let Value::Object(map) = &mut *cell.borrow_mut() { map.insert(key, inner); }
+            return value
+        }
         let mut held = json_of(&value);
-        if let Value::Array(items) = &mut held { items.push(json_of(&item)); }
-        Rc::new(held)
+        if let Value::Object(map) = &mut held { map.insert(key, inner); }
+        Rc::new(RefCell::new(held))
+    }
+    pub fn make_array() -> Boxed { Rc::new(RefCell::new(Value::Array(Vec::new()))) }
+    pub fn push_item(value: Boxed, item: Boxed) -> Boxed {
+        let inner = json_of(&item);
+        if let Some(cell) = cell_of(&value) {
+            if let Value::Array(items) = &mut *cell.borrow_mut() { items.push(inner); }
+            return value
+        }
+        let mut held = json_of(&value);
+        if let Value::Array(items) = &mut held { items.push(inner); }
+        Rc::new(RefCell::new(held))
     }
     pub fn from_text(value: String) -> Boxed { Rc::new(value) }
     pub fn from_number(value: f64) -> Boxed { Rc::new(value) }

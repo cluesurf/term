@@ -185,4 +185,12 @@ mod blocking {
     pub fn write_path(path: String, body: String) -> bool {
         std::fs::write(&path, body.as_bytes()).is_ok()
     }
+
+    // readlink(2): the target as written, never resolved, or "" when the path is no link (EINVAL) or not there
+    pub fn read_link_path(path: String) -> String {
+        match std::fs::read_link(&path) {
+            Ok(target) => target.to_string_lossy().to_string(),
+            Err(_) => String::new(),
+        }
+    }
 }

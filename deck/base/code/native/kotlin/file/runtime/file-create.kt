@@ -48,6 +48,16 @@ object fileCreate {
     return if (refusal == null) carried() else refused(refusal, "mkdir")
   }
 
+  // ONE createDirectory (mkdir(2)), never of the folders above it, as node's mkdirSync without options: anything
+  // already at the path, a folder included, is EEXIST, and a missing folder above it ENOENT
+  fun makeOneFolderPath(path: String): MutableList<String> =
+    try {
+      java.nio.file.Files.createDirectory(java.nio.file.Paths.get(path))
+      carried()
+    } catch (error: kotlin.Exception) {
+      refused(error, "mkdir")
+    }
+
   // a channel opened with CREATE_NEW (node's `wx`, O_CREAT with O_EXCL) is the `open` step, and the writes the `write`
   // step
   fun writeNewPath(path: String, body: String): MutableList<String> {

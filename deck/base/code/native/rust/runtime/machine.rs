@@ -29,4 +29,26 @@ mod machine {
     pub fn runtime() -> String {
         "rust".to_string()
     }
+
+    // the host name as node's `os.hostname()` answers it: gethostname(2) through extern "C", as current.rs reaches
+    // signal(2), so it builds with a bare rustc and no crate. Windows names it in COMPUTERNAME, as libuv reads it there
+    pub fn hostname() -> String {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn gethostname(name: *mut u8, len: usize) -> i32;
+            }
+            // 256 holds any host name: POSIX caps it at HOST_NAME_MAX, 255 on macOS and 64 on Linux
+            let mut buffer = [0u8; 256];
+            if unsafe { gethostname(buffer.as_mut_ptr(), buffer.len()) } != 0 {
+                return String::new();
+            }
+            let end = buffer.iter().position(|&byte| byte == 0).unwrap_or(buffer.len());
+            String::from_utf8_lossy(&buffer[..end]).into_owned()
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::var("COMPUTERNAME").unwrap_or_default()
+        }
+    }
 }

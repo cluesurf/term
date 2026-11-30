@@ -5,8 +5,11 @@ enum path {
     static func join(_ base: String, _ name: String) -> String {
         return (base as NSString).appendingPathComponent(name)
     }
+    // `.` for a bare name or the empty text, as node's dirname answers: deletingLastPathComponent answers the empty
+    // text there (item 1821)
     static func directory(_ target: String) -> String {
-        return (target as NSString).deletingLastPathComponent
+        let folder = (target as NSString).deletingLastPathComponent
+        return folder.isEmpty ? "." : folder
     }
     static func fileName(_ target: String) -> String {
         return (target as NSString).lastPathComponent

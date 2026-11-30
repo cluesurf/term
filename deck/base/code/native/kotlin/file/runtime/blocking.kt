@@ -184,4 +184,12 @@ object blocking {
     } catch (error: kotlin.Exception) {
       false
     }
+
+  // readlink(2): the target as written, never resolved, or "" when the path is no link (NotLinkException) or not there
+  fun readLinkPath(path: String): String =
+    try {
+      Files.readSymbolicLink(Paths.get(path)).toString()
+    } catch (error: kotlin.Exception) {
+      ""
+    }
 }

@@ -82,6 +82,21 @@ mod compare_runtime {
             return x == y;
         }
 
+        // a JSON array or object @term/base/json made or parsed, held in a cell so set-field and push-item change it
+        // in place (item 1790)
+        let json_a = a.downcast_ref::<RefCell<serde_json::Value>>();
+        let json_b = b.downcast_ref::<RefCell<serde_json::Value>>();
+        if json_a.is_some() || json_b.is_some() {
+            let plain_a = a.downcast_ref::<serde_json::Value>();
+            let plain_b = b.downcast_ref::<serde_json::Value>();
+            match (json_a, json_b, plain_a, plain_b) {
+                (Some(x), Some(y), _, _) => return *x.borrow() == *y.borrow(),
+                (Some(x), None, _, Some(y)) => return *x.borrow() == *y,
+                (None, Some(y), Some(x), _) => return *x == *y.borrow(),
+                _ => {}
+            }
+        }
+
         if let (Some(x), Some(y)) = (a.downcast_ref::<String>(), b.downcast_ref::<String>()) {
             return x == y;
         }

@@ -126,8 +126,17 @@ struct JsonOrder {
             if at < bytes.count { at += 1 }
             return JsonArray(items)
         }
+        let start = at
         skip()
-        return value
+        return JsonOrder.nearest(value, bytes[start..<at])
+    }
+    // a number as the float nearest its text, as JSON.parse reads it. Foundation reads a number past 64 bits or past
+    // seventeen digits as a Decimal, whose doubleValue can be one float off (`123456789012345680000`, item 1696), while
+    // Double(String) rounds right. A number Foundation already read right, and every other value, is kept as it is
+    static func nearest(_ value: Any, _ text: ArraySlice<UInt8>) -> Any {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let double = Double(String(decoding: text, as: UTF8.self)), double != number.doubleValue else { return value }
+        return NSNumber(value: double)
     }
     // boxes with no text to read the order from
     static func plainBox(_ value: Any) -> Any {

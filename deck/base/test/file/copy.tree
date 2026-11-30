@@ -1,0 +1,256 @@
+# `copy-path` of @term/base/file/copy copies one file's bytes without awaiting on every backend, and raises `failure`
+# when the host refuses, its note node's own message for that refusal (item term-self-host-001-1745): bytes that are
+# no UTF-8 and a file larger than one read, a longer file replaced, a copy onto itself kept, a link followed, the mode
+# kept, a missing source, a missing folder above the target, a folder at the target, a file above it and a read-only
+# folder. Each expected note is the message node's `copyFileSync` gives for the same call
+# (tmp/self-host/1745/node-raw.mjs of the item), so the one note on all four backends is node's. Held by
+# `pnpm term:base-gate`.
+#
+# The fixture is built by one `sh` run through `process/run`, as in test/file/remove.tree. Its folder sits under the
+# system's temporary directory and is left for it to clear. `shut` is mode 555, which root writes anyway, so the
+# fixture marks a run as root with `as-root` and that case then answers `no` without asking.
+
+load @term/base/file/blocking
+  find read, name read-path
+  find exists, name exists-path
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/exception
+  find failure
+
+load @term/base/process/run
+  find run
+
+# a new folder holding `odd.bin` (64 random bytes, which are no UTF-8 but by a chance of about one in 10^14),
+# `big.bin` (300,000 random bytes, more than one read), `old.txt` (a long text), `short.txt` (`new`), the folder `folder`, `run.sh` (mode 755), `link.bin` (a link
+# to `odd.bin`), the read-only folder `shut`, and `as-root` when the run is root's. It answers the folder's path, which
+# the script prints without a newline
+task make-fixture
+  like text
+  save arguments
+    make list
+  call arguments/push
+    text <-c>
+  call arguments/push
+    text <d=$(mktemp -d); head -c 64 /dev/urandom \> "$d/odd.bin"; head -c 300000 /dev/urandom \> "$d/big.bin"; printf %s 'a much longer old text than the new one' \> "$d/old.txt"; printf %s new \> "$d/short.txt"; mkdir "$d/folder" "$d/shut"; printf %s '#!/bin/sh' \> "$d/run.sh"; chmod 755 "$d/run.sh"; ln -s "$d/odd.bin" "$d/link.bin"; chmod 555 "$d/shut"; if [ "$(id -u)" = 0 ]; then printf %s x \> "$d/as-root"; fi; printf %s "$d">
+  save result
+    call run
+      text </bin/sh>
+      read arguments
+  send back, read result/output
+
+# whether a shell test holds: `sh -c <script> sh <one> <two>` exits 0
+task shell-holds
+  take script, like text
+  take one, like text
+  take two, like text
+  like boolean
+  save arguments
+    make list
+  call arguments/push
+    text <-c>
+  call arguments/push
+    read script
+  call arguments/push
+    text <sh>
+  call arguments/push
+    read one
+  call arguments/push
+    read two
+  save result
+    call run
+      text </bin/sh>
+      read arguments
+  send back
+    call is-equal
+      read result/code
+      code 0
+
+# whether two files hold the same bytes
+task same-bytes
+  take one, like text
+  take two, like text
+  like boolean
+  send back
+    call shell-holds
+      text <cmp -s "$1" "$2">
+      read one
+      read two
+
+# the note copy-path raised, or `no` when it raised nothing
+task copy-refused
+  take from, like text
+  take to, like text
+  like text
+  fork
+    mark unsafe
+    call copy-path
+      read from
+      read to
+    send back, text <no>
+  halt take
+    take problem
+    fork case, read problem
+      case failure
+        send back, read note
+
+test <bytes that are no UTF-8 are copied as they are>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/odd.bin>
+          text <{{dir}}/odd-copy.bin>
+        text <no>
+      call same-bytes
+        text <{{dir}}/odd.bin>
+        text <{{dir}}/odd-copy.bin>
+
+test <a file larger than one read is copied whole>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/big.bin>
+          text <{{dir}}/big-copy.bin>
+        text <no>
+      call same-bytes
+        text <{{dir}}/big.bin>
+        text <{{dir}}/big-copy.bin>
+
+test <a longer file at the target is replaced, nothing of it left>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/short.txt>
+          text <{{dir}}/old.txt>
+        text <no>
+      call is-equal
+        call read-path
+          text <{{dir}}/old.txt>
+        text <new>
+
+test <a copy onto itself keeps the file>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/short.txt>
+          text <{{dir}}/short.txt>
+        text <no>
+      call is-equal
+        call read-path
+          text <{{dir}}/short.txt>
+        text <new>
+
+test <a link is followed and the copy is a file>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/link.bin>
+          text <{{dir}}/from-link.bin>
+        text <no>
+      call and
+        call same-bytes
+          text <{{dir}}/odd.bin>
+          text <{{dir}}/from-link.bin>
+        call shell-holds
+          text <[ -f "$1" ] && [ ! -L "$1" ]>
+          text <{{dir}}/from-link.bin>
+          text <>
+
+test <the mode is kept>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/run.sh>
+          text <{{dir}}/run-copy.sh>
+        text <no>
+      call shell-holds
+        text <[ "$(ls -l "$1" | cut -c1-10)" = "$(ls -l "$2" | cut -c1-10)" ]>
+        text <{{dir}}/run.sh>
+        text <{{dir}}/run-copy.sh>
+
+test <a missing source raises node's message, which names both paths, and makes nothing>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/nowhere.txt>
+          text <{{dir}}/x.txt>
+        text <ENOENT: no such file or directory, copyfile '{{dir}}/nowhere.txt' -\> '{{dir}}/x.txt'>
+      call is-equal
+        call exists-path
+          text <{{dir}}/x.txt>
+        false
+
+test <a missing folder above the target raises node's message>
+  save dir
+    call make-fixture
+  want hold
+    call is-equal
+      call copy-refused
+        text <{{dir}}/odd.bin>
+        text <{{dir}}/gone/x.bin>
+      text <ENOENT: no such file or directory, copyfile '{{dir}}/odd.bin' -\> '{{dir}}/gone/x.bin'>
+
+test <a folder at the target raises node's message and is kept>
+  save dir
+    call make-fixture
+  want hold
+    call and
+      call is-equal
+        call copy-refused
+          text <{{dir}}/odd.bin>
+          text <{{dir}}/folder>
+        text <EISDIR: illegal operation on a directory, copyfile '{{dir}}/odd.bin' -\> '{{dir}}/folder'>
+      call shell-holds
+        text <[ -d "$1" ] && [ -z "$(ls -A "$1")" ]>
+        text <{{dir}}/folder>
+        text <>
+
+test <a file above the target raises node's message>
+  save dir
+    call make-fixture
+  want hold
+    call is-equal
+      call copy-refused
+        text <{{dir}}/odd.bin>
+        text <{{dir}}/odd.bin/x>
+      text <ENOTDIR: not a directory, copyfile '{{dir}}/odd.bin' -\> '{{dir}}/odd.bin/x'>
+
+test <a read-only folder raises node's message, unless the run is root's>
+  save dir
+    call make-fixture
+  save expected, text <EACCES: permission denied, copyfile '{{dir}}/odd.bin' -\> '{{dir}}/shut/new.bin'>
+  fork test
+    hook test
+      call exists-path
+        text <{{dir}}/as-root>
+    hook hold
+      save expected, text <no>
+  want hold
+    call is-equal
+      call copy-refused
+        text <{{dir}}/odd.bin>
+        text <{{dir}}/shut/new.bin>
+      read expected

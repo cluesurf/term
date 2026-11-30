@@ -58,6 +58,14 @@ enum fileCreate {
     return number == 0 ? carried() : refused(number, "mkdir")
   }
 
+  // ONE mkdir(2), never of the folders above it, as node's mkdirSync without options: anything already at the path, a
+  // folder included, is EEXIST, and a missing folder above it ENOENT
+  static func makeOneFolderPath(_ path: String) -> [String] {
+    let number = makeOne(path)
+
+    return number == 0 ? carried() : refused(number, "mkdir")
+  }
+
   // open(2) with O_CREAT and O_EXCL (node's `wx`) is the `open` step, mode 0666 before the umask as node's, and the
   // writes the `write` step
   static func writeNewPath(_ path: String, _ body: String) -> [String] {

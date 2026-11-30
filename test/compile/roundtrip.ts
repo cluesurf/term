@@ -3539,7 +3539,9 @@ async function main(): Promise<void> {
   )
 
   // native file IO running for real on each compiled toolchain: write + read a temp file through the emitted code +
-  // the per-target io runtime shim (the same public-style file ops, three different platform file systems)
+  // the per-target io runtime shim (the same public-style file ops, three different platform file systems). Each takes
+  // its env: the file module's failure wording reaches @term/base/bytes, whose `native/{platform}/bytes` load resolves
+  // only with one, so without it the octets wrappers were never loaded and the build missed octets_to_base64
   runRustIo(
     'rust + io runtime: file write then read round-trips',
     frontEnd(
@@ -3549,6 +3551,7 @@ async function main(): Promise<void> {
         'hello rust io',
       ),
       true,
+      'rust',
     ),
     'hello rust io',
   )
@@ -3561,6 +3564,7 @@ async function main(): Promise<void> {
         'hello swift io',
       ),
       true,
+      'swift',
     ),
     'hello swift io',
   )
@@ -3573,6 +3577,7 @@ async function main(): Promise<void> {
         'hello kotlin io',
       ),
       true,
+      'kotlin',
     ),
     'hello kotlin io',
   )

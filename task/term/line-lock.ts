@@ -698,6 +698,11 @@ function main(argv: string[]): number {
   return 2
 }
 
+// the node flags this process was started with (`--experimental-strip-types` on a node before 22.18, tsx's loader
+// under tsx), handed to every child the proof starts on this file, so the child loads it as this process did (item
+// term-self-host-001-1453: on node 22.14 a bare `node line-lock.ts` child cannot read the types, and 18 legs failed)
+const SELF_NODE: string[] = [...process.execArgv]
+
 // `prove`: the lock's own proof, on a throwaway root under the system temp folder. A dead holder is broken, a live
 // one refuses, a caller's token and a hand lock of the same item pass through, an old hand lock is stale, a hand
 // holder's runs pass by `--by` or TERM_LINE_LOCK_BY and renew it while one carrying no id waits, three `run`s
@@ -757,7 +762,7 @@ function prove(): void {
   const handToken = readHolder(root)!.token
   const printToken = [process.execPath, '-e', `process.stdout.write(process.env.${TOKEN_ENV} ?? '')`]
   const runChild = (args: string[], extra: Record<string, string> = {}): { status: number | null; stdout: string } =>
-    spawnSync(process.execPath, [__filename, 'run', '--root', root, '--wait', '0', ...args, '--', ...printToken], {
+    spawnSync(process.execPath, [...SELF_NODE, __filename, 'run', '--root', root, '--wait', '0', ...args, '--', ...printToken], {
       env: { ...env, ...extra },
       encoding: 'utf8',
     })
@@ -781,7 +786,7 @@ function prove(): void {
 
   // THE HAND CAP (term-self-host-001-0292): renewed or not, a hand lock lapses 15 minutes from its take
   const cli = (args: string[]): { status: number | null; stderr: string } =>
-    spawnSync(process.execPath, [__filename, ...args, '--root', root, '--wait', '0'], { env, encoding: 'utf8' })
+    spawnSync(process.execPath, [...SELF_NODE, __filename, ...args, '--root', root, '--wait', '0'], { env, encoding: 'utf8' })
   takeLineLock({ term: root, by: 'item-9', manual: true, wait: 0, say: quiet })
   const firstTake = readHolder(root)!.taken
   writeHolder(root, { ...readHolder(root)!, taken: new Date(Date.now() - 14 * 60_000).toISOString() })
@@ -826,7 +831,7 @@ function prove(): void {
     ['a', 'b', 'c'].map(
       by =>
         new Promise<void>(done => {
-          spawn(process.execPath, [__filename, 'run', '--root', root, '--by', by, '--', process.execPath, '-e', body], {
+          spawn(process.execPath, [...SELF_NODE, __filename, 'run', '--root', root, '--by', by, '--', process.execPath, '-e', body], {
             stdio: 'ignore',
             env,
           }).on('exit', () => done())
@@ -888,7 +893,7 @@ async function proveLine(root: string, env: Record<string, string | undefined>, 
   for (const [index, by] of ['w1', 'w2', 'w3'].entries()) {
     runs.push(
       new Promise(done => {
-        spawn(process.execPath, [__filename, 'run', '--root', root, '--by', by, '--wait', '60', '--', process.execPath, '-e', body(by)], {
+        spawn(process.execPath, [...SELF_NODE, __filename, 'run', '--root', root, '--by', by, '--wait', '60', '--', process.execPath, '-e', body(by)], {
           stdio: 'ignore',
           env,
         }).on('exit', (code: number | null) => done(code))
@@ -920,7 +925,7 @@ async function proveLine(root: string, env: Record<string, string | undefined>, 
 
   // a waiter whose wait runs out takes its ticket with it
   takeLineLock({ term: root, by: 'gate', manual: true, wait: 0, say: quiet })
-  const late = spawnSync(process.execPath, [__filename, 'run', '--root', root, '--by', 'late', '--wait', '2', '--', process.execPath, '-e', '0'], {
+  const late = spawnSync(process.execPath, [...SELF_NODE, __filename, 'run', '--root', root, '--by', 'late', '--wait', '2', '--', process.execPath, '-e', '0'], {
     env,
     encoding: 'utf8',
   })
@@ -997,7 +1002,7 @@ async function raceStale(root: string, env: Record<string, string | undefined>, 
         { length: RACE_TAKERS },
         (_, index) =>
           new Promise<void>(done => {
-            spawn(process.execPath, ['-e', taker, term, log, String(at), `taker-${index}`], { stdio: 'ignore', env }).on('exit', () =>
+            spawn(process.execPath, [...SELF_NODE, '-e', taker, term, log, String(at), `taker-${index}`], { stdio: 'ignore', env }).on('exit', () =>
               done(),
             )
           }),

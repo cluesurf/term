@@ -6,8 +6,11 @@
 //
 //   STRUCTURE from `term --help` and `term <verb> --help`. Which verbs exist and which subcommands hang off them is
 //   the CLI's own answer, so the page cannot describe a verb that does not exist or miss one that does.
-//   TEXT from the console's ROUTES (deck/call/code/line/base.tree, read through commandRoutes as term:cli-drift reads
-//   it): each hook's note is its command's sentence, each take's note its option's. Help HARD-WRAPS at 80 columns,
+//   TEXT from the console's ROUTES (deck/call/code/line/base.tree, read through commandRoutes): each hook's note is its
+//   command's sentence, each take's note its option's. The routes are the file's own hooks, which the front end alone
+//   gives (parse, templates, mill, as test/call/bad-input.tree reads them, decision 106): the whole checked compile
+//   took about 4 minutes of this suite's run and gives the same routes (item term-self-host-001-1564, ruling 1884 (a)).
+//   That the console compiles is term:cli-drift's and build-all/call's to hold. Help HARD-WRAPS at 80 columns,
 //   breaking mid-word ('the veri' / 'fier') and at spaces ('(--audit' / 'for the') indistinguishably, so a description
 //   rejoined from the printed output is corrupted either way. The note is the whole sentence. Until 0193 the text
 //   came from line.ts's `.command` and `.option` literals, which the console replaces (decision cli-in-term/013).
@@ -26,13 +29,14 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
+import { mill } from '@term/make/code/compile/mill'
 import type { DockRoute } from '@term/make/code/compile/node'
+import { expandTemplates } from '@term/make/code/compile/template'
+import { parse } from '@term/make/code/parser/tree'
 import {
   commandRoutes,
   programOf,
 } from '@term/call/code/work/hook/parsing'
-import { projectResolver } from '@term/call/code/make'
 import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
 import { LINE } from './cli'
 
@@ -44,23 +48,33 @@ const OUT = process.env.TERM_DOC_OUT
 const PAGE = OUT ? join(resolve(OUT), 'commands.md') : undefined
 const CONSOLE = join(TERM, 'deck/call/code/line/base.tree')
 
-// the console's routes, as `term make` reads the file: its program (the global options) and its commands
+// the console's routes, as `term make` mills the file (its role and its lean surface): its program (the global options)
+// and its commands. A parse or a mill that fails throws its messages
 function consoleRoutes(): {
   program?: DockRoute
   commands: DockRoute[]
 } {
-  const result = compile(
-    { file: CONSOLE, text: readFileSync(CONSOLE, 'utf8') },
-    {
-      resolve: projectResolver(TERM),
-      roleOf: projectRoleOf(TERM),
-      leanOf: projectLeanOf(TERM),
-    },
+  const parsed = parse({ file: CONSOLE, text: readFileSync(CONSOLE, 'utf8') })
+
+  if (!parsed.ok) {
+    throw new Error(
+      `deck/call/code/line/base.tree does not parse: ${parsed.diagnostics
+        .slice(0, 3)
+        .map(d => d.message)
+        .join('; ')}`,
+    )
+  }
+
+  const result = mill(
+    expandTemplates(parsed.tree),
+    CONSOLE,
+    projectRoleOf(TERM)(CONSOLE) || undefined,
+    projectLeanOf(TERM)(CONSOLE),
   )
 
   if (!result.ok) {
     throw new Error(
-      `deck/call/code/line/base.tree does not compile: ${result.diagnostics
+      `deck/call/code/line/base.tree does not mill: ${result.diagnostics
         .slice(0, 3)
         .map(d => d.message)
         .join('; ')}`,
