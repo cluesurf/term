@@ -1,6 +1,8 @@
 // Structured-concurrency runtime for swift. A job is a Swift task started at once on the caller's thread
 // (`Task.immediate`, SE-0472, where the OS has it): it runs to its first wait, and the rest of it runs while its caller
-// waits on something else, so two jobs that each wait wait at the same time, as on node. A raise inside `work` is
+// waits on something else, so two jobs that each wait wait at the same time, as on node. Its task executor is the
+// program's one thread (runtime/loop.swift, term-self-host-001-1881), so it never runs beside another of the
+// program's tasks, and a blocking call in one holds the rest, as on every other backend. A raise inside `work` is
 // caught and kept, so the job is `failed` and code/task.tree's `wait` raises the same exception (an asynchronous task
 // type throws on Swift, compile/swift-emit.tree). A cancelled job's task is cancelled, and it stops at its next wait on
 // the clock or on another job: it is never resumed there. Every settle is a wait on the job's own state, woken when it changes, never a
@@ -78,8 +80,11 @@ enum job {
             }
             termLoop.end(counted)
         }
+        // on the program's one thread (runtime/loop.swift): it runs at once to its first wait, and is resumed there
         if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
-            started.task = Task.immediate { await body() }
+            started.task = Task.immediate(executorPreference: termLoop.thread) { await body() }
+        } else if #available(macOS 15, iOS 18, tvOS 18, watchOS 11, visionOS 2, *) {
+            started.task = Task(executorPreference: termLoop.thread) { await body() }
         } else {
             started.task = Task { await body() }
         }

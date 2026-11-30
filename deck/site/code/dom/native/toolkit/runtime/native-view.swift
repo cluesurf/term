@@ -2217,6 +2217,7 @@ enum nativeView {
             return
         } else if let stack = parent.box {
             stack.insertArrangedSubview(child.view, at: arrangedIndex(parent, installed: installed))
+            holdInsets(child.view, in: stack)
             if child.kind == .divider {
                 orient(child, across: stack)
             }
@@ -2299,6 +2300,32 @@ enum nativeView {
     // the child fills the stack's cross axis inside its insets. Neither stack stretches one child and not its sibling,
     // so this is a constraint per child. The insets are read when the child is pinned, and a style attribute is applied
     // before any child is appended, so a `padding` beside the `align-items` is already in them
+    private static func holdInsets(_ child: TermPlatformView, in stack: TermStack) {
+        // THE CROSS-AXIS INSETS, held by the child itself (item term-self-host-001-1903). macOS 27's NSStackView pins an
+        // arranged view to the edges across its axis with `>= 0` whatever `edgeInsets` says (its own axis keeps them):
+        // a padded row was its child's height with the child at its top edge (`NSStackView.Edge.Top V:|-(>=0)-[button]`).
+        // Required, as the stack's own edge constraints are, and only where an inset is set, so an unpadded stack and an
+        // older macOS, which already keeps them, lay out as before. The padding is applied before any child is appended
+        #if canImport(AppKit)
+        let insets = stack.edgeInsets
+        if vertical(stack) {
+            if insets.left > 0 {
+                child.leadingAnchor.constraint(greaterThanOrEqualTo: stack.leadingAnchor, constant: insets.left).isActive = true
+            }
+            if insets.right > 0 {
+                child.trailingAnchor.constraint(lessThanOrEqualTo: stack.trailingAnchor, constant: -insets.right).isActive = true
+            }
+        } else {
+            if insets.top > 0 {
+                child.topAnchor.constraint(greaterThanOrEqualTo: stack.topAnchor, constant: insets.top).isActive = true
+            }
+            if insets.bottom > 0 {
+                child.bottomAnchor.constraint(lessThanOrEqualTo: stack.bottomAnchor, constant: -insets.bottom).isActive = true
+            }
+        }
+        #endif
+    }
+
     private static func fill(_ child: TermPlatformView, in stack: TermStack) {
         #if canImport(AppKit)
         let across = stack.edgeInsets.left + stack.edgeInsets.right

@@ -16,7 +16,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import * as zlib from 'node:zlib'
 import { transformSync } from 'esbuild'
 import type { Data } from '@term/make/code/compile/host'
 import {
@@ -26,6 +26,33 @@ import {
 
 let pass = 0
 let fail = 0
+
+// zstd came to node:zlib in node 22.15, and the build Macs' job node is 22.14: a named import of it ended the run at
+// its start there, before any case ran (item term-self-host-001-1902, lead ruling 2026-11-30). The zstd cases now ask
+// for the codec first and are skipped, said so by name, where this node has none. Every other case still runs
+type Zstd = {
+  compress: (bytes: Uint8Array) => Buffer
+  decompress: (bytes: Uint8Array, options?: { maxOutputLength?: number }) => Buffer
+}
+const zstdOf = (): Zstd | undefined => {
+  const codec = zlib as unknown as {
+    zstdCompressSync?: Zstd['compress']
+    zstdDecompressSync?: Zstd['decompress']
+  }
+
+  return codec.zstdCompressSync && codec.zstdDecompressSync
+    ? { compress: codec.zstdCompressSync, decompress: codec.zstdDecompressSync }
+    : undefined
+}
+const zstd = zstdOf()
+
+// a zstd case this node cannot run, said by name and counted, never a pass
+let skips = 0
+
+function skipped(name: string): void {
+  skips++
+  console.log(`skipped: node ${process.version} has no zstd: ${name}`)
+}
 
 function ok(name: string, cond: boolean, info = ''): void {
   if (cond) {
@@ -221,10 +248,6 @@ async function main(): Promise<void> {
   await new Promise(resolve => setTimeout(resolve, 300))
 
   const url = `http://127.0.0.1:${port}/echo`
-  const decompress = (packed: Uint8Array, size: number): Uint8Array =>
-    new Uint8Array(
-      zstdDecompressSync(packed, { maxOutputLength: size }),
-    )
 
   try {
     // ---- a small value, plain both ways ----
@@ -272,57 +295,64 @@ async function main(): Promise<void> {
 
     const large = records(2000)
     const largeBytes = encodeTree(large)
-    const packedRequest = zstdCompressSync(largeBytes)
-    const second = await fetch(url, {
-      method: 'POST',
-      body: packedRequest,
-      headers: {
-        'content-type': 'application/tree+code',
-        'content-encoding': 'zstd',
-        'accept-encoding': 'zstd',
-      },
-    })
-    const secondRaw = new Uint8Array(await second.arrayBuffer())
-    const encoding = second.headers.get('content-encoding')
-    // fetch unpacks a zstd response itself on this Node and leaves the header saying zstd, so the bytes decide: a
-    // tree/code header means they are already plain
-    const unpacked =
-      secondRaw[0] === 0xd3 &&
-      secondRaw[1] === 0x54 &&
-      secondRaw[2] === 0x52
-    const secondPlain =
-      encoding === 'zstd' && !unpacked
-        ? new Uint8Array(zstdDecompressSync(secondRaw))
-        : secondRaw
 
-    ok(
-      `2,000 records: ${largeBytes.length} canonical bytes, sent as ${packedRequest.length} packed`,
-      packedRequest.length < largeBytes.length,
-    )
-    ok(
-      'a zstd request body is unpacked by the transport, and the answer is the canonical bytes',
-      hex(secondPlain) === hex(largeBytes),
-      `got ${secondPlain.length} bytes, sent ${largeBytes.length}`,
-    )
-    ok(
-      'the answer is packed for a client that takes zstd (Content-Encoding: zstd)',
-      encoding === 'zstd',
-      `content-encoding ${encoding}`,
-    )
-    ok(
-      'the answer says it varies by Accept-Encoding',
-      (second.headers.get('vary') ?? '')
-        .toLowerCase()
-        .includes('accept-encoding'),
-    )
+    if (!zstd) {
+      skipped('a large value, packed both ways (5 cases)')
+    } else {
+      const decompress = (packed: Uint8Array, size: number): Uint8Array =>
+        new Uint8Array(zstd.decompress(packed, { maxOutputLength: size }))
+      const packedRequest = zstd.compress(largeBytes)
+      const second = await fetch(url, {
+        method: 'POST',
+        body: packedRequest,
+        headers: {
+          'content-type': 'application/tree+code',
+          'content-encoding': 'zstd',
+          'accept-encoding': 'zstd',
+        },
+      })
+      const secondRaw = new Uint8Array(await second.arrayBuffer())
+      const encoding = second.headers.get('content-encoding')
+      // fetch unpacks a zstd response itself on this Node and leaves the header saying zstd, so the bytes decide: a
+      // tree/code header means they are already plain
+      const unpacked =
+        secondRaw[0] === 0xd3 &&
+        secondRaw[1] === 0x54 &&
+        secondRaw[2] === 0x52
+      const secondPlain =
+        encoding === 'zstd' && !unpacked
+          ? new Uint8Array(zstd.decompress(secondRaw))
+          : secondRaw
 
-    const decoded = decodeTree(secondPlain, { decompress })
+      ok(
+        `2,000 records: ${largeBytes.length} canonical bytes, sent as ${packedRequest.length} packed`,
+        packedRequest.length < largeBytes.length,
+      )
+      ok(
+        'a zstd request body is unpacked by the transport, and the answer is the canonical bytes',
+        hex(secondPlain) === hex(largeBytes),
+        `got ${secondPlain.length} bytes, sent ${largeBytes.length}`,
+      )
+      ok(
+        'the answer is packed for a client that takes zstd (Content-Encoding: zstd)',
+        encoding === 'zstd',
+        `content-encoding ${encoding}`,
+      )
+      ok(
+        'the answer says it varies by Accept-Encoding',
+        (second.headers.get('vary') ?? '')
+          .toLowerCase()
+          .includes('accept-encoding'),
+      )
 
-    ok(
-      'the reference codec reads the answer back to the value sent',
-      decoded.ok &&
-        JSON.stringify(decoded.values[0]) === JSON.stringify(large),
-    )
+      const decoded = decodeTree(secondPlain, { decompress })
+
+      ok(
+        'the reference codec reads the answer back to the value sent',
+        decoded.ok &&
+          JSON.stringify(decoded.values[0]) === JSON.stringify(large),
+      )
+    }
 
     // ---- a client that does not take zstd gets the bytes as they are ----
 
@@ -345,21 +375,25 @@ async function main(): Promise<void> {
 
     // ---- a packed body past the limit is refused before the handler sees it ----
 
-    const bomb = zstdCompressSync(Buffer.alloc(80 * 1024 * 1024))
-    const fourth = await fetch(url, {
-      method: 'POST',
-      body: bomb,
-      headers: {
-        'content-type': 'application/tree+code',
-        'content-encoding': 'zstd',
-      },
-    })
+    if (!zstd) {
+      skipped('a packed body past the limit (1 case)')
+    } else {
+      const bomb = zstd.compress(Buffer.alloc(80 * 1024 * 1024))
+      const fourth = await fetch(url, {
+        method: 'POST',
+        body: bomb,
+        headers: {
+          'content-type': 'application/tree+code',
+          'content-encoding': 'zstd',
+        },
+      })
 
-    ok(
-      `a ${bomb.length}-byte packed body that unpacks past 64 MiB is refused with 413`,
-      fourth.status === 413,
-      String(fourth.status),
-    )
+      ok(
+        `a ${bomb.length}-byte packed body that unpacks past 64 MiB is refused with 413`,
+        fourth.status === 413,
+        String(fourth.status),
+      )
+    }
 
     // ---- the request helpers ----
 
@@ -399,7 +433,7 @@ async function main(): Promise<void> {
 
 function finish(): void {
   console.log('')
-  console.log(`tree-code-http: ${pass} pass, ${fail} fail`)
+  console.log(`tree-code-http: ${pass} pass, ${fail} fail${skips ? `, ${skips} skipped (node ${process.version} has no zstd)` : ''}`)
 
   if (fail > 0) {
     process.exit(1)

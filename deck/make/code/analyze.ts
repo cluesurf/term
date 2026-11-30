@@ -7,7 +7,7 @@
 // the four lazy answers, each kind's closures held as one case of `analysis-held`. This face keeps the `Analysis` shape
 // its callers read, a closure per answer over the held case, and converts at the boundary: a role of `null` is absent,
 // the program's `maybe` is `null` when there is none, and a lint config's `lean` is handed on only when the caller
-// wrote the key, and its severities as a table.
+// wrote the key (a key written as undefined is false), and its severities as a table.
 
 import type { Diagnostic } from '@term/make/code/parser/diagnostic'
 import type { RootNode } from '@term/make/code/parser/narrow'
@@ -43,7 +43,7 @@ function askedOf(config: LintConfig): port.LintAsked {
         : new Map(Object.entries(config.severity)),
     lean:
       'lean' in config
-        ? { form: 'some', value: config.lean }
+        ? { form: 'some', value: config.lean ?? false }
         : { form: 'none' },
   }
 }
