@@ -3,7 +3,7 @@
 // and a program that loads both builds. Nothing here names the program's executor: `serve` reaches it from a program
 // that has none. Item term-self-host-001-1218; the design is in server.rs's header.
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
+    use http_body_util::BodyExt;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
@@ -29,11 +29,60 @@
         reply: tokio::sync::oneshot::Sender<Answer>,
     }
 
-    // the body as the bytes that go out: a text body's utf8, or a bytes body as it is (item 1326)
+    // the body as the bytes that go out: a text body's utf8, or a bytes body as it is (item 1326), or the chunks of an
+    // event stream as they come (`flow`, item term-self-host-001-1048, server-stream.rs)
     struct Answer {
         status: u16,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        flow: Option<tokio::sync::mpsc::UnboundedReceiver<Bytes>>,
+    }
+
+    // a response's body: the whole of it at once, or an event stream's chunks until its sender is dropped. hyper polls
+    // a stream's body for its next chunk, and the channel wakes it when one is sent from the program's thread
+    pub enum Out {
+        Whole(Option<Bytes>),
+        Flow(tokio::sync::mpsc::UnboundedReceiver<Bytes>),
+    }
+
+    impl hyper::body::Body for Out {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+            match self.get_mut() {
+                Out::Whole(whole) => {
+                    std::task::Poll::Ready(whole.take().map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+                }
+                Out::Flow(chunks) => match chunks.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(bytes)) => {
+                        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
+                    }
+                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                },
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            match self {
+                Out::Whole(whole) => whole.is_none(),
+                Out::Flow(_) => false,
+            }
+        }
+
+        // a whole body's length is known, so it goes out with content-length as `Full` sent it; a stream's is not,
+        // so it goes out chunked
+        fn size_hint(&self) -> hyper::body::SizeHint {
+            match self {
+                Out::Whole(Some(bytes)) => hyper::body::SizeHint::with_exact(bytes.len() as u64),
+                Out::Whole(None) => hyper::body::SizeHint::with_exact(0),
+                Out::Flow(_) => hyper::body::SizeHint::default(),
+            }
+        }
     }
 
     // what the server thread hands back once its port is bound, with the port it is bound to (the OS's choice when
@@ -87,15 +136,20 @@
             .filter(|status| *status >= 100.0 && *status <= 999.0)
             .map(|status| status as u16)
             .unwrap_or(500);
-        // `[status, body, hex, name, value, ...]`: a bytes body comes as hex, and a text body as its utf8
+        // `[status, body, hex, stream, name, value, ...]`: a bytes body comes as hex, and a text body as its utf8; a
+        // stream's number names the event stream that is the body (item 1048)
         let hex = said.get(2).cloned().unwrap_or_default();
         let body = if hex.is_empty() {
             said.get(1).cloned().unwrap_or_default().into_bytes()
         } else {
             unhex(&hex)
         };
+        let flow = said
+            .get(3)
+            .and_then(|id| id.trim().parse::<f64>().ok())
+            .and_then(|id| crate::server_stream::take(id as i64));
         let mut pairs = Vec::new();
-        let mut at = 3;
+        let mut at = 4;
 
         while at + 1 < said.len() {
             pairs.push((said[at].clone(), said[at + 1].clone()));
@@ -106,6 +160,7 @@
             status,
             headers: pairs,
             body,
+            flow,
         });
     }
 
@@ -251,7 +306,7 @@
     async fn reply(
         request: hyper::Request<hyper::body::Incoming>,
         ask: std::sync::mpsc::Sender<Asked>,
-    ) -> Result<hyper::Response<Full<Bytes>>, std::convert::Infallible> {
+    ) -> Result<hyper::Response<Out>, std::convert::Infallible> {
         let method = request.method().to_string();
         let url = request.uri().to_string();
         let path = request.uri().path().to_string();
@@ -296,15 +351,15 @@
         })
     }
 
-    fn bare(status: u16) -> hyper::Response<Full<Bytes>> {
-        let mut out = hyper::Response::new(Full::new(Bytes::new()));
+    fn bare(status: u16) -> hyper::Response<Out> {
+        let mut out = hyper::Response::new(Out::Whole(None));
         *out.status_mut() = hyper::StatusCode::from_u16(status)
             .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR);
 
         out
     }
 
-    fn build(answered: Answer) -> hyper::Response<Full<Bytes>> {
+    fn build(answered: Answer) -> hyper::Response<Out> {
         let mut out = hyper::Response::builder().status(
             hyper::StatusCode::from_u16(answered.status)
                 .unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR),
@@ -321,8 +376,12 @@
             }
         }
 
-        out.body(Full::new(Bytes::from(answered.body)))
-            .unwrap_or_else(|_| bare(500))
+        let body = match answered.flow {
+            Some(chunks) => Out::Flow(chunks),
+            None => Out::Whole(Some(Bytes::from(answered.body))),
+        };
+
+        out.body(body).unwrap_or_else(|_| bare(500))
     }
 
     // a rustls acceptor from PEM text, which is how the Term API takes a certificate and a key

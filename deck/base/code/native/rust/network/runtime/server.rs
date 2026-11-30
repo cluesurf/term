@@ -21,7 +21,8 @@
 // NO TERM FORM IS NAMED HERE (item 1218). This file is spliced into the emitted program as source, and a form's name
 // there is not its own: loaded beside network/http, the server's `response` is `Response__in0_1`. The handler is the
 // native module's `answer-plain` over the program's (network/server/plain): the request goes in as its parts, the
-// response comes back as `[status, body, hex, name, value, ...]`, `hex` a bytes body (item 1326).
+// response comes back as `[status, body, hex, stream, name, value, ...]`, `hex` a bytes body (item 1326), `stream`
+// the number of an event stream that is the body, empty for none (item 1048).
 //
 // `start` answers once the port is bound, and `stop` once it is closed (item 1206): the bind and the close both
 // happen on the server thread, and both are waited on by a hand-back (`crate::__term_hand_back`).
@@ -29,6 +30,8 @@
 // Reached only through the public network/server API. See note/project/term/stdlib/native-async-file-and-server.md.
 //
 // The server thread (launch, accept, hold, reply, answer) is server-thread.rs, included here and in server-serve.rs.
+// An answer whose body is an event stream takes the stream's chunks from server_stream (server-stream.rs, item
+// term-self-host-001-1048), the one table both shims reach; naming it here is what brings that shim in.
 mod runtime {
     // runtime-include: server-thread.rs
 

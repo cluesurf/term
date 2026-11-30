@@ -27,6 +27,8 @@ enum runtime {
   final class Running: @unchecked Sendable {
     var stop: (() async -> Void)?
     var port: Int
+    // the handler box its requests are answered by, which owns the event streams they opened (item 1048)
+    var owner: AnyObject?
     init(stop: (() async -> Void)?, port: Int) {
       self.stop = stop
       self.port = port
@@ -73,7 +75,8 @@ enum runtime {
   // source, and a form's name there is not its own: loaded beside network/http, the server's `response` is
   // `Response__in0_1`. The handler is the native module's `answer-plain` over the program's (network/server/plain):
   // the request goes in as its parts (method, url, path, query, headers, body, dock), the response comes back as
-  // `[status, body, hex, name, value, ...]`, `hex` a bytes body (item 1326).
+  // `[status, body, hex, stream, name, value, ...]`, `hex` a bytes body (item 1326), `stream` the number of an event
+  // stream that is the body, empty for none (item 1048).
   typealias Handler = (String, String, String, String, SeedMap<String, String>, String, Any) -> SeedList<String>
 
   // The handler a Term program hands in is a plain closure and Hummingbird runs requests on a concurrent
@@ -116,6 +119,7 @@ enum runtime {
   ) async -> Running {
     let running = Running(stop: nil, port: port)
     let held = Held(handler)
+    running.owner = held
     let bound = Bound()
     let task = Task {
       await run(port, host, held, secure, certificate, key, bound)
@@ -146,10 +150,117 @@ enum runtime {
     return server.port
   }
 
+  // An event stream still open on it is shut first, as on every backend: Hummingbird's shutdown waits for every request
+  // to end, and a stream's never would
   static func stop(_ server: Running) async {
+    if let owner = server.owner {
+      flows.lock.lock()
+      let open = flows.held.filter { $0.value.owner === owner }.map { $0.key }
+      flows.lock.unlock()
+      for id in open {
+        shut(id)
+      }
+    }
     let stop = server.stop
     server.stop = nil
     await stop?()
+  }
+
+  // THE EVENT STREAMS (network/server `open-stream`, item term-self-host-001-1048). A stream is an AsyncStream of
+  // chunks: the program's writes yield into it from its own thread, and the answer that names it hands it to
+  // Hummingbird as the response's body, written chunk by chunk until the stream finishes. It is over once it is shut,
+  // or once a write to its peer threw (the peer left), which finishes it, so a later yield answers `terminated`
+  private final class Flow: @unchecked Sendable {
+    let chunks: AsyncStream<ByteBuffer>
+    let feed: AsyncStream<ByteBuffer>.Continuation
+    var over = false
+    var taken = false
+    // the handler box of the server whose answer took it, so that server's stop can shut it
+    var owner: AnyObject?
+    init() {
+      (chunks, feed) = AsyncStream.makeStream(of: ByteBuffer.self)
+    }
+  }
+
+  private final class Flows: @unchecked Sendable {
+    let lock = NSLock()
+    var held: [Int: Flow] = [:]
+    var next = 1
+  }
+
+  private static let flows = Flows()
+
+  // a new stream's number
+  static func flow() -> Int {
+    flows.lock.lock()
+    defer { flows.lock.unlock() }
+    let id = flows.next
+    flows.next += 1
+    flows.held[id] = Flow()
+
+    return id
+  }
+
+  // write a chunk: false once the stream is over
+  static func feed(_ id: Int, _ chunk: String) -> Bool {
+    flows.lock.lock()
+    defer { flows.lock.unlock() }
+    guard let flow = flows.held[id], !flow.over else {
+      return false
+    }
+    if case .terminated = flow.feed.yield(ByteBuffer(string: chunk)) {
+      flow.over = true
+      flows.held[id] = nil
+
+      return false
+    }
+
+    return true
+  }
+
+  // close the stream: its body ends once what came before is written
+  static func shut(_ id: Int) {
+    flows.lock.lock()
+    let flow = flows.held[id]
+    flows.held[id] = nil
+    flows.lock.unlock()
+    flow?.over = true
+    flow?.feed.finish()
+  }
+
+  // whether the stream is over
+  static func gone(_ id: Int) -> Bool {
+    flows.lock.lock()
+    defer { flows.lock.unlock() }
+    guard let flow = flows.held[id] else {
+      return true
+    }
+
+    return flow.over
+  }
+
+  // the stream `id` names, taken once by the answer that is its body
+  private static func taken(_ id: Int, _ owner: AnyObject) -> Flow? {
+    flows.lock.lock()
+    defer { flows.lock.unlock() }
+    guard let flow = flows.held[id], !flow.over, !flow.taken else {
+      return nil
+    }
+    flow.taken = true
+    flow.owner = owner
+
+    return flow
+  }
+
+  // a write to the peer threw: the stream is over
+  private static func lost(_ flow: Flow) {
+    flows.lock.lock()
+    flow.over = true
+    for (id, one) in flows.held where one === flow {
+      flows.held[id] = nil
+    }
+    flows.lock.unlock()
+    flow.feed.finish()
   }
 
   // the server's own NIOSSL configuration. It advertises only HTTP/1.1 over ALPN, because this builder speaks only
@@ -282,7 +393,7 @@ enum runtime {
       0
     ).data
 
-    // `[status, body, hex, name, value, ...]`; a status that does not read as one is a 500
+    // `[status, body, hex, stream, name, value, ...]`; a status that does not read as one is a 500
     var status = 500
     if let first = said.first, let read = Double(first.trimmingCharacters(in: .whitespaces)),
       read >= 100, read <= 999
@@ -296,12 +407,31 @@ enum runtime {
 
     // appended, not set, so repeats survive: several set-cookie headers is the ordinary case and the reason the
     // Term response holds a LIST of headers rather than a map
-    var at = 3
+    var at = 4
     while at + 1 < said.count {
       if let name = HTTPField.Name(said[at]) {
         out.append(HTTPField(name: name, value: said[at + 1]))
       }
       at += 2
+    }
+
+    // an event stream's number: its chunks are the body, written as they come until it is shut or its peer leaves
+    // (item 1048)
+    if said.count > 3, let read = Double(said[3].trimmingCharacters(in: .whitespaces)), let flow = taken(Int(read), handler) {
+      return Hummingbird.Response(
+        status: HTTPResponse.Status(code: status),
+        headers: out,
+        body: ResponseBody { writer in
+          do {
+            for await chunk in flow.chunks {
+              try await writer.write(chunk)
+            }
+            try await writer.finish(nil)
+          } catch {
+            lost(flow)
+          }
+        }
+      )
     }
 
     return Hummingbird.Response(
