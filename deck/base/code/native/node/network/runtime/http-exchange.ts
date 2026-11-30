@@ -38,7 +38,10 @@ const httpExchange = {
       redirect: follow ? 'follow' : 'manual',
     }
     if (body.length > 0) {
-      init.body = body
+      // a Term bytes value is a Uint8Array over a plain ArrayBuffer, never a shared one. @types/node 25 with
+      // TypeScript 5.9 types BodyInit's view as Uint8Array<ArrayBuffer>, so the ArrayBufferLike default is refused
+      // by tsc (deck/base's `make` script, build-all/base, item term-self-host-001-1815)
+      init.body = body as Uint8Array<ArrayBuffer>
     }
     try {
       const response = await fetch(url, init)

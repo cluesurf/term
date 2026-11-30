@@ -1,116 +1,252 @@
-# Headers reach the server. Ported from http-header.ts by statement (item term-self-host-001-0624, decision 116).
+# Headers reach the server, the same on every backend. Ported from http-header.ts by statement (item
+# term-self-host-001-0624, decision 116), and moved off node:http (item term-self-host-001-1897): the port docked
+# node:http, node:events and node:stream/consumers for its server, and its binds had a node case only, so the rust,
+# swift and kotlin builds refused the docks and the page read every test as an error.
 #
-# The original loaded code/native/node/runtime/http.ts from source and called its `request` directly. Nothing loads
-# that shim any more: the node client is network/http.tree `request` over native/node/network/http.tree
-# `send-request`, so the port asks through the public `request`, the code every caller reaches. A local server stands
-# in for an API and answers what it received, the body and the headers, as JSON, so each test reads what arrived.
-# One test per check of the original, in its order. node only, as the original.
-
-dock load
-  load <node:http>, name header-http
-  load <node:events>, name header-events
-  load <node:stream/consumers>, name header-consumers
-  load <global:JSON>, name header-json
+# Each request goes through the public `request` of @term/base/network/http to a raw TCP listener on 127.0.0.1, on a
+# port draw-port picks (never a fixed one, term-self-host-001-1595). The listener reads the whole request, its head and
+# a body of the length the test sent, and answers it back as the body, so each test reads what arrived: a header line by
+# its name (any case, as the wire allows), and the body after the blank line. Held by `pnpm term:base-gate`; a page has
+# no listener, so not in the browser. One test per check of the original, in its order.
 
 load @term/base/network/http
   find request
 
+load @term/base/network/tcp
+  find listen
+  find listener
+
+load @term/base/text
+  find char-count
+  find index-of
+  find split
+  find substring
+  find to-lower-case
+  find trim
+
 load @term/base/hash
   find hash
 
-# host value: what the server received, as the JSON it answers
-bind header-echo
-  take request, like dynamic
-  take body, like text
-  like text
-  case node
-    text <<JSON.stringify({ got: $body, headers: ($request).headers })>>
+load @term/base/task
+  find spawn
+  find handle
 
-# host value: a header the server received, the empty text when it received none
-bind header-seen
-  take echo, like dynamic
-  take name, like text
-  like text
-  case node
-    text <String(($echo).headers[$name] ?? "")>
+load @term/base/random
+  find integer, name draw-integer
 
-# host value: whether the server received the header at all
-bind header-held
-  take echo, like dynamic
-  take name, like text
-  like boolean
-  case node
-    text <(($echo).headers[$name] !== undefined)>
-
-# host value: the body the server received
-bind header-got
-  take echo, like dynamic
-  like text
-  case node
-    text <String(($echo).got)>
-
-bind header-port
-  take server, like dynamic
+# a port for the listener, drawn at random below every system's ephemeral range (32768 on Linux, 49152 on macOS and
+# Windows), never a fixed one: a fixed port collides with any other run of this file at the same moment
+task draw-port
   like number
-  case node
-    text <($server).address().port>
+  send back
+    call draw-integer
+      code 20000
+      code 32767
 
-bind header-answer
-  take response, like dynamic
-  take reply, like text
-  like void
-  case node
-    text <<($response).writeHead(200, { "content-type": "application/json" }).end($reply)>>
-
-# the stub: it reads the body, then answers the body and the headers it was sent
-task answer-request
-  mark async
-  take request, like dynamic
-  take response, like dynamic
-  like void
+# whether `got` holds a whole request: its head ended by a blank line, then at least `size` characters of body
+task is-whole
+  take got, like text
+  take size, like number
+  like boolean
+  save end
+    call index-of
+      read got
+      text <\r\n\r\n>
+  fork test
+    hook test
+      call is-below
+        read end
+        code 0
+    hook hold
+      send back, false
   save body
-    call header-consumers/text
-      read request
-      wait true
-  call header-answer
-    read response
-    call header-echo
-      read request
-      read body
+    call substring
+      read got
+      call add
+        read end
+        code 4
+  send back
+    call not
+      call is-below
+        call char-count
+          read body
+        read size
 
-# a server listening at a free port of 127.0.0.1
-task open-server
+# one connection on `server`: the request read until it is whole (or the peer ends it), then answered as the body of a
+# 200 with no `content-length`, and closed. Everything it meets is caught here, so the client's answer is still read
+task serve
   mark async
-  like dynamic
-  save server
-    call header-http/create-server
-      read answer-request
-  call server/listen
-    code 0
-    text <127.0.0.1>
-  save heard
-    call header-events/once
-      read server
-      text <listening>
-      wait true
-  send back, read server
-
-task close-server
-  mark async
-  take server, like dynamic
+  take server, like listener
+  take size, like number
   like void
-  call server/close-all-connections
-  call server/close
-  save closed
-    call header-events/once
-      read server
-      text <close>
+  fork
+    mark unsafe
+    save peer
+      call server/accept
+        wait true
+    save got, text <>
+    save done, false
+    save k, code 0
+    walk test
+      down
+        call subtract
+          code 64
+          read k
+      hook test
+        call and
+          call is-below
+            read k
+            code 64
+          call not
+            read done
+      hook step
+        save chunk
+          call peer/read
+            wait true
+        save got, text <{{got}}{{chunk}}>
+        save done
+          call or
+            call is-equal
+              read chunk
+              text <>
+            call is-whole
+              read got
+              read size
+        save k
+          call add
+            read k
+            code 1
+    save written
+      call peer/write
+        text <HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n{{got}}>
+        wait true
+    call peer/close
       wait true
+  halt take
+    take problem
 
-# what one request with these headers answered: its status, and the server's record of what arrived
+# what `request` answered for `method` and `body` to the listener on `port`, with `header` when `given`: `<status>
+# <body>`, or `unopened` when it raised. A job of its own, so it catches everything
+task client-said
+  mark async
+  take port, like number
+  take method, like text
+  take body, like text
+  take given, like boolean
+  take header
+    like hash
+      like text
+      like text
+  like text
+  fork
+    mark unsafe
+    fork test
+      hook test
+        call is-equal
+          read given
+          true
+      hook hold
+        save got
+          call request
+            read method
+            text <http://127.0.0.1:{{port}}/>
+            read body
+            read header
+            wait true
+        send back, text <{{got/status}} {{got/body}}>
+    save got
+      call request
+        read method
+        text <http://127.0.0.1:{{port}}/>
+        read body
+        wait true
+    send back, text <{{got/status}} {{got/body}}>
+  halt take
+    take problem
+    send back, text <unopened>
+
+# what client-said answered against a listener on a drawn port, or `unanswered` when it took past 20 s. The client is
+# the job: it runs to its first wait, the request on its way, and the listener here then answers it. The swift and
+# kotlin listeners' accept, read and write block the program's one thread, so a server in a job would hold it before
+# the client ever sent
+task served-said
+  mark async
+  take method, like text
+  take body, like text
+  take given, like boolean
+  take header
+    like hash
+      like text
+      like text
+  like text
+  save port
+    call draw-port
+  save server
+    call listen
+      read port
+      text <127.0.0.1>
+      wait true
+  save job, tick client-said(read(port), read(method), read(body), read(given), read(header))
+  call serve
+    read server
+    call char-count
+      read body
+    wait true
+  save said, text <unanswered>
+  fork
+    mark unsafe
+    save said
+      call job/wait-within
+        code 20000
+        wait true
+  halt take
+    take problem
+  call server/close
+    wait true
+  send back, read said
+
+# what one request answered: its status, and the request the listener received, as it came over the wire
 form exchange
   link status, like number
-  link echo, like dynamic
+  link echo, like text
+
+# `<status> <echo>` read apart. A status of 0 is an answer that never came (`unopened`, `unanswered`)
+task exchange-of
+  take said, like text
+  like exchange
+  save gap
+    call index-of
+      read said
+      text < >
+  save status, code 0
+  save echo, text <>
+  fork test
+    hook test
+      call not
+        call is-below
+          read gap
+          code 0
+    hook hold
+      fork test
+        hook test
+          call is-equal
+            call substring
+              read said
+              code 0
+              read gap
+            text <200>
+        hook hold
+          save status, code 200
+      save echo
+        call substring
+          read said
+          call add
+            read gap
+            code 1
+  send back
+    make exchange
+      bind status, read status
+      bind echo, read echo
 
 task exchange-with
   mark async
@@ -121,25 +257,16 @@ task exchange-with
       like text
       like text
   like exchange
-  save server
-    call open-server
-      wait true
-  save answered
-    call request
+  save said
+    call served-said
       read method
-      text <http://127.0.0.1:{header-port(server)}/>
       read body
+      true
       read header
       wait true
-  call close-server
-    read server
-    wait true
   send back
-    make exchange
-      bind status, read answered/status
-      bind echo
-        call header-json/parse
-          read answered/body
+    call exchange-of
+      read said
 
 # the same with no header map at all, which is what every existing caller passes
 task exchange-bare
@@ -147,24 +274,134 @@ task exchange-bare
   take method, like text
   take body, like text
   like exchange
-  save server
-    call open-server
-      wait true
-  save answered
-    call request
+  save said
+    call served-said
       read method
-      text <http://127.0.0.1:{header-port(server)}/>
       read body
+      false
+      make hash
       wait true
-  call close-server
-    read server
-    wait true
   send back
-    make exchange
-      bind status, read answered/status
-      bind echo
-        call header-json/parse
-          read answered/body
+    call exchange-of
+      read said
+
+# the header `name` in the request `echo`, as `=<value>`, or the empty text when none came. Its head is all before the
+# blank line, each line after the first `<name>: <value>`, the name in any case (the wire's names are not cased)
+task header-line
+  take echo, like text
+  take name, like text
+  like text
+  save end
+    call index-of
+      read echo
+      text <\r\n\r\n>
+  fork test
+    hook test
+      call is-below
+        read end
+        code 0
+    hook hold
+      send back, text <>
+  save found, text <>
+  save first, true
+  walk list
+    call split
+      call substring
+        read echo
+        code 0
+        read end
+      text <\r\n>
+    hook next
+      take site, name line
+      fork test
+        hook test
+          read first
+        hook hold
+          save first, false
+        hook miss
+          save colon
+            call index-of
+              read line
+              text <:>
+          fork test
+            hook test
+              call and
+                call is-above
+                  read colon
+                  code 0
+                call is-equal
+                  call to-lower-case
+                    call trim
+                      call substring
+                        read line
+                        code 0
+                        read colon
+                  read name
+            hook hold
+              save found
+                call trim
+                  call substring
+                    read line
+                    call add
+                      read colon
+                      code 1
+              save found, text <={{found}}>
+  send back, read found
+
+# the value of the header `name` in the request `echo`, the empty text when none came
+task header-seen
+  take echo, like text
+  take name, like text
+  like text
+  save found
+    call header-line
+      read echo
+      read name
+  fork test
+    hook test
+      call is-equal
+        read found
+        text <>
+    hook hold
+      send back, text <>
+  send back
+    call substring
+      read found
+      code 1
+
+# whether the request `echo` held the header `name` at all
+task header-held
+  take echo, like text
+  take name, like text
+  like boolean
+  send back
+    call is-unequal
+      call header-line
+        read echo
+        read name
+      text <>
+
+# the body the request `echo` carried: all after its blank line
+task header-got
+  take echo, like text
+  like text
+  save end
+    call index-of
+      read echo
+      text <\r\n\r\n>
+  fork test
+    hook test
+      call is-below
+        read end
+        code 0
+    hook hold
+      send back, text <>
+  send back
+    call substring
+      read echo
+      call add
+        read end
+        code 4
 
 task one-header
   like hash
@@ -226,7 +463,7 @@ test <the response came back>
       read one/status
       code 200
 
-# the stub echoes the body inside a JSON field, so it comes back escaped
+# the listener answers the request it read, so the body comes back as it was sent
 test <the body was sent too>
   save one
     call exchange-with
@@ -263,6 +500,10 @@ test <no header is sent when none is given>
       text <>
       wait true
   want hold
+    call is-equal
+      read bare/status
+      code 200
+  want hold
     call not
       call header-held
         read bare/echo
@@ -276,6 +517,10 @@ test <an empty map sends no header>
       text <>
       call no-headers
       wait true
+  want hold
+    call is-equal
+      read empty/status
+      code 200
   want hold
     call not
       call header-held

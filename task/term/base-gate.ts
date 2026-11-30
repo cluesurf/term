@@ -106,9 +106,11 @@ const NATIVES: Native[] = ['rust', 'swift', 'kotlin']
 // read-architecture) for the parallel walk's pool, and a page has no os module, so it has no binding (T048, item 0026).
 // deck/test/test/corpus.tree lists a folder's files (@term/base/file/directory has no browser native), and
 // deck/test/test/self.tree starts `term` as a child process (item 1240). test/network/ serves its own requests through
-// network/server and a raw TCP listener, which a page has neither of (item term-self-host-001-1544)
+// network/server and a raw TCP listener, which a page has neither of (item term-self-host-001-1544), and so does
+// deck/base/test/http-header.tree, whose requests go to a raw TCP listener of its own (item term-self-host-001-1897)
 const BROWSER_GAP = [
   'test/network/',
+  'deck/base/test/http-header.tree',
   'test/file/',
   'test/tree/file.tree',
   'tcp.tree',

@@ -1,0 +1,519 @@
+note <the compile cache answers what the uncached path does, hits on an unchanged compile, reuses an unchanged module, and keeps its disk small>
+
+# Ported from cache.ts by statement (item term-self-host-001-0662), one test per `expect` in its order. The cache must
+# (1) return the same output as the uncached path, (2) hit the output cache on an unchanged re-compile, and (3) reuse a
+# module's mill across a graph where only a sibling changed. Then the persistent store: a cold cache on the same store,
+# a version that strands the old namespace, the on-disk layout, reclamation, the byte budget, a symlink never followed,
+# the import scan read back from disk, the template set, and the hourly budget stamp. compile/cache and call/cache-store
+# are the subject (decision 106). The compiles run once, in order, at load, and each counter is read where the original
+# read it.
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find ends-with
+  find contains
+  find pad-left
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/time
+  find now
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compiling-source
+
+load ../support/judging
+  find make-record
+
+dock load
+  load <@term/make/code/compile/cache>, name cache-module
+  load <@term/make/code/term/hash>, name hash-module
+  load <@term/call/code/cache-store>, name cache-store
+  load <node:fs>, name cache-file
+  load <node:path>, name cache-path
+  load <global:Math>, name cache-math
+
+bind new-cache
+  take module, like dynamic
+  take store, like dynamic
+  take label, like text
+  like dynamic
+  case node
+    text <new $module.CompileCache($store, $label)>
+
+bind new-bare-cache
+  take module, like dynamic
+  like dynamic
+  case node
+    text <new $module.CompileCache()>
+
+# host value: the store's own constant, as the original imports it
+bind keep-versions-of
+  take module, like dynamic
+  like number
+  case node
+    text <$module.KEEP_VERSIONS>
+
+# host reflect: the original's `again === cached`, one compile's answer handed back by the next
+bind same-object
+  take a, like dynamic
+  take b, like dynamic
+  like boolean
+  case node
+    text <($a === $b)>
+
+# host value: a miss of the store is undefined
+bind nothing
+  take seed, like number
+  like dynamic
+  case node
+    text <undefined>
+
+bind is-file
+  take stat, like dynamic
+  like boolean
+  case node
+    text <$stat.isFile()>
+
+bind is-folder
+  take stat, like dynamic
+  like boolean
+  case node
+    text <$stat.isDirectory()>
+
+host double, <task double\n  take n, like number\n  like number\n  send back\n    call multiply\n      read n\n      code 2\n>
+
+# a tiny module graph: an entry that loads a `helper` module
+host helper, make(compiling-source, bind(file, <@app/helper>), bind(text, <task triple\n  take n, like number\n  like number\n  back\n    call multiply\n      read n\n      code 3\n>), bind(answer, <helper.tree>))
+
+task entry-text
+  take constant, like number
+  like text
+
+  back <load @app/helper\n  find triple\n\ntask run\n  like number\n  back\n    call triple\n      code {constant}\n>
+
+task choice-of
+  take file, like text
+  take cache, like dynamic
+  like compile-choice
+
+  back make(compile-choice, bind(file, file), bind(cache, cache))
+
+task graph-choice
+  take file, like text
+  take files, like list, like compiling-source
+  take cache, like dynamic
+  like compile-choice
+
+  back make(compile-choice, bind(file, file), bind(files, files), bind(cache, cache))
+
+# every FILE under a folder (a symlink is not a file, and is not followed), for the layout checks below
+task walk-files
+  take dir, like text
+  like list, like text
+
+  save out, make list
+  walk cache-file/readdir-sync(dir)
+    take name, like text
+    save at, cache-path/join(dir, name)
+    save stat, cache-file/lstat-sync(at)
+    fork test, is-folder(stat)
+      hold
+        walk walk-files(at)
+          take inner, like text
+          out/push(inner)
+      miss
+        fork test, is-file(stat)
+          hold
+            out/push(at)
+  back out
+
+task bytes-under
+  take files, like list, like text
+  like number
+
+  save total, 0
+  walk files
+    take file, like text
+    save total, add(total, cache-file/stat-sync(file)/size)
+  back total
+
+# 1. cached output equals uncached output, exactly
+host plain, compile-text(double, make(compile-choice, bind(file, <a.tree>)))
+host cache, new-bare-cache(cache-module)
+host cached, compile-text(double, choice-of(<a.tree>, cache))
+
+# 2. an unchanged re-compile is an output-cache hit (no extra misses)
+host misses-before, cache/misses
+host again, compile-text(double, choice-of(<a.tree>, cache))
+host misses-after, cache/misses
+
+# 3. editing the entry but not the helper reuses the helper's mill (the helper is not re-milled)
+host graph, new-bare-cache(cache-module)
+host first, compile-text(entry-text(5), graph-choice(<entry.tree>, make(list, helper), graph))
+host mill-misses-after-first, graph/misses
+host second, compile-text(entry-text(9), graph-choice(<entry.tree>, make(list, helper), graph))
+host graph-misses, graph/misses
+
+test <cache: uncached and cached compile to the same TypeScript>
+  want hold, and(and(cached/ok, plain/ok), is-equal(cached/emitted, plain/emitted))
+
+test <cache: re-compiling unchanged source adds no misses>
+  want hold, is-equal(misses-after, misses-before)
+
+# the driver's answer is not in hand, its program is: the same answer holds the same program
+test <cache: the hit returns the same output object>
+  want hold, is-unequal(again/program, nothing(0))
+  want hold, same-object(again/program, cached/program)
+
+test <graph: first compile of the loaded program succeeds>
+  want hold, first/ok
+
+test <graph: editing the entry still compiles>
+  want hold, second/ok
+
+# the entry changed (new graph key, new entry mill) but the helper text is identical: one new mill miss for the entry,
+# one for the entry's import scan, plus one output miss for the new graph key. The helper's mill and scan are hits
+test <graph: only the changed entry (and the new graph key) miss, the helper is reused>
+  want hold, is-equal(subtract(graph-misses, mill-misses-after-first), 3)
+
+# hashText is content-addressed: same text same hash, different text different hash
+test <hash: identical text hashes identically>
+  want hold, is-equal(hash-module/hash-text(<abc>), hash-module/hash-text(<abc>))
+
+test <hash: different text hashes differently>
+  want hold, is-unequal(hash-module/hash-text(<abc>), hash-module/hash-text(<abd>))
+
+# hashFields is unambiguous: length-prefixing prevents a concatenation collision
+test <hash: hashFields avoids the concatenation collision (a|bc vs ab|c)>
+  want hold, is-unequal(cache-module/hash-fields(make(list, <a>, <bc>)), cache-module/hash-fields(make(list, <ab>, <c>)))
+
+# ---- Tier 1: persistence and versioned keys ----
+
+form mem-held
+  mark shared
+  link entries, like hash, like text, like text
+
+form mem-face
+  link load, like dynamic
+  link save, like dynamic
+
+# an in-memory store standing in for the disk, so a second cache is a cold process sharing the store
+task mem-store
+  take seed, like number
+  like mem-face
+
+  save held, make(mem-held, bind(entries, make hash))
+  save loader
+    task
+      take kind, like text
+      take key, like text
+      like dynamic
+      save at, <{kind}/{key}>
+      fork test, held/entries/has(at)
+        hold
+          back held/entries/get(at)
+      back nothing(0)
+  save saver
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like void
+      save at, <{kind}/{key}>
+      save held/entries/{at}, value
+  back make(mem-face, bind(load, loader), bind(save, saver))
+
+# 4. a cold cache sharing the store hits it instead of rebuilding, and answers the same
+host store, mem-store(0)
+host warm, new-cache(cache-module, store, <v1>)
+host warm-result, compile-text(double, choice-of(<p.tree>, warm))
+host cold, new-cache(cache-module, store, <v1>)
+host cold-result, compile-text(double, choice-of(<p.tree>, cold))
+host cold-misses, cold/misses
+host cold-hits, cold/disk-hits
+
+test <persist: cold cache rebuilds nothing>
+  want hold, is-equal(cold-misses, 0)
+
+test <persist: cold cache hits the store>
+  want hold, is-above(cold-hits, 0)
+
+test <persist: cold output equals warm output>
+  want hold, and(and(cold-result/ok, warm-result/ok), is-equal(cold-result/emitted, warm-result/emitted))
+
+# 5. a different compiler version does NOT reuse the prior entries
+host upgraded, new-cache(cache-module, store, <v2>)
+host upgraded-result, compile-text(double, choice-of(<p.tree>, upgraded))
+host upgraded-misses, upgraded/misses
+
+test <version: a new compiler version misses the old store entries>
+  want hold, is-above(upgraded-misses, 0)
+
+# 6. an edited source misses (content-addressed, even cold)
+host edited, new-cache(cache-module, store, <v1>)
+host edited-result, compile-text(<{double}\n>, choice-of(<p.tree>, edited))
+host edited-misses, edited/misses
+
+test <persist: edited source misses>
+  want hold, is-above(edited-misses, 0)
+
+# 7. the real on-disk store round-trips (atomic writes), giving a cold hit
+host disk-dir, temp-folder(<seed-cache->)
+host disk, cache-store/disk-cache-store(disk-dir, <v1>)
+host disk-warm, compile-text(double, choice-of(<d.tree>, new-cache(cache-module, disk, <v1>)))
+host disk-cold, new-cache(cache-module, disk, <v1>)
+host disk-cold-result, compile-text(double, choice-of(<d.tree>, disk-cold))
+host disk-cold-hits, disk-cold/disk-hits
+host disk-cold-misses, disk-cold/misses
+
+test <disk: a cold cache hits the on-disk entry>
+  want hold, and(is-above(disk-cold-hits, 0), is-equal(disk-cold-misses, 0))
+
+# 8. THE LAYOUT AND ITS HOUSEKEEPING (build-cache-size). Each guards a way the cache grew to 101 GB on a laptop before
+# 2026-09-01. An entry is its JSON as plain UTF-8 text in `<key>.json`, never gzip (decisions 169 point 4 and 170)
+host text-dir, temp-folder(<seed-cache-text->)
+host saved-text, <\{"padding":"{repeat(<x>, 20000)}"\}>
+host text-store, cache-store/disk-cache-store(text-dir, <v1>)
+
+task save-text
+  take dir, like text
+  like number
+
+  text-store/save(<output>, <aabbcc>, saved-text)
+  back walk-files(dir)/length
+
+host text-files, save-text(text-dir)
+
+# the entries: the namespace's `.budget` stamp is housekeeping, not an entry
+task entries-of
+  take dir, like text
+  like list, like text
+
+  save out, make list
+  walk walk-files(dir)
+    take file, like text
+    fork test, is-unequal(cache-path/basename(file), <.budget>)
+      hold
+        out/push(file)
+  back out
+
+host written, entries-of(text-dir)
+host v1-slug, cache-store/version-slug(<v1>)
+
+task any-stamp
+  take dir, like text
+  like boolean
+
+  save wanted, cache-path/join(v1-slug, <.budget>)
+  walk walk-files(dir)
+    take file, like text
+    fork test, ends-with(file, wanted)
+      hold
+        back true
+  back false
+
+task all-named
+  take files, like list, like text
+  like boolean
+
+  walk files
+    take file, like text
+    fork test, is-unequal(cache-path/basename(file), <aabbcc.json>)
+      hold
+        back false
+  back true
+
+task all-saved-text
+  take files, like list, like text
+  like boolean
+
+  walk files
+    take file, like text
+    fork test, is-unequal(cache-file/read-file-sync(file, <utf8>), saved-text)
+      hold
+        back false
+  back true
+
+task all-versioned
+  take files, like list, like text
+  like boolean
+
+  save segment, cache-path/join(<output>, v1-slug)
+  walk files
+    take file, like text
+    fork test, not(contains(file, segment))
+      hold
+        back false
+  back true
+
+task all-sharded
+  take files, like list, like text
+  like boolean
+
+  walk files
+    take file, like text
+    fork test, is-unequal(cache-path/basename(cache-path/dirname(file)), <aa>)
+      hold
+        back false
+  back true
+
+# read now, as the original did: the reclaim below removes this namespace
+host stamp-there, any-stamp(text-dir)
+host on-disk-text, all-saved-text(written)
+host read-back, text-store/load(<output>, <aabbcc>)
+
+test <layout: the budget stamp sits in the namespace, beside the shards>
+  want hold, stamp-there
+
+test <layout: an entry is written as \<key\>.json>
+  want hold, and(is-equal(written/length, 1), all-named(written))
+
+test <layout: the entry on disk is the JSON text itself>
+  want hold, on-disk-text
+
+test <layout: a text entry reads back as it was saved>
+  want hold, is-equal(read-back, saved-text)
+
+# the version is a DIRECTORY, so a stale namespace is a directory to remove rather than keys nobody can find
+test <layout: the version is a path segment>
+  want hold, all-versioned(written)
+
+# the key is sharded, so no cache is a hundred thousand files in one directory
+test <layout: the key is sharded>
+  want hold, all-sharded(written)
+
+# A COMPILER CHANGE STRANDS A NAMESPACE, and the strand is what has to be reclaimed
+task strand
+  take dir, like text
+  like list, like text
+
+  walk make(list, <v2>, <v3>, <v4>)
+    take version, like text
+    save one, cache-store/disk-cache-store(dir, version)
+    one/save(<output>, <aabbcc>, <\{\}>)
+  back cache-file/readdir-sync(cache-path/join(dir, <output>))
+
+host kept, strand(text-dir)
+
+# the original's title carries KEEP_VERSIONS, which is 2
+test <reclaim: only 2 version namespaces survive>
+  want hold, is-equal(kept/length, keep-versions-of(cache-store))
+
+test <reclaim: the newest namespace is one of them>
+  want hold, kept/includes(cache-store/version-slug(<v4>))
+
+test <reclaim: the oldest namespace is gone>
+  want hold, not(kept/includes(v1-slug))
+
+# A BUDGET BOUNDS WHAT IS LEFT, dropping least-recently-used first
+host budget-dir, temp-folder(<seed-cache-budget->)
+host budget-store, cache-store/disk-cache-store(budget-dir, <v1>)
+
+task fill-budget
+  take count, like number
+  like number
+
+  save n, 0
+  walk test
+    hook test, is-below(n, count)
+    hook hold
+      save digits, <{n}>
+      save key, <k{pad-left(digits, 4, <0>)}>
+      save pad, repeat(digits, 4000)
+      budget-store/save(<output>, key, <\{"n":{n},"pad":"{pad}"\}>)
+      save n, add(n, 1)
+  back n
+
+host filled, fill-budget(40)
+host before, walk-files(budget-dir)
+# half of what is on disk, measured rather than guessed: a guessed budget can be met before a single entry has to go
+host budget, cache-math/floor(divide(bytes-under(before), 2))
+host swept, cache-store/enforce-budget(budget-dir, <output>, v1-slug, budget)
+host after, walk-files(budget-dir)
+host after-bytes, bytes-under(after)
+
+test <budget: over-budget entries are dropped>
+  want hold, and(is-above(swept/removed, 0), is-below(after/length, before/length))
+
+test <budget: the sweep stops at the budget>
+  want hold, not(is-above(after-bytes, budget))
+
+test <budget: the sweep keeps the rest>
+  want hold, is-above(after/length, 0)
+
+# A SWEEP MUST NOT FOLLOW A SYMLINK: following them once claimed 1,557,034 files under a folder that holds 40,725
+host link-dir, temp-folder(<seed-cache-link->)
+host outside, temp-folder(<seed-cache-outside->)
+
+task link-out
+  take dir, like text
+  like list, like dynamic
+
+  cache-file/write-file-sync(cache-path/join(outside, <big.bin>), repeat(<y>, 50000))
+  cache-file/mkdir-sync(cache-path/join(dir, <output>), make-record(make(list, <recursive>, true)))
+  cache-file/symlink-sync(outside, cache-path/join(dir, <output>, <linked>))
+  back cache-store/cache-entries(dir)
+
+host seen, link-out(link-dir)
+
+test <walk: a symlink is never followed>
+  want hold, is-equal(seen/length, 0)
+
+test <walk: the linked tree is untouched>
+  want hold, cache-file/exists-sync(cache-path/join(outside, <big.bin>))
+
+# THE IMPORT SCAN ROUND-TRIPS THROUGH THE DISK. A `find` with no `name` stores an undefined alias, which JSON writes as
+# null: read back plainly, it bound an alias called `null` and the module's imports bound nothing
+host scan-dir, temp-folder(<seed-cache-scan->)
+host scan-warm, new-cache(cache-module, cache-store/disk-cache-store(scan-dir, <v1>), <v1>)
+host scan-first, compile-text(entry-text(4), graph-choice(<a.tree>, make(list, helper), scan-warm))
+host scan-cold, new-cache(cache-module, cache-store/disk-cache-store(scan-dir, <v1>), <v1>)
+# another entry text, so the output level misses and the scans are what the walk reads from the disk
+host scan-second, compile-text(entry-text(5), graph-choice(<a.tree>, make(list, helper), scan-cold))
+host scan-cold-hits, scan-cold/disk-hits
+
+test <scan: the first compile builds>
+  want hold, scan-first/ok
+
+test <scan: a fresh process reads the helper scan from disk>
+  want hold, is-above(scan-cold-hits, 0)
+
+test <scan: and its imports still bind (`triple` is found)>
+  want hold, scan-second/ok
+
+# THE TEMPLATE SET JOINS ONLY THE KEY OF A UNIT WITH A `fuse`. An edit to a template-bearing module re-mills only the
+# units that can use it, not the whole closure
+host shapes-text, <tree twice\n  take name\n  hook fuse\n    task \{name\}-twice\n      take n, like number\n      like number\n      back multiply(n, 2)\n>
+host shapes, make(compiling-source, bind(file, <@app/shapes>), bind(text, shapes-text), bind(answer, <shapes.tree>))
+host shapes-edited, make(compiling-source, bind(file, <@app/shapes>), bind(text, <{shapes-text}# edited\n>), bind(answer, <shapes.tree>))
+host with-templates, <load @app/helper\n  find triple\n\nload @app/shapes\n\ntask run\n  like number\n  back\n    call triple\n      code 1\n>
+host template-cache, new-bare-cache(cache-module)
+host template-first, compile-text(with-templates, graph-choice(<a.tree>, make(list, helper, shapes), template-cache))
+host built-before, template-cache/misses
+host template-second, compile-text(with-templates, graph-choice(<a.tree>, make(list, helper, shapes-edited), template-cache))
+host built-after, template-cache/misses
+
+# the edit re-mills shapes.tree itself and its scan, and builds the output: three, never the helper or the entry
+test <templates: editing a template module leaves units with no `fuse` cached>
+  want hold, is-equal(subtract(built-after, built-before), 3)
+
+# THE BUDGET IS HELD ONCE AN HOUR. The stamp in the namespace says when it last ran
+host stamp-dir, temp-folder(<seed-cache-stamp->)
+host first-due, cache-store/budget-due(stamp-dir, <mill>, <slug>)
+host next-due, cache-store/budget-due(stamp-dir, <mill>, <slug>)
+host hour-due, cache-store/budget-due(stamp-dir, <mill>, <slug>, add(now(), 3600001))
+
+test <budget stamp: the first sweep is due>
+  want hold, is-equal(first-due, true)
+
+test <budget stamp: one just after it is not>
+  want hold, is-equal(next-due, false)
+
+test <budget stamp: an hour later it is again>
+  want hold, is-equal(hour-due, true)

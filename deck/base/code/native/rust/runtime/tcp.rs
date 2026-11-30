@@ -112,16 +112,20 @@ mod tcp {
         }))
     }
 
-    pub async fn connect(host: String, port: i64, _secure: bool) -> Arc<TcpStream> {
+    // A connect or a listen the system refuses answers Err with the host's words, and network/tcp.tree raises it as
+    // `failure`, as node's and kotlin's raise their host error (item 1808). It was an expect, a panic no catch takes,
+    // which ended the program
+    pub async fn connect(host: String, port: i64, _secure: bool) -> Result<Arc<TcpStream>, String> {
         let at = format!("{}:{}", host, port);
-        let stream = crate::__term_hand_back(move || {
-            let stream = TcpStream::connect(at)?;
-            stream.set_nonblocking(true)?;
-            Ok::<TcpStream, std::io::Error>(stream)
+        crate::__term_hand_back(move || {
+            let open = || -> std::io::Result<TcpStream> {
+                let stream = TcpStream::connect(&at)?;
+                stream.set_nonblocking(true)?;
+                Ok(stream)
+            };
+            open().map(Arc::new).map_err(|error| format!("connect {}: {}", at, error))
         })
         .await
-        .expect("tcp connect");
-        Arc::new(stream)
     }
 
     pub async fn listen(
@@ -130,12 +134,30 @@ mod tcp {
         _secure: bool,
         _certificate: String,
         _key: String,
-    ) -> Arc<TcpListener> {
+    ) -> Result<Arc<TcpListener>, String> {
         let at = format!("{}:{}", host, port);
-        let listener = crate::__term_hand_back(move || listen_at(at))
-            .await
-            .expect("tcp bind");
-        Arc::new(listener)
+        crate::__term_hand_back(move || {
+            listen_at(at.clone()).map(Arc::new).map_err(|error| format!("listen {}: {}", at, error))
+        })
+        .await
+    }
+
+    // whether a connect or a listen was refused
+    pub fn refused<T>(opened: Result<T, String>) -> bool {
+        opened.is_err()
+    }
+
+    // the host's words for a refused connect or listen
+    pub fn refusal<T>(opened: Result<T, String>) -> String {
+        opened.err().unwrap_or_default()
+    }
+
+    // the socket a connect or a listen opened, asked only once `refused` said it was not
+    pub fn opened<T>(opened: Result<T, String>) -> T {
+        match opened {
+            Ok(socket) => socket,
+            Err(note) => panic!("defect: a refused tcp socket was used: {}", note),
+        }
     }
 
     pub async fn accept(listener: Arc<TcpListener>) -> Arc<TcpStream> {

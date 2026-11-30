@@ -30,6 +30,23 @@ object runner {
         return environment
     }
 
+    // a command named without a folder, searched on the PATH the CHILD gets (what `set-variable` wrote over the
+    // process's own), as node, rust and swift search it. posix_spawnp alone searches the JVM's own environ, which
+    // `set-variable` never changes, so a folder put first on PATH from inside the program was passed over (item 1811).
+    // A name found nowhere is handed on as it is, so the start fails as before
+    fun resolve(command: String, environment: Map<String, String>): String {
+        if (command.isEmpty() || command.contains('/')) {
+            return command
+        }
+        for (folder in (environment["PATH"] ?: "").split(':')) {
+            val file = java.io.File(if (folder.isEmpty()) "." else folder, command)
+            if (file.isFile && file.canExecute()) {
+                return file.path
+            }
+        }
+        return command
+    }
+
     fun needJdk() {
         val feature = Runtime.version().feature()
         if (feature < 22) {
@@ -135,14 +152,15 @@ object runner {
                 argv.setAtIndex(pointer, index.toLong(), arena.allocateFrom(word))
             }
             argv.setAtIndex(pointer, words.size.toLong(), java.lang.foreign.MemorySegment.NULL)
-            val environment = environmentOf(added).entries.toList()
+            val table = environmentOf(added)
+            val environment = table.entries.toList()
             val envp = arena.allocate(8L * (environment.size + 1), 8L)
             for ((index, entry) in environment.withIndex()) {
                 envp.setAtIndex(pointer, index.toLong(), arena.allocateFrom(entry.key + "=" + entry.value))
             }
             envp.setAtIndex(pointer, environment.size.toLong(), java.lang.foreign.MemorySegment.NULL)
             val pid = arena.allocate(4L, 4L)
-            val answer = call(native.spawn, pid, arena.allocateFrom(command), actions, java.lang.foreign.MemorySegment.NULL, argv, envp) as Int
+            val answer = call(native.spawn, pid, arena.allocateFrom(resolve(command, table)), actions, java.lang.foreign.MemorySegment.NULL, argv, envp) as Int
             if (answer != 0) {
                 throw IllegalStateException("could not start " + command + " (error " + answer + ")")
             }
