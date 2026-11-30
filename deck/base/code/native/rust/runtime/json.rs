@@ -28,14 +28,63 @@ mod json {
         if n.fract() == 0.0 && n.abs() < 9007199254740992.0 { return Value::from(n as i64) }
         Value::from(n)
     }
-    // negative zero writes as 0 at any depth, as JSON.stringify writes it
-    fn written(value: Value) -> Value {
+    // the value as JSON.stringify writes it: each key in its own order, each text and word as serde_json spells it, and
+    // each number in ECMAScript's Number toString form (item 1854), where serde_json wrote `1e21` and a parsed integer
+    // past 2 to the 53 in full (`12345678901234567890`, which JavaScript reads as a float, `12345678901234567000`)
+    fn written(value: &Value, out: &mut String) {
         match value {
-            Value::Number(n) if n.as_f64() == Some(0.0) => Value::from(0),
-            Value::Array(items) => Value::Array(items.into_iter().map(written).collect()),
-            Value::Object(map) => Value::Object(map.into_iter().map(|(key, item)| (key, written(item))).collect()),
-            other => other,
+            Value::Number(n) => out.push_str(&number_text(n)),
+            Value::Array(items) => {
+                out.push('[');
+                for (at, item) in items.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    written(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                for (at, (key, item)) in map.iter().enumerate() {
+                    if at > 0 { out.push(',') }
+                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                    out.push(':');
+                    written(item, out);
+                }
+                out.push('}');
+            }
+            other => out.push_str(&serde_json::to_string(other).unwrap_or_default()),
         }
+    }
+    // a whole number up to 2 to the 53 is its digits, and any other number is the float JavaScript reads it as
+    fn number_text(n: &serde_json::Number) -> String {
+        if let Some(i) = n.as_i64() { if i.unsigned_abs() <= 9007199254740992 { return i.to_string() } }
+        if let Some(u) = n.as_u64() { if u <= 9007199254740992 { return u.to_string() } }
+        float_text(n.as_f64().unwrap_or(0.0))
+    }
+    // ECMAScript's layout over the shortest round-trip digits (`{:e}` writes them), negative zero as `0`, and NaN or an
+    // infinity as `null`, as JSON.stringify has them
+    fn float_text(x: f64) -> String {
+        if !x.is_finite() { return "null".to_string() }
+        if x == 0.0 { return "0".to_string() }
+        let shortest = format!("{:e}", x.abs());
+        let (mantissa, exponent) = shortest.split_once('e').unwrap_or((shortest.as_str(), "0"));
+        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+        let digits = digits.trim_end_matches('0').to_string();
+        let digits = if digits.is_empty() { "0".to_string() } else { digits };
+        let k = digits.len() as i64;
+        let n = exponent.parse::<i64>().unwrap_or(0) + 1;
+        let body = if k <= n && n <= 21 {
+            format!("{}{}", digits, "0".repeat((n - k) as usize))
+        } else if 0 < n && n <= 21 {
+            format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+        } else if -6 < n && n <= 0 {
+            format!("0.{}{}", "0".repeat((-n) as usize), digits)
+        } else {
+            let e = n - 1;
+            let sign = if e < 0 { "-" } else { "+" };
+            if k == 1 { format!("{}e{}{}", digits, sign, e.abs()) } else { format!("{}.{}e{}{}", &digits[..1], &digits[1..], sign, e.abs()) }
+        };
+        if x < 0.0 { format!("-{}", body) } else { body }
     }
     fn json_of(v: &dyn Any) -> Value {
         let v: &dyn Any = match v.downcast_ref::<Boxed>() {
@@ -60,7 +109,11 @@ mod json {
         Value::Null
     }
     pub fn parse(text: String) -> Boxed { boxed(serde_json::from_str(&text).unwrap_or(Value::Null)) }
-    pub fn stringify<T: 'static>(value: T) -> String { serde_json::to_string(&written(json_of(&value))).unwrap_or_default() }
+    pub fn stringify<T: 'static>(value: T) -> String {
+        let mut out = String::new();
+        written(&json_of(&value), &mut out);
+        out
+    }
     pub fn get_field<T: 'static>(value: T, key: String) -> Boxed { boxed(json_of(&value).get(&key).cloned().unwrap_or(Value::Null)) }
     pub fn get_item<T: 'static>(value: T, index: i64) -> Boxed { boxed(json_of(&value).get(index as usize).cloned().unwrap_or(Value::Null)) }
     pub fn as_number<T: 'static>(value: T) -> f64 { json_of(&value).as_f64().unwrap_or(0.0) }

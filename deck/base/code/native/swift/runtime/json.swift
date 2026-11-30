@@ -165,15 +165,38 @@ enum json {
         if walk.bytes.starts(with: [0xEF, 0xBB, 0xBF]) { walk.at = 3 }
         return walk.box(value)
     }
-    static func stringify(_ value: Any) -> String {
-        // a bare number spells the way JSON does everywhere else: the shortest digits that read back to the same
-        // value (`6.8`, not the seventeen digits JSONSerialization writes), a whole one without a point
-        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
-            let double = number.doubleValue
-            if double == double.rounded(), abs(double) < 1e15 { return String(Int(double)) }
-            return String(double)
+    static func stringify(_ value: Any) -> String { return written(value) }
+    // a number is spelled as JSON.stringify spells it, bare or at any depth (item 1854): ECMAScript's Number toString
+    // layout over the shortest digits that read back to the same float (Double's description), so `0.3` inside an
+    // object where JSONSerialization wrote its seventeen digits `0.29999999999999999`, and `1e-7` where a bare one was
+    // `1e-07`. Negative zero is `0`, and NaN or an infinity is `null`
+    static func number(_ x: Double) -> String {
+        if x.isNaN || x.isInfinite { return "null" }
+        if x == 0 { return "0" }
+        if x == x.rounded(), abs(x) <= 9007199254740992 { return String(Int64(x)) }
+        let shortest = abs(x).description.lowercased()
+        let halves = shortest.split(separator: "e", omittingEmptySubsequences: false)
+        let exponent = halves.count > 1 ? (Int(halves[1]) ?? 0) : 0
+        let pieces = halves[0].split(separator: ".", omittingEmptySubsequences: false)
+        let whole = String(pieces[0])
+        var all = Array(whole + (pieces.count > 1 ? String(pieces[1]) : ""))
+        var n = whole.count + exponent
+        while all.count > 1 && all.first == "0" { all.removeFirst(); n -= 1 }
+        while all.count > 1 && all.last == "0" { all.removeLast() }
+        let k = all.count
+        let digits = String(all)
+        var body: String
+        if k <= n && n <= 21 {
+            body = digits + String(repeating: "0", count: n - k)
+        } else if 0 < n && n <= 21 {
+            body = String(all[0..<n]) + "." + String(all[n...])
+        } else if -6 < n && n <= 0 {
+            body = "0." + String(repeating: "0", count: -n) + digits
+        } else {
+            let e = n - 1
+            body = (k == 1 ? digits : String(all[0..<1]) + "." + String(all[1...])) + "e" + (e < 0 ? "-" : "+") + String(abs(e))
         }
-        return written(value)
+        return x < 0 ? "-" + body : body
     }
     // an object is written in its own key order, as on TypeScript and Kotlin. Through a Swift Dictionary the order was
     // the hash's, which differs from one run to the next (`{"y":2,"x":"a"}` one run in two); each scalar and key is still
@@ -184,6 +207,7 @@ enum json {
             return "{\(parts.joined(separator: ","))}"
         }
         if let array = value as? JsonArray { return "[\(array.items.map(written).joined(separator: ","))]" }
+        if let held = value as? NSNumber, CFGetTypeID(held) != CFBooleanGetTypeID() { return number(held.doubleValue) }
         guard let data = try? JSONSerialization.data(withJSONObject: plain(value), options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return "" }
         return String(data: data, encoding: .utf8) ?? ""
     }

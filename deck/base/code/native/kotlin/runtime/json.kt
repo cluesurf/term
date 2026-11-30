@@ -14,16 +14,20 @@ object json {
         return out.toString()
     }
 
-    // a bare number spells the way JSON does everywhere else: a whole one without a point, the rest the shortest
-    // digits that read back to the same value
+    // a number is spelled as JSON.stringify spells it, at any depth (item 1854): ECMAScript's Number toString layout over
+    // the shortest digits that read back to the same float, so `12345678901234567000` and `1e-7` where Double's
+    // toString wrote `1.2345678901234567E19` and `1.0E-7`. Negative zero is `0`, and NaN or an infinity is `null`
     // Unit is Kotlin's loose empty value (an absent prop read by its name, `problem/link/{key}`), so it writes as null,
     // as compiler decision 015 rule 3 has it on all four. It wrote its toString, the text `kotlin.Unit` (item 0939)
     private fun write(value: Any?, out: StringBuilder) {
         when (value) {
             null, JsonNull, Unit -> out.append("null")
             is Boolean -> out.append(if (value) "true" else "false")
-            is Double -> out.append(if (value == Math.rint(value) && Math.abs(value) < 1e15) value.toLong().toString() else value.toString())
-            is Number -> out.append(value.toString())
+            is Double -> out.append(number(value))
+            is Float -> out.append(number(value.toDouble()))
+            is Long -> out.append(if (Math.abs(value) <= SAFE) value.toString() else number(value.toDouble()))
+            is Int -> out.append(value.toString())
+            is Number -> out.append(number(value.toDouble()))
             is String -> writeText(value, out)
             is Map<*, *> -> {
                 out.append('{')
@@ -49,6 +53,49 @@ object json {
             }
             else -> writeText(value.toString(), out)
         }
+    }
+
+    // 2 to the 53: every whole number up to it is a float exactly, so its digits are its shortest
+    private const val SAFE = 9007199254740992L
+
+    private fun number(x: Double): String {
+        if (x.isNaN() || x.isInfinite()) return "null"
+        if (x == 0.0) return "0"
+        if (x == Math.rint(x) && Math.abs(x) <= SAFE.toDouble()) return x.toLong().toString()
+        val (digits, n) = shortest(Math.abs(x))
+        val k = digits.length
+        val body = when {
+            k <= n && n <= 21 -> digits + "0".repeat(n - k)
+            0 < n && n <= 21 -> digits.substring(0, n) + "." + digits.substring(n)
+            -6 < n && n <= 0 -> "0." + "0".repeat(-n) + digits
+            else -> {
+                val e = n - 1
+                (if (k == 1) digits else digits.substring(0, 1) + "." + digits.substring(1)) + "e" + (if (e < 0) "-" else "+") + Math.abs(e)
+            }
+        }
+        return if (x < 0) "-$body" else body
+    }
+
+    // the fewest significant digits that read back to `x` (positive and finite), and where the point falls: the value
+    // is 0.digits times 10 to the n. At each length the nearest decimal is tried, then the one on the other side of
+    // `x`, so among the shortest the nearest wins, as ECMAScript's rule has it. Double's own toString is not used: it
+    // writes at least two digits, `4.9E-324` where the shortest is `5e-324`
+    private fun shortest(x: Double): Pair<String, Int> {
+        val exact = java.math.BigDecimal(x)
+        for (p in 1..17) {
+            var r = exact.round(java.math.MathContext(p, java.math.RoundingMode.HALF_EVEN))
+            if (r.toDouble() != x) {
+                val side = if (r < exact) java.math.RoundingMode.CEILING else java.math.RoundingMode.FLOOR
+                r = exact.round(java.math.MathContext(p, side))
+                if (r.toDouble() != x) continue
+            }
+            val held = r.stripTrailingZeros()
+            val digits = held.unscaledValue().toString()
+            return Pair(digits, digits.length - held.scale())
+        }
+        val held = exact.round(java.math.MathContext(17, java.math.RoundingMode.HALF_EVEN)).stripTrailingZeros()
+        val digits = held.unscaledValue().toString()
+        return Pair(digits, digits.length - held.scale())
     }
 
     private fun writeText(text: String, out: StringBuilder) {
