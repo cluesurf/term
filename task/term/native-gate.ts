@@ -387,6 +387,15 @@ bytes = "1"
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 notify = "7"
+
+# panic = "unwind", as every Term rust build (item 1979): the job runtime carries a raise out of a job's work by
+# unwinding (runtime/job.rs), so under "abort" the first raise inside a job ends the program. It is cargo's default,
+# written out so no profile here ever sets it otherwise. base-gate.ts builds from this same text
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
 `
 
 async function runRust(modules: [string, string][]): Promise<Result[]> {
