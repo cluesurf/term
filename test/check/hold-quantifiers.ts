@@ -42,14 +42,17 @@ function rejectsCompile(name: string, source: string, needle?: string): void {
 
 // ---- Part 1: Full `seed.tree/code/logic/core.tree` compiles & verifies cleanly ----
 
-const coreCandidates = [
-  new URL('../../../seed.tree/code/logic/core.tree', import.meta.url).pathname,
-  new URL('../../../seed.live/code/logic/core.tree', import.meta.url).pathname,
-  new URL('../../../seed-p0/code/logic/core.tree', import.meta.url).pathname,
-]
-const corePath = coreCandidates.find(p => existsSync(p))
-if (!corePath) {
-  throw new Error(`core.tree not found in: ${coreCandidates.join(', ')}`)
+// seed.tree is its own repository (deck/term/deck/seed.tree in the parent), so its core is read only from
+// TERM_PARENT_ROOT, and every part skips without one: the Term repository reads nothing outside its root (decision
+// term/004)
+const PARENT = process.env.TERM_PARENT_ROOT
+if (!PARENT) {
+  console.log('skip  hold-quantifiers: TERM_PARENT_ROOT is unset, and seed.tree is not in this repository')
+  process.exit(0)
+}
+const corePath = `${PARENT}/deck/term/deck/seed.tree/code/logic/core.tree`
+if (!existsSync(corePath)) {
+  throw new Error(`core.tree not found at ${corePath}`)
 }
 const coreSource = readFileSync(corePath, 'utf8')
 

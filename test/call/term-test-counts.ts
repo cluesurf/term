@@ -28,7 +28,7 @@ function ok(name: string, cond: boolean, info: unknown = ''): void {
 
 // off a terminal the facts stand on the line under the verdict, on one the same line
 const closing = '✓ test Tests passed\n  09:11:02.305 · 10.3s · 270 tests · 270 passed'
-const passed = termTestResult(0, `● test ~/deck/test\n  term 2.10.2 · 12 files\n${closing}\n`)
+const passed = termTestResult(0, `● test ~/shape/test\n  term 2.10.2 · 12 files\n${closing}\n`)
 ok('a passed run reads its count', passed.ok && passed.pass === 270 && passed.fail === 0, passed)
 
 const sameLine = termTestResult(0, '✓ test Tests passed · 10.3s · 270 tests · 270 passed\n')

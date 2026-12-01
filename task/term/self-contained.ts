@@ -10,7 +10,8 @@
 // Exit 0 clean, 1 a leak (one line per leak, then one summary line), 2 a usage error.
 //
 // WHAT FAILS, in the tree and in a payload alike, with no pending pass in a payload:
-//   machine      the owner's user name, the owner's checkout folder, a mounted volume (MACHINE_WORDS, VOLUMES)
+//   machine      the owner's user name, the owner's checkout folder, a mounted volume not on the allow list, and always
+//                the owner's own volume (MACHINE_WORDS, VOLUMES, OWNER_VOLUME)
 //   absolute     a path under a user's home folder or the macOS temporary folders, on macOS, Linux or Windows
 //                (ABSOLUTE), whose prefix is not on task/term/self-contained.allow
 //   home         a path that starts at the home folder (HOME) not on the allow list, and always one into the owner's
@@ -53,7 +54,11 @@ export type Baseline = {
 
 // the owner's user name and checkout folder, spelled in parts so this file does not hold them
 const MACHINE_WORDS = [['lance', 'pollard'].join(''), ['crew', 'cluesurf'].join('/')]
-const VOLUMES = /\/Volumes\//
+// a path on a mounted volume, with macOS's own /System/Volumes in front when it is there, so the allow list can let
+// that system folder and a test's fake volume through (a mount table fixture). The owner's own volume, OWNER_VOLUME,
+// is never allowed, whatever the allow list says
+const VOLUMES = new RegExp(`(?:\\/System)?\\/Volumes\\/[^\\s'"\`<>(),;\\]]*`, 'g')
+const OWNER_VOLUME = /^\/Volumes\/Data(?:\/|$)/
 
 // a home or temporary root of some machine, then the rest of the path
 const PATH_END = `[^\\s'"\`<>(),;\\]]*`
@@ -177,11 +182,11 @@ export function scanFile(input: { root: string; file: string; relative: string; 
 
     const lower = line.toLowerCase()
     const word = MACHINE_WORDS.find(w => lower.includes(w))
-    const volumes = VOLUMES.exec(line)
+    const volumes = line.includes('Volumes') ? [...line.matchAll(VOLUMES)].find(m => OWNER_VOLUME.test(m[0]) || !allowed(m[0], allow)) : undefined
     if (word !== undefined) {
       add('machine', lower.indexOf(word))
     } else if (volumes) {
-      add('machine', volumes.index)
+      add('machine', volumes.index ?? 0)
     }
 
     if (line.includes('/') || line.includes('\\')) {
