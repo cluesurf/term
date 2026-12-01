@@ -66,6 +66,12 @@ const KNOWN = new Set<string>([
   // deck/deck/code/lock.ts. It arrived after the gate went up (2026-10-02, 7b97bc88), and terms.json holds no word for
   // a signing key, so renaming it is a lock-format change for whoever owns that format, not a mechanical rewrite
   'key',
+  // proof: `in <name>`, the hypothesis a `cite` acts in, as an argument of `cite <rule>(...)` or a line under it
+  // (code/proof/mine.tree proof-cite-in, read by check/elaborating-holds.tree). It arrived with the proof dialect's
+  // citations (229df40a, 2026-11-28), after the gate went up, and terms.json holds no word for it, so renaming it is a
+  // change of the proof dialect (its grammar, mint and compiled mirror in compile/mill-grammar.tree), not a mechanical
+  // rewrite (item term-self-host-001-2057)
+  'in',
   // operand: the byte-layout dialect's own heads (operand/mine.tree)
   'shift',
   'slate',
