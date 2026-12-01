@@ -107,10 +107,15 @@ const NATIVES: Native[] = ['rust', 'swift', 'kotlin']
 // deck/test/test/corpus.tree lists a folder's files (@term/base/file/directory has no browser native), and
 // deck/test/test/self.tree starts `term` as a child process (item 1240). test/network/ serves its own requests through
 // network/server and a raw TCP listener, which a page has neither of (item term-self-host-001-1544), and so does
-// deck/base/test/http-header.tree, whose requests go to a raw TCP listener of its own (item term-self-host-001-1897)
+// deck/base/test/http-header.tree, whose requests go to a raw TCP listener of its own (item term-self-host-001-1897).
+// Two compiler tests read the repository's files: deck/make/test/stream-blocks.tree streams a .tree from disk through
+// file/stream/reader, and deck/make/test/kotlin-bare-error.tree walks the runtimes' folders through file/blocking and
+// file/directory, which a page has none of (item term-self-host-001-1899)
 const BROWSER_GAP = [
   'test/network/',
   'deck/base/test/http-header.tree',
+  'deck/make/test/stream-blocks.tree',
+  'deck/make/test/kotlin-bare-error.tree',
   'test/file/',
   'test/tree/file.tree',
   'tcp.tree',
