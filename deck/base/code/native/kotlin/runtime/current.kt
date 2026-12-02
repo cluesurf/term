@@ -1,9 +1,9 @@
 // Current-process runtime for the kotlin target. Reached only through the public process API.
 //
-// NAMED GAP on `listen`: the JVM has no portable signal API. `sun.misc.Signal` exists and is internal, and
-// depending on it makes the stdlib break on a JDK that closes it off. A shutdown hook is the supported answer and
-// it fires for SIGTERM and SIGINT alike, so "terminate" and "interrupt" both register there and "hangup" cannot
-// be told apart from either. Recorded in note/project/term/stdlib/native-async-file-and-server.md.
+// `listen` hears INT, TERM and HUP through `sun.misc.Signal` (jdk.unsupported, still exported by every JDK the
+// toolchain builds with), so a listened signal runs its handlers and does not end the program, as on node, rust and
+// swift (ruling 1787). A shutdown hook would run only once the JVM is already ending, and could not tell the three
+// apart.
 object current {
   fun id(): Long = ProcessHandle.current().pid()
 
@@ -46,12 +46,61 @@ object current {
     throw RuntimeException("unreachable")
   }
 
-  // `signal` is one of "terminate", "interrupt", "hangup"; anything else is ignored
-  fun listen(signal: String, handler: () -> Unit) {
-    when (signal) {
-      "terminate", "interrupt", "hangup" ->
-        Runtime.getRuntime().addShutdownHook(Thread { handler() })
-      else -> return
+  // the JVM's name of a signal `listen` takes, null for any other
+  private fun signalName(signal: String): String? = when (signal) {
+    "terminate" -> "TERM"
+    "interrupt" -> "INT"
+    "hangup" -> "HUP"
+    else -> null
+  }
+
+  // each handler listening, by the number `listen` answered for it: the JVM's name of its signal and the handler, in
+  // the order they began; the handler each signal had before the first listen, put back once none listens; and the
+  // last number given. Guarded by `this`: the JVM runs a signal's handler on a thread of its own
+  private val listening = java.util.LinkedHashMap<Long, Pair<String, () -> Unit>>()
+  private val before = java.util.HashMap<String, sun.misc.SignalHandler>()
+  private var last = 0L
+
+  // every handler of `name`, called after the table is let go, so a handler may listen or unlisten
+  private fun heard(name: String) {
+    val called = synchronized(this) { listening.values.filter { it.first == name }.map { it.second } }
+    for (handler in called) {
+      handler()
     }
+  }
+
+  // `signal` is one of "terminate", "interrupt", "hangup", and the answer the number `unlisten` takes. Anything else
+  // is ignored and answers 0. While any handler listens for a signal, the signal no longer ends the program, as on
+  // node, rust and swift (ruling 1787): a real handler through sun.misc.Signal, never a shutdown hook, which runs only
+  // once the JVM is already ending
+  fun listen(signal: String, handler: () -> Unit): Long {
+    val name = signalName(signal) ?: return 0L
+    synchronized(this) {
+      if (!before.containsKey(name)) {
+        before[name] = sun.misc.Signal.handle(sun.misc.Signal(name)) { heard(name) }
+      }
+      last += 1
+      listening[last] = Pair(name, handler)
+      return last
+    }
+  }
+
+  // end the handler `listen` answered `id` for. Once no handler listens for its signal, the handler it had before
+  // comes back (the JVM's own, which ends the program), as it was before anything listened
+  fun unlisten(id: Long) {
+    synchronized(this) {
+      val gone = listening.remove(id) ?: return
+      val name = gone.first
+      if (listening.values.none { it.first == name }) {
+        val prior = before.remove(name) ?: return
+        sun.misc.Signal.handle(sun.misc.Signal(name), prior)
+      }
+    }
+  }
+
+  // how many handlers listen for `signal` now, 0 for any other name
+  fun listeningCount(signal: String): Long {
+    val name = signalName(signal) ?: return 0L
+    return synchronized(this) { listening.values.count { it.first == name }.toLong() }
   }
 }

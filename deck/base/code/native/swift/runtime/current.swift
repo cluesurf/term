@@ -1,10 +1,13 @@
 import Foundation
 import Dispatch
 
-// Current-process runtime: ProcessInfo reads, exit, and a DispatchSource signal listener. The sources are
-// retained for the life of the process (a released source stops delivering).
+// Current-process runtime: ProcessInfo reads, exit, and a DispatchSource signal listener, each source retained until
+// it is unlistened.
 enum current {
-    static var sources: [DispatchSourceSignal] = []
+    // each source listening, by the number `listen` answered for it, and the last number given. A source is held here
+    // until it is unlistened (a released source stops delivering)
+    static var listening: [(id: Int, number: Int32, source: DispatchSourceSignal)] = []
+    static var last = 0
 
     static func processId() -> Int {
         Int(Foundation.ProcessInfo.processInfo.processIdentifier)
@@ -37,11 +40,32 @@ enum current {
         Foundation.exit(Int32(code))
     }
 
-    static func listen(_ signalId: Int, _ handler: @escaping () -> Void) {
+    // the answer is the number `unlisten` takes. Every source of a signal hears it, in the order they began
+    static func listen(_ signalId: Int, _ handler: @escaping () -> Void) -> Int {
         signal(Int32(signalId), SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: Int32(signalId), queue: .main)
         source.setEventHandler(handler: handler)
         source.resume()
-        sources.append(source)
+        last += 1
+        listening.append((last, Int32(signalId), source))
+        return last
+    }
+
+    // end the source `listen` answered `id` for. Once no source listens for its signal, its default comes back
+    // (SIG_DFL), so it ends the process as before anything listened
+    static func unlisten(_ id: Int) {
+        guard let at = listening.firstIndex(where: { $0.id == id }) else { return }
+
+        let gone = listening.remove(at: at)
+        gone.source.cancel()
+        let number = gone.number
+        if !listening.contains(where: { $0.number == number }) {
+            signal(number, SIG_DFL)
+        }
+    }
+
+    // how many sources listen for the signal numbered `signalId` now
+    static func listeningCount(_ signalId: Int) -> Int {
+        return listening.filter { $0.number == Int32(signalId) }.count
     }
 }

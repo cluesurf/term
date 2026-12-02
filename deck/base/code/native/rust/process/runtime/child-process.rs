@@ -102,6 +102,41 @@ mod child_process {
 
     // a signal to a child not yet reaped. The watch is held while it is sent, so the child cannot be reaped between the
     // test and the signal
+    // a start refused, in node's words (String of the spawn error): `Error: spawn <command> <code>`, the code the errno
+    // name libuv gives it, so the text is the same on every backend. A number with no name here reads UNKNOWN
+    fn refusal_text(command: &str, cause: &std::io::Error) -> String {
+        let code = match cause.raw_os_error() {
+            Some(1) => "EPERM",
+            Some(2) => "ENOENT",
+            Some(7) => "E2BIG",
+            Some(8) => "ENOEXEC",
+            Some(12) => "ENOMEM",
+            Some(13) => "EACCES",
+            Some(20) => "ENOTDIR",
+            Some(21) => "EISDIR",
+            Some(24) => "EMFILE",
+            Some(26) => "ETXTBSY",
+            #[cfg(target_os = "macos")]
+            Some(35) => "EAGAIN",
+            #[cfg(target_os = "macos")]
+            Some(62) => "ELOOP",
+            #[cfg(target_os = "macos")]
+            Some(63) => "ENAMETOOLONG",
+            #[cfg(target_os = "linux")]
+            Some(11) => "EAGAIN",
+            #[cfg(target_os = "linux")]
+            Some(40) => "ELOOP",
+            #[cfg(target_os = "linux")]
+            Some(36) => "ENAMETOOLONG",
+            _ => match cause.kind() {
+                std::io::ErrorKind::NotFound => "ENOENT",
+                std::io::ErrorKind::PermissionDenied => "EACCES",
+                _ => "UNKNOWN",
+            },
+        };
+        format!("Error: spawn {} {}", command, code)
+    }
+
     fn signal_unreaped(watch: &Shared<Watch>, pid: i32, group: bool, signum: i32) {
         if let Ok(state) = watch.lock() {
             if !state.reaped {
@@ -226,6 +261,7 @@ mod child_process {
         limit: i64,
         group: bool,
         attached: bool,
+        without: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     ) -> i64 {
         let handle = NEXT.with(|next| {
             next.set(next.get() + 1);
@@ -235,6 +271,10 @@ mod child_process {
         shaped.args(argument_list.borrow().iter());
         if !directory.is_empty() {
             shaped.current_dir(&directory);
+        }
+        // the inherited names left out first, so a name `environment` also gives is set
+        for name in without.borrow().iter() {
+            shaped.env_remove(name.as_str());
         }
         for (name, value) in environment.borrow().iter() {
             shaped.env(name.as_str(), value.as_str());
@@ -317,7 +357,7 @@ mod child_process {
                 }
             }
             Err(cause) => {
-                held.refusal = cause.to_string();
+                held.refusal = refusal_text(&command, &cause);
             }
         }
         HELD.with(|all| all.borrow_mut().insert(handle, held));
@@ -422,12 +462,14 @@ mod child_process {
         });
     }
 
-    pub fn stop(handle: i64, hard: bool) {
+    // the signal `number` (2 INT, 15 TERM, 9 KILL...), to the whole group when the child leads one. A child already
+    // ended is left as it is
+    pub fn send_signal(handle: i64, number: i64) {
         HELD.with(|all| {
             if let Some(held) = all.borrow_mut().get_mut(&handle) {
                 poll(held);
                 if held.child.is_some() && held.exited.is_none() {
-                    signal_unreaped(&held.watch, held.pid, held.group, if hard { 9 } else { 15 });
+                    signal_unreaped(&held.watch, held.pid, held.group, number as i32);
                 }
             }
         });
