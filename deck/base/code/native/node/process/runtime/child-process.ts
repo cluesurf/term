@@ -100,7 +100,7 @@ const childProcessOver = (held: ChildProcessHeld): boolean =>
 // a signal to the child, or to its whole group when it leads one. One already gone is left alone
 const childProcessSignal = (
   held: ChildProcessHeld,
-  name: NodeJS.Signals,
+  name: NodeJS.Signals | number,
 ): void => {
   const pid = held.proc?.pid
 
@@ -184,6 +184,7 @@ const childProcess = {
     limit: number,
     group: boolean,
     attached: boolean,
+    without: string[],
   ): Promise<number> =>
     new Promise(resolve => {
       childProcessNext += 1
@@ -219,6 +220,8 @@ const childProcess = {
           cwd: directory === '' ? undefined : directory,
           env: {
             ...process.env,
+            // a name left out is undefined, which spawn drops, as `{ ...process.env, NAME: undefined }` does
+            ...Object.fromEntries((without ?? []).map(name => [name, undefined])),
             ...Object.fromEntries(environment ?? new Map()),
           },
           stdio: attached
@@ -381,11 +384,12 @@ const childProcess = {
     childProcessHeld.get(handle)?.proc?.stdin?.end()
   },
 
-  stop: (handle: number, hard: boolean): void => {
+  // the signal `number` (2 INT, 15 TERM, 9 KILL...), to the whole group when the child leads one
+  sendSignal: (handle: number, number: number): void => {
     const held = childProcessHeld.get(handle)
 
     if (held !== undefined) {
-      childProcessSignal(held, hard ? 'SIGKILL' : 'SIGTERM')
+      childProcessSignal(held, number)
     }
   },
 
