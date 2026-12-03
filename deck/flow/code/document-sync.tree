@@ -5,10 +5,12 @@
 # Ported from server.ts (term-cli-in-term-0101, part 2 of 5): handle's cases `textDocument/didOpen`, `didChange`,
 # `didSave`, `didClose`, `workspace/didChangeWatchedFiles` and `textDocument/diagnostic`, each a task request-loop.tree
 # calls with the server record. The decisions:
-#   - a message's parameters are the host's JSON value, read by host expressions as the original read them (`??`,
-#     optional chaining), and a version is kept as the client sent it, so `version + 1` adds as the host adds
+#   - a message's parameters are @term/base/json's value, read and the reports built by document-params.tree as the
+#     original read and built them (`??`, optional chaining, key order), so this file loads no host module and builds
+#     on every backend (item term-self-host-001-1965); a version is kept as the client sent it
 #   - a uri the client sent that is not a text fails as the original failed, with its message: `pathFor` called
-#     `uri.startsWith` on it
+#     `uri.startsWith` on it (document-params.tree `uri-text`)
+#   - a folder is node's posix `path.dirname`, written in Term (package-paths.tree `dirname-of`)
 #   - the scratch-path and config-file patterns are written out by unit (self-host traps T001, T024)
 
 load @term/base/list
@@ -25,8 +27,35 @@ load @term/base/text
 load @term/make/fixing
   find units-of
 
+load @term/make/package-paths
+  find dirname-of
+
+load ./document-params
+  find document-item
+  find item-uri
+  find item-text
+  find item-version
+  find uri-text
+  find content-changes
+  find change-edit
+  find change-edit-of
+  find next-version
+  find file-events
+  find event-uri
+  find event-type
+  find is-type
+  find previous-result
+  find is-previous-result
+  find full-report
+  find unchanged-report
+  find items-report
+  find closed-params
+
 load ./geometry
   find apply-change
+  find content-change
+  find lsp-range
+  find lsp-position
 
 load ./package-index
   find forget-file
@@ -58,139 +87,42 @@ load ./server-reply
   find require-param
   find uri-of
 
-dock load
-  load <node:path>, name node-path
-
 # a file event, its path read off its uri
 form file-change
   link file, like text
   link type, like dynamic
 
-# ---- the host ----
+# one `didChange` content change as geometry.tree applies it: its range when the client sent one, its rangeLength
+# when that was a number
+task content-change-of
+  take each, like dynamic
+  like content-change
+  mark private
 
-bind document-item
-  take params, like dynamic
-  like dynamic
-  case node
-    text <($params)?.textDocument>
+  save edit, change-edit-of(each)
+  back make(content-change, bind(range, change-range(edit)), bind(range-length, change-length(edit)), bind(text, edit/text))
 
-bind item-uri
-  take item, like dynamic
-  like dynamic
-  case node
-    text <$item.uri>
+task change-range
+  take edit, like change-edit
+  like maybe, like lsp-range
+  mark private
 
-# `item.text ?? ''`
-bind item-text
-  take item, like dynamic
-  like dynamic
-  case node
-    text <($item.text ?? "")>
+  fork test, edit/ranged
+    miss
+      back make none
+  save start, make(lsp-position, bind(line, edit/start-line), bind(character, edit/start-character))
+  save end, make(lsp-position, bind(line, edit/end-line), bind(character, edit/end-character))
+  back make(some, make(lsp-range, bind(start, start), bind(end, end)))
 
-# `item.version ?? 0`
-bind item-version
-  take item, like dynamic
-  like dynamic
-  case node
-    text <($item.version ?? 0)>
+task change-length
+  take edit, like change-edit
+  like maybe, like number
+  mark private
 
-bind is-text
-  take value, like dynamic
-  like boolean
-  case node
-    text <(typeof $value === "string")>
-
-# what `uri.startsWith('file:')` threw on a uri that is not a text
-bind raise-not-text
-  take value, like dynamic
-  like void
-  case node
-    text <(() =\> \{ throw new TypeError("uri.startsWith is not a function") \})()>
-
-# `change?.contentChanges ?? []`
-bind content-changes
-  take params, like dynamic
-  like list, like dynamic
-  case node
-    text <(($params)?.contentChanges ?? [])>
-
-# `change?.textDocument?.version ?? doc.version + 1`
-bind next-version
-  take params, like dynamic
-  take version, like dynamic
-  like dynamic
-  case node
-    text <(($params)?.textDocument?.version ?? $version + 1)>
-
-# `params?.changes ?? []`
-bind file-events
-  take params, like dynamic
-  like list, like dynamic
-  case node
-    text <(($params)?.changes ?? [])>
-
-bind event-uri
-  take event, like dynamic
-  like dynamic
-  case node
-    text <$event.uri>
-
-bind event-type
-  take event, like dynamic
-  like dynamic
-  case node
-    text <$event.type>
-
-# `c.type === n`
-bind is-type
-  take value, like dynamic
-  take wanted, like number
-  like boolean
-  case node
-    text <($value === $wanted)>
-
-bind previous-result
-  take params, like dynamic
-  like dynamic
-  case node
-    text <($params)?.previousResultId>
-
-bind full-report
-  like dynamic
-  case node
-    text <(\{ kind: "full", items: [] \})>
-
-bind unchanged-report
-  take id, like text
-  like dynamic
-  case node
-    text <(\{ kind: "unchanged", resultId: $id \})>
-
-bind items-report
-  take id, like text
-  take items, like list, like dynamic
-  like dynamic
-  case node
-    text <(\{ kind: "full", resultId: $id, items: $items \})>
-
-bind closed-params
-  take uri, like text
-  like dynamic
-  case node
-    text <(\{ uri: $uri, diagnostics: [] \})>
-
-bind number-text
-  take value, like number
-  like text
-  case node
-    text <String($value)>
-
-bind is-same-value
-  take one, like dynamic
-  take other, like dynamic
-  like boolean
-  case node
-    text <($one === $other)>
+  fork test, edit/measured
+    miss
+      back make none
+  back make(some, edit/range-length)
 
 # ---- the paths ----
 
@@ -300,12 +232,9 @@ task did-open
   like list, like dynamic
 
   save item, require-param(document-item(params), <textDocument>)
-  save uri, require-param(item-uri(item), <textDocument.uri>)
+  save uri, uri-text(require-param(item-uri(item), <textDocument.uri>))
   save body, item-text(item)
   save version, item-version(item)
-  fork test, is-text(uri)
-    miss
-      raise-not-text(uri)
   save doc, open-document(server, uri, body, version)
   # the overlay holds only a text unlike the disk's (decision 098 rule 3): one read per open
   fork test, is-unequal(doc/path, <>)
@@ -330,7 +259,7 @@ task did-change
   save doc, server/documents/get(uri)
   walk content-changes(params)
     take each
-    save doc/text, apply-change(doc/text, each)
+    save doc/text, apply-change(doc/text, content-change-of(each))
   save doc/version, next-version(params, doc/version)
   save doc/revision, add(doc/revision, 1)
   # every keystroke's text over the disk, with no read (rule 3)
@@ -392,7 +321,7 @@ task did-change-watched-files
   save changes, make list
   walk file-events(params)
     take event
-    save file, path-for(event-uri(event))
+    save file, path-for(uri-text(event-uri(event)))
     save kind, event-type(event)
     fork test, or(is-equal(file, <>), is-ignored-path(below-graph-root(server, file)))
       hold
@@ -427,7 +356,7 @@ task did-change-watched-files
     take change
     fork test, is-config-file(change/file)
       hold
-        push(config-roots, node-path/dirname(change/file))
+        push(config-roots, dirname-of(change/file))
 
   walk changes
     take change
@@ -495,8 +424,8 @@ task pull-diagnostics
       sift doc/view
         case some
           link seen
-          save id, number-text(doc/result-id)
-          fork test, is-same-value(previous, id)
+          save id, <{doc/result-id}>
+          fork test, is-previous-result(previous, id)
             hold
               back respond(message, unchanged-report(id))
           back respond(message, items-report(id, seen/diagnostics))
