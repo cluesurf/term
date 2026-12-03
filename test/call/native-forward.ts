@@ -834,6 +834,34 @@ if (!existsSync(real)) {
     ok(`real: term ${words.join(' ')} stderr equals node's`, mask(native.err) === mask(twin.err), `node ${JSON.stringify(twin.err)}\nnative ${JSON.stringify(native.err)}`)
   }
 
+  // A LINE OF ONLY PROGRAM TAKES NAMES NO COMMAND (item term-self-host-001-1468): `term -q` and `term --log json` are
+  // refused as usage, exit 2, on node as natively, `No command given` when the takes are the whole line and the word
+  // they stop at named otherwise (`term --`, a valued take with no value). Only `term` alone is the bare line
+  const ONLY_TAKES: Array<{ words: string[]; said: string }> = [
+    { words: ['-q'], said: 'No command given' },
+    { words: ['--quiet'], said: 'No command given' },
+    { words: ['--log', 'json'], said: 'No command given' },
+    { words: ['--log=json'], said: 'No command given' },
+    { words: ['--color', 'never'], said: 'No command given' },
+    { words: ['-q', '--log', 'json', '--plain'], said: 'No command given' },
+    { words: ['--strict', '--utc', '-y'], said: 'No command given' },
+    { words: ['--no-motion'], said: 'No command given' },
+    { words: ['--'], said: 'Unknown command "--"' },
+    { words: ['-q', '--'], said: 'Unknown command "--"' },
+    { words: ['--source'], said: 'Unknown command "--source"' },
+  ]
+  for (const one of ONLY_TAKES) {
+    const ask = { words: one.words, cwd: empty, env }
+    const twin = await run([process.execPath, LINE], ask)
+    const native = await run([real], ask)
+    const shown = `only takes: term ${one.words.join(' ')}`
+    ok(`${shown}: node exits 2, usage`, twin.code === 2, `exit ${twin.code}\n${twin.out.slice(0, 200)}${twin.err.slice(0, 400)}`)
+    ok(`${shown}: node says ${one.said} and prints nothing on stdout`, twin.err.includes(`term ${one.said}\n`) && twin.out === '', JSON.stringify(twin.err.slice(0, 400)))
+    ok(`${shown}: exit equals node's`, native.code === twin.code, `node ${twin.code}, native ${native.code}`)
+    ok(`${shown}: stdout equals node's`, native.out === twin.out, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
+    ok(`${shown}: stderr equals node's`, mask(native.err) === mask(twin.err), `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
+  }
+
   // A VERB GOES NATIVE ONLY WITH ITS CASES (decision 167 point 6 of term/self-host/change/001-finish-self-host, item
   // term-self-host-001-1456): every task host/native/build.json lists as native has its command lines here, each run
   // on the real native term against node's, so a closure that starts to build on Rust never turns a verb native
