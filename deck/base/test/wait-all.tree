@@ -1,0 +1,222 @@
+# `wait-all` of @term/base/task (item term-self-host-001-1962): every job of a list is waited to its end, the results
+# come back in the list's order however long each job took, and the first job IN THE LIST that failed raises its own
+# exception unchanged, on every backend. A declared form carries the raise, so its form, note and link are read back
+# where it is caught, and its occurrence code is the one the same job's own `wait` raises: the very exception, not a
+# copy. Each job sleeps a few milliseconds first, so the jobs end in another order than the list's. A job's raise is
+# charged where the task that made it waits (decision 092), so each case below starts its jobs and catches in one task.
+
+load @term/base/task
+  find wait-all
+  find handle
+
+load @term/base/clock
+  find sleep
+
+load @term/base/exception
+  find conflict
+  find outage
+  find failure
+
+load @term/base/text/util
+  find join
+
+form lane-refusal
+  like exception
+    bind note, <Lane refused>
+    link lane, like text
+
+# a job that sleeps `ms`, then answers `value`
+task answer-after
+  mark async
+  take ms, like number
+  take value, like text
+  like text
+  call sleep
+    read ms
+    wait true
+  send back, read value
+
+# a job that sleeps `ms`, then raises the declared lane-refusal for `lane`
+task refuse-after
+  mark async
+  take ms, like number
+  take lane, like text
+  like text
+  call sleep
+    read ms
+    wait true
+  halt lane-refusal
+    bind lane, read lane
+
+# a job that sleeps `ms`, then raises conflict for `thing`
+task conflict-after
+  mark async
+  take ms, like number
+  take thing, like text
+  like text
+  call sleep
+    read ms
+    wait true
+  halt conflict
+    bind thing, read thing
+
+# three jobs that each answer, ending b, c, a: what wait-all answered, joined
+task in-order
+  mark async
+  like text
+  save jobs
+    make list
+  call jobs/push
+    tick answer-after(60, <a>)
+  call jobs/push
+    tick answer-after(10, <b>)
+  call jobs/push
+    tick answer-after(30, <c>)
+  save results
+    call wait-all
+      read jobs
+      wait true
+  send back, text <done {{join(results, <,>)}}>
+
+# a, then the lane-refusal of b after `b-ms`, then the conflict of c after `c-ms`: what wait-all answered or raised (the
+# lane-refusal's form, note and lane, a conflict's thing), the lane-refusal's code, the code the second job's own wait
+# raises, and whether the third job still ran when the raise was caught
+task raced
+  mark async
+  take a-ms, like number
+  take b-ms, like number
+  take c-ms, like number
+  like list, like text
+  save first, tick answer-after(a-ms, <a>)
+  save second, tick refuse-after(b-ms, <b>)
+  save third, tick conflict-after(c-ms, <c>)
+  save jobs
+    make list
+  call jobs/push
+    read first
+  call jobs/push
+    read second
+  call jobs/push
+    read third
+  save said, text <none>
+  save code-all, text <none>
+  fork
+    mark unsafe
+    save results
+      call wait-all
+        read jobs
+        wait true
+    save said, text <done {{join(results, <,>)}}>
+  halt take
+    take problem
+    save said, text <{{problem/form}}|{{problem/note}}|{{problem/link/lane}}>
+    save code-all, text <{{problem/code}}>
+  save running, text <true>
+  fork test
+    hook test
+      call not
+        call third/alive
+    hook hold
+      save running, text <false>
+  save code-wait, text <none>
+  fork
+    mark unsafe
+    call second/wait
+      wait true
+  halt take
+    take again
+    save code-wait, text <{{again/code}}>
+  send back
+    make list
+      read said
+      read code-all
+      read code-wait
+      read running
+
+# a cancelled job, then the lane-refusal of b: what wait-all raised
+task cancelled-first
+  mark async
+  like text
+  save first, tick answer-after(60, <a>)
+  call first/cancel
+  save jobs
+    make list
+  call jobs/push
+    read first
+  call jobs/push
+    tick refuse-after(10, <b>)
+  fork
+    mark unsafe
+    call wait-all
+      read jobs
+      wait true
+    send back, text <done>
+  halt take
+    take problem
+    send back, text <{{problem/form}}>
+
+test <the results come back in the list's order, though the jobs end in another>
+  want hold
+    call is-equal
+      call in-order
+      text <done a,b,c>
+
+test <the second of three jobs raises a declared form and the third raises later: the second's raise is caught>
+  save got
+    call raced
+      code 30
+      code 10
+      code 60
+  want hold
+    call is-equal
+      call got/at
+        code 0
+      text <lane-refusal|Lane refused|b>
+
+test <the raise is the job's own, unchanged: its code is the one the job's own wait raises>
+  save got
+    call raced
+      code 30
+      code 10
+      code 60
+  want hold
+    call and
+      call is-unequal
+        call got/at
+          code 1
+        text <none>
+      call is-equal
+        call got/at
+          code 1
+        call got/at
+          code 2
+
+test <every job is waited to its end: the later raiser no longer runs when the raise is caught>
+  save got
+    call raced
+      code 30
+      code 10
+      code 60
+  want hold
+    call is-equal
+      call got/at
+        code 3
+      text <false>
+
+test <the first failure in the list is raised, not the first in time>
+  save got
+    call raced
+      code 10
+      code 60
+      code 10
+  want hold
+    call is-equal
+      call got/at
+        code 0
+      text <lane-refusal|Lane refused|b>
+
+test <a cancelled job first in the list raises outage>
+  want hold
+    call is-equal
+      call cancelled-first
+      text <outage>

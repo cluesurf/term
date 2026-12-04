@@ -17,8 +17,8 @@
 //      (task/stage0/closure.tree stage0-sources)
 //
 //   npx tsx task/term/release-user.ts                    check the payload `pnpm run release --dry` wrote, at
-//                                                        tmp/release/<version>/term-<platform>.tar.gz (says so in one
-//                                                        line and exits 1 when there is none)
+//                                                        tmp/release/<version>/term-<platform>.tar.gz (skipped, with
+//                                                        the path and the command that writes it, when there is none)
 //   npx tsx task/term/release-user.ts --build            build this platform's payload here and check it
 //   npx tsx task/term/release-user.ts --from <x>       check a payload already built (a .tar.gz, or a folder holding
 //                                                        term/, such as an install's code/<version>)
@@ -245,10 +245,12 @@ async function main(): Promise<void> {
   }
 
   // the payload is built by `pnpm run release --dry`, never here by default: building it takes as long as the board
-  // gives this whole suite, so a missing one is said in one line at once
+  // gives this whole suite, and the board has no step that writes it (a fresh clone has none). So a missing one is a
+  // skip, said in one line at once, as a suite missing its device or toolchain is (task/term/test.ts reads a clean
+  // exit with no counts and a `skip` line as skipped, never as a pass). --from and --build name their payload, so a
+  // missing one there still fails below
   if (flagValue('--from') === undefined && !process.argv.includes('--build') && !existsSync(payloadFile())) {
-    console.log(`release-user: no payload at ${payloadFile()}; run \`pnpm run release --dry\` first`)
-    process.exitCode = 1
+    console.log(`skip  no release payload at ${payloadFile()}: \`pnpm run release --dry\` writes it`)
 
     return
   }

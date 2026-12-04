@@ -164,13 +164,17 @@
         });
     }
 
-    // the server thread: bound before this answers, so a caller's `start` answers with the port taken
+    // the server thread: bound before this answers, so a caller's `start` answers with the port taken. `ring` is called
+    // after each request is handed over and once the thread ends (its last sender dropped): server.rs passes the
+    // program loop's `crate::__term_ring` (item 2142), so a loop waiting in poll(2) hears it; server-serve.rs, which
+    // blocks on the channel itself and names no executor, passes nothing to do
     fn launch(
         port: i64,
         host: String,
         secure: bool,
         certificate: String,
         key: String,
+        ring: fn(),
     ) -> Result<Bound, String> {
         let tls = if secure {
             match acceptor(&certificate, &key) {
@@ -200,6 +204,7 @@
                         Err(error) => {
                             let _ = ready.send(Err(format!("server runtime: {}", error)));
                             let _ = close.send(());
+                            ring();
 
                             return;
                         }
@@ -225,7 +230,7 @@
                             .unwrap_or(port);
                         let _ = ready.send(Ok(bound));
 
-                        accept(listener, tls, ask, halted).await;
+                        accept(listener, tls, ask, halted, ring).await;
                     });
 
                     drop(local);
@@ -233,6 +238,7 @@
                 }
 
                 let _ = close.send(());
+                ring();
             });
 
         if let Err(error) = spawned {
@@ -257,6 +263,7 @@
         tls: Option<tokio_rustls::TlsAcceptor>,
         ask: std::sync::mpsc::Sender<Asked>,
         halt: tokio::sync::oneshot::Receiver<()>,
+        ring: fn(),
     ) {
         tokio::pin!(halt);
 
@@ -275,24 +282,24 @@
             tokio::task::spawn_local(async move {
                 match tls {
                     Some(tls) => match tls.accept(stream).await {
-                        Ok(stream) => hold(TokioIo::new(stream), ask).await,
+                        Ok(stream) => hold(TokioIo::new(stream), ask, ring).await,
                         Err(_) => {}
                     },
-                    None => hold(TokioIo::new(stream), ask).await,
+                    None => hold(TokioIo::new(stream), ask, ring).await,
                 }
             });
         }
     }
 
     // one connection, for as many requests as the client keeps it open for
-    async fn hold<I>(io: I, ask: std::sync::mpsc::Sender<Asked>)
+    async fn hold<I>(io: I, ask: std::sync::mpsc::Sender<Asked>, ring: fn())
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
         let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             let ask = ask.clone();
 
-            async move { reply(request, ask).await }
+            async move { reply(request, ask, ring).await }
         });
 
         // no `with_upgrades`: a websocket upgrade is the websocket module's job, not this one's
@@ -306,6 +313,7 @@
     async fn reply(
         request: hyper::Request<hyper::body::Incoming>,
         ask: std::sync::mpsc::Sender<Asked>,
+        ring: fn(),
     ) -> Result<hyper::Response<Out>, std::convert::Infallible> {
         let method = request.method().to_string();
         let url = request.uri().to_string();
@@ -339,6 +347,8 @@
             body,
             reply: answered,
         });
+        // the program's loop may be waiting in poll(2): it looks at the channel now
+        ring();
 
         let said = match sent {
             Ok(()) => answer.await.ok(),

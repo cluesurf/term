@@ -1,14 +1,14 @@
 // A FACE (term-cli-in-term-0115, INTEGRATE @term/deck): the exports deck/deck/code/fetch.ts had, with
 // their shapes, answered by deck/deck/code/package/registry-fetching.tree.
 // The logic is Term; this file only converts shapes for TypeScript callers.
-import type {
-  Code,
-  FetchConfig,
-  RegistryPackageMeta,
-} from '@term/deck/code/form'
+import type { Code, FetchConfig } from '@term/deck/code/form'
 import * as port from '@term/deck/code/package/registry-fetching'
 import { refused, refusedNow } from './grammars'
 import { code } from './manifest'
+
+// a package's metadata as the port reads it (registry-fetching.tree's registry-meta: the versions in the registry's
+// order and each one's version meta), handed back to the port as it is (term-self-host-001-1516)
+export type RegistryMeta = Parameters<typeof port.getVersionList>[0]
 
 // the routes as the port holds them: a hash, from the caller's object (or a Map a port handed on). Every face that
 // hands a port a fetch config reads it through this (term-self-host-001-1402)
@@ -40,10 +40,10 @@ export function makeDefaultFetchConfig(): FetchConfig {
 export async function fetchPackageMeta(input: {
   name: string
   config: FetchConfig
-}): Promise<RegistryPackageMeta> {
+}): Promise<RegistryMeta> {
   return (await refused(() =>
     port.fetchPackageMeta(input.name, portFetchConfig(input.config) as never),
-  )) as RegistryPackageMeta
+  )) as RegistryMeta
 }
 
 export async function fetchTarball(input: {
@@ -55,16 +55,14 @@ export async function fetchTarball(input: {
   )) as Buffer
 }
 
-export function getVersionList(input: {
-  meta: RegistryPackageMeta
-}): Code[] {
+export function getVersionList(input: { meta: RegistryMeta }): Code[] {
   return (
     refusedNow(() => port.getVersionList(input.meta)) as never[]
   ).map(c => code(c))
 }
 
 export function getVersionMeta(input: {
-  meta: RegistryPackageMeta
+  meta: RegistryMeta
   code: string
 }):
   | {

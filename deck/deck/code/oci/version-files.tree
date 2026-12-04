@@ -4,15 +4,29 @@
 # record and chunk parts, so 1044 removes object/ with nothing here to rescue: a file is read as bytes.
 #
 #   default-version-exclude()                  the names a published package never carries
-#   read-version-files(dir, exclude, include)  every entry, `{ path, kind, executable, bytes }`, sorted by path in
-#                                              UTF-16 order
+#   read-version-files(dir, exclude, include)  every entry, `{ path, kind, executable, bytes }`, sorted by path
 #
 # The walk is the original's: dotfiles are skipped (but `.treeignore`), `link/` at the top is never shipped (where
 # `term load` links dependencies), an excluded name ships only when an inclusion names it or leads into it, and an
 # EMPTY directory is an entry of its own so an install makes it.
+#
+# The host reads are @term/base's (item term-self-host-001-1538): a folder listed by file/blocking's list (each entry's
+# own kind, a link never followed, as a Dirent's isDirectory and isFile read it), a file read by file's read-bytes and
+# its mode by file/permission's read (node's stat, a link followed), the paths joined by path's join. The entries are
+# sorted by path in code point order (ordering's from-texts), which is JavaScript's UTF-16 order on every path but one
+# that holds both a character past U+FFFF and one from U+E000 to U+FFFF at the same place
 
 load @term/base/list
   find list
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load ./archive
+  find archive-entry
+  find no-bytes
 
 load @term/base/text
   find split
@@ -21,45 +35,108 @@ load @term/base/text
   find substring
   find char-count
 
-dock load
-  load <node:fs/promises>, name fs-promise
-    mark async
-  load <node:path>, name node-path
+load @term/base/bit
+  find bitwise-and
 
-form folder-ask
-  link with-file-types, like boolean
+load @term/base/path
+  find join, name path-join
 
-# what one walk carries down: the entries found so far are pushed into `files`
+load @term/base/file
+  find read-bytes
+
+load @term/base/file/permission
+  find read, name read-mode
+
+load @term/base/file/blocking
+  find list, name list-folder
+  find path-entry
+
+# one path the walk found: a file to read (its full path and its path in the archive), or an empty folder
+form files-found
+  link full, like text
+  link path, like text
+  link folder, like boolean
+
+# what one walk carries down: the paths found so far are pushed into `found`
 form files-walk
   link exclude, like list, like text
   link include, like list, like text
-  link files, like list, like dynamic
+  link found, like list, like files-found
 
-bind files-is-executable
+# whether a mode has any execute bit (0o111)
+task files-is-executable
   take mode, like number
   like boolean
-  case node
-    text <(($mode & 0o111) !== 0)>
+  mark private
 
-bind files-file-entry
+  back not(is-equal(bitwise-and(mode, 73), 0))
+
+# a file's entry (item 1535: entries are archive.tree's form, so the walk hands build-artifact a typed list)
+task files-file-entry
   take path, like text
   take executable, like boolean
-  take bytes, like dynamic
-  like dynamic
-  case node
-    text <<({ path: $path, kind: "file", executable: $executable, bytes: $bytes })>>
+  take bytes, like bytes
+  like archive-entry
+  mark private
 
-bind files-folder-entry
+  back
+    make archive-entry
+      bind path, path
+      bind kind, <file>
+      bind executable, executable
+      bind bytes, bytes
+
+task files-folder-entry
   take path, like text
-  like dynamic
-  case node
-    text <<({ path: $path, kind: "directory", executable: false, bytes: Buffer.alloc(0) })>>
+  like archive-entry
+  mark private
 
-bind files-sorted
-  take files, like list, like dynamic
-  like void
-  case node
-    text <<$files.sort(function (a, b) { return a.path < b.path ? -1 : a.path > b.path ? 1 : 0 })>>
+  back
+    make archive-entry
+      bind path, path
+      bind kind, <directory>
+      bind executable, false
+      bind bytes, no-bytes()
+
+# two entries in path order
+task by-path
+  take left, like archive-entry
+  take right, like archive-entry
+  like ordering
+  mark private
+
+  back from-texts(left/path, right/path)
+
+# whether a listed entry is a folder, or a file: its own kind, a link never followed
+task is-folder-entry
+  take entry, like path-entry
+  like boolean
+  mark private
+
+  sift entry/kind
+    case directory
+      back true
+    case file
+      back false
+    case link
+      back false
+    case other
+      back false
+
+task is-file-entry
+  take entry, like path-entry
+  like boolean
+  mark private
+
+  sift entry/kind
+    case directory
+      back false
+    case file
+      back true
+    case link
+      back false
+    case other
+      back false
 
 # files and directories a published package never carries. `.term-digest` is the marker an install writes (decision
 # 154 section 3)
@@ -125,20 +202,38 @@ task leads-to
         back true
   back false
 
-# one file read into its entry: its bytes and whether any execute bit is set
-task read-file-entry
-  take full, like text
-  take at, like text
-  take walking, like files-walk
-  like void
+# one path found into its entry: a file read, its bytes and whether any execute bit is set, or an empty folder
+task read-found
+  take found, like files-found
+  like archive-entry
   mark private
 
-  save data, fs-promise/read-file(full)
-  save stat, fs-promise/stat(full)
-  walking/files/push(files-file-entry(at, files-is-executable(stat/mode), data))
+  fork test, found/folder
+    hold
+      back files-folder-entry(found/path)
+  save data, read-bytes(found/full)
+  save mode, read-mode(found/full)
+  back files-file-entry(found/path, files-is-executable(mode), data)
 
-# a directory walked into the entry list; `partial` is a directory walked only because an included path is inside it,
-# and nothing else in it ships
+task found-file
+  take full, like text
+  take at, like text
+  like files-found
+  mark private
+
+  back make(files-found, bind(full, full), bind(path, at), bind(folder, false))
+
+task found-folder
+  take at, like text
+  like files-found
+  mark private
+
+  back make(files-found, bind(full, <>), bind(path, at), bind(folder, true))
+
+# a directory walked into the paths found; `partial` is a directory walked only because an included path is inside it,
+# and nothing else in it ships. The walk only lists (file/blocking's list, never awaited), so it may call itself, and the
+# files are read after it (item 1538: a task that awaits may not call itself on rust, whose async fn recursion needs a
+# box the emitter does not write)
 task walk-folder
   take dir, like text
   take prefix, like text
@@ -147,12 +242,10 @@ task walk-folder
   like void
   mark private
 
-  # the directory entries the host answers (seam decision 004)
-  save entries, like list, like dynamic
-    fs-promise/readdir(dir, make(folder-ask, bind(with-file-types, true)))
+  save entries, list-folder(dir)
 
   walk entries
-    take entry
+    take entry, like path-entry
     save name, entry/name
     save relative, name
     fork test, not(is-equal(prefix, <>))
@@ -169,9 +262,9 @@ task walk-folder
       hold
         fork test, not(is-included(walking/include, relative))
           hold
-            fork test, and(entry/is-directory(), leads-to(walking/include, relative))
+            fork test, and(is-folder-entry(entry), leads-to(walking/include, relative))
               hold
-                walk-folder(node-path/join(dir, name), relative, true, walking)
+                walk-folder(path-join(dir, name), relative, true, walking)
             turn next
 
     # dotfiles are skipped, as the tarball publisher skips them
@@ -179,35 +272,38 @@ task walk-folder
       hold
         turn next
 
-    save full, node-path/join(dir, name)
+    save full, path-join(dir, name)
 
-    fork test, entry/is-directory()
+    fork test, is-folder-entry(entry)
       hold
-        save before, walking/files/length
+        save before, walking/found/length
         walk-folder(full, relative, and(partial, not(is-included(walking/include, relative))), walking)
         # an EMPTY directory would vanish from an archive of files: it is an entry so an install makes it
-        fork test, is-equal(walking/files/length, before)
+        fork test, is-equal(walking/found/length, before)
           hold
-            walking/files/push(files-folder-entry(relative))
+            walking/found/push(found-folder(relative))
         turn next
 
-    fork test, entry/is-file()
+    fork test, is-file-entry(entry)
       hold
-        read-file-entry(full, relative, walking)
+        walking/found/push(found-file(full, relative))
 
 # a package folder walked into the entries its version's archive holds, sorted by path
 task read-version-files
   take dir, like text
   take exclude, like list, like text
   take include, like list, like text
-  like list, like dynamic
+  like list, like archive-entry
 
   save kept, make list
   walk include
     take at
     kept/push(include-path(at))
-  save files, make list
-  save walking, make(files-walk, bind(exclude, exclude), bind(include, kept), bind(files, files))
+  save found, make list
+  save walking, make(files-walk, bind(exclude, exclude), bind(include, kept), bind(found, found))
   walk-folder(dir, <>, false, walking)
-  files-sorted(files)
-  back files
+  save files, make list
+  walk walking/found
+    take one, like files-found
+    files/push(read-found(one))
+  back sort(files, by-path)

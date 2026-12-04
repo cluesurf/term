@@ -13,7 +13,8 @@ const registry: { published: Published; delay: Record<string, number> } = { publ
 
 // The registry answers at the URL the resolution port asks: registry-fetching.tree, which the port loads
 // (term-cli-in-term-0233, where it docked the face package/fetch.ts this file used to mock), reads the host's global
-// fetch at every call. A deck's metadata arrives after its delay; one not published is a 404 whose status text names it
+// fetch at every call, through @term/base/network/http. A deck's metadata arrives after its delay; one not published is
+// a 404 whose body names it (a refusal names the status, the url and the body's head, never a reason phrase: 1516)
 const realFetch = globalThis.fetch
 
 globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -31,7 +32,7 @@ globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
   const versions = registry.published[name]
 
   if (!versions) {
-    return new Response('', { status: 404, statusText: `${name} is not published` })
+    return new Response(`${name} is not published`, { status: 404 })
   }
 
   const meta = {

@@ -22,6 +22,13 @@ async function liftAsync<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** A value the port takes as a maybe (decision 176 rule 1, item term-self-host-001-1538): some when the caller set it, none when it is undefined. */
+function boxed<T>(
+  value: T | undefined,
+): { form: 'some'; value: T } | { form: 'none' } {
+  return value === undefined ? { form: 'none' } : { form: 'some', value }
+}
+
 export type OciVersion = {
   digest: string
   manifest: ParsedManifest
@@ -69,9 +76,9 @@ export const readOciVersion = (input: {
         input.keysRepository,
         input.host,
         input.trustDir,
-        input.expect,
-        input.env,
-        input.warn,
+        boxed(input.expect),
+        boxed(input.warn),
+        boxed(input.env),
       ) as Promise<OciVersion>,
   )
 
@@ -95,7 +102,7 @@ export const installOciVersion = (input: {
         input.repository,
         input.version,
         input.dest,
-        portTransport(input.cache),
+        boxed(portTransport(input.cache)),
       ) as Promise<{
         fetched: boolean
         bytes: number

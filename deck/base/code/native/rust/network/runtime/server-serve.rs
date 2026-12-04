@@ -16,7 +16,8 @@ mod serving {
         certificate: String,
         key: String,
     ) {
-        let bound = match launch(port, host, secure, certificate, key) {
+        // nothing to ring: this thread blocks on the channel itself
+        let bound = match launch(port, host, secure, certificate, key, || {}) {
             Ok(bound) => bound,
             Err(error) => {
                 eprintln!("{}", error);

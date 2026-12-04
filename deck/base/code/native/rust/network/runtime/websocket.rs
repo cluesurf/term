@@ -8,9 +8,11 @@
 // The connect, which ends on its own (the TCP connect and the opening handshake), is HANDED BACK
 // (note/project/term/decision/001-native-work-hands-back-to-the-loop.md) through `crate::__term_hand_back`. After it the
 // socket is non-blocking, and each send, receive and close is a future the program's loop re-polls: an attempt that
-// would block answers pending and notes a wake time in the loop's `__TERM_WAKE`, as a timer does (the next round at
-// first, then 50 us doubling to 8 ms while the socket stays quiet), so `__term_block_on` sleeps until then and polls
-// again rather than stopping with the defect or spinning. A finished attempt calls `crate::__term_progressed`.
+// would block answers pending and notes the stream's descriptor with the loop (`crate::__term_wait_ready`, items 2140
+// and 2142), to read for a receive and to write for a send or a close, so `__term_block_on` waits in poll(2) until it is
+// ready rather than stopping with the defect or spinning. Off unix it notes a wake time in the loop's `__TERM_WAKE`, as
+// a timer does (the next round at first, then 50 us doubling to 8 ms while the socket stays quiet). A finished attempt
+// calls `crate::__term_progressed`.
 // tokio-tungstenite's connect_async needed a tokio reactor, which Term's own loop does not have, so the first connect
 // of any program built as `term make --build` builds panicked.
 mod websocket {
@@ -23,11 +25,16 @@ mod websocket {
     type Handle = Arc<Mutex<WebSocket<MaybeTlsStream<TcpStream>>>>;
 
     // the longest a quiet socket waits between two attempts, in microseconds
+    #[cfg(not(unix))]
     const QUIET_MOST: u64 = 8000;
 
-    // one socket step retried each time the loop polls it: None while it would block, Some once it is done
+    // one socket step retried each time the loop polls it: None while it would block, Some once it is done. `fd` is
+    // the stream it waits on, to read or, when `write`, to write. `tries` paces the wait off unix
+    #[allow(dead_code)]
     struct Attempt<T, F: FnMut() -> Option<T> + Unpin> {
         call: F,
+        fd: i32,
+        write: bool,
         tries: u32,
     }
 
@@ -41,17 +48,7 @@ mod websocket {
                     std::task::Poll::Ready(answer)
                 }
                 None => {
-                    // the first retry on the next round, then 50 us doubling up to QUIET_MOST
-                    let quiet = if this.tries == 0 {
-                        0
-                    } else {
-                        (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
-                    };
-                    this.tries = this.tries.saturating_add(1);
-                    let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                    crate::__TERM_WAKE.with(|wake| {
-                        wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
-                    });
+                    wait(this.fd, this.write, &mut this.tries);
                     cx.waker().wake_by_ref();
                     std::task::Poll::Pending
                 }
@@ -59,8 +56,50 @@ mod websocket {
         }
     }
 
-    fn attempt<T, F: FnMut() -> Option<T> + Unpin>(call: F) -> Attempt<T, F> {
-        Attempt { call, tries: 0 }
+    // a stream that would block waits until the loop's poll(2) says it is ready. One whose descriptor could not be read
+    // looks again in 8 ms, as a quiet socket did
+    #[cfg(unix)]
+    fn wait(fd: i32, write: bool, _tries: &mut u32) {
+        if fd < 0 {
+            let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+            crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+            return;
+        }
+        crate::__term_wait_ready(fd, write);
+    }
+
+    // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
+    #[cfg(not(unix))]
+    fn wait(_fd: i32, _write: bool, tries: &mut u32) {
+        let quiet = if *tries == 0 {
+            0
+        } else {
+            (50u64 << (*tries - 1).min(16)).min(QUIET_MOST)
+        };
+        *tries = tries.saturating_add(1);
+        let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
+        crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+    }
+
+    // the descriptor of the plain stream under a socket (connect refuses any other), -1 when it cannot be read
+    #[cfg(unix)]
+    fn descriptor(handle: &Handle) -> i32 {
+        match handle.lock() {
+            Ok(socket) => match socket.get_ref() {
+                MaybeTlsStream::Plain(stream) => std::os::unix::io::AsRawFd::as_raw_fd(stream),
+                _ => -1,
+            },
+            Err(_) => -1,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn descriptor(_handle: &Handle) -> i32 {
+        -1
+    }
+
+    fn attempt<T, F: FnMut() -> Option<T> + Unpin>(fd: i32, write: bool, call: F) -> Attempt<T, F> {
+        Attempt { call, fd, write, tries: 0 }
     }
 
     // a step that would block, or was interrupted, is tried again
@@ -103,7 +142,7 @@ mod websocket {
     // tokio-tungstenite's send did
     pub async fn send(handle: Handle, data: String) {
         let mut message = Some(WsMessage::Text(data));
-        attempt(move || {
+        attempt(descriptor(&handle), true, move || {
             let mut socket = match handle.lock() {
                 Ok(socket) => socket,
                 Err(_) => return Some(()),
@@ -130,7 +169,7 @@ mod websocket {
 
     // the next text frame, or the close form for a close, the end, an error or any other frame, as before
     pub async fn receive(handle: Handle) -> Message {
-        attempt(move || {
+        attempt(descriptor(&handle), false, move || {
             let mut socket = match handle.lock() {
                 Ok(socket) => socket,
                 Err(_) => return Some(closed()),
@@ -150,7 +189,7 @@ mod websocket {
     // queue the close frame and flush it, without waiting for the peer's own close, as tokio-tungstenite's close did
     pub async fn close(handle: Handle) {
         let mut queued = false;
-        attempt(move || {
+        attempt(descriptor(&handle), true, move || {
             let mut socket = match handle.lock() {
                 Ok(socket) => socket,
                 Err(_) => return Some(()),

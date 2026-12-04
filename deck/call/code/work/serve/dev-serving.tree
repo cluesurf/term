@@ -1,15 +1,23 @@
 # The term dev server (Tier 3). Compiles the app in per-module mode and serves each module lazily over native ESM, so
 # cold start scales with the first route, not the whole app. A file change recompiles (the persistent cache makes it
 # fast), walks the module graph to the nearest HMR boundary, and pushes an update over SSE (no websocket dependency).
-# The transport is hono via @hono/node-server (decision 002). Ported from call/code/dev/server.ts,
-# term-cli-in-term-0064.
+# The transport is @term/base's network/server and its event stream (decision 130 section 2, items 1048 and 1051),
+# where it was hono via @hono/node-server (decision 002), and a module's TypeScript is turned to JavaScript by the bundle
+# task's transform (work/bundle/bundling.tree, decision 130 section 1), where esbuild's transformSync stood. Ported from
+# call/code/dev/server.ts, term-cli-in-term-0064.
 #
 # The server's state (the graph, the clock, the open streams, the served url of each file) is one shared dev-run
 # record every closure reads. Loaded: the module graph and HMR walk (make/dev/module-graph.tree, hmr.tree),
 # term/hash, and the boot lane's find-project-root (boot/entry-finding.tree, since term-cli-in-term-0213, once
-# module-graph.tree and hmr.tree imported the list `contains` they call). Docked: hono and its streaming,
-# @hono/node-server, esbuild (transformSync), compile/compile, make/dev/hmr-client. The resolver and the role readers
-# are the build lane's ports, the process's cache and parse memo the cache lane's (term-cli-in-term-0214).
+# module-graph.tree and hmr.tree imported the list `contains` they call). Docked: node:fs, compile/compile,
+# make/dev/hmr-client. The resolver and the role readers are the build lane's ports, the process's cache and parse memo
+# the cache lane's (term-cli-in-term-0214).
+#
+# One handler answers every request, as hono's routes did: the host and origin guard first, then GET of a module
+# (`/@mod/<id>.mjs`), the client (`/@seed/client.mjs`), the event stream (`/@seed/hmr`) and the shell (`/`), else 404.
+# A stream is opened for its request and answered at once, `connected` written into it, and kept in the run's list. A
+# write to a stream whose peer left raises, and the broadcast drops that stream, where hono's abort callback did.
+# `start-dev-server` answers once its port is bound, and `update` once its rebuild is done.
 
 load @term/make/dev/module-graph
   find module-graph
@@ -51,11 +59,34 @@ load ../cache/compile-store
   find process-cache
   find process-parse
 
+load ../bundle/bundling
+  find transform-options
+  find transform-code
+  find notes-said
+
+load @term/base/network/server
+  find start, name start-server
+  find stop, name stop-server
+  find open-stream
+  find send-event
+  find end-stream
+
+load @term/base/network/server/request
+  find request
+
+load @term/base/network/server/response
+  find response
+  find event-stream
+  find make, name make-response
+  find make-stream
+  find with-header
+
+load @term/base/text
+  find starts-with, name text-starts-with
+  find substring, name text-substring
+  find char-count, name text-count
+
 dock load
-  load <hono>, name hono-module
-  load <hono/streaming>, name hono-streaming
-  load <@hono/node-server>, name node-server
-  load <esbuild>, name esbuild-module
   load <node:fs>, name node-file
   load <@term/make/code/compile/compile>, name compiling-module
   load <@term/make/code/dev/hmr-client>, name client-module
@@ -70,31 +101,6 @@ bind dev-or
   case node
     text <($value ?? $fallback)>
 
-bind dev-new-hono
-  take module, like dynamic
-  like dynamic
-  case node
-    text <new $module.Hono()>
-
-bind dev-new-set
-  like dynamic
-  case node
-    text <new Set()>
-
-bind dev-set-add
-  take set, like dynamic
-  take value, like dynamic
-  like void
-  case node
-    text <void $set.add($value)>
-
-bind dev-set-delete
-  take set, like dynamic
-  take value, like dynamic
-  like void
-  case node
-    text <void $set.delete($value)>
-
 bind dev-set-has
   take set, like dynamic
   take value, like text
@@ -102,30 +108,12 @@ bind dev-set-has
   case node
     text <$set.has($value)>
 
-bind dev-set-clear
-  take set, like dynamic
-  like void
-  case node
-    text <void $set.clear()>
-
-bind dev-set-items
-  take set, like dynamic
-  like list, like dynamic
-  case node
-    text <[...$set]>
-
 # the pairs of a map (or a list of pairs), as `for (const [k, v] of value)` walks it
 bind dev-pairs
   take value, like dynamic
   like list, like dynamic
   case node
     text <[...$value]>
-
-bind dev-await
-  take value, like dynamic
-  like dynamic
-  case node
-    text <(await $value)>
 
 bind dev-call
   take callback, like dynamic
@@ -163,36 +151,6 @@ bind dev-message-connected
   case node
     text <(\{ type: "connected" \})>
 
-bind dev-sse-data
-  take data, like text
-  like dynamic
-  case node
-    text <(\{ data: $data \})>
-
-# `stream.writeSSE(...)`, by its exact name (a dock call would spell it writeSse)
-bind dev-write-sse
-  take stream, like dynamic
-  take message, like dynamic
-  like dynamic
-  case node
-    text <$stream.writeSSE($message)>
-
-bind dev-stream-sse
-  take module, like dynamic
-  take context, like dynamic
-  take body, like dynamic
-  like dynamic
-  case node
-    text <$module.streamSSE($context, $body)>
-
-# esbuild's `transformSync(code, { loader: 'ts', format: 'esm' }).code`
-bind dev-transform
-  take module, like dynamic
-  take code, like dynamic
-  like text
-  case node
-    text <$module.transformSync($code, \{ loader: "ts", format: "esm" \}).code>
-
 # the hosts the dev server answers: loopback, the Android emulator's view of it, and TERM_DEV_HOSTS (comma-separated)
 bind dev-allowed-hosts
   like dynamic
@@ -212,42 +170,6 @@ bind dev-origin-host
   like text
   case node
     text <(() =\> \{ try \{ return new URL($origin).host \} catch \{ return "" \} \})()>
-
-bind dev-header
-  take context, like dynamic
-  take name, like text
-  like dynamic
-  case node
-    text <$context.req.header($name)>
-
-bind dev-text
-  take context, like dynamic
-  take text, like text
-  take status, like number
-  like dynamic
-  case node
-    text <$context.text($text, $status)>
-
-bind dev-script
-  take context, like dynamic
-  take text, like text
-  like dynamic
-  case node
-    text <$context.body($text, 200, \{ "content-type": "text/javascript" \})>
-
-bind dev-html
-  take context, like dynamic
-  take text, like text
-  like dynamic
-  case node
-    text <$context.html($text)>
-
-bind dev-param
-  take context, like dynamic
-  take name, like text
-  like text
-  case node
-    text <$context.req.param($name)>
 
 # a name without its `.mjs`, as `replace(/\.mjs$/, '')` leaves it
 bind dev-without-mjs
@@ -278,7 +200,8 @@ form dev-run
   mark shared
   link graph, like module-graph
   link clock, like number
-  link clients, like dynamic
+  # the open event streams, in the order their clients came
+  link clients, like list, like event-stream
   link file-by-hash, like hash, like text, like text
 
 form dev-source
@@ -297,11 +220,6 @@ form stamped-update
   link boundary, like text
   link accepted, like text
   link timestamp, like number
-
-form dev-serve-ask
-  link fetch, like dynamic
-  link port, like number
-  link hostname, like text
 
 form dev-server
   link port, like number
@@ -340,15 +258,63 @@ task broadcast
   take message, like dynamic
 
   save data, dev-json-text(message)
-  walk dev-set-items(run/clients)
-    take client, like dynamic
-    dev-write-sse(client, dev-sse-data(data))
+  # a write to a stream whose peer left raises: that stream is dropped, the others kept in their order
+  save kept, like list, like event-stream
+    make list
+  walk run/clients
+    take client, like event-stream
+    save open, true
+    fork
+      mark unsafe
+      send-event(client, <>, data)
+    halt take
+      take problem
+      save open, false
+    fork test, open
+      hold
+        kept/push(client)
+  save run/clients, kept
+
+# TypeScript to an ES module, as esbuild's `transformSync(code, \{ loader: 'ts', format: 'esm' \})` answered it. A
+# transform that fails raises its notes, as transformSync raised
+task dev-transform
+  take code, like text
+  like text
+  mark private
+
+  save asked, transform-options(code, <ts>)
+  save asked/format, <esm>
+  save shaped, transform-code(asked)
+  fork test, not(shaped/ok)
+    hold
+      halt <{notes-said(shaped/notes)}>
+  back shaped/code
+
+# an answer with a text body, its content type as hono's helpers set it
+task dev-answer
+  take status, like number
+  take kind, like text
+  take body, like text
+  like response
+  mark private
+
+  back with-header(make-response(status, body), <content-type>, kind)
+
+# a request header's value, the empty text when it has none (node hands the names lower-cased)
+task dev-header
+  take asked, like request
+  take name, like text
+  like text
+  mark private
+
+  back get-or-default(asked/headers, name, <>)
 
 # start the dev server. `options` is the original's record: root, entry, and port, env and boot when given. Answers
-# the port, a manual `update` (what the watcher calls) and `close`
+# the port, a manual `update` (what the watcher calls) and `close`, once the port is bound
 task start-dev-server
   take options, like dynamic
   like dev-server
+  mark async
 
   save project-root, find-project-root(options/root)
   save env, dev-or(options/env, <browser>)
@@ -358,7 +324,9 @@ task start-dev-server
   save entry-file, node-file/realpath-sync(options/entry)
 
   save file-by-hash, make hash
-  save run, make(dev-run, bind(graph, make-module-graph()), bind(clock, 1), bind(clients, dev-new-set()), bind(file-by-hash, file-by-hash))
+  save clients, like list, like event-stream
+    make list
+  save run, make(dev-run, bind(graph, make-module-graph()), bind(clock, 1), bind(clients, clients), bind(file-by-hash, file-by-hash))
   save cache, process-cache(project-root)
 
   save url-of
@@ -372,6 +340,7 @@ task start-dev-server
   save build
     task
       like list, like text
+      mark async
       # the role readers are made on every build, as the original made them, so an edited role file is read again
       save reader, make-role-reader(project-root)
       save result, compiling-module/compile(make(dev-source, bind(file, entry-file), bind(text, node-file/read-file-sync(entry-file, <utf8>))), make(dev-compile-options, bind(resolve, resolve), bind(cache, cache), bind(parsed, process-parse()), bind(modules, url-of), bind(role-of, face-role-reader(reader)), bind(lean-of, face-lean-reader(reader))))
@@ -393,7 +362,7 @@ task start-dev-server
         save emit, pair/1
         save run/graph, ensure-module(run/graph, file, url-for-file(run, file), file)
         # transformed first, so a transform that throws leaves the node as it was
-        save transformed, dev-transform(esbuild-module, emit/code)
+        save transformed, dev-transform(<{emit/code}>)
         save node, module-by-id(run/graph, file)
         save node/is-self-accepting, emit/is-zone
         save node/loaded, true
@@ -405,19 +374,21 @@ task start-dev-server
         save run/graph, set-imports(run/graph, file, emit/imports)/graph
       back make list
 
-  dev-call(build)
+  wait dev-call(build)
 
   # recompile and decide the HMR action for a changed source file
   save update
     task
       take file, like text
       like hmr-result
+      mark async
       save run/clock, add(run/clock, 1)
       # invalidate the changed module and everything that imports it, then recompile
       walk affected-modules(run/graph, file)
         take id, like text
         save run/graph, invalidate-module(run/graph, id, run/clock)
-      save errors, dev-call(build)
+      save errors, like list, like text
+        wait dev-call(build)
       fork test, is-above(errors/length, 0)
         hold
           # recovery: keep the running app on its last-good code and state, push an error overlay instead of reloading
@@ -450,8 +421,6 @@ task start-dev-server
   # the served entry url (the browser loads this as the app root module)
   save entry-url, url-for-file(run, entry-file)
 
-  save app, dev-new-hono(hono-module)
-
   # Only this machine may ask (native-dom-0018). A page anywhere on the web can point a name it controls at 127.0.0.1
   # and then read this server as its own origin (DNS rebinding), and a cross-site page can open the HMR stream. So a
   # request whose Host is not a loopback name is refused, and so is one whose Origin is some other site. `10.0.2.2` is
@@ -459,99 +428,125 @@ task start-dev-server
   # TERM_DEV_HOSTS (comma-separated) adds names, for a real device on the local network.
   save allowed-hosts, dev-allowed-hosts()
 
-  save guard
-    task
-      take context, like dynamic
-      take next, like dynamic
-      like dynamic
-      mark async
-      save host, dev-or(dev-header(context, <host>), <>)
-      fork test, not(dev-set-has(allowed-hosts, dev-host-name(host)))
-        hold
-          save shown, host
-          fork test, is-equal(host, <>)
-            hold
-              save shown, <(none)>
-          back dev-text(context, <refused: the dev server answers this machine only, not host {shown}>, 403)
-      save origin, dev-header(context, <origin>)
-      fork test, dev-is-truthy(origin)
-        hold
-          fork test, not(dev-set-has(allowed-hosts, dev-host-name(dev-origin-host(origin))))
-            hold
-              back dev-text(context, <refused: a page from {origin} may not read the dev server>, 403)
-      back dev-call(next)
-  app/use(<*>, guard)
-
-  # each compiled module, served as native ESM
-  save serve-module
-    task
-      take context, like dynamic
-      like dynamic
-      save name, dev-without-mjs(dev-param(context, <name>))
-      save compiled, <>
-      fork test, has(run/file-by-hash, name)
-        hold
-          save file, get-or-default(run/file-by-hash, name, <>)
-          # a module never compiled, or invalidated and not yet rebuilt, holds `<>`
-          fork test, has-module(run/graph, file)
-            hold
-              save compiled, module-by-id(run/graph, file)/compiled
-      fork test, is-equal(compiled, <>)
-        hold
-          back dev-text(context, <module not found>, 404)
-      back dev-script(context, compiled)
-  app/get(<{mod-prefix()}:name>, serve-module)
-
-  # the HMR client runtime
-  save serve-client
-    task
-      take context, like dynamic
-      like dynamic
-      back dev-script(context, client-module/dev-client(hmr-url()))
-  app/get(client-url(), serve-client)
-
-  # the HMR event stream (SSE): kept open until the client disconnects
-  save stream-body
-    task
-      take stream, like dynamic
-      like void
-      mark async
-      dev-set-add(run/clients, stream)
-      dev-await(dev-write-sse(stream, dev-sse-data(dev-json-text(dev-message-connected()))))
-      save gone
-        task
-          like void
-          dev-set-delete(run/clients, stream)
-      stream/on-abort(gone)
-      walk test
-        hook test, not(stream/aborted)
-        hook hold
-          dev-await(stream/sleep(10000))
-  save serve-stream
-    task
-      take context, like dynamic
-      like dynamic
-      back dev-stream-sse(hono-streaming, context, stream-body)
-  app/get(hmr-url(), serve-stream)
-
-  # the app shell: load the client and the entry module
   save boot, dev-is-truthy(options/boot)
-  save serve-shell
-    task
-      take context, like dynamic
-      like dynamic
-      back dev-html(context, dev-shell(client-url(), entry-url, boot))
-  app/get(</>, serve-shell)
+  save state, make(dev-serve-state, bind(run, run), bind(allowed-hosts, allowed-hosts), bind(entry-url, entry-url), bind(boot, boot))
 
   # loopback only: nothing on the network can reach it at all, whatever it sends as Host
-  save server, node-server/serve(make(dev-serve-ask, bind(fetch, app/fetch), bind(port, port), bind(hostname, <127.0.0.1>)))
+  save server
+    start-server
+      port
+      <127.0.0.1>
+      task
+        take asked, like request
+        like response
+        # a handler raises nothing: a request whose answer raised is a 500 with the raise's note, as hono answered
+        fork
+          mark unsafe
+          back dev-answer-asked(asked, state)
+        halt take
+          take problem
+          back dev-answer(500, <text/plain; charset=UTF-8>, problem/note)
 
+  # every stream ended, then the server stopped, answering once its port is free
   save close
     task
       like void
-      walk dev-set-items(run/clients)
-        take client, like dynamic
-        client/close()
-      dev-set-clear(run/clients)
-      server/close()
-  back make(dev-server, bind(port, port), bind(update, update), bind(close, close))
+      mark async
+      walk run/clients
+        take client, like event-stream
+        end-stream(client)
+      save none, like list, like event-stream
+        make list
+      save run/clients, none
+      stop-server(server)
+  back make(dev-server, bind(port, server/port), bind(update, update), bind(close, close))
+
+# what the handler reads: the run, the hosts it answers, the entry's url, and whether the shell calls `boot`
+form dev-serve-state
+  link run, like dev-run
+  link allowed-hosts, like dynamic
+  link entry-url, like text
+  link boot, like boolean
+
+# the guard's refusal of a request, or the empty text when it may be answered. Only this machine may ask
+# (native-dom-0018): a request whose Host is not a loopback name is refused, and so is one whose Origin is some other
+# site
+task dev-refusal
+  take asked, like request
+  take allowed-hosts, like dynamic
+  like text
+  mark private
+
+  save host, dev-header(asked, <host>)
+  fork test, not(dev-set-has(allowed-hosts, dev-host-name(host)))
+    hold
+      save shown, host
+      fork test, is-equal(host, <>)
+        hold
+          save shown, <(none)>
+      back <refused: the dev server answers this machine only, not host {shown}>
+  save origin, dev-header(asked, <origin>)
+  fork test, is-unequal(origin, <>)
+    hold
+      fork test, not(dev-set-has(allowed-hosts, dev-host-name(dev-origin-host(origin))))
+        hold
+          back <refused: a page from {origin} may not read the dev server>
+  back <>
+
+# one request answered, as hono's routes answered it: the guard, then GET of a module, the client, the event stream
+# and the shell, else 404
+task dev-answer-asked
+  take asked, like request
+  take state, like dev-serve-state
+  like response
+  mark private
+
+  save refusal, dev-refusal(asked, state/allowed-hosts)
+  fork test, is-unequal(refusal, <>)
+    hold
+      back dev-answer(403, <text/plain; charset=UTF-8>, refusal)
+  save run, state/run
+  fork test, is-unequal(asked/method, <GET>)
+    hold
+      back dev-answer(404, <text/plain; charset=UTF-8>, <404 Not Found>)
+  save prefix, mod-prefix()
+  save path, asked/path
+  # each compiled module, served as native ESM, by the one path part after the prefix (hono's `:name`)
+  fork test, and(text-starts-with(path, prefix), is-above(text-count(path), text-count(prefix)))
+    hold
+      save name, dev-without-mjs(text-substring(path, text-count(prefix)))
+      fork test, not(name/includes(</>))
+        hold
+          save compiled, <>
+          fork test, has(run/file-by-hash, name)
+            hold
+              save file, get-or-default(run/file-by-hash, name, <>)
+              # a module never compiled, or invalidated and not yet rebuilt, holds `<>`
+              fork test, has-module(run/graph, file)
+                hold
+                  save compiled, module-by-id(run/graph, file)/compiled
+          fork test, is-equal(compiled, <>)
+            hold
+              back dev-answer(404, <text/plain; charset=UTF-8>, <module not found>)
+          back dev-answer(200, <text/javascript>, compiled)
+  # the HMR client runtime
+  fork test, is-equal(path, client-url())
+    hold
+      back dev-answer(200, <text/javascript>, client-module/dev-client(hmr-url()))
+  # the HMR event stream (SSE): opened, `connected` written, and kept until a write to it fails
+  fork test, is-equal(path, hmr-url())
+    hold
+      save stream, open-stream(asked)
+      fork
+        mark unsafe
+        send-event(stream, <>, dev-json-text(dev-message-connected()))
+        run/clients/push(stream)
+      halt take
+        take problem
+        save gone, true
+      back make-stream(stream)
+  # the app shell: load the client and the entry module
+  fork test, is-equal(path, </>)
+    hold
+      back dev-answer(200, <text/html; charset=UTF-8>, dev-shell(client-url(), state/entry-url, state/boot))
+  back dev-answer(404, <text/plain; charset=UTF-8>, <404 Not Found>)

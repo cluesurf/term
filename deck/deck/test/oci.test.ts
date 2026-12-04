@@ -352,7 +352,8 @@ describe('OCI publish and install', () => {
 
     const result = await publish({ dir: source, version: '0.9.0' })
     const referrers = await transport.referrers({ repository: route().repository.name, digest: result.digest })
-    const manifest = JSON.parse(result.artifact.manifest.toString('utf8')) as { layers: { mediaType: string }[] }
+    // the manifest's bytes are @term/base bytes (item 1535), read as @term/base/bytes to-text reads them on node
+    const manifest = JSON.parse(new TextDecoder().decode(result.artifact.manifest)) as { layers: { mediaType: string }[] }
 
     expect(referrers ?? []).toEqual([])
     expect(manifest.layers.map(layer => layer.mediaType)).toEqual(['application/vnd.oci.image.layer.v1.tar+gzip'])

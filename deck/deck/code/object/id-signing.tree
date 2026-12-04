@@ -10,51 +10,65 @@
 #
 # The decisions:
 #   - a keypair is the original's `{ publicKey, privateKey }` record
-#   - node:crypto is docked and handed to binds that make the original's own calls (generateKeyPairSync, sign,
-#     verify, createPublicKey, createPrivateKey), with the original's DER encodings
-#   - a verify that throws (a malformed key or signature) answers false, inside the guard, as the original's try
+#   - the signing is @term/base/cryptography/ed25519, synchronous and the same bytes on every backend (decision 1906
+#     of the self-host change, option b). An Ed25519 key's DER is a fixed prefix and the 32 raw bytes, so the keys
+#     are carried as the original's encodings: SPKI is 302a300506032b6570032100 and the public key, PKCS8 is
+#     302e020100300506032b657004220420 and the seed
+#   - a private key that is no Ed25519 PKCS8 key RAISES signing-key-mismatch, saying which way it is wrong (not
+#     base64, the wrong length, the wrong DER prefix), where the original's createPrivateKey threw: an empty signature
+#     could ship an artifact unsigned (lead, 2026-11-30). Only sign-id raises it, and its callers declare it
+#   - a host failure under generate-keypair answers a pair of empty texts, which sign-id then refuses
+#   - a verify of a malformed key or signature answers false, inside the guard, as the original's try
 
-dock load
-  load <node:crypto>, name signing-crypto
+load @term/base/cryptography/ed25519
+  find public-key-of-seed
+  find sign-with-seed
+  find verify-signature
+
+load @term/base/cryptography/random
+  find bytes, name random-bytes
+
+load @term/base/bytes
+  find from-text, name bytes-of-text
+  find to-base64, name bytes-to-base64
+  find from-base64, name bytes-from-base64
+  find from-hex, name bytes-from-hex
+  find to-hex, name bytes-to-hex
+  find concat, name bytes-concat
+  find slice, name bytes-slice
+  find length, name bytes-length
+
+load @term/base/text
+  find starts-with
+  find substring
+
+load @term/base/text/unicode
+  find to-runes
+
+load @term/base/exception
+  find mismatch
 
 form keypair
   link public-key, like text
   link private-key, like text
 
-bind signing-new-pair
-  take crypto, like dynamic
-  like keypair
-  case node
-    text <<((made) => ({ publicKey: made.publicKey.export({ type: "spki", format: "der" }).toString("base64"), privateKey: made.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64") }))($crypto.generateKeyPairSync("ed25519"))>>
+# a private key sign-id cannot sign with; actual says which way it is wrong
+form signing-key-mismatch
+  like mismatch
+    bind note, <Not an Ed25519 private key>
 
-bind signing-sign
-  take crypto, like dynamic
-  take id, like text
-  take secret, like text
+# the DER that comes before an Ed25519 key's 32 raw bytes
+task spki-prefix
   like text
-  case node
-    text <<$crypto.sign(null, Buffer.from($id, "utf8"), $crypto.createPrivateKey({ key: Buffer.from($secret, "base64"), format: "der", type: "pkcs8" })).toString("base64")>>
+  mark private
 
-bind signing-has-prefix
-  take sig, like dynamic
-  like boolean
-  case node
-    text <$sig.startsWith("ed25519:")>
+  back <302a300506032b6570032100>
 
-bind signing-sig-bytes
-  take sig, like dynamic
-  like dynamic
-  case node
-    text <Buffer.from($sig.slice(8), "base64")>
+task pkcs8-prefix
+  like text
+  mark private
 
-bind signing-verify
-  take crypto, like dynamic
-  take id, like text
-  take shown, like text
-  take signature, like dynamic
-  like boolean
-  case node
-    text <<$crypto.verify(null, Buffer.from($id, "utf8"), $crypto.createPublicKey({ key: Buffer.from($shown, "base64"), format: "der", type: "spki" }), $signature)>>
+  back <302e020100300506032b657004220420>
 
 # the text a signature starts with
 task signature-prefix
@@ -66,15 +80,109 @@ task signature-prefix
 task generate-keypair
   like keypair
 
-  back signing-new-pair(signing-crypto)
+  fork
+    mark unsafe
+    save seed, random-bytes(32)
+    save public, public-key-of-seed(seed)
+    back
+      make keypair
+        bind public-key, bytes-to-base64(bytes-concat(bytes-from-hex(spki-prefix()), public))
+        bind private-key, bytes-to-base64(bytes-concat(bytes-from-hex(pkcs8-prefix()), seed))
+  halt take
+    take problem
+    back
+      make keypair
+        bind public-key, <>
+        bind private-key, <>
+
+# whether a text is base64 (the letters, digits, + and /, then any = padding), so every backend decodes it alike
+task is-base64-text
+  take value, like text
+  like boolean
+  mark private
+
+  save padded, false
+  walk to-runes(value)
+    take code
+    save letter, or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122)))
+    save digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    save sign, or(is-equal(code, 43), is-equal(code, 47))
+    fork test, is-equal(code, 61)
+      hold
+        save padded, true
+      miss
+        fork test, or(padded, not(or(letter, or(digit, sign))))
+          hold
+            back false
+  back true
+
+task refuse-signing-key
+  take actual, like text
+  like bytes
+  mark private
+  halt signing-key-mismatch
+
+  halt signing-key-mismatch
+    bind thing, <private-key>
+    bind expected, <48 bytes of Ed25519 PKCS8 DER in base64>
+    bind actual, actual
+
+task refuse-signing
+  take actual, like text
+  like text
+  mark private
+  halt signing-key-mismatch
+
+  halt signing-key-mismatch
+    bind thing, <private-key>
+    bind expected, <48 bytes of Ed25519 PKCS8 DER in base64>
+    bind actual, actual
+
+# the 32-byte seed of a base64 PKCS8 Ed25519 private key, or signing-key-mismatch naming the fault
+task signing-seed
+  take private-key, like text
+  like bytes
+  mark private
+  halt signing-key-mismatch
+
+  # the byte reads are held in a guard (a native backend counts them as able to raise failure), so the one halt
+  # sign-id's callers see is signing-key-mismatch
+  save fault, <not base64>
+  fork
+    mark unsafe
+    fork test, is-base64-text(private-key)
+      hold
+        save der, bytes-from-base64(private-key)
+        save size, bytes-length(der)
+        fork test, is-unequal(size, 48)
+          hold
+            save fault, <{size} bytes>
+          miss
+            save prefix, bytes-to-hex(bytes-slice(der, 0, 16))
+            fork test, is-equal(prefix, pkcs8-prefix())
+              hold
+                back bytes-slice(der, 16, 48)
+            save fault, <the DER prefix {prefix}>
+  halt take
+    take problem
+    save fault, <not base64>
+  back refuse-signing-key(fault)
 
 # a signature over an id (a commit id or any id text) with a private key: `ed25519:<base64>`
 task sign-id
   take id, like text
   take private-key, like text
   like text
+  halt signing-key-mismatch
 
-  back <{signature-prefix()}{signing-sign(signing-crypto, id, private-key)}>
+  save seed, signing-seed(private-key)
+  fork
+    mark unsafe
+    back <{signature-prefix()}{bytes-to-base64(sign-with-seed(seed, bytes-of-text(id)))}>
+  halt take
+    take problem
+  # a host failure under the signing itself, which no seed of 32 bytes reaches: refused, never an empty signature
+  back refuse-signing(<a host failure while signing>)
 
 # whether `sig` is a signature over the id by the public key's private key
 task verify-id
@@ -83,14 +191,18 @@ task verify-id
   take public-key, like text
   like boolean
 
-  fork test, not(signing-has-prefix(sig))
+  fork test, not(starts-with(sig, signature-prefix()))
     hold
       back false
 
-  save sig-bytes, signing-sig-bytes(sig)
   fork
     mark unsafe
-    back signing-verify(signing-crypto, id, public-key, sig-bytes)
+    save shown, bytes-from-base64(public-key)
+    fork test, or(is-unequal(bytes-length(shown), 44), is-unequal(bytes-to-hex(bytes-slice(shown, 0, 12)), spki-prefix()))
+      hold
+        back false
+    save sig-bytes, bytes-from-base64(substring(sig, 8))
+    back verify-signature(bytes-slice(shown, 12, 44), bytes-of-text(id), sig-bytes)
   halt take
     take problem
     back false

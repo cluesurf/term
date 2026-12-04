@@ -7,8 +7,12 @@
 #   - the config is a maybe, the default fetch config for none, and the lockfile is read through the mill, so
 #     `audit-dependencies` takes the grammars record last
 #   - the request body and the severity counts are hashes, in the order the original's objects held their keys, and
-#     the body is written as JSON by the host, as the original wrote it
-#   - an advisory's fields are read as the host parsed them, each defaulted as the original defaulted it
+#     the body is written as JSON by @term/base/json, an object of arrays in that order, as the original wrote it
+#   - the request is @term/base/network/http's post, and the answer is read through @term/base/json (item
+#     term-self-host-001-1516), the same on every backend: an advisory's field that is a text is read as it is, an
+#     absent or null one takes the original's default, and any other is written as its JSON. A request that fails,
+#     a status that is not 2xx or a body that is not a JSON object reads as unavailable, as before
+#   - Diverges: the request waits at most `audit-limit-ms` (5 minutes), where the original's fetch waited for ever
 
 load @term/base/list
   find list
@@ -19,6 +23,30 @@ load @term/base/maybe
 
 load @term/base/hash
   find hash
+
+load @term/base/json
+  find parse, name parse-json
+  find get-field, name json-field
+  find object-keys, name json-keys
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-null, name json-is-null
+  find as-text, name json-text
+  find stringify, name json-write
+  find array-size, name json-size
+  find array-item, name json-item
+  find make-object, name json-object
+  find make-array, name json-array
+  find set-field, name json-set
+  find push-item, name json-push
+  find from-text, name json-of-text
+
+load @term/base/network/http
+  find post, name http-post
+
+load @term/base/network/response
+  find http-response
 
 load ../version
   find show-code
@@ -38,9 +66,6 @@ load ./registry-naming
 load ./registry-fetching
   find make-default-fetch-config
 
-dock load
-  load <global:global>, name host-global
-
 form advisory
   link name, like text
   link version, like text
@@ -55,37 +80,8 @@ form audit-result
   link package-count, like number
   link available, like boolean
 
-bind audit-post-request
-  take body, like hash, like text, like list, like text
-  like dynamic
-  case node
-    text <<{ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(Object.fromEntries($body)) }>>
-
-bind audit-entries
-  take value, like dynamic
-  like list, like dynamic
-  case node
-    text <Object.entries($value)>
-
-bind audit-text-or
-  take value, like dynamic
-  take fallback, like text
-  like text
-  case node
-    text <($value ?? $fallback)>
-
-# the advisory's `vulnerable_versions`, read by its exact key: a path segment's underscore would be lost
-bind audit-range-of
-  take value, like dynamic
-  like dynamic
-  case node
-    text <$value.vulnerable_versions>
-
-bind audit-items
-  take value, like dynamic
-  like list, like dynamic
-  case node
-    text <$value>
+# how long the advisory service may take to answer: 5 minutes
+host audit-limit-ms, 300000
 
 task empty-result
   take available, like boolean
@@ -93,6 +89,41 @@ task empty-result
   mark private
 
   back make(audit-result, bind(advisories, make list), bind(by-severity, make hash), bind(package-count, 0), bind(available, available))
+
+# an advisory's field as a text: a text as it is, absent or null as `fallback`, anything else as its JSON
+task audit-text-of
+  take value, like dynamic
+  take key, like text
+  take fallback, like text
+  like text
+  mark private
+
+  save field, json-field(value, key)
+  fork test, json-is-text(field)
+    hold
+      back json-text(field)
+  fork test, json-is-null(field)
+    hold
+      back fallback
+  back json-write(field)
+
+# the request body: an object of each registry name's versions, in the order the hash holds them
+task audit-body-text
+  take body, like hash, like text, like list, like text
+  like text
+  mark private
+
+  save out, json-object()
+  save names, body/keys()
+  walk names
+    take name
+    save versions, json-array()
+    save listed, body/get(name)
+    walk listed
+      take version
+      save versions, json-push(versions, json-of-text(version))
+    save out, json-set(out, name, versions)
+  back json-write(out)
 
 task audit-dependencies
   take root, like text
@@ -134,42 +165,53 @@ task audit-dependencies
     versions/push(version)
 
   save endpoint, <{chosen/registry}/-/npm/v1/security/advisories/bulk>
-  save data, make list
+  save header, make hash
+  header/set(<content-type>, <application/json>)
+  save parsed, json-object()
 
   fork
     mark unsafe
-    save response, wait host-global/fetch(endpoint, audit-post-request(body))
-    fork test, not(response/ok)
+    save response, http-post(endpoint, audit-body-text(body), header, audit-limit-ms)
+    fork test, or(is-below(response/status, 200), is-above(response/status, 299))
       hold
         back empty-result(false)
-    save parsed
-      call response/json
-        wait true
-    save data, audit-entries(parsed)
+    save parsed, parse-json(response/body)
   halt take
     take unread
     back empty-result(false)
 
+  fork test, not(json-is-object(parsed))
+    hold
+      back empty-result(false)
+
   save advisories, make list
   save by-severity, make hash
 
-  walk data
-    take pair
-    save registry-name, <{pair/0}>
+  save names, json-keys(parsed)
+  walk names
+    take registry-name
     save version, <>
     fork test, body/has(registry-name)
       hold
         save versions, body/get(registry-name)
         save version, get(versions, 0)
 
-    walk audit-items(pair/1)
-      take found
-      save severity, audit-text-or(found/severity, <unknown>)
-      advisories/push(make(advisory, bind(name, registry-name), bind(version, version), bind(severity, severity), bind(title, audit-text-or(found/title, <>)), bind(url, audit-text-or(found/url, <>)), bind(vulnerable-range, audit-text-or(audit-range-of(found), <>))))
-      save seen, 0
-      fork test, by-severity/has(severity)
-        hold
-          save seen, by-severity/get(severity)
-      by-severity/set(severity, add(seen, 1))
+    save items, json-field(parsed, registry-name)
+    fork test, json-is-array(items)
+      hold
+        save at, 0
+        save count, json-size(items)
+        walk test
+          hook test, is-below(at, count)
+          hook hold
+            save found, json-item(items, at)
+            save severity, audit-text-of(found, <severity>, <unknown>)
+            advisories/push(make(advisory, bind(name, registry-name), bind(version, version), bind(severity, severity), bind(title, audit-text-of(found, <title>, <>)), bind(url, audit-text-of(found, <url>, <>)), bind(vulnerable-range, audit-text-of(found, <vulnerable_versions>, <>))))
+            save seen, 0
+            fork test, by-severity/has(severity)
+              hold
+                save seen, by-severity/get(severity)
+            by-severity/set(severity, add(seen, 1))
+            save at, add(at, 1)
 
   back make(audit-result, bind(advisories, advisories), bind(by-severity, by-severity), bind(package-count, decks/length), bind(available, true))
