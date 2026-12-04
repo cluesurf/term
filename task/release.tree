@@ -67,12 +67,12 @@ load @term/call/work/output/printer
   find keep-ticker
   find tick-live
   find output-standard
+  find fail-raised-run, name fail-run
 
 load @term/call/work/output/printer-input
   find open-run
   find report
   find close-run
-  find fail-run
 
 load @term/call/work/item/event
   find item-field
@@ -598,21 +598,20 @@ bind port-summary
   case node
     text <<((text_, ok_) => { const summary_ = /(\d+) built, (\d+) unchanged.*?(\d+) failed/.exec(text_); return { built: Number(summary_?.[1] ?? 0), unchanged: Number(summary_?.[2] ?? 0), failed: Number(summary_?.[3] ?? (ok_ ? 0 : 1)), lines: text_.split("\n").filter((line_) => line_.trim() !== "") } })($text, $ok)>>
 
-# the port build as a child the release watches while it runs. It is make:port's own build, `--units` (decision 166 of
-# change 001-finish-self-host): a build without it writes every port whole under a schema 2 manifest, a layout no gate
-# tests (item 1609). It runs without the variables only the release has, as make:port does: NODE_ENV, which `term
-# boot` writes into this process, and the release's own TERM_MACHINE_MODULE, TERM_OCI_TOKEN and TERM_RELEASE_REGISTRY.
-# No compile reads one, and port-build's print hashes every TERM_ and NODE_ variable, so with them the release missed
-# make:line's units, built all 693 entries cold (1332 s) and dropped make:line's namespace (1609's probe). `--progress`
-# asks for `progress <done> <total>` on stderr per module, handed to `told` as it comes (the units build writes none
-# yet, so the step shows no count while it runs). Every other line it writes is kept, in order, for the quote under a
-# failed item. Answers whether it exited 0, and its stdout then those lines
+# the port build as a child the release watches while it runs. It runs the `.tree` port-build through the stage0
+# launcher (`node task/launch.mjs port-build --units --progress`), matching make:port's units layout. It runs without
+# the variables only the release has: NODE_ENV, which `term boot` writes into this process, and the release's own
+# TERM_MACHINE_MODULE, TERM_OCI_TOKEN and TERM_RELEASE_REGISTRY. No compile reads one, and port-build's print hashes
+# every TERM_ and NODE_ variable, so with them the release missed make:line's units, built all entries cold and dropped
+# make:line's namespace. `--progress` asks for `progress <done> <total>` on stderr per module, handed to `told` as it
+# comes (the units build writes none yet, so the step shows no count while it runs). Every other line it writes is kept,
+# in order, for the quote under a failed item. Answers whether it exited 0, and its stdout then those lines
 bind port-build-child
   take term, like text
   take told, like dynamic
   like dynamic
   case node
-    text <<new Promise((settle_) => { const child_ = require("node:child_process").spawn("pnpm", ["-s", "exec", "tsx", "task/port-build.ts", "--units", "--progress"], { cwd: $term, env: Object.fromEntries(Object.entries(process.env).filter(([name_]) => !["NODE_ENV", "TERM_MACHINE_MODULE", "TERM_OCI_TOKEN", "TERM_RELEASE_REGISTRY"].includes(name_))), stdio: ["ignore", "pipe", "pipe"] }); const out_ = []; const errors_ = []; child_.stdout.on("data", (chunk_) => out_.push(chunk_.toString("utf8"))); const reading_ = (async () => { for await (const line_ of require("node:readline").createInterface({ input: child_.stderr })) { const said_ = /^progress (\d+) (\d+)$/.exec(line_); if (said_) { $told(Number(said_[1]), Number(said_[2])) } else { errors_.push(`${line_}\n`) } } })(); new Promise((resolve_) => { child_.on("error", () => resolve_(null)); child_.on("close", (code_) => resolve_(code_)) }).then(async (status_) => { await reading_; settle_({ ok: status_ === 0, text: `${out_.join("")}${errors_.join("")}` }) }) })>>
+    text <<new Promise((settle_) => { const child_ = require("node:child_process").spawn(process.execPath, ["task/launch.mjs", "port-build", "--units", "--progress"], { cwd: $term, env: Object.fromEntries(Object.entries(process.env).filter(([name_]) => !["NODE_ENV", "TERM_MACHINE_MODULE", "TERM_OCI_TOKEN", "TERM_RELEASE_REGISTRY"].includes(name_))), stdio: ["ignore", "pipe", "pipe"] }); const out_ = []; const errors_ = []; child_.stdout.on("data", (chunk_) => out_.push(chunk_.toString("utf8"))); const reading_ = (async () => { for await (const line_ of require("node:readline").createInterface({ input: child_.stderr })) { const said_ = /^progress (\d+) (\d+)$/.exec(line_); if (said_) { $told(Number(said_[1]), Number(said_[2])) } else { errors_.push(`${line_}\n`) } } })(); new Promise((resolve_) => { child_.on("error", () => resolve_(null)); child_.on("close", (code_) => resolve_(code_)) }).then(async (status_) => { await reading_; settle_({ ok: status_ === 0, text: `${out_.join("")}${errors_.join("")}` }) }) })>>
 
 bind answer-ok
   take answer, like dynamic
@@ -1947,7 +1946,6 @@ task released-already
   save route
     call release-route
       call package-name
-      call no-value
   save at, text <{route/registry/host}/{route/repository/name}:{version}>
   fork
     mark unsafe
@@ -1962,17 +1960,16 @@ task released-already
           read route/repository/name
           read version
         wait true
-    fork test
-      hook test
-        call is-truthy
-          read index
-      hook hold
+    fork case, read index
+      case some
         send back
           make taken-answer
             bind form, text <released>
             bind at, read at
             bind first, false
             bind reason, text <>
+      case none
+        save unreleased, true
     # a repository with no version yet: this is the first release, which GHCR makes private
     save tags
       make list
@@ -2082,7 +2079,6 @@ task ping-released
   save route
     call release-route
       call package-name
-      call no-value
   save offline, false
   save transport
     call transport-for
@@ -2138,12 +2134,14 @@ task ping-released
             read route/repository/name
             read version
           wait true
-      fork test
-        hook test
-          call not
-            call is-truthy
-              read index
-        hook hold
+      save index-digest, text <>
+      fork case, read index
+        case some
+          save held, read index/value
+          save index-digest
+            call text-of
+              read held/digest
+        case none
           turn next
       call report
         make fields-item
@@ -2153,8 +2151,7 @@ task ping-released
           bind fields
             call one-field
               text <index>
-              call text-of
-                read index/digest
+              read index-digest
       fork test
         hook test
           call is-truthy
@@ -2165,9 +2162,7 @@ task ping-released
               call announce
                 make announce-ask
                   bind route, read route
-                  bind digest
-                    call text-of
-                      read index/digest
+                  bind digest, read index-digest
                   bind keypair, read keypair
             hook hold
               save sent
@@ -2208,7 +2203,6 @@ task heard-push
   save route
     call release-route
       call package-name
-      call no-value
   save said
     call said-of
       read line
@@ -2333,7 +2327,6 @@ task publish
   save route
     call release-route
       call package-name
-      call no-value
   # the push's own item, before the child starts: whatever the child prints nests under the item last printed
   call report
     make plain-item
@@ -2497,7 +2490,6 @@ task push-command
     save route
       call release-route
         call package-name
-        call no-value
     save keypair
       call load-publish-keypair
         make mint-ask
@@ -2539,8 +2531,10 @@ task push-command
         call payloads-of
           read listed/built
         read keypair
-        read annotations
-        read say-pushed
+        make some
+          bind value, read annotations
+        make some
+          bind value, read say-pushed
     call say-line
       call index-said
         text <{route/registry/host}/{route/repository/name}:{release}>

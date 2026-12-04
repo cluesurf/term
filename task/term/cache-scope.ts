@@ -43,49 +43,95 @@ const TERM = TERM_ROOT
 // deck/make/host/port/code/compile/cache-scope.ts, which the walk below reaches like any port's
 const GENERATED = join(TERM, 'deck/make/code/compile/cache-scope.tree')
 
-// The entry module of each cache kind: the function whose result the entry holds.
+// The entry module of each cache kind: the Term port whose result the entry holds.
 //
-//   mill    `mill()` turns a parsed tree into a typed program, and `parse` and `expandTemplates` run before it. The
-//           module walk's import scan (`scanImports` in `load.ts`) is stored under this kind too
-//           (`CompileCache.scanned`), so its scanner is an entry as well.
-//   output  `compile()` is the whole pipeline, and the entry holds its result.
-//   unit    `compileSeparate()` answers one unit at a time, and the entry holds one unit's build: its modules, its
-//           stubs, its surface. Kept machine-wide, as the mill is, since a unit's key names its content and what it
-//           reaches, never which project asked (note/project/term/incremental-best-in-class.md, step 1).
+//   mill    `minting.tree` turns a parsed tree into a typed program, `templates.tree` expands templates and
+//           `unit-mill.tree` drives one module's mill. The module walk's import scan (`loading.tree`) and parse memo
+//           (`loading-parses.tree`) are stored under this kind too (`CompileCache.scanned`).
+//   output  `program-entry.tree` is the whole pipeline, and the entry holds its result.
+//   unit    `separate-compiling.tree` answers one unit at a time through `separate-units.tree`, and the entry holds
+//           one unit's build: its modules, its stubs, its surface. Kept machine-wide, as the mill is, since a unit's
+//           key names its content and what it reaches, never which project asked
+//           (note/project/term/incremental-best-in-class.md, step 1).
 //
-// Everything reachable from these by import can change what the entry contains. Nothing else can.
+// Everything reachable from these by Term `load`, `dock load` or emitted TypeScript import can change what the entry
+// contains. Nothing else can.
 const KIND_ENTRIES: Record<string, string[]> = {
-  // `parse` is not listed: the parser is a port (parser/tree.tree), and load.ts's import of it brings in its source
-  // and its emitted module like any port's. Its old `parser/tree.ts` stood here after the file was gone, which put a
-  // path no build reads into the mill scope and outside the output scope (`cache hit` caught it, 2026-10-06)
   mill: [
-    'deck/make/code/compile/mill.ts',
-    'deck/make/code/compile/template.ts',
-    'deck/make/code/compile/load.ts',
+    'deck/make/code/compile/unit-mill.tree',
+    'deck/make/code/compile/minting.tree',
+    'deck/make/code/compile/templates.tree',
+    'deck/make/code/compile/loading.tree',
+    'deck/make/code/compile/loading-parses.tree',
   ],
-  output: ['deck/make/code/compile/compile.ts'],
-  unit: ['deck/make/code/compile/separate.ts'],
+  output: ['deck/make/code/compile/program-entry.tree'],
+  unit: ['deck/call/code/work/build/separate-compiling.tree'],
 }
 
 // The entry ENCODING, which is not reachable from either entry point and can still change what a stored entry
-// means: the gzip, the shard layout, the version directory, the JSON shape. Belongs to every kind.
-const ALWAYS = ['deck/call/code/cache-store.ts', 'deck/make/code/compile/cache.ts']
+// means: the shard layout, the version directory, the JSON shape. Belongs to every kind.
+const ALWAYS = [
+  'deck/call/code/work/cache/compile-store.tree',
+  'deck/call/code/work/cache/entry-layout.tree',
+  'deck/make/code/compile/cache-store.tree',
+]
+
+const COMPILER_PACKAGES = ['make', 'call', 'deck', 'mill', 'base'] as const
 
 function resolveImport(spec: string, from: string): string | undefined {
-  let base: string
+  let base: string | undefined
 
-  if (spec.startsWith('@term/make/')) {
-    base = join(TERM, 'deck/make', spec.slice('@term/make/'.length))
-  } else if (spec.startsWith('@term/call/')) {
-    base = join(TERM, 'deck/call', spec.slice('@term/call/'.length))
-  } else if (spec.startsWith('.')) {
-    base = resolve(dirname(from), spec)
-  } else {
-    // a package outside the compiler (node builtins, npm). Its version is pinned by the lockfile, not by us.
-    return undefined
+  for (const name of COMPILER_PACKAGES) {
+    if (spec.startsWith(`@term/${name}/`)) {
+      base = join(TERM, 'deck', name, spec.slice(`@term/${name}/`.length))
+      break
+    }
+  }
+
+  if (!base) {
+    if (spec.startsWith('.')) {
+      base = resolve(dirname(from), spec)
+    } else {
+      // a package outside the compiler (node builtins, npm). Its version is pinned by the lockfile, not by us.
+      return undefined
+    }
   }
 
   for (const candidate of [`${base}.ts`, join(base, 'index.ts')]) {
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+
+  return undefined
+}
+
+function resolveTreeLoad(spec: string, from: string): string | undefined {
+  const candidates: string[] = []
+
+  if (spec.startsWith('@term/')) {
+    const match = /^@term\/([^/]+)\/(.+)$/.exec(spec)
+
+    if (!match) {
+      return undefined
+    }
+
+    const pkg = match[1]!
+    const rest = match[2]!
+    candidates.push(
+      join(TERM, 'deck', pkg, 'code', `${rest}.tree`),
+      join(TERM, 'deck', pkg, `${rest}.tree`),
+      join(TERM, 'deck', pkg, 'code', rest, 'base.tree'),
+      join(TERM, 'deck', pkg, rest, 'base.tree'),
+    )
+  } else if (spec.startsWith('.')) {
+    const base = resolve(dirname(from), spec)
+    candidates.push(`${base}.tree`, join(base, 'base.tree'))
+  } else {
+    return undefined
+  }
+
+  for (const candidate of candidates) {
     if (existsSync(candidate)) {
       return candidate
     }
@@ -101,25 +147,25 @@ function resolveImport(spec: string, from: string): string | undefined {
 // inlines from the stdlib changes). Both are hashed by the cache store like any listed file.
 //
 // THE EMITTED MODULE IS WALKED TOO. The port build inlines a port's `.tree` closure, but every `dock load` in that
-// closure stays a TypeScript import of the emitted module: unit-mill.tree docks compile/mill.ts, and minting.tree docks
-// the baked mill grammar (compile/mill-grammar.tree's port). Not walking them left the whole mill (mill.ts, mill-run.ts,
-// mint-bridge.ts, the minting ports and the code role's grammar text) outside the output scope, so a mill change moved
-// the mill kind's version and not output's, and an output entry built by the old mill could be served (item
-// term-self-host-001-0343, `cache hit` check 8).
+// closure stays a TypeScript import of the emitted module: minting.tree docks the baked mill grammar
+// (compile/mill-grammar.tree's port). Not walking them left the mill grammar outside the output scope, so a mill
+// change moved the mill kind's version and not output's, and an output entry built by the old mill could be served
+// (item term-self-host-001-0343, `cache hit` check 8).
 function portOf(spec: string, from: string): string[] {
   let pkg: string | undefined
   let rest: string | undefined
 
-  for (const name of ['make', 'call']) {
+  for (const name of COMPILER_PACKAGES) {
     if (spec.startsWith(`@term/${name}/`)) {
       pkg = name
       rest = spec.slice(`@term/${name}/`.length)
+      break
     }
   }
 
   if (!pkg && spec.startsWith('.')) {
     const at = relative(TERM, resolve(dirname(from), spec))
-    const match = /^deck\/(make|call)\/(.+)$/.exec(at)
+    const match = /^deck\/(make|call|deck|mill|base)\/(.+)$/.exec(at)
     pkg = match?.[1]
     rest = match?.[2]
   }
@@ -139,9 +185,35 @@ function portOf(spec: string, from: string): string[] {
   return existsSync(emitted) ? [source, emitted] : [source]
 }
 
+// the emitted port TypeScript module for a `.tree` source, when port-build emits one
+function emittedPortOf(treeFile: string): string | undefined {
+  const at = relative(TERM, treeFile)
+  const match = /^deck\/(make|call|deck|mill|base)\/(.+)\.tree$/.exec(at)
+
+  if (!match) {
+    return undefined
+  }
+
+  const emitted = join(TERM, 'deck', match[1]!, 'host/port', `${match[2]!}.ts`)
+
+  return existsSync(emitted) ? emitted : undefined
+}
+
 // every compiler file reachable from `entries`, as repository-relative paths
 function closureOf(entries: string[]): string[] {
   const seen = new Set<string>()
+
+  const walkSpec = (spec: string, from: string): void => {
+    const next = resolveImport(spec, from)
+
+    if (next) {
+      walk(next)
+    } else {
+      for (const port of portOf(spec, from)) {
+        walk(port)
+      }
+    }
+  }
 
   const walk = (file: string): void => {
     if (seen.has(file)) {
@@ -158,24 +230,53 @@ function closureOf(entries: string[]): string[] {
       return
     }
 
+    if (file.endsWith('.tree')) {
+      const emitted = emittedPortOf(file)
+
+      if (emitted) {
+        walk(emitted)
+      }
+
+      let inDockLoad = false
+
+      for (const line of text.split('\n')) {
+        if (/^dock\s+load\b/.test(line)) {
+          inDockLoad = true
+          continue
+        }
+
+        if (/^\S/.test(line)) {
+          inDockLoad = false
+        }
+
+        if (inDockLoad) {
+          const docked = /^\s+load\s+<([^>]+)>/.exec(line)
+
+          if (docked) {
+            walkSpec(docked[1]!, file)
+          }
+          continue
+        }
+
+        const loaded = /^load\s+((?:\.\.?\/|@term\/)[^\s,#]+)/.exec(line)
+
+        if (loaded) {
+          const next = resolveTreeLoad(loaded[1]!, file)
+
+          if (next) {
+            walk(next)
+          }
+        }
+      }
+
+      return
+    }
+
     // `from '...'` covers static imports and re-exports; `import('...')` covers a dynamic one
     for (const found of text.matchAll(
       /(?:from|import)\s*\(?\s*['"]([^'"]+)['"]/g,
     )) {
-      const next = resolveImport(found[1]!, file)
-
-      if (next) {
-        walk(next)
-      } else {
-        // the source is hashed as it stands; the emitted module is walked, so its docks' TypeScript joins the scope
-        for (const port of portOf(found[1]!, file)) {
-          if (port.endsWith('.ts')) {
-            walk(port)
-          } else {
-            seen.add(port)
-          }
-        }
-      }
+      walkSpec(found[1]!, file)
     }
   }
 

@@ -440,6 +440,14 @@ function packageTests(pack: string, dir = join(TERM, 'deck', pack), timeout = 90
   }
 }
 
+// a single `.tree` suite run through the built CLI from the Term root
+function treeSuite(file: string, timeout = 900): (env: Record<string, string>) => Promise<Result> {
+  return async (env = {}) => {
+    const run = await child('node', [LINE, 'test', file, '--env', 'node', '--color', 'never', '--no-motion', '--limit', String(timeout)], TERM, timeout, env)
+    return termTestResult(run.status, `${run.stdout}\n${run.stderr}`)
+  }
+}
+
 // every script under a test directory, each its own suite
 function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
   return readdirSync(join(TERM, 'test', dir))
@@ -634,13 +642,13 @@ const SUITES: Suite[] = [
   // a forwarded verb of the native term against its node twin (item 0161): a probe console built for Rust, and the real
   // host/native/term when `pnpm make:native` built it (its --version and --help equal node's, decision term/compiler 018)
   { name: 'call/native-forward', file: 'test/call/native-forward.ts', needs: ['cargo'], timeout: 1500, slow: 120 },
-  // task/port-build.ts's skip on a clone of the tree: an edited stdlib file, port and compiler file each make the skip
+  // task/port-build.tree's skip on a clone of the tree: an edited stdlib file, port and compiler file each make the skip
   // run write what a --full run writes, and --check still catches a stale or missing port (term-cli-in-term-0002). Five
   // full builds of 614 modules: 2988 s alone at load 6 to 9 once the printer keeper stopped compiling twice
   // (term-cli-in-term-0252), so the timeout leaves room for a loaded machine. 687 modules on 2026-11-03: one cold build
   // took 23 min at load 13 to 22, about 95 min for the test, so the limit is 9,000 s until the test drops the full
   // rebuilds it can do without (term-self-host-001-0917)
-  { name: 'call/port-build-skip', file: 'test/call/port-build-skip.ts', timeout: 9000, slow: 3600 },
+  { name: 'call/port-build-skip', run: treeSuite('test/call/port-build-skip.tree', 9000), timeout: 9000, slow: 3600 },
   // `term make --env`: every program of a project for one backend (call/code/make-native.ts)
   { name: 'call/make-env node', file: 'test/call/make-env.ts', timeout: 300, env: { MAKE_ENV_ONLY: 'node' } },
   { name: 'call/make-env rust', file: 'test/call/make-env.ts', needs: ['rustc'], timeout: 900, slow: 40, env: { MAKE_ENV_ONLY: 'rust' } },

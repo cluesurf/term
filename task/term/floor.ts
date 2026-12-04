@@ -130,7 +130,6 @@ const OWED: ReadonlyArray<{ path: string; item: string }> = [
   // the 32 rows whose files the person removed on 2026-11-13 (item 1376, tmp/self-host/0934/rm-list.txt) are gone
   // with them: items 1129 to 1131, 1133 to 1135, 0557, 0560, 0567, 0570, 0573, 0575, 0677 and 0685
   // decision 141 section 4: test .ts added after 1132's ruling, each owed by its port to .tree, never admitted
-  { path: 'test/call/port-trace-descriptor.ts', item: 'term-self-host-001-1234' },
   { path: 'test/compile/list-loose-native.ts', item: 'term-self-host-001-0708' },
   { path: 'test/call/boot-graph.ts', item: 'term-self-host-001-0602' },
   { path: 'test/call/build-entry-ask.ts', item: 'term-self-host-001-0602' },

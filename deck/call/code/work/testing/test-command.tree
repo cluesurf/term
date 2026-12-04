@@ -19,6 +19,7 @@
 
 load @term/base/list
   find list
+  find get
   find join
   find contains
 
@@ -46,6 +47,7 @@ load @term/base/file/blocking
   find entry-kind
   find write-path
   find rename-path
+  find resolve-real
 
 load @term/base/file/create
   find make-folder
@@ -119,6 +121,11 @@ load @term/call/test-plan
   find timed-file
   find run-order
   find jobs-of
+  find test-folders
+  find member-paths
+
+load @term/make/manifest-read
+  find manifest-values
 
 load @term/call/draft-mark
   find declares-draft
@@ -212,9 +219,12 @@ load @term/make/compile/reach
 
 # ---- this run's own state ----
 
-# the readers and the session every file of the run is compiled with
+# the readers and the session every file of one project root of the run is compiled with. At a workspace (a deck.tree
+# with `deck ./x` members) each member is a root of its own, with its own readers, graph, session and caches (decision
+# 134), and `base` is the root the run was asked for, which the printed paths are relative to
 form test-context
   link root, like text
+  link base, like text
   link filter, like text
   link merged, like boolean
   # the `--case` phrase, the empty text for none
@@ -234,6 +244,22 @@ form test-context
   link graph, like build-graph
   # what a file is built through one unit at a time: none for a merged run, else the one
   link units, like list, like test-units
+
+# one project root of the run and the test files collected under it
+form root-files
+  link root, like text
+  link files, like list, like text
+
+# one project root of the run with its context, and the files of it a round runs
+form test-member
+  link context, like test-context
+  link files, like list, like text
+
+# one project root prepared for a round: its context, its resolver for that round, and its files
+form round-member
+  link context, like test-context
+  link resolve, like dynamic
+  link files, like list, like text
 
 # ---- what the test runners are handed ----
 
@@ -624,17 +650,27 @@ task seconds-at
 
   back table/get-or-default(rel, -1)
 
-# a round's times kept for its env over what the cache holds now, written whole by a rename. Only a cache: a write that
-# fails is left
+# a round's times of one root's files kept for its env over what the cache holds now, written whole by a rename. The
+# pool times each file by its path relative to `base`, the root the run was asked for, and the cache keeps it relative
+# to `root`, its own project root, so a run inside the member reads the same seconds (decision 134 rule 3). Only a
+# cache: a write that fails is left
 task keep-seconds
   take path, like text
   take env, like text
   take timed, like list, like timed-ms
+  take root, like text
+  take base, like text
+  take files, like list, like text
   like void
   mark private
 
   fork
     mark unsafe
+    save mine, like hash, like text, like text
+      make hash
+    walk files
+      take file, like text
+      mine/set(relative-path(base, file), relative-path(root, file))
     save kept, json-object()
     fork
       mark unsafe
@@ -651,7 +687,10 @@ task keep-seconds
         save own, json-object()
     walk timed
       take one, like timed-ms
-      json-set(own, one/rel, json-number(multiply(to-decimal(one/ms), 0.001)))
+      save own-rel, mine/get-or-default(one/rel, <>)
+      fork test, is-unequal(own-rel, <>)
+        hold
+          json-set(own, own-rel, json-number(multiply(to-decimal(one/ms), 0.001)))
     json-set(kept, env, own)
     make-folder(directory-of(path))
     save part, <{path}.{own-process()/id}.part>
@@ -811,8 +850,9 @@ task test-project
 
 # ---- collecting ----
 
-# Every test file under the project: a package keeps tests beside the code (`code/**`) and/or in its own `test` tree,
-# which `deck.tree` declares as `test ./test`. Both are walked, and only when NEITHER exists is the whole root swept.
+# Every test file under one project root: a package keeps tests beside the code (`code/**`) and in each folder its
+# `deck.tree` declares with `test <dir>`, `test` when it declares none (test-plan.tree `test-folders`). Only when NONE
+# of them exists, and the root has no members, is the whole root swept: a workspace's files are its members' own
 task find-test-files
   take root, like text
   take filter, like text
@@ -821,23 +861,90 @@ task find-test-files
 
   save results, make list
   save walked, false
-  save roots, make list
-  roots/push(join-path(root, <code>))
-  roots/push(join-path(root, <test>))
-  walk roots
-    take folder
+  walk test-folders-of(root)
+    take name, like text
+    save folder, join-path(root, name)
     fork test, exists(folder)
       hold
-        walk walk-folder(folder, filter, is-equal(folder, join-path(root, <test>)))
+        walk walk-folder(folder, filter, is-unequal(name, <code>))
           take found
           results/push(found)
         save walked, true
-  fork test, not(walked)
+  save members, members-of(root)
+  fork test, and(not(walked), is-equal(members/length, 0))
     hold
       walk walk-folder(root, filter, false)
         take found
         results/push(found)
   back results
+
+# the manifest of a project root as text, the empty text when it has none or it cannot be read
+task manifest-text
+  take root, like text
+  like text
+  mark private
+
+  save file, join-path(root, <deck.tree>)
+  save text, <>
+  fork test, exists(file)
+    hold
+      fork
+        mark unsafe
+        save text, read-path(file)
+      halt take
+        take problem
+        save text, <>
+  back text
+
+# the folders a root's tests are walked in, as its manifest declares them (manifest-read.tree `manifest-values`)
+task test-folders-of
+  take root, like text
+  like list, like text
+  mark private
+
+  save declared, manifest-values(manifest-text(root), join-path(root, <deck.tree>), <test>)
+  back test-folders(declared)
+
+# the `deck ./x` members a root's manifest declares, as written (test-plan.tree `member-paths`)
+task members-of
+  take root, like text
+  like list, like text
+  mark private
+
+  back member-paths(manifest-values(manifest-text(root), join-path(root, <deck.tree>), <deck>))
+
+# Every project root of a run: the root it was asked for, then its members and theirs, depth first in the order their
+# manifests write them, each once by its real path (decision 134 rule 4). A member with no deck.tree is not a root
+task workspace-roots
+  take root, like text
+  like list, like text
+  mark private
+
+  save roots, make list
+  save seen, make list
+  roots/push(root)
+  seen/push(resolve-real(root))
+  gather-roots(root, roots, seen)
+  back roots
+
+task gather-roots
+  take root, like text
+  take roots, like list, like text
+  take seen, like list, like text
+  like void
+  mark private
+
+  walk members-of(root)
+    take member, like text
+    save path, resolve-path(root, member)
+    fork test, exists(join-path(path, <deck.tree>))
+      hold
+        save real, resolve-real(path)
+        fork test, not(contains(seen, real))
+          hold
+            seen/push(real)
+            roots/push(path)
+            gather-roots(path, roots, seen)
 
 # whether a listed entry is a folder: its own kind, a link never followed, as node's Dirent reads it
 task is-folder-kind
@@ -1011,56 +1118,89 @@ form test-turns
   mark shared
   link rounds, like number
   link turns, like number
+  # the project roots the run built, each in its own session (decision 134): one turn each a round
+  link members, like number
 
-host last-test-turns, make(test-turns, bind(rounds, 0), bind(turns, 0))
+host last-test-turns, make(test-turns, bind(rounds, 0), bind(turns, 0), bind(members, 0))
 
 task read-last-test-turns
   like test-turns
 
   back last-test-turns
 
-# One round over the files given: every test file compiles and runs, so each `test` block executes and its `want hold`
-# / `want miss` is reported, not merely that the file compiled
-task run-round
+# the env a context's times are kept under: node, or its native backend
+task env-key-of
   take context, like test-context
-  take files, like list, like text
+  like text
+  mark private
+
+  fork test, is-unequal(context/native, <>)
+    hold
+      back context/native
+  back <node>
+
+# One round over the files given, of every project root at once: every test file compiles and runs, so each `test`
+# block executes and its `want hold` / `want miss` is reported, not merely that the file compiled. Each root's files
+# build in its own session, and every file of the round joins one pool, longest first across the roots (decision 134)
+task run-round
+  take members, like list, like test-member
+  take base, like text
+  take jobs, like number
   like round-totals
   mark async
   mark private
 
-  # through units the session's resolver, which reads an edited file again; whole, a fresh one each round
-  save resolve, face-session(context/session)
-  fork test, is-equal(context/units/length, 0)
-    hold
-      save resolve, face-project-resolver(make-project-resolver(context/root))
   save tally, make(round-count, bind(pass, 0), bind(fail, 0), bind(proved, 0), bind(broken, 0), bind(skips, 0), bind(skipped, 0), bind(controls, 0))
-  # the files in run order (test-plan.tree `run-order`), by the time each took the last time it ran on this env
-  save env-key, <node>
-  fork test, is-unequal(context/native, <>)
-    hold
-      save env-key, context/native
-  save seconds-file, seconds-path(context/root)
-  save table, read-seconds(seconds-file, env-key)
-  save timed, make list
-  walk files
-    take file
-    save rel, relative-path(context/root, file)
-    timed/push(make(timed-file, bind(path, file), bind(rel, rel), bind(seconds, seconds-at(table, rel))))
+  # the files in run order (test-plan.tree `run-order`), by the time each took the last time it ran on this env,
+  # kept in its own root's cache by its path from that root
+  save timed, like list, like timed-file
+    make list
+  save prepared, like list, like round-member
+    make list
+  save owner-of, like hash, like text, like number
+    make hash
+  save member-index, 0
+  walk members
+    take member, like test-member
+    save context, member/context
+    # through units the session's resolver, which reads an edited file again; whole, a fresh one each round
+    save resolve, face-session(context/session)
+    fork test, is-equal(context/units/length, 0)
+      hold
+        save resolve, face-project-resolver(make-project-resolver(context/root))
+    prepared/push(make(round-member, bind(context, context), bind(resolve, resolve), bind(files, member/files)))
+    save table, read-seconds(seconds-path(context/root), env-key-of(context))
+    walk member/files
+      take file
+      save own, relative-path(context/root, file)
+      save rel, relative-path(base, file)
+      timed/push(make(timed-file, bind(path, file), bind(rel, rel), bind(seconds, seconds-at(table, own))))
+      owner-of/set(file, member-index)
+    save member-index, add(member-index, 1)
   # built one at a time in that order, and run `jobs` at once, each item printed as its file ends
-  save pool, make-pool(context/jobs)
+  save pool, make-pool(jobs)
   walk run-order(timed)
     take file
-    pool-start(pool, context, tally, resolve, file, relative-path(context/root, file))
+    save idx, owner-of/get-or-default(file, -1)
+    fork test, and(not(is-below(idx, 0)), is-below(idx, prepared/length))
+      hold
+        save chosen-member, get(prepared, idx)
+        pool-start(pool, chosen-member/context, tally, chosen-member/resolve, file, relative-path(base, file))
   pool-drain(pool)
-  # a run `--case` cut down ran only some of each file's tests, so its times are not the files'
-  fork test, is-equal(context/chosen, <>)
-    hold
-      keep-seconds(seconds-file, env-key, pool/timed)
-  close-session(context/session)
-  # the round is over: the next one turns the session again before it marks it turned (decision 097)
-  save context/graph/turned, false
+  save turns, 0
+  walk members
+    take member, like test-member
+    save context, member/context
+    # a run `--case` cut down ran only some of each file's tests, so its times are not the files'
+    fork test, is-equal(context/chosen, <>)
+      hold
+        keep-seconds(seconds-path(context/root), env-key-of(context), pool/timed, context/root, base, member/files)
+    close-session(context/session)
+    # the round is over: the next one turns the session again before it marks it turned (decision 097)
+    save context/graph/turned, false
+    save turns, add(turns, context/session/turns)
   save last-test-turns/rounds, add(last-test-turns/rounds, 1)
-  save last-test-turns/turns, context/session/turns
+  save last-test-turns/turns, turns
   back make(round-totals, bind(pass, tally/pass), bind(fail, tally/fail), bind(proved, tally/proved), bind(broken, tally/broken), bind(skips, tally/skips), bind(skipped, tally/skipped), bind(controls, tally/controls))
 
 # a file's item: a `test` item of the file, its time the turn's
@@ -1121,9 +1261,10 @@ task run-file
 
   save source, read-path(file)
   save no-message, make list
-  # A CONTROL (a file under `test/case/`) is laws stated FALSE on purpose. It passes when the build refuses it, and
-  # only for proof reasons, exactly as many times as its header says (`Expected: N`)
-  fork test, is-control(rel)
+  # A CONTROL (a file under its own root's `test/case/`) is laws stated FALSE on purpose. It passes when the build
+  # refuses it, and only for proof reasons, exactly as many times as its header says (`Expected: N`). `rel` is the
+  # printed path, from the root the run was asked for
+  fork test, is-control(relative-path(context/root, file))
     hold
       fork test, or(is-unequal(context/chosen, <>), is-unequal(context/native, <>))
         hold
@@ -1133,7 +1274,7 @@ task run-file
       fork test, verdict/broken
         hold
           save tally/broken, add(tally/broken, 1)
-          report-problems(problems-of(verdict/others, file, source), context/root)
+          report-problems(problems-of(verdict/others, file, source), context/base)
         miss
           fork test, verdict/held
             hold
@@ -1236,7 +1377,7 @@ task run-file
     hold
       save tally/broken, add(tally/broken, 1)
       # the compile diagnostics or the unproven holds, each a Problem item with its frame
-      report-problems(problems-of(ran/diagnostics, file, ran/text), context/root)
+      report-problems(problems-of(ran/diagnostics, file, ran/text), context/base)
       save facts, make list
       facts/push(failure-fact(ran/failure))
       file-item(<failed>, rel, turn, facts, no-message)
@@ -1362,7 +1503,17 @@ task run-seed-tests
 
   save root, input/root
   save filter, input/filter
-  save files, find-test-files(root, filter)
+  # every project root of the run, the root asked for and its `deck ./x` members, and each one's files (decision 134)
+  save listed, like list, like root-files
+    make list
+  save files, make list
+  walk workspace-roots(root)
+    take one, like text
+    save found, find-test-files(one, filter)
+    listed/push(make(root-files, bind(root, one), bind(files, found)))
+    walk found
+      take file
+      files/push(file)
   save env, input/env
   save native, <>
   fork test, and(is-unequal(env, <>), is-unequal(env, <node>))
@@ -1439,31 +1590,42 @@ task run-seed-tests
       message/push(<No file under code/ or test/ holds a test, a hold or a rule.>)
       close-refused(<No tests to run>, <>, <>, message)
       back
-  # the same role and lean readers `term make` compiles with, so a lean grammar's tests read it lean
-  save reader, make-role-reader(root)
-  save role-of, face-role-reader(reader)
-  save lean-of, face-lean-reader(reader)
   save finder, make-deck-finder()
   save deck-of, face-deck-finder(finder)
   save read-runtime, runtime-reader()
-  # one build graph for the run (decision 094 rule 1): the units every file reaches, the standard library's above all,
-  # are checked once for the run and read from the cache after that, every file built through its `build-request`
-  save graph, make-build-graph(root)
-  save session, graph/session
   save last-test-turns/rounds, 0
   save last-test-turns/turns, 0
   save merged, input/merged
-  save units, make list
-  fork test, not(merged)
-    hold
-      units/push(make(test-units, bind(root, root), bind(cache, project-cache(root)), bind(bundles, join-path(project-cache-dir(root), <test>)), bind(deck-of, deck-of), bind(finder, finder), bind(graph, graph)))
   # how many files run at once: what `--jobs` said, else the cores less one, at most 8 (test-plan.tree `jobs-of`)
   save jobs, jobs-of(jobs-given(input/jobs), count-cores())
-  save context, make(test-context, bind(root, root), bind(filter, filter), bind(merged, merged), bind(chosen, chosen), bind(native, native), bind(update, update), bind(limit, limit-given(input/limit)), bind(jobs, jobs), bind(role-of, role-of), bind(lean-of, lean-of), bind(deck-of, deck-of), bind(read-runtime, read-runtime), bind(session, session), bind(graph, graph), bind(units, units))
-  # the session's first round: everything it was handed, turned once here for every file of it (decision 097)
-  turn-session(session, files)
-  save graph/turned, true
-  save first, run-round(context, files)
+  save limit, limit-given(input/limit)
+  save members, like list, like test-member
+    make list
+  walk listed
+    take one, like root-files
+    # a root with no test file builds nothing, but a watch keeps every root, where a file may yet be added
+    fork test, or(is-above(one/files/length, 0), ride)
+      hold
+        save at, one/root
+        # the same role and lean readers `term make` compiles with at that root, so a lean grammar's tests read it lean
+        save reader, make-role-reader(at)
+        # one build graph for each root of the run (decision 094 rule 1, decision 134): the units every file of it
+        # reaches, the standard library's above all, are checked once for the run and read from that root's cache
+        # after that, every file built through its `build-request`
+        save graph, make-build-graph(at)
+        save units, make list
+        fork test, not(merged)
+          hold
+            units/push(make(test-units, bind(root, at), bind(cache, project-cache(at)), bind(bundles, join-path(project-cache-dir(at), <test>)), bind(deck-of, deck-of), bind(finder, finder), bind(graph, graph)))
+        save context, make(test-context, bind(root, at), bind(base, root), bind(filter, filter), bind(merged, merged), bind(chosen, chosen), bind(native, native), bind(update, update), bind(limit, limit), bind(jobs, jobs), bind(role-of, face-role-reader(reader)), bind(lean-of, face-lean-reader(reader)), bind(deck-of, deck-of), bind(read-runtime, read-runtime), bind(session, graph/session), bind(graph, graph), bind(units, units))
+        members/push(make(test-member, bind(context, context), bind(files, one/files)))
+  save last-test-turns/members, members/length
+  # each session's first round: everything it was handed, turned once here for every file of it (decision 097)
+  walk members
+    take member, like test-member
+    turn-session(member/context/session, member/files)
+    save member/context/graph/turned, true
+  save first, run-round(members, root, jobs)
   fork test, not(ride)
     hold
       # `--case` that matched no test anywhere ran nothing, which is not a pass
@@ -1488,7 +1650,7 @@ task run-seed-tests
       take name, like text
       like void
       mark async
-      watch-round(context)
+      watch-round(members, root, jobs)
   watch-tree-files(root, on-change)
 
 # a round's glyph: failed when it failed
@@ -1514,32 +1676,48 @@ task stop-watching
     take problem
     save dropped, 0
 
-# after an edit: the files again, which of them the edit reaches, and a round over those
+# after an edit: each root's files again, which of them the edit reaches, and one round over those of every root
 task watch-round
-  take context, like test-context
+  take members, like list, like test-member
+  take base, like text
+  take jobs, like number
   like void
   mark async
   mark private
 
-  # each edit lists the files again; nothing else reads the list
-  save files, find-test-files(context/root, context/filter)
-  save reached, files
-  # what moved since the last build, or nothing when the session started over (every file runs again)
-  sift turn-session(context/session, files)
-    case some
-      link moved
-      fork test, and(not(context/merged), is-equal(context/native, <>))
-        hold
-          save graph, walked-edges(context/session/walked)
-          save reached, stale-entries(graph, files, moved)
-    case none
-      save nothing, 0
-  fork test, is-equal(reached/length, 0)
+  save reached-members, like list, like test-member
+    make list
+  save all, 0
+  save count, 0
+  walk members
+    take member, like test-member
+    save context, member/context
+    # each edit lists the files again; nothing else reads the list
+    save files, find-test-files(context/root, context/filter)
+    save reached, files
+    # what moved since the last build, or nothing when the session started over (every file runs again)
+    sift turn-session(context/session, files)
+      case some
+        link moved
+        fork test, and(not(context/merged), is-equal(context/native, <>))
+          hold
+            save graph, walked-edges(context/session/walked)
+            save reached, stale-entries(graph, files, moved)
+      case none
+        save nothing, 0
+    # turned once for the round (decision 097): its files' requests neither walk nor turn
+    save context/graph/turned, true
+    save all, add(all, files/length)
+    save count, add(count, reached/length)
+    reached-members/push(make(test-member, bind(context, context), bind(files, reached)))
+  fork test, is-equal(count, 0)
     hold
+      # no file runs: no round, and each graph is left unturned for the next edit, as one root's watch left it
+      walk members
+        take member, like test-member
+        save member/context/graph/turned, false
       back
-  # turned once for the round (decision 097): its files' requests neither walk nor turn
-  save context/graph/turned, true
-  save totals, run-round(context, reached)
-  save item, make-typed-item(make(item-input, bind(glyph, round-glyph(totals)), bind(verb, <test>), bind(subject, round-subject(reached/length, files/length)), bind(fields, no-item-fields())))
+  save totals, run-round(reached-members, base, jobs)
+  save item, make-typed-item(make(item-input, bind(glyph, round-glyph(totals)), bind(verb, <test>), bind(subject, round-subject(count, all)), bind(fields, no-item-fields())))
   save item/tallies, totals-counts(totals)
   report-typed(item)

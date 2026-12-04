@@ -32,18 +32,18 @@ export const transportFor = (input: {
     port.transportFor(input.host, input.offline ?? false) as object,
   )
 
-// the fetch config is the port's (term-self-host-001-1402), its scope routes a hash made from the caller's object
+// the fetch config is the port's (term-self-host-001-1402), its scope routes a hash made from the caller's object;
+// oci-route-of answers a maybe (decision 176 rule 2, item term-self-host-001-1556), unboxed to the original's undefined
 export const ociRouteOf = (input: {
   name: string
   config: unknown
 }): OciRoute | undefined => {
   try {
-    return port.ociRouteOf(
+    const found = port.ociRouteOf(
       input.name,
       portFetchConfig(input.config as FetchConfig) as never,
-    ) as
-      | OciRoute
-      | undefined
+    ) as { form: 'some'; value: OciRoute } | { form: 'none' }
+    return found.form === 'some' ? found.value : undefined
   } catch (error) {
     throw ociErrorOf(error)
   }

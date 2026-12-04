@@ -1,27 +1,40 @@
-# THE ONE NODE-ONLY PIECE OF THE COMPILE STORE: the TypeScript `CompileCache` (compile/cache.ts) that node's compile driver
-# takes, built over a store, and the store's entry as that class's `CacheStore` hands it back (undefined for a miss).
-# compile-store.tree's `project-cache` hands it the store and every kind's version. The
-# native driver builds compile/cache-store.tree's Term state itself (item 1415), so nothing here is ever native: the
+# THE ONE NODE-ONLY PIECE OF THE COMPILE STORE: the host `CompileCache` view over compile/cache-store.tree's Term state
+# that node's callers take, built over a store, and the store's entry as that shape's `CacheStore` hands it back
+# (undefined for a miss). compile-store.tree's `project-cache` hands it the store and every kind's version. The native
+# driver builds compile/cache-store.tree's Term state itself (item 1415), so nothing here is ever native: the
 # construction sits apart from compile-store, out of the native closure, as decision 167 point 5 did for the printer
 # (decision 169 point 6 of term/self-host/change/001-finish-self-host, item term-self-host-001-1390).
+#
+# Built directly over @term/make/compile/cache-store without docking compile/cache.ts (decision 153 rule 2, item
+# term-self-host-001-1624): `new-compile-cache`, `clean-cache-view` and the process-wide `shared-text-hashes` memo all
+# run through the port.
 
 load @term/base/maybe
   find maybe
 
 load @term/make/compile/cache-store
   find compile-cache
+  find text-hashes
+  find entry-store
+  find cache-epoch
+  find make-text-hashes
+  find make-compile-cache
+  find store-cache-io
+  find version-for
+  find milled-unit
+  find scanned
+  find output
+  find output-replace
+  find clean-writes
 
-dock load
-  load <@term/make/code/compile/cache>, name compile-cache-module
+# the process's one memo of each module text's hash, shared by every cache and the separate driver
+host shared-hashes, make-text-hashes()
 
-bind construct-compile-cache
-  take module, like dynamic
-  take store, like dynamic
-  take version, like dynamic
-  take cap, like dynamic
-  like dynamic
-  case node
-    text <new (($module).CompileCache)($store, $version, ($cap) ?? undefined)>
+# the shared text-hash memo, so the separate driver and every compile cache reuse one table
+task shared-text-hashes
+  like text-hashes
+
+  back shared-hashes
 
 # an entry as compile/cache.ts `CacheStore` hands it back: its text, or undefined for none. Term's maybe crosses to
 # TypeScript as `{ form, value }`, as compile/cache.ts builds it
@@ -37,15 +50,128 @@ task host-entry
 
   back host-entry-of(found)
 
-# a `CompileCache` over `store`, `version` a task of the kind, `cap` the milled modules held in memory (null or none for
-# the class's own default)
+# whether a host store was handed in (not null and not undefined)
+bind store-present
+  take store, like dynamic
+  like boolean
+  case node
+    text <($store !== undefined && $store !== null)>
+
+# read one entry off a host CacheStore (`store.load(kind, key)`), boxed as a Term maybe
+bind store-load-entry
+  take store, like dynamic
+  take kind, like text
+  take key, like text
+  like maybe, like text
+  case node
+    text <(() =\> \{ const stored = $store?.load($kind, $key); return stored === undefined ? \{ form: "none" \} : \{ form: "some", value: stored \} \})()>
+
+# write one entry into a host CacheStore (`store.save(kind, key, value)`)
+bind store-save-entry
+  take store, like dynamic
+  take kind, like text
+  take key, like text
+  take value, like text
+  like boolean
+  case node
+    text <($store?.save($kind, $key, $value), true)>
+
+# normalize the `version` argument (string, function, or absent) into a task of kind -> version text
+bind version-fn-of
+  take version, like dynamic
+  take fallback, like text
+  like task
+    take kind, like text
+    like text
+  case node
+    text <(typeof $version === "function" ? $version : typeof $version === "string" ? () =\> $version : () =\> $fallback)>
+
+# normalize `cap` (number, or null/undefined for the default 8192)
+bind mill-cap-of
+  take cap, like dynamic
+  like number
+  case node
+    text <(typeof $cap === "number" ? $cap : 8192)>
+
+# the `CompileCache`-shaped host object backed by compile/cache-store.tree's state: same getters and methods, with
+# `unit` dispatching through `this.output` and `unitStored` through `this.unit` so views like the pool's probe work
+bind wrap-compile-cache
+  take state, like compile-cache
+  take version, like dynamic
+  take mill, like dynamic
+  take scan, like dynamic
+  take out, like dynamic
+  take replace, like dynamic
+  like dynamic
+  case node
+    text <(\{ state: $state, get hits() \{ return $state.hits \}, get misses() \{ return $state.misses \}, get diskHits() \{ return $state.diskHits \}, versionOf(kind) \{ return $version(kind) \}, milledUnit(file, text, build) \{ return $mill(file, text, build) \}, scanned(file, text, build) \{ return $scan(file, text, build) \}, unit(key, build) \{ return this.output(key, build, "unit") \}, unitStored(key) \{ const absent = \{\}; try \{ return this.unit(key, () =\> \{ throw absent \}) \} catch (raised) \{ if (raised === absent) return undefined; throw raised \} \}, unitReplace(key, value) \{ $replace(key, value) \}, output(key, build, kind = "output") \{ return $out(key, build, kind) \} \})>
+
+# a `CompileCache` over `store`, `version` a task of the kind (or a text), `cap` the milled modules held in memory
+# (null or none for the default 8192)
 task new-compile-cache
   take store, like dynamic
   take version, like dynamic
   take cap, like dynamic
   like dynamic
 
-  back construct-compile-cache(compile-cache-module, store, version, cap)
+  save read
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+      back store-load-entry(store, kind, key)
+  save write
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+      back store-save-entry(store, kind, key, value)
+  save entries
+    make entry-store
+      bind present, store-present(store)
+      bind read, read
+      bind write, write
+  save state, make-compile-cache(store-cache-io(version-fn-of(version, cache-epoch()), entries), mill-cap-of(cap), 32, shared-hashes)
+  save version-of
+    task
+      take kind, like text
+      like text
+      back version-for(state, kind)
+  save mill-of
+    task
+      take file, like text
+      take text, like text
+      take build
+        like task
+          like unknown
+      like unknown
+      back milled-unit(state, file, text, build)
+  save scan-of
+    task
+      take file, like text
+      take text, like text
+      take build
+        like task
+          like unknown
+      like unknown
+      back scanned(state, file, text, build)
+  save output-of
+    task
+      take key, like text
+      take build
+        like task
+          like unknown
+      take kind, like text
+      like unknown
+      back output(state, key, build, kind)
+  save replace-of
+    task
+      take key, like text
+      take value, like unknown
+      like boolean
+      back output-replace(state, key, value, <unit>)
+  back wrap-compile-cache(state, version-of, mill-of, scan-of, output-of, replace-of)
 
 # ---- a `CompileCache` as compile/compile.ts hands it to the entry ----
 
@@ -86,3 +212,44 @@ task compile-cache-clean
       like boolean
       back compile-cache-writes(cache, file)
   back clean
+
+# ---- the clean view (decision 098 rule 6) ----
+
+# build a view over `cache` whose `milledUnit` and `scanned` guard writes with `guarded(file, run)` and expose `isClean`
+bind wrap-clean-view
+  take cache, like dynamic
+  take clean, like dynamic
+  take guarded, like dynamic
+  like dynamic
+  case node
+    text <(() =\> \{ const view = Object.create($cache); view.isClean = $clean; view.milledUnit = (file, text, build) =\> $guarded(file, () =\> $cache.milledUnit(file, text, build)); view.scanned = (file, text, build) =\> $guarded(file, () =\> $cache.scanned(file, text, build)); return view \})()>
+
+# THE STORE AS A DOCUMENT REQUEST SEES IT (decision 098 rule 6): the same cache, whose mill and scan entries of a file
+# that is not clean (the editor holds text the disk does not) are kept in memory and never written. Reads pass through
+task clean-cache-view
+  take cache, like dynamic
+  take clean, like dynamic
+  like dynamic
+
+  save state, compile-cache-state(cache)
+  save check
+    task
+      take file, like text
+      like boolean
+      back clean-call(clean, file)
+  save guarded
+    task
+      take file, like text
+      take run
+        like task
+          like unknown
+      like unknown
+      back clean-writes(state, check, file, run)
+  back wrap-clean-view(cache, clean, guarded)
+
+bind clean-call
+  take fn, like dynamic
+  take file, like text
+  like boolean
+  case node
+    text <Boolean($fn($file))>

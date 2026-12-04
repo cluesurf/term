@@ -17,15 +17,24 @@ const p = port as unknown as Record<
   (...args: unknown[]) => unknown
 >
 
+type Maybe<T> = { form: 'some'; value: T } | { form: 'none' }
+
+function boxed<T>(value: T | undefined): Maybe<T> {
+  return value === undefined ? { form: 'none' } : { form: 'some', value }
+}
+
+function unboxed<T>(found: Maybe<T>): T | undefined {
+  return found.form === 'some' ? found.value : undefined
+}
+
 export const RELEASE_ARTIFACT_TYPE = p.releaseArtifactType!() as string
 export const RELEASE_CONFIG_MEDIA_TYPE =
   p.releaseConfigMediaType!() as string
 export const RELEASE_LAYER_MEDIA_TYPE =
   p.releaseLayerMediaType!() as string
-export const RELEASE_PLATFORMS = p.releasePlatforms!() as Record<
-  string,
-  { os: string; architecture: string }
->
+export const RELEASE_PLATFORMS = Object.fromEntries(
+  p.releasePlatforms!() as Map<string, { os: string; architecture: string }>,
+) as Record<string, { os: string; architecture: string }>
 
 export type ReleaseConfig = {
   v: 1
@@ -53,7 +62,7 @@ export const releaseRoute = (input: {
   package: string
   env?: NodeJS.ProcessEnv
 }): OciRoute =>
-  lift(() => p.releaseRoute!(input.package, input.env) as OciRoute)
+  lift(() => p.releaseRoute!(input.package, boxed(input.env)) as OciRoute)
 
 export const releaseStatement = (input: {
   package: string
@@ -69,7 +78,7 @@ export const releaseStatement = (input: {
   ) as string
 
 export const currentPlatform = (): string | undefined =>
-  p.currentPlatform!() as string | undefined
+  unboxed(p.currentPlatform!() as Maybe<string>)
 
 export const verifyReleaseConfig = (input: {
   config: ReleaseConfig
@@ -108,8 +117,8 @@ export const publishRelease = (input: {
         input.version,
         input.payloads,
         input.keypair,
-        input.annotations,
-        input.log,
+        boxed(input.annotations),
+        boxed(input.log),
       ) as Promise<Published>,
   )
 
@@ -118,13 +127,14 @@ export const readReleaseIndex = (input: {
   repository: string
   version: string
 }): Promise<Listed> =>
-  liftAsync(
-    () =>
-      p.readReleaseIndex!(
+  liftAsync(async () =>
+    unboxed(
+      (await p.readReleaseIndex!(
         portTransport(input.transport),
         input.repository,
         input.version,
-      ) as Promise<Listed>,
+      )) as Maybe<NonNullable<Listed>>,
+    ),
   )
 
 export const readRelease = (input: {

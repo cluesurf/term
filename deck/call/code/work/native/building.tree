@@ -16,18 +16,64 @@
 # it.
 #
 # Port of deck/call/code/native-build.ts (cli-in-term-0034): `buildNative`, `buildThroughRust` and `runBuilt`, each
-# answering the original's shapes.
+# answering the original's shapes. Surfaced onto @term/base (item term-self-host-001-1399).
 
 load @term/base/list
   find list
+  find get
   find join
 
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find trim
+  find contains, name text-holds
+  find split
+  find substring
+  find index-of
+  find char-count
+  find char-code-at
+  find starts-with
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
 load @term/base/environment
   find variable
   find has-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/machine
+  find read-runtime
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find write-path
+  find resolve-real
+  find list, name list-dir
+  find path-entry
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/process/current
+  find read, name read-process
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
 
 load @term/make/compile/main-entry
   find entry-of
@@ -41,10 +87,8 @@ load @term/make/compile/kotlin-program
 load @term/call/work/build/project-search
   find running-stdlib-base
 
-load ../cask/host-value
-  find nothing
-  find is-truthy
-  find value-or
+load @term/call/work/output/printer
+  find raised-message
 
 load ../cask/toolchain
   find swift-flags
@@ -58,7 +102,6 @@ load ../bundle/bundling
   find notes-said
 
 load ./native-value
-  find failure-text
   find is-error-line
   find lines-of
   find unit-slice
@@ -69,13 +112,25 @@ load ./native-value
   find host-triple-of
   find is-dynamic-std
   find library-of
+  find field-text
+  find field-boolean
 
-dock load
-  load <node:fs>, name node-fs
-  load <node:os>, name node-os
-  load <node:path>, name node-path
-  load <node:child_process>, name node-child
-  load <global:process>, name host-process
+# run a built program synchronously with inherited stdio, passing its exit code through (1 when unavailable)
+bind run-attached-sync
+  take command, like text
+  take args, like list, like text
+  like number
+  case node
+    text <<((cmd, argv) => { const r = process.getBuiltinModule("node:child_process").spawnSync(cmd, argv, { stdio: "inherit" }); return r.status ?? 1 })($command, $args)>>
+  case browser
+    text <1>
+  case rust
+    text <<std::process::Command::new(&($command)).args(&*($args).borrow()).status().ok().and_then(|s| s.code()).map(|c| c as i64).unwrap_or(1)>>
+  case swift
+    load <Foundation>
+    text <<{ () -> Int in let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/env"); p.arguments = [$command] + ($args).data; do { try p.run(); p.waitUntilExit(); return Int(p.terminationStatus) } catch { return 1 } }()>>
+  case kotlin
+    text <<kotlin.run { try { val cmdList = java.util.ArrayList<String>(); cmdList.add($command); cmdList.addAll($args); ProcessBuilder(cmdList).inheritIO().start().waitFor().toLong() } catch (_: Throwable) { 1L } }>>
 
 # a build: the command that runs it and the file it made, or why there is none
 form built
@@ -90,19 +145,21 @@ form built
     like text
     need false
 
-form spawn-text
-  link encoding, like text
+# typed inputs for build-native-typed and build-through-rust-typed
+form native-build-ask
+  link source, like text
+  link target, like text
+  link folder, like text
+  link name, like text
+  link entry, like text, fall <>
 
-form spawn-inherit
-  link stdio, like text
-
-form tool-options
-  link stdio, like text
-  link cwd, like dynamic
-  link env, like dynamic
-
-form build-folder
-  link recursive, like boolean
+form rust-build-ask
+  link source, like text
+  link target, like text
+  link folder, like text
+  link name, like text
+  link build, like boolean
+  link entry, like text, fall <>
 
 task built-ok
   take command, like list, like text
@@ -118,6 +175,26 @@ task refused-build
   mark private
 
   back make(built, bind(ok, false), bind(reason, reason))
+
+task write-text
+  take file, like text
+  take body, like text
+  like void
+  mark private
+
+  fork test, not(write-path(file, body))
+    hold
+      halt <could not write {file}>
+
+# the node executable that runs a built node or wasm bundle: process.execPath under node, `node` under native targets
+task node-executable
+  like text
+  mark private
+
+  fork test, starts-with(read-runtime(), <node >)
+    hold
+      back read-process()/executable
+  back <node>
 
 # the toolchain each target needs
 task tools-of
@@ -146,16 +223,21 @@ task have
 
   save args, make list
   args/push(tool)
-  save ran, node-child/spawn-sync(<which>, args, make(spawn-text, bind(encoding, <utf8>)))
-  back is-equal(ran/status, 0)
+  fork
+    mark unsafe
+    save ran, run-wait(<which>, args)
+    back is-equal(ran/code, 0)
+  halt take
+    take problem
+    back false
+  back false
 
 # a toolchain's errors, not the warnings in front of them
 task errors-of
-  take problem, like dynamic
+  take text, like text
   like text
   mark private
 
-  save text, failure-text(problem)
   save errors, make list
   walk lines-of(text)
     take line, like text
@@ -168,32 +250,43 @@ task errors-of
       save said, join(errors, <\n>)
   back unit-slice(said, 4000)
 
-# run a tool, its output kept: nothing when it succeeded, else its errors
+# run a tool, its output kept: empty text when it succeeded, else its errors
 task run-tool
   take command, like text
   take args, like list, like text
-  take cwd, like dynamic
-  like dynamic
+  take cwd, like text
+  like text
   mark private
 
-  save failed, nothing()
   fork
     mark unsafe
-    node-child/exec-file-sync(command, args, make(tool-options, bind(stdio, <pipe>), bind(cwd, cwd), bind(env, nothing())))
+    save ran, run-wait(command, args, <>, cwd)
+    fork test, is-equal(ran/code, 0)
+      hold
+        back <>
+    save err, bytes-to-text(ran/error)
+    fork test, is-unequal(err, <>)
+      hold
+        back errors-of(err)
+    save out, bytes-to-text(ran/output)
+    fork test, is-unequal(out, <>)
+      hold
+        back errors-of(out)
+    back <{command} exited with status {ran/code}>
   halt take
     take problem
-    save failed, errors-of(problem)
-  back failed
+    back errors-of(raised-message(problem))
+  back <>
 
 # the entry `--main` names, as main-entry.tree asks for it
 task named-entry
-  take entry, like dynamic
+  take entry, like text
   like maybe, like text
   mark private
 
-  fork test, is-truthy(entry)
+  fork test, is-unequal(entry, <>)
     hold
-      back make(some, <{entry}>)
+      back make(some, entry)
   back make none
 
 # the stdlib's Cargo.toml, or the empty text when there is none
@@ -206,10 +299,10 @@ task cargo-toml-text
       link stdlib
       fork test, is-unequal(stdlib, <>)
         hold
-          save toml, node-path/join(stdlib, <code/native/rust/Cargo.toml>)
-          fork test, node-fs/exists-sync(toml)
+          save toml, path-join(stdlib, <code/native/rust/Cargo.toml>)
+          fork test, path-exists(toml)
             hold
-              back <{node-fs/read-file-sync(toml, <utf8>)}>
+              back read-file(toml)
     case none
       back <>
   back <>
@@ -260,31 +353,44 @@ task pin-cargo-project
       link stdlib
       fork test, is-unequal(stdlib, <>)
         hold
-          save lock, node-path/join(stdlib, <code/native/rust/Cargo.lock>)
-          fork test, node-fs/exists-sync(lock)
+          save lock, path-join(stdlib, <code/native/rust/Cargo.lock>)
+          fork test, path-exists(lock)
             hold
-              node-fs/copy-file-sync(lock, node-path/join(project, <Cargo.lock>))
+              copy-path(lock, path-join(project, <Cargo.lock>))
     case none
       save skipped, 0
   save channel, variable-or(<TERM_RUST_TOOLCHAIN>, <>)
   fork test, not(is-equal(channel, <>))
     hold
-      node-fs/write-file-sync(node-path/join(project, <rust-toolchain.toml>), <[toolchain]\nchannel = "{channel}"\n>)
-  save real, node-fs/realpath-sync(project)
-  save home, node-os/homedir()
-  save cargo-home, variable-or(<CARGO_HOME>, node-path/join(home, <.cargo>))
+      write-text(path-join(project, <rust-toolchain.toml>), <[toolchain]\nchannel = "{channel}"\n>)
+  save real, resolve-real(project)
+  save home, known-directory(<home>)
+  save cargo-home, variable-or(<CARGO_HOME>, path-join(home, <.cargo>))
   save epoch, variable-or(<SOURCE_DATE_EPOCH>, <315532800>)
-  save config, node-path/join(project, <.cargo>)
-  node-fs/mkdir-sync(config, make(build-folder, bind(recursive, true)))
-  node-fs/write-file-sync(node-path/join(config, <config.toml>), <[build]\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build']\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = '{epoch}', force = false \}\n>)
+  save config, path-join(project, <.cargo>)
+  make-folder(config)
+  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build']\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = '{epoch}', force = false \}\n>)
 
 # build `source` (the emitted program, prelude and all, no main) for `target` into `folder`, as `name`
 task build-native
   take input, like dynamic
   like built
 
-  save target, <{input/target}>
-  save source, <{input/source}>
+  save asked
+    make native-build-ask
+      bind source, field-text(input, <source>, <>)
+      bind target, field-text(input, <target>, <>)
+      bind folder, field-text(input, <folder>, <>)
+      bind name, field-text(input, <name>, <>)
+      bind entry, field-text(input, <entry>, <>)
+  back build-native-typed(asked)
+
+task build-native-typed
+  take input, like native-build-ask
+  like built
+
+  save target, input/target
+  save source, input/source
   save missing, make list
   walk tools-of(target)
     take one, like text
@@ -303,22 +409,22 @@ task build-native
   save entry, <>
   sift entry-of(target, source, named-entry(input/entry))
     case none
-      fork test, is-truthy(input/entry)
+      fork test, is-unequal(input/entry, <>)
         hold
           back refused-build(<the program has no task `{input/entry}` taking nothing, which --main names>)
       back refused-build(<the program has no `run`, `boot` or `main` task taking nothing to start it. Name one with --main>)
     case some
       save entry, value
 
-  save folder, <{input/folder}>
-  node-fs/mkdir-sync(folder, make(build-folder, bind(recursive, true)))
-  save stem, node-path/join(folder, input/name)
+  save folder, input/folder
+  make-folder(folder)
+  save stem, path-join(folder, input/name)
 
   fork test, is-equal(target, <node>)
     hold
       save file, <{stem}.ts>
       save main, native-main(<node>, source, entry, true)
-      node-fs/write-file-sync(file, <{source}\n{main}\n>)
+      write-text(file, <{source}\n{main}\n>)
       save artifact, <{stem}.mjs>
       save points, make list
       points/push(file)
@@ -342,7 +448,7 @@ task build-native
               save errors, bundled/notes
           back refused-build(unit-slice(notes-said(errors), 4000))
       save command, make list
-      command/push(<{host-process/exec-path}>)
+      command/push(node-executable())
       command/push(artifact)
       back built-ok(command, artifact)
 
@@ -360,30 +466,30 @@ task build-native
               save names, crate-names(crates)
               back refused-build(<cargo is not installed, and the program names {names}>)
           save project, <{stem}-cargo>
-          save binary, binary-of(<{input/name}>)
-          save source-dir, node-path/join(project, <src>)
-          node-fs/mkdir-sync(source-dir, make(build-folder, bind(recursive, true)))
+          save binary, binary-of(input/name)
+          save source-dir, path-join(project, <src>)
+          make-folder(source-dir)
           save listed, join(crates, <\n>)
           # panic = "unwind", as every Term rust build (item 1979): the job runtime carries a raise out of a job's
           # work by unwinding (runtime/job.rs), and under "abort" the first raise inside a job ended the program
-          node-fs/write-file-sync(node-path/join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\n>)
-          node-fs/write-file-sync(node-path/join(project, <src>, <main.rs>), full)
+          write-text(path-join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\n>)
+          write-text(path-join(source-dir, <main.rs>), full)
           pin-cargo-project(project)
           save cargo-args, make list
           cargo-args/push(<build>)
           cargo-args/push(<--release>)
           cargo-args/push(<--quiet>)
           save failed, run-tool(<cargo>, cargo-args, project)
-          fork test, is-truthy(failed)
+          fork test, is-unequal(failed, <>)
             hold
-              back refused-build(<{failed}>)
-          save artifact, node-path/join(project, <target>, <release>, binary)
+              back refused-build(failed)
+          save artifact, path-join(path-join(path-join(project, <target>), <release>), binary)
           save command, make list
           command/push(artifact)
           back built-ok(command, artifact)
 
       save file, <{stem}.rs>
-      node-fs/write-file-sync(file, full)
+      write-text(file, full)
       save args, make list
       args/push(<--edition>)
       args/push(<2021>)
@@ -393,10 +499,10 @@ task build-native
       args/push(<-o>)
       args/push(stem)
       args/push(file)
-      save failed, run-tool(<rustc>, args, nothing())
-      fork test, is-truthy(failed)
+      save failed, run-tool(<rustc>, args, <>)
+      fork test, is-unequal(failed, <>)
         hold
-          back refused-build(<{failed}>)
+          back refused-build(failed)
       save command, make list
       command/push(stem)
       back built-ok(command, stem)
@@ -405,7 +511,7 @@ task build-native
     hold
       save file, <{stem}.swift>
       save main, native-main(<swift>, source, entry, true)
-      node-fs/write-file-sync(file, <import Foundation\n{source}\n{main}\n>)
+      write-text(file, <import Foundation\n{source}\n{main}\n>)
       # a program importing swift-nio or Hummingbird is a SwiftPM package (item 1218): the flags give swiftc their
       # modules, which is enough to typecheck, not their libraries, and the link failed
       fork test, or(text-holds(source, <import NIO>), text-holds(source, <import Hummingbird>))
@@ -419,56 +525,56 @@ task build-native
       args/push(<-o>)
       args/push(stem)
       args/push(file)
-      save failed, run-tool(<swiftc>, args, nothing())
-      fork test, is-truthy(failed)
+      save failed, run-tool(<swiftc>, args, <>)
+      fork test, is-unequal(failed, <>)
         hold
-          back refused-build(<{failed}>)
+          back refused-build(failed)
       save command, make list
       command/push(stem)
       back built-ok(command, stem)
 
   save file, <{stem}.kt>
   save main, native-main(<kotlin>, source, entry, true)
-  node-fs/write-file-sync(file, hoist-kotlin-imports(<{source}\n{main}\n>))
+  write-text(file, hoist-kotlin-imports(<{source}\n{main}\n>))
   save artifact, <{stem}.jar>
   save classpath, kotlin-classpath()
   # a program importing ktor or kotlinx has them resolved when the cache is cold (item 1218): the classpath is the
   # script's last line
-  fork test, and(not(is-truthy(classpath)), or(text-holds(source, <import io.ktor>), text-holds(source, <import kotlinx.>)))
+  fork test, and(is-equal(classpath, <>), or(text-holds(source, <import io.ktor>), text-holds(source, <import kotlinx.>)))
     hold
       save resolved, last-line(stack-flags(<kotlin.sh>))
-      fork test, is-truthy(resolved)
+      fork test, is-unequal(resolved, <>)
         hold
           save classpath, resolved
   save args, make list
   args/push(file)
-  fork test, is-truthy(classpath)
+  fork test, is-unequal(classpath, <>)
     hold
       args/push(<-classpath>)
-      args/push(<{classpath}>)
+      args/push(classpath)
   args/push(<-include-runtime>)
   args/push(<-nowarn>)
   args/push(<-d>)
   args/push(artifact)
-  save failed, run-tool(<kotlinc>, args, nothing())
-  fork test, is-truthy(failed)
+  save failed, run-tool(<kotlinc>, args, <>)
+  fork test, is-unequal(failed, <>)
     hold
-      back refused-build(<{failed}>)
+      back refused-build(failed)
 
   # The jar's manifest grants native access too (JDK 24 and newer read `Enable-Native-Access` from the main jar), so a
   # jar handed out and run with a plain `java -jar` prints no restricted-method warning either. An older JDK ignores it
   save manifest, <{stem}-manifest.txt>
-  node-fs/write-file-sync(manifest, <Enable-Native-Access: ALL-UNNAMED\n>)
+  write-text(manifest, <Enable-Native-Access: ALL-UNNAMED\n>)
   save jar-args, make list
   jar-args/push(<--update>)
   jar-args/push(<--file>)
   jar-args/push(artifact)
   jar-args/push(<--manifest>)
   jar-args/push(manifest)
-  save updated, run-tool(<jar>, jar-args, nothing())
-  fork test, is-truthy(updated)
+  save updated, run-tool(<jar>, jar-args, <>)
+  fork test, is-unequal(updated, <>)
     hold
-      back refused-build(<{updated}>)
+      back refused-build(updated)
 
   # with the runtime's jars beside it the main class is named, since `-jar` reads no classpath but the jar's own.
   # Native access is granted because the process runner spawns through java.lang.foreign (JDK 22 and newer), and
@@ -476,11 +582,11 @@ task build-native
   save command, make list
   command/push(<java>)
   command/push(<--enable-native-access=ALL-UNNAMED>)
-  fork test, is-truthy(classpath)
+  fork test, is-unequal(classpath, <>)
     hold
       command/push(<-cp>)
       command/push(<{artifact}:{classpath}>)
-      command/push(kotlin-main-class(<{input/name}>))
+      command/push(kotlin-main-class(input/name))
     miss
       command/push(<-jar>)
       command/push(artifact)
@@ -489,28 +595,16 @@ task build-native
 # the classpath the Kotlin backend's runtime needs (coroutines, ktor), where native/toolchain/kotlin.sh `deps` keeps
 # it: the same cache the Swift flags are read from. Absent, a program that reaches neither still builds
 task kotlin-classpath
-  like dynamic
+  like text
   mark private
 
-  save cache, variable-or(<TERM_NATIVE_CACHE>, node-path/join(variable-or(<TMPDIR>, node-os/tmpdir()), <term-native>))
-  save file, node-path/join(cache, <kotlin>, <classpath.txt>)
-  fork test, not(node-fs/exists-sync(file))
+  save cache, variable-or(<TERM_NATIVE_CACHE>, path-join(variable-or(<TMPDIR>, known-directory(<temporary>)), <term-native>))
+  save file, path-join(path-join(cache, <kotlin>), <classpath.txt>)
+  fork test, not(path-exists(file))
     hold
-      back nothing()
-  save text, node-fs/read-file-sync(file, <utf8>)
-  save trimmed, text/trim()
-  fork test, is-truthy(trimmed)
-    hold
-      back trimmed
-  back nothing()
-
-# whether `value` holds `part` anywhere
-bind text-holds
-  take value, like text
-  take part, like text
-  like boolean
-  case node
-    text <$value.includes($part)>
+      back <>
+  save text, read-file(file)
+  back trim(text)
 
 # The program as a SwiftPM package (item term-self-host-001-1218): its manifest is the stdlib's own
 # (code/native/swift/Package.swift, the one native/toolchain/swift.sh builds), its target made the executable, so the
@@ -537,19 +631,19 @@ task swift-package-build
   fork test, is-equal(stdlib, <>)
     hold
       back refused-build(<the program imports swift-nio or Hummingbird, and there is no stdlib package to build it with>)
-  save manifest, node-path/join(stdlib, <code/native/swift/Package.swift>)
-  fork test, not(node-fs/exists-sync(manifest))
+  save manifest, path-join(stdlib, <code/native/swift/Package.swift>)
+  fork test, not(path-exists(manifest))
     hold
       back refused-build(<the program imports swift-nio or Hummingbird, and {manifest} is not there>)
   save project, <{stem}-swiftpm>
   save product, <term-{name-hash(project)}>
-  save sources, node-path/join(project, <Sources>, product)
-  node-fs/mkdir-sync(sources, make(build-folder, bind(recursive, true)))
-  node-fs/write-file-sync(node-path/join(sources, <main.swift>), program)
-  node-fs/write-file-sync(node-path/join(project, <Package.swift>), program-manifest(<{node-fs/read-file-sync(manifest, <utf8>)}>, product))
-  save cache, variable-or(<TERM_NATIVE_CACHE>, node-path/join(variable-or(<TMPDIR>, node-os/tmpdir()), <term-native>))
-  node-fs/mkdir-sync(cache, make(build-folder, bind(recursive, true)))
-  save scratch, node-path/join(<{node-fs/realpath-sync(cache)}>, <swift>, <programs>)
+  save sources, path-join(path-join(project, <Sources>), product)
+  make-folder(sources)
+  write-text(path-join(sources, <main.swift>), program)
+  write-text(path-join(project, <Package.swift>), program-manifest(read-file(manifest), product))
+  save cache, variable-or(<TERM_NATIVE_CACHE>, path-join(variable-or(<TMPDIR>, known-directory(<temporary>)), <term-native>))
+  make-folder(cache)
+  save scratch, path-join(path-join(resolve-real(cache), <swift>), <programs>)
   save args, make list
   args/push(<build>)
   args/push(<--package-path>)
@@ -560,36 +654,131 @@ task swift-package-build
   args/push(<release>)
   args/push(<--product>)
   args/push(product)
-  save failed, run-tool(<swift>, args, nothing())
-  fork test, is-truthy(failed)
+  save failed, run-tool(<swift>, args, <>)
+  fork test, is-unequal(failed, <>)
     hold
-      back refused-build(<{failed}>)
-  node-fs/copy-file-sync(node-path/join(scratch, <release>, product), stem)
+      back refused-build(failed)
+  copy-path(path-join(path-join(scratch, <release>), product), stem)
   save command, make list
   command/push(stem)
   back built-ok(command, stem)
 
-# the first 12 hex digits of a text's SHA-1
-bind name-hash
+# the first 12 hex digits of a text's SHA-256 digest
+task name-hash
   take value, like text
   like text
-  case node
-    text <process.getBuiltinModule("node:crypto").createHash("sha1").update($value).digest("hex").slice(0, 12)>
+  mark private
+
+  back substring(digest-sha256-text(value), 0, 12)
+
+task is-manifest-space
+  take code, like number
+  like boolean
+  mark private
+
+  back or(or(is-equal(code, 32), is-equal(code, 9)), or(is-equal(code, 10), is-equal(code, 13)))
+
+# skip whitespace starting at `at` in `source`
+task skip-manifest-space
+  take source, like text
+  take at, like number
+  like number
+  mark private
+
+  save count, char-count(source)
+  save pos, at
+  walk test
+    hook test, and(is-below(pos, count), is-manifest-space(char-code-at(source, pos)))
+    hook hold
+      save pos, add(pos, 1)
+  back pos
+
+# replace first occurrence of `<head>\s*<tail>` with `replacement`
+task replace-spaced-pair
+  take source, like text
+  take head, like text
+  take tail, like text
+  take replacement, like text
+  like text
+  mark private
+
+  save head-len, char-count(head)
+  save tail-len, char-count(tail)
+  save count, char-count(source)
+  save search-from, 0
+  walk test
+    hook test, is-below(search-from, count)
+    hook hold
+      save found, index-of(source, head, search-from)
+      fork test, is-below(found, 0)
+        hold
+          back source
+      save after-head, skip-manifest-space(source, add(found, head-len))
+      fork test, starts-with(substring(source, after-head), tail)
+        hold
+          save before, substring(source, 0, found)
+          save rest, substring(source, add(after-head, tail-len))
+          back <{before}{replacement}{rest}>
+      save search-from, add(found, 1)
+  back source
+
+# replace first occurrence of `<head>\s*<mid>\s*<tail>` with `replacement`
+task replace-spaced-triple
+  take source, like text
+  take head, like text
+  take mid, like text
+  take tail, like text
+  take replacement, like text
+  like text
+  mark private
+
+  save head-len, char-count(head)
+  save mid-len, char-count(mid)
+  save tail-len, char-count(tail)
+  save count, char-count(source)
+  save search-from, 0
+  walk test
+    hook test, is-below(search-from, count)
+    hook hold
+      save found, index-of(source, head, search-from)
+      fork test, is-below(found, 0)
+        hold
+          back source
+      save after-head, skip-manifest-space(source, add(found, head-len))
+      fork test, starts-with(substring(source, after-head), mid)
+        hold
+          save after-mid, skip-manifest-space(source, add(after-head, mid-len))
+          fork test, starts-with(substring(source, after-mid), tail)
+            hold
+              save before, substring(source, 0, found)
+              save rest, substring(source, add(after-mid, tail-len))
+              back <{before}{replacement}{rest}>
+      save search-from, add(found, 1)
+  back source
 
 # the stdlib's swift manifest with its package and target named `product` and the target an executable
-bind program-manifest
+task program-manifest
   take manifest, like text
   take product, like text
   like text
-  case node
-    text <$manifest.replace(/name:\s*"TermSwiftRuntime"/, 'name: "' + $product + '"').replace(/\.target\(\s*name:\s*"TermSwiftRuntime"/, '.executableTarget(name: "' + $product + '"').replace(/path:\s*"Sources\/TermSwiftRuntime"/, 'path: "Sources/' + $product + '"')>
+  mark private
+
+  save step1, replace-spaced-pair(manifest, <name:>, <"TermSwiftRuntime">, <name: "{product}">)
+  save step2, replace-spaced-triple(step1, <.target(>, <name:>, <"TermSwiftRuntime">, <.executableTarget(name: "{product}">)
+  back replace-spaced-pair(step2, <path:>, <"Sources/TermSwiftRuntime">, <path: "Sources/{product}">)
 
 # the last line of a text that holds anything, the empty text for none
-bind last-line
+task last-line
   take value, like text
   like text
-  case node
-    text <($value.trim().split(String.fromCharCode(10)).pop() ?? "").trim()>
+  mark private
+
+  save trimmed, trim(value)
+  fork test, is-equal(trimmed, <>)
+    hold
+      back <>
+  save parts, split(trimmed, <\n>)
+  back trim(get(parts, subtract(parts/length, 1)))
 
 # the class kotlinc puts a file's top-level `main` in: `term-test.kt` is `Term_testKt`
 task kotlin-main-class
@@ -607,9 +796,14 @@ task rust-host
   save args, make list
   args/push(<--version>)
   args/push(<--verbose>)
-  save ran, node-child/spawn-sync(<rustc>, args, make(spawn-text, bind(encoding, <utf8>)))
-  save said, value-or(ran/stdout, <>)
-  back host-triple-of(<{said}>)
+  fork
+    mark unsafe
+    save ran, run-wait(<rustc>, args)
+    back host-triple-of(bytes-to-text(ran/output))
+  halt take
+    take problem
+    back <>
+  back <>
 
 task sysroot
   like text
@@ -618,9 +812,30 @@ task sysroot
   save args, make list
   args/push(<--print>)
   args/push(<sysroot>)
-  save ran, node-child/spawn-sync(<rustc>, args, make(spawn-text, bind(encoding, <utf8>)))
-  save said, value-or(ran/stdout, <>)
-  back said/trim()
+  fork
+    mark unsafe
+    save ran, run-wait(<rustc>, args)
+    back trim(bytes-to-text(ran/output))
+  halt take
+    take problem
+    back <>
+  back <>
+
+task list-directory-names
+  take dir, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork
+    mark unsafe
+    walk list-dir(dir)
+      take entry, like path-entry
+      out/push(entry/name)
+  halt take
+    take problem
+    save ignored, 0
+  back out
 
 # the IR (`llvm`) or the module (`wasm`) of the program's Rust source, written to `folder`, built and runnable when the
 # tools are there
@@ -628,12 +843,26 @@ task build-through-rust
   take input, like dynamic
   like built
 
+  save asked
+    make rust-build-ask
+      bind source, field-text(input, <source>, <>)
+      bind target, field-text(input, <target>, <>)
+      bind folder, field-text(input, <folder>, <>)
+      bind name, field-text(input, <name>, <>)
+      bind build, field-boolean(input, <build>)
+      bind entry, field-text(input, <entry>, <>)
+  back build-through-rust-typed(asked)
+
+task build-through-rust-typed
+  take input, like rust-build-ask
+  like built
+
   fork test, not(have(<rustc>))
     hold
       back refused-build(<rustc is not installed, which both llvm and wasm are built through>)
 
-  save target, <{input/target}>
-  save given, <{input/source}>
+  save target, input/target
+  save given, input/source
   save entry, <>
   sift entry-of(<rust>, given, named-entry(input/entry))
     case none
@@ -650,17 +879,17 @@ task build-through-rust
       save names, crate-names(crates)
       back refused-build(<the program names {names}, and a {target} build takes no crates>)
 
-  save folder, <{input/folder}>
-  node-fs/mkdir-sync(folder, make(build-folder, bind(recursive, true)))
-  save name, <{input/name}>
-  save stem, node-path/join(folder, name)
+  save folder, input/folder
+  make-folder(folder)
+  save name, input/name
+  save stem, path-join(folder, name)
   save rust-file, <{stem}.rs>
-  node-fs/write-file-sync(rust-file, source)
+  write-text(rust-file, source)
 
   fork test, is-equal(target, <wasm>)
     hold
-      save libdir, node-path/join(sysroot(), <lib>, <rustlib>, <wasm32-wasip1>, <lib>)
-      fork test, not(node-fs/exists-sync(libdir))
+      save libdir, path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), <wasm32-wasip1>), <lib>)
+      fork test, not(path-exists(libdir))
         hold
           back refused-build(<the wasm32-wasip1 target is not installed: rustup target add wasm32-wasip1>)
       save module, <{stem}.wasm>
@@ -675,15 +904,15 @@ task build-through-rust
       args/push(<-o>)
       args/push(module)
       args/push(rust-file)
-      save failed, run-tool(<rustc>, args, nothing())
-      fork test, is-truthy(failed)
+      save failed, run-tool(<rustc>, args, <>)
+      fork test, is-unequal(failed, <>)
         hold
-          back refused-build(<{failed}>)
+          back refused-build(failed)
       # node runs it under its own WASI, the program's stdout and exit code its own
       save runner, <{stem}.mjs>
-      node-fs/write-file-sync(runner, <import \{ readFileSync \} from 'node:fs'\nimport \{ WASI \} from 'node:wasi'\nconst wasi = new WASI(\{ version: 'preview1', args: [], env: \{\}, returnOnExit: true \})\nconst \{ instance \} = await WebAssembly.instantiate(readFileSync(new URL('./{name}.wasm', import.meta.url)), wasi.getImportObject())\nprocess.exitCode = wasi.start(instance)\n>)
+      write-text(runner, <import \{ readFileSync \} from 'node:fs'\nimport \{ WASI \} from 'node:wasi'\nconst wasi = new WASI(\{ version: 'preview1', args: [], env: \{\}, returnOnExit: true \})\nconst \{ instance \} = await WebAssembly.instantiate(readFileSync(new URL('./{name}.wasm', import.meta.url)), wasi.getImportObject())\nprocess.exitCode = wasi.start(instance)\n>)
       save command, make list
-      command/push(<{host-process/exec-path}>)
+      command/push(node-executable())
       command/push(<--no-warnings>)
       command/push(runner)
       back built-ok(command, module)
@@ -700,18 +929,18 @@ task build-through-rust
   ir-args/push(<-o>)
   ir-args/push(ir)
   ir-args/push(rust-file)
-  save emitted, run-tool(<rustc>, ir-args, nothing())
-  fork test, is-truthy(emitted)
+  save emitted, run-tool(<rustc>, ir-args, <>)
+  fork test, is-unequal(emitted, <>)
     hold
-      back refused-build(<{emitted}>)
-  fork test, not(is-truthy(input/build))
+      back refused-build(emitted)
+  fork test, not(input/build)
     hold
       save none-to-run, make list
       back built-ok(none-to-run, ir)
 
   save triple, rust-host()
-  save llc, node-path/join(sysroot(), <lib>, <rustlib>, triple, <bin>, <llc>)
-  fork test, not(node-fs/exists-sync(llc))
+  save llc, path-join(path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), triple), <bin>), <llc>)
+  fork test, not(path-exists(llc))
     hold
       back refused-build(<llc is not installed: it comes with rustup's llvm-tools, whose LLVM is rustc's own: rustup component add llvm-tools>)
   save object, <{stem}.o>
@@ -721,19 +950,16 @@ task build-through-rust
   llc-args/push(<-o>)
   llc-args/push(object)
   llc-args/push(ir)
-  save compiled, run-tool(llc, llc-args, nothing())
-  fork test, is-truthy(compiled)
+  save compiled, run-tool(llc, llc-args, <>)
+  fork test, is-unequal(compiled, <>)
     hold
-      back refused-build(<{compiled}>)
+      back refused-build(compiled)
 
   # linked against rustc's own std, the dynamic one, found again at run time through the rpath
-  save libdir, node-path/join(sysroot(), <lib>, <rustlib>, triple, <lib>)
-  save ls-args, make list
-  ls-args/push(libdir)
-  save listed, node-child/spawn-sync(<ls>, ls-args, make(spawn-text, bind(encoding, <utf8>)))
+  save libdir, path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), triple), <lib>)
   save std, <>
   save found, false
-  walk lines-of(<{listed/stdout}>)
+  walk list-directory-names(libdir)
     take one, like text
     fork test, and(not(found), is-dynamic-std(one))
       hold
@@ -749,18 +975,28 @@ task build-through-rust
   cc-args/push(<-L{libdir}>)
   cc-args/push(<-l{library-of(std)}>)
   cc-args/push(<-Wl,-rpath,{libdir}>)
-  save linked, run-tool(<cc>, cc-args, nothing())
-  fork test, is-truthy(linked)
+  save linked, run-tool(<cc>, cc-args, <>)
+  fork test, is-unequal(linked, <>)
     hold
-      back refused-build(<{linked}>)
+      back refused-build(linked)
   save command, make list
   command/push(stem)
   back built-ok(command, stem)
 
 # run a built program, its output and its exit code passed through
 task run-built
-  take command, like dynamic
+  take command, like list, like text
   like number
 
-  save ran, node-child/spawn-sync(command/0, command/slice(1), make(spawn-inherit, bind(stdio, <inherit>)))
-  back value-or(ran/status, 1)
+  fork test, is-equal(command/length, 0)
+    hold
+      back 1
+  save exe, get(command, 0)
+  save rest, make list
+  save at, 1
+  walk test
+    hook test, is-below(at, command/length)
+    hook hold
+      rest/push(get(command, at))
+      save at, add(at, 1)
+  back run-attached-sync(exe, rest)

@@ -1,0 +1,1242 @@
+# THE SEPARATE BUILD'S TERM ENTRY FOR `deck/call`: runs compile/separate-units.tree directly over the compiler's Term
+# ports (compile/loading.tree, compile/program-entry.tree, compile/program-driver.tree, compile/cache-store.tree,
+# compile/rolling-plain.tree, check/checker-switches.tree, check/hold-state.tree) without docking compile/separate.ts,
+# compile/load.ts, compile/cache.ts or compile/compile.ts (decision 153 rule 2 and rule 3, decision 077, item
+# term-self-host-001-1624).
+#
+# Exposes four tasks for the build, roll and worker lanes:
+#   - `collect-project-modules`: the import walk over compile/loading.tree + the cache's scan shape
+#   - `proved-heads`: the units a rule-stating unit reaches (decision 093)
+#   - `flush-held-entries`: writes dirty-held unit entries back to the store once their files are clean (decision 098)
+#   - `compile-separate-entry`: one entry compiled separately through compile/separate-units.tree, including held dirty
+#     entries, TERM_CACHE_VERIFY (`hits`, `hits:\<rate\>`, `twice`, `ledger`, `trace`), and the carried-shape trace hooks
+
+load @term/base/list
+  find list
+  find push
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/make/parser/diagnostic
+  find diagnostic
+
+load @term/make/parser/token
+  find token-source
+
+load @term/make/parser/tree
+  find parse-result
+
+load @term/make/parser/words
+  find head-word
+
+load @term/make/compile/node
+  find statement
+  find expression
+  find twin
+
+load @term/make/compile/separate-units
+  find compile-separate
+  find portable
+  find portable-tasks
+  find portable-write
+  find portable-read
+  find separate-given
+  find separate-state
+  find separate-collected
+  find separate-scope
+  find separate-milled
+  find separate-compiled
+  find separate-answer
+  find unit-file
+  find unit-stubs
+  find unit-build
+  find unit-answer
+  find unit-job
+  find unit-roll
+  find job-stored
+  find job-named-key
+
+load @term/make/compile/unit-graph
+  find deck-root
+
+load @term/make/compile/explain
+  find unit-inputs
+
+load @term/make/compile/build-ledger
+  find ledger-read
+
+load @term/make/compile/loading
+  find source, name module-source
+  find load-how
+  find import-scan
+  find walked-module
+  find module-scope
+  find collected
+  find collect-modules
+  find scan-parsed
+  find scope-list
+
+load @term/make/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @term/make/compile/program-entry
+  find milled-module
+  find mill-ask
+  find scan-stored-shape
+  find scan-read-shape
+
+load @term/make/compile/program-driver
+  find program-input
+  find driver-given
+  find driver-state
+  find driver-answer
+  find run-program
+
+load @term/make/compile/program-run
+  find roll-wanted
+
+load @term/make/compile/program-gate
+  find gate-bound
+
+load @term/make/compile/rolling
+  find roll-deck
+  find roll-kind
+
+load @term/make/compile/rolling-plain
+  find plain-roll
+
+load @term/make/compile/cache-store
+  find compile-cache
+  find without-writes
+
+load @term/make/ir/cover
+  find cover-target
+
+load @term/make/ir/selection
+  find task-choice
+
+load @term/make/check/checker-switches
+  find checker-switches
+  find switches-from-env
+  find switch-key
+
+load @term/make/check/eliminate
+  find fresh-refine-state
+
+load @term/make/check/hold-state
+  find fresh-hold-state
+  find proven-rules
+
+load @term/make/check/products
+  find fresh-work-budget
+  find fresh-product-profile
+
+load @term/make/check/judging
+  find new-state, name fresh-judge-state
+
+load @term/make/check/disambiguate
+  find fresh-overload-bound
+  find keep-overload-bound
+
+load ../cache/node-compile-cache
+  find clean-cache-view
+  find compile-cache-state
+  find compile-cache-clean
+  find shared-text-hashes
+
+# ---- process-wide driver state, carried-shape trace, ledger and dirty-held store ----
+
+task make-driver-state
+  like driver-state
+  mark private
+
+  back
+    make driver-state
+      bind refine, fresh-refine-state()
+      bind hashes, shared-text-hashes()
+      bind holds, fresh-hold-state()
+      bind work, fresh-work-budget()
+      bind profile, fresh-product-profile()
+      bind judge, fresh-judge-state()
+
+host separate-driver, make-driver-state()
+host separate-bound, fresh-overload-bound()
+
+# install the global carried-shape trace recorder and frame stack once per process (decision 103 item 3), sharing
+# `globalThis.termCarriedState` so any module copy in the same process records into the same active trace
+bind install-trace-globals
+  take seed, like number
+  like boolean
+  case node
+    text <(() =\> \{ const g = globalThis as any; const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const note = (l: string) =\> \{ st.now?.add(l); for (const f of st.frames) f.seen.add(l) \}; g.termCarriedTrace = (s: any, k: string) =\> \{ note(loc(s, k === "body" ? "body" : "shape")); return true \}; g.termCarriedFrames = \{ open: () =\> \{ const id = st.next++; st.frames.push(\{ id, seen: new Set() \}); return id \}, close: (id: number) =\> \{ const at = st.frames.findIndex((f: any) =\> f.id === id); if (at \< 0) return []; const seen = st.frames[at].seen; st.frames.splice(at); return [...seen].sort() \}, replay: (ls: string[]) =\> \{ for (const l of ls) note(l); return true \} \}; return true \})()>
+
+host trace-ready, install-trace-globals(0)
+
+# read TERM_TRACE_SINK once at module load, never inside a unit build (so the ledger never sees it as a unit input)
+bind read-trace-sink
+  take seed, like number
+  like text
+  case node
+    text <(globalThis.process?.env?.TERM_TRACE_SINK ?? "")>
+
+host trace-sink-path, read-trace-sink(0)
+
+# ---- small node host helpers ----
+
+bind js-undefined
+  take seed, like number
+  like dynamic
+  case node
+    text <undefined>
+
+bind js-is-present
+  take value, like dynamic
+  like boolean
+  case node
+    text <($value !== undefined && $value !== null)>
+
+bind js-field
+  take obj, like dynamic
+  take key, like text
+  like dynamic
+  case node
+    text <($obj?.[$key])>
+
+bind js-flag
+  take obj, like dynamic
+  take key, like text
+  like boolean
+  case node
+    text <($obj?.[$key] === true)>
+
+bind js-text-or
+  take value, like dynamic
+  take fallback, like text
+  like text
+  case node
+    text <(typeof $value === "string" ? $value : $fallback)>
+
+bind js-call-1
+  take fn, like dynamic
+  take a, like dynamic
+  like dynamic
+  case node
+    text <$fn($a)>
+
+bind js-call-2
+  take fn, like dynamic
+  take a, like dynamic
+  take b, like dynamic
+  like dynamic
+  case node
+    text <$fn($a, $b)>
+
+bind js-call-3
+  take fn, like dynamic
+  take a, like dynamic
+  take b, like dynamic
+  take c, like dynamic
+  like dynamic
+  case node
+    text <$fn($a, $b, $c)>
+
+bind js-set-of
+  take items, like list, like text
+  like dynamic
+  case node
+    text <new Set($items)>
+
+bind js-same-node
+  take left, like expression
+  take right, like expression
+  like boolean
+  case node
+    text <($left === $right)>
+
+bind js-is-foreign
+  take stmt, like statement
+  like boolean
+  case node
+    text <($stmt.form === "let" && ($stmt as any).foreign !== undefined)>
+
+bind js-has-stub-export
+  take stmt, like statement
+  like boolean
+  case node
+    text <(($stmt as any).stubExport !== undefined)>
+
+bind js-separator
+  take seed, like number
+  like text
+  case node
+    text <(globalThis.process?.platform === "win32" ? String.fromCharCode(92) : "/")>
+
+bind js-null-gap
+  take seed, like number
+  like text
+  case node
+    text <String.fromCharCode(0)>
+
+# ---- import walk over compile/loading.tree ----
+
+task as-module-source
+  take value, like dynamic
+  like module-source
+  mark private
+
+  back value
+
+task as-token-source
+  take value, like dynamic
+  like token-source
+  mark private
+
+  back value
+
+task as-token-sources
+  take value, like dynamic
+  like list, like token-source
+  mark private
+
+  back value
+
+task as-walked-map
+  take value, like dynamic
+  like hash, like text, like walked-module
+  mark private
+
+  back value
+
+task as-parse-result
+  take value, like dynamic
+  like parse-result
+  mark private
+
+  back value
+
+bind js-as-any
+  take value, like dynamic
+  like dynamic
+  case node
+    text <($value as any)>
+
+task as-module-scope-map
+  take value, like dynamic
+  like hash, like text, like module-scope
+  mark private
+
+  back value
+
+task as-separate-collected
+  take value, like dynamic
+  like separate-collected
+  mark private
+
+  back value
+
+task as-separate-milled
+  take value, like dynamic
+  like separate-milled
+  mark private
+
+  back value
+
+task as-unit-answer-map
+  take value, like dynamic
+  like hash, like text, like unit-answer
+  mark private
+
+  back value
+
+# box a host resolver `(path, from, how) => Source | undefined` as compile/loading.tree's task
+bind wrap-resolve-load
+  take resolve, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like maybe, like load-how
+    like maybe, like module-source
+  case node
+    text <((path: any, from: any, how: any) =\> \{ const found = $resolve(path, from, how.form === "some" ? how.value : undefined); return found ? \{ form: "some", value: found \} : \{ form: "none" \} \})>
+
+# THE IMPORT WALK FOR `deck/call`, through compile/loading.tree (replacing compile/load.ts `collectModules`).
+# `scan-of` is `(source, compute) => storedScan` or undefined when no cache is present; `walked` is a WalkMemo or undefined
+task collect-project-modules
+  take entry, like dynamic
+  take resolve, like dynamic
+  take parsed, like dynamic
+  take scan-of, like dynamic
+  take walked, like dynamic
+  like collected
+
+  save has-scan, js-is-present(scan-of)
+  save scan
+    task
+      take unit, like module-source
+      like import-scan
+      fork test, has-scan
+        hold
+          save compute
+            task
+              like dynamic
+              back scan-stored-shape(scan-parsed(as-parse-result(js-call-1(parsed, unit))))
+          back scan-read-shape(js-call-2(scan-of, unit, compute))
+      back scan-parsed(as-parse-result(js-call-1(parsed, unit)))
+  save has-walked, js-is-present(walked)
+  save walk-map, make hash
+  fork test, has-walked
+    hold
+      save walk-map, as-walked-map(walked)
+  back collect-modules(as-module-source(entry), wrap-resolve-load(resolve), scan, walk-map, has-walked)
+
+# ---- proved-heads (decision 093) ----
+
+bind walked-text-of
+  take walked, like dynamic
+  take file, like text
+  like dynamic
+  case node
+    text <($walked?.get($file)?.text)>
+
+# whether a module's text states a top-level `rule` (same fast-path as separate-units.tree `states-rule`)
+task file-states-rule
+  take parsed, like dynamic
+  take file, like text
+  take text, like text
+  like boolean
+  mark private
+
+  fork test, or(contains(text, <mark ext>), or(contains(text, <mark simp>), contains(text, <mark twin>)))
+    hold
+      back true
+  fork test, not(contains(text, <rule>))
+    hold
+      back false
+  save unit
+    make token-source
+      bind file, file
+      bind text, text
+  save result, as-parse-result(js-call-1(parsed, unit))
+  fork test, not(result/ok)
+    hold
+      back false
+  sift result/tree
+    case root
+      link nodes
+      walk nodes
+        take one
+        sift one
+          case group
+            sift head-word(one)
+              case some
+                link word
+                fork test, is-equal(word, <rule>)
+                  hold
+                    back true
+              case none
+                save nothing, 0
+          miss
+            turn next
+  back false
+
+# THE UNITS A RULE REACHES (decision 093): the head of every unit that a unit stating a top-level `rule` reaches
+# through `edges`. Returned as a hash of head file -> true
+task proved-heads
+  take cut, like list, like list, like text
+  take edges, like hash, like text, like list, like text
+  take walked, like dynamic
+  take parsed, like dynamic
+  like hash, like text, like boolean
+
+  save unit-of, make hash
+  save at, 0
+  walk cut
+    take group
+    walk group
+      take file
+      save unit-of/{file}, at
+    save at, add(at, 1)
+  save reached, make hash
+  save queue, make list
+  save idx, 0
+  walk cut
+    take group
+    save states, false
+    walk group
+      take file
+      save text-val, walked-text-of(walked, file)
+      fork test, js-is-present(text-val)
+        hold
+          fork test, file-states-rule(parsed, file, js-text-or(text-val, <>))
+            hold
+              save states, true
+              halt
+    fork test, states
+      hold
+        push(queue, idx)
+    save idx, add(idx, 1)
+  save seen-start, make hash
+  save head-at, 0
+  walk test
+    hook test, is-below(head-at, queue/length)
+    hook hold
+      save cur, get(queue, head-at)
+      save head-at, add(head-at, 1)
+      fork test, seen-start/has(cur)
+        hold
+          turn next
+      save seen-start/{cur}, true
+      walk get(cut, cur)
+        take file
+        fork test, edges/has(file)
+          hold
+            walk edges/get(file)
+              take edge
+              fork test, unit-of/has(edge)
+                hold
+                  save dep, unit-of/get(edge)
+                  fork test, and(is-unequal(dep, cur), not(reached/has(dep)))
+                    hold
+                      save reached/{dep}, true
+                      push(queue, dep)
+  save heads, make hash
+  walk reached/keys()
+    take dep-idx
+    save dep-group, get(cut, dep-idx)
+    save heads/{get(dep-group, 0)}, true
+  back heads
+
+# ---- held dirty entries (decision 098 rule 6) ----
+
+# process-shared WeakMap<cache.state, Map<place, { files, key, value }>> on globalThis
+bind held-map-for
+  take cache, like dynamic
+  like dynamic
+  case node
+    text <(() =\> \{ const g = globalThis as any; const all = (g.termSeparateHeldEntries ??= new WeakMap()); let m = all.get($cache.state); if (!m) \{ m = new Map(); all.set($cache.state, m) \} return m \})()>
+
+# flush every held entry whose files are all clean again back to the store
+bind flush-held-impl
+  take cache, like dynamic
+  take clean, like dynamic
+  like void
+  case node
+    text <(() =\> \{ if ($cache === undefined || $cache === null) return; const g = globalThis as any; const all = g.termSeparateHeldEntries; const held = all?.get($cache.state); if (!held) return; const nul = String.fromCharCode(0); for (const [place, entry] of held) \{ if (entry.files.every($clean)) \{ held.delete(place); if (place.startsWith("trace" + nul)) $cache.unitReplace(entry.key, entry.value); else $cache.unit(entry.key, () =\> entry.value) \} \} \})()>
+
+# The held entries whose files are all clean again go to the store (compile/separate.ts `flushHeld`, decision 098 rule 6)
+task flush-held-entries
+  take cache, like dynamic
+  take is-clean, like dynamic
+  like void
+
+  flush-held-impl(cache, is-clean)
+
+# ---- stored unit entry JSON with $bigint tag ----
+
+bind unit-store-json
+  take answer, like unit-answer
+  like text
+  case node
+    text <(() =\> \{ const a: any = $answer; const kept = (k: string, v: any) =\> v && v.form === "some" ? \{ [k]: v.value \} : \{\}; let val: any; if (a.refused.form === "some") \{ val = \{ diagnostics: a.refused.value \} \} else \{ const b = a.build.value; val = \{ files: b.files.map((f: any) =\> [f.file, f.emit]), stubs: b.stubs.map((s: any) =\> [s.file, s.statements]), interfaceHash: b.interfaceHash, ...kept("defs", b.defs), ...kept("docks", b.docks), ...kept("roll", b.roll), warnings: b.warnings, ...kept("openClaims", b.openClaims), ...kept("obligations", b.obligations) \} \} try \{ return JSON.stringify(val) \} catch \{ return JSON.stringify(val, (_k, v) =\> typeof v === "bigint" ? \{ ["$" + "bigint"]: v.toString() \} : v) \} \})()>
+
+bind unit-restore-json
+  take text, like text
+  like maybe, like unit-answer
+  case node
+    text <((() =\> \{ const none = \{ form: "none" \}; const some = (v: any) =\> (\{ form: "some", value: v \}); const given = (v: any) =\> v ? some(v) : none; try \{ const v: any = $text.includes("$" + "bigint") ? JSON.parse($text, (_k, x) =\> x !== null && typeof x === "object" && !Array.isArray(x) && typeof x["$" + "bigint"] === "string" && Object.keys(x).length === 1 ? BigInt(x["$" + "bigint"]) : x) : JSON.parse($text); if (Array.isArray(v.diagnostics)) return some(\{ refused: some(v.diagnostics), build: none \}); if (!Array.isArray(v.files) || !Array.isArray(v.stubs) || typeof v.interfaceHash !== "string" || typeof v.roll !== "object") return none; const files = v.files.map(([file, emit]: any) =\> (\{ file, emit \})); const stubs = v.stubs.map(([file, statements]: any) =\> (\{ file, statements \})); const defs = v.defs != null ? some(v.defs) : none; const docks = v.docks != null ? some(v.docks) : none; return some(\{ refused: none, build: some(\{ files, stubs, interfaceHash: v.interfaceHash, defs, docks, roll: given(v.roll), warnings: v.warnings, openClaims: given(v.openClaims), obligations: given(v.obligations) \}) \}) \} catch \{ return none \} \})() as any)>
+
+# ---- TERM_CACHE_VERIFY (`hits`, `hits:\<rate\>`, `twice`, `ledger`, `trace`) and ledger recorder ----
+
+bind parse-cache-verify
+  take text, like text
+  like dynamic
+  case node
+    text <(() =\> \{ const g = globalThis as any; const modes = (g.termVerifyModes ??= new Map()); const known = modes.get($text); if (known !== undefined) return known; let rate = 0, twice = false, ledger = false, trace = false; for (const mode of $text.split(",").map((one: string) =\> one.trim()).filter(Boolean)) \{ if (mode === "twice") twice = true; else if (mode === "ledger") ledger = true; else if (mode === "trace") trace = true; else if (mode === "hits") rate = 1; else if (mode.startsWith("hits:")) \{ rate = Number(mode.slice(5)); if (!(rate \>= 0 && rate \<= 1)) throw new Error("TERM_CACHE_VERIFY: " + mode + " wants a share from 0 to 1") \} else throw new Error("TERM_CACHE_VERIFY: " + mode + " is not a verify mode (ledger, hits, hits:\<rate\>, twice, trace)") \} const hit = (key: string) =\> \{ if (rate \>= 1) return true; if (rate \<= 0) return false; let h = 0x811c9dc5; for (let i = 0; i \< key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 0x01000193) \>\>\> 0; return h / 4294967296 \< rate \}; const verify = \{ hit, twice, ledger, trace \}; modes.set($text, verify); return verify \})()>
+
+# install the process-wide ledger hooks on node:fs and process.env once, sharing globalThis.termLedgerState
+bind install-ledger-hooks
+  take seed, like number
+  like dynamic
+  case node
+    text <(() =\> \{ const g = globalThis as any; const ls = (g.termLedgerState ??= \{ open: undefined, paused: 0, installed: false \}); if (ls.installed) return ls; ls.installed = true; const host = g.process; const fs = host?.getBuiltinModule?.("node:fs"); const mod = host?.getBuiltinModule?.("node:module"); if (!host || !fs) return ls; const note = (reader: string, target: any, bytes?: any) =\> \{ const open = ls.open; if (!open || ls.paused \> 0 || typeof target !== "string") return; const matches = reader === "open" ? false : reader !== "read" ? true : bytes === undefined ? false : open.texts.get(target) === (typeof bytes === "string" ? bytes : String(bytes)); open.reads.push(\{ reader, target, matches \}) \}; const readers: [string, string][] = [["readFileSync", "read"], ["existsSync", "exists"], ["statSync", "stat"], ["lstatSync", "stat"], ["readdirSync", "list"], ["openSync", "open"]]; let depth = 0; for (const [name, reader] of readers) \{ const real = fs[name]; fs[name] = function (this: any, ...args: any[]) \{ if (depth \> 0) return real.apply(this, args); depth++; let answer: any; try \{ answer = real.apply(this, args) \} finally \{ depth-- \} if (ls.open !== undefined) note(reader, args[0], reader === "read" ? answer : undefined); return answer \} \} mod?.syncBuiltinESMExports?.(); host.env = new Proxy(host.env, \{ get(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.get(target, key) \}, set(target, key, value) \{ return Reflect.set(target, key, value) \}, has(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.has(target, key) \} \}); return ls \})()>
+
+bind ledger-open-call
+  take texts, like dynamic
+  like boolean
+  case node
+    text <(() =\> \{ const g = globalThis as any; const ls = (g.termLedgerState ??= \{ open: undefined, paused: 0, installed: false \}); ls.open = \{ reads: [], texts: $texts \}; return true \})()>
+
+bind ledger-close-call
+  take seed, like number
+  like list, like ledger-read
+  case node
+    text <(() =\> \{ const g = globalThis as any; const ls = g.termLedgerState; const reads = ls?.open?.reads ?? []; if (ls) ls.open = undefined; return reads \})()>
+
+bind ledger-pause-around
+  take run, like dynamic
+  like dynamic
+  case node
+    text <(() =\> \{ const g = globalThis as any; const ls = g.termLedgerState; if (ls) ls.paused++; try \{ return $run() \} finally \{ if (ls) ls.paused-- \} \})()>
+
+bind ledger-new-texts
+  take seed, like number
+  like dynamic
+  case node
+    text <new Map()>
+
+bind ledger-fill-texts
+  take texts, like dynamic
+  take sources, like dynamic
+  like void
+  case node
+    text <(() =\> \{ for (const unit of $sources) $texts.set(unit.file, unit.text) \})()>
+
+# run a unit compile with carried-shape tracing, TERM_TRACE_SINK, termLedgerPlant, and TERM_CACHE_VERIFY=trace
+bind run-unit-traced
+  take verify, like dynamic
+  take program, like list, like statement
+  take files, like list, like text
+  take runner, like dynamic
+  take sink, like text
+  like separate-compiled
+  case node
+    text <(() =\> \{ const g = globalThis as any; if ($verify.ledger) g.termLedgerPlant?.($files); const pristine = $verify.trace ? structuredClone($program) : undefined; const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const carriedOf = (prog: any[]) =\> \{ const out: string[] = []; for (const one of prog) \{ if (one?.form !== "function" || one.stub !== true) continue; if (one.stubShape !== undefined) out.push(loc(one, "shape")); if ((one.stubBody?.length ?? 0) \> 0) out.push(loc(one, "body")) \} return out.sort() \}; const strippedOf = (prog: any[], keep: Set\<string\>) =\> prog.map((one: any) =\> \{ if (one?.form !== "function" || one.stub !== true) return one; const copy = \{ ...one \}; if (copy.stubShape !== undefined && !keep.has(loc(one, "shape"))) delete copy.stubShape; if ((copy.stubBody?.length ?? 0) \> 0 && !keep.has(loc(one, "body"))) delete copy.stubBody; return copy \}); const bytesOf = (a: any) =\> JSON.stringify([a.ok, a.diagnostics, a.modules, a.warnings, a.roll, a.openClaims, a.obligations], (_k, v) =\> typeof v === "bigint" ? String(v) + "n" : v instanceof Map ? [...v] : v instanceof Set ? [...v] : v); const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const carried = carriedOf($program); const outer = st.now; st.now = new Set(); let r: any; let traced: Set\<string\>; try \{ r = $runner($program) \} finally \{ traced = st.now; st.now = outer \} const traceList = [...traced].sort(); const entry = \{ files: $files, carried, traced: traceList \}; g.termTraceSink?.(entry); if ($sink !== "") \{ const fs = g.process?.getBuiltinModule?.("node:fs"); fs?.appendFileSync($sink, JSON.stringify(entry) + String.fromCharCode(10)) \} if (pristine !== undefined) \{ const untraced = carried.filter((l: string) =\> !traced.has(l)); if (untraced.length \> 0) \{ const answer = bytesOf(r); const quiet = (given: any[]) =\> \{ const held = st.now; st.now = undefined; try \{ return bytesOf($runner(structuredClone(given))) \} finally \{ st.now = held \} \}; const stripped = quiet(strippedOf(pristine, traced)); if (stripped !== answer) \{ const moved = untraced.find((l: string) =\> quiet(strippedOf(pristine, new Set(carried.filter((one: string) =\> one !== l)))) !== answer) ?? untraced.join(", "); let at = 0; while (at \< answer.length && answer[at] === stripped[at]) at++; throw new Error("TERM_CACHE_VERIFY trace: unit " + $files.join(", ") + " answers otherwise with its untraced carried shapes and bodies stripped. Moved by " + moved + ". First differing byte at " + at + ": " + JSON.stringify(answer.slice(at, at + 80)) + " vs " + JSON.stringify(stripped.slice(at, at + 80))) \} \} \} return \{ ...r, trace: traceList \} \})()>
+
+# ---- unit compile via compile/program-driver.tree ----
+
+# extract modules list from pending-emit, roll from program-run (via plain-roll), and obligations
+bind compiled-from-driver
+  take answer, like driver-answer
+  take plain, like dynamic
+  like separate-compiled
+  case node
+    text <((() =\> \{ const a: any = $answer; const none = \{ form: "none" \}; const some = (v: any) =\> (\{ form: "some", value: v \}); if (a.refused.form === "some") return \{ ok: false, diagnostics: a.refused.value, program: [], modules: [], warnings: [], roll: none, openClaims: [], obligations: none, trace: [] \}; const pending = a.pending.value; const run = a.run; const modsMap = pending.modules?.form === "some" ? pending.modules.value : new Map(); const modules = [...modsMap].map(([file, emit]: any) =\> (\{ file, emit \})); const roll = run.roll !== undefined ? some($plain(run.roll)) : none; const obligations = run.obligations !== undefined ? some(run.obligations) : none; return \{ ok: true, diagnostics: [], program: pending.program, modules, warnings: run.warnings, roll, openClaims: run.openClaims ?? [], obligations, trace: [] \} \})() as any)>
+
+# ---- cache read/write/name-key callbacks over held dirty entries ----
+
+bind job-files-of
+  take job, like unit-job
+  like list, like text
+  case node
+    text <($job.state.files)>
+
+bind all-clean-files
+  take files, like list, like text
+  take clean, like dynamic
+  like boolean
+  case node
+    text <($clean === undefined || $files.every((f: string) =\> Boolean($clean(f))))>
+
+bind dirty-held-key-matches
+  take held, like dynamic
+  take slot, like text
+  take files, like list, like text
+  take key, like text
+  like dynamic
+  case node
+    text <(() =\> \{ const nul = String.fromCharCode(0); const entry = $held?.get($slot + nul + $files.join(nul)); return entry?.key === $key ? entry.value.portable : undefined \})()>
+
+bind held-delete-place
+  take held, like dynamic
+  take slot, like text
+  take files, like list, like text
+  like void
+  case node
+    text <(() =\> \{ const nul = String.fromCharCode(0); $held?.delete($slot + nul + $files.join(nul)) \})()>
+
+bind held-set-place
+  take held, like dynamic
+  take slot, like text
+  take files, like list, like text
+  take key, like text
+  take portable, like text
+  like void
+  case node
+    text <(() =\> \{ const nul = String.fromCharCode(0); $held?.set($slot + nul + $files.join(nul), \{ files: $files, key: $key, value: \{ portable: $portable \} \}) \})()>
+
+bind cache-unit-stored
+  take cache, like dynamic
+  take key, like text
+  like dynamic
+  case node
+    text <($cache.unitStored($key)?.portable)>
+
+bind cache-unit-write
+  take cache, like dynamic
+  take slot, like text
+  take key, like text
+  take portable, like text
+  like void
+  case node
+    text <($slot === "trace" ? $cache.unitReplace($key, \{ portable: $portable \}) : $cache.unit($key, () =\> (\{ portable: $portable \})))>
+
+bind cache-unit-name-key
+  take cache, like dynamic
+  take key, like text
+  take build, like dynamic
+  like text
+  case node
+    text <($cache.unit($key, () =\> (\{ portable: $build() \})).portable)>
+
+# ---- result conversion ----
+
+bind separate-result-of
+  take answer, like separate-answer
+  take keep, like boolean
+  take proved, like list, like text
+  like dynamic
+  case node
+    text <(() =\> \{ const a: any = $answer; if (a.refused.form === "some") return \{ ok: false, diagnostics: a.refused.value \}; const kept = $keep ? \{ surface: a.surface, ...(a.program.form === "some" ? \{ program: a.program.value \} : \{\}) \} : \{\}; const claims = a.openClaims.form === "some" ? \{ openClaims: a.openClaims.value \} : \{\}; const owed = a.obligations.form === "some" ? \{ obligations: a.obligations.value \} : \{\}; const built = $proved.length \> 0 ? [...a.built, ...$proved] : a.built; return \{ ok: true, modules: a.modules, warnings: a.warnings, ...claims, ...owed, exports: a.exports, built, reused: a.reused, closureKey: a.closureKey, natives: a.natives, docks: a.docks, rolls: a.rolls.map((r: any) =\> [r.label, r.roll]), ...kept \} \})()>
+
+# ---- helper to hold walked sources across collect -> compileUnit ----
+
+form walked-holder
+  mark shared
+  link sources, like list, like token-source
+
+# ---- the entry ----
+
+# ONE ENTRY COMPILED SEPARATELY (compile/separate.ts `compileSeparate`), through compile/separate-units.tree and the
+# compiler's Term ports alone. Takes `{ file, text }` and the host options record (`resolve`, `cache`, `modules`, `env`,
+# `roleOf`, `leanOf`, `deckOf`, `parsed`, `units`, `walked`, `explain`, `keepProgram`, `answerAsImport`,
+# `answerUnderProof`, `isClean`) and returns the `SeparateResult` record
+task compile-separate-entry
+  take source-in, like dynamic
+  take options, like dynamic
+  like dynamic
+
+  save source, as-token-source(source-in)
+  save resolve-fn, js-field(options, <resolve>)
+  save raw-cache, js-field(options, <cache>)
+  save modules-fn, js-field(options, <modules>)
+  save env-raw, js-field(options, <env>)
+  save has-env, js-is-present(env-raw)
+  save env-text, js-text-or(env-raw, <>)
+  save role-fn, js-field(options, <roleOf>)
+  save lean-fn, js-field(options, <leanOf>)
+  save deck-fn, js-field(options, <deckOf>)
+  save parsed-raw, js-field(options, <parsed>)
+  save units-raw, js-field(options, <units>)
+  save walked-raw, js-field(options, <walked>)
+  save explain-raw, js-field(options, <explain>)
+  save keep-program, js-flag(options, <keepProgram>)
+  save answer-as-import, js-flag(options, <answerAsImport>)
+  save answer-under-proof, js-flag(options, <answerUnderProof>)
+  save is-clean-raw, js-field(options, <isClean>)
+
+  # parse memo: caller's, or a fresh one for this call
+  save parsed-fn, parsed-raw
+  fork test, not(js-is-present(parsed-raw))
+    hold
+      save fresh-memo, fresh-parse-memo(2048)
+      save make-parsed
+        task
+          take unit, like token-source
+          like parse-result
+          back parse-remembered(fresh-memo, as-module-source(unit))
+      save parsed-fn, make-parsed
+
+  # cache + clean view + held dirty entries (decision 098 rule 6)
+  save has-raw-cache, js-is-present(raw-cache)
+  save has-clean, js-is-present(is-clean-raw)
+  save cache, raw-cache
+  fork test, and(has-raw-cache, has-clean)
+    hold
+      save cache, clean-cache-view(raw-cache, is-clean-raw)
+  save held, js-undefined(0)
+  fork test, has-raw-cache
+    hold
+      save held, held-map-for(raw-cache)
+  fork test, has-clean
+    hold
+      flush-held-impl(raw-cache, is-clean-raw)
+
+  save cache-state, like maybe, like compile-cache
+    make none
+  save cache-clean
+    task
+      take file, like text
+      like boolean
+      back true
+  fork test, has-raw-cache
+    hold
+      save state-rec, compile-cache-state(cache)
+      save cache-state, make(some, state-rec)
+      save cache-clean, compile-cache-clean(cache)
+
+  # TERM_CACHE_VERIFY
+  save verify-text, <>
+  fork test, has-variable(<TERM_CACHE_VERIFY>)
+    hold
+      save verify-text, variable(<TERM_CACHE_VERIFY>)
+  save verify, parse-cache-verify(verify-text)
+  save verify-ledger, js-flag(verify, <ledger>)
+  save verify-twice, js-flag(verify, <twice>)
+  save verify-hit-fn, js-field(verify, <hit>)
+  save ledger-texts, ledger-new-texts(0)
+  fork test, verify-ledger
+    hold
+      install-ledger-hooks(0)
+
+  # checker switches read from env for this build
+  save switches, switches-from-env()
+  save bound, separate-bound
+  save keep-bound
+    task
+      take given, like gate-bound
+      like boolean
+      keep-overload-bound(bound, given/groups, given/runtime)
+      back true
+
+  # lookups in separate-units.tree's shapes
+  save deck-of
+    task
+      take file, like text
+      like maybe, like deck-root
+      fork test, not(js-is-present(deck-fn))
+        hold
+          back make none
+      save found, js-call-1(deck-fn, file)
+      fork test, not(js-is-present(found))
+        hold
+          back make none
+      save root-rec
+        make deck-root
+          bind name, js-text-or(js-field(found, <name>), <>)
+          bind root, js-text-or(js-field(found, <root>), <>)
+      back make(some, root-rec)
+  save roll-deck-of
+    task
+      take file, like text
+      like maybe, like roll-deck
+      fork test, not(js-is-present(deck-fn))
+        hold
+          back make none
+      save found, js-call-1(deck-fn, file)
+      fork test, not(js-is-present(found))
+        hold
+          back make none
+      save deck-rec
+        make roll-deck
+          bind name, js-text-or(js-field(found, <name>), <>)
+          bind root, js-text-or(js-field(found, <root>), <>)
+      back make(some, deck-rec)
+  save mark-of
+    task
+      take file, like text
+      like text
+      fork test, not(js-is-present(deck-fn))
+        hold
+          back <>
+      save found, js-call-1(deck-fn, file)
+      fork test, not(js-is-present(found))
+        hold
+          back <>
+      back js-text-or(js-field(found, <mark>), <>)
+  save role-of
+    task
+      take file, like text
+      like text
+      fork test, not(js-is-present(role-fn))
+        hold
+          back <>
+      back js-text-or(js-call-1(role-fn, file), <>)
+  save lean-of
+    task
+      take file, like text
+      like boolean
+      fork test, not(js-is-present(lean-fn))
+        hold
+          back false
+      back is-equal(js-call-1(lean-fn, file), true)
+  save module-of
+    task
+      take file, like text
+      like text
+      back js-text-or(js-call-1(modules-fn, file), <>)
+  save parse-task
+    task
+      take unit, like token-source
+      like parse-result
+      back as-parse-result(js-call-1(parsed-fn, unit))
+
+  # walked sources shared between collect() and compileUnit()
+  save walked-holder-rec, make(walked-holder, bind(sources, make list))
+  save scan-of, js-undefined(0)
+  fork test, has-raw-cache
+    hold
+      save scanned-cb
+        task
+          take unit, like dynamic
+          take compute, like dynamic
+          like dynamic
+          back cache/scanned(js-field(unit, <file>), js-field(unit, <text>), compute)
+      save scan-of, scanned-cb
+  save collect-task
+    task
+      like separate-collected
+      save closure, collect-project-modules(source, resolve-fn, parsed-fn, scan-of, walked-raw)
+      save walked-holder-rec/sources, as-token-sources(closure/sources)
+      fork test, verify-ledger
+        hold
+          ledger-fill-texts(ledger-texts, closure/sources)
+      back as-separate-collected(closure)
+
+  # one module milled through compile/program-entry.tree `milled-module` (pausing ledger over mill cache reads)
+  save milled-task
+    task
+      take unit, like token-source
+      take templates, like hash, like text, like dynamic
+      take template-key, like text
+      like separate-milled
+      save run-mill
+        task
+          like dynamic
+          save ask
+            make mill-ask
+              bind unit, unit
+              bind parsed, parse-task
+              bind templates, templates
+              bind template-key, template-key
+              bind cache, cache-state
+              bind clean, cache-clean
+              bind role, role-of(unit/file)
+              bind lean, lean-of(unit/file)
+          back milled-module(ask)
+      back as-separate-milled(ledger-pause-around(run-mill))
+
+  # plain roll converter for driver output
+  save plain-roll-fn
+    task
+      take kinds, like list, like roll-kind
+      like dynamic
+      back plain-roll(kinds, js-undefined(0))
+
+  # compile one unit through compile/program-driver.tree `run-program`
+  save same-node
+    task
+      take left, like expression
+      take right, like expression
+      like boolean
+      back js-same-node(left, right)
+  save is-foreign
+    task
+      take stmt, like statement
+      like boolean
+      back js-is-foreign(stmt)
+  save compile-unit-task
+    task
+      take program, like list, like statement
+      take checked-as, like text
+      take scope, like hash, like text, like separate-scope
+      take naming, like text
+      take files, like list, like text
+      like separate-compiled
+      save scopes-list, js-as-any(scope-list(as-module-scope-map(scope)))
+      save driver-in
+        make driver-given
+          bind deck-of, roll-deck-of
+          bind mark-of, mark-of
+          bind host-deck-of, deck-fn
+          bind modules-url, modules-fn
+          bind emit-only, js-set-of(files)
+          bind switches, switches
+          bind keep-bound, keep-bound
+          bind same-node, same-node
+          bind foreign, is-foreign
+          bind state, separate-driver
+      save no-roots, like list, like text
+        make list
+      save no-twins, like list, like twin
+        make list
+      save no-choices, like list, like task-choice
+        make list
+      save no-cover, like maybe, like cover-target
+        make none
+      save run-one
+        task
+          take prog, like list, like statement
+          like separate-compiled
+          save input
+            make program-input
+              bind program, prog
+              bind file, checked-as
+              bind has-roots, false
+              bind roots, no-roots
+              bind merged, true
+              bind has-modules, true
+              bind raw, false
+              bind env, env-text
+              bind has-env, has-env
+              bind tree-shake, false
+              bind want-roll, make no-roll
+              bind scopes, scopes-list
+              bind has-selected, false
+              bind expose, false
+              bind twins, no-twins
+              bind choices, no-choices
+              bind library, false
+              bind naming, naming
+              bind scoped, true
+              bind emit-only, files
+              bind render-file, <>
+              bind cover, no-cover
+              bind sources, walked-holder-rec/sources
+          back compiled-from-driver(run-program(input, driver-in), plain-roll-fn)
+      back run-unit-traced(verify, program, files, run-one, trace-sink-path)
+
+  save has-stub-export-task
+    task
+      take one, like statement
+      like boolean
+      back js-has-stub-export(one)
+  save portable-tasks-fn
+    task
+      take roots, like portable
+      like portable-tasks
+      save outward
+        task
+          take given, like text
+          like text
+          back portable-write(roots, given)
+      save inward
+        task
+          take given, like text
+          like text
+          back portable-read(roots, given)
+      back make(portable-tasks, bind(outward, outward), bind(inward, inward))
+  save switch-key-val, switch-key(switches)
+  fork test, has-variable(<TERM_PROOF_BUDGET>)
+    hold
+      save switch-key-val, <{switch-key-val}{js-null-gap(0)}proof-budget={variable(<TERM_PROOF_BUDGET>)}>
+  save switch-key-task
+    task
+      like text
+      back switch-key-val
+  save unit-version-task
+    task
+      like text
+      fork test, has-raw-cache
+        hold
+          back js-text-or(cache/version-of(<unit>), <>)
+      back <>
+
+  # cache callbacks for separate-units.tree
+  save cached-read-task
+    task
+      take slot, like text
+      take key, like text
+      take job, like unit-job
+      like maybe, like text
+      save files, job-files-of(job)
+      fork test, and(has-clean, not(all-clean-files(files, is-clean-raw)))
+        hold
+          save held-val, dirty-held-key-matches(held, slot, files, key)
+          fork test, js-is-present(held-val)
+            hold
+              save held-text, js-text-or(held-val, <>)
+              back make(some, held-text)
+      save stored-val, cache-unit-stored(cache, key)
+      fork test, js-is-present(stored-val)
+        hold
+          save stored-text, js-text-or(stored-val, <>)
+          back make(some, stored-text)
+      back make none
+  save cached-built-task
+    task
+      take job, like unit-job
+      like text
+      save files, job-files-of(job)
+      fork test, all-clean-files(files, is-clean-raw)
+        hold
+          back job-stored(job)
+      save run-dirty
+        task
+          like unknown
+          back job-stored(job)
+      back js-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
+  save cached-write-task
+    task
+      take slot, like text
+      take key, like text
+      take job, like unit-job
+      take value, like text
+      like boolean
+      save files, job-files-of(job)
+      fork test, all-clean-files(files, is-clean-raw)
+        hold
+          held-delete-place(held, slot, files)
+          cache-unit-write(cache, slot, key, value)
+        miss
+          held-set-place(held, slot, files, key, value)
+      back true
+  save cached-name-key-task
+    task
+      take key, like text
+      take job, like unit-job
+      like text
+      save files, job-files-of(job)
+      save build-key
+        task
+          like text
+          back job-named-key(job)
+      fork test, all-clean-files(files, is-clean-raw)
+        hold
+          held-delete-place(held, <name>, files)
+          back cache-unit-name-key(cache, key, build-key)
+      save kept-val, dirty-held-key-matches(held, <name>, files, key)
+      fork test, js-is-present(kept-val)
+        hold
+          back js-text-or(kept-val, <>)
+      save run-dirty
+        task
+          like unknown
+          back cache-unit-name-key(cache, key, build-key)
+      save built-val, js-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
+      held-set-place(held, <name>, files, key, built-val)
+      back built-val
+
+  save store-task
+    task
+      take answer, like unit-answer
+      like text
+      back unit-store-json(answer)
+  save restore-task
+    task
+      take stored, like text
+      like maybe, like unit-answer
+      back unit-restore-json(stored)
+
+  save has-units, js-is-present(units-raw)
+  save units-map, like hash, like text, like unit-answer
+    make hash
+  fork test, has-units
+    hold
+      save units-map, as-unit-answer-map(units-raw)
+
+  save has-explain, js-is-present(explain-raw)
+  save recall-task
+    task
+      take id, like text
+      like maybe, like unit-inputs
+      fork test, not(has-explain)
+        hold
+          back make none
+      save found, explain-raw/recall(id)
+      fork test, not(js-is-present(found))
+        hold
+          back make none
+      back make(some, found)
+  save remember-task
+    task
+      take id, like text
+      take inputs, like unit-inputs
+      like boolean
+      fork test, has-explain
+        hold
+          explain-raw/remember(id, inputs)
+      back true
+  save give-reasons-task
+    task
+      take label, like text
+      take reasons, like list, like text
+      like boolean
+      fork test, has-explain
+        hold
+          explain-raw/reasons/set(label, reasons)
+      back true
+
+  save verify-hit-task
+    task
+      take key, like text
+      like boolean
+      back is-equal(js-call-1(verify-hit-fn, key), true)
+  save ledger-open-task
+    task
+      like boolean
+      back ledger-open-call(ledger-texts)
+  save ledger-close-task
+    task
+      like list, like ledger-read
+      back ledger-close-call(0)
+
+  save state-pair
+    make separate-state
+      bind refine, separate-driver/refine
+      bind hashes, separate-driver/hashes
+  save proven-rules-task
+    task
+      like hash, like text, like text
+      back proven-rules(separate-driver/holds)
+
+  save run-separate
+    task
+      take under-proof-all, like boolean
+      like separate-answer
+      save given
+        make separate-given
+          bind collect, collect-task
+          bind deck-of, deck-of
+          bind role-of, role-of
+          bind lean-of, lean-of
+          bind module-of, module-of
+          bind parsed, parse-task
+          bind milled, milled-task
+          bind compile-unit, compile-unit-task
+          bind has-stub-export, has-stub-export-task
+          bind portable-tasks, portable-tasks-fn
+          bind switch-key, switch-key-task
+          bind env, env-text
+          bind has-cache, has-raw-cache
+          bind unit-version, unit-version-task
+          bind cached-read, cached-read-task
+          bind cached-built, cached-built-task
+          bind cached-write, cached-write-task
+          bind cached-name-key, cached-name-key-task
+          bind store, store-task
+          bind restore, restore-task
+          bind has-units, has-units
+          bind units, units-map
+          bind has-explain, has-explain
+          bind recall, recall-task
+          bind remember, remember-task
+          bind give-reasons, give-reasons-task
+          bind keep-program, keep-program
+          bind answer-as-import, answer-as-import
+          bind under-proof-all, under-proof-all
+          bind verify-hit, verify-hit-task
+          bind verify-twice, verify-twice
+          bind ledger, verify-ledger
+          bind ledger-open, ledger-open-task
+          bind ledger-close, ledger-close-task
+          bind separator, js-separator(0)
+          bind state, state-pair
+          bind proven-rules, proven-rules-task
+      back compile-separate(source, given)
+
+  save answer, run-separate(false)
+  save proved-built, like list, like text
+    make list
+  sift answer/refused
+    case none
+      fork test, answer-under-proof
+        hold
+          save proved, run-separate(true)
+          sift proved/refused
+            case none
+              save proved-built, proved/built
+            case some
+              save nothing, 0
+    case some
+      save nothing, 0
+  back separate-result-of(answer, keep-program, proved-built)

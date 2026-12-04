@@ -1,17 +1,12 @@
 # THE HEAP ONE BUILD WORKER MAY HOLD (note/project/term/compiler/decision/005-prover-memory-bounded-by-problem.md).
 # Ported from call/code/worker-heap.ts, term-cli-in-term-0025.
 #
-# A `worker_threads` worker shares the process's address space but not its heap limit: without `resourceLimits` a worker
-# that keeps growing takes the whole process down with it (V8's fatal "heap out of memory", exit 134), and every other
-# unit of the build is lost. With a limit, V8 ends only that worker, the pool sees ERR_WORKER_OUT_OF_MEMORY, and the unit
-# it held is reported as `out-of-memory` while the rest builds.
-#
 # `TERM_WORKER_HEAP_MB` sets the limit outright. Otherwise three quarters of the machine's memory is shared between the
 # workers, never under 2048 MB, so a pool of eight on a 48 GB machine gives each 4.5 GB.
 #
 # Surface (term-self-host-001-1396): `TERM_WORKER_HEAP_MB` is read through @term/base/environment and parsed in pure
-# Term. `heap-share-mb` stays on `node:os` `totalmem()` pending a `@term/base/machine` total-memory seam, and
-# `heap-out-of-memory` stays on `ERR_WORKER_OUT_OF_MEMORY` until the build pools move off `worker_threads`.
+# Term. `heap-share-mb` reads physical memory through @term/base/machine `read-total-memory`, and `is-out-of-memory`
+# checks text errors in pure Term (zero node docks, zero binds).
 
 load @term/base/environment
   find has-variable
@@ -20,10 +15,24 @@ load @term/base/environment
 load @term/base/float
   find is-finite
   find round-down
+  find to-decimal
   find to-number
+
+load @term/base/json
+  find as-text
+  find get-field
+  find is-object
+  find is-text
+
+load @term/base/machine
+  find read-total-memory
+
+load @term/base/math
+  find maximum
 
 load @term/base/text
   find char-count
+  find contains
   find ends-with, name text-ends-with
   find replace, name text-replace
   find starts-with, name text-starts-with
@@ -69,18 +78,15 @@ task heap-given-mb
     back -1
 
 # three quarters of the machine's memory shared between the workers, in whole MB, never under the floor
-bind heap-share-mb
+task heap-share-mb
   take workers, like number
   like number
-  case node
-    text <Math.max(2048, Math.floor((process.getBuiltinModule("node:os").totalmem() * 0.75) / Math.max(1, $workers) / (1024 * 1024)))>
+  mark private
 
-# a worker's death by its heap limit, told apart from any other crash
-bind heap-out-of-memory
-  take error, like dynamic
-  like boolean
-  case node
-    text <(typeof $error === "object" && $error !== null && $error.code === "ERR_WORKER_OUT_OF_MEMORY")>
+  save total-bytes, to-decimal(read-total-memory())
+  save count, to-decimal(maximum(1, workers))
+  save share, divide(divide(multiply(total-bytes, 0.75), count), 1048576.0)
+  back maximum(2048, to-number(round-down(share)))
 
 form heap-place
   link line, like number
@@ -113,11 +119,21 @@ task worker-heap-mb
       back given
   back heap-share-mb(workers)
 
+# a worker's death by its heap limit, told apart from any other crash
 task is-out-of-memory
   take error, like dynamic
   like boolean
 
-  back heap-out-of-memory(error)
+  fork test, is-text(error)
+    hold
+      back contains(as-text(error), <ERR_WORKER_OUT_OF_MEMORY>)
+  fork test, is-object(error)
+    hold
+      save code, get-field(error, <code>)
+      fork test, is-text(code)
+        hold
+          back is-equal(as-text(code), <ERR_WORKER_OUT_OF_MEMORY>)
+  back false
 
 # the one diagnostic an out-of-memory unit is reported by, framed at the top of its file
 task out-of-memory-diagnostic
