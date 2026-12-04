@@ -1,8 +1,7 @@
-// The natural numbers as a self-typed inductive on the DECIDED kernel (judge.ts), WITH arithmetic that computes.
-// Nat = Self n. (P : Nat -> Type0) -> P zero -> ((k:Nat) -> P k -> P (succ k)) -> P n. zero and succ are the
-// constructors; the self type carries its own induction principle. Because the bottom universe is impredicative, the
-// self-encoded Nat lives in Type0 (its own motive's universe), so the recursor can eliminate INTO Nat -- addition
-// and multiplication, which return Nat, type-check and reduce. Run: npx tsx test/check/naturals-judge.ts
+// The natural numbers with a primitive recursor on the DECIDED kernel (judge.ts), WITH arithmetic that computes.
+// Under predicative Type 0, Nat lives in Type 0 with primitive recursor natRec : (0 P : Nat -> Type 0) -> P zero ->
+// ((k : Nat) -> P k -> P (succ k)) -> (n : Nat) -> P n living in Type 1, matching how Term's elaborator registers
+// inductive types. Addition and multiplication type-check and reduce definitionally. Run: npx tsx test/check/naturals-judge.ts
 
 import type { Mult, Term } from '@term/make/code/check/judge'
 import {
@@ -25,7 +24,6 @@ const pi = (m: Mult, domain: Term, codomain: Term): Term => ({
 
 const lam = (body: Term): Term => ({ tag: 'lam', body })
 const app = (fun: Term, arg: Term): Term => ({ tag: 'app', fun, arg })
-const self = (body: Term): Term => ({ tag: 'self', body })
 const idt = (type: Term, left: Term, right: Term): Term => ({
   tag: 'id',
   type,
@@ -42,19 +40,18 @@ const refl = (type: Term, value: Term): Term => ({
 const aps = (fun: Term, ...args: Term[]): Term =>
   args.reduce((f, a) => app(f, a), fun)
 
-// inside `self n. body`, the self value n is v(0). Then P binds (v0=P, v1=n), the zero-case binds
-// (v0=zc, v1=P, v2=n), the step binds (v0=sc, v1=zc, v2=P, v3=n).
+// natRec : (0 P : Nat -> Type0) -> P zero -> ((k:Nat) -> P k -> P (succ k)) -> (n : Nat) -> P n
 const stepType = pi(
   'many',
   kc('Nat'), // k : Nat
   pi(
     'many',
-    app(v(2), v(0)), // P k    (in [n,P,zc,k]: P=v2, k=v0)
-    app(v(3), app(kc('succ'), v(1))), // P (succ k)   (in [n,P,zc,k,_]: P=v3, k=v1)
+    app(v(2), v(0)), // P k    (in [P,zc,k]: P=v2, k=v0)
+    app(v(3), app(kc('succ'), v(1))), // P (succ k)   (in [P,zc,k,_]: P=v3, k=v1)
   ),
 )
 
-const natBody = pi(
+const natRecType = pi(
   0,
   pi('many', kc('Nat'), ty(0)), // P : Nat -> Type0
   pi(
@@ -63,58 +60,61 @@ const natBody = pi(
     pi(
       'many',
       stepType, // the step case
-      app(v(2), v(3)), // P n   (in [n,P,zc,sc]: P=v2, n=v3)
+      pi('many', kc('Nat'), app(v(3), v(0))), // (n : Nat) -> P n   (in [P,zc,sc,n]: P=v3, n=v0)
     ),
   ),
 )
 
-const natTerm = self(natBody)
-
-// zero = \ P. \ z. \ s. z
+// computing rules: zero = \P z s. z, succ = \n P z s. s n (n P z s), natRec = \P z s n. n P z s
 const zeroTerm = lam(lam(lam(v(1))))
-// succ = \ n. \ P. \ z. \ s. (s n (n P z s))   (n=v3, P=v2, z=v1, s=v0)
 const succTerm = lam(
   lam(lam(lam(aps(v(0), v(3), aps(v(3), v(2), v(1), v(0)))))),
 )
+const natRecTerm = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
-// plus = \ a. \ b. a (\_. Nat) b (\_. \ r. succ r)   -- recurse on a, base b, step succ
+// plus = \ a. \ b. natRec (\_. Nat) b (\_. \ r. succ r) a
 const plusTerm = lam(
-  lam(aps(v(1), lam(kc('Nat')), v(0), lam(lam(app(kc('succ'), v(0)))))),
-)
-
-// times = \ a. \ b. a (\_. Nat) zero (\_. \ r. plus b r)   -- recurse on a, base zero, step (add b)
-const timesTerm = lam(
   lam(
     aps(
-      v(1),
+      kc('natRec'),
       lam(kc('Nat')),
-      kc('zero'),
-      lam(lam(aps(kc('plus'), v(2), v(0)))),
+      v(0),
+      lam(lam(app(kc('succ'), v(0)))),
+      v(1),
     ),
   ),
 )
 
-const natValue = evaluate([], natTerm) // the self type as a value, the form the kernel introduces against
-const natToNat = pi('many', natTerm, natTerm)
-const natToNatToNat = pi('many', natTerm, natToNat)
+// times = \ a. \ b. natRec (\_. Nat) zero (\_. \ r. plus b r) a
+const timesTerm = lam(
+  lam(
+    aps(
+      kc('natRec'),
+      lam(kc('Nat')),
+      kc('zero'),
+      lam(lam(aps(kc('plus'), v(2), v(0)))),
+      v(1),
+    ),
+  ),
+)
 
-// signature gives the types; defineConstant gives the values (transparent, so reduction fires). The bottom universe
-// is impredicative, so the self-encoded Nat lives in Type0 (not one level above its motive), and the constant Nat is
-// typed at ty(0). This is what makes plus and times -- which return Nat -- well typed. plus is in the signature so
-// that times, whose body names it, type-checks.
+const natToNat = pi('many', kc('Nat'), kc('Nat'))
+const natToNatToNat = pi('many', kc('Nat'), natToNat)
+
 const signature = [
   { name: 'Nat', type: ty(0) },
   { name: 'zero', type: kc('Nat') },
-  { name: 'succ', type: pi('many', kc('Nat'), kc('Nat')) },
+  { name: 'succ', type: natToNat },
+  { name: 'natRec', type: natRecType },
   { name: 'plus', type: natToNatToNat },
   { name: 'times', type: natToNatToNat },
 ]
 
 const context = contextWithSignature(signature)
 
-defineConstant('Nat', natValue)
 defineConstant('zero', evaluate([], zeroTerm))
 defineConstant('succ', evaluate([], succTerm))
+defineConstant('natRec', evaluate([], natRecTerm))
 defineConstant('plus', evaluate([], plusTerm))
 defineConstant('times', evaluate([], timesTerm))
 
@@ -152,25 +152,22 @@ function computes(
   })
 }
 
-ok(
-  'Nat is a self type in Type 0 (impredicative bottom universe)',
-  () => {
-    check(context, natTerm, evaluate([], ty(0)))
-  },
-)
-ok('zero : Nat (self introduction against the self type)', () => {
-  check(context, zeroTerm, natValue)
+ok('natRec type lives in Type 1 (predicative Type 0)', () => {
+  check(context, natRecType, evaluate([], ty(1)))
 })
-ok('succ : Nat -> Nat (a generic recursive constructor)', () => {
-  check(context, succTerm, evaluate([], natToNat))
+ok('zero : Nat', () => {
+  check(context, kc('zero'), evaluate([], kc('Nat')))
+})
+ok('succ : Nat -> Nat', () => {
+  check(context, kc('succ'), evaluate([], natToNat))
 })
 ok('one = succ zero : Nat', () => {
   check(context, one, evaluate([], kc('Nat')))
 })
 
-// addition: it type-checks (it returns Nat, the large recursion the impredicative universe unblocks) and it reduces.
+// addition: it type-checks via primitive natRec in predicative Type 0 and reduces.
 ok(
-  'plus : Nat -> Nat -> Nat type-checks (large recursion, returns Nat)',
+  'plus : Nat -> Nat -> Nat type-checks (primitive recursor, returns Nat)',
   () => {
     check(context, plusTerm, evaluate([], natToNatToNat))
   },

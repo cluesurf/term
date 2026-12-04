@@ -43,7 +43,13 @@ const SUBJECT = ['test/check/program-copy.tree']
 const CONTROL = /\b(const|let|var|function|class|for|while|if|switch|try|catch|return|throw)\b/
 const ARROW = /=\\?>/
 const BLOCK = /=\\?>\s*\\?\{/
-const RUNS_TEXT = /new Function\b|\beval\(|<-e>|\bvm\.run/
+const RUNS_TEXT = /new Function\b|\beval\(|\bvm\.run/
+// node's eval flag runs text only when a line hands it to a call that starts a process. The flag as a plain word, such
+// as an argument list a dispatcher parses, runs nothing (item term-self-host-001-0904: test/call/hook.tree)
+const EVAL_FLAG = /<-e>/
+const STARTS_PROCESS = /(^|[^\w-])(run|run-line|child-start|spawn|spawn-sync|exec|exec-sync|exec-file)\(/
+const runsText = (lines: ReadonlyArray<string>): boolean =>
+  lines.some(line => RUNS_TEXT.test(line) || (EVAL_FLAG.test(line) && STARTS_PROCESS.test(line)))
 
 export type Verdict = 'call' | 'arrow' | 'refused' | 'declared'
 
@@ -174,7 +180,7 @@ export const measure = ({ term, file }: { term: string; file: string }): Row => 
     refusedChars: 0,
     declared: 0,
     facts,
-    runs: RUNS_TEXT.test(whole),
+    runs: runsText(lines),
     whole: whole.length,
   }
   for (const b of binds) {

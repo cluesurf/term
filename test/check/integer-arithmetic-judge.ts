@@ -1,9 +1,7 @@
 // Integer arithmetic on the decided kernel (judge.ts), the rung above natural arithmetic. An integer is pos n (the
-// natural n) or negSucc n (the negative -(n+1)). Negation and the integer successor each case-analyse an integer AND
-// the natural index inside it, so the Int eliminator must contain the Nat eliminator -- a large elimination into Int.
-// This is exactly what the impredicative bottom universe unblocks (both Nat and Int live in Type0, so a recursor
-// may return an Int). The operations type-check and reduce: neg is an involution, succ and pred step correctly
-// across zero. This is the integer ring taking shape from the carrier built in integers-judge. Run:
+// natural n) or negSucc n (the negative -(n+1)). Under predicative Type 0, Nat and Int live in Type 0 with primitive
+// recursors natRec and intRec living in Type 1, so neg and isucc eliminate cleanly into Int. The operations type-check
+// and reduce: neg is an involution, succ and pred step correctly across zero. Run:
 // npx tsx test/check/integer-arithmetic-judge.ts
 
 import type { Mult, Term } from '@term/make/code/check/judge'
@@ -27,7 +25,6 @@ const pi = (m: Mult, domain: Term, codomain: Term): Term => ({
 
 const lam = (body: Term): Term => ({ tag: 'lam', body })
 const app = (fun: Term, arg: Term): Term => ({ tag: 'app', fun, arg })
-const self = (body: Term): Term => ({ tag: 'self', body })
 const idt = (type: Term, left: Term, right: Term): Term => ({
   tag: 'id',
   type,
@@ -44,31 +41,31 @@ const refl = (type: Term, value: Term): Term => ({
 const aps = (f: Term, ...a: Term[]): Term =>
   a.reduce((g, x) => app(g, x), f)
 
-// ===== the naturals: Nat = Self n. (P:Nat->Type0) -> P zero -> ((k:Nat) -> P k -> P (succ k)) -> P n =====
+// ===== the naturals: Nat : Type0 with primitive recursor natRec =====
 const natStep = pi(
   'many',
   kc('Nat'),
   pi('many', app(v(2), v(0)), app(v(3), app(kc('succ'), v(1)))),
 )
 
-const natBody = pi(
+const natRecType = pi(
   0,
   pi('many', kc('Nat'), ty(0)),
   pi(
     'many',
     app(v(0), kc('zero')),
-    pi('many', natStep, app(v(2), v(3))),
+    pi('many', natStep, pi('many', kc('Nat'), app(v(3), v(0)))),
   ),
 )
 
-const natTerm = self(natBody)
 const zeroValue = lam(lam(lam(v(1))))
 const succValue = lam(
   lam(lam(lam(app(app(v(0), v(3)), aps(v(3), v(2), v(1), v(0)))))),
 )
+const natRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
-// ===== the integers: Int = Self i. (P:Int->Type0) -> ((n:Nat) -> P (pos n)) -> ((n:Nat) -> P (negSucc n)) -> P i ==
-const intBody = pi(
+// ===== the integers: Int : Type0 with primitive recursor intRec =====
+const intRecType = pi(
   0,
   pi('many', kc('Int'), ty(0)),
   pi(
@@ -77,74 +74,80 @@ const intBody = pi(
     pi(
       'many',
       pi('many', kc('Nat'), app(v(2), app(kc('negSucc'), v(0)))),
-      app(v(2), v(3)),
+      pi('many', kc('Int'), app(v(3), v(0))),
     ),
   ),
 )
 
-const intTerm = self(intBody)
 const posValue = lam(lam(lam(lam(app(v(1), v(3)))))) // \ n P p q. p n
 const negSuccValue = lam(lam(lam(lam(app(v(0), v(3)))))) // \ n P p q. q n
+const intRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
 // the constant motive \ _. Int, reused by every integer eliminator (well typed because Int : Type0).
 const intMotive = lam(kc('Int'))
 
-// negation. neg i = i (\_. Int) posCase negCase, where
-//   posCase n = n (\_. Int) (pos zero) (\ k _. negSucc k)   -- neg (pos 0) = pos 0 ; neg (pos (k+1)) = negSucc k
-//   negCase n = pos (succ n)                                 -- neg (negSucc n) = pos (n+1)
+// negation. neg i = intRec (\_. Int) posCase negCase i
 const negPosCase = lam(
   aps(
-    v(0),
+    kc('natRec'),
     intMotive,
     app(kc('pos'), kc('zero')),
     lam(lam(app(kc('negSucc'), v(1)))),
+    v(0),
   ),
 )
 
 const negNegCase = lam(app(kc('pos'), app(kc('succ'), v(0))))
 const negValue = lam(
-  aps(v(0), intMotive, kc('negPosCase'), kc('negNegCase')),
+  aps(kc('intRec'), intMotive, kc('negPosCase'), kc('negNegCase'), v(0)),
 )
 
-// integer successor. isucc i = i (\_. Int) posCase negCase, where
-//   posCase n = pos (succ n)                                 -- succ (pos n) = pos (n+1)
-//   negCase n = n (\_. Int) (pos zero) (\ k _. negSucc k)    -- succ (negSucc 0) = pos 0 ; succ (negSucc (k+1)) = negSucc k
+// integer successor. isucc i = intRec (\_. Int) posCase negCase i
 const isuccPosCase = lam(app(kc('pos'), app(kc('succ'), v(0))))
 const isuccNegCase = lam(
   aps(
-    v(0),
+    kc('natRec'),
     intMotive,
     app(kc('pos'), kc('zero')),
     lam(lam(app(kc('negSucc'), v(1)))),
+    v(0),
   ),
 )
 
 const isuccValue = lam(
-  aps(v(0), intMotive, kc('isuccPosCase'), kc('isuccNegCase')),
+  aps(
+    kc('intRec'),
+    intMotive,
+    kc('isuccPosCase'),
+    kc('isuccNegCase'),
+    v(0),
+  ),
 )
 
-const natToInt = pi('many', natTerm, intTerm)
-const intToInt = pi('many', intTerm, intTerm)
+const natToInt = pi('many', kc('Nat'), kc('Int'))
+const intToInt = pi('many', kc('Int'), kc('Int'))
 
 const context = contextWithSignature([
   { name: 'Nat', type: ty(0) },
   { name: 'zero', type: kc('Nat') },
   { name: 'succ', type: pi('many', kc('Nat'), kc('Nat')) },
+  { name: 'natRec', type: natRecType },
   { name: 'Int', type: ty(0) },
   { name: 'pos', type: pi('many', kc('Nat'), kc('Int')) },
   { name: 'negSucc', type: pi('many', kc('Nat'), kc('Int')) },
+  { name: 'intRec', type: intRecType },
   { name: 'negPosCase', type: natToInt },
   { name: 'negNegCase', type: natToInt },
   { name: 'isuccPosCase', type: natToInt },
   { name: 'isuccNegCase', type: natToInt },
 ])
 
-defineConstant('Nat', evaluate([], natTerm))
 defineConstant('zero', evaluate([], zeroValue))
 defineConstant('succ', evaluate([], succValue))
-defineConstant('Int', evaluate([], intTerm))
+defineConstant('natRec', evaluate([], natRecValue))
 defineConstant('pos', evaluate([], posValue))
 defineConstant('negSucc', evaluate([], negSuccValue))
+defineConstant('intRec', evaluate([], intRecValue))
 defineConstant('negPosCase', evaluate([], negPosCase))
 defineConstant('negNegCase', evaluate([], negNegCase))
 defineConstant('neg', evaluate([], negValue))

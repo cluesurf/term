@@ -1,9 +1,8 @@
 // The integer ring completed on the decided kernel (judge.ts): multiplication (all four sign cases) and the
 // decidable order, both computing. Multiplication is a fold of natural multiplication with sign bookkeeping; the
-// order leb (a <= b) is a decision returning Bool. Each rests on Nat operations lifted through the Int eliminator,
-// and several motives return function types (Nat -> Bool, Int -> Bool), in Type0 only because the bottom universe is
-// impredicative. With addition (integer-addition-judge) this is the ordered ring Z, built and reducing in the
-// kernel, the arrow keystone's one-way order now a computation over the construction. Run:
+// order leb (a <= b) is a decision returning Bool. Under predicative Type 0, Nat, Int, and Bool live in Type 0 with
+// primitive recursors natRec and intRec living in Type 1, so function-returning motives (Nat -> Bool, Int -> Bool,
+// Int -> Int) live in Type 0 predicatively. Run:
 // npx tsx test/check/integer-ring-judge.ts
 
 import type { Mult, Term } from '@term/make/code/check/judge'
@@ -27,7 +26,6 @@ const pi = (m: Mult, domain: Term, codomain: Term): Term => ({
 
 const lam = (body: Term): Term => ({ tag: 'lam', body })
 const app = (fun: Term, arg: Term): Term => ({ tag: 'app', fun, arg })
-const self = (body: Term): Term => ({ tag: 'self', body })
 const idt = (type: Term, left: Term, right: Term): Term => ({
   tag: 'id',
   type,
@@ -44,47 +42,56 @@ const refl = (type: Term, value: Term): Term => ({
 const aps = (f: Term, ...a: Term[]): Term =>
   a.reduce((g, x) => app(g, x), f)
 
-// ===== naturals: zero, succ, plus, times =====
+// ===== naturals: zero, succ, natRec, plus, times =====
 const natStep = pi(
   'many',
   kc('Nat'),
   pi('many', app(v(2), v(0)), app(v(3), app(kc('succ'), v(1)))),
 )
 
-const natBody = pi(
+const natRecType = pi(
   0,
   pi('many', kc('Nat'), ty(0)),
   pi(
     'many',
     app(v(0), kc('zero')),
-    pi('many', natStep, app(v(2), v(3))),
+    pi('many', natStep, pi('many', kc('Nat'), app(v(3), v(0)))),
   ),
 )
 
-const natTerm = self(natBody)
 const zeroValue = lam(lam(lam(v(1))))
 const succValue = lam(
   lam(lam(lam(app(app(v(0), v(3)), aps(v(3), v(2), v(1), v(0)))))),
 )
+const natRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
 const plusValue = lam(
-  lam(aps(v(1), lam(kc('Nat')), v(0), lam(lam(app(kc('succ'), v(0)))))),
-)
-
-// times a b = a (\_. Nat) zero (\ _ r. plus b r)
-const timesValue = lam(
   lam(
     aps(
-      v(1),
+      kc('natRec'),
       lam(kc('Nat')),
-      kc('zero'),
-      lam(lam(aps(kc('plus'), v(2), v(0)))),
+      v(0),
+      lam(lam(app(kc('succ'), v(0)))),
+      v(1),
     ),
   ),
 )
 
-// ===== integers: pos, negSucc =====
-const intBody = pi(
+// times a b = natRec (\_. Nat) zero (\ _ r. plus b r) a
+const timesValue = lam(
+  lam(
+    aps(
+      kc('natRec'),
+      lam(kc('Nat')),
+      kc('zero'),
+      lam(lam(aps(kc('plus'), v(2), v(0)))),
+      v(1),
+    ),
+  ),
+)
+
+// ===== integers: pos, negSucc, intRec =====
+const intRecType = pi(
   0,
   pi('many', kc('Int'), ty(0)),
   pi(
@@ -93,44 +100,48 @@ const intBody = pi(
     pi(
       'many',
       pi('many', kc('Nat'), app(v(2), app(kc('negSucc'), v(0)))),
-      app(v(2), v(3)),
+      pi('many', kc('Int'), app(v(3), v(0))),
     ),
   ),
 )
 
-const intTerm = self(intBody)
 const posValue = lam(lam(lam(lam(app(v(1), v(3))))))
 const negSuccValue = lam(lam(lam(lam(app(v(0), v(3))))))
+const intRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
 const intMotive = lam(kc('Int'))
 const boolMotive = lam(kc('Bool'))
-const natToInt = pi('many', natTerm, intTerm)
-const intToInt = pi('many', intTerm, intTerm)
-const natToBool = pi('many', natTerm, kc('Bool'))
-const intToBool = pi('many', intTerm, kc('Bool'))
-const natToNatToNat = pi('many', natTerm, pi('many', natTerm, natTerm))
+const natToInt = pi('many', kc('Nat'), kc('Int'))
+const intToInt = pi('many', kc('Int'), kc('Int'))
+const natToBool = pi('many', kc('Nat'), kc('Bool'))
+const intToBool = pi('many', kc('Int'), kc('Bool'))
+const natToNatToNat = pi(
+  'many',
+  kc('Nat'),
+  pi('many', kc('Nat'), kc('Nat')),
+)
 
 // ===== negation (for the mixed-sign multiplication cases) =====
 const negPosCase = lam(
   aps(
-    v(0),
+    kc('natRec'),
     intMotive,
     app(kc('pos'), kc('zero')),
     lam(lam(app(kc('negSucc'), v(1)))),
+    v(0),
   ),
 )
 
 const negNegCase = lam(app(kc('pos'), app(kc('succ'), v(0))))
 const negValue = lam(
-  aps(v(0), intMotive, kc('negPosCase'), kc('negNegCase')),
+  aps(kc('intRec'), intMotive, kc('negPosCase'), kc('negNegCase'), v(0)),
 )
 
 // ===== multiplication =====
-// mult (pos a) = \ y. y (\_.Int) (\ b. pos (a*b)) (\ b. neg (pos (a*(b+1))))
 const mulPos = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       intMotive,
       lam(app(kc('pos'), aps(kc('times'), v(2), v(0)))),
       lam(
@@ -139,15 +150,15 @@ const mulPos = lam(
           app(kc('pos'), aps(kc('times'), v(2), app(kc('succ'), v(0)))),
         ),
       ),
+      v(0),
     ),
   ),
 )
 
-// mult (negSucc a) = \ y. y (\_.Int) (\ b. neg (pos ((a+1)*b))) (\ b. pos ((a+1)*(b+1)))
 const mulNeg = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       intMotive,
       lam(
         app(
@@ -165,36 +176,49 @@ const mulNeg = lam(
           ),
         ),
       ),
+      v(0),
     ),
   ),
 )
 
 const multValue = lam(
-  aps(v(0), lam(intToInt), kc('mulPos'), kc('mulNeg')),
+  aps(kc('intRec'), lam(intToInt), kc('mulPos'), kc('mulNeg'), v(0)),
 )
 
 // ===== the order: lebNat (m <= n) then lebInt (a <= b), both returning Bool =====
-// lebNat = \ m. m (\ _. Nat -> Bool) (\ n. true) (\ m' rec n. n (\_.Bool) false (\ k _. rec k))
 const lebNatBase = lam(kc('true'))
 const lebNatStep = lam(
   lam(
-    lam(aps(v(0), boolMotive, kc('false'), lam(lam(app(v(3), v(1)))))),
+    lam(
+      aps(
+        kc('natRec'),
+        boolMotive,
+        kc('false'),
+        lam(lam(app(v(3), v(1)))),
+        v(0),
+      ),
+    ),
   ),
 )
 
 const lebNatValue = lam(
-  aps(v(0), lam(natToBool), kc('lebNatBase'), kc('lebNatStep')),
+  aps(
+    kc('natRec'),
+    lam(natToBool),
+    kc('lebNatBase'),
+    kc('lebNatStep'),
+    v(0),
+  ),
 )
 
-// lebInt (pos x) = \ b. b (\_.Bool) (\ y. lebNat x y) (\ y. false)        -- pos x <= pos y ; pos x <= neg = false
-// lebInt (negSucc x) = \ b. b (\_.Bool) (\ y. true) (\ y. lebNat y x)     -- neg <= pos = true ; -(x+1) <= -(y+1) iff y<=x
 const lebIntPos = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       boolMotive,
       lam(aps(kc('lebNat'), v(2), v(0))),
       lam(kc('false')),
+      v(0),
     ),
   ),
 )
@@ -202,56 +226,65 @@ const lebIntPos = lam(
 const lebIntNeg = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       boolMotive,
       lam(kc('true')),
       lam(aps(kc('lebNat'), v(0), v(2))),
+      v(0),
     ),
   ),
 )
 
 const lebIntValue = lam(
-  aps(v(0), lam(intToBool), kc('lebIntPos'), kc('lebIntNeg')),
+  aps(
+    kc('intRec'),
+    lam(intToBool),
+    kc('lebIntPos'),
+    kc('lebIntNeg'),
+    v(0),
+  ),
 )
 
 const context = contextWithSignature([
   { name: 'Nat', type: ty(0) },
   { name: 'zero', type: kc('Nat') },
   { name: 'succ', type: pi('many', kc('Nat'), kc('Nat')) },
+  { name: 'natRec', type: natRecType },
   { name: 'plus', type: natToNatToNat },
   { name: 'times', type: natToNatToNat },
   { name: 'Int', type: ty(0) },
   { name: 'pos', type: pi('many', kc('Nat'), kc('Int')) },
   { name: 'negSucc', type: pi('many', kc('Nat'), kc('Int')) },
+  { name: 'intRec', type: intRecType },
   { name: 'Bool', type: ty(0) },
   { name: 'true', type: kc('Bool') },
   { name: 'false', type: kc('Bool') },
   { name: 'negPosCase', type: natToInt },
   { name: 'negNegCase', type: natToInt },
   { name: 'neg', type: intToInt },
-  { name: 'mulPos', type: pi('many', natTerm, intToInt) },
-  { name: 'mulNeg', type: pi('many', natTerm, intToInt) },
+  { name: 'mulPos', type: pi('many', kc('Nat'), intToInt) },
+  { name: 'mulNeg', type: pi('many', kc('Nat'), intToInt) },
   { name: 'lebNatBase', type: natToBool },
   {
     name: 'lebNatStep',
-    type: pi('many', natTerm, pi('many', natToBool, natToBool)),
+    type: pi('many', kc('Nat'), pi('many', natToBool, natToBool)),
   },
-  { name: 'lebNat', type: pi('many', natTerm, natToBool) },
-  { name: 'lebIntPos', type: pi('many', natTerm, intToBool) },
-  { name: 'lebIntNeg', type: pi('many', natTerm, intToBool) },
+  { name: 'lebNat', type: pi('many', kc('Nat'), natToBool) },
+  { name: 'lebIntPos', type: pi('many', kc('Nat'), intToBool) },
+  { name: 'lebIntNeg', type: pi('many', kc('Nat'), intToBool) },
 ])
 
 const def = (n: string, t: Term): void =>
   defineConstant(n, evaluate([], t))
 
-def('Nat', natTerm)
 def('zero', zeroValue)
 def('succ', succValue)
+def('natRec', natRecValue)
 def('plus', plusValue)
 def('times', timesValue)
-def('Int', intTerm)
 def('pos', posValue)
 def('negSucc', negSuccValue)
+def('intRec', intRecValue)
 def('negPosCase', negPosCase)
 def('negNegCase', negNegCase)
 def('neg', negValue)
@@ -309,7 +342,7 @@ function order(name: string, lhs: Term, rhs: Term): void {
 
 // multiplication, all four sign cases plus the absorbing zero and unit.
 ok('mult : Int -> Int -> Int type-checks', () => {
-  check(context, multValue, evaluate([], pi('many', intTerm, intToInt)))
+  check(context, multValue, evaluate([], pi('many', kc('Int'), intToInt)))
 })
 computesInt(
   'mult (pos 2) (pos 3) = pos 6',
@@ -347,7 +380,7 @@ ok('lebInt : Int -> Int -> Bool type-checks', () => {
   check(
     context,
     lebIntValue,
-    evaluate([], pi('many', intTerm, intToBool)),
+    evaluate([], pi('many', kc('Int'), intToBool)),
   )
 })
 order('2 <= 5 is true', aps(kc('lebInt'), posN(2), posN(5)), kc('true'))
