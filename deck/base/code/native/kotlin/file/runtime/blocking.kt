@@ -48,6 +48,48 @@ object blocking {
     }
   }
 
+  // a refusal or a carried out read, as the record the public module reads: the code name, step and host text, then
+  // the bytes
+  private fun bytesRaw(refusal: MutableList<String>, body: ByteArray): BytesRaw =
+    BytesRaw(refusal = refusal[0], step = refusal[1], note = refusal[2], body = body)
+
+  // a channel read to its end in 64 KiB reads
+  private fun readToEnd(open: java.nio.channels.ReadableByteChannel): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = java.nio.ByteBuffer.allocate(65536)
+    while (true) {
+      buffer.clear()
+      val count = open.read(buffer)
+      if (count < 0) break
+      out.write(buffer.array(), 0, count)
+    }
+    return out.toByteArray()
+  }
+
+  // `readPath` with nothing decoded: the channel's opening is the `open` step and the reads the `read` step
+  fun readBytesPath(path: String): BytesRaw {
+    val channel =
+      try {
+        Files.newByteChannel(Paths.get(path))
+      } catch (error: kotlin.Exception) {
+        return bytesRaw(refused(error, "open"), ByteArray(0))
+      }
+
+    return try {
+      channel.use { open -> bytesRaw(carried(), readToEnd(open)) }
+    } catch (error: kotlin.Exception) {
+      bytesRaw(refused(error, "read"), ByteArray(0))
+    }
+  }
+
+  // all of standard input to its end, the `read` step, as node's readFileSync(0) names it
+  fun readInput(): BytesRaw =
+    try {
+      bytesRaw(carried(), System.`in`.readBytes())
+    } catch (error: kotlin.Exception) {
+      bytesRaw(refused(error, "read"), ByteArray(0))
+    }
+
   // a symbolic link is followed, so a link to nothing is not there
   fun existsPath(path: String): Boolean =
     try {

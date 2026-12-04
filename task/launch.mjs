@@ -43,7 +43,7 @@ const pin = JSON.parse(readFileSync(join(ROOT, 'task', 'stage0.json'), 'utf8'))
 const bundle = join(homedir(), '.base', '@term', 'code', 'stage0', pin.id, 'compile.mjs')
 
 if (!existsSync(bundle) || sha(readFileSync(bundle)) !== pin.id) {
-  console.error(`launch: stage0 ${pin.id} is not installed at ${bundle}. Install it: pnpm --dir ${ROOT} run stage0:pin`)
+  console.error(`launch: stage0 ${pin.id} is not installed at ${bundle}. Install it: pnpm --dir ${ROOT} term:boot --install`)
   process.exit(1)
 }
 

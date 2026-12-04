@@ -9,6 +9,7 @@
 //
 // Reached only through the public file/blocking API, which has already ruled out a missing path.
 mod blocking {
+    use super::BytesRaw;
     use super::StatRaw;
 
     // runtime-include: refusal.rs
@@ -70,6 +71,49 @@ mod blocking {
                 out
             }
             Err(failure) => refused(&failure, "read"),
+        }
+    }
+
+    // a refusal or a carried out read, as the record the public module reads: the code name, step and host text, then
+    // the bytes
+    fn bytes_raw(refusal: Vec<String>, body: Vec<u8>) -> BytesRaw {
+        let mut parts = refusal.into_iter();
+
+        BytesRaw {
+            refusal: parts.next().unwrap_or_default(),
+            step: parts.next().unwrap_or_default(),
+            note: parts.next().unwrap_or_default(),
+            body,
+        }
+    }
+
+    // `read_path` with nothing decoded: the `open` step, then the `read` step
+    pub fn read_bytes_path(path: String) -> BytesRaw {
+        use std::io::Read;
+
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(failure) => return bytes_raw(refused(&failure, "open"), Vec::new()),
+        };
+
+        let mut bytes = Vec::new();
+
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => bytes_raw(carried(), bytes),
+            Err(failure) => bytes_raw(refused(&failure, "read"), Vec::new()),
+        }
+    }
+
+    // all of standard input to its end, the `read` step, as node's readFileSync(0) names it. An interrupted read is
+    // retried by read_to_end
+    pub fn read_input() -> BytesRaw {
+        use std::io::Read;
+
+        let mut bytes = Vec::new();
+
+        match std::io::stdin().lock().read_to_end(&mut bytes) {
+            Ok(_) => bytes_raw(carried(), bytes),
+            Err(failure) => bytes_raw(refused(&failure, "read"), Vec::new()),
         }
     }
 

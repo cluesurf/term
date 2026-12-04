@@ -73,6 +73,8 @@ form judge-state
   link struct-ctors, like hash, like text, like text
   link struct-projs, like hash, like text, like struct-proj-info
   link cofix, like hash, like text, like boolean
+  link globals, like hash, like text, like kernel-value
+  link meta-check-depth, like number
 
 task new-state
   like judge-state
@@ -93,6 +95,8 @@ task new-state
       bind struct-ctors, make hash
       bind struct-projs, make hash
       bind cofix, make hash
+      bind globals, make hash
+      bind meta-check-depth, 0
 
 task define-constant
   take st, like judge-state
@@ -201,6 +205,7 @@ task reset-metas
   save st/meta-solution, make hash
   save st/meta-trail, make list
   save st/next-meta, 0
+  save st/meta-check-depth, 0
 
 # A REFUSED CHECK LEAVES NO SOLUTION (term-self-host-001-0786). Every solution is pushed on the trail, so a caller that
 # tries a kernel step marks the trail first and, when the step raises or answers false, takes back every solution made
@@ -1109,7 +1114,9 @@ task e-snd
 
   back make kernel-elim/snd
 
-# a neutral, rigid or flexible head with one more eliminator, none for any other value
+# a neutral, rigid or flexible head with one more eliminator, none for any other value.
+# Never propagate `proof: true` across eliminators (e-j, e-fst, e-snd, e-app): an eliminated proof variable
+# (such as J(h, \y.\_. Nat, 0) where h : Id True triv triv) can inhabit a non-Prop Type.
 task extend-stuck
   take val, like kernel-value
   take el, like kernel-elim
@@ -1120,15 +1127,6 @@ task extend-stuck
     case neutral
       link head
       link spine
-      link proof
-      fork test, is-equal(proof, true)
-        hold
-          save made
-            make kernel-value/neutral
-              bind head, head
-              bind spine, with-elim(spine, el)
-              bind proof, true
-          back make(some, made)
       save made
         make kernel-value/neutral
           bind head, head
@@ -1287,9 +1285,10 @@ form renaming
   link codomain, like number
   link map, like hash, like number, like number
 
-# invert a spine: only a list of distinct bound variables is a pattern
+# invert a spine: only a list of distinct in-scope bound variables is a pattern
 task invert-spine
   take st, like judge-state
+  take lv, like number
   take sp, like list, like kernel-elim
   like maybe, like renaming
   mark private
@@ -1307,6 +1306,9 @@ task invert-spine
             link head
             link spine
             fork test, is-unequal(spine/length, 0)
+              hold
+                back make none
+            fork test, or(is-below(head, 0), is-minimum(head, lv))
               hold
                 back make none
             fork test, map/has(head)
@@ -1469,8 +1471,114 @@ task rename-spine
         save trm, t-j(trm, rename-value(st, meta-id, ren, lv, motive), rename-value(st, meta-id, ren, lv, base), lit-level(0))
   back trm
 
-# solve `?id spine := rhs`. False when the spine is not a pattern or the scope or occurs check fails: the original
-# caught every throw of the renaming, and so does this guard
+# relax outer erased (`0`) binders on a contextual type-level meta `(0 x1 : T1) -> ... -> Sort` when checking an
+# inverted solution, because `elaborating-terms.tree`'s `contextual-meta-of` wraps type metas in `erased-pi`
+task is-sort-value
+  take val, like kernel-value
+  like boolean
+  mark private
+
+  sift val
+    case prop
+      back true
+    case type
+      back true
+    case sort
+      back true
+    miss
+      back false
+
+task is-erased-type-meta
+  take st, like judge-state
+  take ty, like kernel-value
+  take lv, like number
+  take remaining, like number
+  like boolean
+  mark private
+
+  save forced, force(st, ty)
+  fork test, is-maximum(remaining, 0)
+    hold
+      back is-sort-value(forced)
+  sift forced
+    case pi
+      link mult
+      link codomain
+      fork test, is-unequal(mult, 0)
+        hold
+          back false
+      back is-erased-type-meta(st, close-over(st, codomain, neutral-var(lv)), add(lv, 1), subtract(remaining, 1))
+    miss
+      back false
+
+task relax-pi-term
+  take trm, like kernel-term
+  take remaining, like number
+  like kernel-term
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold
+      back trm
+  sift trm
+    case pi
+      link domain
+      link codomain
+      back
+        make kernel-term/pi
+          bind mult, mult-many()
+          bind domain, domain
+          bind codomain, relax-pi-term(codomain, subtract(remaining, 1))
+    miss
+      back trm
+
+task relax-erased-type-meta
+  take st, like judge-state
+  take ty, like kernel-value
+  take remaining, like number
+  like kernel-value
+  mark private
+
+  save empty, make list
+  save quoted, quote(st, 0, ty)
+  back evaluate(st, empty, relax-pi-term(quoted, remaining))
+
+# verify a candidate metavariable solution against its declared type without leaking state on refusal
+task check-solution-ok
+  take st, like judge-state
+  take ctx, like context
+  take solution, like kernel-term
+  take expected, like kernel-value
+  take arity, like number
+  like boolean
+  mark private
+
+  fork test, is-minimum(st/meta-check-depth, 16)
+    hold
+      back false
+  save target, expected
+  fork test, and(is-above(arity, 0), is-erased-type-meta(st, expected, 0, arity))
+    hold
+      save target, relax-erased-type-meta(st, expected, arity)
+  save fuel, st/unfold-fuel
+  save prev-globals, st/globals
+  save st/meta-check-depth, add(st/meta-check-depth, 1)
+  fork
+    mark unsafe
+    check(st, ctx, solution, target)
+    save st/meta-check-depth, subtract(st/meta-check-depth, 1)
+    save st/globals, prev-globals
+    back true
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    save st/meta-check-depth, subtract(st/meta-check-depth, 1)
+    save st/globals, prev-globals
+    back false
+  back false
+
+# solve `?id spine := rhs`. False when the spine is not a pattern, the scope or occurs check fails, or the inverted
+# solution fails type-checking against the metavariable's declared type
 task solve-meta
   take st, like judge-state
   take lv, like number
@@ -1480,7 +1588,10 @@ task solve-meta
   like boolean
   mark private
 
-  sift invert-spine(st, sp)
+  fork test, or(is-equal(st/meta-type/has(id), false), st/meta-solution/has(id))
+    hold
+      back false
+  sift invert-spine(st, lv, sp)
     case none
       back false
     case some
@@ -1498,6 +1609,20 @@ task solve-meta
             hook hold
               save solution, t-lam(solution)
               save i, add(i, 1)
+          save mark, meta-mark(st)
+          save base-ctx
+            make context
+              bind level, 0
+              bind env, make list
+              bind types, make list
+              bind mults, make list
+              bind names, make list
+              bind globals, st/globals
+          save meta-ty, st/meta-type/get(id)
+          fork test, is-equal(check-solution-ok(st, base-ctx, solution, meta-ty, ren/codomain), false)
+            hold
+              meta-undo(st, mark)
+              back false
           save empty, make list
           st/meta-solution/set(id, evaluate(st, empty, solution))
           push(st/meta-trail, id)
@@ -2723,7 +2848,23 @@ task struct-eta-match-mod
   save st/unfold-fuel, subtract(st/unfold-fuel, 1)
   back matched
 
-# whether a value is a proof (an inhabitant of a proposition P : Prop), subject to definitional proof irrelevance
+task all-app-spine
+  take sp, like list, like kernel-elim
+  like boolean
+  mark private
+
+  walk sp
+    take el
+    sift el
+      case app
+        turn next
+      miss
+        back false
+  back true
+
+# whether a value is a proof (an inhabitant of a proposition P : Prop), subject to definitional proof irrelevance.
+# Only bare proof variables (empty spine) and fully-applied proof-returning constants (exact arity, app frames only)
+# qualify; eliminated neutrals (J, fst, snd, app) and over-applied constants never inherit proof irrelevance.
 task is-proof-value
   take st, like judge-state
   take val, like kernel-value
@@ -2732,12 +2873,13 @@ task is-proof-value
 
   sift val
     case neutral
+      link spine
       link proof
-      back is-equal(proof, true)
+      back and(is-equal(proof, true), is-equal(spine/length, 0))
     case rigid
       link name
       link spine
-      fork test, and(st/prop-consts/has(name), is-minimum(spine/length, st/prop-consts/get(name)))
+      fork test, and(st/prop-consts/has(name), and(is-equal(spine/length, st/prop-consts/get(name)), all-app-spine(spine)))
         hold
           back true
       back false
@@ -3557,6 +3699,7 @@ task context-with-signature
   walk signature
     take entry
     globals/set(entry/name, evaluate(st, empty, entry/type))
+  save st/globals, globals
   back
     make context
       bind level, 0
@@ -3822,6 +3965,7 @@ task infer
   take trm, like kernel-term
   like inferred
 
+  save st/globals, ctx/globals
   sift trm
     case var
       link index
@@ -4056,6 +4200,7 @@ task check
   take given-expected, like kernel-value
   like list, like unknown
 
+  save st/globals, ctx/globals
   save expected, force(st, given-expected)
   save tag, trm/tag
 

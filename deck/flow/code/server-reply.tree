@@ -1,17 +1,46 @@
 # The messages the language server writes back, and the reading of a request's parameters every handler shares.
-# A message is the host's JSON value (`like dynamic`), as framing.tree reads and writes it, so a reply prints exactly
-# as it did, key order and all.
+# A message is @term/base/json's value (`like dynamic`), as framing.tree reads and writes it, built and read here
+# through @term/base/json alone, so a reply builds on every backend (item term-self-host-001-1863). On node that value
+# is the host's own JSON, built field by field in the original's key order, so a reply prints exactly as it did.
 #
 # Ported from server.ts (term-cli-in-term-0100, part 1 of 5). The decisions:
-#   - `ParamsError` (a class private to server.ts) is a host error carrying the mark `Symbol.for("term.flow.params")`,
-#     raised by `raise-params` and told apart by `is-params-error`, so the dispatcher answers it InvalidParams and
-#     anything else InternalError as the original did. Its message is the original's word for word
+#   - `ParamsError` (a class private to server.ts) is the exception `params-refusal`, raised by `raise-params` with
+#     the original's message word for word as `said`, and told apart by `is-params-error`, so the dispatcher answers
+#     it InvalidParams and anything else InternalError as the original did; `problem-text` is the text a reply says
 #   - `need(value, what)` is `require-param`: `need` is a word of Term's own
-#   - `positionOf` answers geometry.tree's `lsp-position`, clamped at zero by the host's `Math.max`, so a position
-#     the client sent as `NaN` reads as it read
+#   - `positionOf` answers geometry.tree's `lsp-position`, a negative line or character read as zero, as the host's
+#     `Math.max(0, n)` read it (a JSON number is never `NaN`), and a fraction dropped, since the field is a whole
+#     number on every backend (the protocol sends only whole ones)
 
 load ./geometry
   find lsp-position
+
+load @term/base/json
+  find get-field
+  find json-kind
+  find as-number
+  find is-null
+  find is-object
+  find is-text
+  find as-text
+  find make-object
+  find set-field
+  find from-text
+  find from-number
+  find make-null
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/exception
+  find exception
+
+# the InvalidParams kind of failure: a request missing what it must carry. `said` is what the client is told
+form params-refusal
+  like exception
+    bind note, <Invalid params>
+    link said, like text
 
 # the codes a JSON-RPC error carries (the LSP's own, beside the protocol's)
 task invalid-params-code
@@ -34,30 +63,43 @@ task method-not-found-code
 
   back -32601
 
-bind result-reply
+# `{ jsonrpc: '2.0', id: message.id, result }`
+task result-reply
   take message, like dynamic
   take result, like dynamic
   like dynamic
-  case node
-    text <(\{ jsonrpc: "2.0", id: $message.id, result: $result \})>
+  mark private
 
-bind notification
+  save reply, set-field(make-object(), <jsonrpc>, from-text(<2.0>))
+  save reply, set-field(reply, <id>, get-field(message, <id>))
+  back set-field(reply, <result>, result)
+
+# `{ jsonrpc: '2.0', method, params }`
+task notification
   take method, like text
   take params, like dynamic
   like dynamic
-  case node
-    text <(\{ jsonrpc: "2.0", method: $method, params: $params \})>
+  mark private
+
+  save reply, set-field(make-object(), <jsonrpc>, from-text(<2.0>))
+  save reply, set-field(reply, <method>, from-text(method))
+  back set-field(reply, <params>, params)
 
 # `{ jsonrpc: '2.0', id, error: { code, message } }`
-bind failure-reply
+task failure-reply
   take id, like dynamic
   take code, like number
   take message, like text
   like dynamic
-  case node
-    text <(\{ jsonrpc: "2.0", id: $id, error: \{ code: $code, message: $message \} \})>
+  mark private
 
-# the answer to a request (a bind is written into its caller, so each is a task its callers and a test can reach)
+  save error, set-field(make-object(), <code>, from-number(to-decimal(code)))
+  save error, set-field(error, <message>, from-text(message))
+  save reply, set-field(make-object(), <jsonrpc>, from-text(<2.0>))
+  save reply, set-field(reply, <id>, id)
+  back set-field(reply, <error>, error)
+
+# the answer to a request (each is a task its callers and a test can reach)
 task respond
   take message, like dynamic
   take result, like dynamic
@@ -80,16 +122,19 @@ task error-reply
 
   back failure-reply(id, code, message)
 
-bind log-params
+# `{ type: 1, message }`
+task log-params
   take message, like text
   like dynamic
-  case node
-    text <(\{ type: 1, message: $message \})>
+  mark private
 
-bind null-value
+  save params, set-field(make-object(), <type>, from-number(to-decimal(1)))
+  back set-field(params, <message>, from-text(message))
+
+task null-value
   like dynamic
-  case node
-    text <null>
+
+  back make-null()
 
 task log-message
   take body, like text
@@ -99,69 +144,83 @@ task log-message
 
 # ---- the parameters ----
 
-bind raise-params
+task raise-params
   take message, like text
   like void
-  case node
-    text <(() =\> \{ throw Object.assign(new Error($message), \{ [Symbol.for("term.flow.params")]: true \}) \})()>
 
-bind has-params-mark
-  take problem, like dynamic
-  like boolean
-  case node
-    text <(($problem)?.[Symbol.for("term.flow.params")] === true)>
+  halt params-refusal
+    bind said, read message
 
 # whether a problem is the InvalidParams kind `raise-params` raises
 task is-params-error
-  take problem, like dynamic
+  take problem, like exception
   like boolean
 
-  back has-params-mark(problem)
+  # by its form: a `fork case` with no case for the problem raises it again
+  back is-equal(problem/form, <params-refusal>)
 
-bind is-missing
+# what a reply tells the client of a problem: what `raise-params` said, or the problem's note, which is a host
+# error's message as `String(error?.message ?? error)` read it
+task problem-text
+  take problem, like exception
+  like text
+
+  fork test, is-params-error(problem)
+    hold
+      fork case, read problem
+        case params-refusal
+          back said
+  # written into a text, not handed back bare: rust moved the field out of the exception (E0507, item 1887)
+  back <{problem/note}>
+
+# `value === undefined || value === null`: @term/base/json reads an absent field as null
+task is-missing
   take value, like dynamic
   like boolean
-  case node
-    text <($value === undefined || $value === null)>
+  mark private
 
-bind position-in
+  back is-null(value)
+
+# whether a field of a JSON value is a number
+task is-number-field
+  take value, like dynamic
+  take key, like text
+  like boolean
+  mark private
+
+  back is-equal(json-kind(get-field(value, key)), <number>)
+
+# `params?.position` (proof-state.tree reads it too)
+task position-in
   take params, like dynamic
   like dynamic
-  case node
-    text <($params)?.position>
 
-# `p && typeof p.line === 'number' && typeof p.character === 'number'`
-bind is-position
+  back get-field(params, <position>)
+
+# `p && typeof p.line === 'number' && typeof p.character === 'number'`: a value that is not an object has neither
+task is-position
   take value, like dynamic
   like boolean
-  case node
-    text <(Boolean($value) && typeof $value.line === "number" && typeof $value.character === "number")>
 
-bind line-at-least-zero
+  fork test, is-object(value)
+    miss
+      back false
+  back and(is-number-field(value, <line>), is-number-field(value, <character>))
+
+# `Math.max(0, n)` of a number field, as a whole number (a protocol line or character is one)
+task at-least-zero
   take value, like dynamic
+  take key, like text
   like number
-  case node
-    text <Math.max(0, $value.line)>
+  mark private
 
-bind character-at-least-zero
-  take value, like dynamic
-  like number
-  case node
-    text <Math.max(0, $value.character)>
+  save given, to-number(as-number(get-field(value, key)))
+  fork test, is-below(given, 0)
+    hold
+      back 0
+  back given
 
-bind uri-in
-  take params, like dynamic
-  like dynamic
-  case node
-    text <($params)?.textDocument?.uri>
-
-bind is-text-value
-  take value, like dynamic
-  like boolean
-  case node
-    text <(typeof $value === "string")>
-
-# a parameter the request must carry: refused InvalidParams as `missing <what>` when it is undefined or null
+# a parameter the request must carry: refused InvalidParams as `missing <what>` when it is absent or null
 task require-param
   take value, like dynamic
   take what, like text
@@ -180,14 +239,14 @@ task position-of
   fork test, is-position(given)
     miss
       raise-params(<missing or malformed position>)
-  back make(lsp-position, bind(line, line-at-least-zero(given)), bind(character, character-at-least-zero(given)))
+  back make(lsp-position, bind(line, at-least-zero(given, <line>)), bind(character, at-least-zero(given, <character>)))
 
 task uri-of
   take params, like dynamic
   like text
 
-  save given, uri-in(params)
-  fork test, is-text-value(given)
+  save given, get-field(get-field(params, <textDocument>), <uri>)
+  fork test, is-text(given)
     miss
       raise-params(<missing textDocument.uri>)
-  back given
+  back as-text(given)
