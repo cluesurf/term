@@ -12,15 +12,20 @@
 #
 # Ported from deck/test/code/compiler-oracles.ts (term-cli-in-term-0109). The decisions:
 #   - a check that answered a violation or `null` answers a list of none or one, so `check-all` concatenates them
-#   - the compiler and the four emitters are docked (compile/compile.ts and compile/<backend>.ts are TypeScript); the
-#     parser is loaded, being parser/tree.tree already
+#   - the compile is compile/program-entry.tree's `compile-text`, its TypeScript program-entry's `emit-typescript`, and
+#     the four emitters their Term ports (ts-program, rust-program, kotlin-program, swift-program), each called as its
+#     face (compile/<backend>.ts) called it, with the compile's own wake (empty when the build made none) and a refused
+#     emit raised as the face's thrown `Error`. The resolver accepts either `caller-hands` (decision 2086 of
+#     term/self-host/change/001-finish-self-host) or a legacy TypeScript resolver function so existing callers keep
+#     working while `compiler-hunt` and `hunt-command` migrate. The parser is loaded, being parser/tree.tree already
 #   - the original handed each compile's time to an optional `timed` callback; here the private `emit-run` and
 #     `deterministic-run` answer the times with their verdicts, and `audit-corpus` keeps the fastest
 #   - `EMIT_BACKENDS` is `emit-backends`, a list of named tasks; `auditCorpus`'s options are the record `audit-ask`,
 #     whose `perf-budget-ms` falls to -1 when left out, which means no perf check (a budget is never below 0); in
 #     `check-ask` it falls to the original's 1000
 #   - a caught throw is printed by its note, and a time is the clock's whole milliseconds
-#   - what the compiler and the emitters answer is read in binds (they are kept @term/make docks, decision 135)
+#   - what the compiler answers is read from its `compile-result`: `ok`, the program (empty for a file that is not a
+#     program, as compile.ts answered it) and the wake (set only on the optimized build's emit, as compile.ts set it)
 
 load @term/base/list
   find list
@@ -41,12 +46,38 @@ load @term/make/parser/tree
 load @term/make/parser/token
   find token-source
 
-dock load
-  load <@term/make/code/compile/compile>, name compiling-module
-  load <@term/make/code/compile/typescript>, name typescript-module
-  load <@term/make/code/compile/rust>, name rust-module
-  load <@term/make/code/compile/kotlin>, name kotlin-module
-  load <@term/make/code/compile/swift>, name swift-module
+load @term/make/compile/program-entry
+  find caller-hands
+  find compile-result
+  find compile-text
+  find text-request
+  find emit-typescript, name entry-typescript
+
+load @term/make/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find walked-module
+
+load @term/make/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @term/make/compile/node
+  find statement
+  find twin
+
+load @term/make/compile/ts-program
+  find emit-type-script
+  find new-raise-memo
+
+load @term/make/compile/rust-program
+  find emit-rust
+
+load @term/make/compile/kotlin-program
+  find emit-kotlin
+
+load @term/make/compile/swift-program
+  find emit-swift
 
 form oracle-violation
   # `round-trip`, `deterministic`, `backend-emit`, `perf` or `crash`
@@ -54,26 +85,26 @@ form oracle-violation
   link detail, like text
   link input, like text
 
-# a backend's emitter, a host module's: it can raise `failure`, and a record's task raises only its `halt` lines
+# a backend's emitter, an emitter port: it can raise `failure`, and a record's task raises only its `halt` lines
 # (decision 086 of note/project/term/self-host/change/001-finish-self-host)
 form emit-backend
   link name, like text
   link emit
     like task
-      take program, like dynamic
+      take program, like list, like statement
       take wake, like dynamic
-      like dynamic
+      like text
       halt failure
 
-form emit-ask
-  link wake, like dynamic
+# what the TypeScript emitter refused, kept across the emit: its `fail` may not raise (a task value raises only what
+# its type declares, and ts-program's `fail` declares nothing), so the first refusal is raised once the emit answers
+form oracle-refusals
+  mark shared
+  link reasons, like list, like text
 
 form oracle-source
   link file, like text
   link text, like text
-
-form oracle-options
-  link resolve, like dynamic
 
 form compiled-emit
   link compiled, like boolean
@@ -132,37 +163,141 @@ form corpus-audit
   link violations, like list, like file-violation
   link slowest, like list, like file-time
 
-# what the compiler and the emitters answer (kept @term/make docks, decision 135): whether it compiled, its program and
-# wake, its TypeScript, and whether an emitter gave no code
-bind oracle-ok
-  take result, like dynamic
-  like boolean
-  case node
-    text <Boolean($result.ok)>
-
-bind oracle-program-of
-  take result, like dynamic
-  like dynamic
-  case node
-    text <$result.program>
-
-bind oracle-wake-of
-  take result, like dynamic
-  like dynamic
-  case node
-    text <$result.wake>
-
-bind oracle-typescript-of
-  take result, like dynamic
-  like text
-  case node
-    text <$result.typescript>
-
+# whether an emitter gave no code
 bind oracle-empty-emit
   take emitted, like dynamic
   like boolean
   case node
     text <(typeof $emitted !== "string" || $emitted.length === 0)>
+
+# an absent wake is an empty list, matching `options?.wake ?? []` in each backend face
+bind oracle-wake-list
+  take wake, like dynamic
+  like dynamic
+  case node
+    text <<(Array.isArray($wake) ? $wake : [])>>
+
+bind oracle-is-hands
+  take given, like dynamic
+  like boolean
+  case node
+    text <<(typeof $given === "object" && $given !== null && typeof $given.resolve === "function" && typeof $given.parse === "function")>>
+
+bind oracle-as-hands
+  take given, like dynamic
+  like caller-hands
+  case node
+    text <$given>
+
+bind oracle-is-fn
+  take given, like dynamic
+  like boolean
+  case node
+    text <<(typeof $given === "function")>>
+
+bind oracle-resolve-raw
+  take resolve, like dynamic
+  take path, like text
+  take from, like text
+  take how, like maybe, like module-load-how
+  like dynamic
+  case node
+    text <<($resolve($path, $from, $how.form === "some" ? $how.value : undefined))>>
+
+bind oracle-has-source
+  take found, like dynamic
+  like boolean
+  case node
+    text <<($found !== undefined && $found !== null)>>
+
+bind oracle-as-source
+  take found, like dynamic
+  like module-source
+  case node
+    text <$found>
+
+# the wake a compile made, as compile.ts handed it: the optimized build's own (or empty when absent), else empty. Held
+# as dynamic and handed straight to each emitter's typed parameter: wake-group is a form of two files of the closure
+# (program-warnings, ts-assemble), and an alias of it binds the other one (T-1990)
+task oracle-wake-of
+  take result, like compile-result
+  like dynamic
+  mark private
+
+  fork test, result/optimized
+    hold
+      back oracle-wake-list(result/wake)
+  save none, make list
+  back none
+
+# build caller-hands around a legacy TypeScript resolver function (or absent resolver), as compile.ts's requestOf made
+# them: a parse memo of 2048, a fresh walk memo it does not keep, no twin rewrite, every file clean, and no census hook
+task build-oracle-hands
+  take has-resolve, like boolean
+  take given, like dynamic
+  like caller-hands
+  mark private
+
+  save memo, fresh-parse-memo(2048)
+  save resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+      fork test, has-resolve
+        hold
+          save found, oracle-resolve-raw(given, path, from, how)
+          fork test, oracle-has-source(found)
+            hold
+              save loaded, oracle-as-source(found)
+              back make(some, loaded)
+      back make none
+  save parse
+    task
+      take unit, like token-source
+      like parse-result
+      back parse-remembered(memo, make(module-source, bind(file, unit/file), bind(text, unit/text)))
+  save adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+      back twins
+  save clean
+    task
+      take file, like text
+      like boolean
+      back true
+  save on-load
+    task
+      take file, like text
+      take graph, like dynamic
+      like boolean
+      back true
+  save walked, like hash, like text, like walked-module
+    make hash
+  back
+    make caller-hands
+      bind has-resolve, has-resolve
+      bind resolve, resolve
+      bind parse, parse
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+
+# accept either caller-hands (decision 2086) or a legacy TypeScript resolver function
+task oracle-hands-of
+  take given, like dynamic
+  like caller-hands
+  mark private
+
+  fork test, oracle-is-hands(given)
+    hold
+      back oracle-as-hands(given)
+  back build-oracle-hands(oracle-is-fn(given), given)
 
 # the clock, in whole milliseconds; only the difference of two readings means anything
 task oracle-clock
@@ -195,37 +330,78 @@ task oracle-slowest
 
   back take-first(sort-by(found, oracle-slower-first), 5)
 
-task emit-with-type-script
-  take program, like dynamic
-  take wake, like dynamic
-  like dynamic
+# the fail the Rust and Kotlin emitters are handed: a refused emit raises, as the faces' fail threw
+task oracle-refused
+  take reason, like text
+  like boolean
   mark private
 
-  back typescript-module/emit-type-script(program, make(emit-ask, bind(wake, wake)))
+  halt <{reason}>
+
+# compile/typescript.ts emitTypeScript(program, { wake }): every other option at the face's default
+task emit-with-type-script
+  take program, like list, like statement
+  take wake, like dynamic
+  like text
+  mark private
+
+  save refusals, make(oracle-refusals, bind(reasons, make list))
+  save fail
+    task
+      take reason, like text
+      like boolean
+      refusals/reasons/push(reason)
+      back true
+  save variants, make list
+  save exceptions, make list
+  save runtime, make list
+  save context, like maybe, like list, like statement
+    make none
+  save raises, new-raise-memo()
+  save text, emit-type-script(program, context, variants, false, exceptions, false, <node>, false, false, wake, runtime, raises, fail)
+  fork test, is-above(refusals/reasons/length, 0)
+    hold
+      save first, refusals/reasons/0
+      halt <{first}>
+  back text
 
 task emit-with-rust
-  take program, like dynamic
+  take program, like list, like statement
   take wake, like dynamic
-  like dynamic
+  like text
   mark private
 
-  back rust-module/emit-rust(program, make(emit-ask, bind(wake, wake)))
+  # the emitter raises number-mismatch too, which the face threw as it is: raised on as a failure of the same note
+  fork
+    mark unsafe
+    back emit-rust(program, wake, false, oracle-refused)
+  halt take
+    take problem
+    save note, problem/note
+    halt <{note}>
 
 task emit-with-kotlin
-  take program, like dynamic
+  take program, like list, like statement
   take wake, like dynamic
-  like dynamic
+  like text
   mark private
 
-  back kotlin-module/emit-kotlin(program, make(emit-ask, bind(wake, wake)))
+  # the emitter raises number-mismatch too, which the face threw as it is: raised on as a failure of the same note
+  fork
+    mark unsafe
+    back emit-kotlin(program, wake, false, oracle-refused)
+  halt take
+    take problem
+    save note, problem/note
+    halt <{note}>
 
 task emit-with-swift
-  take program, like dynamic
+  take program, like list, like statement
   take wake, like dynamic
-  like dynamic
+  like text
   mark private
 
-  back swift-module/emit-swift(program, make(emit-ask, bind(wake, wake)))
+  back emit-swift(program, wake, false)
 
 # the emitters the backend-emit oracle drives, in order, each handed the compile's own wake
 task emit-backends
@@ -320,20 +496,22 @@ task check-round-trip
 
   back none
 
-# one compile and its time
+# one compile: compile.ts `compile({ file, text }, { resolve })`, the caller's hands in place of its resolver
 task compile-once
   take text, like text
-  take resolve, like dynamic
+  take hands, like caller-hands
   take file, like text
-  like dynamic
+  like compile-result
   mark private
 
-  back compiling-module/compile(make(oracle-source, bind(file, file), bind(text, text)), make(oracle-options, bind(resolve, resolve)))
+  save request, text-request(file, text)
+  save request/hands, make(some, hands)
+  back compile-text(request)
 
 # compiling twice must give the same output, with the time of each compile that answered
 task deterministic-run
   take text, like text
-  take resolve, like dynamic
+  take hands, like caller-hands
   take file, like text
   like timed-checks
   mark private
@@ -342,17 +520,17 @@ task deterministic-run
   fork
     mark unsafe
     host started, oracle-clock()
-    host first, compile-once(text, resolve, file)
+    host first, compile-once(text, hands, file)
     times/push(subtract(oracle-clock(), started))
     host again, oracle-clock()
-    host second, compile-once(text, resolve, file)
+    host second, compile-once(text, hands, file)
     times/push(subtract(oracle-clock(), again))
-    host first-ok, oracle-ok(first)
-    host second-ok, oracle-ok(second)
+    host first-ok, first/ok
+    host second-ok, second/ok
     fork test, is-unequal(first-ok, second-ok)
       hold
         back make(timed-checks, bind(compiled, true), bind(violations, violation-of(<deterministic>, <compile ok differs across runs ({first-ok} vs {second-ok})>, text)), bind(times, times))
-    fork test, and(first-ok, is-unequal(oracle-typescript-of(first), oracle-typescript-of(second)))
+    fork test, and(first-ok, is-unequal(entry-typescript(first), entry-typescript(second)))
       hold
         back make(timed-checks, bind(compiled, true), bind(violations, violation-of(<deterministic>, <emitted TypeScript differs across identical runs>, text)), bind(times, times))
     back make(timed-checks, bind(compiled, true), bind(violations, make list), bind(times, times))
@@ -367,34 +545,51 @@ task check-deterministic
   take file, like text, fall <o.tree>
   like list, like oracle-violation
 
-  back deterministic-run(text, resolve, file)/violations
+  back deterministic-run(text, oracle-hands-of(resolve), file)/violations
 
 # the backend-emit oracle with the compile's time: whether the program compiled, and a violation per backend that failed
 task emit-run
   take text, like text
-  take resolve, like dynamic
+  take hands, like caller-hands
   take file, like text
   like timed-checks
   mark private
 
   host times, make list
-  host none, make list
-  save compiled, 0
+  save got, like maybe, like compile-result
+    make none
   fork
     mark unsafe
     host started, oracle-clock()
-    save compiled, compile-once(text, resolve, file)
+    host once, compile-once(text, hands, file)
     times/push(subtract(oracle-clock(), started))
+    save got, make(some, once)
   halt take
     take problem
     back make(timed-checks, bind(compiled, false), bind(violations, violation-of(<crash>, <compile threw: {problem/note}>, text)), bind(times, times))
 
-  fork test, not(oracle-ok(compiled))
+  sift got
+    case some
+      link value
+      back emitted-checks(value, text, times)
+    case none
+      back make(timed-checks, bind(compiled, false), bind(violations, make list), bind(times, times))
+
+# the emit half of the backend-emit oracle, over a compile that answered
+task emitted-checks
+  take compiled, like compile-result
+  take text, like text
+  take times, like list, like number
+  like timed-checks
+  mark private
+
+  host none, make list
+  fork test, not(compiled/ok)
     hold
       back make(timed-checks, bind(compiled, false), bind(violations, none), bind(times, times))
 
   host found, make list
-  host program, oracle-program-of(compiled)
+  host program, compiled/program
   host wake, oracle-wake-of(compiled)
   walk emit-backends()
     take backend
@@ -417,7 +612,7 @@ task backend-emit
   take file, like text, fall <o.tree>
   like compiled-emit
 
-  host run, emit-run(text, resolve, file)
+  host run, emit-run(text, oracle-hands-of(resolve), file)
   back make(compiled-emit, bind(compiled, run/compiled), bind(violations, run/violations))
 
 # a compiling program must emit non-empty code on every backend without throwing. One violation per backend that
@@ -428,7 +623,7 @@ task check-backend-emit
   take file, like text, fall <o.tree>
   like list, like oracle-violation
 
-  back emit-run(text, resolve, file)/violations
+  back emit-run(text, oracle-hands-of(resolve), file)/violations
 
 # flag a compile that exceeds a soft time budget (a near-hang, a blowup). A crash is the other oracles' to report
 task check-perf
@@ -438,10 +633,11 @@ task check-perf
   like list, like oracle-violation
 
   host none, make list
+  host hands, oracle-hands-of(resolve)
   host started, oracle-clock()
   fork
     mark unsafe
-    compile-once(text, resolve, <o.tree>)
+    compile-once(text, hands, <o.tree>)
   halt take
     take problem
     back none
@@ -457,16 +653,17 @@ task check-all
   like list, like oracle-violation
 
   host out, make list
+  host hands, oracle-hands-of(ask/resolve)
   walk check-round-trip(ask/text)
     take each
     out/push(each)
-  walk check-deterministic(ask/text, ask/resolve, <o.tree>)
+  walk deterministic-run(ask/text, hands, <o.tree>)/violations
     take each
     out/push(each)
-  walk check-backend-emit(ask/text, ask/resolve, <o.tree>)
+  walk emit-run(ask/text, hands, <o.tree>)/violations
     take each
     out/push(each)
-  walk check-perf(ask/text, ask/resolve, ask/perf-budget-ms)
+  walk check-perf(ask/text, hands, ask/perf-budget-ms)
     take each
     out/push(each)
   back out
@@ -514,6 +711,7 @@ task audit-corpus
   host unreadable, make list
   host budget, ask/perf-budget-ms
   host has-budget, oracle-has-budget(budget)
+  host hands, oracle-hands-of(ask/resolve)
   save compiled, 0
 
   walk ask/files
@@ -536,7 +734,7 @@ task audit-corpus
         # none timed yet is the original's infinity: above any budget
         save timed, false
         save fastest, 0
-        host emitted, emit-run(text, ask/resolve, file)
+        host emitted, emit-run(text, hands, file)
         walk emitted/times
           take ms
           fork test, or(not(timed), is-below(ms, fastest))
@@ -546,7 +744,7 @@ task audit-corpus
         fork test, emitted/compiled
           hold
             save compiled, add(compiled, 1)
-        host deterministic, deterministic-run(text, ask/resolve, file)
+        host deterministic, deterministic-run(text, hands, file)
         walk deterministic/times
           take ms
           fork test, or(not(timed), is-below(ms, fastest))
