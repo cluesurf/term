@@ -1,9 +1,9 @@
 # The ONE file a Term suite reaches the compile driver through (decision 104, "Tests", as decisions 106, 142 and 164
 # narrow it). A suite may dock the compiler module that is its subject, and everything else goes through here.
 # `compile-text` compiles a program from a text and answers a typed outcome, so a suite never holds a host value of
-# the compiler's. Item 0707 runs every choice `compile-request` carries through `compile/program-entry` `compile-text`
-# and every emitter, prelude, resolver and front-end pass through its `.tree` port, keeping ONLY the one Decision-164
-# face dock for per-module mode, a TypeScript `CompileCache`, and a host resolver function until item 1239.
+# the compiler's. Every compile goes through `compile/program-entry` `compile-text` and every emitter, prelude,
+# resolver, cache, state and front-end pass through its `.tree` port, with zero `@term/make` TypeScript docks (items
+# 0707 and 1239).
 #
 # A fixture is compiled as the TypeScript suites compile it: no project, no role, longhand unless `lean` says so, and
 # every load read from the standard library the compiler finds for itself, unless the choice says otherwise.
@@ -88,6 +88,7 @@ load @term/make/compile/program-entry
   find compile-request
   find compile-result
   find compile-state
+  find fresh-compile-state
   find compile-resolver
   find compile-resolver-of
   find resolve-in
@@ -100,6 +101,18 @@ load @term/make/compile/program-entry
   find no-role
   find no-lean
   find no-mark
+
+load @term/make/compile/cache-store
+  find compile-cache
+  find entry-store
+  find cache-epoch
+  find make-text-hashes
+  find store-cache-io
+  find make-compile-cache
+
+load @term/make/check/checker-switches
+  find checker-switches
+  find switches-from-env
 
 load @term/make/compile/rust-program
   find emit-rust
@@ -141,11 +154,7 @@ load @term/call/work/build/deck-finding
   find make-deck-finder
   find find-deck
 
-# Decision 164 (term-self-host-001-1377): keep ONE face dock for per-module mode, a TypeScript CompileCache,
-# a host resolver function (17 suites in tmp/self-host/0707/census.txt), and processCompileState() for suites
-# still mutating check/strict.ts or reading check/overload.ts singletons across compile-text, until item 1239.
 dock load
-  load <@term/make/code/compile/compile>, name compiling-driver
   load <node:path>, name compiling-path
   load <typescript>, name compiling-type-script-package
 
@@ -212,6 +221,12 @@ form compile-choice
   link cache, like dynamic, fall void
   link twins, like dynamic, fall void
   link modules, like dynamic, fall void
+  link state
+    like maybe, like compile-state
+    fall make none
+  link switches
+    like maybe, like checker-switches
+    fall make none
 
 # tier 0: how many obligations the program owes, how many are proven, the messages of the rest, and the driver's count by kind
 form obligation-tally
@@ -374,18 +389,6 @@ bind compiling-box-how
   like maybe, like load-how
   case node
     text <($how === undefined ? \{ form: "none" \} : \{ form: "some", value: $how \})>
-
-bind compiling-face-emitted
-  take result, like dynamic
-  like text
-  case node
-    text <($result.ok ? ($result.typescript ?? "") : "")>
-
-bind compiling-face-open
-  take result, like dynamic
-  like list, like text
-  case node
-    text <($result.openClaims ?? [])>
 
 bind compiling-obligations-total
   take obligations, like dynamic
@@ -1002,11 +1005,70 @@ task compiling-twins-of
     out/push(make(task-choice, bind(task, name), bind(choice, compiling-twin-choice(compiling-field(given, name)))))
   back out
 
-task compiling-process-state
-  like compile-state
+task compiling-no-store-read
+  take kind, like text
+  take key, like text
+  like maybe, like text
   mark private
 
-  back compiling-driver/process-compile-state()
+  back make none
+
+task compiling-no-store-write
+  take kind, like text
+  take key, like text
+  take value, like text
+  like boolean
+  mark private
+
+  back true
+
+task compiling-epoch-version
+  take kind, like text
+  like text
+  mark private
+
+  back cache-epoch()
+
+# an in-memory Term compile-cache record (compile/cache-store), for suites that cache across compiles
+task make-memory-cache
+  like compile-cache
+
+  save store
+    make entry-store
+      bind present, false
+      bind read, compiling-no-store-read
+      bind write, compiling-no-store-write
+  back make-compile-cache(store-cache-io(compiling-epoch-version, store), 8192, 32, make-text-hashes())
+
+# a fresh Term compile-state record, for suites that inspect overload binding, hold memo or checker switches
+task make-compile-state
+  like compile-state
+
+  back fresh-compile-state()
+
+task compiling-some-cache
+  take cache, like compile-cache
+  like maybe, like compile-cache
+  mark private
+
+  back make(some, cache)
+
+task compiling-front-end-switches
+  take choice, like compile-choice
+  like checker-switches
+  mark private
+
+  sift choice/switches
+    case some
+      link given
+      back given
+    case none
+      sift choice/state
+        case some
+          link state
+          back state/switches
+        case none
+          back switches-from-env()
 
 task compiling-request-of
   take source, like text
@@ -1015,8 +1077,38 @@ task compiling-request-of
   mark private
 
   save request, text-request(choice/file, source)
-  save process-state, compiling-process-state()
-  save request/state, make(some, process-state)
+  sift choice/state
+    case some
+      link given-state
+      sift choice/switches
+        case some
+          link given-switches
+          save switched-state
+            make compile-state
+              bind driver, given-state/driver
+              bind bound, given-state/bound
+              bind switches, given-switches
+              bind parsed, given-state/parsed
+          save request/state, make(some, switched-state)
+        case none
+          save request/state, make(some, given-state)
+    case none
+      sift choice/switches
+        case some
+          link given-switches
+          save base-state, fresh-compile-state()
+          save switched-state
+            make compile-state
+              bind driver, base-state/driver
+              bind bound, base-state/bound
+              bind switches, given-switches
+              bind parsed, base-state/parsed
+          save request/state, make(some, switched-state)
+        case none
+          save nothing, 0
+  fork test, compiling-given(choice/cache)
+    hold
+      save request/cache, compiling-some-cache(choice/cache)
   save request/library, choice/library
   save request/optimize, choice/optimize
   save request/env, choice/env
@@ -1132,36 +1224,27 @@ task compiling-request-of
               back place/mark
             case none
               back <>
-  # resolver: closed > project > stdlib > none (sources and rewrites always apply before it via 1838)
-  fork test, choice/closed
+  # resolver: resolver > closed > project > stdlib > none (sources and rewrites always apply before it via 1838)
+  fork test, compiling-given(choice/resolver)
     hold
-      save closed-hands, compiling-hands-for(compiling-finds-none)
-      save request/hands, make(some, closed-hands)
+      save given-hands, compiling-hands-for(choice/resolver)
+      save request/hands, make(some, given-hands)
     miss
-      fork test, is-unequal(choice/project, <>)
+      fork test, choice/closed
         hold
-          save proj-res, compiling-project-resolver(choice)
-          save request/resolver, make(some, proj-res)
+          save closed-hands, compiling-hands-for(compiling-finds-none)
+          save request/hands, make(some, closed-hands)
         miss
-          fork test, is-unequal(choice/stdlib, <>)
+          fork test, is-unequal(choice/project, <>)
             hold
-              save stdlib-hands, compiling-hands-for(compiling-stdlib-resolver(choice/stdlib))
-              save request/hands, make(some, stdlib-hands)
+              save proj-res, compiling-project-resolver(choice)
+              save request/resolver, make(some, proj-res)
+            miss
+              fork test, is-unequal(choice/stdlib, <>)
+                hold
+                  save stdlib-hands, compiling-hands-for(compiling-stdlib-resolver(choice/stdlib))
+                  save request/hands, make(some, stdlib-hands)
   back request
-
-# Decision 164: whether this choice needs the one kept face dock (per-module mode, TS CompileCache, or host resolver)
-task compiling-uses-face
-  take choice, like compile-choice
-  like boolean
-  mark private
-
-  fork test, compiling-given(choice/modules)
-    hold
-      back true
-  fork test, compiling-given(choice/cache)
-    hold
-      back true
-  back compiling-given(choice/resolver)
 
 task compiling-entry-roll
   take result, like compile-result
@@ -1232,19 +1315,6 @@ task compiling-outcome-from-entry
   save warning-diagnostics, result/warnings
   back make(compile-outcome, bind(ok, result/ok), bind(names, compiling-names-of(diagnostics)), bind(messages, compiling-messages-of(diagnostics)), bind(notes, compiling-notes-of(diagnostics)), bind(diagnostics, diagnostics), bind(warning-diagnostics, warning-diagnostics), bind(warnings, compiling-names-of(warning-diagnostics)), bind(warning-messages, compiling-messages-of(warning-diagnostics)), bind(warning-notes, compiling-notes-of(warning-diagnostics)), bind(obligations, compiling-tally-of(result/obligations)), bind(open-claims, result/open-claims), bind(program, program), bind(emitted, emitted), bind(ms, ms), bind(roll, compiling-entry-roll(result)), bind(wake, result/wake), bind(twins, compiling-entry-twins(result)), bind(cover, compiling-entry-cover(result)), bind(css, compiling-entry-css(result)), bind(modules, void))
 
-task compiling-outcome-from-face
-  take source, like text
-  take choice, like compile-choice
-  like compile-outcome
-  mark private
-
-  host started, compiling-clock()
-  host result, compiling-driver/compile(make(compiling-source, bind(file, choice/file), bind(text, source)), compiling-options-of(choice))
-  host ms, subtract(compiling-clock(), started)
-  host diagnostics, compiling-or-none(compiling-field(result, <diagnostics>))
-  host warning-diagnostics, compiling-or-none(compiling-field(result, <warnings>))
-  back make(compile-outcome, bind(ok, compiling-given(compiling-field(result, <ok>))), bind(names, compiling-names-of(diagnostics)), bind(messages, compiling-messages-of(diagnostics)), bind(notes, compiling-notes-of(diagnostics)), bind(diagnostics, diagnostics), bind(warning-diagnostics, warning-diagnostics), bind(warnings, compiling-names-of(warning-diagnostics)), bind(warning-messages, compiling-messages-of(warning-diagnostics)), bind(warning-notes, compiling-notes-of(warning-diagnostics)), bind(obligations, compiling-tally-of(compiling-field(result, <obligations>))), bind(open-claims, compiling-face-open(result)), bind(program, compiling-field(result, <program>)), bind(emitted, compiling-face-emitted(result)), bind(ms, ms), bind(roll, compiling-field(result, <roll>)), bind(wake, compiling-field(result, <wake>)), bind(twins, compiling-field(result, <twins>)), bind(cover, compiling-field(result, <cover>)), bind(css, compiling-field(result, <css>)), bind(modules, compiling-field(result, <modules>)))
-
 # compile a program, read longhand under the name `suite.tree`
 task compile-text
   take source, like text
@@ -1258,9 +1328,6 @@ task compile-text
   take choice, like compile-choice
   like compile-outcome
 
-  fork test, compiling-uses-face(choice)
-    hold
-      back compiling-outcome-from-face(source, choice)
   save request, compiling-request-of(source, choice)
   host started, compiling-clock()
   save result, entry-compile-text(request)
@@ -1322,8 +1389,8 @@ task front-end
   save resolved, resolve-program(program, choice/file, no-groups, no-scope, no-only)
   save no-profile, make none
   save infer-groups, make hash
-  save process-state, compiling-process-state()
-  save checked, infer-program(program, choice/file, false, no-only, process-state/switches, no-profile, infer-groups)
+  save front-switches, compiling-front-end-switches(choice)
+  save checked, infer-program(program, choice/file, false, no-only, front-switches, no-profile, infer-groups)
   save program, checked/program
   save names, make list
   save messages, make list
