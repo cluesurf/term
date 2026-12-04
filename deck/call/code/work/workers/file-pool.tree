@@ -1,17 +1,13 @@
-# The parallel batch build driver (node). Ported from call/code/build-parallel.ts, term-cli-in-term-0025.
+# The parallel batch build driver, over @term/base/task/worker (term-self-host-001-1396). Ported from
+# call/code/build-parallel.ts, term-cli-in-term-0025.
 #
-# It fans the project's .tree files out across a pool of worker threads, each running the ordinary `compile()` on one
-# file at a time, so routes, env and every whole-program transform are handled exactly as in the sequential
-# `compileProject`. The on-disk `.base/@term/code/cache` is shared across workers, so the stdlib is parsed and milled once
-# for the whole pool. Output is byte-identical to the sequential build; only the work is spread across cores. All file
-# writes stay on the main thread (workers only compile and post the emitted text back).
+# It fans the project's .tree files out across a pool of share-nothing workers (`file-worker.tree` `file-worker-entry`),
+# each running `compile-text` on one file at a time while sharing `.base/@term/code/cache` on disk. Output is
+# byte-identical to the sequential build; all file writes stay on the main thread.
 #
-# The worker entry is the Term port work/workers/file-worker.tree, which make:line bundles as host/build-worker.mjs
-# (decision 003, term-cli-in-term-0066). Docked: compile/resolve.ts (stdlibBase) and node's worker_threads. The tier-0
-# tally is check/holding.tree's (term-self-host-001-0956). The file walk and the compiler versions are the build and cache lanes' ports (term-cli-in-term-0214).
-#
-# Surface (term-self-host-001-1396): `node:fs`, `node:path`, inline `node:os` `cpus()` and `process.env.TERM_STDLIB`
-# moved to @term/base file/blocking, file/create, path, machine, math, environment, text, truth and exception.
+# Surface (term-self-host-001-1396): `node:fs`, `node:path`, `node:os`, `node:worker_threads`, `process.env` and all
+# node-only binds are gone, replaced by @term/base task/worker, task, json, file/blocking, file/create, path, machine,
+# math, environment, list, float, text and exception.
 
 load @term/base/environment
   find has-variable
@@ -27,6 +23,24 @@ load @term/base/file/blocking
 load @term/base/file/create
   find make-folder, name base-make-folder
 
+load @term/base/float
+  find to-decimal
+
+load @term/base/json
+  find from-number
+  find from-text
+  find get-field
+  find is-object
+  find is-text
+  find make-null
+  find make-object
+  find parse, name parse-json
+  find set-field
+  find stringify, name stringify-json
+
+load @term/base/list
+  find sort
+
 load @term/base/machine
   find count-cores
 
@@ -34,22 +48,39 @@ load @term/base/math
   find maximum
   find minimum
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/path
   find directory, name base-directory
   find join, name base-join
   find relative-path
 
+load @term/base/task
+  find handle
+  find spawn
+  find wait-all
+
+load @term/base/task/worker
+  find start-worker
+  find worker
+
 load @term/base/text
   find ends-with, name text-ends-with
   find substring
 
-load @term/base/truth
-  find is-truthy
+load ./file-worker
+  find file-worker-name
 
-load ./heap-limit
-  find worker-heap-mb
-  find is-out-of-memory
-  find out-of-memory-diagnostic
+load ./worker-codec
+  find decode-diagnostics
+  find decode-owed
+  find decode-text-list
+  find error-message
+  find json-bool-or
+  find json-int-or
+  find json-maybe-str
+  find json-str-or
 
 load ../need/running-install
   find find-install-root
@@ -60,45 +91,21 @@ load ../build/tree-finding
 load ../cache/compile-store
   find compiler-versions
 
-load @term/call/work/workers/heap-limit
-  find heap-diagnostic
+load @term/make/check/eliminate
+  find utf16-order
 
 load @term/make/parser/diagnostic
   find diagnostic
 
-# the tier-0 tally, where check/holds.ts (`addOwed`) was docked until term-self-host-001-0956
 load @term/make/check/holding
   find owed
   find add-owed
 
-# the stdlib's folder the workers are pinned to, where make/code/resolve.ts `stdlibBase` was docked (item
-# term-self-host-001-2010, part of 1238)
 load @term/call/work/build/project-search
   find running-stdlib-base
 
-dock load
-  load <node:worker_threads>, name worker-threads
+# ---- worker bundle path helper (retained for callers/tests inspecting installed bundles) ----
 
-# ---- the worker bundle ----
-
-# `undefined`, the answer for nothing found
-bind pool-nothing
-  like dynamic
-  case node
-    text <undefined>
-
-# a value is `undefined`
-bind pool-is-nothing
-  take value, like dynamic
-  like boolean
-  case node
-    text <($value === undefined)>
-
-# A worker entry, as make:line bundled it (decision 003): the Term worker's emitted port, `host/<name>.mjs` in the
-# running install (`build-worker` from work/workers/file-worker.tree, `separate-worker` from unit-worker.tree). It is
-# LOCATED through the running install (decision 006), never from this module's own file, which is the port's path
-# until bundled and host/line.js after. No bundle is built at run time any more (term-cli-in-term-0066): an install
-# without the file fails here, before a worker starts, so the caller's sequential fallback is taken
 task bundle-worker
   take name, like text
   like text
@@ -110,44 +117,30 @@ task bundle-worker
         bind thing, <parallel build unavailable: could not locate host/{name}.mjs>
   back bundled
 
-# the per-file worker, bundled once per process
-form bundle-memo
-  mark shared
-  link build, like text
+# ---- options and pool sizing ----
 
-host bundles, make(bundle-memo, bind(build, <>))
-
-task ensure-build-worker-bundle
+task pool-platform-of
+  take options, like dynamic
   like text
   mark private
 
-  fork test, is-equal(bundles/build, <>)
+  save p, json-str-or(options, <platform>, <>)
+  fork test, is-unequal(p, <>)
     hold
-      save bundles/build, bundle-worker(<build-worker>)
-  back bundles/build
+      back p
+  save e, json-str-or(options, <env>, <>)
+  fork test, is-unequal(e, <>)
+    hold
+      back e
+  back <node>
 
-# ---- the pool ----
-
-# `compileProjectParallel`'s options, each read as the original read it
-bind pool-platform-of
+task pool-env-of
   take options, like dynamic
   like text
-  case node
-    text <($options?.platform ?? $options?.env ?? "node")>
+  mark private
 
-bind pool-env-of
-  take options, like dynamic
-  like dynamic
-  case node
-    text <$options?.env>
+  back json-str-or(options, <env>, <>)
 
-bind pool-requested-concurrency
-  take options, like dynamic
-  like number
-  case node
-    text <($options?.concurrency ?? -1)>
-
-# the pool's size: the concurrency asked for, else the cores but one, never more than the files nor fewer than one
 task pool-size-of
   take options, like dynamic
   take files, like number
@@ -155,14 +148,12 @@ task pool-size-of
   mark private
 
   save limit, maximum(1, subtract(count-cores(), 1))
-  save asked, pool-requested-concurrency(options)
+  save asked, json-int-or(options, <concurrency>, -1)
   fork test, is-above(asked, -1)
     hold
       save limit, asked
   back maximum(1, minimum(limit, files))
 
-# the worker is a bundle (host/<name>.mjs, in an install that may hold no source), whose own stdlibBase() walk is not
-# the parent's: pin the parent's for the workers (worker_threads share process.env)
 task pool-pin-stdlib
   take stdlib, like unknown
   like void
@@ -176,106 +167,17 @@ task pool-pin-stdlib
     miss
       save idle, 0
 
-# a new worker on the bundle, the compiler version handed down, its heap limited
-bind pool-new-worker
-  take worker, like dynamic
-  take bundle, like text
-  take version, like dynamic
-  take heap, like number
-  like dynamic
-  case node
-    text <new $worker($bundle, \{ workerData: \{ version: $version \}, resourceLimits: \{ maxOldGenerationSizeMb: $heap \} \})>
-
-# an empty Map and Set (keyed by identity, as the original's were)
-bind pool-new-map
-  like dynamic
-  case node
-    text <new Map()>
-
-bind pool-new-set
-  like dynamic
-  case node
-    text <new Set()>
-
-# a promise the pool settles: `start` is handed the function that settles it
-bind pool-promise
-  take start, like dynamic
-  mark async
-  like dynamic
-  case node
-    text <new Promise((finish) =\> $start(finish))>
-
-# call a function value with no argument
-bind pool-call
-  take done, like dynamic
-  like void
-  case node
-    text <$done()>
-
-# the run's end, once the run is waited: every worker terminated, then the answer
-bind pool-after
-  take workers, like list, like dynamic
-  take answer, like dynamic
-  mark async
-  like dynamic
-  case node
-    text <Promise.all($workers.map((worker) =\> worker.terminate())).then(() =\> $answer())>
-
-# a reply's fields, each read as the original read it
-bind pool-reply-ok
-  take reply, like dynamic
-  like boolean
-  case node
-    text <Boolean($reply.ok)>
-
-bind pool-reply-list
-  take reply, like dynamic
-  take key, like text
-  like list, like dynamic
-  case node
-    text <($reply[$key] ?? [])>
-
-bind pool-problem-text
-  take reply, like dynamic
-  take diagnostic, like dynamic
-  like dynamic
-  case node
-    text <($diagnostic.file === $reply.file ? $reply.text : undefined)>
-
-bind pool-has-no-problems
-  take reply, like dynamic
-  like boolean
-  case node
-    text <!$reply.problems?.length>
-
-bind pool-reply-error
-  take reply, like dynamic
-  like text
-  case node
-    text <($reply.error ?? `$\{$reply.file\}: compile failed`)>
-
-bind pool-reply-file
-  take reply, like dynamic
-  like text
-  case node
-    text <String($reply.file)>
-
-bind pool-reply-is-css
-  take reply, like dynamic
-  like boolean
-  case node
-    text <Boolean($reply.isCss)>
-
 # where a compiled file's artifact goes: host/ mirrors the project, `.tree` becoming `.css` for a look sheet, else `.ts`
 task pool-out-path
   take root, like text
-  take reply, like dynamic
+  take file, like text
+  take is-css, like boolean
   like text
   mark private
 
-  save rel, relative-path(root, pool-reply-file(reply))
+  save rel, relative-path(root, file)
   save ext, <.ts>
-  fork test, pool-reply-is-css(reply)
+  fork test, is-css
     hold
       save ext, <.css>
   fork test, text-ends-with(rel, <.tree>)
@@ -294,97 +196,9 @@ task pool-css-with
       back <{substring(path, 0, subtract(path/length, 4))}{ending}>
   back path
 
-bind pool-is-css-with
-  take reply, like dynamic
-  take key, like text
-  like boolean
-  case node
-    text <Boolean($reply.isCss && $reply[$key] !== undefined)>
-
-bind pool-reply-output
-  take reply, like dynamic
-  like text
-  case node
-    text <($reply.output ?? "")>
-
-bind pool-reply-member
-  take reply, like dynamic
-  take key, like text
-  like dynamic
-  case node
-    text <$reply[$key]>
-
-bind pool-reply-text
-  take reply, like dynamic
-  take key, like text
-  like text
-  case node
-    text <String($reply[$key] ?? "")>
-
-# a Set's members, sorted as `[...set].sort()` sorts
-bind pool-sorted
-  take set, like dynamic
-  like list, like text
-  case node
-    text <[...$set].sort()>
-
-bind pool-set-add
-  take set, like dynamic
-  take value, like dynamic
-  like void
-  case node
-    text <$set.add($value)>
-
-bind pool-map-set
-  take map, like dynamic
-  take key, like dynamic
-  take value, like dynamic
-  like void
-  case node
-    text <$map.set($key, $value)>
-
-bind pool-map-delete
-  take map, like dynamic
-  take key, like dynamic
-  like void
-  case node
-    text <$map.delete($key)>
-
-# the file a worker holds, `<worker>` when none
-bind pool-held-file
-  take map, like dynamic
-  take key, like dynamic
-  like text
-  case node
-    text <($map.get($key) ?? "<worker>")>
-
-bind pool-error-text
-  take error, like dynamic
-  like text
-  case node
-    text <String($error)>
-
 form build-problem
   link diagnostic, like diagnostic
-  link text, like dynamic
-
-form job-message
-  link type, like text
-  link id, like number
-  link root, like text
-  link file, like text
-  link env, like dynamic
-
-form failed-reply
-  link file, like text
-  link ok, like boolean
-  link error, like text
-  link problems, like list, like heap-diagnostic
-
-form error-reply
-  link file, like text
-  link ok, like boolean
-  link error, like text
+  link text, like maybe, like text
 
 form pool-answer
   link compiled, like number
@@ -396,34 +210,48 @@ form pool-answer
   link open, like list, like text
   link obligations, like owed
 
-# one pool run: the files, the workers and what each holds, and what the replies added up to
+# one pool run: the files, shared work index, and what the replies added up to
 form file-run
   mark shared
   link root, like text
-  link env, like dynamic
+  link env, like text
   link files, like list, like text
-  link bundle, like text
-  link heap, like number
-  link workers, like list, like dynamic
-  link holding, like dynamic
+  link init-json, like text
   link compiled, like number
   link failed, like number
   link errors, like list, like text
   link warnings, like list, like text
   link problems, like list, like build-problem
   link faults, like list, like text
-  link open, like dynamic
+  link open, like hash, like text, like boolean
   link obligations, like owed
   link next, like number
-  link done, like number
-  link finish, like dynamic
 
-task spawn-file-worker
-  take run, like file-run
-  like dynamic
+task make-init-json
+  take version, like dynamic
+  like text
   mark private
 
-  back pool-new-worker(worker-threads/Worker, run/bundle, compiler-versions(), run/heap)
+  save obj, make-object()
+  set-field(obj, <type>, from-text(<init>))
+  set-field(obj, <version>, version)
+  back stringify-json(obj)
+
+task make-job-json
+  take id, like number
+  take root, like text
+  take file, like text
+  take env, like text
+  like text
+  mark private
+
+  save obj, make-object()
+  set-field(obj, <type>, from-text(<job>))
+  set-field(obj, <id>, from-number(to-decimal(id)))
+  set-field(obj, <root>, from-text(root))
+  set-field(obj, <file>, from-text(file))
+  set-field(obj, <env>, from-text(env))
+  back stringify-json(obj)
 
 # one reply taken in: its claims, warnings and problems gathered, its artifact written on the main thread
 task write-reply
@@ -432,176 +260,144 @@ task write-reply
   like void
   mark private
 
-  walk pool-reply-list(reply, <openClaims>)
+  walk decode-text-list(get-field(reply, <openClaims>))
     take claim
-    pool-set-add(run/open, claim)
-  walk pool-reply-list(reply, <warnings>)
+    save run/open/{claim}, true
+  walk decode-text-list(get-field(reply, <warnings>))
     take warning
     run/warnings/push(warning)
-  # a worker's diagnostics, the compiler's own records posted across the thread: each a host value, typed here where it
-  # arrives (the host boundary's one seam)
-  walk pool-reply-list(reply, <problems>)
-    take diagnostic, like diagnostic
-    run/problems/push(make(build-problem, bind(diagnostic, diagnostic), bind(text, pool-problem-text(reply, diagnostic))))
-  # a failure with no diagnostic behind it (a worker that threw, or died) is still reported, as a line
-  save ok, pool-reply-ok(reply)
-  fork test, and(not(ok), pool-has-no-problems(reply))
+  save reply-file, json-str-or(reply, <file>, <>)
+  save reply-text, json-maybe-str(reply, <text>)
+  save diags, decode-diagnostics(get-field(reply, <problems>))
+  walk diags
+    take diag
+    save shown-text, like maybe, like text
+      make none
+    fork test, is-equal(diag/file, reply-file)
+      hold
+        save shown-text, reply-text
+    run/problems/push(make(build-problem, bind(diagnostic, diag), bind(text, shown-text)))
+  save ok, json-bool-or(reply, <ok>, false)
+  save err-msg, json-str-or(reply, <error>, <{reply-file}: compile failed>)
+  fork test, and(not(ok), is-equal(diags/length, 0))
     hold
-      run/faults/push(pool-reply-error(reply))
-  # a reply with no tally adds nothing (the face asked the host whether it was there)
-  save owed-reply, pool-reply-member(reply, <obligations>)
-  fork test, is-truthy(owed-reply)
-    hold
-      add-owed(run/obligations, owed-reply)
+      run/faults/push(err-msg)
+  sift decode-owed(get-field(reply, <obligations>))
+    case some
+      link tally
+      add-owed(run/obligations, tally)
+    case none
+      save idle, 0
   fork test, ok
     hold
-      save out-path, pool-out-path(run/root, reply)
+      save is-css, json-bool-or(reply, <isCss>, false)
+      save out-path, pool-out-path(run/root, reply-file, is-css)
       base-make-folder(base-directory(out-path))
-      base-write-path(out-path, pool-reply-output(reply))
-      # and a look sheet's style table beside its CSS, for a host with no CSS engine (native-dom-0008)
-      fork test, pool-is-css-with(reply, <style>)
+      base-write-path(out-path, json-str-or(reply, <output>, <>))
+      fork test, is-css
         hold
-          base-write-path(pool-css-with(out-path, <.style>), pool-reply-text(reply, <style>))
-      fork test, pool-is-css-with(reply, <styleDark>)
-        hold
-          base-write-path(pool-css-with(out-path, <.dark.style>), pool-reply-text(reply, <styleDark>))
+          sift json-maybe-str(reply, <style>)
+            case some
+              link s
+              base-write-path(pool-css-with(out-path, <.style>), s)
+            case none
+              save idle, 0
+          sift json-maybe-str(reply, <styleDark>)
+            case some
+              link sd
+              base-write-path(pool-css-with(out-path, <.dark.style>), sd)
+            case none
+              save idle, 0
       save run/compiled, add(run/compiled, 1)
     miss
       save run/failed, add(run/failed, 1)
-      run/errors/push(pool-reply-error(reply))
+      run/errors/push(err-msg)
 
-task dispatch-file
+task record-worker-crash
   take run, like file-run
-  take worker, like dynamic
+  take file, like text
+  take reason, like text
   like void
   mark private
 
-  fork test, not(is-below(run/next, run/files/length))
-    hold
-      back void
-  save at, run/next
-  save file, run/files/{at}
-  save run/next, add(at, 1)
-  pool-map-set(run/holding, worker, file)
-  worker/post-message(make(job-message, bind(type, <job>), bind(id, run/next), bind(root, run/root), bind(file, file), bind(env, run/env)))
+  save run/failed, add(run/failed, 1)
+  run/errors/push(reason)
+  run/faults/push(reason)
 
-task settle-file
+task drive-file-worker
   take run, like file-run
-  take reply, like dynamic
-  like void
+  like boolean
+  mark async
   mark private
 
-  write-reply(run, reply)
-  save run/done, add(run/done, 1)
-  fork test, is-equal(run/done, run/files/length)
-    hold
-      pool-call(run/finish)
-
-task listen-file
-  take run, like file-run
-  take worker, like dynamic
-  like void
-  mark private
-
-  worker/on
-    <message>
-    task
-      take reply, like dynamic
-      like void
-      pool-map-delete(run/holding, worker)
-      settle-file(run, reply)
-      dispatch-file(run, worker)
-  # a worker that dies mid-job: surfaced as a build failure rather than hanging the pool. One that ran out of its heap
-  # fails its file as `out-of-memory` and is replaced, so the files still queued are built
-  worker/on
-    <error>
-    task
-      take error, like dynamic
-      like void
-      save file, pool-held-file(run/holding, worker)
-      pool-map-delete(run/holding, worker)
-      fork test, is-out-of-memory(error)
-        hold
-          save diagnostic, out-of-memory-diagnostic(file, run/heap)
-          save problems, make list
-          problems/push(diagnostic)
-          settle-file(run, make(failed-reply, bind(file, file), bind(ok, false), bind(error, <{file}: {diagnostic/message}>), bind(problems, problems)))
-          save replacement, spawn-file-worker(run)
-          run/workers/push(replacement)
-          listen-file(run, replacement)
-          dispatch-file(run, replacement)
-          back void
-      settle-file(run, make(error-reply, bind(file, file), bind(ok, false), bind(error, pool-error-text(error))))
+  save w, start-worker(file-worker-name())
+  w/send(run/init-json)
+  save alive, true
+  walk test
+    hook test, and(alive, is-below(run/next, run/files/length))
+    hook hold
+      save at, run/next
+      save run/next, add(at, 1)
+      save file, run/files/{at}
+      w/send(make-job-json(run/next, run/root, file, run/env))
+      save got, w/receive()
+      sift got
+        case some
+          link raw
+          write-reply(run, parse-json(raw))
+        case none
+          save alive, false
+          save reason, <{file}: worker exited unexpectedly>
+          fork
+            mark unsafe
+            w/join()
+          halt take
+            take problem
+            save reason, <{file}: {error-message(problem)}>
+          record-worker-crash(run, file, reason)
+  w/end()
+  fork
+    mark unsafe
+    w/join()
+  halt take
+    take problem
+    save idle, 0
+  back true
 
 task compile-project-parallel
   take root, like text
   take options
     like dynamic
-    fall pool-nothing()
+    fall make-null()
   like pool-answer
   mark async
 
-  # async, and every promise below waited for: until term-self-host-001-0334 this task handed back the pool's promise
-  # as a dynamic, so a caller reading `result/problems` read a field of the promise and `term make --merged` stopped
-  # on "entries is not iterable"
-  # the SAME selection the sequential build makes: a build targets one platform, and the other platforms' native trees
-  # are not compiled. Defaults to the worker's own default env, so the two cannot drift apart
   save platform, pool-platform-of(options)
   save files, find-tree-files(root, platform, root)
   fork test, is-equal(files/length, 0)
     hold
-      back wait pool-promise(pool-zero-answer)
+      back make(pool-answer, bind(compiled, 0), bind(failed, 0), bind(errors, make list), bind(warnings, make list), bind(problems, make list), bind(faults, make list), bind(open, make list), bind(obligations, make(owed, bind(total, 0), bind(proven, 0))))
   save size, pool-size-of(options, files/length)
-  save bundle, ensure-build-worker-bundle()
   sift running-stdlib-base()
     case some
       link stdlib
       pool-pin-stdlib(stdlib)
     case none
       save nothing, 0
-  # The compiler version travels WITH the worker: a worker's own module is a bundle, which cannot fingerprint the
-  # compiler the parent runs. Each worker's heap is limited, so one that runs out of memory
-  # ends alone: its file is reported as `out-of-memory` and a new worker takes its place (heap-limit.tree)
-  save heap, worker-heap-mb(size)
-  save run, make(file-run, bind(root, root), bind(env, pool-env-of(options)), bind(files, files), bind(bundle, bundle), bind(heap, heap), bind(workers, make list), bind(holding, pool-new-map()), bind(compiled, 0), bind(failed, 0), bind(errors, make list), bind(warnings, make list), bind(problems, make list), bind(faults, make list), bind(open, pool-new-set()), bind(obligations, make(owed, bind(total, 0), bind(proven, 0))), bind(next, 0), bind(done, 0), bind(finish, pool-nothing()))
+  save init-json, make-init-json(compiler-versions())
+  save run, make(file-run, bind(root, root), bind(env, pool-env-of(options)), bind(files, files), bind(init-json, init-json), bind(compiled, 0), bind(failed, 0), bind(errors, make list), bind(warnings, make list), bind(problems, make list), bind(faults, make list), bind(open, make hash), bind(obligations, make(owed, bind(total, 0), bind(proven, 0))), bind(next, 0))
+  save handles, like list, like handle boolean
+    make list
   save count, 0
   walk test
     hook test, is-below(count, size)
     hook hold
-      run/workers/push(spawn-file-worker(run))
+      save driver
+        task
+          mark async
+          like boolean
+          back drive-file-worker(run)
+      handles/push(spawn(driver))
       save count, add(count, 1)
-  save start
-    task
-      take finisher, like dynamic
-      like void
-      save run/finish, finisher
-      walk run/workers
-        take worker
-        listen-file(run, worker)
-      walk run/workers
-        take worker
-        dispatch-file(run, worker)
-  save answer
-    task
-      like pool-answer
-      back make(pool-answer, bind(compiled, run/compiled), bind(failed, run/failed), bind(errors, run/errors), bind(warnings, run/warnings), bind(problems, run/problems), bind(faults, run/faults), bind(open, pool-sorted(run/open)), bind(obligations, run/obligations))
-  # both binds are `mark async` (decision 053), so the run is waited before the workers end: the promise is never
-  # handed from one bind to the other, where waiting by default would hand on its answer instead
-  wait pool-promise(start)
-  back wait pool-after(run/workers, answer)
-
-# the answer for a project with no files
-task pool-zero-answer
-  take finish, like dynamic
-  like void
-  mark private
-
-  save none, make(pool-answer, bind(compiled, 0), bind(failed, 0), bind(errors, make list), bind(warnings, make list), bind(problems, make list), bind(faults, make list), bind(open, make list), bind(obligations, make(owed, bind(total, 0), bind(proven, 0))))
-  pool-hand(finish, none)
-
-bind pool-hand
-  take finish, like dynamic
-  take value, like dynamic
-  like void
-  case node
-    text <$finish($value)>
+  wait-all(handles)
+  back make(pool-answer, bind(compiled, run/compiled), bind(failed, run/failed), bind(errors, run/errors), bind(warnings, run/warnings), bind(problems, run/problems), bind(faults, run/faults), bind(open, sort(run/open/keys(), utf16-order)), bind(obligations, run/obligations))
