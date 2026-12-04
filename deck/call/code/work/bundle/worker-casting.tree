@@ -13,9 +13,16 @@
 # `wrangler deploy` then bundles `work/index.ts` and uploads it, with `build/` as the static-assets binding.
 #
 # The boot lane's ports find the entry and build the client bundle and assets, and the build and cache lanes' ports
-# give the project resolver and the project cache (term-cli-in-term-0214). Docked: the compiler, the native prelude,
-# the output run (output.ts). The Worker bundle is the bundle task's (work/bundle/bundling.tree), where esbuild's JS
-# API was docked (decision 130 section 1, item 1049).
+# give the project resolver and the project cache (term-cli-in-term-0214). The compiler and the native runtime prelude
+# are loaded from their Term ports (compile/program-entry.tree, compile/runtime-prelude.tree, compile/native-env.tree,
+# term-self-host-001-2008). The Worker bundle is the bundle task's (work/bundle/bundling.tree), where esbuild's JS API
+# was docked (decision 130 section 1, item 1049).
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
 
 load ../bundle/bundling
   find bundle-options, name bundle-asked
@@ -43,11 +50,39 @@ load ../need/running-install
 load ../build/project-resolving
   find make-project-resolver
 
-load ../build/host-faces
-  find face-project-resolver
+load ../build/project-compiling
+  find project-hands
+
+load ../build/project-search
+  find running-stdlib-base
 
 load ../cache/compile-store
   find project-cache
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
+
+load @term/make/compile/node
+  find statement
+
+load @term/make/compile/program-entry
+  find compile-request
+  find compile-text
+  find emit-typescript
+  find no-deck
+  find no-role
+  find no-lean
+  find no-mark
+
+load @term/make/compile/native-env
+  find native-env-of
+
+load @term/make/compile/runtime-prelude
+  find native-prelude
+
+load @term/make/package-paths-disk
+  find read-file-on-disk
 
 load @term/call/work/output/printer
   find fail-raised-run
@@ -71,8 +106,6 @@ load @term/call/work/item/event
 dock load
   load <node:fs>, name node-file
   load <node:path>, name node-path
-  load <@term/make/code/compile/compile>, name compile-module
-  load <@term/make/code/compile/native>, name native-module
   load <global:Date>, name host-date
 
 # ---- does `boot` hand back a fetch handler ----
@@ -199,7 +232,7 @@ bind cast-at
 
 form handler-walk
   mark shared
-  link functions, like hash, like text, like dynamic
+  link functions, like hash, like text, like statement
   link seen, like hash, like text, like boolean
 
 # does the task of this name return a call that reaches `serve`
@@ -234,7 +267,7 @@ task returns-serve
 # followed into that task's own returns, until one is a call to `serve`. A `boot` that returns nothing, or a number,
 # or anything that never reaches `serve`, answers false (guides: commands/cast)
 task returns-handler
-  take program, like list, like dynamic
+  take program, like list, like statement
   like boolean
 
   save functions, make hash
@@ -288,15 +321,6 @@ form plain-close
 form next-close
   link verdict, like text
   link next, like text
-
-form compile-source
-  link file, like text
-  link text, like text
-
-form compile-options
-  link resolve, like dynamic
-  link cache, like dynamic
-  link env, like text
 
 form folder-copy
   link recursive, like boolean
@@ -375,30 +399,44 @@ bind cast-joined-lines
   case node
     text <$parts.join(String.fromCharCode(10))>
 
-# a runtime shim's text, or undefined when the file is not there
-task read-cast-runtime
-  take file, like text
-  like dynamic
+task no-swift-runtime
+  like text
+  mark private
 
-  fork test, node-file/exists-sync(file)
-    hold
-      back node-file/read-file-sync(file, <utf8>)
-  back cast-nothing-value()
+  back <>
 
-bind cast-nothing-value
-  like dynamic
-  case node
-    text <undefined>
+# the native runtime prelude for the cast target (every global dock included, as compile/native.ts `nativePrelude` with
+# no `usedIn` answered it). A missing runtime include halts with its reason
+task cast-prelude
+  take program, like list, like statement
+  take env-name, like text
+  like text
+  mark private
 
-# the docked compiler's diagnostics as the printer's entries, each typed here where it arrives
+  sift native-env-of(env-name)
+    case some
+      link env
+      save no-used, like maybe, like text
+        make none
+      sift native-prelude(program, env, read-file-on-disk, no-used, running-stdlib-base, no-swift-runtime, no-swift-runtime)
+        case built
+          link prelude
+          back prelude
+        case refused
+          link reason
+          halt <{reason}>
+    case none
+      halt <unknown native env {env-name}>
+
+# the compiler's diagnostics as the printer's entries
 task problem-entries
-  take diagnostics, like list, like dynamic
+  take diagnostics, like list, like diagnostic
   like list, like problem-entry
   mark private
 
   save entries, make list
   walk diagnostics
-    take diagnostic, like diagnostic
+    take diagnostic
     entries/push(make(problem-entry, bind(diagnostic, diagnostic)))
   back entries
 
@@ -464,11 +502,25 @@ task cast-worker
   save install-root, find-project-root(node-path/join(find-install-root(), <host>))
   save production, cast-set-production()
   save env, <cloudflare>
-  save resolve, face-project-resolver(make-project-resolver(app, env, install-root))
+  save resolver, make-project-resolver(app, env, install-root)
   save cache, project-cache(project-root)
-  # 1. compile the SSR entry for the cloudflare env
-  save source, make(compile-source, bind(file, entry-file), bind(text, node-file/read-file-sync(entry-file, <utf8>)))
-  save result, compile-module/compile(source, make(compile-options, bind(resolve, resolve), bind(cache, cache), bind(env, env)))
+  # 1. compile the SSR entry for the cloudflare env through compile/program-entry.tree `compile-text`
+  save source-text, node-file/read-file-sync(entry-file, <utf8>)
+  save hands, project-hands(resolver)
+  save hands/clean, compile-cache-clean(cache)
+  save cache-state, compile-cache-state(cache)
+  save request
+    make compile-request
+      bind file, entry-file
+      bind source, make(some, source-text)
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, no-lean
+      bind mark-of, no-mark
+      bind env, env
+      bind cache, make(some, cache-state)
+      bind hands, make(some, hands)
+  save result, compile-text(request)
   save shown, show-path(entry-file, input/root)
   save build-facts, make list
   build-facts/push(<cloudflare>)
@@ -505,7 +557,7 @@ task cast-worker
       node-file/cp-sync(asset-dir, node-path/join(app, <build>), make(folder-copy, bind(recursive, true)))
   # 3. bundle the compiled app to work/app.mjs. Node built-ins stay external (platform node), so the Worker's
   # `nodejs_compat` provides them at runtime; everything else is inlined
-  save prelude, native-module/nativePrelude(result/program, env, read-cast-runtime)
+  save prelude, cast-prelude(result/program, env)
   # the client bundle's import map and the asset manifest, baked in as `globalThis` constants: a Worker has no file
   # system for the document shell to read them from
   save import-map-file, node-path/join(app, <build>, <import-map.json>)
@@ -519,7 +571,7 @@ task cast-worker
   fork test, node-file/exists-sync(manifest-file)
     hold
       save baked-manifest, <globalThis.__SEED_ASSET_MANIFEST__ = {node-file/read-file-sync(manifest-file, <utf8>)};\n>
-  save typescript, result/typescript
+  save typescript, emit-typescript(result)
   save body, make list
   body/push(<{baked-import-map}{baked-manifest}{prelude}>)
   body/push(typescript)
