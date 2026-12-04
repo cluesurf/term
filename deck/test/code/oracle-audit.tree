@@ -66,6 +66,9 @@ load @term/make/compile/node
   find statement
   find twin
 
+load @term/make/compile/program-warnings
+  find wake-group
+
 load @term/make/compile/ts-program
   find emit-type-script
   find new-raise-memo
@@ -92,7 +95,7 @@ form emit-backend
   link emit
     like task
       take program, like list, like statement
-      take wake, like dynamic
+      take wake, like list, like wake-group
       like text
       halt failure
 
@@ -140,7 +143,7 @@ form audit-ask
   link resolve, like dynamic
   link parse-tolerant
     like task
-      take source, like dynamic
+      take source, like token-source
       like dynamic
   # -1, left out, holds no compile to a budget
   link perf-budget-ms, like number, fall -1
@@ -163,70 +166,80 @@ form corpus-audit
   link violations, like list, like file-violation
   link slowest, like list, like file-time
 
-# whether an emitter gave no code
-bind oracle-empty-emit
-  take emitted, like dynamic
-  like boolean
-  case node
-    text <(typeof $emitted !== "string" || $emitted.length === 0)>
-
-# an absent wake is an empty list, matching `options?.wake ?? []` in each backend face
-bind oracle-wake-list
-  take wake, like dynamic
-  like dynamic
-  case node
-    text <<(Array.isArray($wake) ? $wake : [])>>
-
 bind oracle-is-hands
   take given, like dynamic
   like boolean
   case node
     text <<(typeof $given === "object" && $given !== null && typeof $given.resolve === "function" && typeof $given.parse === "function")>>
+  case browser
+    text <<(typeof $given === "object" && $given !== null && typeof $given.resolve === "function" && typeof $given.parse === "function")>>
+  case rust
+    text <($given).downcast_ref::\<CallerHands\>().is_some()>
+  case swift
+    text <($given is CallerHands)>
+  case kotlin
+    text <($given is CallerHands)>
 
 bind oracle-as-hands
   take given, like dynamic
   like caller-hands
   case node
     text <$given>
+  case browser
+    text <$given>
+  case rust
+    text <($given).downcast_ref::\<CallerHands\>().unwrap().clone()>
+  case swift
+    text <($given as! CallerHands)>
+  case kotlin
+    text <($given as CallerHands)>
 
 bind oracle-is-fn
   take given, like dynamic
   like boolean
   case node
     text <<(typeof $given === "function")>>
+  case browser
+    text <<(typeof $given === "function")>>
+  case rust
+    text <false>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
 
-bind oracle-resolve-raw
+bind oracle-try-resolve
   take resolve, like dynamic
   take path, like text
   take from, like text
   take how, like maybe, like module-load-how
-  like dynamic
+  like maybe, like module-source
   case node
-    text <<($resolve($path, $from, $how.form === "some" ? $how.value : undefined))>>
+    text <<(() => { const found = $resolve($path, $from, $how.form === "some" ? $how.value : undefined); return found !== undefined && found !== null ? { form: "some", value: found } : { form: "none" } })()>>
+  case browser
+    text <<(() => { const found = $resolve($path, $from, $how.form === "some" ? $how.value : undefined); return found !== undefined && found !== null ? { form: "some", value: found } : { form: "none" } })()>>
+  case rust
+    text <Maybe::None>
+  case swift
+    text <nil>
+  case kotlin
+    text <null>
 
-bind oracle-has-source
-  take found, like dynamic
-  like boolean
-  case node
-    text <<($found !== undefined && $found !== null)>>
-
-bind oracle-as-source
-  take found, like dynamic
-  like module-source
-  case node
-    text <$found>
-
-# the wake a compile made, as compile.ts handed it: the optimized build's own (or empty when absent), else empty. Held
-# as dynamic and handed straight to each emitter's typed parameter: wake-group is a form of two files of the closure
-# (program-warnings, ts-assemble), and an alias of it binds the other one (T-1990)
+# the wake a compile made, as compile.ts handed it: the optimized build's own (or empty when absent), else empty
 task oracle-wake-of
   take result, like compile-result
-  like dynamic
+  like list, like wake-group
   mark private
 
   fork test, result/optimized
     hold
-      back oracle-wake-list(result/wake)
+      sift result/emit-options/wake
+        case some
+          link groups
+          back groups
+        case none
+          save none, make list
+          back none
   save none, make list
   back none
 
@@ -247,11 +260,7 @@ task build-oracle-hands
       like maybe, like module-source
       fork test, has-resolve
         hold
-          save found, oracle-resolve-raw(given, path, from, how)
-          fork test, oracle-has-source(found)
-            hold
-              save loaded, oracle-as-source(found)
-              back make(some, loaded)
+          back oracle-try-resolve(given, path, from, how)
       back make none
   save parse
     task
@@ -341,7 +350,7 @@ task oracle-refused
 # compile/typescript.ts emitTypeScript(program, { wake }): every other option at the face's default
 task emit-with-type-script
   take program, like list, like statement
-  take wake, like dynamic
+  take wake, like list, like wake-group
   like text
   mark private
 
@@ -367,7 +376,7 @@ task emit-with-type-script
 
 task emit-with-rust
   take program, like list, like statement
-  take wake, like dynamic
+  take wake, like list, like wake-group
   like text
   mark private
 
@@ -382,7 +391,7 @@ task emit-with-rust
 
 task emit-with-kotlin
   take program, like list, like statement
-  take wake, like dynamic
+  take wake, like list, like wake-group
   like text
   mark private
 
@@ -397,7 +406,7 @@ task emit-with-kotlin
 
 task emit-with-swift
   take program, like list, like statement
-  take wake, like dynamic
+  take wake, like list, like wake-group
   like text
   mark private
 
@@ -596,7 +605,7 @@ task emitted-checks
     fork
       mark unsafe
       host emitted, call(backend/emit, program, wake)
-      fork test, oracle-empty-emit(emitted)
+      fork test, is-equal(emitted, <>)
         hold
           found/push(make(oracle-violation, bind(oracle, <backend-emit>), bind(detail, <{backend/name} emitted nothing for a well-typed program>), bind(input, text)))
     halt take
@@ -673,14 +682,14 @@ task check-tolerant
   take text, like text
   take parse-tolerant
     like task
-      take source, like dynamic
+      take source, like token-source
       like dynamic
   like list, like oracle-violation
 
   host none, make list
   fork
     mark unsafe
-    call(parse-tolerant, make(oracle-source, bind(file, <o.tree>), bind(text, text)))
+    call(parse-tolerant, make(token-source, bind(file, <o.tree>), bind(text, text)))
   halt take
     take problem
     back violation-of(<crash>, <parseTolerant threw (editor would crash): {problem/note}>, text)

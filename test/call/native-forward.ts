@@ -400,9 +400,87 @@ const VERB_CASES: Record<string, string[][]> = {
     ['fill', '--log', 'json'],
     ['fill', '--plain'],
   ],
+  // form, lint, look, hunt, scan, view, zone, mark-bench, walk-project, self-list, self-toss, self-back (item
+  // term-self-host-001-1411): non-mutating runs in an empty folder in line, --log json, and --plain views. Runs over
+  // real .tree files live in SURFACE_CASES
+  form: [
+    ['form'],
+    ['form', '--check'],
+    ['form', '--log', 'json'],
+    ['form', '--plain'],
+  ],
+  lint: [
+    ['lint'],
+    ['lint', '--log', 'json'],
+    ['lint', '--plain'],
+  ],
+  look: [
+    ['look'],
+    ['look', '--log', 'json'],
+    ['look', '--plain'],
+    ['look', 'missing.tree'],
+    ['look', 'missing.tree', '--log', 'json'],
+    ['look', 'missing.tree', '--plain'],
+  ],
+  hunt: [
+    ['hunt', '--runs', '0'],
+    ['hunt', '--runs', '0', '--log', 'json'],
+    ['hunt', '--runs', '0', '--plain'],
+    ['hunt', '--runs', '0', '--json'],
+    ['hunt', 'missing', '--runs', '0'],
+  ],
+  scan: [
+    ['scan', 'missing.tree'],
+    ['scan', 'missing.tree', '--log', 'json'],
+    ['scan', 'missing.tree', '--plain'],
+    ['scan', 'missing.tree', '--back', 'json'],
+  ],
+  view: [
+    ['view'],
+    ['view', '--log', 'json'],
+    ['view', '--plain'],
+    ['view', '--back', 'json'],
+  ],
+  zone: [
+    ['zone', '--help'],
+  ],
+  'mark-bench': [
+    ['mark', '--help'],
+  ],
+  'walk-project': [
+    ['walk'],
+    ['walk', '--log', 'json'],
+    ['walk', '--plain'],
+  ],
+  'self-list': [
+    ['self', 'list'],
+    ['self', 'list', '--log', 'json'],
+    ['self', 'list', '--plain'],
+  ],
+  'self-find': [
+    ['self', 'find', '--help'],
+  ],
+  'self-toss': [
+    ['self', 'toss', '9.9.9-nope'],
+    ['self', 'toss', '9.9.9-nope', '--log', 'json'],
+    ['self', 'toss', '9.9.9-nope', '--plain'],
+  ],
+  'self-back': [
+    ['self', 'back'],
+    ['self', 'back', '--log', 'json'],
+    ['self', 'back', '--plain'],
+  ],
 }
-// the command word of a native task the hook binds under another name, for its --help (the rest are their verb)
-const VERB_WORDS: Record<string, string> = { 'bump-code': 'move' }
+// the command words of a native task the hook binds under another name or subcommand, for its --help
+const VERB_WORDS: Record<string, string[]> = {
+  'bump-code': ['move'],
+  'mark-bench': ['mark'],
+  'walk-project': ['walk'],
+  'self-list': ['self', 'list'],
+  'self-find': ['self', 'find'],
+  'self-toss': ['self', 'toss'],
+  'self-back': ['self', 'back'],
+}
 const NATIVE_RECORD = process.env.NATIVE_FORWARD_RECORD ?? join(TERM, 'host', 'native', 'build.json')
 
 // THE REAL CLI, when it is built: a forwarded verb against node's host/line.js, in an empty folder
@@ -420,8 +498,8 @@ if (!existsSync(real)) {
     text
       .replace(/\d\d:\d\d:\d\d\.\d\d\d/g, 'HH:MM:SS.mmm')
       .replace(/\b\d+(\.\d+)?(ms|s)\b/g, 'ELAPSED')
-      // --log json gives the elapsed time as a number field, as the line view's `4ms`
-      .replace(/"ms":\d+(\.\d+)?/g, '"ms":ELAPSED')
+      // --log json and hunt --json give elapsed time as a number field, as the line view's `4ms`
+      .replace(/"ms":\s*\d+(\.\d+)?/g, '"ms":ELAPSED')
       // under --color always the unit is coloured apart from its number: `3\e[90mms\e[0m`
       .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2$3')
   const empty = folderAt('empty')
@@ -743,6 +821,27 @@ if (!existsSync(real)) {
         },
       })),
     ),
+    // form, lint, look, scan, hunt over a real .tree file (item term-self-host-001-1411)
+    ...(() => {
+      const SAMPLE = 'task answer\n  like number\n  send back\n    code 42\n'
+      const sampleProject = (dir: string): void => {
+        mkdirSync(join(dir, 'code'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), RELEASED)
+        writeFileSync(join(dir, 'code', 'answer.tree'), SAMPLE)
+      }
+      return [
+        { verb: 'form', name: 'formats a .tree file with --check', words: ['form', '--check', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'form', name: 'prints formatted source with --list', words: ['form', '--list', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'lint', name: 'lints a clean .tree file', words: ['lint', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'lint', name: 'lints a clean .tree file, --log json', words: ['lint', 'code/answer.tree', '--log', 'json'], setup: sampleProject },
+        { verb: 'look', name: 'inspects a .tree file as table', words: ['look', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'look', name: 'inspects a .tree file as json', words: ['look', 'code/answer.tree', '--json'], setup: sampleProject },
+        { verb: 'look', name: 'inspects a .tree file as csv', words: ['look', 'code/answer.tree', '--csv'], setup: sampleProject },
+        { verb: 'scan', name: 'scans a valid .tree file', words: ['scan', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'scan', name: 'scans a valid .tree file, --back json', words: ['scan', 'code/answer.tree', '--back', 'json'], setup: sampleProject },
+        { verb: 'hunt', name: 'hunts a project with 2 fuzz runs and 1 seed', words: ['hunt', '--runs', '2', '--seeds', '1', '--json'], setup: sampleProject },
+      ] as SurfaceCase[]
+    })(),
   ]
   // GLOBALS BEFORE THE VERB (item term-self-host-001-1459): a global take written before the verb is the same take as
   // after it, short or valued, inline or not, on node and natively. Each case names the line with the take after the
@@ -921,9 +1020,16 @@ if (!existsSync(real)) {
   if (nativeTasks === undefined) {
     ok('guard: host/native/build.json beside host/native/term lists its native verbs', false, `${NATIVE_RECORD} is missing or holds no nativeTasks list: run pnpm make:native`)
   } else {
+    // mark-pass verbs forward `--help` straight to their child console rather than printing Term's own usage text
+    const PASS_VERBS = new Set(['zone', 'mark-bench'])
     for (const task of nativeTasks) {
       const cases = VERB_CASES[task] ?? []
       ok(`guard: native verb ${task} has native-forward cases`, cases.length > 0, `host/native/build.json lists ${task} as native and native-forward has no case for it: add its command lines to VERB_CASES`)
+      // mark boots deck/mark/code/line.tree, whose first run builds the boot cache and subsequent runs hit it: warm
+      // once before comparing so node and native see the same cached build state
+      if (task === 'mark-bench') {
+        await run([process.execPath, LINE], { words: ['mark', '--help'], cwd: empty, env })
+      }
       for (const words of cases) {
         const ask = { words, cwd: empty, env }
         const twin = await run(['node', LINE], ask)
@@ -933,15 +1039,22 @@ if (!existsSync(real)) {
         ok(`verb ${task}: term ${shown} stdout equals node's`, mask(native.out) === mask(twin.out), `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
         ok(`verb ${task}: term ${shown} stderr equals node's`, mask(native.err) === mask(twin.err), `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
       }
-      // the verb's own --help, byte for byte: it is the console's usage text, no clock in it (item 1409)
+      // the verb's own --help, byte for byte: it is the console's usage text, no clock in it (item 1409); pass verbs
+      // run their forwarded child instead, so elapsed time is masked and stdout may be empty on failure
       if (cases.length > 0) {
-        const verb = VERB_WORDS[task] ?? task
-        const ask = { words: [verb, '--help'], cwd: empty, env }
+        const verbWords = VERB_WORDS[task] ?? [task]
+        const verb = verbWords.join(' ')
+        const ask = { words: [...verbWords, '--help'], cwd: empty, env }
         const twin = await run([process.execPath, LINE], ask)
         const native = await run([real], ask)
         ok(`verb ${task}: term ${verb} --help exit equals node's`, native.code === twin.code, `node ${twin.code}, native ${native.code}`)
-        ok(`verb ${task}: term ${verb} --help stdout equals node's byte for byte`, native.out === twin.out && twin.out.length > 0, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
-        ok(`verb ${task}: term ${verb} --help stderr equals node's byte for byte`, native.err === twin.err, `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
+        if (PASS_VERBS.has(task)) {
+          ok(`verb ${task}: term ${verb} --help stdout equals node's`, mask(native.out) === mask(twin.out), `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
+          ok(`verb ${task}: term ${verb} --help stderr equals node's`, mask(native.err) === mask(twin.err), `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
+        } else {
+          ok(`verb ${task}: term ${verb} --help stdout equals node's byte for byte`, native.out === twin.out && twin.out.length > 0, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
+          ok(`verb ${task}: term ${verb} --help stderr equals node's byte for byte`, native.err === twin.err, `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
+        }
       }
       for (const one of SURFACE_CASES.filter(c => c.verb === task)) await surfaceCase(one)
     }
