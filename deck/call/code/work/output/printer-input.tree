@@ -6,11 +6,11 @@
 # THE INPUTS ARE THE CALLER'S OBJECTS. `make-item`, `open-run`, `report`, `progress` and `close-run` take the
 # original's object shapes, reading each key as the original did: `x ?? d` where
 # it wrote `??`, `x !== undefined` where it tested that, and the truth of `x` where it tested `if (x)`. So a caller
-# that leaves a key out, or passes `null`, is answered as the original answered it. A child process, a tool's run
-# (execFileSync) and the timers are node's too, so a toolchain step, a followed child and a batch of problems are
-# here whole. The global flags are not: every opener hands printer.tree its typed `output-flags` (item
-# term-self-host-001-1752). Nor is the failure nobody caught: a caught raise ends the run through printer.tree's
-# fail-raised-run, and a failed step raises its run-failure (item term-self-host-001-1755).
+# that leaves a key out, or passes `null`, is answered as the original answered it. A followed child and its timers
+# are node's too, so a followed child and a batch of problems are here whole. A toolchain step is not: it runs through
+# @term/base process/run (item term-self-host-001-1753). The global flags are not: every opener hands printer.tree its
+# typed `output-flags` (item term-self-host-001-1752). Nor is the failure nobody caught: a caught raise ends the run
+# through printer.tree's fail-raised-run, and a failed step raises its run-failure (item term-self-host-001-1755).
 
 load @term/base/time
   find now
@@ -21,6 +21,17 @@ load @term/base/list
 
 load @term/base/text
   find split
+  find ends-with
+
+load @term/base/process/run
+  find run-with-input, name tool-captured
+  find run-attached, name tool-attached
+  find run-result
+  find command-absence
+  find command-timeout
+
+load @term/base/machine
+  find read-platform
 
 load @term/base/environment
   find current-directory
@@ -373,66 +384,6 @@ bind write-data-bytes
   case node
     text <void process.stdout.write($bytes)>
 
-# ---- a toolchain step ----
-
-bind exec-inherit
-  take command, like text
-  take arguments, like list, like text
-  take setting, like dynamic
-  like void
-  case node
-    text <void process.getBuiltinModule("node:child_process").execFileSync($command, $arguments, \{ ...($setting), stdio: "inherit" \})>
-
-# the step run with its output piped: `\{ ok, out \}`, or `\{ ok: false, error \}` with what it threw
-bind exec-captured
-  take command, like text
-  take arguments, like list, like text
-  take setting, like dynamic
-  like dynamic
-  case node
-    text <(() =\> \{ try \{ return \{ ok: true, out: process.getBuiltinModule("node:child_process").execFileSync($command, $arguments, \{ ...($setting), stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 256 * 1024 * 1024 \}) \} \} catch (error) \{ return \{ ok: false, error \} \} \})()>
-
-bind ran-ok
-  take ran, like dynamic
-  like boolean
-  case node
-    text <($ran.ok === true)>
-
-bind ran-out
-  take ran, like dynamic
-  like text
-  case node
-    text <($ran.out)>
-
-bind is-missing
-  take ran, like dynamic
-  like boolean
-  case node
-    text <($ran.error?.code === "ENOENT")>
-
-bind signal-of
-  take ran, like dynamic
-  like text
-  case node
-    text <($ran.error?.signal || "")>
-
-bind status-of
-  take ran, like dynamic
-  like number
-  case node
-    text <($ran.error?.status ?? 1)>
-
-bind written-of
-  take ran, like dynamic
-  like text
-  case node
-    text <`$\{$ran.error?.stdout ?? ""\}$\{$ran.error?.stderr ?? ""\}`>
-
-bind no-setting
-  like dynamic
-  case node
-    text <(\{\})>
-
 # ---- a child's streams ----
 
 bind on-event
@@ -491,33 +442,103 @@ task print-bytes
 # ---- a child process ----
 
 # a toolchain step run for its result (a compiler, a linker, a signer, a device bridge): its output is the TOOL's, so
-# it is never mixed into the run's own lines (section 15). On success its stdout is handed back. On failure the step
-# raises a run-failure (printer.tree) that names the tool and its exit, carrying the output as `quote`. A tool that is not installed is
-# `environment`, exit 3. Under `--raw` the tool writes to the terminal as it runs
+# it is never mixed into the run's own lines (section 15). It runs through @term/base process/run with nothing on its
+# standard input, in `directory` (the empty text runs it in this process's own). On success its stdout is handed back.
+# On failure the step raises a run-failure (printer.tree) that names the tool and its exit, carrying the output as
+# `quote`. A tool that is not installed is `environment`, exit 3. Under `--raw` the tool runs on this terminal and
+# writes as it goes, and a failure there is said as node said it
 task run-tool
   take command, like text
   take arguments, like list, like text
-  take setting, like dynamic, fall no-setting()
+  take directory, like text, fall <>
   like text
 
-  fork test, output-options()/raw
+  save raw, output-options()/raw
+  save ran, tool-ran(command, arguments, directory, raw)
+  fork test, is-equal(ran/code, 0)
     hold
-      exec-inherit(command, arguments, setting)
+      back ran/output
+
+  # on this terminal the step fails in node's own words, as execFileSync threw them: `Command failed: ` and the
+  # command line, or `spawnSync <command> ENOENT` for one that could not start (the run carries no errno), exit 1
+  fork test, raw
+    hold
+      save said, <Command failed: {command}>
+      walk arguments
+        take one
+        save said, <{said} {one}>
+      fork test, is-equal(ran/code, -1)
+        hold
+          save said, <spawnSync {command} ENOENT>
+      save none, make list
+      raise-run-failure(said, <>, none)
       back <>
 
-  save ran, exec-captured(command, arguments, setting)
-  fork test, ran-ok(ran)
+  # a runner answers -1 for a command it could not start: not installed when the platform's words end in ENOENT (a
+  # folder that is not there reads so too)
+  save missing, is-equal(ran/code, -1)
+  fork test, missing
     hold
-      back ran-out(ran)
-
-  save missing, is-missing(ran)
-  save said, tool-failure-of(file-name(command), missing, signal-of(ran), status-of(ran), written-of(ran))
+      save missing, ends-with(ran/error, < ENOENT>)
+  save status, ran/code
+  save written, <{ran/output}{ran/error}>
+  fork test, is-equal(ran/code, -1)
+    hold
+      save status, 1
+      save written, <>
+  save signal, <>
+  fork test, is-above(ran/signal, 0)
+    hold
+      save signal, signal-word(ran/signal)
+  save said, tool-failure-of(file-name(command), missing, signal, status, written)
   save failure, <>
   fork test, missing
     hold
       save failure, <environment>
   raise-run-failure(said/message, failure, said/quote)
   back <>
+
+# the step's run: captured (its output piped, its standard input closed at once), or on this terminal under `--raw`,
+# whose answer carries the code alone. A command that could not start answers the code -1 with the platform's words
+# in `error`, as the runner does, so run-tool tells a missing tool by them
+task tool-ran
+  take command, like text
+  take arguments, like list, like text
+  take directory, like text
+  take attached, like boolean
+  like run-result
+
+  fork
+    mark unsafe
+    fork test, attached
+      hold
+        save code, tool-attached(command, arguments, directory)
+        back make(run-result, bind(code, code), bind(output, <>), bind(error, <>), bind(signal, 0))
+    back tool-captured(command, arguments, <>, directory)
+  halt take
+    take problem
+    sift problem
+      case command-absence
+        back make(run-result, bind(code, -1), bind(output, <>), bind(error, reason), bind(signal, 0))
+      case command-timeout
+        halt kink, problem
+      case failure
+        halt kink, problem
+
+# a signal's name as node gives it (`SIGTERM`), by its number on this platform: macOS's table, or Linux's for any
+# other. A number past the table reads `signal <number>`
+task signal-word
+  take number, like number
+  like text
+
+  save names, split(<HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM STKFLT CHLD CONT STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO PWR SYS>, < >)
+  fork test, is-equal(read-platform(), <darwin>)
+    hold
+      save names, split(<HUP INT QUIT ILL TRAP ABRT EMT FPE KILL BUS SEGV SYS PIPE ALRM TERM URG STOP TSTP CONT CHLD TTIN TTOU IO XCPU XFSZ VTALRM PROF WINCH INFO USR1 USR2>, < >)
+  fork test, is-above(number, names/length)
+    hold
+      back <signal {number}>
+  back <SIG{get(names, subtract(number, 1))}>
 
 # what one followed child holds between its events: the plain lines of the burst not yet quoted, the timer that
 # closes the burst, and each stream's unfinished last line
