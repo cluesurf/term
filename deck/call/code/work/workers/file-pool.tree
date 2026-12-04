@@ -9,6 +9,42 @@
 # The worker entry is the Term port work/workers/file-worker.tree, which make:line bundles as host/build-worker.mjs
 # (decision 003, term-cli-in-term-0066). Docked: compile/resolve.ts (stdlibBase) and node's worker_threads. The tier-0
 # tally is check/holding.tree's (term-self-host-001-0956). The file walk and the compiler versions are the build and cache lanes' ports (term-cli-in-term-0214).
+#
+# Surface (term-self-host-001-1396): `node:fs`, `node:path`, inline `node:os` `cpus()` and `process.env.TERM_STDLIB`
+# moved to @term/base file/blocking, file/create, path, machine, math, environment, text, truth and exception.
+
+load @term/base/environment
+  find has-variable
+  find set-variable
+
+load @term/base/exception
+  find failure
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find write-path, name base-write-path
+
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+load @term/base/machine
+  find count-cores
+
+load @term/base/math
+  find maximum
+  find minimum
+
+load @term/base/path
+  find directory, name base-directory
+  find join, name base-join
+  find relative-path
+
+load @term/base/text
+  find ends-with, name text-ends-with
+  find substring
+
+load @term/base/truth
+  find is-truthy
 
 load ./heap-limit
   find worker-heap-mb
@@ -41,8 +77,6 @@ load @term/call/work/build/project-search
   find running-stdlib-base
 
 dock load
-  load <node:fs>, name node-file
-  load <node:path>, name node-path
   load <node:worker_threads>, name worker-threads
 
 # ---- the worker bundle ----
@@ -60,13 +94,6 @@ bind pool-is-nothing
   case node
     text <($value === undefined)>
 
-# raise a plain Error with the message, as `throw new Error(message)` does
-bind pool-throw
-  take message, like text
-  like dynamic
-  case node
-    text <(() =\> \{ throw new Error($message) \})()>
-
 # A worker entry, as make:line bundled it (decision 003): the Term worker's emitted port, `host/<name>.mjs` in the
 # running install (`build-worker` from work/workers/file-worker.tree, `separate-worker` from unit-worker.tree). It is
 # LOCATED through the running install (decision 006), never from this module's own file, which is the port's path
@@ -76,10 +103,11 @@ task bundle-worker
   take name, like text
   like text
 
-  save bundled, node-path/join(find-install-root(), <host>, <{name}.mjs>)
-  fork test, not(node-file/exists-sync(bundled))
+  save bundled, base-join(base-join(find-install-root(), <host>), <{name}.mjs>)
+  fork test, not(base-exists(bundled))
     hold
-      pool-throw(<parallel build unavailable: could not locate host/{name}.mjs>)
+      halt failure
+        bind thing, <parallel build unavailable: could not locate host/{name}.mjs>
   back bundled
 
 # the per-file worker, bundled once per process
@@ -113,21 +141,40 @@ bind pool-env-of
   case node
     text <$options?.env>
 
+bind pool-requested-concurrency
+  take options, like dynamic
+  like number
+  case node
+    text <($options?.concurrency ?? -1)>
+
 # the pool's size: the concurrency asked for, else the cores but one, never more than the files nor fewer than one
-bind pool-size-of
+task pool-size-of
   take options, like dynamic
   take files, like number
   like number
-  case node
-    text <Math.max(1, Math.min($options?.concurrency ?? Math.max(1, process.getBuiltinModule("node:os").cpus().length - 1), $files))>
+  mark private
+
+  save limit, maximum(1, subtract(count-cores(), 1))
+  save asked, pool-requested-concurrency(options)
+  fork test, is-above(asked, -1)
+    hold
+      save limit, asked
+  back maximum(1, minimum(limit, files))
 
 # the worker is a bundle (host/<name>.mjs, in an install that may hold no source), whose own stdlibBase() walk is not
 # the parent's: pin the parent's for the workers (worker_threads share process.env)
-bind pool-pin-stdlib
-  take stdlib, like dynamic
+task pool-pin-stdlib
+  take stdlib, like unknown
   like void
-  case node
-    text <(($stdlib && !process.env.TERM_STDLIB) ? (process.env.TERM_STDLIB = $stdlib) : undefined)>
+  mark private
+
+  sift stdlib
+    case text
+      fork test, and(is-unequal(stdlib, <>), not(has-variable(<TERM_STDLIB>)))
+        hold
+          set-variable(<TERM_STDLIB>, stdlib)
+    miss
+      save idle, 0
 
 # a new worker on the bundle, the compiler version handed down, its heap limited
 bind pool-new-worker
@@ -207,20 +254,45 @@ bind pool-reply-error
   case node
     text <($reply.error ?? `$\{$reply.file\}: compile failed`)>
 
-# where a compiled file's artifact goes: host/ mirrors the project, `.tree` becoming `.css` for a look sheet, else `.ts`
-bind pool-out-path
-  take root, like text
+bind pool-reply-file
   take reply, like dynamic
   like text
   case node
-    text <process.getBuiltinModule("node:path").join($root, "host", process.getBuiltinModule("node:path").relative($root, $reply.file).replace(/\.tree$/, $reply.isCss ? ".css" : ".ts"))>
+    text <String($reply.file)>
 
-bind pool-css-with
+bind pool-reply-is-css
+  take reply, like dynamic
+  like boolean
+  case node
+    text <Boolean($reply.isCss)>
+
+# where a compiled file's artifact goes: host/ mirrors the project, `.tree` becoming `.css` for a look sheet, else `.ts`
+task pool-out-path
+  take root, like text
+  take reply, like dynamic
+  like text
+  mark private
+
+  save rel, relative-path(root, pool-reply-file(reply))
+  save ext, <.ts>
+  fork test, pool-reply-is-css(reply)
+    hold
+      save ext, <.css>
+  fork test, text-ends-with(rel, <.tree>)
+    hold
+      save rel, <{substring(rel, 0, subtract(rel/length, 5))}{ext}>
+  back base-join(base-join(root, <host>), rel)
+
+task pool-css-with
   take path, like text
   take ending, like text
   like text
-  case node
-    text <$path.replace(/\.css$/, $ending)>
+  mark private
+
+  fork test, text-ends-with(path, <.css>)
+    hold
+      back <{substring(path, 0, subtract(path/length, 4))}{ending}>
+  back path
 
 bind pool-is-css-with
   take reply, like dynamic
@@ -242,12 +314,12 @@ bind pool-reply-member
   case node
     text <$reply[$key]>
 
-# whether a reply carried a tier-0 tally
-bind pool-has-owed
-  take value, like dynamic
-  like boolean
+bind pool-reply-text
+  take reply, like dynamic
+  take key, like text
+  like text
   case node
-    text <Boolean($value)>
+    text <String($reply[$key] ?? "")>
 
 # a Set's members, sorted as `[...set].sort()` sorts
 bind pool-sorted
@@ -314,9 +386,6 @@ form error-reply
   link ok, like boolean
   link error, like text
 
-form folder-ask
-  link recursive, like boolean
-
 form pool-answer
   link compiled, like number
   link failed, like number
@@ -381,21 +450,21 @@ task write-reply
       run/faults/push(pool-reply-error(reply))
   # a reply with no tally adds nothing (the face asked the host whether it was there)
   save owed-reply, pool-reply-member(reply, <obligations>)
-  fork test, pool-has-owed(owed-reply)
+  fork test, is-truthy(owed-reply)
     hold
       add-owed(run/obligations, owed-reply)
   fork test, ok
     hold
       save out-path, pool-out-path(run/root, reply)
-      node-file/mkdir-sync(node-path/dirname(out-path), make(folder-ask, bind(recursive, true)))
-      node-file/write-file-sync(out-path, pool-reply-output(reply))
+      base-make-folder(base-directory(out-path))
+      base-write-path(out-path, pool-reply-output(reply))
       # and a look sheet's style table beside its CSS, for a host with no CSS engine (native-dom-0008)
       fork test, pool-is-css-with(reply, <style>)
         hold
-          node-file/write-file-sync(pool-css-with(out-path, <.style>), pool-reply-member(reply, <style>))
+          base-write-path(pool-css-with(out-path, <.style>), pool-reply-text(reply, <style>))
       fork test, pool-is-css-with(reply, <styleDark>)
         hold
-          node-file/write-file-sync(pool-css-with(out-path, <.dark.style>), pool-reply-member(reply, <styleDark>))
+          base-write-path(pool-css-with(out-path, <.dark.style>), pool-reply-text(reply, <styleDark>))
       save run/compiled, add(run/compiled, 1)
     miss
       save run/failed, add(run/failed, 1)

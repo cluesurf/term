@@ -25,6 +25,34 @@
 # Docked: compile/load.ts (collectModules), compile/separate.ts (units), compile/resolve.ts (stdlibBase) and node's
 # worker_threads. The compiler versions, the cache, the role reader and a file's reading are the build and cache lanes'
 # ports (term-cli-in-term-0214).
+#
+# Surface (term-self-host-001-1396): `node:fs`, `global:Date`, inline `node:os` `cpus()`, `process.env` (`TERM_STDLIB`,
+# `TERM_POOL_PROFILE`), `units-truthy` and `units-contains` moved to @term/base clock, environment, file/blocking, list,
+# machine, math and truth.
+
+load @term/base/clock
+  find now, name clock-now
+
+load @term/base/environment
+  find has-variable
+  find set-variable
+  find variable
+
+load @term/base/file/blocking
+  find read, name read-file
+
+load @term/base/list
+  find contains, name list-contains
+
+load @term/base/machine
+  find count-cores
+
+load @term/base/math
+  find maximum
+  find minimum
+
+load @term/base/truth
+  find is-truthy
 
 load ./heap-limit
   find worker-heap-mb
@@ -79,9 +107,7 @@ load @term/call/work/build/project-search
   find running-stdlib-base
 
 dock load
-  load <node:fs>, name node-file
   load <node:worker_threads>, name worker-threads
-  load <global:Date>, name host-date
   load <@term/make/code/compile/load>, name load-module
   load <@term/make/code/compile/separate>, name separate-module
 
@@ -112,19 +138,38 @@ bind units-walked-edges
   case node
     text <($walked.get($file)?.edges ?? [])>
 
+bind units-requested-concurrency
+  take options, like dynamic
+  like number
+  case node
+    text <($options?.concurrency ?? -1)>
+
 # the pool's size: the concurrency asked for, else the cores but one and at most eight, never more than the jobs
-bind units-size-of
+task units-size-of
   take options, like dynamic
   take jobs, like number
   like number
-  case node
-    text <Math.max(1, Math.min($options?.concurrency ?? Math.min(8, Math.max(1, process.getBuiltinModule("node:os").cpus().length - 1)), $jobs))>
+  mark private
 
-bind units-pin-stdlib
-  take stdlib, like dynamic
+  save limit, minimum(8, maximum(1, subtract(count-cores(), 1)))
+  save asked, units-requested-concurrency(options)
+  fork test, is-above(asked, -1)
+    hold
+      save limit, asked
+  back maximum(1, minimum(limit, jobs))
+
+task units-pin-stdlib
+  take stdlib, like unknown
   like void
-  case node
-    text <(($stdlib && !process.env.TERM_STDLIB) ? (process.env.TERM_STDLIB = $stdlib) : undefined)>
+  mark private
+
+  sift stdlib
+    case text
+      fork test, and(is-unequal(stdlib, <>), not(has-variable(<TERM_STDLIB>)))
+        hold
+          set-variable(<TERM_STDLIB>, stdlib)
+    miss
+      save idle, 0
 
 # a new worker on the bundle, the compiler version handed down, its heap limited, and with `TERM_POOL_PROFILE=<dir>`
 # each worker's CPU profile written there
@@ -133,9 +178,10 @@ bind units-new-worker
   take bundle, like text
   take version, like dynamic
   take heap, like number
+  take profile, like text
   like dynamic
   case node
-    text <((profile) =\> new $worker($bundle, \{ workerData: \{ version: $version \}, resourceLimits: \{ maxOldGenerationSizeMb: $heap \}, ...(profile ? \{ execArgv: ["--cpu-prof", "--cpu-prof-dir=" + profile] \} : \{\}) \}))(process.env.TERM_POOL_PROFILE)>
+    text <(new $worker($bundle, \{ workerData: \{ version: $version \}, resourceLimits: \{ maxOldGenerationSizeMb: $heap \}, ...($profile ? \{ execArgv: ["--cpu-prof", "--cpu-prof-dir=" + $profile] \} : \{\}) \}))>
 
 bind units-new-map
   like dynamic
@@ -245,12 +291,6 @@ bind units-reply-spent
   case node
     text <($reply.spent?.[$key] ?? 0)>
 
-bind units-truthy
-  take value, like dynamic
-  like boolean
-  case node
-    text <Boolean($value)>
-
 bind units-error-text
   take error, like dynamic
   like text
@@ -335,7 +375,7 @@ task spawn-unit-worker
   like dynamic
   mark private
 
-  back units-new-worker(worker-threads/Worker, run/bundle, compiler-versions(), run/heap)
+  back units-new-worker(worker-threads/Worker, run/bundle, compiler-versions(), run/heap, variable(<TERM_POOL_PROFILE>))
 
 task dispatch-units
   take run, like unit-run
@@ -386,13 +426,13 @@ task listen-units
       units-map-delete(run/holding, worker)
       save file, units-reply-member(reply, <file>)
       save result, units-reply-member(reply, <result>)
-      fork test, units-truthy(result)
+      fork test, is-truthy(result)
         hold
           save run/results/{file}, result
         miss
           save run/built, add(run/built, units-reply-built(reply))
       save error, units-reply-member(reply, <error>)
-      fork test, units-truthy(error)
+      fork test, is-truthy(error)
         hold
           run/failures/push(<{file}: {error}>)
       save run/spent/building, add(run/spent/building, units-reply-spent(reply, <building>))
@@ -445,7 +485,7 @@ task compile-units-parallel
   like units-answer
   mark async
 
-  save walked-at, host-date/now()
+  save walked-at, clock-now()
   save cache, project-cache(root)
   save role-of, face-role-reader(make-role-reader(root))
   # every program entry's closure, walked once through the session, so the main build after this walks nothing new
@@ -465,7 +505,7 @@ task compile-units-parallel
     fork test, units-replays(options, file)
       hold
         turn next
-    save source-text, node-file/read-file-sync(file, <utf8>)
+    save source-text, read-file(file)
     save role, units-apply(role-of, file)
     save unit, face-buildable(file, source-text, role)
     fork test, units-has-faults(unit)
@@ -498,7 +538,7 @@ task compile-units-parallel
           kept/push(edge)
     save edges/{module}, kept
   save cut, units(modules, edges)
-  save spent, make(units-spent, bind(walking, subtract(host-date/now(), walked-at)), bind(building, 0), bind(rolling, 0))
+  save spent, make(units-spent, bind(walking, subtract(clock-now(), walked-at)), bind(building, 0), bind(rolling, 0))
   save unit-of, make hash
   walk cut
     take one-unit
@@ -517,7 +557,7 @@ task compile-units-parallel
       walk units-edges-of(edges, file)
         take edge
         save dep, unit-of/get(edge)
-        fork test, and(is-unequal(dep, head), not(units-contains(deps, dep)))
+        fork test, and(is-unequal(dep, head), not(list-contains(deps, dep)))
           hold
             deps/push(dep)
             save imported/{dep}, true
@@ -611,13 +651,6 @@ bind units-hash-size
   like number
   case node
     text <$hash.size>
-
-bind units-contains
-  take list, like list, like text
-  take value, like text
-  like boolean
-  case node
-    text <$list.includes($value)>
 
 # the jobs the probe may find missing: every one, but from a snapshot a library job whose module reaches no moved file
 task units-open-jobs
@@ -867,7 +900,7 @@ task probe-units
       hold
         save built, add(built, units-built-count(answer))
         turn next
-    fork test, units-truthy(units-reply-member(answer, <ok>))
+    fork test, is-truthy(units-reply-member(answer, <ok>))
       hold
         save fresh, units-fresh-modules(answer, held/sent)
         units-mark-modules(fresh, held/sent)
@@ -916,7 +949,7 @@ task probe-unit
   save answer, units-nothing()
   fork
     mark unsafe
-    save text, node-file/read-file-sync(file, <utf8>)
+    save text, read-file(file)
     save whole, false
     fork test, entry
       hold

@@ -392,6 +392,14 @@ const VERB_CASES: Record<string, string[][]> = {
     ['wash', 'toString'],
     ['wash', 'hasOwnProperty'],
   ],
+  // fill (item term-self-host-001-1433: app-verbs.tree reads SHELL through @term/base/environment, its node dock gone,
+  // so the closure builds on Rust): the completion script for the shell SHELL names, in the line view, under --log json
+  // and --plain. These run under the ambient SHELL; zsh and bash, each set, are the surface cases
+  fill: [
+    ['fill'],
+    ['fill', '--log', 'json'],
+    ['fill', '--plain'],
+  ],
 }
 // the command word of a native task the hook binds under another name, for its --help (the rest are their verb)
 const VERB_WORDS: Record<string, string> = { 'bump-code': 'move' }
@@ -721,6 +729,20 @@ if (!existsSync(real)) {
     { verb: 'feed', name: '--color never after the verb, NO_COLOR unset', words: ['feed', '--color', 'never'], env: colourless },
     { verb: 'feed', name: '--color always after the verb', words: ['feed', '-p', '4100', '--color', 'always'] },
     { verb: 'feed', name: 'exits 2, usage', words: ['feed'], check: (twin: Ran2) => (twin.code === 2 ? '' : `node exit ${twin.code}, not 2`) },
+    // fill's two scripts (item 2169): SHELL names zsh or bash, and node's script is the one for that shell
+    ...(['zsh', 'bash'] as const).flatMap(shell =>
+      [[], ['--log', 'json'], ['--plain']].map((view): SurfaceCase => ({
+        verb: 'fill',
+        name: `SHELL /bin/${shell}${view.length > 0 ? ` ${view.join(' ')}` : ''}`,
+        words: ['fill', ...view],
+        env: { ...env, SHELL: `/bin/${shell}` },
+        check: (twin: Ran2) => {
+          if (twin.code !== 0) return `node exit ${twin.code}, not 0`
+          const zsh = twin.out.includes('#compdef term')
+          return zsh === (shell === 'zsh') ? '' : `node's script ${zsh ? 'is' : 'is not'} the zsh one under SHELL /bin/${shell}`
+        },
+      })),
+    ),
   ]
   // GLOBALS BEFORE THE VERB (item term-self-host-001-1459): a global take written before the verb is the same take as
   // after it, short or valued, inline or not, on node and natively. Each case names the line with the take after the
