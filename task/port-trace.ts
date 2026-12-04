@@ -52,6 +52,9 @@ export const UNTRACKABLE = 'untrackable\0'
 
 // every distinct observation this process made, in the order first made, with what it saw
 const seen = new Map<string, string>()
+// stat-stamped content hash cache for `look('read', path)`: avoids redundant open + readFileSync + SHA-256
+// across hundreds of entries when a file's (dev, ino, size, mtimeNs, ctimeNs) is unchanged
+const readCache = new Map<string, { stamp: string; hash: string }>()
 let recording = true
 let depth = 0
 
@@ -100,8 +103,25 @@ export function untraced<T>(run: () => T): T {
 function look(op: string, path: string): string {
   try {
     switch (op) {
-      case 'read':
+      case 'read': {
+        const stat = real.statSync(path, { bigint: true })
+
+        if (stat.isFile()) {
+          const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+          const held = readCache.get(path)
+
+          if (held !== undefined && held.stamp === stamp) {
+            return held.hash
+          }
+
+          const hash = sha(real.readFileSync(path))
+
+          readCache.set(path, { stamp, hash })
+          return hash
+        }
+
         return sha(real.readFileSync(path))
+      }
       case 'exists':
         return real.existsSync(path) ? '1' : '0'
       case 'stat':

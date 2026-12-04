@@ -189,7 +189,11 @@ function restored(
   text: string,
 ): ReturnType<port.SeparateGiven['restore']> {
   try {
-    const v = JSON.parse(text, reviveBigint) as Record<string, any>
+    const v = (
+      text.includes('$bigint')
+        ? JSON.parse(text, reviveBigint)
+        : JSON.parse(text)
+    ) as Record<string, any>
 
     if (Array.isArray(v.diagnostics)) {
       return some({
@@ -953,7 +957,15 @@ export function compileSeparate(
           portable: port.jobNamedKey(job),
         })),
       ),
-    store: unit => JSON.stringify(stored(unit), storeBigint),
+    store: unit => {
+      const value = stored(unit)
+
+      try {
+        return JSON.stringify(value)
+      } catch {
+        return JSON.stringify(value, storeBigint)
+      }
+    },
     restore: restored,
     hasUnits: options.units !== undefined,
     units: (options.units ?? new Map()) as never,
