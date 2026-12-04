@@ -155,9 +155,10 @@ export type CacheStore = {
 // bounded by the graph, about 3.5 KB an entry. Neither cap can change a result.
 export const MILL_CACHE_CAP = 8192
 export const OUTPUT_CACHE_CAP = 32
+export const UNIT_CACHE_CAP = 4096
 
 export class CompileCache {
-  // the port's record: the three maps, the counters, the caps, the held flag and the IO made over the store
+  // the port's record: the maps, the counters, the caps, the held flag and the IO made over the store
   readonly state: CacheState
 
   // `store` persists entries across processes (optional). `version` is folded into every key (the compiler version +
@@ -169,6 +170,7 @@ export class CompileCache {
     version: string | ((kind: string) => string) = CACHE_EPOCH,
     millCap: number = MILL_CACHE_CAP,
     outputCap: number = OUTPUT_CACHE_CAP,
+    unitCap: number = UNIT_CACHE_CAP,
   ) {
     this.state = makeCompileCache(
       storeCacheIo(
@@ -193,6 +195,10 @@ export class CompileCache {
       outputCap,
       TEXT_HASHES,
     )
+
+    if (unitCap !== UNIT_CACHE_CAP) {
+      this.state.unitCap = unitCap
+    }
   }
 
   // counters for observability (and tests): how often each level was reused vs rebuilt, split by tier

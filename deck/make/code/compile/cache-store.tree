@@ -98,6 +98,10 @@ form compile-cache
     like hash
       like text
       like unknown
+  link units
+    like hash
+      like text
+      like unknown
   link scans
     like hash
       like text
@@ -108,6 +112,7 @@ form compile-cache
   link disk-hits, like number
   link mill-cap, like number
   link output-cap, like number
+  link unit-cap, like number
   link io, like cache-io
   # the process's memoized text hash, shared by every cache
   link hashes, like text-hashes
@@ -146,12 +151,14 @@ task make-compile-cache
     make compile-cache
       bind mills, make hash
       bind outputs, make hash
+      bind units, make hash
       bind scans, make hash
       bind hits, 0
       bind misses, 0
       bind disk-hits, 0
       bind mill-cap, mill-cap
       bind output-cap, output-cap
+      bind unit-cap, 4096
       bind io, io
       bind hashes, hashes
       bind held, false
@@ -194,6 +201,21 @@ task hash-fields
     save joined, <{joined}{utf16-units(field)}:{field}>
   back hash-key(joined)
 
+# the first key of a hash in insertion order without allocating every key
+bind first-key
+  take map, like dynamic
+  like text
+  case node
+    text <($map.keys().next().value ?? "")>
+  case browser
+    text <($map.keys().next().value ?? "")>
+  case rust
+    text <($map).borrow().iter().next().map(|(k, _)| k.clone()).unwrap_or_default()>
+  case swift
+    text <($map).data.makeIterator().next()?.key ?? "">
+  case kotlin
+    text <($map).keys.firstOrNull() ?: "">
+
 task content-hash
   take memo, like text-hashes
   take text, like text
@@ -211,11 +233,10 @@ task content-hash
   walk test
     hook test, is-above(memo/size, memo/cap)
     hook hold
-      save names, keys(memo/known)
-      fork test, is-equal(names/length, 0)
+      fork test, is-equal(length(memo/known), 0)
         hold
           halt
-      save oldest, names/0
+      save oldest, first-key(memo/known)
       memo/known/remove(oldest)
       save memo/size, subtract(memo/size, oldest/length)
   back made
@@ -232,11 +253,10 @@ task evict-to
   walk test
     hook test, is-above(length(map), cap)
     hook hold
-      save names, keys(map)
-      fork test, is-equal(names/length, 0)
+      fork test, is-equal(length(map), 0)
         hold
           halt
-      save oldest, names/0
+      save oldest, first-key(map)
       map/remove(oldest)
 
 # a hit: the key moves to the end of the order
@@ -377,19 +397,25 @@ task output
   save read-entry, io/read-entry
   save write-entry, io/write-entry
   save versioned, hash-fields(make list(version-for(cache, kind), key))
-
-  fork test, has(cache/outputs, versioned)
+  save bucket, cache/outputs
+  save cap, cache/output-cap
+  fork test, is-equal(kind, <unit>)
     hold
-      save cached, get-or-default(cache/outputs, versioned, <>)
+      save bucket, cache/units
+      save cap, cache/unit-cap
+
+  fork test, has(bucket, versioned)
+    hold
+      save cached, get-or-default(bucket, versioned, <>)
       bump-hits(cache)
-      touch(cache/outputs, versioned, cached)
+      touch(bucket, versioned, cached)
       back cached
 
   sift read-entry(kind, versioned, kind)
     case some
       link stored
-      cache/outputs/set(versioned, stored)
-      evict-to(cache/outputs, cache/output-cap)
+      bucket/set(versioned, stored)
+      evict-to(bucket, cap)
       bump-disk-hits(cache)
       back stored
     case none
@@ -397,8 +423,8 @@ task output
 
   bump-misses(cache)
   save fresh, build()
-  cache/outputs/set(versioned, fresh)
-  evict-to(cache/outputs, cache/output-cap)
+  bucket/set(versioned, fresh)
+  evict-to(bucket, cap)
   write-entry(kind, versioned, fresh)
   back fresh
 
@@ -414,8 +440,14 @@ task output-replace
   save io, cache/io
   save write-entry, io/write-entry
   save versioned, hash-fields(make list(version-for(cache, kind), key))
-  cache/outputs/set(versioned, value)
-  evict-to(cache/outputs, cache/output-cap)
+  save bucket, cache/outputs
+  save cap, cache/output-cap
+  fork test, is-equal(kind, <unit>)
+    hold
+      save bucket, cache/units
+      save cap, cache/unit-cap
+  bucket/set(versioned, value)
+  evict-to(bucket, cap)
   write-entry(kind, versioned, value)
   back true
 
@@ -447,9 +479,9 @@ bind stored-entry-parse
   take shape, like text
   like dynamic
   case node
-    text <(() =\> \{ try \{ return $shape === 'scan' ? JSON.parse($text, (_k, v) =\> v === null ? undefined : v) : JSON.parse($text, (_k, v) =\> v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v['$' + 'bigint'] === 'string' && Object.keys(v).length === 1 ? BigInt(v['$' + 'bigint']) : v) \} catch \{ return undefined \} \})()>
+    text <(() =\> \{ try \{ return $shape === 'scan' ? JSON.parse($text, (_k, v) =\> v === null ? undefined : v) : ($text.includes('$' + 'bigint') ? JSON.parse($text, (_k, v) =\> v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v['$' + 'bigint'] === 'string' && Object.keys(v).length === 1 ? BigInt(v['$' + 'bigint']) : v) : JSON.parse($text)) \} catch \{ return undefined \} \})()>
   case browser
-    text <(() =\> \{ try \{ return $shape === 'scan' ? JSON.parse($text, (_k, v) =\> v === null ? undefined : v) : JSON.parse($text, (_k, v) =\> v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v['$' + 'bigint'] === 'string' && Object.keys(v).length === 1 ? BigInt(v['$' + 'bigint']) : v) \} catch \{ return undefined \} \})()>
+    text <(() =\> \{ try \{ return $shape === 'scan' ? JSON.parse($text, (_k, v) =\> v === null ? undefined : v) : ($text.includes('$' + 'bigint') ? JSON.parse($text, (_k, v) =\> v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v['$' + 'bigint'] === 'string' && Object.keys(v).length === 1 ? BigInt(v['$' + 'bigint']) : v) : JSON.parse($text)) \} catch \{ return undefined \} \})()>
   case rust
     text <$text>
   case swift
@@ -462,9 +494,9 @@ bind stored-entry-text
   take value, like dynamic
   like text
   case node
-    text <JSON.stringify($value, (_k, v) =\> typeof v === 'bigint' ? \{ ['$' + 'bigint']: v.toString() \} : v)>
+    text <(() =\> \{ try \{ return JSON.stringify($value) \} catch \{ return JSON.stringify($value, (_k, v) =\> typeof v === 'bigint' ? \{ ['$' + 'bigint']: v.toString() \} : v) \} \})()>
   case browser
-    text <JSON.stringify($value, (_k, v) =\> typeof v === 'bigint' ? \{ ['$' + 'bigint']: v.toString() \} : v)>
+    text <(() =\> \{ try \{ return JSON.stringify($value) \} catch \{ return JSON.stringify($value, (_k, v) =\> typeof v === 'bigint' ? \{ ['$' + 'bigint']: v.toString() \} : v) \} \})()>
   case rust
     text <format!("\{:?\}", $value)>
   case swift
@@ -682,6 +714,7 @@ task without-writes
       cache/mills/remove(key)
       cache/scans/remove(key)
       cache/outputs/remove(key)
+      cache/units/remove(key)
       back true
   save held-io
     make cache-io

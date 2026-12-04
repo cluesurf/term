@@ -544,9 +544,9 @@ const full = process.argv.includes('--full')
 // `--explain`: a `  skip  <path>` line per module skipped, which test/call/port-build-skip.ts reads
 const explain = process.argv.includes('--explain')
 
-// the room one worker needs, from the heaviest measured (item term-self-host-001-1016), and the most workers worth starting
-const JOB_MEMORY = 6 * 1024 ** 3
-const MOST_JOBS = 8
+// the room one worker needs, and the most workers worth starting
+const JOB_MEMORY = 5 * 1024 ** 3
+const MOST_JOBS = 12
 
 // `--jobs <n>`, or as many as the machine has cores and memory to spare: four cores left for everything else, and no more
 // workers than its memory holds
@@ -1110,16 +1110,21 @@ type UnitsTurn = {
 // what one process keeps across the entries it compiles: the compiler (stage0, or stage1 in --stage-check's step 2),
 // the store, the unit answers of the run, the readers per deck, every port entry (whose own compile alone writes its
 // unit), and the interface hashes found so far in the unit memo
+type SentUnit = { code: string; face: string; unmatched: boolean; stale: boolean }
+
 type UnitWork = {
   c: Compiler
   store: string
   cache: InstanceType<Compiler['CompileCache']>
   memo: Map<string, unknown>
   deckOf: ReturnType<Compiler['projectDeckOf']>
-  readers: Map<string, { resolve: ReturnType<Compiler['projectResolver']>; leanOf: ReturnType<Compiler['projectLeanOf']>; roleOf: ReturnType<Compiler['projectRoleOf']> }>
+  readers: Map<string, { resolve: ReturnType<Compiler['projectResolver']>; leanOf: ReturnType<Compiler['projectLeanOf']>; roleOf: ReturnType<Compiler['projectRoleOf']>; walked: WalkMemo }>
   ports: Set<string>
   faces: Map<string, Map<string, Set<string>>>
   indexed: Set<unknown>
+  sentUnits: Map<string, SentUnit>
+  sentStageUnits: Map<string, string>
+  sentRows: Map<string, string>
 }
 
 let unitWork: UnitWork | undefined
@@ -1151,9 +1156,28 @@ function unitWorkOf(c: Compiler, store: string): UnitWork {
     ports: new Set(portPlan(undefined).flatMap(({ files }) => files.map(({ file }) => file))),
     faces: new Map(),
     indexed: new Set(),
+    sentUnits: new Map(),
+    sentStageUnits: new Map(),
+    sentRows: new Map(),
   }
 
   return unitWork
+}
+
+// deduplicate trace rows per worker: parent merges into a single runTable and detects any differing value
+function freshRows(work: UnitWork, rows: [string, string][]): [string, string][] {
+  const out: [string, string][] = []
+
+  for (const row of rows) {
+    const [key, saw] = row
+
+    if (work.sentRows.get(key) !== saw) {
+      work.sentRows.set(key, saw)
+      out.push(row)
+    }
+  }
+
+  return out
 }
 
 // a module's unit name: its deck's name and its path in the deck, flattened (make-plan unitSlugOf)
@@ -1215,13 +1239,18 @@ function writeChanged(path: string, text: string): boolean {
 function compileEntry(work: UnitWork, root: string, file: string, text: string): { result: ReturnType<Compiler['compileSeparate']>; edges: Map<string, string[]> } {
   const c = work.c
   const name = relative(TERM, file)
-  const readers = work.readers.get(root) ?? { resolve: c.projectResolver(root), leanOf: c.projectLeanOf(root), roleOf: c.projectRoleOf(root) }
+  const readers = work.readers.get(root) ?? {
+    resolve: c.projectResolver(root),
+    leanOf: c.projectLeanOf(root),
+    roleOf: c.projectRoleOf(root),
+    walked: new Map() as WalkMemo,
+  }
 
   work.readers.set(root, readers)
 
   const parsed = runParseMemo(c.makeParseMemo)
-  const walked: WalkMemo = new Map()
-  const collected = c.collectModules({ file, text }, readers.resolve, parsed, undefined, walked)
+  const scanOf = (unit: { file: string; text: string }, compute: () => unknown) => work.cache.scanned(unit.file, unit.text, compute)
+  const collected = c.collectModules({ file, text }, readers.resolve, parsed, scanOf as never, readers.walked)
   const keep = name !== PRINTER && name !== PRINTER_INPUT && collected.sources.some(unit => unit.file.endsWith(`/${PRINTER}`))
 
   const result = c.compileSeparate(
@@ -1235,7 +1264,7 @@ function compileEntry(work: UnitWork, root: string, file: string, text: string):
       deckOf: work.deckOf,
       parsed,
       units: work.memo,
-      walked: new Map(),
+      walked: readers.walked,
       // a console's run entry reads its routes off the entry's docks and the stubs' parameter names
       keepProgram: basename(root) === 'call',
     },
@@ -1406,6 +1435,7 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
 
     lines.push(`  again ${name}  (${relative(TERM, changed)} changed while it compiled)`)
     work.readers.clear()
+    work.sentUnits.clear()
 
     const now = sourceOf(file)
 
@@ -1420,14 +1450,40 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
 
   if (changed !== undefined) {
     lines.push(`  MOVED ${name}  (${relative(TERM, changed)} changed while it compiled, ${ATTEMPTS} times: its port is left as it was, run port-build again)`)
-    return { tally: 'moved', lines, rows, untrackable: true }
+    return { tally: 'moved', lines, rows: freshRows(work, rows), untrackable: true }
   }
 
   if (!result.ok) {
-    return { tally: 'failed', lines: [...lines, `  FAIL  ${name}`, ...result.diagnostics.slice(0, 3).map(d => `        ${d.name}: ${d.message}`)], rows, untrackable }
+    return { tally: 'failed', lines: [...lines, `  FAIL  ${name}`, ...result.diagnostics.slice(0, 3).map(d => `        ${d.name}: ${d.message}`)], rows: freshRows(work, rows), untrackable }
   }
 
   indexFaces(work)
+
+  const modules: UnitModule[] = []
+  let wrote = false
+  let stale = false
+  let unmatched = 0
+
+  // deduplicate non-own units whose emitted code and interface hash this worker already checked, wrote and sent
+  const toEmit: { module: string; emit: { code: string }; own: boolean; faces: Set<string> | undefined; face: string }[] = []
+
+  for (const [module, emit] of result.modules) {
+    const own = module === file
+    const faces = work.faces.get(module)?.get(emit.code)
+    const face = faces === undefined ? '' : [...faces].sort().join(',')
+    const prev = own ? undefined : work.sentUnits.get(module)
+
+    if (prev !== undefined && prev.code === emit.code && prev.face === face) {
+      if (prev.unmatched) {
+        unmatched++
+      }
+
+      stale ||= prev.stale
+      continue
+    }
+
+    toEmit.push({ module, emit, own, faces, face })
+  }
 
   // each unit's text, its native prelude's reads of the runtime shims traced too: they are inputs of the file
   beginModule()
@@ -1436,7 +1492,7 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
   let contents: string[]
 
   try {
-    contents = [...result.modules].map(([module, emit]) => unitContent(c, result, edges, module, emit.code, module === file))
+    contents = toEmit.map(({ module, emit, own }) => unitContent(c, result, edges, module, emit.code, own))
   } finally {
     setRecording(false)
   }
@@ -1446,22 +1502,17 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
   untrackable ||= preludeKeys.includes(UNTRACKABLE)
   rows = sightings([...new Set([...keys, ...preludeKeys])]).rows
 
-  const modules: UnitModule[] = []
-  let wrote = false
-  let stale = false
-  let unmatched = 0
+  const newlySent: [string, SentUnit][] = []
   let at = 0
 
-  for (const [module, emit] of result.modules) {
+  for (const { module, emit, own, faces, face } of toEmit) {
     const slug = unitSlug(work, module)
-    const own = module === file
     const content = contents[at++]!
     const path = join(UNIT_DIR, `${slug}.ts`)
     // a port's unit is its own entry's to write (the keeper text is its own), or anyone's while it is missing
     const mine = own || !work.ports.has(module) || !existsSync(path)
     const changed = !check && mine && writeChanged(path, content)
     const differs = check && mine && !(existsSync(path) && readFileSync(path, 'utf8') === content)
-    const faces = work.faces.get(module)?.get(emit.code)
 
     if (faces === undefined) {
       unmatched++
@@ -1475,16 +1526,24 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
       out: sha(content),
       wrote: changed,
       own,
-      face: faces === undefined ? '' : [...faces].sort().join(','),
+      face,
       imports: [...new Set((edges.get(module) ?? []).map(dep => unitSlug(work, dep)))].filter(dep => dep !== slug).sort(),
       ...(differs ? { stale: true } : {}),
     })
+
+    if (!own) {
+      newlySent.push([module, { code: emit.code, face, unmatched: faces === undefined, stale: differs }])
+    }
   }
 
   const { shimPath, shim, run } = shimOf(work, root, file, result)
 
   if (run && 'missing' in run) {
-    return { tally: 'failed', lines: [...lines, `  FAIL  ${name}`, `        run-entry: the shim exports no task for ${run.missing.join(', ')}, which a hook names`], rows, untrackable }
+    return { tally: 'failed', lines: [...lines, `  FAIL  ${name}`, `        run-entry: the shim exports no task for ${run.missing.join(', ')}, which a hook names`], rows: freshRows(work, rows), untrackable }
+  }
+
+  for (const [module, sent] of newlySent) {
+    work.sentUnits.set(module, sent)
   }
 
   const runPath = shimPath.replace(/\.ts$/, '-run.ts')
@@ -1519,7 +1578,7 @@ function unitsTurn(root: string, file: string, store: string): UnitsTurn {
     built: result.built,
     reused: result.reused.length,
     unmatched,
-    rows,
+    rows: freshRows(work, rows),
     untrackable,
   }
 }
@@ -1839,13 +1898,15 @@ async function unitsMain(plan: { root: string; files: { file: string; text: stri
       arrive(at, unitsTurn(order[at]!.root, order[at]!.file, store))
     }
   } else {
+    // SMALLEST CLOSURE FIRST under --units: bottom-up parallel waves warm shared base/make units once instead of
+    // every worker stampeding the same 400-600 cold units simultaneously
     const sizes = new Map(all.map(at => [at, size(at)]))
-    const longestFirst = [...all].sort((a, b) => sizes.get(b)! - sizes.get(a)! || a - b)
+    const scheduled = [...all].sort((a, b) => sizes.get(a)! - sizes.get(b)! || a - b)
 
     await fanOut<UnitsTurn>(
       jobs,
       [],
-      longestFirst.map(at => ({ at, name: order[at]!.name, job: { root: order[at]!.root, file: order[at]!.file, store, units: true } })),
+      scheduled.map(at => ({ at, name: order[at]!.name, job: { root: order[at]!.root, file: order[at]!.file, store, units: true } })),
       arrive,
     )
   }
@@ -2047,7 +2108,15 @@ function stageUnitsTurn(c: Compiler, root: string, file: string, store: string):
     const own = module === file
 
     if (own || !work.ports.has(module)) {
+      if (!own && work.sentStageUnits.get(module) === emit.code) {
+        continue
+      }
+
       put(join(UNIT_DIR, `${unitSlug(work, module)}.ts`), unitContent(c, result, edges, module, emit.code, own))
+
+      if (!own) {
+        work.sentStageUnits.set(module, emit.code)
+      }
     }
   }
 
