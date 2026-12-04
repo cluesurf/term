@@ -8,11 +8,19 @@
 # original's fields, and `backends` is each backend's verdict in emit order, obligation-store.tree's `backend-verdict`
 # list, which the cache keeps as it is (the original's object keyed by backend name).
 #
-# The compile and the differential are the compiler's own TypeScript (decision 135), so this module runs on node only:
-# what they answer is read through @term/base/json, the one reader of a host object on every backend.
+# The compile is compile/program-entry.tree's `compile-text`, accepting either a `caller-hands` record (decision 2086
+# of term/self-host/change/001-finish-self-host) or a legacy TypeScript resolver function so existing callers keep
+# working with no edits. Its answer's `ok`, `warnings` and `diagnostics` are read directly from `compile-result`. The
+# differential's `emits` is a host object, read through @term/base/json.
 
 load @term/base/list
   find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
 
 load @term/base/text
   find split
@@ -20,7 +28,7 @@ load @term/base/text
 load ./obligation-store
   find backend-verdict
 
-# the compile's answer and the differential's `emits` are host objects
+# the differential's `emits` is a host object
 load @term/base/json
   find get-field
   find field-boolean
@@ -36,23 +44,37 @@ load ./checker-report
 load ./cross-emission
   find cross-emit
 
-dock load
-  load <@term/make/code/compile/compile>, name proof-compiling
+load @term/make/compile/program-entry
+  find caller-hands
+  find compile-result
+  find compile-text
+  find text-request
 
-# what prove-file checks: the file, the resolver its loads go through (a @term/make value, handed on as it is), whether
-# to run the differential, and the text the build compiles
+load @term/make/compile/loading
+  find source, name module-source
+  find load-how, name module-load-how
+  find walked-module
+
+load @term/make/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @term/make/parser/token
+  find token-source
+
+load @term/make/parser/tree
+  find parse-result
+
+load @term/make/compile/node
+  find twin
+
+# what prove-file checks: the file, the resolver its loads go through (a `caller-hands` record or a legacy TypeScript
+# resolver function, handed on to cross-emit as it is), whether to run the differential, and the text the build compiles
 form hold-proof-ask
   link file, like text
   link resolve, like dynamic
   link cross, like boolean
   link text, like text
-
-form proof-source
-  link file, like text
-  link text, like text
-
-form proof-options
-  link resolve, like dynamic
 
 form file-report
   link file, like text
@@ -61,6 +83,113 @@ form file-report
   # in emit order, none when the differential did not run
   link backends, like list, like backend-verdict
   link ok, like boolean
+
+bind proof-is-hands
+  take given, like dynamic
+  like boolean
+  case node
+    text <<(typeof $given === "object" && $given !== null && typeof $given.resolve === "function" && typeof $given.parse === "function")>>
+
+bind proof-as-hands
+  take given, like dynamic
+  like caller-hands
+  case node
+    text <$given>
+
+bind proof-is-fn
+  take given, like dynamic
+  like boolean
+  case node
+    text <<(typeof $given === "function")>>
+
+bind proof-resolve-raw
+  take resolve, like dynamic
+  take path, like text
+  take from, like text
+  take how, like maybe, like module-load-how
+  like dynamic
+  case node
+    text <<($resolve($path, $from, $how.form === "some" ? $how.value : undefined))>>
+
+bind proof-has-source
+  take found, like dynamic
+  like boolean
+  case node
+    text <<($found !== undefined && $found !== null)>>
+
+bind proof-as-source
+  take found, like dynamic
+  like module-source
+  case node
+    text <$found>
+
+# build caller-hands around a legacy TypeScript resolver function (or absent resolver), as compile.ts's requestOf made
+# them: a parse memo of 2048, a fresh walk memo it does not keep, no twin rewrite, every file clean, and no census hook
+task proof-build-hands
+  take has-resolve, like boolean
+  take given, like dynamic
+  like caller-hands
+  mark private
+
+  save memo, fresh-parse-memo(2048)
+  save resolve
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+      fork test, has-resolve
+        hold
+          save found, proof-resolve-raw(given, path, from, how)
+          fork test, proof-has-source(found)
+            hold
+              save source-found, proof-as-source(found)
+              back make(some, source-found)
+      back make none
+  save parse
+    task
+      take unit, like token-source
+      like parse-result
+      back parse-remembered(memo, make(module-source, bind(file, unit/file), bind(text, unit/text)))
+  save adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+      back twins
+  save clean
+    task
+      take file, like text
+      like boolean
+      back true
+  save on-load
+    task
+      take file, like text
+      take graph, like dynamic
+      like boolean
+      back true
+  save walked, like hash, like text, like walked-module
+    make hash
+  back
+    make caller-hands
+      bind has-resolve, has-resolve
+      bind resolve, resolve
+      bind parse, parse
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust
+      bind clean, clean
+      bind on-load, on-load
+
+task proof-hands-of
+  take given, like dynamic
+  like caller-hands
+  mark private
+
+  fork test, proof-is-hands(given)
+    hold
+      back proof-as-hands(given)
+  back proof-build-hands(proof-is-fn(given), given)
 
 # each backend's verdict, from cross-emit's `emits` (backend name to its cross-emit, a host object)
 task backends-of
@@ -114,13 +243,16 @@ task prove-file
   save resolve, ask/resolve
   save source, ask/text
 
-  host compiled, proof-compiling/compile(make(proof-source, bind(file, file), bind(text, source)), make(proof-options, bind(resolve, resolve)))
-  host compiles, field-boolean(compiled, <ok>)
+  save hands, proof-hands-of(resolve)
+  save request, text-request(file, source)
+  save request/hands, make(some, hands)
+  host compiled, compile-text(request)
+  host compiles, compiled/ok
   # diagnostics live on the failure branch, warnings on success: both surface as gaps
-  save diagnostics, get-field(compiled, <diagnostics>)
+  save diagnostics, compiled/diagnostics
   fork test, compiles
     hold
-      save diagnostics, get-field(compiled, <warnings>)
+      save diagnostics, compiled/warnings
   host gaps, gaps-from-diagnostics(source, diagnostics)
 
   host backends, make list
