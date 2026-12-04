@@ -34,7 +34,8 @@
 //
 // The copy (about 6 GB by copy on write, kilobytes on disk) and every stage stay under <out>, which must not exist:
 // remove a run's folder by hand. Default <out>: tmp/self-host/fixpoint/<UTC time>. --stage0 <dir>: a folder holding a
-// stage0 compile.mjs, installed into the user home store by its sha256 when absent (task/stage0.ts stage0Path).
+// stage0 compile.mjs, installed into the user home store by its sha256 when absent (task/stage0/closure.tree
+// stage0-folder).
 //
 // Exit 0 when the fixpoint holds on every target asked, 1 when a module differs, 2 on usage, 3 when a stage could not
 // build (a module stage0 or the stage1 bundle refuses, a step killed, a copy that failed).
@@ -57,6 +58,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CALLER_CWD, TERM_ROOT } from './root'
@@ -171,8 +173,8 @@ function unitsStep(tree: string, log: string, args: string[]): Ended {
   return step(tree, log, ['task/port-build.ts', '--units', ...args])
 }
 
-// a Term task in the copy, run by the copy's own launcher on the copy's stage0 pin (decision 140). Unused while
-// decision 166 holds; item 1426 moves A and C back to it
+// a Term task in the copy, run by the copy's own launcher on the copy's stage0 pin (decision 140): B's stage0 pin. A
+// and C stay on unitsStep while decision 166 holds; item 1426 moves them back to it
 function launchStep(tree: string, log: string, args: string[]): Ended {
   const fd = openSync(log, 'w')
 
@@ -554,8 +556,8 @@ async function run(): Promise<void> {
     }
 
     const id = sha(readFileSync(bundle))
-    const { stage0Path } = (await import('../stage0')) as { stage0Path: (id: string, ...parts: string[]) => string }
-    const stored = stage0Path(id, 'compile.mjs')
+    // where task/launch.mjs and port-build load stage0 <id> from (task/stage0/closure.tree stage0-folder)
+    const stored = join(homedir(), '.base', '@term', 'code', 'stage0', id, 'compile.mjs')
 
     if (!existsSync(stored)) {
       mkdirSync(dirname(stored), { recursive: true })
@@ -695,7 +697,7 @@ async function run(): Promise<void> {
 
   // B: the stage1 compiler, bundled the way stage0 is, pinned in the copy
   const logB = join(logs, 'b-stage0-pin.log')
-  const b = step(tree, logB, ['task/stage0.ts', 'pin'])
+  const b = launchStep(tree, logB, ['stage0', 'pin'])
   const stage1Pin = JSON.parse(readFileSync(join(tree, 'task', 'stage0.json'), 'utf8')) as { id: string }
   say(`${clock()} B stage1 bundle ${stage1Pin.id} (exit ${b.status})`)
 

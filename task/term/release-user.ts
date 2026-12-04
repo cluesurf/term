@@ -14,7 +14,7 @@
 //      flattens a path (`Users_x_.base__term_...`), and every command's output for this checkout's path
 //   5. checks the payload carries term/host/compile.mjs, stage0 of the fixpoint chain `pnpm term:boot` fetches
 //      (decision 126 of change 001-finish-self-host), and that it exports the seven names port-build loads from stage0
-//      (task/stage0.ts STAGE0_SOURCES)
+//      (task/stage0/closure.tree stage0-sources)
 //
 //   npx tsx task/term/release-user.ts                    check the payload `pnpm run release --dry` wrote, at
 //                                                        tmp/release/<version>/term-<platform>.tar.gz (says so in one
@@ -262,10 +262,19 @@ async function main(): Promise<void> {
     return
   }
 
-  // the names port-build loads from stage0, read from task/stage0.ts itself, by a dynamic import: task/term runs as
-  // CommonJS, and stage0.ts is an ES module with a top-level await (trap T-0170)
-  const { STAGE0_SOURCES } = (await import('../stage0')) as { STAGE0_SOURCES: Record<string, string[]> }
-  const stage0Names = Object.values(STAGE0_SOURCES).flat().sort()
+  // the names port-build loads from stage0, as the Term task lists them (task/stage0/closure.tree stage0-sources), run
+  // on this checkout's stage0 by the launcher
+  const listed = spawnSync(process.execPath, [join(TERM, 'task', 'launch.mjs'), 'stage0', 'names'], { cwd: TERM, encoding: 'utf8' })
+
+  if (listed.status !== 0) {
+    console.log(`release-user: 0 pass, 1 fail (node task/launch.mjs stage0 names exited ${listed.status}: ${listed.stderr.trim()})`)
+    process.exitCode = 1
+    rmSync(work, { recursive: true, force: true })
+
+    return
+  }
+
+  const stage0Names = listed.stdout.split('\n').filter(name => name !== '').sort()
 
   try {
     check(work, stage0Names)

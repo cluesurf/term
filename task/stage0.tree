@@ -1,0 +1,366 @@
+# STAGE0, THE FROZEN COMPILER make:port builds with (term-self-host-001-0018, decision 036 of change
+# 001-finish-self-host). Ported from task/stage0.ts (item term-self-host-001-1229, decision 140 section 4), run on
+# stage0 by the fixed launcher:
+#
+#   node task/launch.mjs stage0 show    the pin, whether its bundle is installed, whether the working tree's compile
+#                                       closure would bundle to it, and each name the closure lists with whether the
+#                                       installed bundle exports it (exit 1 when the pinned bundle is missing or lacks
+#                                       one). `pnpm run stage0:show`
+#   node task/launch.mjs stage0 pin     bundle the working tree's compile closure and pin it (the explicit re-pin, the
+#                                       one thing that changes stage0). Every port compiles once more on the next
+#                                       make:port. `pnpm run stage0:pin`
+#   node task/launch.mjs stage0 names   every name the closure lists, one a line, in its order (task/term/release-user.ts)
+#
+# Stage0 is one bundle of the compile closure port-build calls (stage0/closure.tree), taken from the working tree when
+# it is PINNED and never again: a compiler edit never changes it. It is stored under the user home,
+# `~/.base/@term/code/stage0/<id>/compile.mjs`, beside `source.json` (the HEAD commit the working tree sat on, a digest
+# of its deck/make sources and of every bundled source). Its id is the sha256 of the bundle's bytes, since the working
+# tree has edits no commit names. `task/stage0.json` names the pinned id. Run from the Term root, as the launcher runs
+# every task.
+
+load ./stage0/closure
+  find stage0-sources
+  find stage0-folder
+  find stage0-bundle
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/text
+  find starts-with
+
+# ---- the host ----
+
+bind verb-given
+  like text
+  case node
+    text <<(process.argv[2] ?? "")>>
+
+bind say
+  take text, like text
+  like void
+  case node
+    text <<console.log($text)>>
+
+bind say-error
+  take text, like text
+  like void
+  case node
+    text <<console.error($text)>>
+
+bind set-exit
+  take code, like number
+  like void
+  case node
+    text <<void (process.exitCode = $code)>>
+
+bind working-directory
+  like text
+  case node
+    text <<process.cwd()>>
+
+bind join-two
+  take left, like text
+  take right, like text
+  like text
+  case node
+    text <<process.getBuiltinModule("node:path").join($left, $right)>>
+
+bind is-file
+  take path, like text
+  like boolean
+  case node
+    text <<process.getBuiltinModule("node:fs").existsSync($path)>>
+
+bind file-text
+  take path, like text
+  like text
+  case node
+    text <<process.getBuiltinModule("node:fs").readFileSync($path, "utf8")>>
+
+bind file-bytes
+  take path, like text
+  like dynamic
+  case node
+    text <<process.getBuiltinModule("node:fs").readFileSync($path)>>
+
+bind byte-count
+  take bytes, like dynamic
+  like number
+  case node
+    text <<$bytes.length>>
+
+bind sha-of
+  take data, like dynamic
+  like text
+  case node
+    text <<process.getBuiltinModule("node:crypto").createHash("sha256").update($data).digest("hex")>>
+
+bind make-folder
+  take path, like text
+  like void
+  case node
+    text <<void process.getBuiltinModule("node:fs").mkdirSync($path, { recursive: true })>>
+
+bind write-data
+  take path, like text
+  take data, like dynamic
+  like void
+  case node
+    text <<process.getBuiltinModule("node:fs").writeFileSync($path, $data)>>
+
+bind rename-file
+  take from, like text
+  take to, like text
+  like void
+  case node
+    text <<process.getBuiltinModule("node:fs").renameSync($from, $to)>>
+
+bind process-id
+  like number
+  case node
+    text <<process.pid>>
+
+bind clock-text
+  like text
+  case node
+    text <<new Date().toISOString()>>
+
+bind head-of
+  take root, like text
+  like text
+  case node
+    text <<process.getBuiltinModule("node:child_process").execFileSync("git", ["-C", $root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()>>
+
+# a pin as task/stage0.json holds it, two spaces a level
+bind pin-json
+  take id, like text
+  take pinned, like text
+  take head, like text
+  take made, like text
+  take whole, like text
+  take count, like number
+  like text
+  case node
+    text <<JSON.stringify({ id: $id, pinned: $pinned, head: $head, make_digest: $made, sources_digest: $whole, sources: $count }, null, 2)>>
+
+# the pin and the sources it was made from, as source.json beside the bundle holds them
+bind source-json
+  take pin, like text
+  take inputs, like list, like text
+  like text
+  case node
+    text <<JSON.stringify({ ...JSON.parse($pin), inputs: $inputs }, null, 2)>>
+
+bind parse-pin
+  take text, like text
+  like dynamic
+  case node
+    text <<JSON.parse($text)>>
+
+# a field of the pin as a template literal shows it
+bind pin-field
+  take pin, like dynamic
+  take key, like text
+  like text
+  case node
+    text <<String($pin[$key])>>
+
+# `file` relative to `root`, or whole when it is outside it
+bind shown-path
+  take root, like text
+  take file, like text
+  like text
+  case node
+    text <<(process.getBuiltinModule("node:path").relative($root, $file).startsWith("..") ? $file : process.getBuiltinModule("node:path").relative($root, $file))>>
+
+bind import-module
+  take path, like text
+  mark async
+  like dynamic
+  case node
+    text <<import(process.getBuiltinModule("node:url").pathToFileURL($path).href)>>
+
+bind is-function
+  take value, like dynamic
+  take key, like text
+  like boolean
+  case node
+    text <<(typeof $value[$key] === "function")>>
+
+# ---- the pin ----
+
+task pin-file
+  take root, like text
+  like text
+
+  back join-two(join-two(root, <task>), <stage0.json>)
+
+# a digest of the listed sources, each by its path and content
+task digest-of
+  take root, like text
+  take inputs, like list, like text
+  like text
+
+  save lines, make list
+  walk inputs
+    take input
+    lines/push(<{input} {sha-of(file-bytes(join-two(root, input)))}\n>)
+  back sha-of(join(lines, <>))
+
+# bundle the working tree's compile closure and pin it. False when it failed
+task pin
+  like boolean
+
+  save root, working-directory()
+  save made, stage0-bundle(root)
+  fork test, not(made/ok)
+    hold
+      say-error(<stage0: the compile closure does not bundle:\n{made/notes}>)
+      back false
+  save id, sha-of(made/bytes)
+  save dir, stage0-folder(id)
+  save file, join-two(dir, <compile.mjs>)
+  save head, head-of(root)
+  save under-make, make list
+  walk made/inputs
+    take input
+    fork test, starts-with(input, <deck/make/>)
+      hold
+        under-make/push(input)
+  save made-digest, digest-of(root, under-make)
+  save record, pin-json(id, clock-text(), head, made-digest, digest-of(root, made/inputs), made/inputs/length)
+
+  # a stage0 already stored under this id is these bytes (the id is their hash): never written over
+  fork test, is-file(file)
+    hold
+      fork test, is-unequal(sha-of(file-bytes(file)), id)
+        hold
+          say-error(<stage0: {file} exists and is not the bundle its name says: left as it is>)
+          back false
+    miss
+      make-folder(dir)
+      save part, <{file}.{process-id()}>
+      write-data(part, made/bytes)
+      rename-file(part, file)
+      write-data(join-two(dir, <source.json>), <{source-json(record, made/inputs)}\n>)
+
+  save target, pin-file(root)
+  save staged, <{target}.{process-id()}>
+  write-data(staged, <{record}\n>)
+  rename-file(staged, target)
+  save size, byte-count(made/bytes)
+  save count, made/inputs/length
+  save under, under-make/length
+  say(<stage0: pinned {id}>)
+  say(<  bundle  {file} ({size} bytes, {count} sources, {under} under deck/make)>)
+  say(<  source  HEAD {head}, deck/make digest {made-digest}>)
+  back true
+
+# ---- the show ----
+
+# the pin, the bundle, the working tree, and each name the closure lists. False when the pinned bundle is missing or
+# lacks a name
+task show
+  mark async
+  like boolean
+
+  save root, working-directory()
+  save target, pin-file(root)
+  fork test, not(is-file(target))
+    hold
+      say(<stage0: no pin. Pin one: pnpm --dir {root} run stage0:pin>)
+      back false
+  save pinned, parse-pin(file-text(target))
+  save id, pin-field(pinned, <id>)
+  save file, join-two(stage0-folder(id), <compile.mjs>)
+  save installed, false
+  fork test, is-file(file)
+    hold
+      save installed, is-equal(sha-of(file-bytes(file)), id)
+  save made, stage0-bundle(root)
+  fork test, not(made/ok)
+    hold
+      say-error(<stage0: the compile closure does not bundle:\n{made/notes}>)
+      back false
+  save now, sha-of(made/bytes)
+
+  save when, pin-field(pinned, <pinned>)
+  save head, pin-field(pinned, <head>)
+  say(<stage0: pinned {id} ({when}, HEAD {head})>)
+  save state, <MISSING>
+  fork test, installed
+    hold
+      save state, <installed>
+  save where, shown-path(root, file)
+  say(<  bundle  {state} at {where}>)
+  save tree, <differs (it would bundle to {now})>
+  fork test, is-equal(now, id)
+    hold
+      save tree, <bundles to the pin>
+  say(<  working tree {tree}>)
+  fork test, not(installed)
+    hold
+      back false
+
+  # each name port-build loads, and whether the installed bundle exports it: a pin made before a name joined the
+  # closure lacks it, and port-build would read it as undefined
+  save loaded, import-module(file)
+  save lacking, 0
+  walk stage0-sources()
+    take one
+    save marked, make list
+    walk one/names
+      take name
+      fork test, is-function(loaded, name)
+        hold
+          marked/push(name)
+        miss
+          save lacking, add(lacking, 1)
+          marked/push(<{name} (NOT EXPORTED)>)
+    save shown, join(marked, <, >)
+    say(<  exports {shown}  from {one/from}>)
+  fork test, is-above(lacking, 0)
+    hold
+      say(<  the pinned bundle lacks {lacking} name(s) STAGE0_SOURCES lists: pin again>)
+      back false
+  back true
+
+# every name the closure lists, one a line
+task names
+  like void
+
+  walk stage0-sources()
+    take one
+    walk one/names
+      take name
+      say(name)
+
+# ---- the console ----
+
+task start
+  mark async
+  like void
+
+  save verb, verb-given()
+  fork test, is-equal(verb, <pin>)
+    hold
+      fork test, not(pin())
+        hold
+          set-exit(1)
+    miss
+      fork test, or(is-equal(verb, <show>), is-equal(verb, <>))
+        hold
+          fork test, not(show())
+            hold
+              set-exit(1)
+        miss
+          fork test, is-equal(verb, <names>)
+            hold
+              names()
+            miss
+              say-error(<usage: node task/launch.mjs stage0 show|pin|names>)
+              set-exit(2)
+
+tick start

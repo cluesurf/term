@@ -41,6 +41,51 @@ enum blocking {
     return carried() + [String(decoding: out, as: UTF8.self)]
   }
 
+  // a refusal or a carried out read, as the record the public module reads: the code name, step and host text, then
+  // the bytes
+  private static func bytesRaw(_ refusal: [String], _ body: [UInt8]) -> BytesRaw {
+    BytesRaw(refusal: refusal[0], step: refusal[1], note: refusal[2], body: Data(body))
+  }
+
+  // a descriptor read to its end in 64 KiB reads, the `read` step: the bytes, or the errno of the read refused
+  private static func readToEnd(_ descriptor: Int32) -> ([UInt8], Int32) {
+    var out: [UInt8] = []
+    var chunk = [UInt8](repeating: 0, count: 65536)
+
+    while true {
+      let count = chunk.withUnsafeMutableBytes { Foundation.read(descriptor, $0.baseAddress, 65536) }
+      if count < 0 {
+        if errno == EINTR { continue }
+        return ([], errno)
+      }
+      if count == 0 { break }
+      out.append(contentsOf: chunk[0..<count])
+    }
+
+    return (out, 0)
+  }
+
+  // `readPath` with nothing decoded: the `open` step, then the `read` step. errno is read before the descriptor is
+  // closed
+  static func readBytesPath(_ path: String) -> BytesRaw {
+    let descriptor = Foundation.open(path, O_RDONLY)
+    guard descriptor >= 0 else { return bytesRaw(refused(errno, "open"), []) }
+    defer { Foundation.close(descriptor) }
+
+    let (out, number) = readToEnd(descriptor)
+    if number != 0 { return bytesRaw(refused(number, "read"), []) }
+
+    return bytesRaw(carried(), out)
+  }
+
+  // all of standard input to its end, the `read` step, as node's readFileSync(0) names it
+  static func readInput() -> BytesRaw {
+    let (out, number) = readToEnd(0)
+    if number != 0 { return bytesRaw(refused(number, "read"), []) }
+
+    return bytesRaw(carried(), out)
+  }
+
   // a symbolic link is followed, so a link to nothing is not there
   static func existsPath(_ path: String) -> Bool {
     FileManager.default.fileExists(atPath: path)
