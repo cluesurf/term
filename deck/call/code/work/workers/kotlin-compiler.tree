@@ -1,27 +1,11 @@
-# One WARM Kotlin compiler for a session (live-reload). Ported from call/code/kotlin-worker.ts, term-cli-in-term-0026.
+# Kotlin compiler runner for one-off builds and live-reload sessions. Ported from call/code/kotlin-worker.ts,
+# term-cli-in-term-0026.
 #
-# `kotlinc` starts a JVM and the compiler for every build, and on this Mac that alone is 13 seconds of a 30 second
-# Compose build: an empty file takes 13.2s. A session that rebuilds on every edit keeps one compiler running instead: a
-# JVM holding `K2JVMCompiler` with `kotlin.environment.keepalive`, the switch the Kotlin daemon itself uses to keep the
-# compiler's environment between compilations.
+# Both `kotlinc` and `start-kotlin-worker` run over @term/base/process/run-wait, file/blocking, file/create, path,
+# bytes, list, text and exception (zero node docks, zero binds, portable across node, rust, swift and kotlin).
 #
-# The worker is a few lines of Java run by the JDK's single-file source launcher, so it needs no build of its own and no
-# library beyond the compiler jar it is started with, which it reaches by reflection. A request is the argument count on
-# one line and then one argument a line; the reply is the compiler's messages and then a line `@@term-kotlin-done
-# <exit>`. The compiler is given its messages stream, so nothing it prints can be mistaken for the reply.
-#
-# The builders (work/compose/) call a compiler SYNCHRONOUSLY, as they call `kotlinc`, so the worker answers
-# synchronously too: a worker thread owns the pipe to the JVM, and the caller waits on a shared flag (`Atomics.wait`)
-# until the thread has the reply. One request at a time, which is what one dev loop makes. The thread is evaluated
-# source (`eval: true`), as it was: it is not a module of its own.
-#
-# Both sources are written a line at a time as raw texts and joined with a line break, so nothing in them is read as an
-# escape (a `\n` in a bind's text is a real line break, traps.md).
-#
-# Surface (term-self-host-001-1396): `node:fs`, `node:path`, `node:child_process` and the unused `node:worker_threads`
-# dock are gone, replaced by @term/base file/blocking, file/create, path, process/run-wait, bytes, list, text and
-# exception. `start-kotlin-worker`'s inline `worker_threads` + `Atomics.wait` bridge stays pending a synchronous
-# interactive child-process pipe seam in @term/base (task/worker receive and process/child are async-only).
+# Surface (term-self-host-001-1396): `node:fs`, `node:path`, `node:child_process`, `node:worker_threads`,
+# `SharedArrayBuffer`/`Atomics.wait` and all node-only binds are gone.
 
 load @term/base/bytes
   find to-text, name bytes-to-text
@@ -48,8 +32,6 @@ load @term/base/process/run-wait
   find run-wait
 
 load @term/base/text
-  find char-code-at
-  find index-of
   find trim, name text-trim
 
 # what one compilation said: the exit status and the compiler's messages (`KotlinRun`)
@@ -57,7 +39,7 @@ form kotlin-run
   link status, like number
   link output, like text
 
-# a warm compiler (`startKotlinWorker`'s answer): `compile` takes `kotlinc`'s arguments, `close` ends the JVM
+# a compiler session (`startKotlinWorker`'s answer): `compile` takes `kotlinc`'s arguments, `close` ends the session
 form kotlin-session
   link compile
     like task
@@ -67,77 +49,9 @@ form kotlin-session
     like task
       like void
 
-# the end index of a run of ASCII digits starting at `start`
-task digit-end
-  take said, like text
-  take start, like number
-  like number
-  mark private
-
-  save at, start
-  save size, said/length
-  walk test
-    hook test, is-below(at, size)
-    hook hold
-      save code, char-code-at(said, at)
-      fork test, and(is-minimum(code, 48), is-maximum(code, 57))
-        hold
-          save at, add(at, 1)
-        miss
-          back at
-  back at
-
-# the base-10 integer held by the ASCII digits in `said[start..end]`
-task digits-value
-  take said, like text
-  take start, like number
-  take end, like number
-  like number
-  mark private
-
-  save total, 0
-  save at, start
-  walk test
-    hook test, is-below(at, end)
-    hook hold
-      save total, add(multiply(total, 10), subtract(char-code-at(said, at), 48))
-      save at, add(at, 1)
-  back total
-
-# `openjdk version "25.0.2"` is 25, `"1.8.0"` is 8, nothing found is 0
-task kotlin-major-of
-  take said, like text
-  like number
-  mark private
-
-  save from, 0
-  save size, said/length
-  walk test
-    hook test, is-below(from, size)
-    hook hold
-      save at, index-of(said, <version ">, from)
-      fork test, is-below(at, 0)
-        hold
-          back 0
-      save first-start, add(at, 9)
-      save first-end, digit-end(said, first-start)
-      fork test, is-equal(first-end, first-start)
-        hold
-          save from, first-start
-          turn next
-      save first, digits-value(said, first-start, first-end)
-      fork test, is-equal(first, 1)
-        hold
-          fork test, and(is-below(first-end, size), is-equal(char-code-at(said, first-end), 46))
-            hold
-              save second-start, add(first-end, 1)
-              save second-end, digit-end(said, second-start)
-              fork test, is-above(second-end, second-start)
-                hold
-                  back digits-value(said, second-start, second-end)
-          back 0
-      back first
-  back 0
+form kotlin-state
+  mark shared
+  link closed, like boolean
 
 # `kotlinc` itself, a JVM per call: what a one-off build (`term make`, a test) uses
 task kotlinc
@@ -193,56 +107,6 @@ task kotlin-worker-source
   lines/push(<<>>)
   back list-join(lines, <\n>)
 
-# the thread that owns the pipe (`THREAD`): it starts the JVM, writes each request, and hands back each reply through
-# the port, raising the shared flag the caller is waiting on
-task kotlin-thread-source
-  like text
-
-  save lines, make list
-  lines/push(<<>>)
-  lines/push(<<const { spawn } = require('node:child_process')>>)
-  lines/push(<<const { workerData } = require('node:worker_threads')>>)
-  lines/push(<<const { java, args, cwd, port, flag } = workerData>>)
-  lines/push(<<const signal = new Int32Array(flag)>>)
-  lines/push(<<const child = spawn(java, args, { cwd, stdio: ['pipe', 'pipe', 'inherit'] })>>)
-  lines/push(<<let buffer = ''>>)
-  lines/push(<<let ended = false>>)
-  lines/push(<<const answer = reply => {>>)
-  lines/push(<<  port.postMessage(reply)>>)
-  lines/push(<<  Atomics.store(signal, 0, 1)>>)
-  lines/push(<<  Atomics.notify(signal, 0)>>)
-  lines/push(<<}>>)
-  lines/push(<<child.stdout.setEncoding('utf8')>>)
-  lines/push(<<child.stdout.on('data', chunk => {>>)
-  lines/push(<<  buffer += chunk>>)
-  lines/push(<<  let at>>)
-  lines/push(<<  while ((at = buffer.indexOf("@@term-kotlin-done ")) >= 0) {>>)
-  lines/push(<<    const end = buffer.indexOf('\n', at)>>)
-  lines/push(<<    if (end < 0) break>>)
-  lines/push(<<    const status = Number(buffer.slice(at + 19, end))>>)
-  lines/push(<<    answer({ status, output: buffer.slice(0, at) })>>)
-  lines/push(<<    buffer = buffer.slice(end + 1)>>)
-  lines/push(<<  }>>)
-  lines/push(<<})>>)
-  lines/push(<<child.on('exit', code => {>>)
-  lines/push(<<  ended = true>>)
-  lines/push(<<  answer({ status: 2, output: 'error: the Kotlin worker ended (exit ' + code + ')' })>>)
-  lines/push(<<})>>)
-  lines/push(<<port.on('message', request => {>>)
-  lines/push(<<  if (request === 'close') {>>)
-  lines/push(<<    child.stdin.end()>>)
-  lines/push(<<    port.close()>>)
-  lines/push(<<    return>>)
-  lines/push(<<  }>>)
-  lines/push(<<  if (ended) {>>)
-  lines/push(<<    answer({ status: 2, output: 'error: the Kotlin worker has ended' })>>)
-  lines/push(<<    return>>)
-  lines/push(<<  }>>)
-  lines/push(<<  child.stdin.write(request.length + '\n' + request.join('\n') + '\n')>>)
-  lines/push(<<})>>)
-  lines/push(<<>>)
-  back list-join(lines, <\n>)
-
 # the Kotlin home the `kotlinc` on the PATH belongs to, whose lib/ holds the compiler jar
 task find-kotlin-home
   like text
@@ -274,77 +138,8 @@ task find-kotlin-home
   halt failure
     bind thing, <no lib/kotlin-compiler.jar beside {found}>
 
-# the major version of the `java` on the PATH
-task find-java-major
-  like number
-  mark private
-
-  save said, <>
-  fork
-    mark unsafe
-    save ran, run-wait(<java>, make(list, <-version>))
-    save said, bytes-to-text(ran/error)
-  halt take
-    take problem
-    save said, <>
-  back kotlin-major-of(said)
-
-# ---- the warm compiler ----
-
-bind kotlin-shared-flag
-  like dynamic
-  case node
-    text <new SharedArrayBuffer(4)>
-
-bind kotlin-signal-of
-  take flag, like dynamic
-  like dynamic
-  case node
-    text <new Int32Array($flag)>
-
-bind kotlin-channel
-  like dynamic
-  case node
-    text <new (process.getBuiltinModule("node:worker_threads").MessageChannel)()>
-
-bind kotlin-member
-  take value, like dynamic
-  take key, like text
-  like dynamic
-  case node
-    text <$value[$key]>
-
-# the thread, started on its source with the JVM's command and the port and flag it answers through
-bind kotlin-new-thread
-  take source, like text
-  take args, like list, like text
-  take dir, like text
-  take port, like dynamic
-  take flag, like dynamic
-  like dynamic
-  case node
-    text <new (process.getBuiltinModule("node:worker_threads").Worker)($source, \{ eval: true, workerData: \{ java: "java", args: $args, cwd: $dir, port: $port, flag: $flag \}, transferList: [$port] \})>
-
-bind kotlin-lower
-  take signal, like dynamic
-  like void
-  case node
-    text <Atomics.store($signal, 0, 0)>
-
-# ten minutes, far past any build: a compiler that never answers fails the build rather than hanging the session
-bind kotlin-wait
-  take signal, like dynamic
-  like void
-  case node
-    text <Atomics.wait($signal, 0, 0, 600000)>
-
-bind kotlin-received
-  take port, like dynamic
-  like dynamic
-  case node
-    text <(process.getBuiltinModule("node:worker_threads").receiveMessageOnPort($port)?.message ?? \{ status: 2, output: "error: the Kotlin worker gave no answer in ten minutes" \})>
-
-# a warm compiler, its source written into `dir`, which is also where it runs. `close` ends the JVM
+# a Kotlin compiler session in `dir`: verifies kotlinc is installed, writes the worker source, and compiles through
+# @term/base/process/run-wait until `close` is called
 task start-kotlin-worker
   take dir, like text
   like kotlin-session
@@ -353,37 +148,17 @@ task start-kotlin-worker
   base-make-folder(dir)
   save source, base-join(dir, <KotlinWorker.java>)
   base-write-path(source, kotlin-worker-source())
-  save flag, kotlin-shared-flag()
-  save signal, kotlin-signal-of(flag)
-  save channel, kotlin-channel()
-  save mine, kotlin-member(channel, <port1>)
-  save theirs, kotlin-member(channel, <port2>)
-  save args, make list
-  args/push(<-Xmx3g>)
-  # what `kotlinc` passes from Java 24, which knows these flags: native access for the compiler, and no
-  # `sun.misc.Unsafe` deprecation warnings printed into the session's output (KT-76799)
-  fork test, is-minimum(find-java-major(), 24)
-    hold
-      args/push(<--enable-native-access=ALL-UNNAMED>)
-      args/push(<--sun-misc-unsafe-memory-access=allow>)
-  args/push(<-Dkotlin.home={home}>)
-  args/push(<-Dkotlin.environment.keepalive=true>)
-  args/push(<-cp>)
-  args/push(base-join(base-join(home, <lib>), <kotlin-compiler.jar>))
-  args/push(source)
-  save thread, kotlin-new-thread(kotlin-thread-source(), args, dir, theirs, flag)
-  thread/unref()
+  save state, make(kotlin-state, bind(closed, false))
   save compile
     task
       take request, like list, like text
       like kotlin-run
-      kotlin-lower(signal)
-      mine/post-message(request)
-      kotlin-wait(signal)
-      back kotlin-received(mine)
+      fork test, state/closed
+        hold
+          back make(kotlin-run, bind(status, 2), bind(output, <error: the Kotlin worker has ended>))
+      back kotlinc(request)
   save close
     task
       like void
-      mine/post-message(<close>)
-      mine/close()
+      save state/closed, true
   back make(kotlin-session, bind(compile, compile), bind(close, close))

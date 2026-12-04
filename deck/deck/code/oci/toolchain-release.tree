@@ -19,25 +19,24 @@
 #
 # The decisions:
 #   - the constants are tasks: release-artifact-type(), release-config-media-type(), release-layer-media-type(),
-#     release-platforms() (a fresh JSON object per call, looked up as the original's object, so a name it lacks is
-#     refused the same way)
+#     release-platforms() (a fresh hash of oci-platform per call, in deterministic order via platform-names())
 #   - every task takes positional parameters: release-route(package-name, env), release-statement(package-name,
 #     version, platform, layer), verify-release-config(config, package-name, version, platform, layer),
 #     publish-release(transport, repository, package-name, version, payloads, keypair, annotations, log),
 #     read-release-index(transport, repository, version), read-release(transport, repository, package-name, version,
-#     platform); env, annotations and log none (undefined) where left out
+#     platform); env, annotations and log are need-false maybes (decision 176 rule 1)
 #   - the transport is registry-transport.tree's form oci-transport, each method called with its own record
 #     (manifest-request, blob-request, blob-upload, manifest-upload); get-manifest answers a maybe, sifted here. The
 #     payloads are release-payload records, the keypair object/id-signing.tree's keypair
 #   - configs, manifests and indexes are JSON values built with @term/base/json in the original's key order, so their
 #     bytes and digests are the original's; a served index, manifest and config are read through @term/base/json, field
 #     by field, never trusted to hold the shape they should (item term-self-host-001-1536)
-#   - env is the caller's host record, read through @term/base/json, or none for the process's
-#     (@term/base/environment); this machine's platform is @term/base/machine's
-#   - every answer is still the original's record, built as JSON (or none): its Term readers move with
-#     term-self-host-001-2038, which types them (decision 176 rule 2), so release-nothing is the one host value left
-#     for current-platform's and read-release-index's none, and release-log calls the caller's log, a host function
-#     until the same item types it
+#   - env is a need-false maybe of a JSON host record, or none for the process's (@term/base/environment); this
+#     machine's platform is @term/base/machine's
+#   - every exported answer is typed (item term-self-host-001-2038, decision 176 rule 2): release-platforms answers a
+#     hash of oci-platform, current-platform a maybe of text, publish-release a published-release, read-release-index a
+#     maybe of release-index, and read-release a release-read; the TypeScript face release.ts converts shapes and
+#     unboxes maybes
 #   - every OciError is a halt of oci-failure (decision 007); signatures are object/id-signing.tree's, the route
 #     oci-routing.tree's oci-route-of over registry-fetching.tree's default config, loaded (term-cli-in-term-0233),
 #     its routes the hash oci-route-of reads (term-self-host-001-1402)
@@ -57,6 +56,7 @@ load ./registry-transport
   find fetched-manifest
 
 load ./oci-routing
+  find oci-route
   find oci-route-of
 
 load ../object/id-signing
@@ -111,6 +111,11 @@ load @term/base/machine
 load @term/base/environment
   find variable, name env-variable
 
+# one OCI `platform`, os then architecture
+form oci-platform
+  link os, like text
+  link architecture, like text
+
 # one platform's payload as the publisher hands it: the platform's name and the .tar.gz bytes
 form release-payload
   link platform, like text
@@ -123,20 +128,49 @@ form pushed-release
   link size, like number
   link layer, like text
 
-# none, as the original's undefined: the answer of current-platform and read-release-index where there is none, which
-# term-self-host-001-2038 types a maybe
-bind release-nothing
-  like dynamic
-  case node
-    text <undefined>
+# what publish-release answers: the image index's digest and each pushed platform
+form published-release
+  link index, like text
+  link entries, like list, like pushed-release
 
-# the caller's log, a host function or none, called with one line (term-self-host-001-2038 types it)
-bind release-log
-  take log, like dynamic
+# what read-release-index answers: the image index's digest and the platforms it carries
+form release-index
+  link digest, like text
+  link platforms, like list, like text
+
+# one platform's signed release config, in the original's key order
+form release-config
+  link v, like number
+  link package, like text
+  link version, like text
+  link platform, like text
+  link layer, like text
+  link key, like text
+  link sig, like text
+
+# what read-release answers: the verified config, the layer's digest and its byte size
+form release-read
+  link config, like release-config
+  link layer, like text
+  link size, like number
+
+# the caller's log, called with one line when given
+task note-release
+  take log
+    like maybe
+      like task
+        take message, like text
+        like void
   take message, like text
   like void
-  case node
-    text <<($log ? $log($message) : undefined)>>
+  mark private
+
+  sift log
+    case some
+      link say
+      say(message)
+    case none
+      save quiet, 0
 
 task release-artifact-type
   like text
@@ -160,30 +194,43 @@ task release-config-limit
 
   back 65536
 
-# one OCI `platform`, os then architecture
+# one OCI `platform` as JSON, os then architecture
 task platform-json
-  take os, like text
-  take architecture, like text
+  take item, like oci-platform
   like dynamic
   mark private
 
   save said, json-object()
-  json-set(said, <os>, json-of-text(os))
-  json-set(said, <architecture>, json-of-text(architecture))
+  json-set(said, <os>, json-of-text(item/os))
+  json-set(said, <architecture>, json-of-text(item/architecture))
   back said
+
+# the supported release platforms in deterministic table order
+task platform-names
+  like list, like text
+  mark private
+
+  save names, make list
+  names/push(<darwin-arm64>)
+  names/push(<darwin-x64>)
+  names/push(<linux-x64>)
+  names/push(<linux-arm64>)
+  names/push(<windows-x64>)
+  names/push(<windows-arm64>)
+  back names
 
 # The platforms a release may carry, in 09's names, with the OCI `platform` each maps to. OCI says `amd64` where Node
 # and 09 say `x64`, and `windows` where Node says `win32`
 task release-platforms
-  like dynamic
+  like hash, like text, like oci-platform
 
-  save table, json-object()
-  json-set(table, <darwin-arm64>, platform-json(<darwin>, <arm64>))
-  json-set(table, <darwin-x64>, platform-json(<darwin>, <amd64>))
-  json-set(table, <linux-x64>, platform-json(<linux>, <amd64>))
-  json-set(table, <linux-arm64>, platform-json(<linux>, <arm64>))
-  json-set(table, <windows-x64>, platform-json(<windows>, <amd64>))
-  json-set(table, <windows-arm64>, platform-json(<windows>, <arm64>))
+  save table, make hash
+  table/set(<darwin-arm64>, make(oci-platform, bind(os, <darwin>), bind(architecture, <arm64>)))
+  table/set(<darwin-x64>, make(oci-platform, bind(os, <darwin>), bind(architecture, <amd64>)))
+  table/set(<linux-x64>, make(oci-platform, bind(os, <linux>), bind(architecture, <amd64>)))
+  table/set(<linux-arm64>, make(oci-platform, bind(os, <linux>), bind(architecture, <arm64>)))
+  table/set(<windows-x64>, make(oci-platform, bind(os, <windows>), bind(architecture, <amd64>)))
+  table/set(<windows-arm64>, make(oci-platform, bind(os, <windows>), bind(architecture, <arm64>)))
   back table
 
 # a JSON value's text, or the empty text when it is not a text
@@ -222,15 +269,20 @@ task is-text-of
 
 # the variable `name` from `env`, or from the process when no env is given; the empty text where it is not a text
 task env-text
-  take env, like dynamic
+  take env, like maybe, like dynamic
   take name, like text
   like text
   mark private
 
-  fork test, json-is-null(env)
-    hold
+  sift env
+    case some
+      link given
+      fork test, json-is-null(given)
+        hold
+          back env-variable(name)
+      back text-of(json-field(given, name))
+    case none
       back env-variable(name)
-  back text-of(json-field(env, name))
 
 # the scope of a package name, the text before its first `/`
 task scope-of
@@ -250,8 +302,10 @@ task scope-of
 # by `pnpm term:release` and by `term self` alike, so the two never disagree about where a release is.
 task release-route
   take package-name, like text
-  take env, like dynamic
-  like dynamic
+  take env
+    like maybe, like dynamic
+    need false
+  like oci-route
 
   # a fresh config, so its routes are this call's own to change
   save config, make-default-fetch-config()
@@ -263,13 +317,13 @@ task release-route
       routes/set(scope, override)
       save config/scope-registries, routes
 
-  # oci-route-of answers a route or none (term-self-host-001-1556 types it a maybe and sifts it here)
-  save route, oci-route-of(package-name, config)
-  fork test, json-is-null(route)
-    hold
+  sift oci-route-of(package-name, config)
+    case some
+      link route
+      back route
+    case none
       halt oci-failure
         bind thing, <{package-name} does not route to an OCI registry>
-  back route
 
 # the exact text a release signature covers
 task release-statement
@@ -283,7 +337,7 @@ task release-statement
 
 # this machine's platform in 09's names, or none when no release is built for it
 task current-platform
-  like dynamic
+  like maybe, like text
 
   save here-arch, read-architecture()
   save arch, <>
@@ -300,12 +354,13 @@ task current-platform
       save os, <windows>
   fork test, or(is-equal(os, <>), is-equal(arch, <>))
     hold
-      back release-nothing()
+      back make none
   save name, <{os}-{arch}>
-  fork test, json-is-null(json-field(release-platforms(), name))
+  save table, release-platforms()
+  fork test, not(table/has(name))
     hold
-      back release-nothing()
-  back name
+      back make none
+  back make(some, name)
 
 # whether this is a signed config for this release, this platform and these bytes; refuses, naming what does not match
 task verify-release-config
@@ -416,8 +471,8 @@ task release-manifest-bytes
 # the index's bytes: one entry per pushed platform, then the caller's annotations under the release's title and version
 task release-index-bytes
   take pushed, like list, like pushed-release
-  take table, like dynamic
-  take annotations, like dynamic
+  take table, like hash, like text, like oci-platform
+  take annotations, like maybe, like dynamic
   take package-name, like text
   take version, like text
   like bytes
@@ -430,14 +485,21 @@ task release-index-bytes
     json-set(entry, <mediaType>, json-of-text(manifest-media-type()))
     json-set(entry, <digest>, json-of-text(one/manifest))
     json-set(entry, <size>, json-of-number(to-decimal(one/size)))
-    json-set(entry, <platform>, json-field(table, one/platform))
+    json-set(entry, <platform>, platform-json(table/get(one/platform)))
     json-set(entry, <annotations>, title-json(<term-{one/platform}.tar.gz>))
     json-push(manifests, entry)
   # the caller's annotations first, as the original's spread, then the title and version over them
   save notes, json-object()
-  walk json-keys(annotations)
-    take key
-    json-set(notes, key, json-field(annotations, key))
+  sift annotations
+    case some
+      link given
+      fork test, json-is-object(given)
+        hold
+          walk json-keys(given)
+            take key
+            json-set(notes, key, json-field(given, key))
+    case none
+      save no-notes, 0
   json-set(notes, <org.opencontainers.image.title>, json-of-text(package-name))
   json-set(notes, <org.opencontainers.image.version>, json-of-text(version))
   save index, json-object()
@@ -457,9 +519,16 @@ task publish-release
   take version, like text
   take payloads, like list, like release-payload
   take keypair, like keypair
-  take annotations, like dynamic
-  take log, like dynamic
-  like dynamic
+  take annotations
+    like maybe, like dynamic
+    need false
+  take log
+    like maybe
+      like task
+        take message, like text
+        like void
+    need false
+  like published-release
 
   save existing, transport/get-manifest(make(manifest-request, bind(repository, repository), bind(reference, version)))
   sift existing
@@ -475,7 +544,7 @@ task publish-release
   walk payloads
     take payload
     save platform, payload/platform
-    fork test, json-is-null(json-field(table, platform))
+    fork test, not(table/has(platform))
       hold
         halt oci-failure
           bind thing, <no OCI platform is known for {platform}>
@@ -495,24 +564,11 @@ task publish-release
     save pushed-digest, receipt/digest
 
     pushed/push(make(pushed-release, bind(platform, platform), bind(manifest, pushed-digest), bind(size, byte-count(manifest)), bind(layer, layer)))
-    release-log(log, <{platform}: layer {layer}, manifest {pushed-digest}>)
+    note-release(log, <{platform}: layer {layer}, manifest {pushed-digest}>)
 
   save index, release-index-bytes(pushed, table, annotations, package-name, version)
   save tagged, transport/put-manifest(make(manifest-upload, bind(repository, repository), bind(reference, version), bind(bytes, index), bind(media-type, index-media-type())))
-
-  save entries, json-array()
-  walk pushed
-    take one
-    save entry, json-object()
-    json-set(entry, <platform>, json-of-text(one/platform))
-    json-set(entry, <manifest>, json-of-text(one/manifest))
-    json-set(entry, <size>, json-of-number(to-decimal(one/size)))
-    json-set(entry, <layer>, json-of-text(one/layer))
-    json-push(entries, entry)
-  save published, json-object()
-  json-set(published, <index>, json-of-text(tagged/digest))
-  json-set(published, <entries>, entries)
-  back published
+  back make(published-release, bind(index, tagged/digest), bind(entries, pushed))
 
 # the fetched-manifest get-manifest's maybe holds, read once its none was answered
 task fetched-of
@@ -527,18 +583,18 @@ task fetched-of
     case none
       halt <a release manifest was read before it was found>
 
-# whether an index entry's or a table's `platform` names the os and architecture `want` names
+# whether an index entry's `platform` names the os and architecture `want` names
 task is-platform
   take platform, like dynamic
-  take want, like dynamic
+  take want, like oci-platform
   like boolean
   mark private
 
-  back and(is-text-of(json-field(platform, <os>), text-of(json-field(want, <os>))), is-text-of(json-field(platform, <architecture>), text-of(json-field(want, <architecture>))))
+  back and(is-text-of(json-field(platform, <os>), want/os), is-text-of(json-field(platform, <architecture>), want/architecture))
 
 # the platforms of the table that an index carries, in the table's order
 task platforms-of
-  take table, like dynamic
+  take table, like hash, like text, like oci-platform
   take index, like dynamic
   like list, like text
   mark private
@@ -549,9 +605,9 @@ task platforms-of
     hold
       back names
   save count, json-size(manifests)
-  walk json-keys(table)
+  walk platform-names()
     take name
-    save want, json-field(table, name)
+    save want, table/get(name)
     save at, 0
     save found, false
     walk test
@@ -572,7 +628,7 @@ task read-release-index
   take transport, like oci-transport
   take repository, like text
   take version, like text
-  like dynamic
+  like maybe, like release-index
 
   save found, transport/get-manifest(make(manifest-request, bind(repository, repository), bind(reference, version)))
   sift found
@@ -580,23 +636,17 @@ task read-release-index
       link held
       save present, held/digest
     case none
-      back release-nothing()
+      back make none
 
   save indexed, fetched-of(found)
   save index, json-parse(bytes-text(indexed/bytes))
-  save platforms, json-array()
-  walk platforms-of(release-platforms(), index)
-    take name
-    json-push(platforms, json-of-text(name))
-  save listed, json-object()
-  json-set(listed, <digest>, json-of-text(indexed/digest))
-  json-set(listed, <platforms>, platforms)
-  back listed
+  save listed, make(release-index, bind(digest, indexed/digest), bind(platforms, platforms-of(release-platforms(), index)))
+  back make(some, listed)
 
 # the first index entry whose platform is `want`'s, none when there is none
 task entry-of
   take index, like dynamic
-  take want, like dynamic
+  take want, like oci-platform
   like maybe, like dynamic
   mark private
 
@@ -680,7 +730,7 @@ task read-release
   take package-name, like text
   take version, like text
   take platform, like text
-  like dynamic
+  like release-read
 
   save found, transport/get-manifest(make(manifest-request, bind(repository, repository), bind(reference, version)))
   sift found
@@ -693,12 +743,12 @@ task read-release
 
   save index, json-parse(bytes-text(fetched-of(found)/bytes))
   save table, release-platforms()
-  save want, json-field(table, platform)
   save listed, listed-of(platforms-of(table, index))
-  fork test, json-is-null(want)
+  fork test, not(table/has(platform))
     hold
       halt oci-failure
         bind thing, <{package-name}@{version} has no release for {platform}. It has {listed}>
+  save want, table/get(platform)
   save entry, entry-of(index, want)
   save entry-digest, <>
   sift entry
@@ -732,10 +782,15 @@ task read-release
   save described, json-field(manifest, <config>)
   save config-bytes, transport/get-blob(make(blob-request, bind(repository, repository), bind(digest, text-of(json-field(described, <digest>))), bind(size, stated-size(json-field(described, <size>))), bind(limit, release-config-limit())))
   save config, json-parse(bytes-text(config-bytes))
-  verify-release-config(config, package-name, version, platform, text-of(json-field(layer, <digest>)))
+  save layer-digest, text-of(json-field(layer, <digest>))
+  verify-release-config(config, package-name, version, platform, layer-digest)
 
-  save read, json-object()
-  json-set(read, <config>, config)
-  json-set(read, <layer>, json-field(layer, <digest>))
-  json-set(read, <size>, json-field(layer, <size>))
-  back read
+  save layer-size, 0
+  sift stated-size(json-field(layer, <size>))
+    case some
+      link n
+      save layer-size, n
+    case none
+      save missing-size, 0
+  save verified, make(release-config, bind(v, 1), bind(package, package-name), bind(version, version), bind(platform, platform), bind(layer, layer-digest), bind(key, text-of(json-field(config, <key>))), bind(sig, text-of(json-field(config, <sig>))))
+  back make(release-read, bind(config, verified), bind(layer, layer-digest), bind(size, layer-size))

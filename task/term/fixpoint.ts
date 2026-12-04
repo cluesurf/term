@@ -9,9 +9,9 @@
 // link/@term pointed at the copy, traps T-0792), then works only there, with port-build's own two steps (decision 030
 // section 1) and stage0's own bundle (decision 036), never a build path of its own:
 //
-// port-build is the units build, task/port-build.ts --units (decision 166, which suspends decision 140's launcher for
-// port-build until item 1426 ports the units build to task/port-build.tree): A and C prove the units make:port lands.
-// Each stage folder holds the units (host/unit/) beside the ports, which are entry shims.
+// port-build is the units build, node task/launch.mjs port-build --units (decision 140 restored by item 2045,
+// 1426 S5): A and C prove the units make:port lands. Each stage folder holds the units (host/unit/) beside the ports,
+// which are entry shims.
 //
 //   A  port-build --stage-check, stage0 the pin (or --stage0): stage0 writes every port, the stage1 compiler's source
 //      (stage1/ts), then the stage1 compiler compiles every module again (stage2/ts). With rust, the stage1 compiler
@@ -151,30 +151,8 @@ function stepEnv(tree: string): NodeJS.ProcessEnv {
 
 type Ended = { status: number | null; signal: NodeJS.Signals | null }
 
-// a tsx script in the copy, its output to a log: its exit status, or the signal that ended it
-function step(tree: string, log: string, args: string[]): Ended {
-  const fd = openSync(log, 'w')
-
-  try {
-    const run = spawnSync(process.execPath, [join(tree, 'node_modules', 'tsx', 'dist', 'cli.mjs'), ...args], {
-      cwd: tree,
-      env: stepEnv(tree),
-      stdio: ['ignore', fd, fd],
-    })
-
-    return { status: run.status, signal: run.signal }
-  } finally {
-    closeSync(fd)
-  }
-}
-
-// port-build --units in the copy, on the copy's stage0 pin: A and C (decision 166)
-function unitsStep(tree: string, log: string, args: string[]): Ended {
-  return step(tree, log, ['task/port-build.ts', '--units', ...args])
-}
-
-// a Term task in the copy, run by the copy's own launcher on the copy's stage0 pin (decision 140): B's stage0 pin. A
-// and C stay on unitsStep while decision 166 holds; item 1426 moves them back to it
+// a Term task in the copy, run by the copy's own launcher on the copy's stage0 pin (decision 140): A and C's
+// port-build --units --stage-check (item 2045) and B's stage0 pin
 function launchStep(tree: string, log: string, args: string[]): Ended {
   const fd = openSync(log, 'w')
 
@@ -585,7 +563,7 @@ async function run(): Promise<void> {
 
   // A: stage0 writes the ports, the stage1 compiler compiles every module again
   const logA = join(logs, 'a-port-build.log')
-  const a = unitsStep(tree, logA, ['--stage-check', ...only])
+  const a = launchStep(tree, logA, ['port-build', '--units', '--stage-check', ...only])
   say(`${clock()} A ${lastLine(logA, /^term port-build: /)}; ${lastLine(logA, /^term port-build --stage-check/)}`)
 
   if (a.signal) {
@@ -709,7 +687,7 @@ async function run(): Promise<void> {
   // C: the stage1 bundle writes the ports, the stage2 compiler compiles every module again
   const logC = join(logs, 'c-port-build.log')
   const startC = Date.now()
-  const c = unitsStep(tree, logC, ['--stage-check', ...only])
+  const c = launchStep(tree, logC, ['port-build', '--units', '--stage-check', ...only])
   say(`${clock()} C ${lastLine(logC, /^term port-build: /)}; ${lastLine(logC, /^term port-build --stage-check/)}`)
 
   if (c.signal) {

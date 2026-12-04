@@ -384,8 +384,12 @@ form rust-state
   link unchecked-ints, like boolean
   link reuse-opened, like list, like text
   link reuse-built, like list, like text
-  # within a match arm, which subject variable is narrowed to which case
+  # within a match arm, which subject variable is narrowed to which case, which `<subject>/<field>` resolves to which
+  # arm local (including inlined renamed bindings and implicitly bound subject fields), and which `<subject>/<field>`
+  # the arm writes through `arm-write` (so reads after the write read the live subject instead of a stale/moved local)
   link narrowing, like hash, like text, like text
+  link narrowed-fields, like hash, like text, like text
+  link written-arm-fields, like hash, like text, like text
   link fn-returns-array, like boolean
   link current-raising, like boolean
   link current-params, like hash, like text, like boolean
@@ -465,6 +469,8 @@ task new-rust-state
       bind reuse-opened, make list
       bind reuse-built, make list
       bind narrowing, make hash
+      bind narrowed-fields, make hash
+      bind written-arm-fields, make hash
       bind fn-returns-array, false
       bind current-raising, false
       bind current-params, make hash
@@ -1445,7 +1451,7 @@ task held-by-value
   save given, expression-type(value)
   back and(and(and(is-equal(kind-of(given), <named>), not(copy-type(given))), not(is-shared(given, facts))), and(and(and(not(st/cell-vars/has(name)), not(st/borrowed-names/has(name))), and(not(st/lent-names/has(name)), not(st/owned-names/has(name)))), not(st/slice-names/has(name))))
 
-# a read that is its name's last (`lastReads`), of a record or variant held by value here, not inside a closure
+# a read that is its name's last (`lastReads`), of a record or variant held by value here, not inside a closure or guard
 task last-move
   take value, like expression
   take st, like rust-state
@@ -1456,7 +1462,7 @@ task last-move
   sift value
     case variable
       link variable-name
-      back and(and(is-equal(st/closure-depth, 0), facts/is-move-node(value)), held-by-value(value, variable-name, st, facts))
+      back and(and(and(is-equal(st/closure-depth, 0), is-equal(st/guard-depth, 0)), facts/is-move-node(value)), held-by-value(value, variable-name, st, facts))
     miss
       back false
 
@@ -1479,7 +1485,7 @@ task last-of-many-move
         hold
           back false
       save prior, st/statement-uses/get(variable-name)
-      back and(and(and(is-equal(prior/other, 0), is-above(prior/clone, 0)), is-equal(st/closure-depth, 0)), held-by-value(value, variable-name, st, facts))
+      back and(and(and(is-equal(prior/other, 0), is-above(prior/clone, 0)), and(is-equal(st/closure-depth, 0), is-equal(st/guard-depth, 0))), held-by-value(value, variable-name, st, facts))
     miss
       back false
 
@@ -1519,7 +1525,7 @@ task owned
   # a borrowed name (a record field the arm binds by reference, a parameter taken by reference) is a reference, so its
   # last read moves nothing out: it is cloned there too. Moved, `result_maybe = result` gave a `&Maybe<Type>` where the
   # `Maybe<Type>` was (E0308, kotlin-emit.tree's closure-type, term-self-host-001-2145)
-  fork test, and(and(is-equal(form, <variable>), st/borrowed-names/has(name)), and(and(has-type, not(copy-type(given))), not(st/cell-vars/has(name))))
+  fork test, and(and(is-equal(form, <variable>), st/borrowed-names/has(name)), and(not(copy-type(given)), not(st/cell-vars/has(name))))
     hold
       save clones, not(ends-with(rendered, <.clone()>))
   fork test, clones
@@ -1583,6 +1589,9 @@ task box-unknown
   fork test, and(is-equal(kind-of(into), <float>), or(is-equal(form, <integer>), is-equal(kind, <number>)))
     hold
       back <(({rendered}) as f64)>
+  fork test, and(is-equal(kind-of(into), <number>), is-equal(kind, <float>))
+    hold
+      back <(({rendered}) as i64)>
   fork test, and(is-unequal(kind-of(into), <unknown>), is-unequal(kind-of(into), <dynamic>))
     hold
       back rendered
@@ -1827,6 +1836,28 @@ task view
       save word, <borrow_mut>
   back <{emit-expr(target, st, facts)}.{word}()>
 
+# live read of a field off a match subject whose field is written inside the arm (`arm-write`): reads the updated
+# subject rather than the destructured local (which held the pre-write value and may have been moved)
+task arm-live-read
+  take subject-target, like expression
+  take subject-name, like text
+  take variant, like text
+  take field-name, like text
+  take facts, like rust-facts
+  like text
+  mark private
+
+  save owner, named-of(expression-type(subject-target))
+  fork test, and(is-equal(owner, <>), facts/variant-owner/has(variant))
+    hold
+      save owner, facts/variant-owner/get(variant)
+  save payload, payload-of(owner, variant, facts)
+  sift payload
+    case some
+      back <(match &{vname(subject-name)} \{ {pascal(owner)}::{pascal(variant)}(__n) =\> __n.{snake(field-name)}.clone(), _ =\> unreachable!() \})>
+    case none
+      back <(match &{vname(subject-name)} \{ {pascal(owner)}::{pascal(variant)} \{ {snake(field-name)}: __n, .. \} =\> __n.clone(), _ =\> unreachable!() \})>
+
 # a member chain. A native module alias path (`fs/read-to-string`) is a Rust `::` path, a value field access is `.`
 task member-path
   take node, like expression
@@ -1841,15 +1872,20 @@ task member-path
       link member-name
       link member-index
       # a `subject/field` read inside a match arm that narrowed `subject` to a case resolves to the bound local
+      # (or reads live from `subject` if the arm mutates `subject/field` via `arm-write`)
       sift member-target
         case variable
           link variable-name
           fork test, st/narrowing/has(variable-name)
             hold
               save variant, st/narrowing/get(variable-name)
-              fork test, has-text(arm-case-fields(member-target, variant, facts), member-name)
+              save field-key, <{variable-name}/{member-name}>
+              fork test, st/written-arm-fields/has(field-key)
                 hold
-                  back snake(member-name)
+                  back arm-live-read(member-target, variable-name, variant, member-name, facts)
+              fork test, st/narrowed-fields/has(field-key)
+                hold
+                  back snake(st/narrowed-fields/get(field-key))
         miss
           save nothing, 0
       save root, root-variable(node)
@@ -3428,6 +3464,30 @@ task emit-name
       back <{vname(name)}.borrow().clone()>
   back vname(name)
 
+# whether an expression is a concrete caught-exception prop read (`problem/link/reason`), which `caught-prop` renders
+# directly at its concrete field type (e.g. `String`) rather than `Rc<dyn Any>` even when the exception is `like dynamic`
+task is-caught-prop-expr
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back false
+        case none
+          sift caught-carrier-of(member-target)
+            case some
+              back true
+            case none
+              back false
+    miss
+      back false
+
 task emit-template
   take parts, like list, like template-part
   take st, like rust-state
@@ -3451,16 +3511,22 @@ task emit-template
   walk values
     take part
     save rendered, emit-expr(part, st, facts)
-    fork test, is-equal(kind-of-node(part), <float>)
+    save part-kind, kind-of-node(part)
+    fork test, is-equal(part-kind, <float>)
       hold
         save rendered, <term_number({rendered})>
+      miss
+        fork test, and(not(is-caught-prop-expr(part)), or(or(is-equal(part-kind, <unknown>), is-equal(part-kind, <dynamic>)), is-equal(spell(expression-type(part), facts), <std::rc::Rc\<dyn std::any::Any\>>)))
+          hold
+            save rendered, <term_any_text(&{rendered})>
     push(args, rendered)
   # a template that is one value alone is that value's text
   fork test, and(is-equal(shape, <\{\}>), is-equal(args/length, 1))
     hold
       save only, get(values, 0)
       save rendered, get(args, 0)
-      fork test, is-equal(kind-of-node(only), <float>)
+      save only-kind, kind-of-node(only)
+      fork test, or(is-equal(only-kind, <float>), and(not(is-caught-prop-expr(only)), or(or(is-equal(only-kind, <unknown>), is-equal(only-kind, <dynamic>)), is-equal(spell(expression-type(only), facts), <std::rc::Rc\<dyn std::any::Any\>>))))
         hold
           back rendered
       fork test, is-dotted-word(rendered)
@@ -3559,6 +3625,41 @@ task left-out-empty
   take seen, like list, like text
   like text
   mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case function
+          link fn-params
+          link fn-result
+          link fn-effects
+          save param-parts, make list
+          walk fn-params
+            take p
+            push(param-parts, <_: {spell-type(p, facts)}>)
+          save body-text, left-out-empty(make(some, fn-result), facts, seen)
+          save is-async, false
+          save raises, false
+          walk fn-effects
+            take eff
+            fork test, is-equal(eff, <async>)
+              hold
+                save is-async, true
+            fork test, and(is-unequal(eff, <halt kink>), starts-with(eff, <halt >))
+              hold
+                save raises, true
+          fork test, raises
+            hold
+              save body-text, <std::result::Result::Ok({body-text})>
+          fork test, is-async
+            hold
+              save body-text, <Box::pin(async move \{ {body-text} \})>
+          back <(std::rc::Rc::new(|{join-texts(param-parts, <, >)}| {body-text}) as {spell-type(known, facts)})>
+        miss
+          save nothing, 0
+    case none
+      save nothing, 0
 
   save name, named-of(given)
   fork test, or(or(is-equal(name, <>), not(facts/record-fields/has(name))), has-text(seen, name))
@@ -4044,6 +4145,15 @@ task emit-member
                     hold
                       back <json::get_item({owned(member-target, st, facts)}, {member-name})>
                   back <json::get_field({owned(member-target, st, facts)}, "{member-name}".to_string())>
+                miss
+                  save alias-root, variable-name-of(member-target)
+                  fork test, not(and(is-variable(member-target), and(facts/aliases/has(alias-root), not(st/local-names/has(alias-root)))))
+                    hold
+                      fork test, is-equal(member-name, <message>)
+                        hold
+                          save st/carries, true
+                          back <(\{ let __dyn = {owned(member-target, st, facts)}; if let Some(__e) = __dyn.downcast_ref::\<TermException\>() \{ std::rc::Rc::new(__e.note.clone()) as std::rc::Rc\<dyn std::any::Any\> \} else \{ std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\> \} \})>
+                      back <(std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>)>
       sift member-index
         case some
           link index
@@ -5251,28 +5361,27 @@ task emit-call
       # the parameters: the task's own, unless a local of its name shadows it, else the callee's checked type's
       save params, make list
       save has-params, false
-      fork test, callee-variable
+      fork test, and(callee-variable, and(not(local-callee), facts/function-params/has(callee-name)))
         hold
-          fork test, and(not(local-callee), facts/function-params/has(callee-name))
-            hold
-              save params, facts/function-params/get(callee-name)
-              save has-params, true
-            miss
-              sift expression-type(call-callee)
-                case some
-                  link known
-                  sift known
-                    case function
-                      link fn-params
-                      walk fn-params
-                        take param
-                        save one, make(some, param)
-                        push(params, one)
-                      save has-params, true
-                    miss
-                      save nothing, 0
-                case none
+          save params, facts/function-params/get(callee-name)
+          save has-params, true
+      fork test, not(has-params)
+        hold
+          sift expression-type(call-callee)
+            case some
+              link known
+              sift known
+                case function
+                  link fn-params
+                  walk fn-params
+                    take param
+                    save one, make(some, param)
+                    push(params, one)
+                  save has-params, true
+                miss
                   save nothing, 0
+            case none
+              save nothing, 0
       save has-lending, false
       save lending, make hash
       fork test, and(and(callee-variable, not(local-callee)), facts/lend-params/has(callee-name))
@@ -6266,6 +6375,10 @@ task emit-let
               save ann, <: {spell-type(made, facts)}>
         miss
           save nothing, 0
+      # a reassigned function-typed local names its trait-object type so concrete fn items / closures coerce to `Rc<dyn Fn>`
+      fork test, and(and(is-equal(ann, <>), st/assigned-vars/has(let-name)), is-equal(kind-of(let-type), <function>))
+        hold
+          save ann, <: {spell(let-type, facts)}>
       # a local declared `like unknown` or `like dynamic` boxes its concrete init, and a boxed init is boxed already,
       # an awaited call answering `unknown` too (held-kind-of-node, term-self-host-001-1252), and an awaited Term task
       # answering `dynamic` (term-self-host-001-1853)
@@ -6560,12 +6673,15 @@ task emit-assign
                   # a key is text when the map says so, which holds where the key's own type was never written
                   # down: a local saved from a generic call (`save key, get(fields, 0)`)
                   save text-key, is-text(expression-type(slot))
+                  save map-val-type, make none
                   sift expression-type(member-target)
                     case some
                       link known
                       sift known
                         case map
                           link map-key
+                          link map-value
+                          save map-val-type, make(some, map-value)
                           fork test, is-text(make(some, map-key))
                             hold
                               save text-key, true
@@ -6578,7 +6694,7 @@ task emit-assign
                       save key, <TermKey::from({str-of(slot, st, facts)})>
                     miss
                       save key, bare(owned(slot, st, facts))
-                  save value, bare(owned(assign-value, st, facts))
+                  save value, bare(box-unknown(map-val-type, assign-value, owned(assign-value, st, facts), facts))
                   back <\{ let __index_value = {value}; let __index = {key}; {emit-expr(member-target, st, facts)}.borrow_mut().insert(__index, __index_value); \}>
         miss
           save nothing, 0
@@ -6786,7 +6902,7 @@ task emit-return
                   save value, wrap-list(emit-expr(known, st, facts))
                 miss
                   save rendered, <>
-                  fork test, or(is-above(st/closure-depth, 0), off-borrow)
+                  fork test, or(or(is-above(st/closure-depth, 0), is-above(st/guard-depth, 0)), off-borrow)
                     hold
                       save rendered, owned(known, st, facts)
                     miss
@@ -6811,10 +6927,18 @@ task emit-return
         hold
           save generic, true
       save unknown-value, or(is-equal(value-kind, <unknown>), is-equal(value-kind, <dynamic>))
+      save concrete-result, and(and(is-unequal(result-kind, <>), is-unequal(result-kind, <unknown>)), and(and(is-unequal(result-kind, <dynamic>), is-unequal(result-kind, <unit>)), not(generic)))
+      save native-return, false
+      sift return-value
+        case some
+          link known
+          save native-return, is-native-call(known, facts)
+        case none
+          save nothing, 0
       save casted, value
-      fork test, and(and(and(has-value, is-member), unknown-value), and(is-equal(result-kind, <named>), facts/record-fields/has(result-name)))
+      fork test, and(and(and(has-value, unknown-value), concrete-result), not(native-return))
         hold
-          save casted, <{value}.downcast_ref::\<{spell(result, facts)}\>().unwrap().clone()>
+          save casted, <({value}).downcast_ref::\<{spell(result, facts)}\>().unwrap().clone()>
         miss
           fork test, and(and(has-value, call-value), and(unknown-value, generic))
             hold
@@ -7707,6 +7831,112 @@ task tail-arm
       back text
   back <{substring(text, 0, start)}{pad(add(depth, 2))}{value}>
 
+# field names read via `subject/field` inside an arm body
+task read-subject-fields-into
+  take roots, like list, like node-handle
+  take subject-var, like text
+  take fields, like list, like text
+  take out, like list, like text
+  mark private
+
+  walk roots
+    take handle
+    sift handle
+      case expression-handle
+        link expr-node
+        sift expr-node
+          case member
+            link member-target
+            link member-name
+            fork test, and(is-equal(variable-name-of(member-target), subject-var), has-text(fields, member-name))
+              hold
+                add-text(out, member-name)
+          miss
+            save nothing, 0
+      miss
+        save nothing, 0
+    read-subject-fields-into(node-children(handle, type-and-span()), subject-var, fields, out)
+
+# first field under `subject-var` in a nested member chain (`subject-var/<field>/...`, depth >= 2)
+task nested-subject-field
+  take expr, like expression
+  take subject-var, like text
+  like text
+  mark private
+
+  sift expr
+    case member
+      link member-target
+      link member-name
+      sift member-target
+        case member
+          link inner-target
+          link inner-name
+          fork test, is-equal(variable-name-of(inner-target), subject-var)
+            hold
+              back inner-name
+          back nested-subject-field(member-target, subject-var)
+        miss
+          back <>
+    miss
+      back <>
+
+# field names written via a nested path `save subject/field/...` inside an arm body (e.g. `save one/span/file, ...`):
+# `member-path` lowers `subject/field` to the arm local, so that local must be declared `mut`
+task written-nested-subject-fields-into
+  take roots, like list, like node-handle
+  take subject-var, like text
+  take out, like list, like text
+  mark private
+
+  walk roots
+    take handle
+    sift handle
+      case statement-handle
+        link stmt-node
+        sift stmt-node
+          case assign
+            link assign-target
+            save field, nested-subject-field(assign-target, subject-var)
+            fork test, is-unequal(field, <>)
+              hold
+                add-text(out, field)
+          miss
+            save nothing, 0
+      miss
+        save nothing, 0
+    written-nested-subject-fields-into(node-children(handle, type-and-span()), subject-var, out)
+
+# field names written via `save subject/field, ...` inside an arm body
+task written-subject-fields-into
+  take roots, like list, like node-handle
+  take subject-var, like text
+  take out, like list, like text
+  mark private
+
+  walk roots
+    take handle
+    sift handle
+      case statement-handle
+        link stmt-node
+        sift stmt-node
+          case assign
+            link assign-target
+            sift assign-target
+              case member
+                link member-target
+                link member-name
+                fork test, is-equal(variable-name-of(member-target), subject-var)
+                  hold
+                    add-text(out, member-name)
+              miss
+                save nothing, 0
+          miss
+            save nothing, 0
+      miss
+        save nothing, 0
+    written-subject-fields-into(node-children(handle, type-and-span()), subject-var, out)
+
 task emit-case-arm
   take branch, like match-case
   take scene, like arm-scene
@@ -7738,8 +7968,41 @@ task emit-case-arm
         hold
           save fields, facts/variant-fields/get(label)
   save locals, arm-locals(fields, arm-binds(branch))
+  # an arm that wrote explicit `link`s for some fields may still read another case field via `subject/field`: bind it too
+  save subject-var, scene/subject-var
+  fork test, and(is-unequal(subject-var, <>), is-above(fields/length, 0))
+    hold
+      save extra-reads, make list
+      read-subject-fields-into(statement-handles(branch/body), subject-var, fields, extra-reads)
+      walk extra-reads
+        take extra-field
+        save already-bound, false
+        walk locals
+          take existing
+          fork test, is-equal(existing/field, extra-field)
+            hold
+              save already-bound, true
+        fork test, not(already-bound)
+          hold
+            save extra-local
+              make arm-local
+                bind field, extra-field
+                bind local, extra-field
+            push(locals, extra-local)
   # the fields the arm reads; an arm that mentions the subject at all reads every field
   save named, names-of-body(branch/body)
+  save arm-reassigned, reassigned(branch/body)
+  fork test, is-unequal(subject-var, <>)
+    hold
+      save nested-written, make list
+      written-nested-subject-fields-into(statement-handles(branch/body), subject-var, nested-written)
+      walk nested-written
+        take nested-field
+        walk locals
+          take local
+          fork test, is-equal(local/field, nested-field)
+            hold
+              add-text(arm-reassigned, local/local)
   # a field nobody reads is bound to `_`
   save pattern, <>
   fork test, is-above(fields/length, 0)
@@ -7747,9 +8010,9 @@ task emit-case-arm
       # a local the arm writes (`save component/props, ...`) is bound `mut` where the arm holds it by value: bound
       # plain, the write failed rustc (E0594 cannot assign to `component.props`, term-self-host-001-1094)
       save arm-written, make list
-      fork test, and(and(not(scene/borrowed-subject), not(scene/referenced)), not(facts/payloads/has(<{owner}/{label}>)))
+      fork test, and(not(scene/borrowed-subject), not(scene/referenced))
         hold
-          save arm-written, reassigned(branch/body)
+          save arm-written, arm-reassigned
       save parts, make list
       walk locals
         take local
@@ -7770,9 +8033,10 @@ task emit-case-arm
       save has-payload, true
     case none
       save nothing, 0
-  save subject-var, scene/subject-var
   save has-previous, false
   save previous, <>
+  save outer-narrowed-fields, st/narrowed-fields
+  save outer-written-arm-fields, st/written-arm-fields
   fork test, is-unequal(subject-var, <>)
     hold
       fork test, st/narrowing/has(subject-var)
@@ -7780,6 +8044,20 @@ task emit-case-arm
           save has-previous, true
           save previous, st/narrowing/get(subject-var)
       st/narrowing/set(subject-var, label)
+      save next-nf, copy-texts(st/narrowed-fields)
+      walk locals
+        take local
+        next-nf/set(<{subject-var}/{local/field}>, local/local)
+      save st/narrowed-fields, next-nf
+      save written-sf, make list
+      written-subject-fields-into(statement-handles(branch/body), subject-var, written-sf)
+      fork test, is-above(written-sf/length, 0)
+        hold
+          save next-wf, copy-texts(st/written-arm-fields)
+          walk written-sf
+            take wfield
+            next-wf/set(<{subject-var}/{wfield}>, <{owner}/{label}>)
+          save st/written-arm-fields, next-wf
   # under a borrowed subject each field arrives as a reference
   save field-types, make hash
   fork test, facts/case-field-types/has(case-key)
@@ -7817,7 +8095,7 @@ task emit-case-arm
         miss
           save nothing, 0
   save handed, make none
-  fork test, and(and(and(scene/borrowed-subject, is-unequal(lone-name, <>)), and(not(st/current-raising), is-equal(st/guard-depth, 0))), and(is-equal(st/closure-depth, 0), is-unequal(kind-of(st/current-result), <unknown>)))
+  fork test, and(and(and(scene/borrowed-subject, is-unequal(lone-name, <>)), and(not(st/current-raising), is-equal(st/guard-depth, 0))), and(is-equal(st/closure-depth, 0), and(is-unequal(kind-of(st/current-result), <unknown>), is-unequal(kind-of(st/current-result), <dynamic>))))
     hold
       walk locals
         take local
@@ -7835,6 +8113,8 @@ task emit-case-arm
           save out, <*{snake(hand/local)}>
         miss
           note-clone(hand-type, st, facts)
+      save st/narrowed-fields, outer-narrowed-fields
+      save st/written-arm-fields, outer-written-arm-fields
       fork test, is-unequal(subject-var, <>)
         hold
           fork test, has-previous
@@ -7872,6 +8152,10 @@ task emit-case-arm
         fork test, and(not(is-record-field(field-types, local/field, facts)), not(facts/field-lists/has(<{label}/{local/field}>)))
           hold
             save given, arm-field-type(field-type-in(field-types, local/field), owner, scene/subject-type, facts)
+            save local-mut, <>
+            fork test, has-text(arm-reassigned, local/local)
+              hold
+                save local-mut, <mut >
             # a Copy field is copied out whenever the arm reads it, by its own name or as the subject's field
             # (`m/value`, which the arm binds as `value`): left a reference, `add(m/value, 1)` was `&i64` (seam-0020).
             # Any other field is cloned only when read by its own name, and is otherwise used where it lies
@@ -7879,12 +8163,12 @@ task emit-case-arm
               hold
                 fork test, arm-reads(named, local/local, scene)
                   hold
-                    push(derefs, <{pad(add(depth, 2))}let {snake(local/local)} = *{snake(local/local)};>)
+                    push(derefs, <{pad(add(depth, 2))}let {local-mut}{snake(local/local)} = *{snake(local/local)};>)
               miss
                 fork test, has-text(read, local/local)
                   hold
                     note-clone(given, st, facts)
-                    push(derefs, <{pad(add(depth, 2))}let {snake(local/local)} = {snake(local/local)}.clone();>)
+                    push(derefs, <{pad(add(depth, 2))}let {local-mut}{snake(local/local)} = {snake(local/local)}.clone();>)
     miss
       # under a referenced subject every field read is copied or cloned out, a recursive one through its box
       fork test, scene/referenced
@@ -7894,16 +8178,20 @@ task emit-case-arm
             fork test, and(arm-reads(named, local/local, scene), not(facts/field-lists/has(<{label}/{local/field}>)))
               hold
                 save given, field-type-in(field-types, local/field)
+                save local-mut, <>
+                fork test, has-text(arm-reassigned, local/local)
+                  hold
+                    save local-mut, <mut >
                 fork test, copy-type(given)
                   hold
-                    push(derefs, <{pad(add(depth, 2))}let {snake(local/local)} = *{snake(local/local)};>)
+                    push(derefs, <{pad(add(depth, 2))}let {local-mut}{snake(local/local)} = *{snake(local/local)};>)
                   miss
                     note-clone(given, st, facts)
                     fork test, and(facts/recursive-fields/has(<{label}/{local/field}>), not(has-payload))
                       hold
-                        push(derefs, <{pad(add(depth, 2))}let {snake(local/local)} = (**{snake(local/local)}).clone();>)
+                        push(derefs, <{pad(add(depth, 2))}let {local-mut}{snake(local/local)} = (**{snake(local/local)}).clone();>)
                       miss
-                        push(derefs, <{pad(add(depth, 2))}let {snake(local/local)} = {snake(local/local)}.clone();>)
+                        push(derefs, <{pad(add(depth, 2))}let {local-mut}{snake(local/local)} = {snake(local/local)}.clone();>)
   save outer-borrowed, st/borrowed-names
   fork test, is-above(arm-borrowed/length, 0)
     hold
@@ -7968,6 +8256,8 @@ task emit-case-arm
   save st/borrowed-names, outer-borrowed
   save st/lent-names, outer-lent
   save st/owned-names, outer-owned
+  save st/narrowed-fields, outer-narrowed-fields
+  save st/written-arm-fields, outer-written-arm-fields
   fork test, is-unequal(subject-var, <>)
     hold
       fork test, has-previous
@@ -7982,16 +8272,20 @@ task emit-case-arm
     fork test, and(and(and(not(has-payload), not(scene/borrowed-subject)), and(not(scene/referenced), arm-reads(named, local/local, scene))), facts/recursive-fields/has(<{label}/{local/field}>))
       hold
         save name, snake(local/local)
+        save unwrap-mut, <>
+        fork test, has-text(arm-reassigned, local/local)
+          hold
+            save unwrap-mut, <mut >
         fork test, is-reusable(owner, facts)
           hold
             add-text(st/reuse-opened, owner)
-            push(unwraps, <{pad(add(depth, 2))}let {name} = term_open_{snake(owner)}({name});>)
+            push(unwraps, <{pad(add(depth, 2))}let {unwrap-mut}{name} = term_open_{snake(owner)}({name});>)
           miss
             fork test, facts/boxed-forms/has(owner)
               hold
-                push(unwraps, <{pad(add(depth, 2))}let {name} = *{name};>)
+                push(unwraps, <{pad(add(depth, 2))}let {unwrap-mut}{name} = *{name};>)
               miss
-                push(unwraps, <{pad(add(depth, 2))}let {name} = std::rc::Rc::unwrap_or_clone({name});>)
+                push(unwraps, <{pad(add(depth, 2))}let {unwrap-mut}{name} = std::rc::Rc::unwrap_or_clone({name});>)
   # an arm that only answers the field it unwrapped answers the unwrapping itself (clippy: let_and_return)
   save answered, <>
   fork test, is-equal(add(unwraps/length, derefs/length), 1)

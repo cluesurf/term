@@ -7,18 +7,17 @@
 #
 # The files exported are the ones holding a claim and every file they load, transitively: a relative load by its
 # path, a package load through the project's resolver. A load nothing resolves (a native one) is dropped and named.
-# The parser, the template expander, the mill's head reader and the Lean runner are the compiler's ports, loaded
-# (term-self-host-001-0948 and 0959, where parser/tree, parser/narrow, compile/mill-run, compile/template and
-# check/lean-run were docked), and the parse tree is read as the parser's Term forms. Files go through
-# @term/base/file/blocking, file/create and path, the environment through @term/base/environment, and a package load
-# through the build lane's typed resolver (item term-self-host-001-1746). The load reader and the exporter are docked,
-# and what they answer is read by the binds beside them (ruling 1694 (b)).
+# The parser, the template expander, the mill's head reader, the load reader, the Lean exporter and the Lean runner
+# are the compiler's ports, loaded directly (item term-self-host-001-1625), and the parse tree is read as the parser's
+# Term forms. Files go through @term/base/file/blocking, file/create and path, the environment through
+# @term/base/environment, and a package load through the build lane's typed resolver (item term-self-host-001-1746).
 
 load @term/base/maybe
   find maybe
 
 load @term/base/text
   find starts-with
+  find substring
 
 load @term/base/path
   find directory
@@ -41,6 +40,7 @@ load @term/base/exception
 load @term/call/work/output/printer
   find count
   find field
+  find raised-message
 
 load @term/call/work/output/printer-input
   find report
@@ -78,6 +78,22 @@ load @term/make/compile/templates
 load @term/make/compile/mill-running
   find head-word
 
+load @term/make/compile/mill-check
+  find mill-load-targets
+
+load @term/make/check/judging
+  find new-state
+
+load @term/make/check/lean-exporting
+  find lean-source
+  find lean-front
+  find lean-export
+  find lean-entry
+  find lean-refusal
+  find lean-front-of
+  find export-lean
+  find join-sources
+
 load @term/make/check/lean-running
   find say-install
   find find-lean
@@ -85,60 +101,65 @@ load @term/make/check/lean-running
   find lean-version
   find lean-claim, name lean-verdict
 
-dock load
-  load <@term/make/code/compile/mill-check>, name load-reading
-  load <@term/make/code/check/lean-export>, name lean-exporting
+# ---- reading the exporter's typed answers and raises (item term-self-host-001-1625) ----
 
-# ---- the load reader's and the exporter's answers, read beside the kept docks (ruling 1694 (b)) ----
-
-bind load-targets
-  take reading, like dynamic
-  take source, like lean-source
-  like list, like text
-  case node
-    text <$reading.millLoadTargets($source)>
-
-bind error-said
-  take problem, like dynamic
+# strip the internal prefix a front-end or kernel failure puts in front of its note (matching check/lean-export.ts)
+task strip-export-prefix
+  take raw, like text
   like text
-  case node
-    text <($problem instanceof Error ? $problem.message : String($problem))>
+  mark private
 
-bind exported-lean
-  take exported, like dynamic
-  like text
-  case node
-    text <$exported.lean>
+  fork test, starts-with(raw, <lean-front:>)
+    hold
+      back substring(raw, 11)
+  fork test, starts-with(raw, <kernel-type:>)
+    hold
+      back substring(raw, 12)
+  fork test, starts-with(raw, <kernel-fault:>)
+    hold
+      back substring(raw, 13)
+  back raw
 
-bind exported-diagnostics
-  take exported, like dynamic
-  like list, like text
-  case node
-    text <$exported.kernel.diagnostics>
-
-# the exporter's reason for a claim it refused, the empty text for one it did not: the LAST it gave for that name,
-# as the original's Map of name to reason kept. A bind's argument is spliced in as written, so a callback's parameter
-# here is named so no caller's expression (`one.name`) can capture it
-bind refused-reason
-  take exported, like dynamic
+# the exporter's reason for a claim it refused, the empty text for one it did not: the LAST it gave for that name
+task refused-reason
+  take exported, like lean-export
   take name, like text
   like text
-  case node
-    text <<(new Map($exported.refused.map(refusal_ => [refusal_.name, refusal_.reason])).get($name) ?? "")>>
+  mark private
 
-bind was-refused
-  take exported, like dynamic
+  save found, <>
+  walk exported/refused
+    take one, like lean-refusal
+    fork test, is-equal(one/name, name)
+      hold
+        save found, one/reason
+  back found
+
+task was-refused
+  take exported, like lean-export
   take name, like text
   like boolean
-  case node
-    text <<$exported.refused.some(refusal_ => refusal_.name === $name)>>
+  mark private
 
-bind was-exported
-  take exported, like dynamic
+  walk exported/refused
+    take one, like lean-refusal
+    fork test, is-equal(one/name, name)
+      hold
+        back true
+  back false
+
+task was-exported
+  take exported, like lean-export
   take name, like text
   like boolean
-  case node
-    text <<$exported.exported.some(entry_ => entry_.claim && entry_.name === $name)>>
+  mark private
+
+  walk exported/exported
+    take one, like lean-entry
+    fork test, and(one/claim, is-equal(one/name, name))
+      hold
+        back true
+  back false
 
 # ---- the parse tree, read as the parser's forms ----
 
@@ -326,19 +347,6 @@ task verdict-error
       back verdict/error
   back <>
 
-# the exporter's answer, once it answered
-task exported-of
-  take run, like maybe, like dynamic
-  like dynamic
-  mark private
-
-  sift run
-    case some
-      link made
-      back made
-    case none
-      back void
-
 # ---- the shapes ----
 
 form lean-claim
@@ -383,11 +391,6 @@ form stated-claim
   link name, like text
   link file, like text
 
-# one file as the load reader and the exporter take it, `{ file, text }`
-form lean-source
-  link file, like text
-  link text, like text
-
 # what visiting the files gathers: the files to join, every file after what it loads, and the loads dropped. Filled
 # by the visit, so shared
 form join-order
@@ -410,7 +413,7 @@ task read-file
   fork test, not(parsed/ok)
     hold
       back make(file-read, bind(file, file), bind(claims, none), bind(loads, make list))
-  back make(file-read, bind(file, file), bind(claims, claims-in(parsed/tree)), bind(loads, load-targets(load-reading, make(lean-source, bind(file, file), bind(text, text)))))
+  back make(file-read, bind(file, file), bind(claims, claims-in(parsed/tree)), bind(loads, mill-load-targets(make(token-source, bind(file, file), bind(text, text)))))
 
 task read-of
   take order, like join-order
@@ -497,20 +500,26 @@ task hold-lean
     hold
       back make(hold-lean, bind(missing, missing), bind(claims, no-claims), bind(dropped, order/dropped), bind(diagnostics, no-diagnostics), bind(ok, not(missing)))
 
-  save sources, make list
+  save sources, like list, like lean-source
+    make list
   walk order/order
     take file
     sources/push make(lean-source, bind(file, relative-path(root, file)), bind(text, read-text(file)))
-  save run, like maybe, like dynamic
+  save run, like maybe, like lean-export
     make none
+  save diagnostics, like list, like text
+    make list
   save stopped, <>
   fork
     mark unsafe
-    save made, lean-exporting/export-lean(lean-exporting/join-sources(sources))
+    save joined, join-sources(sources)
+    save front, lean-front-of(joined, new-state())
+    save made, export-lean(front)
+    save diagnostics, front/diagnostics
     save run, make(some, made)
   halt take
     take problem
-    save stopped, <the exporter stopped: {error-said(problem)}>
+    save stopped, <the exporter stopped: {strip-export-prefix(raised-message(problem))}>
   fork test, is-unequal(stopped, <>)
     hold
       save declined, make list
@@ -519,14 +528,19 @@ task hold-lean
         declined/push make(lean-claim, bind(name, one/name), bind(file, one/file), bind(verdict, <declined>), bind(axioms, make list), bind(reason, make(some, stopped)))
       back make(hold-lean, bind(missing, missing), bind(claims, declined), bind(dropped, order/dropped), bind(diagnostics, no-diagnostics), bind(ok, false))
 
-  save exported, exported-of(run)
-  save diagnostics, exported-diagnostics(exported)
+  save exported, make(lean-export, bind(lean, <>), bind(exported, make list), bind(refused, make list), bind(axioms, make list), bind(terms, make hash))
+  sift run
+    case some
+      link made
+      save exported, made
+    case none
+      save nothing, 0
   save parts, make list
   parts/push(<lean>)
   parts/push(<hold.lean>)
   save file, project-home(root, parts)
   make-folder(directory(file))
-  fork test, not(write-path(file, exported-lean(exported)))
+  fork test, not(write-path(file, exported/lean))
     hold
       halt refusal
         bind thing, file
@@ -541,7 +555,7 @@ task hold-lean
   save verdicts, no-verdicts()
   fork test, not(missing)
     hold
-      save checked-run, run-lean(lean, file, exported-lean(exported), leaning, check-limit)
+      save checked-run, run-lean(lean, file, exported/lean, leaning, check-limit)
       save verdicts, checked-run/claims
 
   save claims, make list

@@ -1,20 +1,65 @@
 # `term walk`, the REPL. Ported from call/code/walk.ts, term-cli-in-term-0024.
 #
 # A live session: accumulate definitions, and evaluate an expression by wrapping it in a task, compiling the whole
-# accumulated program with the real compiler, transpiling the emitted TypeScript to JavaScript, importing it, and calling
-# the wrapper. `make-repl` and `feed-block` hold no terminal I/O, so they are testable; `call-walk` is the session on a
-# terminal or a pipe. How a block is read (call/code/repl-read.tree) was already Term.
+# accumulated program with the real compiler, transpiling the emitted TypeScript to JavaScript, running the wrapper in
+# a subprocess, and printing its formatted result. `make-repl` and `feed-block` hold no terminal I/O, so they are
+# testable; `call-walk` is the session on a terminal or a pipe. How a block is read (call/code/repl-read.tree) was
+# already Term.
 #
-# Docked: node's fs, os, path, url, readline and global:process (decision 002). The compiler is loaded from its Term
-# entry (compile/program-entry.tree, term-self-host-001-2008). The transform is the bundle task's
-# (work/bundle/bundling.tree), where esbuild's was docked (decision 130 section 1, item 1049). The project resolver is
-# the build lane's port (term-cli-in-term-0214).
+# The compiler is loaded from its Term entry (compile/program-entry.tree, term-self-host-001-2008). The transform is
+# the bundle task's (work/bundle/bundling.tree), where esbuild's was docked (decision 130 section 1, item 1049). The
+# project resolver is the build lane's port (term-cli-in-term-0214). The disk, paths, standard input line reading,
+# subprocess evaluation, process exit and typed printer are @term/base's and Term's, with no node docks or host binds
+# (item term-self-host-001-1391).
 
 load @term/base/list
   find list
+  find get, name list-get
+  find join, name join-lines
 
 load @term/base/maybe
   find maybe
+
+load @term/base/text
+  find split, name split-text
+  find trim, name trim-text
+  find starts-with
+  find substring
+  find to-upper-case
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find concat, name bytes-concat
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @term/base/path
+  find join, name path-join
+  find file-name
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find write-path
+
+load @term/base/file/temporary
+  find make, name make-temporary
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/input
+  find read-bytes
+
+load @term/base/process/run
+  find run, name run-process
+  find run-result
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name end-process
 
 load @term/make/parser/diagnostic
   find diagnostic
@@ -61,31 +106,30 @@ load @term/call/repl-read
   find is-definition
 
 load ../build/project-resolving
+  find project-resolver
   find make-project-resolver
+  find resolve-in-project
+  find load-how, name lane-load-how
 
-load ../build/host-faces
-  find face-project-resolver
+load ../build/project-compiling
+  find project-hands
 
 load @term/call/work/output/printer
   find fail-raised-run
   find field
   find print-data
-
-load @term/call/work/output/printer-input
-  find close-run
-  find open-run
-  find report
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find report-typed
+  find run-closing
+  find close-typed-run
 
 load @term/call/work/item/event
   find item-field
-
-dock load
-  load <node:fs>, name node-file
-  load <node:os>, name node-system
-  load <node:path>, name node-path
-  load <node:url>, name node-address
-  load <node:readline>, name node-readline
-  load <global:process>, name host-process
 
 # ---- the session ----
 
@@ -94,134 +138,70 @@ dock load
 form repl-session
   mark shared
   link definitions, like list, like text
-  link resolve, like dynamic
+  link resolver, like maybe, like project-resolver
   link file, like text
 
-form repl-base-how
-  link base, like text
+# what a block answered: empty, a definition (its name), a value (its line), or an error (its text and any compiler
+# diagnostics, each drawn as its own Problem item)
+form feed-result
+  case fed-empty
+  case fed-definition
+    link text, like text
+  case fed-value
+    link text, like text
+  case fed-error
+    link text, like text
+    link diagnostics, like list, like diagnostic
 
-# what a block answered: `definition` (its name) or `value` (the value's line)
-form fed-text
-  link kind, like text
+# what evaluating a compiled expression answered
+form eval-outcome
+  link ok, like boolean
   link text, like text
 
-# a block refused: the compiler's diagnostics when it refused it, each drawn as its own Problem item
-form fed-refusal
-  link kind, like text
-  link text, like text
-  link diagnostics, like list, like diagnostic
+# a line reader over standard input bytes, keeping bytes past the last newline and distinguishing a blank line from EOF
+form line-reader
+  mark shared
+  link rest, like bytes
+  link ended, like boolean
 
-form fed-error
-  link kind, like text
-  link text, like text
-
-form fed-empty
-  link kind, like text
-
-# lines joined with a line break (a `\n` in a bind's text is written out as the break itself, inside a string)
-bind repl-joined-lines
-  take parts, like list, like text
-  like text
-  case node
-    text <$parts.join(String.fromCharCode(10))>
-
-# a text's lines (split at a line feed)
-bind repl-split-lines
-  take text, like text
-  like list, like text
-  case node
-    text <$text.split(String.fromCharCode(10))>
+form walk-ask
+  link root, like text
 
 # `name: message` per diagnostic, one a line
-bind repl-diagnostic-lines
+task diagnostic-lines
   take diagnostics, like list, like diagnostic
   like text
-  case node
-    text <$diagnostics.map((one) =\> one.name + ": " + one.message).join(String.fromCharCode(10))>
+  mark private
 
-# the resolver's answer for a load, true as JavaScript reads it; false with no resolver
-bind repl-answers-load
-  take resolve, like dynamic
-  take name, like text
-  take file, like text
-  like boolean
-  case node
-    text <Boolean($resolve && $resolve($name, $file))>
+  save lines, make list
+  walk diagnostics
+    take one
+    lines/push(<{one/name}: {one/message}>)
+  back join-lines(lines, <\n>)
 
-# the session has a resolver
-bind repl-has-resolver
-  take resolve, like dynamic
-  like boolean
-  case node
-    text <Boolean($resolve)>
-
-# call a host resolver with (path, from, how)
-bind repl-call-resolve
-  take resolve, like dynamic
-  take path, like text
-  take from, like text
-  take how, like dynamic
-  like dynamic
-  case node
-    text <$resolve($path, $from, $how)>
-
-bind repl-empty-how
-  like dynamic
-  case node
-    text <(\{\})>
-
-bind repl-file-of
-  take source, like dynamic
+# the first character upper-cased (`text.charAt(0).toUpperCase() + text.slice(1)`)
+task capital-first
+  take text, like text
   like text
-  case node
-    text <String($source.file ?? "")>
+  mark private
 
-bind repl-source-text-of
-  take source, like dynamic
-  like text
-  case node
-    text <String($source.text ?? "")>
-
-bind repl-shadowed-of
-  take source, like dynamic
-  like text
-  case node
-    text <(typeof $source.shadowed === "string" ? $source.shadowed : "")>
-
-# import the module and call its eval wrapper, the answer awaited as `await run()` awaited it, then the module's folder
-# removed however the evaluation ends (term-cli-in-term-0178)
-bind repl-evaluate
-  take href, like text
-  take folder, like text
-  mark async
-  like dynamic
-  case node
-    text <import($href).then((module) =\> (module.seedReplEval ? module.seedReplEval() : undefined)).finally(() =\> process.getBuiltinModule("node:fs").rmSync($folder, \{ recursive: true, force: true \}))>
-
-# a runtime value to a readable line
-bind repl-display
-  take value, like dynamic
-  like text
-  case node
-    text <(typeof $value === "string" || ($value && typeof $value === "object") ? JSON.stringify($value) : String($value))>
-
-# a thrown value's message
-bind repl-thrown-message
-  take error, like dynamic
-  like text
-  case node
-    text <($error instanceof Error ? $error.message : String($error))>
+  fork test, is-equal(text, <>)
+    hold
+      back <>
+  back <{to-upper-case(substring(text, 0, 1))}{substring(text, 1)}>
 
 task make-repl
-  take resolve, like dynamic
+  take resolver
+    like maybe, like project-resolver
+    fall make none
   take file
     like text
     fall <repl.tree>
   like repl-session
 
-  back make(repl-session, bind(definitions, make list), bind(resolve, resolve), bind(file, file))
+  back make(repl-session, bind(definitions, make list), bind(resolver, resolver), bind(file, file))
 
-# the accepted definitions and one more, as one program
+# the accepted definitions and one more, as one program separated by blank lines
 task program-with
   take session, like repl-session
   take last, like text
@@ -233,57 +213,20 @@ task program-with
     take one
     parts/push(one)
   parts/push(last)
-  back repl-blank-joined(parts)
+  back join-lines(parts, <\n\n>)
 
-# definitions are separated by a blank line
-bind repl-blank-joined
-  take parts, like list, like text
-  like text
-  case node
-    text <$parts.join(String.fromCharCode(10, 10))>
-
-task repl-host-how
-  take how, like maybe, like load-how
-  like dynamic
+# caller hands with no project resolver (standard library alone)
+task standalone-hands
+  like caller-hands
   mark private
 
-  sift how
-    case some
-      link asked
-      fork test, is-equal(asked/base, <>)
-        hold
-          back repl-empty-how()
-      back make(repl-base-how, bind(base, asked/base))
-    case none
-      back repl-none()
-
-# compile one REPL program through compile/program-entry.tree `compile-text`, bridging the session's host resolver
-task compile-repl
-  take file, like text
-  take text, like text
-  take resolve, like dynamic
-  like compile-result
-  mark private
-
-  save has-resolve, repl-has-resolver(resolve)
-  save resolve-load
+  save resolve-none
     task
       take path, like text
       take from, like text
       take how, like maybe, like load-how
       like maybe, like module-source
-      fork test, not(has-resolve)
-        hold
-          back make none
-      save found, repl-call-resolve(resolve, path, from, repl-host-how(how))
-      fork test, not(repl-truthy(found))
-        hold
-          back make none
-      save shadowed, repl-shadowed-of(found)
-      fork test, is-unequal(shadowed, <>)
-        hold
-          back make(some, make(module-source, bind(file, repl-file-of(found)), bind(text, repl-source-text-of(found)), bind(shadowed, shadowed)))
-      back make(some, make(module-source, bind(file, repl-file-of(found)), bind(text, repl-source-text-of(found))))
+      back make none
   save memo, fresh-parse-memo(2048)
   save parse
     task
@@ -308,17 +251,23 @@ task compile-repl
       back true
   save walked, like hash, like text, like walked-module
     make hash
-  save hands
-    make caller-hands
-      bind has-resolve, has-resolve
-      bind resolve, resolve-load
-      bind parse, parse
-      bind walked, walked
-      bind keeps-walked, false
-      bind adjusted, false
-      bind adjust, adjust
-      bind clean, clean
-      bind on-load, on-load
+  back make(caller-hands, bind(has-resolve, false), bind(resolve, resolve-none), bind(parse, parse), bind(walked, walked), bind(keeps-walked, false), bind(adjusted, false), bind(adjust, adjust), bind(clean, clean), bind(on-load, on-load))
+
+# compile one REPL program through compile/program-entry.tree `compile-text`
+task compile-repl
+  take file, like text
+  take text, like text
+  take resolver, like maybe, like project-resolver
+  like compile-result
+  mark private
+
+  save hands, standalone-hands()
+  sift resolver
+    case some
+      link one
+      save hands, project-hands(one)
+    case none
+      save skipped, 0
   save request
     make compile-request
       bind file, file
@@ -330,310 +279,304 @@ task compile-repl
       bind hands, make(some, hands)
   back compile-text(request)
 
-task refused
-  take diagnostics, like list, like diagnostic
-  like dynamic
+# whether the session's resolver answers a `load` path (true when no resolver is set)
+task answers-load
+  take resolver, like maybe, like project-resolver
+  take name, like text
+  take file, like text
+  like boolean
   mark private
 
-  back make(fed-refusal, bind(kind, <error>), bind(text, repl-diagnostic-lines(diagnostics)), bind(diagnostics, diagnostics))
+  sift resolver
+    case some
+      link one
+      save no-how, like maybe, like lane-load-how
+        make none
+      sift resolve-in-project(one, name, file, no-how)
+        case some
+          link found
+          back true
+        case none
+          back false
+    case none
+      back true
+
+task refused
+  take diagnostics, like list, like diagnostic
+  like feed-result
+  mark private
+
+  back make(fed-error, bind(text, diagnostic-lines(diagnostics)), bind(diagnostics, diagnostics))
 
 task feed-block
   take session, like repl-session
   take block, like text
-  like dynamic
+  like feed-result
   mark async
 
   save read, read-block(block)
   sift read
     case empty
-      back make(fed-empty, bind(kind, <empty>))
+      back make fed-empty
     case definition
       link trimmed
       link named
       # a definition: accept it only if the program still compiles with it added
-      save result, compile-repl(session/file, program-with(session, trimmed), session/resolve)
+      save result, compile-repl(session/file, program-with(session, trimmed), session/resolver)
       fork test, not(result/ok)
         hold
           back refused(result/diagnostics)
       # a `load` of a path nothing answers is refused, not `added`: it was accepted, and the first call to a name it
       # was to bring failed as an unknown name
-      fork test, and(repl-starts-with-load(trim-start(trimmed)), and(repl-has-resolver(session/resolve), not(repl-answers-load(session/resolve, named, session/file))))
+      fork test, and(starts-with(trim-start(trimmed), <load >), not(answers-load(session/resolver, named, session/file)))
         hold
-          back make(fed-error, bind(kind, <error>), bind(text, <nothing answers load {named}>))
+          back make(fed-error, bind(text, <nothing answers load {named}>), bind(diagnostics, make list))
       session/definitions/push(trimmed)
-      back make(fed-text, bind(kind, <definition>), bind(text, named))
+      back make(fed-definition, bind(text, named))
     case expression
       link wrapped
       # an expression: wrapped as `task seed-repl-eval / send back / <expr>`, and the wrapper run
-      save result, compile-repl(session/file, program-with(session, wrapped), session/resolve)
+      save result, compile-repl(session/file, program-with(session, wrapped), session/resolver)
       fork test, not(result/ok)
         hold
           back refused(result/diagnostics)
-      save answer, repl-none()
-      fork
-        mark unsafe
-        save value, run-program(emit-typescript(result))
-        save answer, make(fed-text, bind(kind, <value>), bind(text, repl-display(value)))
-      halt take
-        take error
-        save answer, make(fed-error, bind(kind, <error>), bind(text, repl-thrown-message(error)))
-      back answer
+      save outcome, run-program(emit-typescript(result))
+      fork test, outcome/ok
+        hold
+          back make(fed-value, bind(text, outcome/text))
+      back make(fed-error, bind(text, outcome/text), bind(diagnostics, make list))
 
-# nothing yet (`undefined`)
-bind repl-none
-  like dynamic
-  case node
-    text <undefined>
+# the node executable to run the REPL module: this process's own executable when running on node, else `node` on PATH
+task node-command
+  like text
+  mark private
 
-# a text begins `load `
-bind repl-starts-with-load
-  take text, like text
-  like boolean
-  case node
-    text <$text.startsWith("load ")>
+  save exe, read-process()/executable
+  fork test, or(is-equal(file-name(exe), <node>), is-equal(file-name(exe), <node.exe>))
+    hold
+      back exe
+  back <node>
 
-# transpile the emitted TypeScript to an ES module, import it, and answer the value of the eval wrapper
+# the tiny ESM runner that imports `./repl.mjs`, calls `seedReplEval`, formats the value as `display` did, and writes
+# either `result.txt` or `error.txt` beside it
+task runner-script
+  like text
+  mark private
+
+  save lines, make list
+  lines/push(<import \{ writeFileSync \} from "node:fs";>)
+  lines/push(<try \{>)
+  lines/push(<  const mod = await import("./repl.mjs");>)
+  lines/push(<  const value = mod.seedReplEval ? await mod.seedReplEval() : undefined;>)
+  lines/push(<  const shown = typeof value === "string" || (value && typeof value === "object") ? JSON.stringify(value) : String(value);>)
+  lines/push(<  writeFileSync("./result.txt", shown, "utf8");>)
+  lines/push(<\} catch (error) \{>)
+  lines/push(<  const text = error instanceof Error ? error.message : String(error);>)
+  lines/push(<  writeFileSync("./error.txt", text, "utf8");>)
+  lines/push(<  process.exit(1);>)
+  lines/push(<\}>)
+  back join-lines(lines, <\n>)
+
+task eval-in-folder
+  take dir, like text
+  take js-code, like text
+  like eval-outcome
+  mark async
+  mark private
+
+  save mod-file, path-join(dir, <repl.mjs>)
+  save run-file, path-join(dir, <run.mjs>)
+  save out-file, path-join(dir, <result.txt>)
+  save err-file, path-join(dir, <error.txt>)
+  fork test, not(write-path(mod-file, js-code))
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, <{mod-file} could not be written>))
+  fork test, not(write-path(run-file, runner-script()))
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, <{run-file} could not be written>))
+  save args, make list
+  args/push(run-file)
+  save done, make(run-result, bind(code, -1), bind(output, <>), bind(error, <node could not start>), bind(signal, 0))
+  fork
+    mark unsafe
+    save done, run-process(node-command(), args, dir)
+  halt take
+    take problem
+    save ignored, 0
+  fork test, and(is-equal(done/code, 0), path-exists(out-file))
+    hold
+      back make(eval-outcome, bind(ok, true), bind(text, read-whole(out-file)))
+  fork test, path-exists(err-file)
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, read-whole(err-file)))
+  save message, trim-text(done/error)
+  fork test, is-equal(message, <>)
+    hold
+      save message, <exit code {done/code}>
+  back make(eval-outcome, bind(ok, false), bind(text, message))
+
+# transpile the emitted TypeScript to an ES module, run its eval wrapper, and clean up its temporary folder
 task run-program
   take typescript, like text
-  like dynamic
+  like eval-outcome
   mark async
   mark private
 
   save asked, transform-options(typescript, <ts>)
   save asked/format, <esm>
   save transformed, transform-code(asked)
-  # a transform that fails raises its notes, as transformSync raised, so the eval reports them as the answer's error
   fork test, not(transformed/ok)
     hold
-      halt <{notes-said(transformed/notes)}>
-  save dir, node-file/mkdtemp-sync(node-path/join(node-system/tmpdir(), <seed-repl->))
-  save file, node-path/join(dir, <repl.mjs>)
-  node-file/write-file-sync(file, transformed/code)
-  save address, node-address/pathToFileURL(file)
-  save value, wait repl-evaluate(address/href, dir)
-  back value
+      back make(eval-outcome, bind(ok, false), bind(text, notes-said(transformed/notes)))
+  save dir, make-temporary(<directory>, <seed-repl->)
+  save outcome, eval-in-folder(dir, transformed/code)
+  fork
+    mark unsafe
+    remove-all(dir)
+  halt take
+    take problem
+    save ignored, 0
+  back outcome
 
 # ---- the session on a terminal or a pipe ----
 
-# one `term walk`: the session, the folder it runs in, the readline interface, the lines of the block being typed, the
-# chain of steps still to run, and whether the interface has closed
-form walk-run
-  mark shared
-  link repl, like repl-session
-  link root, like text
-  link reader, like dynamic
-  link buffer, like list, like text
-  link work, like dynamic
-  link closed, like boolean
-
-form walk-ask
-  link root, like text
-
-form open-ask
-  link verb, like text
-  link root, like text
-  link subject, like text
-
-form said-item
-  link glyph, like text
-  link verb, like text
-  link subject, like text
-  link message, like list, like text
-
-form diagnostic-item
-  link glyph, like text
-  link kind, like text
-  link verb, like text
-  link subject, like text
-  link facts, like list, like text
-  link message, like list, like text
-  link fields, like list, like item-field
-
-form run-problem
-  link glyph, like text
-  link kind, like text
-  link verb, like text
-  link subject, like text
-
-form caught-problem
-  link glyph, like text
-  link kind, like text
-  link subject, like text
-
-form ended-close
-  link verdict, like text
-
-form reader-ask
-  link input, like dynamic
-  link output, like dynamic
-  link prompt, like text
-
-# the first character upper-cased (`text.charAt(0).toUpperCase() + text.slice(1)`)
-bind repl-capital
-  take text, like text
-  like text
-  case node
-    text <($text.charAt(0).toUpperCase() + $text.slice(1))>
-
-# a value is true as JavaScript reads it
-bind repl-truthy
-  take value, like dynamic
-  like boolean
-  case node
-    text <Boolean($value)>
-
-# an answer carries diagnostics, at least one
-bind repl-has-diagnostics
-  take answer, like dynamic
-  like boolean
-  case node
-    text <Boolean($answer.diagnostics?.length)>
-
-# a text without its surrounding white space, as JavaScript trims
-bind repl-trimmed
-  take text, like text
-  like text
-  case node
-    text <$text.trim()>
-
-# a settled promise, the chain's start
-bind repl-resolved
-  like dynamic
-  case node
-    text <Promise.resolve()>
-
-# the step queued after the chain so far
-bind repl-chain
-  take work, like dynamic
-  take job, like dynamic
-  like dynamic
-  case node
-    text <$work.then($job)>
-
-# the session's end: the chain drained, the last block flushed, a failure on the way reported, then the goodbye; a
-# failure of the goodbye itself fails the run
-bind repl-finish
-  take work, like dynamic
-  take flush, like dynamic
-  take caught, like dynamic
-  take done, like dynamic
-  take failed, like dynamic
-  like void
-  case node
-    text <void $work.then($flush).catch($caught).then($done).catch($failed)>
-
-# a caught value as the subject of its item (`String(error.message ?? error)`)
-bind repl-caught-subject
-  take error, like dynamic
-  like text
-  case node
-    text <String($error.message ?? $error)>
-
-# the process's input and output streams
-bind repl-stdin
-  like dynamic
-  case node
-    text <process.stdin>
-
-bind repl-stdout
-  like dynamic
-  case node
-    text <process.stdout>
-
-# prompt again, only while the interface is open: once closed, `prompt` throws (`readline was closed`), and a closed
-# interface is normal here (`exit`, or piped input ending while a definition still compiles)
-task prompt-again
-  take run, like walk-run
-  like void
+# index of the first line feed (0x0a) in `raw`, or -1 when there is none
+task newline-index
+  take raw, like bytes
+  like number
   mark private
 
-  fork test, not(run/closed)
-    hold
-      run/reader/prompt()
+  save octets, to-byte-list(raw)
+  save at, 0
+  walk octets
+    take byte
+    fork test, is-equal(byte, 10)
+      hold
+        back at
+    save at, add(at, 1)
+  back -1
 
-# the block typed so far, fed, and what it answered printed
-task flush-walk
-  take run, like walk-run
-  like void
+# strip a trailing carriage return (0x0d) from a line's bytes
+task drop-cr
+  take raw, like bytes
+  like bytes
+  mark private
+
+  save size, bytes-length(raw)
+  fork test, is-above(size, 0)
+    hold
+      save byte-list, to-byte-list(raw)
+      save last, subtract(size, 1)
+      fork test, is-equal(list-get(byte-list, last), 13)
+        hold
+          back bytes-slice(raw, 0, last)
+  back raw
+
+# the next line from standard input (without its newline, `some <>` for a blank line), or `none` at end of input
+task next-line
+  take reader, like line-reader
+  like maybe, like text
   mark async
   mark private
 
-  save block, repl-joined-lines(run/buffer)
-  save run/buffer, make list
-  fork test, is-blank(block)
-    hold
-      back void
-  save answer, feed-block(run/repl, block)
-  save kind, repl-kind-of(answer)
-  fork test, is-equal(kind, <value>)
-    hold
-      print-data(<{repl-text-of(answer)}\n>)
-      back void
-  fork test, is-equal(kind, <definition>)
-    hold
-      print-data(<added {repl-text-of(answer)}\n>)
-      back void
-  fork test, and(is-equal(kind, <error>), repl-has-diagnostics(answer))
-    hold
-      # the message is the subject and the name a fact (section 12); the session's text is not a file, so no `at`
-      walk repl-diagnostics-of(answer)
-        take diagnostic
-        report-diagnostic(diagnostic)
-      back void
-  fork test, is-equal(kind, <error>)
-    hold
-      report(make(run-problem, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <run>), bind(subject, repl-capital(repl-text-of(answer)))))
-
-bind repl-kind-of
-  take answer, like dynamic
-  like text
-  case node
-    text <$answer.kind>
-
-bind repl-text-of
-  take answer, like dynamic
-  like text
-  case node
-    text <$answer.text>
-
-bind repl-diagnostics-of
-  take answer, like dynamic
-  like list, like dynamic
-  case node
-    text <$answer.diagnostics>
+  walk test
+    hook test, true
+    hook hold
+      save at, newline-index(reader/rest)
+      fork test, not(is-below(at, 0))
+        hold
+          save line-bytes, drop-cr(bytes-slice(reader/rest, 0, at))
+          save total, bytes-length(reader/rest)
+          save reader/rest, bytes-slice(reader/rest, add(at, 1), total)
+          save line, bytes-to-text(line-bytes)
+          back make(some, line)
+      fork test, reader/ended
+        hold
+          save total, bytes-length(reader/rest)
+          fork test, is-above(total, 0)
+            hold
+              save tail-bytes, drop-cr(reader/rest)
+              save reader/rest, bytes-from-text(<>)
+              save tail, bytes-to-text(tail-bytes)
+              back make(some, tail)
+          back make none
+      save chunk, read-bytes()
+      fork test, is-equal(bytes-length(chunk), 0)
+        hold
+          save reader/ended, true
+        miss
+          save reader/rest, bytes-concat(reader/rest, chunk)
+  back make none
 
 # one diagnostic as a Problem item: its first line the subject, its name a fact, the rest the message, its hint next
 task report-diagnostic
-  take diagnostic, like dynamic
+  take diagnostic, like diagnostic
   like void
   mark private
 
-  save lines, repl-split-lines(diagnostic/message)
-  save first, lines/0
-  save rest, make list
+  save lines, split-text(diagnostic/message, <\n>)
+  save first, <>
+  fork test, is-above(lines/length, 0)
+    hold
+      save first, list-get(lines, 0)
+  save rest, like list, like text
+    make list
   save at, 1
   walk test
     hook test, is-below(at, lines/length)
     hook hold
-      rest/push(lines/{at})
+      rest/push(list-get(lines, at))
       save at, add(at, 1)
   save glyph, <failed>
-  fork test, repl-is-warning(diagnostic)
-    hold
+  sift diagnostic/severity
+    case warning
       save glyph, <warning>
+    case error
+      save glyph, <failed>
+    case info
+      save glyph, <failed>
   save facts, make list
   facts/push(diagnostic/name)
-  save fields, make list
-  fork test, repl-truthy(diagnostic/hint)
+  save fields, like list, like item-field
+    make list
+  fork test, is-unequal(diagnostic/hint, <>)
     hold
       fields/push(field(<next>, diagnostic/hint))
-  report(make(diagnostic-item, bind(glyph, glyph), bind(kind, <problem>), bind(verb, <check>), bind(subject, repl-capital(first)), bind(facts, facts), bind(message, rest), bind(fields, fields)))
+  report-typed(make-typed-item(make(item-input, bind(glyph, glyph), bind(kind, <problem>), bind(verb, <check>), bind(subject, capital-first(first)), bind(facts, facts), bind(message, rest), bind(fields, fields))))
 
-bind repl-is-warning
-  take diagnostic, like dynamic
-  like boolean
-  case node
-    text <($diagnostic.severity === "warning")>
+# the block typed so far, fed, and what it answered printed
+task flush-walk
+  take repl, like repl-session
+  take buffer, like list, like text
+  like void
+  mark async
+  mark private
+
+  save block, join-lines(buffer, <\n>)
+  fork test, is-blank(block)
+    hold
+      back void
+  save answer, feed-block(repl, block)
+  sift answer
+    case fed-empty
+      back void
+    case fed-value
+      link text
+      print-data(<{text}\n>)
+    case fed-definition
+      link text
+      print-data(<added {text}\n>)
+    case fed-error
+      link text
+      link diagnostics
+      fork test, is-above(diagnostics/length, 0)
+        hold
+          # the message is the subject and the name a fact (section 12); the session's text is not a file, so no `at`
+          walk diagnostics
+            take diagnostic
+            report-diagnostic(diagnostic)
+        miss
+          report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <run>), bind(subject, capital-first(text)), bind(fields, no-item-fields()))))
 
 # THE SESSION IS AN INTERACTION, so its dialog is data on stdout: the prompt, each value, `added <name>` for a
 # definition, and `bye`, exactly as typed and answered. Around it the run is items on stderr: the opening with how to
@@ -643,73 +586,48 @@ task call-walk
   like void
   mark async
 
-  open-run(make(open-ask, bind(verb, <walk>), bind(root, input/root), bind(subject, <Term REPL>)))
+  open-typed-run(make(run-opening, bind(verb, <walk>), bind(root, input/root), bind(subject, <Term REPL>), bind(has-subject, true), bind(counts, no-tallies())))
   save said, make list
   said/push(<A definition is task, form or load. Finish a multi-line block with a blank line.>)
-  report(make(said-item, bind(glyph, <info>), bind(verb, <walk>), bind(subject, <Type a definition to add it, an expression to evaluate it, or exit>), bind(message, said)))
+  report-typed(make-typed-item(make(item-input, bind(glyph, <info>), bind(verb, <walk>), bind(subject, <Type a definition to add it, an expression to evaluate it, or exit>), bind(message, said), bind(fields, no-item-fields()))))
   # the project the session was started in, as `term make` resolves it: its own files by a relative path and its
   # linked decks as well as the standard library
-  save repl, make-repl(face-project-resolver(make-project-resolver(input/root, <node>, input/root)), node-path/join(input/root, <repl.tree>))
-  save reader, node-readline/create-interface(make(reader-ask, bind(input, repl-stdin()), bind(output, repl-stdout()), bind(prompt, <term\> >)))
-  save run, make(walk-run, bind(repl, repl), bind(root, input/root), bind(reader, reader), bind(buffer, make list), bind(work, repl-resolved()), bind(closed, false))
-  reader/on
-    <close>
-    task
-      like void
-      save run/closed, true
-  reader/prompt()
-  # READLINE DOES NOT AWAIT AN ASYNC `line` LISTENER: piped, every queued line fires back to back and `close` follows
-  # at once. Chaining the work makes the order the input's order, and `close` waits for the chain to drain. THE WHOLE
-  # STEP GOES IN THE QUEUE, the buffer push included: the listener runs for every piped line before a single queued
-  # job does
-  reader/on
-    <line>
-    task
-      take line, like text
-      like void
-      fork test, is-equal(repl-trimmed(line), <exit>)
-        hold
-          run/reader/close()
-          back void
-      save job
-        task
-          like void
-          mark async
-          fork test, is-blank(line)
-            hold
-              flush-walk(run)
-            miss
-              run/buffer/push(line)
-              # a single-line expression evaluates at once; an indented block waits for a blank line
-              fork test, and(is-equal(run/buffer/length, 1), not(is-definition(trim-start(line))))
-                hold
-                  flush-walk(run)
-          prompt-again(run)
-      save run/work, repl-chain(run/work, job)
-  reader/on
-    <close>
-    task
-      like void
-      # whatever is still evaluating gets to finish and print, and a block the input ended without a blank line after
-      # is flushed, never dropped
-      save flush
-        task
-          like void
-          mark async
-          flush-walk(run)
-      save caught
-        task
-          take error, like dynamic
-          like void
-          report(make(caught-problem, bind(glyph, <failed>), bind(kind, <problem>), bind(subject, repl-caught-subject(error))))
-      save done
-        task
-          like void
-          print-data(<bye\n>)
-          host-process/exit(close-run(make(ended-close, bind(verdict, <Session ended>))))
-      save failed
-        task
-          take error, like dynamic
-          like void
-          host-process/exit(fail-raised-run(error, input/root))
-      repl-finish(run/work, flush, caught, done, failed)
+  save resolver, make-project-resolver(input/root, <node>, input/root)
+  save repl, make-repl(make(some, resolver), path-join(input/root, <repl.tree>))
+  save reader, make(line-reader, bind(rest, bytes-from-text(<>)), bind(ended, false))
+  save buffer, like list, like text
+    make list
+  save running, true
+  fork
+    mark unsafe
+    walk test
+      hook test, running
+      hook hold
+        print-data(<term\> >)
+        sift next-line(reader)
+          case none
+            save running, false
+          case some
+            link line
+            fork test, is-equal(trim-text(line), <exit>)
+              hold
+                save running, false
+              miss
+                fork test, is-blank(line)
+                  hold
+                    flush-walk(repl, buffer)
+                    save buffer, make list
+                  miss
+                    buffer/push(line)
+                    # a single-line expression evaluates at once; an indented block waits for a blank line
+                    fork test, and(is-equal(buffer/length, 1), not(is-definition(trim-start(line))))
+                      hold
+                        flush-walk(repl, buffer)
+                        save buffer, make list
+    # a block left in the buffer when input ends without a trailing blank line is flushed, never dropped
+    flush-walk(repl, buffer)
+    print-data(<bye\n>)
+    end-process(close-typed-run(make(run-closing, bind(verdict, <Session ended>), bind(counts, no-tallies()))))
+  halt take
+    take error
+    end-process(fail-raised-run(error, input/root))

@@ -68,13 +68,21 @@ export const releasedVersions = (input: {
   repository: string
 }): Promise<string[]> =>
   liftAsync(() =>
-    port.releasedVersions(portTransport(input.transport), input.repository),
+    port.releasedVersions(
+      portTransport(input.transport) as never,
+      input.repository,
+    ),
   )
 export const newestMatching = (input: {
   versions: string[]
   hold: unknown
-}): string | undefined =>
-  port.newestMatching(input.versions, input.hold) as string | undefined
+}): string | undefined => {
+  const found = port.newestMatching(
+    input.versions,
+    portHold(input.hold as AnyHold) as never,
+  ) as { form: 'some'; value: string } | { form: 'none' }
+  return found.form === 'some' ? found.value : undefined
+}
 export const pinSatisfies = (input: { need: any; pin: any }): boolean =>
   port.pinSatisfies(
     portNeed(input.need) as never,
@@ -96,4 +104,5 @@ export const pinNeed = async (input: {
   // a kept pin is the caller's own previous pin, in the caller's shape; a new one carries version.tree's code
   return answer.kept ? { ...answer, pin: input.previous } : answer
 }
-export const showPin = (pin: any): string => port.showPin(pin)
+export const showPin = (pin: any): string =>
+  port.showPin({ ...pin, code: portCode(pin.code) } as never)

@@ -35,6 +35,12 @@ async function liftAsync<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+function boxed<T>(
+  value: T | undefined,
+): { form: 'some'; value: T } | { form: 'none' } {
+  return value === undefined ? { form: 'none' } : { form: 'some', value }
+}
+
 type Target = { kind: 'version'; version: string }
 
 export type OciPublishResult = {
@@ -81,8 +87,8 @@ export const buildOciArtifact = (
         input.version,
         input.link,
         input.keypair,
-        input.annotations,
-        input.include,
+        boxed(input.annotations),
+        boxed(input.include),
       ) as { entries: ArchiveEntry[]; artifact: BuiltArtifact },
   )
 
@@ -108,10 +114,10 @@ export const publishToOci = (
         input.scope,
         input.keysRepository,
         input.keypair,
-        input.annotations,
-        input.include,
-        input.concurrency,
-        input.log,
+        boxed(input.annotations),
+        boxed(input.include),
+        boxed(input.concurrency),
+        boxed(input.log),
       ) as Promise<OciPublishResult>,
   )
 
