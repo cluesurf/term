@@ -1,6 +1,6 @@
-// Over-the-air page updates on Apple (native-dom-0016): the client half. The publisher is deck/call/code/update.ts,
-// which documents the layout. Reached through ../cask.tree as `caskUpdate.launchPath`, `caskUpdate.check`,
-// `caskUpdate.ready`.
+// Over-the-air page updates on Apple (native-dom-0016): the client half. The publisher is
+// deck/call/code/work/self/page-update.tree, which documents the layout. Reached through ../cask.tree as
+// `caskUpdate.launchPath`, `caskUpdate.check`, `caskUpdate.ready`.
 //
 // What a launch does, in Expo's order (expo-updates AppLoaderTask.swift, read 2026-10-02):
 //
@@ -15,9 +15,13 @@
 // Nothing here trusts the network: a manifest is used only after its exact bytes verify against the app's own key, and
 // an asset only after its sha256 equals the one the signed manifest names. A file:// base works as well as https://,
 // which is how the tests serve updates.
+//
+// The signature is Ed25519 over the manifest's exact bytes, against `update-key.ed25519` (the 32 raw bytes of the
+// public key). The verify is @term/base's own: `eddsa.verify`, the runtime its cryptography/signature `verify` forwards
+// to on Swift, which ../cask.tree docks so it is in every cask program. It is called here, off the main thread, because
+// a Term task cannot run there.
 import CryptoKit
 import Foundation
-import Security
 
 enum caskUpdate {
     // what the runtime knows about this binary, all of it shipped inside the app at build time
@@ -89,24 +93,21 @@ enum caskUpdate {
         try? FileManager.default.removeItem(at: updates(data).appendingPathComponent("launching"))
     }
 
-    // `sig=":<base64>:", keyid="root", alg="rsa-v1_5-sha256"`, the form the publisher writes
+    // `sig=":<base64>:", keyid="root", alg="ed25519"`, the form the publisher writes. A line naming any other
+    // algorithm is no signature
     private static func signature(_ header: String) -> Data? {
-        guard let start = header.range(of: "sig=\":"),
+        guard header.contains("alg=\"ed25519\""),
+              let start = header.range(of: "sig=\":"),
               let end = header.range(of: ":\"", range: start.upperBound..<header.endIndex)
         else { return nil }
         return Data(base64Encoded: String(header[start.upperBound..<end.lowerBound]))
     }
 
     private static func verified(_ manifest: Data, _ header: String, _ resources: String) -> Bool {
-        guard let der = FileManager.default.contents(atPath: "\(resources)/update-key.der"),
-              let sig = signature(header),
-              let key = SecKeyCreateWithData(
-                der as CFData,
-                [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeyClass: kSecAttrKeyClassPublic] as CFDictionary,
-                nil
-              )
+        guard let key = FileManager.default.contents(atPath: "\(resources)/update-key.ed25519"),
+              let sig = signature(header)
         else { return false }
-        return SecKeyVerifySignature(key, .rsaSignatureMessagePKCS1v15SHA256, manifest as CFData, sig as CFData, nil)
+        return eddsa.verify(key, manifest, sig)
     }
 
     // base64url sha256, the manifest's encoding

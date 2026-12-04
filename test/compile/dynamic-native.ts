@@ -70,9 +70,6 @@ form user
   link name, like text
 `
 
-const SWIFT_EQUAL = '0764: is-equal of two loose values fails swiftc'
-const KOTLIN_NUMBER = '0764: a JSON number reads as neither text nor number in sift on Kotlin'
-
 const CASES: {
   name: string
   body: string
@@ -223,7 +220,6 @@ task run
     // the generic deep_equal: an identity task inlined away leaves a concrete value here
     name: 'equal-dynamic-values',
     expected: 'true',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   back <{is-equal(pass-on(<a>), pass-on(<a>))}>
@@ -232,7 +228,6 @@ task run
   {
     name: 'equal-unknown-values',
     expected: 'true',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   back <{is-equal(pass-unknown(<a>), pass-unknown(<a>))}>
@@ -242,7 +237,6 @@ task run
     // an integer an inlined identity leaves bare is an i32 to rustc until something pins it
     name: 'equal-inlined-numbers',
     expected: 'true false true',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   back <{is-equal(pass-on(1), pass-on(1))} {is-equal(pass-on(1), pass-on(2))} {is-unequal(pass-on(1), pass-on(2))}>
@@ -251,7 +245,6 @@ task run
   {
     name: 'equal-loose-against-text',
     expected: 'true false',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   back <{is-equal(pass-on(<a>), <a>)} {is-equal(pass-on(<a>), <b>)}>
@@ -261,7 +254,6 @@ task run
     // the operands are cloned: a name stays readable after it is compared
     name: 'equal-name-read-after',
     expected: 'true a',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   save x, pass-on(<a>)
@@ -273,7 +265,6 @@ task run
   {
     name: 'equal-json-values',
     expected: 'true',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   back <{is-equal(parse(<1>), parse(<1>))}>
@@ -282,7 +273,6 @@ task run
   {
     name: 'equal-held-unknown',
     expected: 'true false',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   save got
@@ -294,7 +284,6 @@ task run
   {
     name: 'equal-held-dynamic',
     expected: 'true false',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   save got
@@ -306,7 +295,6 @@ task run
   {
     name: 'equal-held-lists',
     expected: 'true true',
-    gap: { swift: SWIFT_EQUAL },
     body: `task run
   like text
   save xs, make list(<a>)
@@ -337,7 +325,6 @@ task run
   {
     name: 'json-number-is-a-number',
     expected: 'n:7',
-    gap: { kotlin: KOTLIN_NUMBER },
     body: `task run
   like text
   back seen(parse(<7>))

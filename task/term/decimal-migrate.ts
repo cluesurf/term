@@ -26,7 +26,11 @@ import type { GroupNode } from '@term/make/code/parser/narrow'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import type { Span } from '@term/make/code/parser/diagnostic'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
@@ -134,7 +138,7 @@ function migrate(where: string, text: string, build: (text: string) => ReturnTyp
   }
 }
 
-const tested = (text: string): string => (carriesTests(text) ? readable(text).text : text)
+const tested = (text: string): string => (carriesTests(text) ? readable(text, noSnapshots()).text : text)
 
 if (process.argv.includes('--guides')) {
   const resolve = projectResolver(TERM)

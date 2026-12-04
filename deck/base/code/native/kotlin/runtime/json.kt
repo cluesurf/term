@@ -254,6 +254,11 @@ private class JsonReader(private val text: String) {
         if (at < text.length && text[at] == '-') at++
         while (at < text.length && (text[at].isDigit() || text[at] == '.' || text[at] == 'e' || text[at] == 'E' || text[at] == '+' || text[at] == '-')) at++
         if (start == at) throw RuntimeException("value")
-        return text.substring(start, at).toDouble()
+        return whole(text.substring(start, at).toDouble())
     }
+
+    // a whole number up to 2 to the 53 reads as a Long, the Term number a `case number` arm takes (`is Long`), as Swift's
+    // NSNumber and TypeScript's number read (item 0764). A fraction, a larger number and negative zero stay a Double
+    private fun whole(x: Double): Any =
+        if (x == Math.rint(x) && Math.abs(x) <= 9007199254740992.0 && !(x == 0.0 && 1.0 / x < 0.0)) x.toLong() else x
 }

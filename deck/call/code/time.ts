@@ -51,6 +51,8 @@ import {
 } from '@term/call/code/make'
 import { projectRoleOf } from '@term/call/code/role-of'
 import { withNativeEnv } from '@term/make/code/compile/native'
+// the type strip the time faces take, the bundle task's (item term-self-host-001-1851)
+import { timeTransform } from '@term/call/code/work/tool/time-command'
 
 export async function callTime(input: {
   root: string
@@ -179,7 +181,11 @@ export async function callTime(input: {
       }
 
       allResults.push(
-        ...(await runBenchmarks({ module, root: input.root })),
+        ...(await runBenchmarks({
+          module,
+          root: input.root,
+          transform: timeTransform,
+        })),
       )
     }
 
@@ -384,6 +390,7 @@ async function runProfile(input: {
         root: input.root,
         name,
         top: input.top,
+        transform: timeTransform,
       })
 
       printData(`\n${formatCpuResult(result)}\n\n`)
@@ -395,6 +402,7 @@ async function runProfile(input: {
         resolve,
         root: input.root,
         name,
+        transform: timeTransform,
       })
 
       printData(`\n${formatMemoryResult(result)}\n\n`)

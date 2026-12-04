@@ -1,12 +1,12 @@
 import Foundation
 import Dispatch
 
-// Current-process runtime: ProcessInfo reads, exit, a DispatchSource signal listener, each source retained until it
-// is unlistened, and the handlers of the process's normal end, run from the C library's exit.
+// Current-process runtime: ProcessInfo reads, exit, a DispatchSource signal listener whose handlers run on a queue
+// of their own, and the handlers of the process's normal end, run from the C library's exit.
 enum current {
-    // each source listening, by the number `listen` answered for it, and the last number given. A source is held here
-    // until it is unlistened (a released source stops delivering)
-    static var listening: [(id: Int, number: Int32, source: DispatchSourceSignal)] = []
+    // each handler listening for a signal, by the number `listen` answered for it, in the order they began, and the
+    // last number given
+    static var listening: [(id: Int, number: Int32, handler: () -> Void)] = []
     static var last = 0
 
     static func processId() -> Int {
@@ -95,36 +95,71 @@ enum current {
         return exits.count
     }
 
-    // the answer is the number `unlisten` takes. Every source of a signal hears it, in the order they began
+    // the queue every signal's source delivers on, a thread of its own (item 2180), as Kotlin's handlers run on the
+    // JVM's signal thread. It was the main queue, which runs only while the main thread drains it: an asynchronous
+    // entry's main does, but a synchronous entry's main waits on a semaphore for the entry's thread, so there a
+    // listened TERM or INT was swallowed and no handler ran. Serial, so a signal's handlers never run beside each other.
+    // One source per signal, its handlers called from `listening` in the order they began: with a source per
+    // `listen`, Dispatch handed the signal to the sources in no set order (child-send's INT read `a b a`, not `a a b`)
+    static let heardOn = DispatchQueue(label: "term-signal")
+    // guards `listening` and `sources`: `listen` and `unlisten` run on the program's thread, `heard` on `heardOn`
+    static let table = NSLock()
+
+    // the one source of each signal listened for, made by its first `listen`, cancelled when its last handler ends
+    static var sources: [Int32: DispatchSourceSignal] = [:]
+
+    // every handler of the signal numbered `number`, in the order they began, called after the table is let go, so a
+    // handler may listen or unlisten
+    static func heard(_ number: Int32) {
+        table.lock()
+        let called = listening.filter { $0.number == number }.map { $0.handler }
+        table.unlock()
+        for handler in called {
+            handler()
+        }
+    }
+
+    // the answer is the number `unlisten` takes. Every handler of a signal hears it, in the order they began
     static func listen(_ signalId: Int, _ handler: @escaping () -> Void) -> Int {
-        signal(Int32(signalId), SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: Int32(signalId), queue: .main)
-        source.setEventHandler(handler: handler)
-        source.resume()
+        let number = Int32(signalId)
+        table.lock()
+        defer { table.unlock() }
+        if sources[number] == nil {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: heardOn)
+            source.setEventHandler {
+                current.heard(number)
+            }
+            source.resume()
+            sources[number] = source
+        }
         last += 1
-        listening.append((last, Int32(signalId), source))
+        listening.append((last, number, handler))
         return last
     }
 
-    // end the source `listen` answered `id` for. Once no source listens for its signal, its default comes back
-    // (SIG_DFL), so it ends the process as before anything listened
+    // end the handler `listen` answered `id` for. Once no handler listens for its signal, its source ends and its
+    // default comes back (SIG_DFL), so it ends the process as before anything listened
     static func unlisten(_ id: Int) {
         if let at = exits.firstIndex(where: { $0.id == id }) {
             exits.remove(at: at)
             return
         }
+        table.lock()
+        defer { table.unlock() }
         guard let at = listening.firstIndex(where: { $0.id == id }) else { return }
 
-        let gone = listening.remove(at: at)
-        gone.source.cancel()
-        let number = gone.number
+        let number = listening.remove(at: at).number
         if !listening.contains(where: { $0.number == number }) {
+            sources.removeValue(forKey: number)?.cancel()
             signal(number, SIG_DFL)
         }
     }
 
-    // how many sources listen for the signal numbered `signalId` now
+    // how many handlers listen for the signal numbered `signalId` now
     static func listeningCount(_ signalId: Int) -> Int {
+        table.lock()
+        defer { table.unlock() }
         return listening.filter { $0.number == Int32(signalId) }.count
     }
 }

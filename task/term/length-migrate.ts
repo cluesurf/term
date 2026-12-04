@@ -8,7 +8,7 @@
 // A call is found by what the CHECKER resolved it to, never by its spelling: a `size(x)` that reaches a file's
 // metadata, or a `count(xs, test)` that counts matching items, resolves to another task and is left alone. The word is
 // rewritten at the call's own span (`size` in `call size`, in `size(x)` and in `xs/size()`), in the text as written,
-// a test file's rewritten lines placed back on its own (call/code/test-preprocess.ts `readable`).
+// a test file's rewritten lines placed back on its own (call/code/work/preprocess/test-rewriting.tree `readable`).
 //
 // Each changed text is PROVEN before it is written: its own statements, as the checker left them and spans aside, are
 // equal before and after once each old task's name is read as the new one's. So the change moved calls from one task
@@ -28,7 +28,11 @@ import { compile } from '@term/make/code/compile/compile'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import type { Diagnostic, Span } from '@term/make/code/parser/diagnostic'
 import { parse, renderHead } from '@term/make/code/parser/tree'
 import { spanOfNode } from '@term/make/code/compile/mill-run'
@@ -363,7 +367,7 @@ if (process.argv.includes('--finds')) {
         const built = buildable(file, text, roleOf(file))
         const unit = 'faults' in built ? text : built.text
 
-        return compile({ file, text: carriesTests(unit) ? readable(unit).text : unit }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
+        return compile({ file, text: carriesTests(unit) ? readable(unit, noSnapshots()).text : unit }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
       }
       const before = build(source)
       const where = path.relative(REPO, file)
@@ -437,7 +441,7 @@ if (process.argv.includes('--finds')) {
 
       const file = path.join(TERM, 'tmp', 'length-guide.tree')
       const build: Build = text => {
-        const compiled = carriesTests(text) ? readable(text) : undefined
+        const compiled = carriesTests(text) ? readable(text, noSnapshots()) : undefined
 
         return { result: compile({ file, text: compiled?.text ?? text }, { resolve, env: 'node' }), place: compiled?.place }
       }
@@ -482,7 +486,7 @@ if (process.argv.includes('--finds')) {
       const build: Build = text => {
         const built = buildable(file, text, roleOf(file))
         const source = 'faults' in built ? text : built.text
-        const compiled = carriesTests(source) ? readable(source) : undefined
+        const compiled = carriesTests(source) ? readable(source, noSnapshots()) : undefined
 
         return { result: compile({ file, text: compiled?.text ?? source }, { resolve, deckOf, roleOf, leanOf, env: 'node' }), place: compiled?.place }
       }

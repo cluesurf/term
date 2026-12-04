@@ -127,6 +127,7 @@ load ./rust-tables
   find impl-fn-arg
   find impl-fn-type
   find empty-annotation
+  find literal-list
 
 load ./rust-forms
   find rust-form-facts
@@ -429,6 +430,9 @@ form rust-state
   # the forms named in a type this pass cloned, and whether a clone was of a type not known or generic (item 0029)
   link clone-forms, like hash, like text, like boolean
   link clone-generic, like boolean
+  # set while the initializer of a local saved again later is written: a type argument nothing constrains is left to
+  # rustc (`_`, read off the later save) rather than named `()` (term-self-host-001-1871)
+  link infer-free, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression
@@ -500,6 +504,7 @@ task new-rust-state
       bind melt-specs, make hash
       bind clone-forms, make hash
       bind clone-generic, false
+      bind infer-free, false
 
 # ---- small helpers ----
 
@@ -1511,6 +1516,12 @@ task owned
   fork test, clones
     hold
       save clones, and(and(not(last-move(value, st, facts)), not(last-of-many)), and(not(is-some-slot(facts/slot-read-of(value))), not(facts/owns-inner-item(value))))
+  # a borrowed name (a record field the arm binds by reference, a parameter taken by reference) is a reference, so its
+  # last read moves nothing out: it is cloned there too. Moved, `result_maybe = result` gave a `&Maybe<Type>` where the
+  # `Maybe<Type>` was (E0308, kotlin-emit.tree's closure-type, term-self-host-001-2145)
+  fork test, and(and(is-equal(form, <variable>), st/borrowed-names/has(name)), and(and(has-type, not(copy-type(given))), not(st/cell-vars/has(name))))
+    hold
+      save clones, not(ends-with(rendered, <.clone()>))
   fork test, clones
     hold
       note-clone(given, st, facts)
@@ -1765,6 +1776,26 @@ task owned-path
     miss
       back false
 
+# is this a raise's frames, `flow` read off a value typed `exception` (the carrier, decision 085)
+task is-caught-flow
+  take target, like expression
+  like boolean
+  mark private
+
+  sift target
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back false
+        case none
+          save holder, named-of(expression-type(member-target))
+          back and(is-equal(member-name, <flow>), is-equal(holder, <exception>))
+    miss
+      back false
+
 # a list's contents for reading or writing: the lent Vec itself, a record's own Vec read through its path, or a borrow
 # of the shared cell
 task view
@@ -1839,7 +1870,8 @@ task member-path
           save has-index, true
         case none
           save nothing, 0
-      fork test, and(or(has-index, is-digit-text(member-name)), is-equal(kind-of-node(member-target), <array>))
+      save target-kind, kind-of-node(member-target)
+      fork test, or(and(has-index, is-equal(target-kind, <array>)), and(is-digit-text(member-name), is-slot-kind(target-kind)))
         hold
           save index, member-name
           sift member-index
@@ -3607,6 +3639,9 @@ task emit-record
               save owner-form, type-name
       fork test, is-unequal(owner-form, <>)
         hold
+          # read once for this case: its fields are values of their own, with no later save to read a type off
+          save infer-here, st/infer-free
+          save st/infer-free, false
           save payload, payload-of(owner-form, record-name, facts)
           save has-payload, false
           sift payload
@@ -3614,6 +3649,18 @@ task emit-record
               save has-payload, true
             case none
               save nothing, 0
+          # each field's declared type, so a typed value given a field declared `unknown` or `dynamic` boxes, as a plain
+          # record's field does: bare, rustc refused it (E0308 expected `Rc<dyn Any>`, found `()`, build-input.tree's
+          # `bind(unit, void)`, term-self-host-001-1431)
+          save slot-types, make hash
+          save slot-key, <{owner-form}/{record-name}>
+          fork test, facts/case-field-types/has(slot-key)
+            hold
+              save slot-types, facts/case-field-types/get(slot-key)
+            miss
+              fork test, facts/variant-types/has(record-name)
+                hold
+                  save slot-types, facts/variant-types/get(record-name)
           save fields, make list
           walk record-fields
             take field
@@ -3630,6 +3677,10 @@ task emit-record
                     fork test, and(is-equal(kind-of-node(field/value), <function>), is-task-read-again(field/value, value, st, facts))
                       hold
                         save value, <{value}.clone()>
+                    fork test, slot-types/has(field/name)
+                      hold
+                        save slot-type, slot-types/get(field/name)
+                        save value, box-unknown(make(some, slot-type), field/value, value, facts)
                   miss
                     fork test, is-reusable(owner-form, facts)
                       hold
@@ -3741,7 +3792,10 @@ task emit-record
               fork test, and(is-equal(param-at, arg-at), has-text(given-params, owner-param))
                 hold
                   save given-generic, true
-            fork test, and(free, not(given-generic))
+            # the initializer of a local saved again later leaves it to rustc, which reads it off that save: named
+            # `()`, `save event, make none` then `save event, make(some, parse(line))` failed E0308 expected `()`,
+            # found `Rc<dyn Any>` (knit/hold-reading.tree, term-self-host-001-1871)
+            fork test, and(and(free, not(given-generic)), not(infer-here))
               hold
                 save any-free, true
                 push(spelled-args, <()>)
@@ -3962,6 +4016,34 @@ task emit-member
           back caught-prop(emit-expr(carrier, st, facts), member-name, facts)
         case none
           save nothing, 0
+      # a read of a dynamic value by a key is a JSON read: by a text key the field of that name, by a number the item,
+      # and a field name or a literal slot after such a read the same. As a list slot or a Rust field rustc refused it
+      # (E0605 a `String` cast to `usize`, E0425 `table..kind` with the key dropped: dispatch.tree's patterns-of,
+      # capability-kind and scoped-commands, term-self-host-001-2146)
+      fork test, is-dynamic-kind(kind-of-node(member-target))
+        hold
+          sift member-index
+            case some
+              link key
+              save key-kind, kind-of-node(key)
+              fork test, or(or(is-equal(key-kind, <number>), is-equal(key-kind, <float>)), is-form(key, <integer>))
+                hold
+                  back <json::get_item({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}) as i64)>
+              fork test, or(is-form(key, <string>), is-equal(key-kind, <string>))
+                hold
+                  back <json::get_field({owned(member-target, st, facts)}, ({emit-expr(key, st, facts)}).to_string())>
+              # a key inside `{..}` can carry no type of its own (a parameter, `lists/{access}`), so rustc's own type
+              # of it says which read: a text the field, a number the item
+              save key-text, emit-expr(key, st, facts)
+              save read-target, owned(member-target, st, facts)
+              back <(\{ let __key_value = ({key-text}).clone(); let __key: &dyn std::any::Any = &__key_value; match __key.downcast_ref::\<String\>() \{ Some(__text) =\> json::get_field({read-target}, __text.clone()), None =\> json::get_item({read-target}, __key.downcast_ref::\<i64\>().copied().unwrap_or(0)) \} \})>
+            case none
+              fork test, keyed-dynamic(member-target)
+                hold
+                  fork test, is-digit-text(member-name)
+                    hold
+                      back <json::get_item({owned(member-target, st, facts)}, {member-name})>
+                  back <json::get_field({owned(member-target, st, facts)}, "{member-name}".to_string())>
       sift member-index
         case some
           link index
@@ -3988,7 +4070,11 @@ task emit-member
           back <({emit-expr(text-length/target, st, facts)}.chars().count() as i64)>
         case none
           save nothing, 0
-      fork test, and(is-digit-text(member-name), is-equal(kind-of-node(member-target), <array>))
+      # a literal slot, `one-unit/0`, is the list's item wherever its target is no other kind: as a hash's key
+      # (`save as-import/{one-unit/0}, true`) the target carries no type, and the slot was written as a tuple field
+      # (`one_unit.0`, E0609, unit-pool.tree's compile-units-parallel, term-self-host-001-2147). No form has a field
+      # whose name is digits
+      fork test, and(is-digit-text(member-name), is-slot-kind(kind-of-node(member-target)))
         hold
           fork test, not(copy-type(given))
             hold
@@ -4015,6 +4101,60 @@ task emit-member
       back member-path(node, st, facts)
     miss
       back <>
+
+# whether a kind is the boxed dynamic, `Rc<dyn Any>`
+task is-dynamic-kind
+  take kind, like text
+  like boolean
+  mark private
+
+  back or(is-equal(kind, <dynamic>), is-equal(kind, <unknown>))
+
+# whether a target of this kind can hold a literal slot (`xs/0`): a list, or a target whose kind is not written. A
+# dynamic is a JSON read, and a text, a hash or a record has no slot
+task is-slot-kind
+  take kind, like text
+  like boolean
+  mark private
+
+  fork test, or(or(is-dynamic-kind(kind), is-equal(kind, <string>)), is-equal(kind, <map>))
+    hold
+      back false
+  back or(or(is-equal(kind, <array>), is-equal(kind, <>)), is-equal(kind, <variable>))
+
+# a path through a dynamic value that went through a key on the way (`table/{capability}`, and `table/{capability}/kind`
+# after it): a JSON read all the way, since a key names no Rust field
+task keyed-dynamic
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case member
+      # links rename the case's fields in declaration order: target, name, index
+      link member-target
+      link member-name
+      link member-index
+      fork test, not(is-dynamic-kind(kind-of-node(member-target)))
+        hold
+          back false
+      fork test, is-some-expression(member-index)
+        hold
+          back true
+      back keyed-dynamic(member-target)
+    miss
+      back false
+
+task is-some-expression
+  take given, like maybe, like expression
+  like boolean
+  mark private
+
+  sift given
+    case some
+      back true
+    case none
+      back false
 
 task emit-await
   take node, like expression
@@ -4283,6 +4423,12 @@ task emit-closure
       walk let-names(closure-body)
         take name
         body-locals/set(name, true)
+      # and its parameters, as a task's are: a closure made inside it (a ticked job's `spawn`) captures one and clones it
+      # before its `move`. Left out, the inner closure took `asked` uncloned and its async block moved `asked.path` out
+      # of an `Fn` closure (E0507, a server handler ticking `<landed {asked/path}>`, term-self-host-001-2178)
+      walk closure-params
+        take param
+        body-locals/set(param/name, true)
       save st/local-names, body-locals
       save lines, make list
       walk shadows
@@ -5839,6 +5985,9 @@ task emit-block
   take facts, like rust-facts
   like text
 
+  # a local the block saves under a borrowed name is the block's own (`let` below drops the name from the set), so the
+  # set is the outer one again once the block ends, as the local's scope does
+  save outer-borrowed, st/borrowed-names
   save lines, make list
   save at, 0
   walk test
@@ -5914,6 +6063,7 @@ task emit-block
                 hold
                   push(lines, <{pad(depth)}{line}>)
               save at, add(at, 1)
+  save st/borrowed-names, outer-borrowed
   back join-texts(lines, <\n>)
 
 # ---- let ----
@@ -5954,7 +6104,7 @@ task host-check
       save raise, <return std::result::Result::Err(__raised)>
   save found, <let __found = if __host.is::\<String\>() \{ "a text" \} else if __host.is::\<i64\>() || __host.is::\<f64\>() \{ "a number" \} else if __host.is::\<bool\>() \{ "a boolean" \} else \{ "an object" \};>
   save link, <let __link: std::collections::HashMap\<String, String\> = [("thing".to_string(), "host value".to_string()), ("path".to_string(), "{name}".to_string()), ("reason".to_string(), format!("is \{\} where {wanted} belongs", __found))].into_iter().collect();>
-  save raised, <let __raised = TermException(Box::new(TermRaised \{ host: "@term/host".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new() \}));>
+  save raised, <let __raised = TermException(Box::new(TermRaised \{ host: "@term/host".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}));>
   # the value as the host gave it: boxed (`Rc<dyn Any>`) or, from a module Rust types, already concrete, so both are
   # read through `&dyn Any`
   save opened, <let __held = {value}; let __any: &dyn std::any::Any = &__held; let __host: &dyn std::any::Any = match __any.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__boxed) =\> &**__boxed, None =\> __any \};>
@@ -5974,6 +6124,15 @@ task emit-let
       link let-mutable
       link let-span
       link let-type
+      # a local saved under the name of a borrowed record (a field the arm binds by reference, a borrowed parameter) is
+      # a value of its own: read as the reference, it was handed bare to a task that borrows it (E0308 expected
+      # `&Maybe<Type>`, found `Maybe<Type>`, backend-loops.tree's redeclared-lets, term-self-host-001-2145). The block
+      # gives the outer set back when it ends
+      fork test, st/borrowed-names/has(let-name)
+        hold
+          save unborrowed, copy-flags(st/borrowed-names)
+          unborrowed/delete(let-name)
+          save st/borrowed-names, unborrowed
       # a bare `save x`, given its value by a later assignment: declared with its type and no value
       fork test, declared-later(node)
         hold
@@ -6159,7 +6318,12 @@ task emit-let
       fork test, is-equal(ann, <>)
         hold
           save annotation, empty-annotation(let-init, facts/context)
-      back <let {mut-of(let-name, st)}{vname(let-name)}{annotation} = {bare(owned(let-init, st, facts))};>
+      # a generic case saved here and again later: its free type argument is read off the later save (item 1871)
+      save infer, and(is-unequal(mut-of(let-name, st), <>), is-form(let-init, <record>))
+      save st/infer-free, infer
+      save init-text, bare(owned(let-init, st, facts))
+      save st/infer-free, false
+      back <let {mut-of(let-name, st)}{vname(let-name)}{annotation} = {init-text};>
     miss
       back <>
 
@@ -6234,11 +6398,13 @@ task emit-append
                       save bytes, bytes-of(text/target, st, facts)
                       save index, bare(emit-expr(get(call-args, 0), st, facts))
                       back <\{ let b = {bytes}; let i = {index}; if i \>= 0 && (i as usize) \< b.len() \{ {pushed}.push(b[i as usize] as char); \} \}>
-                  # one character read through a cursor is pushed as the char
+                  # one character read through a cursor is pushed as the char. Only a read of one character is:
+                  # a substring or slice through the same cursor may span any number, and pushing its first character
+                  # alone dropped the rest (item term-self-host-001-1847)
                   sift facts/cursor-of(value)
                     case some
                       link cursor
-                      fork test, is-unequal(text/op, <charCodeAt>)
+                      fork test, or(is-equal(text/op, <charAt>), is-equal(text/op, <at>))
                         hold
                           save s, str-of(text/target, st, facts)
                           save index, bare(emit-expr(get(call-args, 0), st, facts))
@@ -6433,7 +6599,11 @@ task emit-assign
       sift cell-assign-target(assign-target, st)
         case some
           link cell-target
-          back <\{ let __cell_value = {bare(emit-expr(assign-value, st, facts))}; {cell-target} {op} __cell_value; \}>
+          save cell-value, bare(emit-expr(assign-value, st, facts))
+          fork test, is-equal(op, <=>)
+            hold
+              save cell-value, bare(box-unknown(expression-type(assign-target), assign-value, cell-value, facts))
+          back <\{ let __cell_value = {cell-value}; {cell-target} {op} __cell_value; \}>
         case none
           save nothing, 0
       # `i = i + 1` is `i += 1` where the arithmetic is written plain: a step the range fact proved, or a float
@@ -6464,7 +6634,15 @@ task emit-assign
       fork test, is-equal(op, <=>)
         hold
           save target, emit-expr(assign-target, st, facts)
-          save value, bare(owned(assign-value, st, facts))
+          # a local or a field that holds an `unknown` or `dynamic`, saved again with a typed value, takes it boxed, as
+          # a construction's field and a shared field do: bare, rustc refused it (E0308 expected `Rc<dyn Any>`, found
+          # `String`, worker-casting.tree's `save app-dir, project-root`, term-self-host-001-1431)
+          # a generic case saved again is read off the local's other saves too: `save summary, make none` after a
+          # `make(some, x)` was `Maybe::<()>::None` into a `Maybe<Rc<dyn Any>>` (knit/run-report.tree, item 1871)
+          save st/infer-free, is-form(assign-value, <record>)
+          save assigned-text, owned(assign-value, st, facts)
+          save st/infer-free, false
+          save value, bare(box-unknown(expression-type(assign-target), assign-value, assigned-text, facts))
           # a list reassigned from a value that borrows it: the value computes first, in its own statement
           fork test, and(is-variable(assign-target), borrows-name(value, target))
             hold
@@ -6686,10 +6864,23 @@ task told
 # boxed as the `link` and the struct itself as the `base` (decision 085 section 3, the one spelling of the box)
 task carrier-of-raised
   take rendered, like text
+  take kind, like text
   like text
   mark private
 
-  back <\{ let raised = {rendered}; TermException(Box::new(TermRaised \{ host: raised.host.clone(), form: raised.form.clone(), note: raised.note.clone(), code: raised.code.clone(), time: raised.time, link: std::rc::Rc::new(raised.link.clone()), base: std::rc::Rc::new(raised), flow: Vec::new() \})) \}>
+  back <\{ let raised = {rendered}; TermException(Box::new(TermRaised \{ host: raised.host.clone(), form: raised.form.clone(), note: raised.note.clone(), code: raised.code.clone(), time: raised.time, link: std::rc::Rc::new(raised.link.clone()), base: std::rc::Rc::new(raised), flow: Vec::new(), kind: {json-text(kind)} \})) \}>
+
+# the raised form's identity, `''` for a raise that names no declared form (item term-self-host-001-1942)
+task rust-raise-identity
+  take node, like statement
+  like text
+  mark private
+
+  sift node
+    case throw
+      back identity
+    miss
+      back <>
 
 task emit-throw
   take node, like statement
@@ -6726,7 +6917,7 @@ task emit-throw
               save nothing, 0
           fork test, exception
             hold
-              save carrier, told(carrier-of-raised(emit-expr(throw-value, st, facts)), facts)
+              save carrier, told(carrier-of-raised(emit-expr(throw-value, st, facts), rust-raise-identity(node)), facts)
             miss
               save carrier, <({emit-expr(throw-value, st, facts)}).clone()>
       # the raise's own Term frame first (term/hive decision 001); a raised carrier keeps the flow it has
@@ -6967,6 +7158,18 @@ task emit-for-each
           fork test, and(is-unequal(walked-name, <>), is-equal(lent-as, <write>))
             hold
               save untouched, not(has-text(names-of-body(for-each-body), walked-name))
+          # A RAISE'S FRAMES (`raised/flow`) are the carrier's own `Vec<&'static str>`, never a shared list: walked by
+          # iterator, each frame made a `String`. Through the shared cell it failed rustc (E0599 no method `borrow` on
+          # `&Vec<&str>`, printer.tree fail-raised-run and the lowered console's run, term-self-host-001-1873)
+          fork test, is-caught-flow(for-each-iterable)
+            hold
+              save frames, member-path(for-each-iterable, st, facts)
+              save each, <__item in {frames}.iter()>
+              fork test, has-index
+                hold
+                  save each, <(__at, __item) in {frames}.iter().enumerate()>
+              save walked, emit-block(for-each-body, add(depth, 1), st, facts)
+              back <{named}for {each} \{\n{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = __item.to_string(); {index}\n{budget}{walked}\n{pad(depth)}\}>
           save path, owned-path(for-each-iterable, facts)
           fork test, or(and(or(is-equal(lent-as, <read>), untouched), is-unequal(walked-name, <>)), path)
             hold
@@ -7199,6 +7402,34 @@ task find-exception-arm
         back arm
   back get(arms, 0)
 
+# the `form` a raise of the arm's form carries: the written name (check/extend `written-form`), where the program may
+# have split it by file (`refusal__in0_1`, check/scope). The record is still downcast by the split name
+task rust-raised-form
+  take label, like text
+  like text
+  mark private
+
+  save at, index-of(label, <__in>, 0)
+  fork test, is-below(at, 0)
+    hold
+      back label
+  back substring(label, 0, at)
+
+# WHICH FORM (rulings 1950 and 1956, item term-self-host-001-1942): an arm naming a declared form matches a raise of
+# that form alone, told by the identity both carry, so two forms of one written name never catch each other's raises.
+# A raise with no identity (a text raised as `failure`, a host's or a prelude's raise) is told by `form` alone, and so
+# is an arm whose name no declared form has
+task rust-identity-guard
+  take carrier, like text
+  take identity, like text
+  like text
+  mark private
+
+  fork test, is-equal(identity, <>)
+    hold
+      back <>
+  back < if ({carrier}.kind.is_empty() || {carrier}.kind == {json-text(identity)})>
+
 # a fork case over a caught `TermException`: matched on `form`, the record recovered from `base` by its form
 task emit-exception-arms
   take subject, like expression
@@ -7241,7 +7472,7 @@ task emit-exception-arms
       hold
         note-clone(named-type(branch/label), st, facts)
     push(lines, body-text)
-    push(arms, <{pad(add(depth, 1))}{json-text(branch/label)} =\> \{\n{join-texts(lines, <\n>)}\n{pad(add(depth, 1))}\}>)
+    push(arms, <{pad(add(depth, 1))}{json-text(rust-raised-form(branch/label))}{rust-identity-guard(carrier, arm/identity)} =\> \{\n{join-texts(lines, <\n>)}\n{pad(add(depth, 1))}\}>)
   save rest, <>
   sift otherwise
     case some
@@ -7704,6 +7935,26 @@ task emit-case-arm
             take one
             owned-copy/set(one, false)
           save st/owned-names, owned-copy
+  # AN ARM FIELD NAMED LIKE AN OUTER LIST is a new local, the field's own shared list: the outer name's lending and
+  # owning end in the arm. Kept, `walk generics` over a statement's `generics` field, inside an arm over the lent
+  # parameter `generics`, was written `generics.iter()` on the `Rc<RefCell<Vec>>` (E0599, node-rewrite's
+  # specialized-call, term-self-host-001-2149)
+  save shadowed, make list
+  walk locals
+    take local
+    fork test, and(not(facts/field-lists/has(<{label}/{local/field}>)), or(st/lent-names/has(local/local), st/owned-names/has(local/local)))
+      hold
+        push(shadowed, local/local)
+  fork test, is-above(shadowed/length, 0)
+    hold
+      save unlent, copy-texts(st/lent-names)
+      save unowned, copy-booleans(st/owned-names)
+      walk shadowed
+        take one
+        unlent/delete(one)
+        unowned/delete(one)
+      save st/lent-names, unlent
+      save st/owned-names, unowned
   # the fields the arm binds are its locals, so a closure in the arm that reads one clones it before its `move`: an
   # async closure moved `tree` into its future out of an `Fn` (supervisor.tree child-work, term-compiler-0029)
   save outer-local-names, st/local-names
@@ -7927,11 +8178,14 @@ task emit-match
       fork test, and(and(not(moved), not(borrowed-subject)), not(referenced))
         hold
           note-clone(expression-type(match-subject), st, facts)
+      # the subject's type is read through an await (walked-type): a sift straight over an async task's `maybe`
+      # answer read no type, so its `none` arm took the case of whichever form last named one (`Primitive::None` where
+      # `Maybe<BuiltRun>` is matched, E0308, boot-running's rebuild, term-self-host-001-2150)
       save scene
         make arm-scene
           bind node, node
           bind subject-var, subject-var
-          bind subject-type, expression-type(match-subject)
+          bind subject-type, walked-type(match-subject)
           bind borrowed-subject, borrowed-subject
           bind referenced, referenced
           bind depth, depth
@@ -8939,8 +9193,45 @@ task emit-statement
     miss
       back <>
 
-# a module-level binding: a scalar a `const`, a slot an empty `thread_local` cell, a Sync record or `host` tree a
-# `LazyLock` static, anything else a `thread_local`
+# the Rust element type of a literal in a `const` slice
+task literal-item-spelling
+  take item, like expression
+  like text
+  mark private
+
+  sift item
+    case string
+      back <&str>
+    case integer
+      back <i64>
+    case float
+      back <f64>
+    case boolean
+      back <bool>
+    miss
+      back <i64>
+
+# each literal of a `const` slice as Rust writes it: a text a plain string literal, never an owned `String`
+task literal-items
+  take items, like list, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like list, like text
+  mark private
+
+  save out, make list
+  walk items
+    take item
+    sift item
+      case string
+        link string-value
+        push(out, rust-string(string-value))
+      miss
+        push(out, emit-expr(item, st, facts))
+  back out
+
+# a module-level binding: a scalar or a list of literals nothing names a `const`, a slot an empty `thread_local` cell, a
+# Sync record or `host` tree a `LazyLock` static, anything else a `thread_local`
 task module-let
   take node, like statement
   take st, like rust-state
@@ -8962,6 +9253,10 @@ task module-let
             case string
               link string-value
               back <const {name}: &str = {rust-string(string-value)};>
+            # a list of literals nothing names (compile/rust-tables.tree `literal-list`): a slice in read-only data
+            case array
+              link array-items
+              back <const {name}: &[{literal-item-spelling(get(array-items, 0))}] = &[{join-texts(literal-items(array-items, st, facts), <, >)}];>
             miss
               save spelled, spell(given, facts)
               back <const {name}: {spelled} = {emit-expr(let-init, st, facts)};>
@@ -8980,6 +9275,28 @@ task module-let
       fork test, facts/module-statics/has(let-name)
         hold
           back <static {name}: std::sync::LazyLock\<{spelled}\> = std::sync::LazyLock::new(|| {emit-expr(let-init, st, facts)});>
+      # a list of literals that is named somewhere: its items a `const` slice in read-only data, and the thread's list,
+      # which its tasks may write, copied from it on the first read (07-the-binary.md L2 and L3)
+      fork test, literal-list(let-init)
+        hold
+          sift let-init
+            case array
+              link array-items
+              save first, get(array-items, 0)
+              save copied, <.to_vec()>
+              save owned, literal-item-spelling(first)
+              sift first
+                case string
+                  save copied, <.iter().map(|s| s.to_string()).collect()>
+                  save owned, <String>
+                miss
+                  save nothing, 0
+              # only where the list is spelled as its literals are (a list typed `like u8` keeps its `vec!`)
+              fork test, is-equal(spelled, <std::rc::Rc\<std::cell::RefCell\<Vec\<{owned}\>\>\>>)
+                hold
+                  back <const {name}_ITEMS: &[{literal-item-spelling(first)}] = &[{join-texts(literal-items(array-items, st, facts), <, >)}];\nthread_local! \{ static {name}: {spelled} = std::rc::Rc::new(std::cell::RefCell::new({name}_ITEMS{copied})); \}>
+            miss
+              save nothing, 0
       back <thread_local! \{ static {name}: {spelled} = {emit-expr(let-init, st, facts)}; \}>
     miss
       back <>

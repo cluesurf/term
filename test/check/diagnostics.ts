@@ -7,7 +7,10 @@ import { compile } from '@term/make/code/compile/compile'
 import { renderKink } from '@term/make/code/parser/diagnostic'
 import { describeOwed } from '@term/make/code/check/holds'
 import type { Owed } from '@term/make/code/check/holds'
-import { readable } from '@term/call/code/test-preprocess'
+import {
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { projectResolver } from '@term/call/code/make'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -205,7 +208,7 @@ test greets
       call greet(36)
       text <hi>
 `
-  const unit = readable(source)
+  const unit = readable(source, noSnapshots())
   // with the resolver `term test` compiles it with: a `want` that compares two values loads the exception it raises
   const out = compile(
     { file: '/gate/test/greet.tree', text: unit.text },

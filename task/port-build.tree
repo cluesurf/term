@@ -933,6 +933,242 @@ task verify-ports
     hook hold
       call set-exit-failed
 
+# why one unit of a schema 3 manifest is not current, or nothing: its file the one written, its module's `.tree` the one
+# read, and each unit it loads recorded with the interface it was built against. Each unit is asked once a run (`own`)
+task unit-problem
+  take term, like text
+  take units, like dynamic
+  take own, like dynamic
+  take slug, like text
+  like dynamic
+  fork test
+    hook test
+      call own/has, read slug
+    hook hold
+      send back
+        call own/get, read slug
+  save problem
+    call build-nothing
+  save row
+    call member
+      read units
+      read slug
+  fork test
+    hook test
+      call is-nothing, read row
+    hook hold
+      save problem, text <no build has recorded host/unit/{slug}.ts>
+    hook miss
+      fork test
+        hook test
+          call is-unequal
+            call hash-of
+              call node-path/join
+                call unit-dir, read term
+                text <{slug}.ts>
+            read row/out
+        hook hold
+          save problem, text <host/unit/{slug}.ts is not the one the last build wrote>
+        hook miss
+          walk list
+            call member-pairs, read row/sources
+            hook next
+              take site, name source
+              save path
+                call node-path/join
+                  read term
+                  read source/0
+              fork test
+                hook test
+                  call or
+                    call is-unequal
+                      call hash-of, read path
+                      read source/1
+                    call is-nothing
+                      call source-of, read path
+                hook hold
+                  save problem, text <{source/0} changed after host/unit/{slug}.ts was built>
+                  halt
+          fork test
+            hook test
+              call is-nothing, read problem
+            hook hold
+              walk list
+                call member-pairs, read row/imports
+                hook next
+                  take site, name dep
+                  save theirs
+                    call member
+                      read units
+                      read dep/0
+                  fork test
+                    hook test
+                      call is-nothing, read theirs
+                    hook hold
+                      save problem, text <host/unit/{slug}.ts imports host/unit/{dep/0}.ts, which no build has recorded>
+                      halt
+                  fork test
+                    hook test
+                      call is-unequal
+                        read theirs/interface
+                        read dep/1
+                    hook hold
+                      save problem, text <host/unit/{slug}.ts was built against another interface of host/unit/{dep/0}.ts>
+                      halt
+  call own/set
+    read slug
+    read problem
+  send back, read problem
+
+# the first unit of an entry's closure that is not current, breadth first from the entry's own, or nothing
+task closure-problem
+  take term, like text
+  take units, like dynamic
+  take own, like dynamic
+  take slug, like text
+  like dynamic
+  save reached
+    call new-set
+  call reached/add, read slug
+  save queue
+    make list
+  call queue/push, read slug
+  save at, code 0
+  walk list
+    call endless-rounds
+    hook next
+      take site, name round
+      fork test
+        hook test
+          call is-minimum
+            read at
+            read queue/length
+        hook hold
+          halt
+      save one
+        call member
+          read queue
+          read at
+      save problem
+        call unit-problem
+          read term
+          read units
+          read own
+          read one
+      fork test
+        hook test
+          call is-something, read problem
+        hook hold
+          send back, read problem
+      walk list
+        call member-pairs
+          call member
+            call member
+              read units
+              read one
+            text <imports>
+        hook next
+          take site, name dep
+          fork test
+            hook test
+              call not
+                call reached/has, read dep/0
+            hook hold
+              call reached/add, read dep/0
+              call queue/push, read dep/0
+      save at
+        call add
+          read at
+          code 1
+  send back
+    call build-nothing
+
+# `--verify` of a schema 3 manifest, compiler-free and sound (spec-1339 section 6): an entry is current when its shim and
+# run entry are the ones the last build wrote from its source as it is now, and every unit its closure reaches is
+# current. A unit whose own source changed makes every entry reaching it stale, since whether its interface moved is the
+# compiler's to say
+task verify-units
+  take term, like text
+  take plan, like list, like plan-deck
+  take manifest, like dynamic
+  like void
+  save good, code 0
+  save bad, code 0
+  save units
+    call member
+      read manifest
+      text <units>
+  save shims
+    call member
+      read manifest
+      text <shims>
+  save own
+    call new-map
+  walk list
+    read plan
+    hook next
+      take site, name one
+      walk list
+        read one/files
+        hook next
+          take site, name planned-file
+          save name
+            call node-path/relative
+              read term
+              read planned-file/file
+          save shim-path
+            call port-path
+              read one/root
+              read planned-file/file
+          save row
+            call member
+              read shims
+              call node-path/relative
+                read term
+                read shim-path
+          save problem
+            call verify-problem
+              read row
+              call hash-of, read shim-path
+              read planned-file/text
+              call run-path-of, read shim-path
+          fork test
+            hook test
+              call is-nothing, read problem
+            hook hold
+              save problem
+                call closure-problem
+                  read term
+                  read units
+                  read own
+                  read row/unit
+          fork test
+            hook test
+              call is-nothing, read problem
+            hook hold
+              save good
+                call add
+                  read good
+                  code 1
+            hook miss
+              save bad
+                call add
+                  read bad
+                  code 1
+              call log, text <  STALE {name}  ({problem})>
+  call log, text <term port-build --verify: {good} current, {bad} stale>
+  fork test
+    hook test
+      call or
+        call is-above
+          read bad
+          code 0
+        call is-equal
+          read good
+          code 0
+    hook hold
+      call set-exit-failed
+
 # ---- host modules, loaded only when the run reaches them ----
 
 bind import-module
@@ -1180,8 +1416,18 @@ task fingerprint
     call node-path/basename, read program
   save program-sha
     call trimmed-program, read program-name
-  call lines/push, text <program {program-sha}>  # the launch-only variables are left out: each says how this process was started, never what a compile writes. So
-  # is the launch-only part of one, NODE_OPTIONS's heap sizes (build-value, item term-self-host-001-1017)
+  call lines/push, text <program {program-sha}>
+  # THE UNITS say every path relative to this tree, so a clone of the same content has the same print (THE FAST PATH
+  # after a carry, item 1327, and port-build-units' private tree): an environment value names the tree as `<root>`, a
+  # file is said by its path in the tree, and the lockfile, which can sit above the tree, is left out
+  save units-print
+    call and
+      call flag, text <--units>
+      call not
+        call flag, text <--verify>
+  # the launch-only variables are left out: each says how this process was started, never what a compile writes. So
+  # is the launch-only part of one, NODE_OPTIONS's heap sizes (build-value, item term-self-host-001-1017), and so are
+  # the variables no compile reads (unread-by-a-compile) and the gate's read tracker in NODE_OPTIONS (printed-value)
   walk list
     call environment-names
     hook next
@@ -1190,8 +1436,11 @@ task fingerprint
         hook test
           call and
             call is-build-variable, read name
-            call not
-              call is-launch-only, read name
+            call and
+              call not
+                call is-launch-only, read name
+              call not
+                call unread-by-a-compile, read name
         hook hold
           save raw
             call environment-value, read name
@@ -1202,10 +1451,18 @@ task fingerprint
                 bind value, read raw
             hook hold
               save value
-                call build-value
-                  bind name, read name
-                  bind value, read raw
-              call lines/push, text <env {name}={value}>
+                call printed-value
+                  read name
+                  call build-value
+                    bind name, read name
+                    bind value, read raw
+                  read units-print
+                  read term
+              fork test
+                hook test
+                  call is-something, read value
+                hook hold
+                  call lines/push, text <env {name}={value}>
   save files
     make list
   call files/push
@@ -1217,7 +1474,9 @@ task fingerprint
     call nearest-lock, read term
   fork test
     hook test
-      call is-something, read lock
+      call and
+        call is-something, read lock
+        call not, read units-print
     hook hold
       call files/push, read lock
   walk list
@@ -1234,9 +1493,42 @@ task fingerprint
       save file-sha
         call sha
           call fs/read-file-sync, read file
-      call lines/push, text <file {file} {file-sha}>
+      save shown, read file
+      fork test
+        hook test
+          read units-print
+        hook hold
+          save shown
+            call slashed
+              call node-path/relative
+                read term
+                read file
+      call lines/push, text <file {shown} {file-sha}>
   send back
     call digest-lines, read lines
+
+# The TERM_ variables that no compile port-build runs reads, so a value of one cannot change a byte it writes. Each in
+# the print made the same tree a cold units namespace from another caller (items term-self-host-001-1368 and 1570):
+# TERM_NATIVE_CACHE (native toolchains, read at run time only), TERM_GATE_TRACK (the gate's read tracker folder),
+# TERM_WINDOW_AWAY (a test app's window), TERM_SYSTEM_TEMP (a suite's real temporary folder), TERM_MEMO (the suites'
+# per-item memo), TERM_HELD (the machine-wide holds a suite runs under)
+bind unread-by-a-compile
+  take name, like text
+  like boolean
+  case node
+    text <<["TERM_NATIVE_CACHE", "TERM_GATE_TRACK", "TERM_WINDOW_AWAY", "TERM_SYSTEM_TEMP", "TERM_MEMO", "TERM_HELD"].includes($name)>>
+
+# a build variable's value as the print says it, or nothing: NODE_OPTIONS without the gate's read tracker
+# (task/term/gate/track.cjs, known by its path's tail, item 1570), which records what a process reads and never changes
+# what a call returns; under THE UNITS every path inside the tree said as `<root>`
+bind printed-value
+  take name, like text
+  take kept, like dynamic
+  take units, like boolean
+  take term, like text
+  like dynamic
+  case node
+    text <<(() => { const kept = $kept; if (kept === undefined) { return undefined } let value = kept; if ($name === "NODE_OPTIONS") { const sep = process.getBuiltinModule("node:path").sep; const tracker = (word) => word !== undefined && word.split(sep).join("/").endsWith("/task/term/gate/track.cjs"); const words = kept.split(" "); const left = words.filter((word, at) => !(word === "--require" && tracker(words[at + 1])) && !(tracker(word) && words[at - 1] === "--require")); if (left.length === 0) { return undefined } value = left.join(" ") } return $units ? value.split($term).join("<root>") : value })()>>
 
 bind trimmed-program
   take name, like text
@@ -1297,15 +1589,16 @@ task job-count
 
 # THE PRINTER'S RUN (decision term-cli-in-term-0240). A port is emitted whole, with its own copy of every module it
 # loads, so the run a port prints through is ITS copy of work/output/printer.tree. So every port whose closure holds
-# the printer exports the printer's open-run, close-run, set-output and is-run-open: a module whose import closure
-# holds the printer compiles with the keeper's text after its own, tasks of the module (roots) that call the four.
+# the printer exports the printer's open-run, close-run and is-run-open: a module whose import closure holds the
+# printer compiles with the keeper's text after its own, tasks of the module (roots) that call the three. The flags
+# reach the printer typed, from the dispatcher (item term-self-host-001-1752), so no port exports a reader of yargs' argv.
 # Its names are aliased, so no name the module defines or imports is shadowed. The source on disk is never changed
 task printer-file
   like text
   send back, text <deck/call/code/work/output/printer.tree>
 
-# the printer's node-only face (decision 167 point 5, item term-self-host-001-1434): open-run, close-run and
-# set-output read the caller's objects there, and printer.tree's own are typed, so the keeper drives the face. The
+# the printer's node-only face (decision 167 point 5, item term-self-host-001-1434): open-run and close-run read the
+# caller's objects there, and printer.tree's own are typed, so the keeper drives the face. The
 # face loads the printer, so it shares the port's one run. Neither file's own port takes the keeper
 task printer-input-file
   like text
@@ -1326,19 +1619,13 @@ task printer-keeper
   call lines/push, text <load @term/call/work/output/printer-input>
   call lines/push, text <  find open-run, name port-printer-open-run>
   call lines/push, text <  find close-run, name port-printer-close-run>
-  call lines/push, text <  find set-output, name port-printer-set-output>
   call lines/push, text <>
   call lines/push, text <load @term/call/work/output/printer>
   call lines/push, text <  find is-run-open, name port-printer-run-open>
   call lines/push, text <>
   call lines/push, text <task port-printer-run>
   call lines/push, text <  take input, like dynamic>
-  call lines/push, text <  take flags, like dynamic>
-  call lines/push, text <  take tool-version, like text>
   call lines/push, text <  like void>
-  call lines/push, text <  call port-printer-set-output>
-  call lines/push, text <    read flags>
-  call lines/push, text <    read tool-version>
   call lines/push, text <  call port-printer-open-run>
   call lines/push, text <    read input>
   call lines/push, text <  call port-printer-close-run>
@@ -1449,10 +1736,15 @@ bind prelude-joined
 # a shim is keyed by the FILE it opens (device and inode), and a second path to a file already given reads as empty,
 # since on a case-insensitive disk `runtime/JSON.ts` opens `runtime/json.ts`. Read through the TRACED `fs`: what the
 # prelude reads is an input of the output like any file the compile read
+#
+# `used-in` (THE UNITS): the program is the docks of a whole closure, and a shim goes in only where the unit's own
+# emitted code docks it, which it says by its `declare const <name>: any` lines (compile/native.ts nativePrelude).
+# Nothing for a whole port
 task port-content
   take native-prelude, like dynamic
   take program, like dynamic
   take typescript, like text
+  take used-in, like dynamic
   like text
   save given
     call new-set
@@ -1460,6 +1752,7 @@ task port-content
     call native-prelude-of
       read native-prelude
       read program
+      read used-in
       task
         take path, like text
         like dynamic
@@ -1498,10 +1791,11 @@ task port-content
 bind native-prelude-of
   take run, like dynamic
   take program, like dynamic
+  take used, like dynamic
   take reader, like dynamic
   like dynamic
   case node
-    text <<$run($program, "node", $reader)>>
+    text <<$run($program, "node", $reader, $used)>>
 
 # ---- the run entry ----
 
@@ -1618,6 +1912,46 @@ bind module-base
   case node
     text <<$name.split("/").pop().replace(/\.tree$/, "")>>
 
+# where a whole port's run entry takes the guard helper `__termCaught` from: the port itself when it exports it, empty
+# otherwise
+task port-caught
+  take name, like text
+  take content, like text
+  like text
+  fork test
+    hook test
+      call exports-function
+        read content
+        text <__termCaught>
+    hook hold
+      send back, text <./{module-base(name)}>
+  send back, text <>
+
+# where a shim's run entry takes the guard helper from: the unit the shim re-exports `failConsole` from, the console's
+# own unit, whose exception prelude holds it (THE UNITS). Empty when no line of the shim does
+bind shim-caught
+  take shim, like text
+  like text
+  case node
+    text <<(() => { for (const match of $shim.matchAll(/^export \{ ([^}]*) \} from '([^']*)'/gm)) { const names = match[1].split(",").map((part) => part.trim().split(/\s+as\s+/).pop()); if (names.includes("failConsole")) return match[2] } return "" })()>>
+
+# the value names an entry shim re-exports (`export { a, b as c } from '...'`), its type lines left out (THE UNITS)
+bind shim-values
+  take shim, like text
+  like dynamic
+  case node
+    text <<(() => { const names = new Set(); for (const match of $shim.matchAll(/^export \{ ([^}]*) \} from /gm)) { for (const part of match[1].split(",")) { const name = part.trim().split(/\s+as\s+/).pop(); if (name) names.add(name) } } return names })()>>
+
+# whether the port exports a task by its camel name: a whole port's text by its `export function` lines, an entry
+# shim's by the names it re-exports (`values`, nothing for a whole port)
+bind exports-name
+  take content, like text
+  take values, like dynamic
+  take camel, like text
+  like boolean
+  case node
+    text <<($values !== undefined ? $values.has($camel) : new RegExp(`^export (async )?function ${$camel}\\(`, "m").test($content))>>
+
 form run-entry
   link text, like dynamic
   link missing, like list, like text
@@ -1627,12 +1961,19 @@ form run-entry
 # command's task as the port's export, and the start of the run handed to the console's own `start-console`,
 # `fail-console` and `refuse-console`, with the parsing of a command's flags and the call of its task in the Term
 # dispatcher's `run-command-line` (work/hook/running.tree). Nothing when the module declares no hook; a task some
-# route names that the port does not export is a missing name
+# route names that the port does not export is a missing name. `caught` names the module that exports the console's
+# `__termCaught` (the exception prelude's guard helper), empty when none does: the entry's catch is the guard the
+# emitter writes (term/compiler decision 021 point 10a, lead ruling on 1812), so the thrown value goes through
+# `__termCaught` first and dispatch.tree `fail-line` takes a caught exception, never an unknown. A stop is answered
+# like any throw, as before: the entry is the top of the run, past every guard. `values` (THE UNITS) are the names an
+# entry shim re-exports, which say what it exports in place of `content`'s `export function` lines
 task run-entry-of
   take compiler, like dynamic
   take name, like text
   take content, like text
   take program, like dynamic
+  take caught, like text
+  take values, like dynamic
   like dynamic
   save routes
     call command-routes, read program
@@ -1689,11 +2030,19 @@ task run-entry-of
       fork test
         hook test
           call not
-            call exports-function
+            call exports-name
               read content
+              read values
               read pair/1
         hook hold
           call missing/push, read pair/0
+  fork test
+    hook test
+      call is-equal
+        read caught
+        text <>
+    hook hold
+      call missing/push, text <__termCaught>
   fork test
     hook test
       call is-above
@@ -1710,6 +2059,7 @@ task run-entry-of
   call lines/push, text <// THE RUN ENTRY of the Term console {name}, written by task/port-build.ts beside its port (term-cli-in-term-0012).>
   call lines/push, text <// Generated: edit the console or port-build, never this file.>
   call lines/push, text <import * as line from './{module-base(name)}'>
+  call lines/push, text <import \{ __termCaught \} from '{caught}'>
   call lines/push, text <<import { runCommandLine } from '@term/call/code/work/hook/running'>>
   call lines/push, text <>
   call lines/push, text <const routes = {routes-text(routes)}>
@@ -1736,7 +2086,7 @@ task run-entry-of
   call lines/push, text <      process.exit(code)>
   call lines/push, text <<    }>>
   call lines/push, text <<  } catch (error) {>>
-  call lines/push, text <    process.exit(line.failConsole(error))>
+  call lines/push, text <    process.exit(line.failConsole(__termCaught(error)))>
   call lines/push, text <<  }>>
   call lines/push, text <<}>>
   call lines/push, text <>
@@ -2180,6 +2530,7 @@ task compile-turn
         read compiler/native-prelude
         read result/program
         read result/typescript
+        call build-nothing
   # only the CLI's own consoles get a run entry: a hook module elsewhere (deck/test/code/fixture/hunt-cli.tree, a test
   # fixture whose hooks name tasks it never defines) is a library like any other port
   save entry-run
@@ -2196,6 +2547,10 @@ task compile-turn
           read name
           read content
           read result/program
+          call port-caught
+            read name
+            read content
+          call build-nothing
   # the module's key ends with its prelude's reads
   save keys
     call end-module
@@ -2712,18 +3067,31 @@ task main
     call term-root
   save verify
     call flag, text <--verify>
+  # THE UNITS: stage0 is loaded only once the run knows it compiles (units-main), and its pin names it
+  save units
+    call and
+      call flag, text <--units>
+      call not, read verify
   save compiler
     call build-nothing
   save stage0-id, text <>
   # STAGE0: `--verify` compiles nothing and loads nothing
   fork test
     hook test
-      call not, read verify
+      call and
+        call not, read verify
+        call not, read units
     hook hold
       save loaded
         call load-stage0, read term
       save compiler, read loaded/compiler
       save stage0-id, read loaded/id
+  fork test
+    hook test
+      read units
+    hook hold
+      save stage0-id
+        call pin-id, read term
   save jobs
     call job-count
   # port-build's own bookkeeping is no part of any module's trace
@@ -2785,10 +3153,44 @@ task main
       read verify
     hook hold
       call set-recording, false
+      # `--manifest <path>`: read that manifest, a test's altered copy
+      save given
+        call flag-value, text <--manifest>
+      fork test
+        hook test
+          call is-something, read given
+        hook hold
+          save manifest-path
+            call node-path/resolve, read given
+      # a schema 3 manifest is verified through its units, whatever flags this run has
+      save units-manifest
+        call read-units-manifest, read manifest-path
+      fork test
+        hook test
+          call is-something, read units-manifest
+        hook hold
+          call verify-units
+            read term
+            read planned/decks
+            read units-manifest
+          send back
       call verify-ports
         read term
         read planned/decks
         call read-manifest, read manifest-path
+      send back
+  fork test
+    hook test
+      read units
+    hook hold
+      call units-main
+        read term
+        read planned
+        read print
+        read stage0-id
+        read only
+        read lock
+        read jobs
       send back
   call build
     make build-run
@@ -3765,6 +4167,7 @@ task stage-turn
         read compiler/native-prelude
         read result/program
         read result/typescript
+        call build-nothing
   save run-text
     call build-nothing
   fork test
@@ -3779,6 +4182,10 @@ task stage-turn
           read name
           read content
           read result/program
+          call port-caught
+            read name
+            read content
+          call build-nothing
       fork test
         hook test
           call is-something, read entry-run
@@ -4057,6 +4464,3204 @@ task stage-two
     hook hold
       call set-exit-failed
 
+# ---- THE UNITS ----
+#
+# `--units` (spec-1339-separate-ports.md sections 1, 2 and 5, item term-self-host-001-1342, decision 162). Every port
+# is an ENTRY of `term make`'s separate build: stage0's compile-separate compiles it unit by unit, a unit being a strongly
+# connected component of the module graph, against a store of unit answers keyed by content. Each module of every
+# closure is emitted ONCE, to `host/unit/<slug>.ts` (the slug its deck name plus its path in the deck, make-plan's
+# unit-slug-of), importing its siblings by `./<slug>`, with the native prelude ITS OWN emitted code docks. The port's
+# path, `deck/<d>/host/port/<path>.ts`, becomes an ENTRY SHIM re-exporting every public task, constant and type the old
+# whole port exported, each from the unit that defines it (make-plan's entry-shim-text), so every importer keeps its
+# path and its names. The `-run.ts` run entries and the printer keeper stay: a console's run entry imports its shim,
+# and an entry whose closure holds the printer compiles with printer-keeper's text after its own.
+#   A port module's unit is written by its own entry's compile (its keeper text is its own), a module no port names
+# (the stdlib, deck/host, mill) by every compile that reaches it, and a module two compiles emit otherwise is a
+# DISAGREE line and exit 1.
+#   THE STORE IS PORT-BUILD'S OWN: `.base/@term/code/port-unit/<namespace>/`, the namespace a hash of stage0's id and
+# this program's fingerprint, and only the current namespace is kept.
+#   THE MANIFEST is schema 3 (item term-self-host-001-1343, spec-1339 section 6): the run's stage0 id, its fingerprint,
+# one table of every observation the run's compiles made, a row per unit (its source, its interface, the interfaces it
+# imported, its file) and a row per shim.
+#
+# Ported from task/port-build.ts (items term-self-host-001-1824, 1825 and 1826, steps S1 to S3 of 1426): the cold run,
+# THE FAST PATH, `--reprint`, the removal of unit files and port files no entry of a whole run wrote, `--verify` of a
+# schema 3 manifest, `--check`, `--stage-check` and the units fan-out over THE JOBS
+
+task project-home
+  take term, like text
+  take part, like text
+  like text
+  send back
+    call node-path/join
+      read term
+      text <.base>
+      text <@term>
+      text <code>
+      read part
+
+task unit-dir
+  take term, like text
+  like text
+  send back
+    call node-path/join
+      read term
+      text <host>
+      text <unit>
+
+bind pin-id-of
+  take pin, like dynamic
+  like text
+  case node
+    text <<String($pin?.id ?? "")>>
+
+# stage0's id as task/stage0.json pins it, empty when there is no pin
+task pin-id
+  take term, like text
+  like text
+  save fs
+    call quiet
+  save pin-file
+    call node-path/join
+      read term
+      text <task>
+      text <stage0.json>
+  fork test
+    hook test
+      call not
+        call fs/exists-sync, read pin-file
+    hook hold
+      send back, text <>
+  send back
+    call pin-id-of
+      call parse-json
+        call fs/read-file-sync
+          read pin-file
+          text <utf8>
+
+bind units-manifest-shaped
+  take manifest, like dynamic
+  like boolean
+  case node
+    text <<($manifest?.schema === 3 && Array.isArray($manifest.table) && typeof $manifest.units === "object" && typeof $manifest.shims === "object")>>
+
+# the last schema 3 manifest, or nothing when it is absent, unreadable or of another schema
+task read-units-manifest
+  take path, like text
+  like dynamic
+  save fs
+    call quiet
+  save manifest
+    call build-nothing
+  fork
+    mark unsafe
+    save manifest
+      call parse-json
+        call fs/read-file-sync
+          read path
+          text <utf8>
+  halt take
+    take missed
+    send back
+      call build-nothing
+  fork test
+    hook test
+      call not
+        call units-manifest-shaped, read manifest
+    hook hold
+      send back
+        call build-nothing
+  send back, read manifest
+
+# THE UNITS need the engine a pin before item 1341 lacks
+bind units-lacking
+  take compiler, like dynamic
+  like text
+  case node
+    text <<["compileSeparate", "CompileCache", "diskCacheStore", "projectDeckOf", "projectRoleOf", "unitSlugOf", "entryShimText", "toPascal"].filter((name) => typeof $compiler[name] !== "function").join(", ")>>
+
+# THE STORE IS NO INPUT: its entries are keyed by content the trace already holds, and its own reads and writes (a
+# write open marks a trace untrackable) are kept out of every observation. `hush` runs a function untraced
+bind untraced-store
+  take store, like dynamic
+  take hush, like dynamic
+  like dynamic
+  case node
+    text <<(() => { const store = $store; const hush = $hush; return new Proxy(store, { get(target, key) { const value = Reflect.get(target, key); return typeof value === "function" ? (...args) => hush(() => value.apply(target, args)) : value } }) })()>>
+
+bind new-compile-cache
+  take compiler, like dynamic
+  take store, like dynamic
+  like dynamic
+  case node
+    text <<(() => { const Cache = $compiler.CompileCache; return new Cache($store) })()>>
+
+# what the run keeps across the entries it compiles: the compiler, the store, the unit answers of the run, the readers
+# per deck, every port entry (whose own compile alone writes its unit), and the interface hashes found so far in the
+# unit memo
+bind make-unit-work
+  take compiler, like dynamic
+  take store, like text
+  take cache, like dynamic
+  take ports, like dynamic
+  like dynamic
+  case node
+    text <<({ c: $compiler, store: $store, cache: $cache, memo: new Map(), deckOf: $compiler.projectDeckOf(), readers: new Map(), ports: $ports, faces: new Map(), indexed: new Set() })>>
+
+# what one process keeps across the entries it compiles (make-unit-work) for a compiler (stage0, or stage1 in
+# --stage-check's step 2) and a store: every port entry of the whole plan, whose own compile alone writes its unit
+task units-work-of
+  take term, like text
+  take compiler, like dynamic
+  take store, like text
+  like dynamic
+  save ports
+    call new-set
+  save all
+    call make-plan
+      read term
+      call build-nothing
+  walk list
+    read all/decks
+    hook next
+      take site, name one
+      walk list
+        read one/files
+        hook next
+          take site, name planned-file
+          call ports/add, read planned-file/file
+  save hush
+    task
+      take run, like dynamic
+      like dynamic
+      send back
+        call untraced, read run
+  send back
+    call make-unit-work
+      read compiler
+      read store
+      call new-compile-cache
+        read compiler
+        call untraced-store
+          call compiler/disk-cache-store
+            read store
+            text <port-build>
+          read hush
+      read ports
+
+bind readers-of
+  take compiler, like dynamic
+  take root, like text
+  like dynamic
+  case node
+    text <<({ resolve: $compiler.projectResolver($root), leanOf: $compiler.projectLeanOf($root), roleOf: $compiler.projectRoleOf($root) })>>
+
+# a console's run entry reads its routes off the entry's docks and the stubs' parameter names (`program`)
+bind separate-options
+  take readers, like dynamic
+  take work, like dynamic
+  take modules, like dynamic
+  take parsed, like dynamic
+  take program, like boolean
+  like dynamic
+  case node
+    text <<({ resolve: $readers.resolve, cache: $work.cache, modules: $modules, roleOf: $readers.roleOf, leanOf: $readers.leanOf, deckOf: $work.deckOf, parsed: $parsed, units: $work.memo, walked: new Map(), keepProgram: $program })>>
+
+bind copied-map
+  take value, like dynamic
+  like dynamic
+  case node
+    text <<new Map($value)>>
+
+# the entry's own loads with the printer and its face, which the keeper's text loads
+bind with-keeper-loads
+  take edges, like dynamic
+  take file, like text
+  take printer, like text
+  take face, like text
+  like void
+  case node
+    text <<void $edges.set($file, [...new Set([...($edges.get($file) ?? []), $printer, $face])])>>
+
+bind path-sep
+  like text
+  case node
+    text <<process.getBuiltinModule("node:path").sep>>
+
+bind slashed
+  take path, like text
+  like text
+  case node
+    text <<$path.split(process.getBuiltinModule("node:path").sep).join("/")>>
+
+# a module's unit name: its deck's name and its path in the deck, flattened (make-plan unit-slug-of)
+task unit-slug
+  take work, like dynamic
+  take term, like text
+  take module, like text
+  like text
+  save deck
+    call apply-one
+      read work/deck-of
+      read module
+  save path
+    call node-path/relative
+      read term
+      read module
+  fork test
+    hook test
+      call truthy, read deck
+    hook hold
+      save inside
+        call node-path/relative
+          read deck/root
+          read module
+      save path, text <{deck/name}/{inside}>
+  send back
+    call work/c/unit-slug-of, read path
+
+# THE INTERFACE OF AN EMITTED MODULE. The engine hands back no unit's interface hash, but every unit answer of the
+# process sits in its unit memo (separate-units.tree `unit-answer`: the build's files with their emits, and its
+# `interface-hash`), so a module's emit is found there by its code. Each answer gives `[file, code, interface]` once
+bind memo-faces
+  take answer, like dynamic
+  like list, like dynamic
+  case node
+    text <<(() => { const build = $answer?.build; if (build?.form !== "some" || typeof build.value?.interfaceHash !== "string") return []; return (build.value.files ?? []).filter((one) => typeof one?.file === "string" && typeof one?.emit?.code === "string").map((one) => [one.file, one.emit.code, build.value.interfaceHash]) })()>>
+
+task index-faces
+  take work, like dynamic
+  like void
+  walk list
+    call items-of
+      call work/memo/values
+    hook next
+      take site, name answer
+      fork test
+        hook test
+          call work/indexed/has, read answer
+        hook hold
+          turn next
+      call work/indexed/add, read answer
+      walk list
+        call memo-faces, read answer
+        hook next
+          take site, name found
+          save by-code
+            call work/faces/get, read found/0
+          fork test
+            hook test
+              call is-nothing, read by-code
+            hook hold
+              save by-code
+                call new-map
+          save faces
+            call by-code/get, read found/1
+          fork test
+            hook test
+              call is-nothing, read faces
+            hook hold
+              save faces
+                call new-set
+          call faces/add, read found/2
+          call by-code/set
+            read found/1
+            read faces
+          call work/faces/set
+            read found/0
+            read by-code
+
+# whether the file holds exactly this text now
+task holds-text
+  take path, like text
+  take content, like text
+  like boolean
+  save fs
+    call quiet
+  fork test
+    hook test
+      call not
+        call fs/exists-sync, read path
+    hook hold
+      send back, false
+  send back
+    call is-equal
+      call fs/read-file-sync
+        read path
+        text <utf8>
+      read content
+
+# a file written only when its bytes change, through a temporary name, so a reader never sees half of it
+task write-changed
+  take path, like text
+  take content, like text
+  like boolean
+  fork test
+    hook test
+      call holds-text
+        read path
+        read content
+    hook hold
+      send back, false
+  save fs
+    call quiet
+  call fs/mkdir-sync
+    call node-path/dirname, read path
+    call recursive-option
+  save temporary, text <{path}.{process-id()}>
+  call fs/write-file-sync
+    read temporary
+    read content
+  call fs/rename-sync
+    read temporary
+    read path
+  send back, true
+
+# one entry through the engine, with the printer keeper where its closure holds the printer. The answer is the result
+# and `edges`, the load graph of the entry's closure (the walk the compile shares), each module's direct loads: what a
+# unit depends on, which its emitted imports do not say (a bind's text is inlined, a type import is erased)
+task compile-entry
+  take work, like dynamic
+  take term, like text
+  take root, like text
+  take file, like text
+  take source, like text
+  like dynamic
+  save compiler, read work/c
+  save name
+    call node-path/relative
+      read term
+      read file
+  save readers
+    call work/readers/get, read root
+  fork test
+    hook test
+      call is-nothing, read readers
+    hook hold
+      save readers
+        call readers-of
+          read compiler
+          read root
+  call work/readers/set
+    read root
+    read readers
+  save parsed
+    call run-parse-memo, read compiler
+  save walked
+    call new-map
+  save collected
+    call compiler/collect-modules
+      call compile-source
+        read file
+        read source
+      read readers/resolve
+      read parsed
+      call build-nothing
+      read walked
+  save tail, text </{printer-file()}>
+  save printer
+    call build-nothing
+  walk list
+    read collected/sources
+    hook next
+      take site, name unit
+      fork test
+        hook test
+          call ends-with
+            read unit/file
+            read tail
+        hook hold
+          save printer, read unit/file
+          halt
+  save keep
+    call and
+      call is-something, read printer
+      call and
+        call is-unequal
+          read name
+          call printer-file
+        call is-unequal
+          read name
+          call printer-input-file
+  save whole
+    call keeper-source
+      read keep
+      read readers/lean-of
+      read file
+      read source
+  save result
+    call compiler/compile-separate
+      call compile-source
+        read file
+        read whole
+      call separate-options
+        read readers
+        read work
+        task
+          take module, like text
+          like text
+          save slug
+            call unit-slug
+              read work
+              read term
+              read module
+          send back, text <./{slug}>
+        read parsed
+        call is-equal
+          call node-path/basename, read root
+          text <call>
+  save edges
+    call copied-map, read collected/edges
+  fork test
+    hook test
+      read keep
+    hook hold
+      call with-keeper-loads
+        read edges
+        read file
+        read printer
+        call node-path/join
+          call node-path/dirname, read printer
+          call node-path/basename
+            call printer-input-file
+  send back
+    call two-of
+      read result
+      read edges
+
+# THE DOCKS A UNIT'S PRELUDE MAY TAKE ARE THOSE OF ITS OWN LOAD CLOSURE, never the whole entry's (item 1687): the
+# entry's natives kept to the docks whose file the module's own closure reaches, and every native with no file left out
+bind unit-natives
+  take natives, like dynamic
+  take module, like text
+  take edges, like dynamic
+  like dynamic
+  case node
+    text <<(() => { const edges = $edges; const reach = new Set([$module]); const next = [...reach]; while (next.length > 0) { for (const loaded of edges.get(next.pop()) ?? []) { if (!reach.has(loaded)) { reach.add(loaded); next.push(loaded) } } } return $natives.filter((one) => one?.form !== "native" || (typeof one?.file === "string" && reach.has(one.file))) })()>>
+
+# the lines of an emitted module that declare a native global it calls
+bind declared-lines
+  take code, like text
+  like text
+  case node
+    text <<$code.split("\n").filter((line) => /^declare const [A-Za-z_$][\w$]*\s*:/.test(line)).join("\n")>>
+
+# a unit's text: the native prelude its own emitted code docks, out of its own closure's docks (unit-natives), then its
+# code (the entry's own with the printer's is-run-open export)
+task unit-text
+  take compiler, like dynamic
+  take result, like dynamic
+  take edges, like dynamic
+  take module, like text
+  take code, like text
+  take own, like boolean
+  like text
+  save body, read code
+  fork test
+    hook test
+      read own
+    hook hold
+      save body
+        call printer-exports, read code
+  send back
+    call port-content
+      read compiler/native-prelude
+      call unit-natives
+        read result/natives
+        read module
+        read edges
+      read body
+      call declared-lines, read code
+
+bind surface-and-docks
+  take result, like dynamic
+  like dynamic
+  case node
+    text <<[...($result.surface ?? []), ...$result.docks]>>
+
+bind shim-answer
+  take path, like text
+  take shim, like text
+  take run, like dynamic
+  like dynamic
+  case node
+    text <<({ shimPath: $path, shim: $shim, run: $run })>>
+
+# an entry's shim and, for a console, its run entry
+task shim-of
+  take work, like dynamic
+  take term, like text
+  take root, like text
+  take file, like text
+  take result, like dynamic
+  like dynamic
+  save compiler, read work/c
+  save shim-path
+    call port-path
+      read root
+      read file
+  save shim-dir
+    call node-path/dirname, read shim-path
+  save units-at
+    call unit-dir, read term
+  save shim
+    call compiler/entry-shim-text
+      read result/exports
+      read compiler/to-camel
+      read compiler/to-pascal
+      task
+        take module, like text
+        like text
+        save slug
+          call unit-slug
+            read work
+            read term
+            read module
+        save path
+          call slashed
+            call node-path/relative
+              read shim-dir
+              call node-path/join
+                read units-at
+                read slug
+        fork test
+          hook test
+            call or
+              call starts-with
+                read path
+                text <./>
+              call starts-with
+                read path
+                text <../>
+          hook hold
+            send back, read path
+        send back, text <./{path}>
+  save entry-run
+    call build-nothing
+  fork test
+    hook test
+      call is-equal
+        call node-path/basename, read root
+        text <call>
+    hook hold
+      save entry-run
+        call run-entry-of
+          read compiler
+          call node-path/relative
+            read term
+            read file
+          text <>
+          call surface-and-docks, read result
+          call shim-caught, read shim
+          call shim-values, read shim
+  send back
+    call shim-answer
+      read shim-path
+      read shim
+      read entry-run
+
+form units-run
+  link term, like text
+  link work, like dynamic
+  link check, like boolean
+
+bind no-keys
+  like list, like text
+  case node
+    text <<[]>>
+
+bind one-text
+  take value, like text
+  like list, like text
+  case node
+    text <<[$value]>>
+
+bind read-key
+  take path, like text
+  like text
+  case node
+    text <<`read\0${$path}`>>
+
+bind first-saw
+  take seen, like dynamic
+  like dynamic
+  case node
+    text <<$seen.rows[0]?.[1]>>
+
+bind merged-keys
+  take first, like list, like text
+  take second, like list, like text
+  like list, like text
+  case node
+    text <<[...new Set([...$first, ...$second])]>>
+
+bind faces-of
+  take work, like dynamic
+  take module, like text
+  take code, like text
+  like dynamic
+  case node
+    text <<$work.faces.get($module)?.get($code)>>
+
+bind face-text
+  take faces, like dynamic
+  like text
+  case node
+    text <<($faces === undefined ? "" : [...$faces].sort().join(","))>>
+
+# the units a module loads, by the load graph, its own left out
+bind unit-imports
+  take edges, like dynamic
+  take module, like text
+  take slug, like text
+  take slugger, like dynamic
+  like list, like text
+  case node
+    text <<(() => { const slugger = $slugger; const slug = $slug; return [...new Set(($edges.get($module) ?? []).map((dep) => slugger(dep)))].filter((dep) => dep !== slug).sort() })()>>
+
+# one module a turn emitted: its slug and path under the root, its unit file's hash, whether this turn wrote it and
+# whether it is the entry's own, its interface hash as this compile's unit memo holds it ('' when no answer matched),
+# the units its module loads, and under --check whether the file on disk differs
+bind make-unit-module
+  take slug, like text
+  take module, like text
+  take out, like text
+  take wrote, like boolean
+  take own, like boolean
+  take face, like text
+  take imports, like dynamic
+  take stale, like boolean
+  like dynamic
+  case node
+    text <<({ slug: $slug, module: $module, out: $out, wrote: $wrote, own: $own, face: $face, imports: $imports, ...($stale ? { stale: true } : {}) })>>
+
+# a turn that wrote nothing: its compile failed or its sources kept moving
+bind units-left-turn
+  take tally, like text
+  take lines, like list, like text
+  take rows, like dynamic
+  take untrackable, like boolean
+  like dynamic
+  case node
+    text <<({ tally: $tally, lines: $lines, rows: $rows, untrackable: $untrackable })>>
+
+# one entry's turn: its tally and lines, its own unit, the hashes of its text, shim and run entry, the modules it
+# emitted, the engine's units built (by id) and the count it replayed, the modules with no interface found, its
+# observations and whether they can key nothing
+bind units-done-turn
+  take tally, like text
+  take lines, like list, like text
+  take unit, like text
+  take source, like text
+  take shim, like text
+  take run, like dynamic
+  take modules, like dynamic
+  take result, like dynamic
+  take unmatched, like number
+  take rows, like dynamic
+  take untrackable, like boolean
+  like dynamic
+  case node
+    text <<({ tally: $tally, lines: $lines, unit: $unit, text: $source, shim: $shim, ...($run !== undefined ? { run: $run } : {}), modules: $modules, built: $result.built, reused: $result.reused.length, unmatched: $unmatched, rows: $rows, untrackable: $untrackable })>>
+
+# a module's text read through the TRACE, or nothing when it cannot be read
+task traced-text
+  take file, like text
+  like dynamic
+  save own
+    call build-nothing
+  fork
+    mark unsafe
+    save own
+      call node-fs/read-file-sync
+        read file
+        text <utf8>
+  halt take
+    take missed
+    send back
+      call build-nothing
+  send back, read own
+
+# ONE ENTRY'S TURN under --units. Its compile is traced (THE FAST PATH's table), and THE WRITE-TIME CHECK holds as for a
+# whole port: the entry's text and every module of its closure are read again once it is done, and one that changed
+# compiles the entry again from fresh readers, at most ATTEMPTS times
+task units-turn
+  take run, like units-run
+  take root, like text
+  take file, like text
+  like dynamic
+  save term, read run/term
+  save work, read run/work
+  save compiler, read work/c
+  save fs
+    call quiet
+  save name
+    call node-path/relative
+      read term
+      read file
+  save source
+    call source-of, read file
+  fork test
+    hook test
+      call is-nothing, read source
+    hook hold
+      send back
+        call gone-turn, read name
+  save lines
+    make list
+  save result
+    call build-nothing
+  save edges
+    call build-nothing
+  save keys
+    call no-keys
+  save changed
+    call build-nothing
+  save untrackable-seen, false
+  save tries
+    make list
+  call tries/push, code 1
+  call tries/push, code 2
+  call tries/push, code 3
+  walk list
+    read tries
+    hook next
+      take site, name attempt
+      # a second attempt reads every file afresh, so its window holds the closure as this compile read it
+      fork test
+        hook test
+          call is-above
+            read attempt
+            code 1
+        hook hold
+          call open-window
+      call begin-module
+      call set-recording, true
+      # THE ENTRY'S OWN TEXT THROUGH THE TRACE: the engine is handed the text, never reads it, so a port no other
+      # module loads would be in no row of the table and an edit to it would leave the fast path holding (item 1343)
+      save own
+        call traced-text, read file
+      save gone
+        call is-nothing, read own
+      fork test
+        hook test
+          call not, read gone
+        hook hold
+          save gone
+            call is-shelved, read own
+      fork test
+        hook test
+          call not, read gone
+        hook hold
+          save source, read own
+          save compiled
+            call compile-entry
+              read work
+              read term
+              read root
+              read file
+              read source
+          save result
+            call member
+              read compiled
+              code 0
+          save edges
+            call member
+              read compiled
+              code 1
+      call set-recording, false
+      fork test
+        hook test
+          read gone
+        hook hold
+          call end-module
+          send back
+            call gone-turn, read name
+      save window
+        call build-nothing
+      fork test
+        hook test
+          call is-above
+            read attempt
+            code 1
+        hook hold
+          save window
+            call close-window
+      save keys
+        call end-module
+      fork test
+        hook test
+          call or
+            call keys/includes
+              call untrackable
+            call is-above
+              read attempt
+              code 1
+        hook hold
+          save untrackable-seen, true
+      save changed
+        call build-nothing
+      fork test
+        hook test
+          call is-unequal
+            call source-of, read file
+            read source
+        hook hold
+          save changed, read file
+      fork test
+        hook test
+          call and
+            call is-nothing, read changed
+            call truthy, read result/ok
+        hook hold
+          walk list
+            call items-of
+              call result/modules/keys
+            hook next
+              take site, name module
+              save first
+                call build-nothing
+              fork test
+                hook test
+                  call is-something, read window
+                hook hold
+                  save first
+                    call window/get, read module
+                hook miss
+                  save first
+                    call first-saw
+                      call sightings
+                        call one-text
+                          call read-key, read module
+              fork test
+                hook test
+                  call and
+                    call is-something, read first
+                    call is-unequal
+                      call observe
+                        text <read>
+                        read module
+                      read first
+                hook hold
+                  save changed, read module
+                  halt
+      fork test
+        hook test
+          call or
+            call is-nothing, read changed
+            call is-equal
+              read attempt
+              call attempts
+        hook hold
+          halt
+      save changed-name
+        call node-path/relative
+          read term
+          read changed
+      call lines/push, text <  again {name}  ({changed-name} changed while it compiled)>
+      call work/readers/clear
+      save now
+        call source-of, read file
+      fork test
+        hook test
+          call is-nothing, read now
+        hook hold
+          send back
+            call gone-turn, read name
+      save source, read now
+  save sighted
+    call sightings, read keys
+  save rows, read sighted/rows
+  fork test
+    hook test
+      call is-something, read changed
+    hook hold
+      save changed-name
+        call node-path/relative
+          read term
+          read changed
+      call lines/push, text <  MOVED {name}  ({changed-name} changed while it compiled, {attempts()} times: its port is left as it was, run port-build again)>
+      send back
+        call units-left-turn
+          text <moved>
+          read lines
+          read rows
+          true
+  fork test
+    hook test
+      call not
+        call truthy, read result/ok
+    hook hold
+      call lines/push, text <  FAIL  {name}>
+      walk list
+        call result/diagnostics/slice
+          code 0
+          code 3
+        hook next
+          take site, name diagnostic
+          call lines/push, text <        {diagnostic/name}: {diagnostic/message}>
+      send back
+        call units-left-turn
+          text <failed>
+          read lines
+          read rows
+          read untrackable-seen
+  call index-faces, read work
+  # each unit's text, its native prelude's reads of the runtime shims traced too: they are inputs of the file
+  call begin-module
+  call set-recording, true
+  save contents
+    make list
+  walk list
+    call items-of, read result/modules
+    hook next
+      take site, name pair
+      call contents/push
+        call unit-text
+          read compiler
+          read result
+          read edges
+          read pair/0
+          read pair/1/code
+          call is-equal
+            read pair/0
+            read file
+  call set-recording, false
+  save prelude-keys
+    call end-module
+  fork test
+    hook test
+      call prelude-keys/includes
+        call untrackable
+    hook hold
+      save untrackable-seen, true
+  save sighted
+    call sightings
+      call merged-keys
+        read keys
+        read prelude-keys
+  save rows, read sighted/rows
+  save units-at
+    call unit-dir, read term
+  save modules
+    call new-array
+  save wrote, false
+  save stale, false
+  save unmatched, code 0
+  save at, code 0
+  walk list
+    call items-of, read result/modules
+    hook next
+      take site, name pair
+      save module, read pair/0
+      save code, read pair/1/code
+      save slug
+        call unit-slug
+          read work
+          read term
+          read module
+      save own
+        call is-equal
+          read module
+          read file
+      save content
+        call member
+          read contents
+          read at
+      save at
+        call add
+          read at
+          code 1
+      save path
+        call node-path/join
+          read units-at
+          text <{slug}.ts>
+      # a port's unit is its own entry's to write (the keeper text is its own), or anyone's while it is missing
+      save mine
+        call or
+          read own
+          call or
+            call not
+              call work/ports/has, read module
+            call not
+              call fs/exists-sync, read path
+      save unit-wrote, false
+      save differs, false
+      fork test
+        hook test
+          call and
+            read mine
+            call not, read run/check
+        hook hold
+          save unit-wrote
+            call write-changed
+              read path
+              read content
+      fork test
+        hook test
+          call and
+            read mine
+            read run/check
+        hook hold
+          save differs
+            call not
+              call holds-text
+                read path
+                read content
+      save faces
+        call faces-of
+          read work
+          read module
+          read code
+      fork test
+        hook test
+          call is-nothing, read faces
+        hook hold
+          save unmatched
+            call add
+              read unmatched
+              code 1
+      fork test
+        hook test
+          call and
+            read unit-wrote
+            read own
+        hook hold
+          save wrote, true
+      fork test
+        hook test
+          read differs
+        hook hold
+          save stale, true
+      call modules/push
+        call make-unit-module
+          read slug
+          call node-path/relative
+            read term
+            read module
+          call sha, read content
+          read unit-wrote
+          read own
+          call face-text, read faces
+          call unit-imports
+            read edges
+            read module
+            read slug
+            task
+              take dep, like text
+              like text
+              send back
+                call unit-slug
+                  read work
+                  read term
+                  read dep
+          read differs
+  save answer
+    call shim-of
+      read work
+      read term
+      read root
+      read file
+      read result
+  save shim-path, read answer/shim-path
+  save shim, read answer/shim
+  save entry-run, read answer/run
+  fork test
+    hook test
+      call and
+        call is-something, read entry-run
+        call is-above
+          read entry-run/missing/length
+          code 0
+    hook hold
+      save missing-names
+        call entry-run/missing/join, text <, >
+      call lines/push, text <  FAIL  {name}>
+      call lines/push, text <        run-entry: the shim exports no task for {missing-names}, which a hook names>
+      send back
+        call units-left-turn
+          text <failed>
+          read lines
+          read rows
+          read untrackable-seen
+  save run-path
+    call run-path-of, read shim-path
+  save run-hash
+    call build-nothing
+  fork test
+    hook test
+      call is-something, read entry-run
+    hook hold
+      save run-hash
+        call sha, read entry-run/text
+  save shim-name
+    call node-path/relative
+      read term
+      read shim-path
+  fork test
+    hook test
+      read run/check
+    hook hold
+      save held
+        call holds-text
+          read shim-path
+          read shim
+      fork test
+        hook test
+          call is-something, read entry-run
+        hook hold
+          fork test
+            hook test
+              call not
+                call holds-text
+                  read run-path
+                  read entry-run/text
+            hook hold
+              save held, false
+      fork test
+        hook test
+          call not, read held
+        hook hold
+          save stale, true
+          call lines/push, text <  STALE {shim-name}>
+    hook miss
+      save shim-wrote
+        call write-changed
+          read shim-path
+          read shim
+      save wrote
+        call or
+          read shim-wrote
+          read wrote
+      fork test
+        hook test
+          call is-something, read entry-run
+        hook hold
+          save run-wrote
+            call write-changed
+              read run-path
+              read entry-run/text
+          save wrote
+            call or
+              read run-wrote
+              read wrote
+      fork test
+        hook test
+          read wrote
+        hook hold
+          call lines/push, text <  built {shim-name}>
+  save tally, text <unchanged>
+  fork test
+    hook test
+      read wrote
+    hook hold
+      save tally, text <built>
+  fork test
+    hook test
+      read stale
+    hook hold
+      save tally, text <stale>
+  send back
+    call units-done-turn
+      read tally
+      read lines
+      call unit-slug
+        read work
+        read term
+        read file
+      call sha, read source
+      call sha, read shim
+      read run-hash
+      read modules
+      read result
+      read unmatched
+      read rows
+      read untrackable-seen
+
+bind list-or-none
+  take value, like dynamic
+  like list, like dynamic
+  case node
+    text <<($value ?? [])>>
+
+bind number-or-zero
+  take value, like dynamic
+  like number
+  case node
+    text <<($value ?? 0)>>
+
+bind minus
+  take from, like number
+  take less, like number
+  like number
+  case node
+    text <<($from - $less)>>
+
+bind make-shim-row
+  take name, like text
+  take turn, like dynamic
+  like dynamic
+  case node
+    text <<({ module: $name, unit: $turn.unit, text: $turn.text, out: $turn.shim, ...($turn.run ? { run: $turn.run } : {}) })>>
+
+# every unit text a compile made, by slug: its module, the texts and who made each, whether written, the entry's own
+# text, the interfaces importers saw and the entry's own, and the units its module loads
+bind make-seen
+  take module, like text
+  like dynamic
+  case node
+    text <<({ module: $module, outs: new Map(), written: false, faces: new Set() })>>
+
+bind outs-text
+  take one, like dynamic
+  like text
+  case node
+    text <<[...$one.outs.values()].map((by) => `${by.length} from ${by[0]}`).join("; ")>>
+
+bind sorted-texts
+  take value, like dynamic
+  like list, like text
+  case node
+    text <<[...$value].sort()>>
+
+# the interface of a unit as its importers saw it (a port's own entry adds its keeper, which no importer sees)
+bind face-of
+  take one, like dynamic
+  like text
+  case node
+    text <<($one.faces.size > 0 ? [...$one.faces].sort().join(";") : ($one.ownFace ?? ""))>>
+
+# a unit's imports as its written file has them: a port's own entry's, else an importer's
+bind named-imports
+  take one, like dynamic
+  take ports, like dynamic
+  like list, like text
+  case node
+    text <<(($ports.has($one.module) && $one.ownImports) || $one.imports || $one.ownImports || [])>>
+
+# a name no unit of this run (or, not whole, of the last) has is not a unit
+bind known-imports
+  take named, like list, like text
+  take seen, like dynamic
+  take whole, like boolean
+  take previous, like dynamic
+  like list, like text
+  case node
+    text <<(() => { const seen = $seen; const whole = $whole; const previous = $previous; return $named.filter((dep) => seen.has(dep) || (!whole && previous?.units[dep] !== undefined)) })()>>
+
+# each import with the interface its importers saw, or the last run's row's
+bind imports-row
+  take imports, like list, like text
+  take seen, like dynamic
+  take rows, like dynamic
+  like dynamic
+  case node
+    text <<(() => { const seen = $seen; const rows = $rows; return Object.fromEntries($imports.map((dep) => { const one = seen.get(dep); return [dep, one !== undefined ? (one.faces.size > 0 ? [...one.faces].sort().join(";") : (one.ownFace ?? "")) : (rows[dep]?.interface ?? "")] })) })()>>
+
+bind make-unit-row
+  take module, like text
+  take source, like text
+  take face, like text
+  take imports, like dynamic
+  take out, like text
+  like dynamic
+  case node
+    text <<({ sources: { [$module]: $source }, interface: $face, imports: $imports, out: $out })>>
+
+bind copied-object
+  take value, like dynamic
+  like dynamic
+  case node
+    text <<({ ...($value ?? {}) })>>
+
+bind make-units-manifest
+  take stage, like text
+  take print, like dynamic
+  take table, like dynamic
+  take units, like dynamic
+  take shims, like dynamic
+  like dynamic
+  case node
+    text <<({ schema: 3, stage0: $stage, fingerprint: $print, table: $table, units: $units, shims: $shims })>>
+
+bind never-table
+  like dynamic
+  case node
+    text <<[["untrackable\0", "never"]]>>
+
+bind rounded-seconds
+  take started, like number
+  like number
+  case node
+    text <<Math.round((Date.now() - $started) / 1000)>>
+
+bind distinct-count
+  take value, like dynamic
+  like number
+  case node
+    text <<new Set($value).size>>
+
+bind push-all
+  take into, like dynamic
+  take from, like dynamic
+  like void
+  case node
+    text <<void $into.push(...($from ?? []))>>
+
+bind byte-length
+  take value, like dynamic
+  like number
+  case node
+    text <<$value.length>>
+
+bind cut-to
+  take value, like dynamic
+  take count, like number
+  like text
+  case node
+    text <<String($value).slice(0, $count)>>
+
+bind force-option
+  like dynamic
+  case node
+    text <<({ force: true })>>
+
+bind remove-options
+  like dynamic
+  case node
+    text <<({ recursive: true, force: true })>>
+
+bind in-port-folder
+  take path, like text
+  like boolean
+  case node
+    text <</[\\/]host[\\/]port[\\/]/.test($path)>>
+
+# a path the table never keys: port-build's own outputs and stores, whose content is a function of the rest
+task output-path
+  take term, like text
+  take path, like text
+  like boolean
+  save sep
+    call path-sep
+  save dirs
+    make list
+  call dirs/push
+    call unit-dir, read term
+  call dirs/push
+    call project-home
+      read term
+      text <port-unit>
+  call dirs/push
+    call project-home
+      read term
+      text <port-unit-stage1>
+  call dirs/push
+    call manifest-path, read term
+  walk list
+    read dirs
+    hook next
+      take site, name dir
+      fork test
+        hook test
+          call or
+            call is-equal
+              read path
+              read dir
+            call starts-with
+              read path
+              text <{dir}{sep}>
+        hook hold
+          send back, true
+  send back
+    call in-port-folder, read path
+
+# THE FAST PATH (spec-1339 section 6): the same stage0 and fingerprint, the same entries, every output on disk the one
+# the last run wrote, and every observation the last run's compiles made still seeing the same thing. Then nothing is
+# compiled and the engine is never loaded. The answer says why not, the first reason found, cheapest checks first, or
+# nothing when the fast path holds
+task units-why
+  take term, like text
+  take planned, like planned
+  take only, like dynamic
+  take previous, like dynamic
+  take stage0-id, like text
+  take print, like dynamic
+  like dynamic
+  fork test
+    hook test
+      call is-nothing, read previous
+    hook hold
+      send back, text <no schema 3 manifest>
+  fork test
+    hook test
+      call flag, text <--full>
+    hook hold
+      send back, text <--full>
+  fork test
+    hook test
+      call is-unequal
+        read previous/stage0
+        read stage0-id
+    hook hold
+      save now
+        call cut-to
+          read stage0-id
+          code 8
+      save last
+        call cut-to
+          read previous/stage0
+          code 8
+      send back, text <stage0 is {now}, the last run's {last}>
+  fork test
+    hook test
+      call is-unequal
+        read previous/fingerprint
+        read print
+    hook hold
+      send back, text <the fingerprint moved>
+  save shims
+    call member
+      read previous
+      text <shims>
+  save chosen
+    call new-set
+  walk list
+    read planned/decks
+    hook next
+      take site, name one
+      walk list
+        read one/files
+        hook next
+          take site, name planned-file
+          save shim-path
+            call port-path
+              read one/root
+              read planned-file/file
+          save key
+            call node-path/relative
+              read term
+              read shim-path
+          save module
+            call node-path/relative
+              read term
+              read planned-file/file
+          save row
+            call member
+              read shims
+              read key
+          call chosen/add, read key
+          fork test
+            hook test
+              call or
+                call is-nothing, read row
+                call or
+                  call truthy, read row/failed
+                  call is-unequal
+                    read row/module
+                    read module
+            hook hold
+              send back, text <{module} has no good row>
+          fork test
+            hook test
+              call or
+                call is-unequal
+                  call hash-of, read shim-path
+                  read row/out
+                call and
+                  call is-something, read row/run
+                  call is-unequal
+                    call hash-of
+                      call run-path-of, read shim-path
+                    read row/run
+            hook hold
+              send back, text <{key} is not what the last run wrote>
+  fork test
+    hook test
+      call is-nothing, read only
+    hook hold
+      walk list
+        call member-pairs, read shims
+        hook next
+          take site, name pair
+          fork test
+            hook test
+              call not
+                call chosen/has, read pair/0
+            hook hold
+              send back, text <a port was removed or shelved>
+      # a file under a port deck's host/port/ the last run did not write (a shelved port's shim from before the removal
+      # existed, item 1370, or one carried in): the engine's whole run removes it
+      save wrote
+        call wrote-keys, read shims
+      walk list
+        call decks
+        hook next
+          take site, name deck
+          walk list
+            call port-files
+              call node-path/join
+                read term
+                text <deck>
+                read deck/deck
+                text <host>
+                text <port>
+            hook next
+              take site, name path
+              save stray
+                call node-path/relative
+                  read term
+                  read path
+              fork test
+                hook test
+                  call not
+                    call wrote/has, read stray
+                hook hold
+                  send back, text <{stray} is no output of the last run>
+  save units-at
+    call unit-dir, read term
+  walk list
+    call member-pairs
+      call member
+        read previous
+        text <units>
+    hook next
+      take site, name pair
+      save slug, read pair/0
+      fork test
+        hook test
+          call is-unequal
+            call hash-of
+              call node-path/join
+                read units-at
+                text <{slug}.ts>
+            read pair/1/out
+        hook hold
+          send back, text <host/unit/{slug}.ts is not what the last run wrote>
+  fork test
+    hook test
+      call and
+        call is-nothing, read only
+        call quiet-exists, read units-at
+    hook hold
+      walk list
+        call quiet-entries, read units-at
+        hook next
+          take site, name entry
+          fork test
+            hook test
+              call or
+                call is-nothing
+                  call member
+                    call member
+                      read previous
+                      text <units>
+                    call without-ts, read entry
+                call not
+                  call ends-with
+                    read entry
+                    text <.ts>
+            hook hold
+              send back, text <host/unit/{entry} is no unit of the last run>
+  walk list
+    read previous/table
+    hook next
+      take site, name seen
+      fork test
+        hook test
+          call is-equal
+            read seen/0
+            call untrackable
+        hook hold
+          send back, text <the last run cannot key a skip (it saw a file move, failed, or chose entries)>
+      fork test
+        hook test
+          call is-unequal
+            call observe
+              call key-op, read seen/0
+              call key-path, read seen/0
+            read seen/1
+        hook hold
+          save op
+            call key-op, read seen/0
+          save moved
+            call node-path/relative
+              read term
+              call key-path, read seen/0
+          send back, text <{op} {moved} moved>
+  send back
+    call build-nothing
+
+# every file under a port deck's host/port/ (none when it is absent), untraced: port-build's own output, sorted
+task port-files
+  take dir, like text
+  like list, like text
+  save found
+    make list
+  call port-files-into
+    read dir
+    read found
+  send back
+    call sorted-texts, read found
+
+task port-files-into
+  take dir, like text
+  take found, like list, like text
+  like void
+  save fs
+    call quiet
+  fork test
+    hook test
+      call not
+        call fs/exists-sync, read dir
+    hook hold
+      send back
+  walk list
+    call fs/readdir-sync
+      read dir
+      call typed-entries
+    hook next
+      take site, name one
+      save full
+        call node-path/join
+          read dir
+          read one/name
+      fork test
+        hook test
+          call one/is-directory
+        hook hold
+          call port-files-into
+            read full
+            read found
+        hook miss
+          call found/push, read full
+
+bind typed-entries
+  like dynamic
+  case node
+    text <<({ withFileTypes: true })>>
+
+# the keys of every file the last run wrote under host/port/: each shim, and each shim's run entry
+bind wrote-keys
+  take shims, like dynamic
+  like dynamic
+  case node
+    text <<new Set(Object.entries($shims ?? {}).flatMap(([key, row]) => (row.run === undefined ? [key] : [key, key.replace(/\.ts$/, "-run.ts")])))>>
+
+bind without-ts
+  take entry, like text
+  like text
+  case node
+    text <<$entry.replace(/\.ts$/, "")>>
+
+task quiet-exists
+  take path, like text
+  like boolean
+  save fs
+    call quiet
+  send back
+    call fs/exists-sync, read path
+
+task quiet-entries
+  take dir, like text
+  like list, like text
+  save fs
+    call quiet
+  send back
+    call fs/readdir-sync, read dir
+
+# whether a process of this id is running (a temp file `<file>.<pid>` whose writer is gone is left over)
+bind is-alive
+  take pid, like number
+  like boolean
+  case node
+    text <<(() => { try { process.kill($pid, 0); return true } catch (error) { return error.code === "EPERM" } })()>>
+
+# the writer's pid of a temp file `<file>.ts.<pid>`, or nothing
+bind temp-pid
+  take path, like text
+  like dynamic
+  case node
+    text <<(() => { const found = /\.ts\.(\d+)$/.exec($path); return found ? Number(found[1]) : undefined })()>>
+
+bind seconds-since
+  take started, like number
+  like text
+  case node
+    text <<((Date.now() - $started) / 1000).toFixed(1)>>
+
+bind entry-count
+  take decks, like dynamic
+  like number
+  case node
+    text <<$decks.reduce((sum, one) => sum + one.files.length, 0)>>
+
+bind key-count
+  take value, like dynamic
+  like number
+  case node
+    text <<Object.keys($value ?? {}).length>>
+
+bind with-print
+  take manifest, like dynamic
+  take print, like dynamic
+  like dynamic
+  case node
+    text <<({ ...$manifest, fingerprint: $print })>>
+
+task reprint-refused
+  take why, like text
+  like void
+  call log, text <term port-build --units --reprint: REFUSED, {why}; nothing written>
+  call set-exit-failed
+
+# `--units --reprint` (item 1367's copy-back, asked of 1368 to 1370): THIS machine's fingerprint into a manifest another
+# machine wrote, compiling nothing and never loading stage0. The fingerprint hashes the node version, so a manifest the
+# queue carries back from another Mac holds a print this Mac never computes. The reprint is written only when EVERY
+# other key of the fast path holds here (stage0, the entries, every shim, run entry and unit file the manifest names,
+# no stray output, every row of the table). Anything else is refused, exit 1, nothing written. Never with --only,
+# --check or --full. Prints `PRINT <hex>`, this machine's fingerprint, either way
+task reprint-units
+  take term, like text
+  take planned, like planned
+  take only, like dynamic
+  take previous, like dynamic
+  take manifest-path, like text
+  take stage0-id, like text
+  take print, like dynamic
+  like void
+  call log, text <PRINT {print}>
+  fork test
+    hook test
+      call or
+        call is-something, read only
+        call or
+          call flag, text <--check>
+          call flag, text <--full>
+    hook hold
+      call reprint-refused, text <--reprint takes no --only, --check or --full>
+      send back
+  fork test
+    hook test
+      call is-nothing, read previous
+    hook hold
+      call reprint-refused, text <no schema 3 manifest>
+      send back
+  save why
+    call units-why
+      read term
+      read planned
+      read only
+      read previous
+      read stage0-id
+      read previous/fingerprint
+  fork test
+    hook test
+      call is-something, read why
+    hook hold
+      call reprint-refused, text <a key other than the fingerprint moved: {why}>
+      send back
+  save now
+    call cut-to
+      read print
+      code 12
+  fork test
+    hook test
+      call is-equal
+        read previous/fingerprint
+        read print
+    hook hold
+      call log, text <term port-build --units --reprint: the manifest already holds this print {now}, nothing written>
+      send back
+  save fs
+    call quiet
+  save temporary, text <{manifest-path}.{process-id()}>
+  call fs/write-file-sync
+    read temporary
+    call as-json
+      call with-print
+        read previous
+        read print
+  call fs/rename-sync
+    read temporary
+    read manifest-path
+  save last
+    call cut-to
+      read previous/fingerprint
+      code 12
+  save observations, read previous/table/length
+  save unit-count
+    call key-count, read previous/units
+  save shim-count
+    call key-count, read previous/shims
+  call log, text <term port-build --units --reprint: fingerprint {last} to {now}, every other key holds ({observations} observations, {unit-count} units, {shim-count} shims), the engine not loaded>
+
+task write-units-manifest
+  take path, like text
+  take manifest, like dynamic
+  like void
+  # a manifest that cannot be written only means the next run asks the engine
+  fork
+    mark unsafe
+    save fs
+      call quiet
+    save temporary, text <{path}.{process-id()}>
+    call fs/mkdir-sync
+      call node-path/dirname, read path
+      call recursive-option
+    call fs/write-file-sync
+      read temporary
+      call as-json, read manifest
+    call fs/rename-sync
+      read temporary
+      read path
+  halt take
+    take missed
+    send back
+
+# THE UNITS' RUN, cold: every entry handed to the engine, which replays each unit whose key holds and compiles the rest
+task units-main
+  mark async
+  take term, like text
+  take planned, like planned
+  take print, like dynamic
+  take stage0-id, like text
+  take only, like dynamic
+  take lock, like dynamic
+  take jobs, like number
+  like void
+  fork test
+    hook test
+      call or
+        call is-nothing, read print
+        call is-equal
+          read stage0-id
+          text <>
+    hook hold
+      call raise-text, text <port-build --units: no stage0 pin or no compiler fingerprint, so no store namespace: refusing to compile>
+  # nothing port-build observed before this, loading included, is a key: stage0 and the fingerprint are
+  call set-recording, false
+  call forget-outside
+  save started
+    call clock-now
+  save fs
+    call quiet
+  save check
+    call flag, text <--check>
+  save explain
+    call flag, text <--explain>
+  save manifest-path
+    call manifest-path, read term
+  save previous
+    call read-units-manifest, read manifest-path
+  fork test
+    hook test
+      call flag, text <--reprint>
+    hook hold
+      call reprint-units
+        read term
+        read planned
+        read only
+        read previous
+        read manifest-path
+        read stage0-id
+        read print
+      send back
+  save entries
+    call entry-count, read planned/decks
+  save why
+    call units-why
+      read term
+      read planned
+      read only
+      read previous
+      read stage0-id
+      read print
+  fork test
+    hook test
+      call is-nothing, read why
+    hook hold
+      save unit-count
+        call key-count, read previous/units
+      save observations, read previous/table/length
+      save seconds
+        call seconds-since, read started
+      call log, text <term port-build --units: fast path, {entries} entries and {unit-count} units current, {observations} observations hold, the engine not loaded, {seconds} s>
+      call log, text <term port-build: 0 built, {entries} unchanged, 0 failed>
+      fork test
+        hook test
+          call and
+            call flag, text <--stage-check>
+            call not, read check
+        hook hold
+          call stage-two-units
+            read term
+            read planned/decks
+            read lock
+            read jobs
+      send back
+  call log, text <  fast path: no, {why}>
+  save loaded
+    call load-stage0, read term
+  save compiler, read loaded/compiler
+  save id, read loaded/id
+  save lacking
+    call units-lacking, read compiler
+  fork test
+    hook test
+      call is-unequal
+        read lacking
+        text <>
+    hook hold
+      call raise-text, text <stage0 {id} exports no {lacking}, which --units compiles with. Pin it again from this working tree: pnpm --dir {term} run stage0:pin>
+  save namespace
+    call cut-to
+      call sha, text <stage0 {id}\nport-build {print}>
+      code 32
+  save unit-store
+    call project-home
+      read term
+      text <port-unit>
+  save store
+    call node-path/join
+      read unit-store
+      read namespace
+  save dropped, code 0
+  # only the current namespace is kept: one that is not is a stage0 or a port-build nobody runs here any more
+  fork test
+    hook test
+      call fs/exists-sync, read unit-store
+    hook hold
+      walk list
+        call fs/readdir-sync, read unit-store
+        hook next
+          take site, name old
+          fork test
+            hook test
+              call and
+                call is-unequal
+                  read old
+                  read namespace
+                call not, read check
+            hook hold
+              call node-fs/rm-sync
+                call node-path/join
+                  read unit-store
+                  read old
+                call remove-options
+              save dropped
+                call add
+                  read dropped
+                  code 1
+  save store-new, text < (new)>
+  fork test
+    hook test
+      call fs/exists-sync, read store
+    hook hold
+      save store-new, text <>
+  save store-dropped, text <>
+  fork test
+    hook test
+      call is-above
+        read dropped
+        code 0
+    hook hold
+      save store-dropped, text <, {dropped} old namespace(s) removed>
+  save store-name
+    call node-path/relative
+      read term
+      read store
+  call log, text <  units store {store-name}{store-new}{store-dropped}>
+  save order
+    make list
+  walk list
+    read planned/decks
+    hook next
+      take site, name one
+      walk list
+        read one/files
+        hook next
+          take site, name planned-file
+          call order/push
+            make order-item
+              bind root, read one/root
+              bind file, read planned-file/file
+              bind name
+                call node-path/relative
+                  read term
+                  read planned-file/file
+  save work
+    call units-work-of
+      read term
+      read compiler
+      read store
+  save run
+    make units-run
+      bind term, read term
+      bind work, read work
+      bind check, read check
+  save counts
+    call new-counts
+  save fresh
+    call new-object
+  save failed
+    call new-set
+  save seen
+    call new-map
+  save stale-units
+    call new-set
+  # THE RUN'S TABLE: every observation of every compile, each with what it saw; `drift` once two saw one apart, or a
+  # compile could not be traced
+  save run-table
+    call new-map
+  save drift, false
+  save engine-built
+    call new-array
+  save reused, code 0
+  save unmatched, code 0
+  # THE JOBS: with more than one, every entry goes to a worker, LONGEST FIRST by the number of units the last manifest
+  # says its closure holds (none known: the biggest), and the turns are taken in the plan's order once all are in
+  save parallel
+    call and
+      call is-above
+        read jobs
+        code 1
+      call is-minimum
+        read order/length
+        code 2
+  save ready
+    call new-array
+  fork test
+    hook test
+      read parallel
+    hook hold
+      save keys
+        make list
+      walk list
+        read order
+        hook next
+          take site, name item
+          call keys/push
+            call node-path/relative
+              read term
+              call port-path
+                read item/root
+                read item/file
+      save work-list
+        make list
+      walk list
+        call longest-first
+          read keys
+          read previous
+        hook next
+          take site, name at
+          save item
+            call member
+              read order
+              read at
+          call work-list/push
+            make fan-job
+              bind at, read at
+              bind name, read item/name
+              bind job
+                call units-job
+                  read item/root
+                  read item/file
+                  read store
+      save keep
+        task
+          take at, like number
+          take turn, like dynamic
+          like void
+          call put-member
+            read ready
+            read at
+            read turn
+      save flags
+        make list
+      call fan-out
+        read jobs
+        read flags
+        read work-list
+        read keep
+  save place, code 0
+  walk list
+    read order
+    hook next
+      take site, name item
+      save name, read item/name
+      save turn
+        call member
+          read ready
+          read place
+      save place
+        call add
+          read place
+          code 1
+      fork test
+        hook test
+          call not, read parallel
+        hook hold
+          save turn
+            call units-turn
+              read run
+              read item/root
+              read item/file
+      walk list
+        read turn/lines
+        hook next
+          take site, name line
+          call log, read line
+      call count-up
+        read counts
+        read turn/tally
+      fork test
+        hook test
+          call is-equal
+            read turn/untrackable
+            true
+        hook hold
+          save drift, true
+      walk list
+        call list-or-none, read turn/rows
+        hook next
+          take site, name row
+          save held
+            call run-table/get, read row/0
+          fork test
+            hook test
+              call is-nothing, read held
+            hook hold
+              call run-table/set
+                read row/0
+                read row/1
+            hook miss
+              fork test
+                hook test
+                  call is-unequal
+                    read held
+                    read row/1
+                hook hold
+                  save drift, true
+      save shim-key
+        call node-path/relative
+          read term
+          call port-path
+            read item/root
+            read item/file
+      fork test
+        hook test
+          call or
+            call is-equal
+              read turn/tally
+              text <failed>
+            call is-equal
+              read turn/tally
+              text <moved>
+        hook hold
+          call failed/add, read shim-key
+      fork test
+        hook test
+          call and
+            call is-something, read turn/shim
+            call is-something, read turn/unit
+        hook hold
+          call put-member
+            read fresh
+            read shim-key
+            call make-shim-row
+              read name
+              read turn
+      walk list
+        call list-or-none, read turn/modules
+        hook next
+          take site, name one
+          save it
+            call seen/get, read one/slug
+          fork test
+            hook test
+              call is-nothing, read it
+            hook hold
+              save it
+                call make-seen, read one/module
+          save by
+            call list-or-none
+              call it/outs/get, read one/out
+          call by/push, read name
+          call it/outs/set
+            read one/out
+            read by
+          fork test
+            hook test
+              call truthy, read one/wrote
+            hook hold
+              call put-member
+                read it
+                text <written>
+                true
+          fork test
+            hook test
+              call truthy, read one/own
+            hook hold
+              call put-member
+                read it
+                text <own>
+                read one/out
+              call put-member
+                read it
+                text <ownFace>
+                read one/face
+              call put-member
+                read it
+                text <ownImports>
+                read one/imports
+            hook miss
+              call it/faces/add, read one/face
+              fork test
+                hook test
+                  call is-nothing, read it/imports
+                hook hold
+                  call put-member
+                    read it
+                    text <imports>
+                    read one/imports
+          fork test
+            hook test
+              call truthy, read one/stale
+            hook hold
+              call stale-units/add, read one/slug
+          call seen/set
+            read one/slug
+            read it
+      # `--explain`: each unit the engine built for this entry, by its id
+      fork test
+        hook test
+          read explain
+        hook hold
+          walk list
+            call list-or-none, read turn/built
+            hook next
+              take site, name built-id
+              call log, text <  unit built {built-id}  (for {name})>
+      call push-all
+        read engine-built
+        read turn/built
+      save reused
+        call add
+          read reused
+          call number-or-zero, read turn/reused
+      save unmatched
+        call add
+          read unmatched
+          call number-or-zero, read turn/unmatched
+  # A MODULE TWO COMPILES EMIT OTHERWISE: one no port names must read the same from every entry; a port's own text may
+  # differ from another entry's emit only by its keeper, so it is counted, never refused
+  save disagree, code 0
+  save keeper-only, code 0
+  save entry-names
+    call new-set
+  walk list
+    read order
+    hook next
+      take site, name item
+      call entry-names/add, read item/name
+  walk list
+    call items-of, read seen
+    hook next
+      take site, name pair
+      save slug, read pair/0
+      save one, read pair/1
+      fork test
+        hook test
+          call is-below
+            read one/outs/size
+            code 2
+        hook hold
+          turn next
+      fork test
+        hook test
+          call and
+            call entry-names/has, read one/module
+            call is-something, read one/own
+        hook hold
+          save keeper-only
+            call add
+              read keeper-only
+              code 1
+          turn next
+      save disagree
+        call add
+          read disagree
+          code 1
+      save texts
+        call outs-text, read one
+      call log, text <  DISAGREE host/unit/{slug}.ts  ({one/module}: {one/outs/size} texts, {texts})>
+  walk list
+    call sorted-texts, read stale-units
+    hook next
+      take site, name slug
+      call log, text <  STALE host/unit/{slug}.ts>
+  # the unit files no unit of this run wrote or made: a shelved, moved or deleted module (T-0425). Only after a whole
+  # run that left nothing failed or moved, and never under --only or --check
+  save whole
+    call and
+      call is-nothing, read only
+      call and
+        call is-equal
+          read counts/failed
+          code 0
+        call is-equal
+          read counts/moved
+          code 0
+  save removed, code 0
+  save unit-folder
+    call unit-dir, read term
+  fork test
+    hook test
+      call and
+        read whole
+        call and
+          call not, read check
+          call fs/exists-sync, read unit-folder
+    hook hold
+      walk list
+        call fs/readdir-sync, read unit-folder
+        hook next
+          take site, name entry
+          fork test
+            hook test
+              call or
+                call not
+                  call seen/has
+                    call without-ts, read entry
+                call not
+                  call ends-with
+                    read entry
+                    text <.ts>
+            hook hold
+              call node-fs/rm-sync
+                call node-path/join
+                  read unit-folder
+                  read entry
+                call force-option
+              save removed
+                call add
+                  read removed
+                  code 1
+  # the entry shims and run entries no entry of this run wrote, by the same rule (item term-self-host-001-1370): a
+  # shelved or deleted port's shim under a port deck's host/port/ kept importing a unit file the lines above removed.
+  # A file there is port-build's output and nothing else (port-path), so one that is no current shim, and no current
+  # shim's `-run.ts`, has no source. Also a `<file>.<pid>` temp file left by a process killed between its write and its
+  # rename (write-changed), whose process is gone
+  save removed-shims
+    make list
+  fork test
+    hook test
+      call and
+        read whole
+        call not, read check
+    hook hold
+      save keep
+        call wrote-keys, read fresh
+      walk list
+        call decks
+        hook next
+          take site, name deck
+          walk list
+            call port-files
+              call node-path/join
+                read term
+                text <deck>
+                read deck/deck
+                text <host>
+                text <port>
+            hook next
+              take site, name path
+              save key
+                call node-path/relative
+                  read term
+                  read path
+              save pid
+                call temp-pid, read path
+              save gone, false
+              fork test
+                hook test
+                  call is-something, read pid
+                hook hold
+                  save gone
+                    call not
+                      call is-alive, read pid
+                hook miss
+                  save gone
+                    call and
+                      call ends-with
+                        read path
+                        text <.ts>
+                      call not
+                        call keep/has, read key
+              fork test
+                hook test
+                  read gone
+                hook hold
+                  call node-fs/rm-sync
+                    read path
+                    call force-option
+                  call removed-shims/push, read key
+      walk list
+        read removed-shims
+        hook next
+          take site, name key
+          call log, text <  removed {key}  (no entry of this run wrote it)>
+  # the interface of a unit as its importers saw it, and its imports as its written file has them
+  save unit-rows
+    call new-object
+  fork test
+    hook test
+      call not, read whole
+    hook hold
+      save unit-rows
+        call copied-object
+          call member
+            read previous
+            text <units>
+  save largest-slug, text <>
+  save largest-bytes, code 0
+  save foreign, code 0
+  save units-at
+    call unit-dir, read term
+  walk list
+    call items-of, read seen
+    hook next
+      take site, name pair
+      save slug, read pair/0
+      save one, read pair/1
+      save path
+        call node-path/join
+          read units-at
+          text <{slug}.ts>
+      fork test
+        hook test
+          call not
+            call fs/exists-sync, read path
+        hook hold
+          turn next
+      save bytes
+        call fs/read-file-sync, read path
+      save named
+        call named-imports
+          read one
+          read entry-names
+      save imports
+        call known-imports
+          read named
+          read seen
+          read whole
+          read previous
+      save foreign
+        call add
+          read foreign
+          call minus
+            read named/length
+            read imports/length
+      save module-path
+        call node-path/join
+          read term
+          read one/module
+      save source
+        call run-table/get
+          call read-key, read module-path
+      fork test
+        hook test
+          call is-nothing, read source
+        hook hold
+          save source
+            call sha
+              call fs/read-file-sync, read module-path
+      call put-member
+        read unit-rows
+        read slug
+        call make-unit-row
+          read one/module
+          read source
+          call face-of, read one
+          call imports-row
+            read imports
+            read seen
+            read unit-rows
+          call sha, read bytes
+      save size
+        call byte-length, read bytes
+      fork test
+        hook test
+          call is-above
+            read size
+            read largest-bytes
+        hook hold
+          save largest-slug, read slug
+          save largest-bytes, read size
+  # the shims: this run's, and where it was not whole, the last run's for the entries it did not reach, a failed or
+  # moved one marked failed
+  save shim-rows
+    call new-object
+  walk list
+    call member-pairs
+      call member
+        read previous
+        text <shims>
+    hook next
+      take site, name pair
+      fork test
+        hook test
+          call failed/has, read pair/0
+        hook hold
+          call put-member
+            read shim-rows
+            read pair/0
+            call with-failed, read pair/1
+        hook miss
+          fork test
+            hook test
+              call and
+                call not, read whole
+                call is-nothing
+                  call member
+                    read fresh
+                    read pair/0
+            hook hold
+              call put-member
+                read shim-rows
+                read pair/0
+                read pair/1
+  call merge-into
+    read shim-rows
+    read fresh
+  save table
+    call never-table
+  fork test
+    hook test
+      call and
+        call not, read drift
+        read whole
+    hook hold
+      save table
+        call new-array
+      walk list
+        call items-of, read run-table
+        hook next
+          take site, name pair
+          fork test
+            hook test
+              call not
+                call output-path
+                  read term
+                  call key-path, read pair/0
+            hook hold
+              call table/push, read pair
+  fork test
+    hook test
+      call not, read check
+    hook hold
+      call write-units-manifest
+        read manifest-path
+        call make-units-manifest
+          read id
+          read print
+          read table
+          read unit-rows
+          read shim-rows
+  save written, code 0
+  walk list
+    call items-of, read seen
+    hook next
+      take site, name pair
+      fork test
+        hook test
+          call truthy, read pair/1/written
+        hook hold
+          save written
+            call add
+              read written
+              code 1
+  save table-text, text <{table/length} rows>
+  fork test
+    hook test
+      call is-equal
+        call member
+          call member
+            read table
+            code 0
+          code 0
+        call untrackable
+    hook hold
+      save table-text, text <never holds>
+  save seconds
+    call rounded-seconds, read started
+  save distinct
+    call distinct-count, read engine-built
+  call log, text <term port-build --units: {order/length} entries in {seconds} s, {seen/size} units ({written} written, {removed} removed, {removed-shims/length} port files removed, largest host/unit/{largest-slug}.ts {largest-bytes} bytes), engine {engine-built/length} unit builds ({distinct} distinct units) and {reused} replays, {keeper-only} port units whose own text differs from another entry's emit, {disagree} disagree, {unmatched} emits with no interface found, {foreign} loads naming no unit, table {table-text}>
+  call log
+    call summary-line
+      read counts
+      read check
+  fork test
+    hook test
+      call or
+        call any-left, read counts
+        call or
+          call is-above
+            read disagree
+            code 0
+          call is-above
+            read stale-units/size
+            code 0
+    hook hold
+      call set-exit-failed
+  fork test
+    hook test
+      call and
+        call flag, text <--stage-check>
+        call not, read check
+    hook hold
+      fork test
+        hook test
+          call exit-failed
+        hook hold
+          call log, text <term port-build --stage-check: step 2 not run, step 1 did not build every port>
+          send back
+      call stage-two-units
+        read term
+        read planned/decks
+        read lock
+        read jobs
+
+# ---- `--stage-check` under --units ----
+
+bind stage-units-answer
+  take tally, like text
+  take lines, like list, like text
+  take files, like dynamic
+  like dynamic
+  case node
+    text <<({ tally: $tally, lines: $lines, files: $files })>>
+
+# one file step 1 would write for an entry, written under the stage-check scratch folder, its path and hash kept
+task stage-put
+  take term, like text
+  take files, like dynamic
+  take path, like text
+  take content, like text
+  like void
+  save fs
+    call quiet
+  save at
+    call node-path/relative
+      read term
+      read path
+  save scratch
+    call node-path/join
+      call stage-scratch, read term
+      read at
+  call fs/mkdir-sync
+    call node-path/dirname, read scratch
+    call recursive-option
+  call fs/write-file-sync
+    read scratch
+    read content
+  call files/push
+    call two-of
+      read at
+      call sha, read content
+
+# one entry's turn in --stage-check's step 2 under --units: the entry compiled with the working tree's engine (stage1),
+# each file step 1 would write for it written under tmp/self-host/stage-check/, with its hash. `gone`: its source went
+# since the run began
+task stage-units-turn
+  take work, like dynamic
+  take term, like text
+  take root, like text
+  take file, like text
+  like dynamic
+  save compiler, read work/c
+  save name
+    call node-path/relative
+      read term
+      read file
+  save source
+    call source-of, read file
+  save no-lines
+    make list
+  fork test
+    hook test
+      call is-nothing, read source
+    hook hold
+      send back
+        call stage-units-answer
+          text <gone>
+          read no-lines
+          call new-array
+  save compiled
+    call compile-entry
+      read work
+      read term
+      read root
+      read file
+      read source
+  save result
+    call member
+      read compiled
+      code 0
+  save edges
+    call member
+      read compiled
+      code 1
+  fork test
+    hook test
+      call not
+        call truthy, read result/ok
+    hook hold
+      save first
+        call member
+          read result/diagnostics
+          code 0
+      save first-name
+        call value-text
+          call member
+            read first
+            text <name>
+      save first-message
+        call value-text
+          call member
+            read first
+            text <message>
+      save lines
+        make list
+      call lines/push, text <  FAIL   {name}  (stage1 cannot compile it: {first-name} {first-message})>
+      send back
+        call stage-units-answer
+          text <failed>
+          read lines
+          call new-array
+  save files
+    call new-array
+  save units-at
+    call unit-dir, read term
+  walk list
+    call items-of, read result/modules
+    hook next
+      take site, name pair
+      save module, read pair/0
+      save own
+        call is-equal
+          read module
+          read file
+      fork test
+        hook test
+          call or
+            read own
+            call not
+              call work/ports/has, read module
+        hook hold
+          save slug
+            call unit-slug
+              read work
+              read term
+              read module
+          call stage-put
+            read term
+            read files
+            call node-path/join
+              read units-at
+              text <{slug}.ts>
+            call unit-text
+              read compiler
+              read result
+              read edges
+              read module
+              read pair/1/code
+              read own
+  save answer
+    call shim-of
+      read work
+      read term
+      read root
+      read file
+      read result
+  call stage-put
+    read term
+    read files
+    read answer/shim-path
+    read answer/shim
+  save entry-run, read answer/run
+  fork test
+    hook test
+      call and
+        call is-something, read entry-run
+        call is-something, read entry-run/text
+    hook hold
+      call stage-put
+        read term
+        read files
+        call run-path-of, read answer/shim-path
+        read entry-run/text
+  send back
+    call stage-units-answer
+      text <same>
+      read no-lines
+      read files
+
+bind stage-unit-counts
+  like dynamic
+  case node
+    text <<({ failed: 0, gone: 0 })>>
+
+# every path step 2 made, with the hashes it made it with, by path (as JavaScript's localeCompare orders them)
+bind made-sorted
+  take made, like dynamic
+  like list, like dynamic
+  case node
+    text <<[...$made].sort(([a], [b]) => a.localeCompare(b))>>
+
+bind add-made
+  take made, like dynamic
+  take path, like text
+  take hash, like text
+  like void
+  case node
+    text <<void $made.set($path, ($made.get($path) ?? new Set()).add($hash))>>
+
+bind step-lines
+  take step1, like dynamic
+  like text
+  case node
+    text <<[...$step1].map(([path, hash]) => `${path} ${hash}`).join("\n")>>
+
+# STEP 2 of `--stage-check` under --units (decision 030 section 1, 036, spec-1339 section 7 step 4): every chosen entry
+# compiled again through the working tree's compile-separate, which resolves to the shims and units step 1 wrote
+# (stage1), and every file step 1 writes for it held byte for byte against step 1's. Step 1's files are hashed while the
+# lock is held, then the lock is freed. Its store is its own, namespaced by step 1's output, only the current kept
+task stage-two-units
+  mark async
+  take term, like text
+  take plan, like list, like plan-deck
+  take lock, like dynamic
+  take jobs, like number
+  like void
+  call set-recording, false
+  save fs
+    call quiet
+  save step1
+    call new-map
+  save hash-into
+    task
+      take path, like text
+      like void
+      fork test
+        hook test
+          call fs/exists-sync, read path
+        hook hold
+          call step1/set
+            call node-path/relative
+              read term
+              read path
+            call sha
+              call fs/read-file-sync, read path
+  save units-at
+    call unit-dir, read term
+  fork test
+    hook test
+      call fs/exists-sync, read units-at
+    hook hold
+      walk list
+        call sorted-texts
+          call fs/readdir-sync, read units-at
+        hook next
+          take site, name entry
+          call hash-into
+            call node-path/join
+              read units-at
+              read entry
+  save order
+    make list
+  walk list
+    read plan
+    hook next
+      take site, name one
+      walk list
+        read one/files
+        hook next
+          take site, name planned-file
+          save shim-path
+            call port-path
+              read one/root
+              read planned-file/file
+          call hash-into, read shim-path
+          call hash-into
+            call run-path-of, read shim-path
+          call order/push
+            make order-item
+              bind root, read one/root
+              bind file, read planned-file/file
+              bind name
+                call node-path/relative
+                  read term
+                  read planned-file/file
+  fork test
+    hook test
+      call is-something, read lock
+    hook hold
+      call lock/free
+  save namespace
+    call cut-to
+      call sha
+        call step-lines, read step1
+      code 32
+  save stage-store
+    call project-home
+      read term
+      text <port-unit-stage1>
+  save store
+    call node-path/join
+      read stage-store
+      read namespace
+  fork test
+    hook test
+      call fs/exists-sync, read stage-store
+    hook hold
+      walk list
+        call fs/readdir-sync, read stage-store
+        hook next
+          take site, name old
+          fork test
+            hook test
+              call is-unequal
+                read old
+                read namespace
+            hook hold
+              call node-fs/rm-sync
+                call node-path/join
+                  read stage-store
+                  read old
+                call remove-options
+  save counts
+    call stage-unit-counts
+  save made
+    call new-map
+  save turns
+    call new-array
+  save tally
+    make build-tally
+      bind counts, read counts
+      bind done, code 0
+      bind taken, code 0
+      bind total, read order/length
+  save arrive
+    task
+      take at, like number
+      take turn, like dynamic
+      like void
+      call put-member
+        read turns
+        read at
+        read turn
+      walk list
+        call endless-rounds
+        hook next
+          take site, name round
+          save next-turn
+            call member
+              read turns
+              read tally/taken
+          fork test
+            hook test
+              call not
+                call truthy, read next-turn
+            hook hold
+              halt
+          walk list
+            read next-turn/lines
+            hook next
+              take site, name line
+              call log, read line
+          fork test
+            hook test
+              call is-unequal
+                read next-turn/tally
+                text <same>
+            hook hold
+              call count-up
+                read counts
+                read next-turn/tally
+          walk list
+            read next-turn/files
+            hook next
+              take site, name made-file
+              call add-made
+                read made
+                read made-file/0
+                read made-file/1
+          call put-member
+            read turns
+            read tally/taken
+            call build-nothing
+          save tally/taken
+            call add
+              read tally/taken
+              code 1
+  fork test
+    hook test
+      call or
+        call is-equal
+          read jobs
+          code 1
+        call is-below
+          read order/length
+          code 2
+    hook hold
+      save stage1
+        call working-compiler, read term
+      save work
+        call units-work-of
+          read term
+          read stage1
+          read store
+      save at, code 0
+      walk list
+        read order
+        hook next
+          take site, name item
+          call apply-two
+            read arrive
+            read at
+            call stage-units-turn
+              read work
+              read term
+              read item/root
+              read item/file
+          save at
+            call add
+              read at
+              code 1
+    hook miss
+      save work-list
+        make list
+      save at, code 0
+      walk list
+        read order
+        hook next
+          take site, name item
+          call work-list/push
+            make fan-job
+              bind at, read at
+              bind name, read item/name
+              bind job
+                call units-job
+                  read item/root
+                  read item/file
+                  read store
+          save at
+            call add
+              read at
+              code 1
+      save flags
+        make list
+      call flags/push, text <--stage-two>
+      call fan-out
+        read jobs
+        read flags
+        read work-list
+        read arrive
+  save same, code 0
+  save differ, code 0
+  walk list
+    call made-sorted, read made
+    hook next
+      take site, name pair
+      save path, read pair/0
+      save hashes, read pair/1
+      save theirs
+        call step1/get, read path
+      fork test
+        hook test
+          call and
+            call is-equal
+              read hashes/size
+              code 1
+            call and
+              call is-something, read theirs
+              call hashes/has, read theirs
+        hook hold
+          save same
+            call add
+              read same
+              code 1
+          turn next
+      save differ
+        call add
+          read differ
+          code 1
+      save live-path
+        call node-path/join
+          read term
+          read path
+      save before, text <>
+      fork test
+        hook test
+          call fs/exists-sync, read live-path
+        hook hold
+          save before
+            call fs/read-file-sync
+              read live-path
+              text <utf8>
+      save after
+        call fs/read-file-sync
+          call node-path/join
+            call stage-scratch, read term
+            read path
+          text <utf8>
+      save ways, text <>
+      fork test
+        hook test
+          call is-above
+            read hashes/size
+            code 1
+        hook hold
+          save ways, text <stage1 emits it {hashes/size} ways, >
+      call log, text <  DIFFER {path}  ({ways}{first-difference(before, after)})>
+  save where
+    call node-path/relative
+      read term
+      call stage-scratch, read term
+  call log, text <term port-build --stage-check: step 2 {same} same, {differ} differ, {counts/failed} failed (units and shims, stage1 output in {where})>
+  fork test
+    hook test
+      call or
+        call is-above
+          read differ
+          code 0
+        call is-above
+          read counts/failed
+          code 0
+    hook hold
+      call set-exit-failed
+
+# the plan's places LONGEST FIRST, by the number of units the last manifest says each entry's closure holds (none known:
+# the biggest), ties in the plan's order
+bind longest-first
+  take keys, like list, like text
+  take previous, like dynamic
+  like list, like number
+  case node
+    text <<(() => { const previous = $previous; const closure = new Map(); const sizeOf = (slug) => { let size = closure.get(slug); if (size === undefined) { const reached = new Set([slug]); const queue = [slug]; while (queue.length > 0) { for (const dep of Object.keys(previous?.units[queue.pop()]?.imports ?? {})) { if (!reached.has(dep)) { reached.add(dep); queue.push(dep) } } } size = reached.size; closure.set(slug, size) } return size }; const sizes = $keys.map((key) => { const row = previous?.shims[key]; return row === undefined ? Number.MAX_SAFE_INTEGER : sizeOf(row.unit) }); return sizes.map((_, at) => at).sort((a, b) => sizes[b] - sizes[a] || a - b) })()>>
+
+# a units job for a worker of THE JOBS
+bind units-job
+  take root, like text
+  take file, like text
+  take store, like text
+  like dynamic
+  case node
+    text <<({ root: $root, file: $file, store: $store, units: true })>>
+
 # ---- a worker ----
 
 bind send-reply
@@ -4128,6 +7733,13 @@ task port-worker
         call load-stage0, read term
       save compiler, read loaded/compiler
   call forget-outside
+  save units
+    call flag, text <--units>
+  fork test
+    hook test
+      read units
+    hook hold
+      call set-recording, false
   fork test
     hook test
       read two
@@ -4135,6 +7747,11 @@ task port-worker
       call set-recording, false
       save compiler
         call working-compiler, read term
+  save check
+    call flag, text <--check>
+  # THE UNITS: one work per store this process is handed (one a run)
+  save unit-works
+    call new-map
   save run
     make build-run
       bind term, read term
@@ -4159,6 +7776,47 @@ task port-worker
       like void
       fork
         mark unsafe
+        # THE UNITS: each turn traces its own compile, and step 2 of --stage-check compiles with stage1
+        fork test
+          hook test
+            call truthy, read job/units
+          hook hold
+            save work
+              call unit-works/get, read job/store
+            fork test
+              hook test
+                call is-nothing, read work
+              hook hold
+                save work
+                  call units-work-of
+                    read term
+                    read compiler
+                    read job/store
+                call unit-works/set
+                  read job/store
+                  read work
+            fork test
+              hook test
+                read two
+              hook hold
+                call send-reply
+                  call answer-reply
+                    call stage-units-turn
+                      read work
+                      read term
+                      read job/root
+                      read job/file
+              hook miss
+                call send-reply
+                  call answer-reply
+                    call units-turn
+                      make units-run
+                        bind term, read term
+                        bind work, read work
+                        bind check, read check
+                      read job/root
+                      read job/file
+            send back
         fork test
           hook test
             read two

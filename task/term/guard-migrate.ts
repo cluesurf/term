@@ -30,7 +30,11 @@ import type { GroupNode } from '@term/make/code/parser/narrow'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
 const TERM = TERM_ROOT
@@ -117,7 +121,7 @@ function migrate(where: string, text: string, build: (text: string) => ReturnTyp
   const before = build(text)
   const after = build(next.text)
   // the rewrite adds a line, so in a TEST file every `want` after it is tagged with a line one later
-  // (call/code/test-preprocess.ts: `want-left-<line>`, `want:<line>`, `line <n> did not hold`): those tags, and only
+  // (call/code/work/preprocess/test-rewriting.tree: `want-left-<line>`, `want:<line>`, `line <n> did not hold`): those tags, and only
   // those, are read without their number. Every other byte must be the same
   const untagged = (typescript: string): string =>
     carriesTests(text) ? typescript.replace(/(want(?:Left|Right|Snapshot)|want:|want-(?:left|right|snapshot)-|line )\d+/g, '$1#') : typescript
@@ -138,7 +142,7 @@ function migrate(where: string, text: string, build: (text: string) => ReturnTyp
   }
 }
 
-const tested = (text: string): string => (carriesTests(text) ? readable(text).text : text)
+const tested = (text: string): string => (carriesTests(text) ? readable(text, noSnapshots()).text : text)
 
 if (process.argv.includes('--guides')) {
   const resolve = projectResolver(TERM)

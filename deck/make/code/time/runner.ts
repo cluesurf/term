@@ -6,7 +6,11 @@
 import type { Resolver } from '@term/make/code/compile/load'
 import type { Program } from '@term/make/code/compile/node'
 import type { BenchmarkResult } from '@term/make/code/time/stats'
-import { compiledOrThrown } from '@term/make/code/time/execute'
+import {
+  compiledOrThrown,
+  transformOrRefused,
+} from '@term/make/code/time/execute'
+import type { Transform } from '@term/make/code/time/execute'
 import * as harness from '@term/make/code/time/runner-harness'
 
 export type Benchmark = { name: string; entry: string }
@@ -47,6 +51,8 @@ export function runBenchmarks(input: {
   root: string
   warmup?: number
   iterations?: number
+  // the TypeScript to ES module transform: @term/call's bundle task, handed down (item term-self-host-001-1851)
+  transform?: Transform
 }): Promise<BenchmarkResult[]> {
   return harness.runBenchmarks(
     input.module.code,
@@ -54,5 +60,6 @@ export function runBenchmarks(input: {
     input.root,
     input.warmup ?? 10,
     input.iterations ?? 100,
+    transformOrRefused(input.transform),
   ) as Promise<BenchmarkResult[]>
 }

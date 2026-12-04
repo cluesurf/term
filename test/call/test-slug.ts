@@ -1,7 +1,8 @@
 // A `test <phrase>` whose phrase starts with a digit names a task that starts with a letter. The phrase became
 // `task 2a-3b-1-is-found`, emitted as an identifier esbuild refused with `Syntax error "a"` and no pointer to the test
-// (deck/test/test/affine-synthesis.tree, 2026-10-05). The slug now takes a leading `test-`, in test-preprocess.ts
-// and in its port, call/code/work/test-text.tree, which this holds equal to it over a set of phrases.
+// (deck/test/test/affine-synthesis.tree, 2026-10-05). The slug now takes a leading `test-`, in the preprocessor
+// (call/code/work/preprocess/test-rewriting.tree, its TypeScript twin test-preprocess.ts until item 1164) and in
+// call/code/work/test-text.tree, which this holds equal to it over a set of phrases.
 // Run: npx tsx test/call/test-slug.ts
 
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -14,7 +15,10 @@ import {
   nativePrelude,
   withNativeEnv,
 } from '@term/make/code/compile/native'
-import { preprocessTests } from '@term/call/code/test-preprocess'
+import {
+  noRewriteOptions,
+  preprocessTests,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { tempDir } from '../temp'
 
 let pass = 0
@@ -42,7 +46,10 @@ const phrases = [
 ]
 
 const slugOf = (phrase: string): string => {
-  const done = preprocessTests(`test <${phrase}>\n  want hold, true\n`)
+  const done = preprocessTests(
+    `test <${phrase}>\n  want hold, true\n`,
+    noRewriteOptions(),
+  )
 
   return [...done.labels.keys()][0] ?? ''
 }
@@ -65,7 +72,7 @@ ok(
   preprocessed[1],
 )
 
-// the port, compiled as it is written, beside the TypeScript it was ported from
+// test-text.tree, compiled as it is written, beside the preprocessor
 const file = new URL(
   '../../deck/call/code/work/test-text.tree',
   import.meta.url,
@@ -124,9 +131,9 @@ if (built.ok) {
   const ported = phrases.map(phrase => mod.slugify(phrase))
 
   ok(
-    'the port slugs every phrase as the TypeScript does',
+    'test-text.tree slugs every phrase as the preprocessor does',
     ported.join('|') === preprocessed.join('|'),
-    `port ${ported.join(' | ')}\n        ts   ${preprocessed.join(' | ')}`,
+    `test-text ${ported.join(' | ')}\n        rewriting ${preprocessed.join(' | ')}`,
   )
 }
 

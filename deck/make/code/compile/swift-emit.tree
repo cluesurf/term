@@ -30,6 +30,7 @@ load @term/base/text
   find char-at
   find char-code-at
   find substring
+  find index-of
   find starts-with
   find ends-with
   find split
@@ -64,6 +65,7 @@ load ./swift-names
   find swift-quote
 
 load ./backend-shapes
+  find worn-part
   find collection-call
   find collection-read
   find string-call
@@ -196,6 +198,9 @@ form swift-facts
   link mask-methods, like hash, like text, like boolean
   link mask-of, like hash, like text, like text
   link instance-targets, like hash, like text, like list, like text
+  # each instance's parts by `<mask>:<target>`: its own mask's tasks and each ancestor's it carries
+  # (backend-shapes.tree `worn-parts-of`)
+  link worn-parts, like hash, like text, like list, like worn-part
   link impl-fn, like hash, like text, like statement
   link aliases, like hash, like text, like boolean
   link lend-params, like hash, like text, like hash, like number, like text
@@ -322,6 +327,13 @@ form swift-state
   # a match arm's subject, by name, and the case the arm narrowed it to: a field write there rebuilds the case
   # (decision 115 section 3)
   link arm-cases, like hash, like text, like text
+  # set while a value is written where its type is already said (an annotated binding, an assignment): a case of a
+  # generic form whose type argument nothing constrains is then written bare (`.none`), its type read off that place
+  # (term-self-host-001-1871)
+  link contextual, like boolean
+  # `subject/field` keys of the fields the match arm being written writes on the subject it narrowed: such a field is
+  # read off the subject, never off the arm's bound local, which the write leaves behind (term-self-host-001-1981)
+  link arm-field-writes, like hash, like text, like boolean
 
 task new-swift-state
   take needs, like hash, like text, like boolean
@@ -359,6 +371,8 @@ task new-swift-state
       bind inner-keys, make hash
       bind inner-rendering, make list
       bind arm-cases, make hash
+      bind contextual, false
+      bind arm-field-writes, make hash
 
 # ---- small helpers ----
 
@@ -606,6 +620,38 @@ task walked-type
     miss
       back expression-type(node)
 
+# whether a kind is a host value, Swift's `Any`, which only a JSON read reads into (term-self-host-001-2163)
+task swift-host-kind
+  take kind, like text
+  like boolean
+  mark private
+
+  back or(is-equal(kind, <dynamic>), is-equal(kind, <unknown>))
+
+# a path through a host value that went through a key on the way (`table/{capability}`, and `table/{capability}/kind`
+# after it): a JSON read all the way, since a key names no Swift member (term-self-host-001-2163)
+task swift-keyed-host
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case member
+      # links rename the case's fields in declaration order: target, name, index (trap T-2146)
+      link host-target
+      link host-name
+      link host-index
+      fork test, not(swift-host-kind(kind-of-node(host-target)))
+        hold
+          back false
+      sift host-index
+        case some
+          back true
+        case none
+          back swift-keyed-host(host-target)
+    miss
+      back false
+
 task is-awaited
   take node, like expression
   like boolean
@@ -798,6 +844,9 @@ task swift-type
           # a value typed `exception` is the carrier a caught raise is, whatever its props argument (decision 085)
           fork test, is-equal(type-name, <exception>)
             hold
+              # the carrier's class is the exception prelude's, so a field or a list typed `exception` in a program
+              # that raises nothing asks for it too (exception.tree's bundle link list, term-self-host-001-2077)
+              mark-need(st, <exception>)
               back <TermException>
           fork test, facts/opaque/has(type-name)
             hold
@@ -1257,7 +1306,33 @@ task view
   fork test, or(and(is-unequal(name, <>), st/plain-names/has(name)), owned-path(target, facts))
     hold
       back emit-expr(target, field-scope, st, facts)
+  # a raise's frames are the carrier's own `[String]` (TermException's `flow`), never a SeedList: read through `.data`,
+  # a walk, `size(problem/flow)` and `problem/flow/length` failed swiftc (value of type '[String]' has no member 'data',
+  # term-self-host-001-1984)
+  fork test, is-caught-flow(target)
+    hold
+      back emit-expr(target, field-scope, st, facts)
   back <{swift-target(target, field-scope, st, facts)}.data>
+
+# a raise's frames, `problem/flow` on a caught exception
+task is-caught-flow
+  take target, like expression
+  like boolean
+  mark private
+
+  sift target
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back false
+        case none
+          save holder, named-of(expression-type(member-target))
+          back and(is-equal(member-name, <flow>), is-equal(holder, <exception>))
+    miss
+      back false
 
 # the target a member read is written after. A call written as more than one primary, a bind's text such as
 # `true ? $a : $b`, is put in parentheses, or `.size` reads off its last operand only (item 1201)
@@ -1625,6 +1700,14 @@ task value-raises
     case closure
       link closure-params
       link closure-body
+      link closure-result
+      link closure-async
+      # an asynchronous closure is spelled `async throws` whatever its body raises (emit-closure), so a `rethrows`
+      # callee given one throws to Swift and needs the `try`: `await withLock(.., lockedWork: { () async throws -> Void
+      # in .. })` failed swiftc (call can throw, but it is not marked with 'try', term-self-host-001-1985)
+      fork test, closure-async
+        hold
+          back true
       walk names-in(block-handles(closure-body))
         take name
         fork test, or(facts/throwing/has(name), st/raising-slots/has(name))
@@ -2054,6 +2137,17 @@ task emit-binary
           fork test, or(or(is-equal(op, <\<>), is-equal(op, <\>>)), or(is-equal(op, <\<=>), is-equal(op, <\>=>)))
             hold
               back need(st, <text>, <({mark}TermText.compare({left-text}, {right-text}) {op} 0)>)
+      # a loose value compares deeply, as on TypeScript and Kotlin: by the `==` of whatever Equatable type it holds when
+      # the other holds that type too, and unequal otherwise. Swift's own `==` over two `Any` found no Equatable and took
+      # the RawRepresentable or metatype overload, which swiftc refused (item 0764). A local generic opens the
+      # existential, so the closure needs no prelude, and the operands are evaluated outside it, left first
+      fork test, and(or(is-equal(op, <==>), is-equal(op, <!=>)), or(swift-host-kind(left-kind), swift-host-kind(right-kind)))
+        hold
+          save compared, <({mark}\{ (a: Any, b: Any) -\> Bool in func same\<T: Equatable\>(_ x: T) -\> Bool \{ (b as? T) == x \}; if let x = a as? any Equatable \{ return same(x) \}; return false \}({left-text}, {right-text}))>
+          fork test, is-equal(op, <!=>)
+            hold
+              back <(!{compared})>
+          back compared
       save arithmetic, and(or(or(is-equal(op, <+>), is-equal(op, <->)), is-equal(op, <*>)), and(is-equal(left-kind, <number>), is-equal(right-kind, <number>)))
       # a counted step the range fact proved cannot overflow is the wrapping `&+`
       fork test, and(arithmetic, facts/is-proven(node))
@@ -2115,6 +2209,20 @@ task is-void-record
       back is-equal(record-name, <void>)
     case unit
       back true
+    miss
+      back false
+
+# is this a case of a form with cases, built (`make none`, `make(some, x)`)
+task is-case-made
+  take node, like expression
+  take facts, like swift-facts
+  like boolean
+  mark private
+
+  sift node
+    case record
+      link record-name
+      back facts/variant-set/has(record-name)
     miss
       back false
 
@@ -2873,6 +2981,9 @@ task emit-record
       fork test, facts/variant-set/has(record-name)
         hold
           save owner-name, named-of(node-type)
+          # read once for this case: its fields are values of their own, with no place to read a type off
+          save contextual, st/contextual
+          save st/contextual, false
           # the fields in the case's declared order, a left-out (`need false`) field its type's empty value, as a struct's
           # is below: Swift has no default for an associated value, and `make(pin)` with its maybe field left out was
           # `.pin`, which swiftc refuses (item term-self-host-001-1126)
@@ -2948,7 +3059,9 @@ task emit-record
               miss
                 push(spelled, <_>)
           save owner, <>
-          fork test, any-free
+          # where the place says the type, the case is written bare: named `Never`, `save event, make none` then
+          # `save event, make(some, parse(line))` was `Maybe<Never>.none` into a `Maybe<Any>` (item 1871)
+          fork test, and(any-free, not(contextual))
             hold
               save owner, <{before-angle(swift-type(node-type, st, facts))}\<{join-texts(spelled, <, >)}\>>
           fork test, is-above(labelled/length, 0)
@@ -3188,6 +3301,32 @@ task emit-member
           save slot, st/slot-names/get(target-name)
           save list-text, view(slot/list, field-scope, st, facts)
           back <{list-text}[{emit-expr(slot/index, field-scope, st, facts)}].{camel(member-name)}>
+      # a read of a host value by a key is a JSON read: by a text key the field of that name, by a number the item,
+      # and a field name or a literal slot after such a read the same. As a subscript of the value itself swiftc
+      # refused it (`lists.data[access]`, value of type 'Any' has no member 'data', term-self-host-001-2163, Rust's 2146)
+      fork test, swift-host-kind(kind-of-node(member-target))
+        hold
+          sift member-index
+            case some
+              link host-key
+              save host-text, emit-expr(member-target, field-scope, st, facts)
+              save key-text, emit-expr(host-key, field-scope, st, facts)
+              save key-kind, kind-of-node(host-key)
+              fork test, or(is-equal(key-kind, <number>), is-equal(key-kind, <float>))
+                hold
+                  back <json.getItem({host-text}, Int({key-text}))>
+              fork test, is-equal(key-kind, <string>)
+                hold
+                  back <json.getField({host-text}, {key-text})>
+              back <json.getField({host-text}, "\\({key-text})")>
+            case none
+              fork test, swift-keyed-host(member-target)
+                hold
+                  save host-text, emit-expr(member-target, field-scope, st, facts)
+                  fork test, is-digits(member-name)
+                    hold
+                      back <json.getItem({host-text}, {member-name})>
+                  back <json.getField({host-text}, {json-quote(member-name)})>
       # a DYNAMIC segment subscripts the wrapper's storage
       sift member-index
         case some
@@ -3217,6 +3356,11 @@ task emit-member
         hold
           fork test, has-text(field-scope/get(target-name), member-name)
             hold
+              # a field the arm writes is read off the subject, so a read after the write sees it: the bound local is
+              # the value before the write (term-self-host-001-1981)
+              fork test, and(st/arm-field-writes/has(<{target-name}/{member-name}>), st/arm-cases/has(target-name))
+                hold
+                  back arm-read(member-target, st/arm-cases/get(target-name), field-scope/get(target-name), member-name, expression-type(node), field-scope, st, facts)
               back camel(member-name)
       # a dock module's member with no `-` is the host's spelling (backend-names `host-spelled`)
       fork test, and(and(is-unequal(target-name, <>), facts/aliases/has(target-name)), host-spelled(member-name))
@@ -3815,9 +3959,56 @@ task emit-let
             case none
               save nothing, 0
       save word, binding-word(let-name, let-mutable, st, facts)
-      back <{word} {vname(let-name)}{annotation} = {emit-expr(let-init, field-scope, st, facts)}>
+      # an annotated binding says the case's type (item 1871)
+      save st/contextual, and(is-unequal(annotation, <>), is-case-made(let-init, facts))
+      save init-text, emit-expr(let-init, field-scope, st, facts)
+      save st/contextual, false
+      back <{word} {vname(let-name)}{annotation} = {init-text}>
     miss
       back <>
+
+# a field of a match subject read in the arm that narrowed it to `label` and writes that field: the subject's own case,
+# read as it stands, which arm-write rebuilds (term-self-host-001-1981)
+task arm-read
+  take subject-node, like expression
+  take label, like text
+  take fields, like list, like text
+  take field-name, like text
+  take read-type, like maybe, like type
+  take field-scope, like hash, like text, like list, like text
+  take st, like swift-state
+  take facts, like swift-facts
+  like text
+  mark private
+
+  save subject-text, emit-expr(subject-node, field-scope, st, facts)
+  save subject-form, named-of(expression-type(subject-node))
+  # the closure's result spelled, since swiftc gives up on one it infers (failed to produce diagnostic), unless the case
+  # holds the field as a plain array (field-lists), whose spelling is not the list type's
+  save signature, <>
+  fork test, not(facts/field-lists/has(<{label}/{field-name}>))
+    hold
+      sift read-type
+        case some
+          save signature, <() -\> {swift-type(read-type, st, facts)} in >
+        case none
+          save nothing, 0
+  # a case held by node class: the field off its node
+  fork test, facts/node-cases/has(label)
+    hold
+      save held, facts/node-cases/get(label)
+      fork test, is-equal(subject-form, held/form)
+        hold
+          back <(\{ {signature}if case let .{camel(label)}(__readNode) = {subject-text} \{ return __readNode.{camel(field-name)} \}; fatalError() \}())>
+  save binds, make list
+  walk fields
+    take field
+    fork test, is-equal(field, field-name)
+      hold
+        push(binds, <__read>)
+      miss
+        push(binds, <_>)
+  back <(\{ {signature}if case let .{camel(label)}({join-texts(binds, <, >)}) = {subject-text} \{ return __read \}; fatalError() \}())>
 
 # a field of a match subject written in the arm that narrowed it to `label`: the value first, then the case rebuilt over
 # the subject's own fields as they stand, so a second write in the arm keeps the first (decision 115 section 3)
@@ -3995,7 +4186,11 @@ task emit-assign
         case none
           save nothing, 0
       save target-text, emit-expr(assign-target, field-scope, st, facts)
-      back <{target-text} {op} {emit-expr(assign-value, field-scope, st, facts)}>
+      # the place saved to says the case's type (item 1871)
+      save st/contextual, and(is-equal(op, <=>), is-case-made(assign-value, facts))
+      save value-text, emit-expr(assign-value, field-scope, st, facts)
+      save st/contextual, false
+      back <{target-text} {op} {value-text}>
     miss
       back <>
 
@@ -4195,7 +4390,7 @@ task emit-throw
           back <throw (\{ () -\> TermException in let told = TermException(host: "", form: "failure", note: {emit-expr(thrown, field-scope, st, facts)}, code: "", time: 0, link: nil, base: nil){tell-part}; return told \})(){at}>
       fork test, exception-record
         hold
-          back <throw try (\{ () throws -\> TermException in let raised = {emit-expr(thrown, field-scope, st, facts)}; let told = TermException(host: raised.host, form: raised.form, note: raised.note, code: raised.code, time: raised.time, link: raised.link, base: raised){tell-part}; return told \})(){at}>
+          back <throw try (\{ () throws -\> TermException in let raised = {emit-expr(thrown, field-scope, st, facts)}; let told = TermException(host: raised.host, form: raised.form, note: raised.note, code: raised.code, time: raised.time, link: raised.link, base: raised, kind: {swift-quote(swift-raise-identity(node))}){tell-part}; return told \})(){at}>
       back <throw termException({emit-expr(thrown, field-scope, st, facts)}){at}>
     miss
       back <>
@@ -4431,6 +4626,45 @@ task local-of
         save out, one/local
   back out
 
+# the `form` a raise of the arm's form carries: the written name (check/extend `written-form`), where the program may
+# have split it by file (`refusal__in0_1`, check/scope). The record is still cast by the split name
+task swift-raised-form
+  take label, like text
+  like text
+  mark private
+
+  save at, index-of(label, <__in>, 0)
+  fork test, is-below(at, 0)
+    hold
+      back label
+  back substring(label, 0, at)
+
+# WHICH FORM (rulings 1950 and 1956, item term-self-host-001-1942): an arm naming a declared form matches a raise of
+# that form alone, told by the identity both carry. A raise with no identity (a text raised as `failure`, a host's or a
+# prelude's) is told by `form` alone, and so is an arm whose name no declared form has
+task swift-identity-guard
+  take subject, like text
+  take identity, like text
+  like text
+  mark private
+
+  fork test, is-equal(identity, <>)
+    hold
+      back <>
+  back < where {subject}.kind.isEmpty || {subject}.kind == {swift-quote(identity)}>
+
+# the raised form's identity, `''` for a raise that names no declared form (item term-self-host-001-1942)
+task swift-raise-identity
+  take node, like statement
+  like text
+  mark private
+
+  sift node
+    case throw
+      back identity
+    miss
+      back <>
+
 task emit-match
   take node, like statement
   take depth, like number
@@ -4495,11 +4729,13 @@ task emit-match
             save shared-names, make list
             save link-names, make list
             save matched, false
+            save arm-identity, <>
             walk match-exception-arms
               take one
               fork test, and(not(matched), is-equal(one/label, arm/label))
                 hold
                   save matched, true
+                  save arm-identity, one/identity
                   walk one/shared
                     take name
                     push(shared-names, name)
@@ -4531,7 +4767,7 @@ task emit-match
                     miss
                       push(lines, <{pad(arm-depth)}let {camel(one/local)} = {subject}.{camel(one/field)}>)
             push(lines, body-text)
-            push(arms, <{pad(inner)}case {json-quote(arm/label)}:\n{join-texts(lines, <\n>)}>)
+            push(arms, <{pad(inner)}case {json-quote(swift-raised-form(arm/label))}{swift-identity-guard(subject, arm-identity)}:\n{join-texts(lines, <\n>)}>)
           sift match-otherwise
             case some
               link other
@@ -4680,6 +4916,36 @@ task emit-case-arm
     take given
     add-text(arm-bound, given)
   save st/bound-names, arm-bound
+  # AN ARM FIELD NAMED LIKE AN OUTER LIST is a new local, the field's own shared list: the outer name's lending and
+  # owning end in the arm. Kept, `walk generics` over a case's `generics` field, inside an arm over the lent parameter
+  # `generics`, walked the field as the plain array the parameter is (term-self-host-001-2155, Rust's 2149)
+  save outer-plain, st/plain-names
+  save outer-owned, st/owned-names
+  save shadowed, make list
+  walk reads
+    take field
+    save field-local, local-of(locals, field)
+    fork test, and(not(facts/field-lists/has(<{label}/{field}>)), or(outer-plain/has(field-local), outer-owned/has(field-local)))
+      hold
+        push(shadowed, field-local)
+  fork test, is-above(shadowed/length, 0)
+    hold
+      save unplain, make hash
+      walk outer-plain/keys()
+        take key
+        save unplain/{key}, outer-plain/get(key)
+      save unowned, make hash
+      walk outer-owned/keys()
+        take key
+        save unowned/{key}, outer-owned/get(key)
+      walk shadowed
+        take one
+        unplain/delete(one)
+        unowned/delete(one)
+      save st/plain-names, unplain
+      save st/owned-names, unowned
+  save outer-field-writes, st/arm-field-writes
+  save st/arm-field-writes, arm-field-writes-of(arm/body, subject-name, outer-field-writes)
   # a case held by node class binds its node and reads the fields the arm reads off it
   fork test, facts/node-cases/has(label)
     hold
@@ -4688,7 +4954,10 @@ task emit-case-arm
         hold
           save keep, and(has-text(st/spares, held/form), consumed)
           save body-text, arm-block(arm/body, arm-depth, branch-scope, st, facts)
+          save st/plain-names, outer-plain
+          save st/owned-names, outer-owned
           save st/bound-names, outer-bound
+          save st/arm-field-writes, outer-field-writes
           fork test, and(not(keep), is-equal(reads/length, 0))
             hold
               back <{pad(inner)}case .{camel(label)}:\n{body-text}>
@@ -4718,7 +4987,7 @@ task emit-case-arm
             push(bound-parts, <_>)
       save pattern, <case let .{camel(label)}({join-texts(bound-parts, <, >)}):>
   # a field the variant owns as a plain array binds a plain array, which the arm only reads
-  save outer-plain, st/plain-names
+  save arm-plain, st/plain-names
   save owned-locals, make list
   walk fields
     take field
@@ -4728,17 +4997,57 @@ task emit-case-arm
   fork test, is-above(owned-locals/length, 0)
     hold
       save widened, make hash
-      walk outer-plain/keys()
+      walk arm-plain/keys()
         take key
-        save widened/{key}, outer-plain/get(key)
+        save widened/{key}, arm-plain/get(key)
       walk owned-locals
         take one
         save widened/{one}, <read>
       save st/plain-names, widened
   save arm-text, arm-block(arm/body, arm-depth, branch-scope, st, facts)
   save st/plain-names, outer-plain
+  save st/owned-names, outer-owned
   save st/bound-names, outer-bound
+  save st/arm-field-writes, outer-field-writes
   back <{pad(inner)}{pattern}\n{arm-text}>
+
+# the `subject/field` keys of `outer` and of every field of `name` the statements write (term-self-host-001-1981)
+task arm-field-writes-of
+  take body, like list, like statement
+  take name, like text
+  take outer, like hash, like text, like boolean
+  like hash, like text, like boolean
+  mark private
+
+  save out, make hash
+  walk outer/keys()
+    take key
+    out/set(key, true)
+  fork test, is-equal(name, <>)
+    hold
+      back out
+  walk reach-statements(body, type-and-span())/statements
+    take one
+    sift one
+      case assign
+        link assign-target
+        sift assign-target
+          case member
+            link member-target
+            link member-name
+            link member-index
+            sift member-index
+              case none
+                fork test, is-equal(variable-name-of(member-target), name)
+                  hold
+                    out/set(<{name}/{member-name}>, true)
+              case some
+                save nothing, 0
+          miss
+            save nothing, 0
+      miss
+        save nothing, 0
+  back out
 
 task emit-if
   take node, like statement
@@ -5057,10 +5366,17 @@ task emit-function
         fork test, has-text(mutated, param/name)
           hold
             save binder, <var>
+        # the shadow's closure answers the input's own type: a raising slot's is the throwing function type its
+        # parameter was written with, so `given` converts to it (affected-set's `interface-changed`, item
+        # term-self-host-001-1898: `() -> (String) -> Bool` refused the `(String) throws -> Bool` it returns)
+        save filled-type, param/type
+        fork test, own-slots/has(param/name)
+          hold
+            save filled-type, slot-raising(param/type)
         sift param/fallback
           case some
             link known
-            push(shadows, <{pad(add(depth, 1))}{binder} {vname(param/name)} = {body-default-text(param/name, param/type, known, st, facts)}>)
+            push(shadows, <{pad(add(depth, 1))}{binder} {vname(param/name)} = {body-default-text(param/name, filled-type, known, st, facts)}>)
           case none
             save nothing, 0
       walk fn-params
@@ -5316,8 +5632,25 @@ task emit-mask
 
   sift node
     case mask
+      # renamed, so every field up to the parents in the case's order (traps T-1094, T-2146)
       link mask-name
       link mask-methods
+      link mask-tasks
+      link mask-stub
+      link mask-span
+      link mask-row
+      link mask-heads
+      link mask-parents
+      # the mask's parents are the protocols it inherits (`protocol FullAlg: LeftAlg, RightAlg`), so a bound by the
+      # mask holds each parent's too (item term-self-host-001-1788)
+      save supers, make list
+      walk mask-parents
+        take parent
+        push(supers, pascal(parent/mask))
+      save inherits, <>
+      fork test, is-above(supers/length, 0)
+        hold
+          save inherits, <: {join-texts(supers, <, >)}>
       save methods, make list
       fork test, facts/instance-targets/has(mask-name)
         hold
@@ -5339,11 +5672,42 @@ task emit-mask
                     push(methods, <{pad(add(depth, 1))}{line}>)
       fork test, is-above(methods/length, 0)
         hold
-          back <protocol {pascal(mask-name)} \{\n{join-texts(methods, <\n>)}\n{pad(depth)}\}>
-      back <protocol {pascal(mask-name)} \{\}>
+          back <protocol {pascal(mask-name)}{inherits} \{\n{join-texts(methods, <\n>)}\n{pad(depth)}\}>
+      back <protocol {pascal(mask-name)}{inherits} \{\}>
     miss
       back <>
 
+# an extension conforming a target to one mask, its methods the instance's tasks for that mask
+task extension-block
+  take mask, like text
+  take target, like text
+  take given, like list, like text
+  take depth, like number
+  take st, like swift-state
+  take facts, like swift-facts
+  like text
+  mark private
+
+  save methods, make list
+  walk given
+    take method
+    save key, <{target}:{method}>
+    save fn, make none
+    fork test, facts/impl-fn/has(key)
+      hold
+        save found, facts/impl-fn/get(key)
+        save fn, make(some, found)
+    save line, extension-method(fn, target, mask, st, facts)
+    fork test, is-unequal(line, <>)
+      hold
+        push(methods, <{pad(add(depth, 1))}{line}>)
+  fork test, is-above(methods/length, 0)
+    hold
+      back <extension {pascal(target)}: {pascal(mask)} \{\n{join-texts(methods, <\n>)}\n{pad(depth)}\}>
+  back <extension {pascal(target)}: {pascal(mask)} \{\}>
+
+# an instance's extensions: one for its own mask, and one for each ancestor it carries, with the tasks that ancestor
+# declares (backend-shapes.tree `worn-parts-of`, item term-self-host-001-1788)
 task emit-instance
   take node, like statement
   take depth, like number
@@ -5357,23 +5721,18 @@ task emit-instance
       link instance-mask
       link instance-target
       link instance-methods
-      save methods, make list
-      walk instance-methods
-        take method
-        save key, <{instance-target}:{method}>
-        save fn, make none
-        fork test, facts/impl-fn/has(key)
-          hold
-            save found, facts/impl-fn/get(key)
-            save fn, make(some, found)
-        save line, extension-method(fn, instance-target, instance-mask, st, facts)
-        fork test, is-unequal(line, <>)
-          hold
-            push(methods, <{pad(add(depth, 1))}{line}>)
-      fork test, is-above(methods/length, 0)
+      save pair, <{instance-mask}:{instance-target}>
+      save parts, make list
+      fork test, facts/worn-parts/has(pair)
         hold
-          back <extension {pascal(instance-target)}: {pascal(instance-mask)} \{\n{join-texts(methods, <\n>)}\n{pad(depth)}\}>
-      back <extension {pascal(instance-target)}: {pascal(instance-mask)} \{\}>
+          save parts, facts/worn-parts/get(pair)
+        miss
+          push(parts, make(worn-part, bind(mask, instance-mask), bind(methods, instance-methods)))
+      save blocks, make list
+      walk parts
+        take part
+        push(blocks, extension-block(part/mask, instance-target, part/methods, depth, st, facts))
+      back join-texts(blocks, <\n{pad(depth)}>)
     miss
       back <>
 

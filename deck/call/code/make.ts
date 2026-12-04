@@ -34,7 +34,11 @@ import {
   projectCache,
   projectCacheDir,
 } from '@term/call/code/cache-store'
-import { readable } from '@term/call/code/test-preprocess'
+// the test preprocessor's port (work/preprocess/test-rewriting.tree), item 1164
+import {
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import {
   isLockfileAt,
   isRoleFileAt,
@@ -237,7 +241,7 @@ export function buildable(
     }
   }
 
-  const unit = readable(source)
+  const unit = readable(source, noSnapshots())
 
   return { text: unit.text, generated: false, place: unit.place }
 }

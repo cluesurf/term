@@ -4,7 +4,11 @@
 // are time/profile.tree. This face keeps the names and the object input its callers know, and throws `CompileFailure`
 // for a file that does not compile.
 import type { Resolver } from '@term/make/code/compile/load'
-import { CompileFailure } from '@term/make/code/time/execute'
+import {
+  CompileFailure,
+  transformOrRefused,
+} from '@term/make/code/time/execute'
+import type { Transform } from '@term/make/code/time/execute'
 import {
   formatBytes,
   formatMemoryResult,
@@ -22,6 +26,8 @@ export async function runMemoryProfile(input: {
   resolve?: Resolver
   root: string
   name: string
+  // the TypeScript to ES module transform: @term/call's bundle task, handed down (item term-self-host-001-1851)
+  transform?: Transform
 }): Promise<MemoryResult> {
   const made = await profiling.runMemoryProfile(
     input.text,
@@ -29,6 +35,7 @@ export async function runMemoryProfile(input: {
     input.resolve,
     input.root,
     input.name,
+    transformOrRefused(input.transform),
   )
 
   if (!made.ok) {

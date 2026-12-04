@@ -10,7 +10,9 @@
 //     hash are each refused, and nothing they carry is ever launched
 //   - a launch that crashes before its first render rolls back to the shipped page at the next launch, and that
 //     update is never run again
-// macOS only (swiftc and the Security framework). Run: npx tsx test/call/update.ts
+// The signature is Ed25519 (item term-self-host-001-1830), checked by @term/base's own runtime (eddsa.swift), which
+// the driver carries beside the client as a cask program does.
+// macOS only (swiftc and CryptoKit). Run: npx tsx test/call/update.ts
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
@@ -89,11 +91,16 @@ function publish(name: string, text: string, runtimeVersion = VERSION) {
   })
 }
 
-// the driver: the real client file, plus a `main` that runs one step and prints what it answered
+// the driver: the real client file and the Ed25519 runtime it verifies with, plus a `main` that runs one step and
+// prints what it answered
 const driver = join(dir, 'driver.swift')
 writeFileSync(
   driver,
   [
+    readFileSync(
+      join(TERM, 'deck/base/code/native/swift/runtime/eddsa.swift'),
+      'utf8',
+    ),
     readFileSync(
       join(
         TERM,
@@ -160,7 +167,7 @@ ok('checking again reads current', run('check') === 'current')
 const third = publish('third', 'third')
 const secondSignature = signManifest(
   Buffer.from(JSON.stringify(second.manifest, null, 2)),
-  updateKey(identifier, keyFile).privatePem,
+  updateKey(identifier, keyFile).privateKey,
 )
 writeFileSync(`${third.file}.sig`, secondSignature)
 ok(

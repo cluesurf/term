@@ -1,15 +1,18 @@
 // Over-the-air page updates on Linux and Windows (native-dom-0032): the client half, the twin of the Apple one
 // (../../swift/runtime/cask-update.swift), which documents the order a launch runs in, and the Android one
-// (../../kotlin/runtime/cask-update.kt). The publisher is deck/call/code/update.ts. Reached through ../cask.tree as
-// `cask_update::launch_path`, `cask_update::check`, `cask_update::ready`.
+// (../../kotlin/runtime/cask-update.kt). The publisher is deck/call/code/work/self/page-update.tree. Reached through
+// ../cask.tree as `cask_update::launch_path`, `cask_update::check`, `cask_update::ready`.
 //
 // The same files and the same layout as the other two: `<resources>/runtime-version` and
-// `<resources>/update-key.spki.der` shipped inside the app, `<data>/updates/<id>/` per staged update, and `current`,
-// `launching` and `bad` beside them. The same statuses: `none`, `current`, `applied <id>`, `refused: <reason>`.
+// `<resources>/update-key.ed25519` (the 32 raw bytes of the public key) shipped inside the app, `<data>/updates/<id>/`
+// per staged update, and `current`, `launching` and `bad` beside them. The same statuses: `none`, `current`,
+// `applied <id>`, `refused: <reason>`.
 //
-// Nothing here trusts the network: a manifest is used only after its exact bytes verify (RSASSA-PKCS1-v1_5 over
-// SHA-256) against the key inside the app, and an asset only after its sha256 equals the one the signed manifest
-// names. A file:// base works as well as https://, which is how the tests serve updates.
+// Nothing here trusts the network: a manifest is used only after its exact bytes verify (Ed25519) against the key
+// inside the app, and an asset only after its sha256 equals the one the signed manifest names. The verify is
+// @term/base's own: `eddsa::verify`, the runtime its cryptography/signature `verify` forwards to on Rust, which ../cask.tree
+// docks so it is in every cask program. It is called here, on the worker thread, because a Term task cannot run off
+// the UI thread. A file:// base works as well as https://, which is how the tests serve updates.
 //
 // The fetch runs on its own thread, never the UI one, and `done` is called back on the UI thread through the cask's
 // executor (`cask::on_ui`), because the Term handler is not `Send`.
@@ -97,33 +100,27 @@ mod cask_update {
         let _ = std::fs::remove_file(updates(&data).join("launching"));
     }
 
-    // `sig=":<base64>:", keyid="root", alg="rsa-v1_5-sha256"`, the form the publisher writes
+    // `sig=":<base64>:", keyid="root", alg="ed25519"`, the form the publisher writes. A line naming any other
+    // algorithm is no signature
     fn signature(header: &str) -> Option<Vec<u8>> {
         use base64::Engine;
+        if !header.contains("alg=\"ed25519\"") {
+            return None;
+        }
         let start = header.find("sig=\":")? + 6;
         let end = start + header[start..].find(":\"")?;
         base64::engine::general_purpose::STANDARD.decode(&header[start..end]).ok()
     }
 
     fn verified(resources: &str, manifest: &[u8], header: &str) -> bool {
-        use rsa::pkcs1v15::{Signature, VerifyingKey};
-        use rsa::pkcs8::DecodePublicKey;
-        use rsa::signature::Verifier;
-
-        let Ok(der) = std::fs::read(Path::new(resources).join("update-key.spki.der")) else {
+        let Ok(key) = std::fs::read(Path::new(resources).join("update-key.ed25519")) else {
             return false;
         };
         let Some(bytes) = signature(header) else {
             return false;
         };
-        let Ok(key) = rsa::RsaPublicKey::from_public_key_der(&der) else {
-            return false;
-        };
-        let Ok(signature) = Signature::try_from(bytes.as_slice()) else {
-            return false;
-        };
 
-        VerifyingKey::<sha2::Sha256>::new(key).verify(manifest, &signature).is_ok()
+        super::eddsa::verify(key, manifest.to_vec(), bytes)
     }
 
     // base64url sha256, the manifest's encoding

@@ -44,7 +44,18 @@ object runtime {
     val port: Int,
     // the handler its requests are answered by, which owns the event streams they opened (item 1048)
     val owner: Any? = null,
+    // completed by `stop`: until then the server holds the program's loop open (item 1810)
+    val closed: java.util.concurrent.CompletableFuture<Unit> = java.util.concurrent.CompletableFuture(),
   )
+
+  // A LISTENING SERVER KEEPS THE LOOP OPEN, as a listening server keeps node's (item term-self-host-001-1810): a
+  // flow that waits on what a handler will send (a channel receive) is waiting on work the server can still finish.
+  // The hold is a wait on `closed` through `termLoop.await`, counted with the timers and the hand-backs, so the loop
+  // sleeps until a handler posts to it rather than stopping with "waits on work that nothing can finish"
+  private fun hold(closed: java.util.concurrent.CompletableFuture<Unit>) {
+    val held: suspend () -> Unit = { termLoop.await(closed) }
+    held.startCoroutine(kotlin.coroutines.Continuation<Unit>(kotlin.coroutines.EmptyCoroutineContext) {})
+  }
 
   // THE EVENT STREAMS (network/server `open-stream`, item term-self-host-001-1048). A stream is a channel of chunks:
   // the program's writes send into it from its own thread, and the answer that names it writes them to the peer as
@@ -146,7 +157,10 @@ object runtime {
     // the port it is bound to, which is the OS's choice when port 0 was asked (item 1326)
     val bound = engine.engine.resolvedConnectors().firstOrNull()?.port ?: port.toInt()
 
-    return Running(engine, bound, handler)
+    val running = Running(engine, bound, handler)
+    hold(running.closed)
+
+    return running
   }
 
   // the port a started server is bound to: the OS's choice when `start` asked for port 0 (item 1326)
@@ -165,6 +179,8 @@ object runtime {
       }
     }
     server.engine?.stop(1000L, 2000L)
+    // the loop's hold is let go once the port is closed (a second stop finds it let go)
+    server.closed.complete(Unit)
   }
 
   private fun build(

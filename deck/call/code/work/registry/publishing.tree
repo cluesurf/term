@@ -33,6 +33,8 @@ load ../small/home-folder
   find read-env
 
 load @term/call/work/output/printer
+  find fail-raised-run
+  find fail-typed-run
   find count
   find field
   find location
@@ -40,7 +42,6 @@ load @term/call/work/output/printer
 
 load @term/call/work/output/printer-input
   find close-run
-  find fail-run
   find open-run
   find report
 
@@ -50,6 +51,9 @@ load @term/call/work/output/printer-input
 load @term/deck/package/manifest-reading
   find load-manifest
   find validate-manifest
+
+load @term/deck/package/manifest-shape
+  find deck-manifest
 
 load @term/deck/package/manifest-text
   find write-code-hold
@@ -72,6 +76,19 @@ load @term/deck/oci/oci-address
 load @term/deck/oci/oci-routing
   find transport-for
 
+load @term/deck/oci/registry-transport
+  find manifest-request
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/file
+  find read, name read-text-file
+
+load @term/base/json
+  find parse, name parse-json-value
+  find field-text
+
 load @term/deck/oci/key-trust
   find ensure-publisher
   find rotate-keys
@@ -89,6 +106,7 @@ load @term/deck/oci/oci-failure
 
 load @term/deck/object/id-signing
   find generate-keypair
+  find keypair
 
 load @term/call/work/item/event
   find item-field
@@ -259,13 +277,9 @@ bind refuse
 
 # ---- what the library is asked ----
 
-form held-ask
-  link repository, like dynamic
-  link reference, like dynamic
-
 form announce-ask
   link route, like dynamic
-  link digest, like dynamic
+  link digest, like text
   link keypair, like dynamic
 
 form mint-ask
@@ -371,15 +385,6 @@ form facts-close
 
 # ---- the pieces ----
 
-# get-manifest's answer, which oci-transport types a maybe (registry-transport.tree, item term-self-host-001-1582):
-# transport-for answers the transport like dynamic, so the call's answer is typed here before it is sifted
-task held-index
-  take found, like maybe, like dynamic
-  like maybe, like dynamic
-  mark private
-
-  back found
-
 form host-ask
   link root, like text
   link dryRun, like boolean
@@ -436,7 +441,7 @@ task push-log
 task route-of
   take name, like text
   take registry, like dynamic
-  take manifest, like dynamic
+  take manifest, like deck-manifest
   like dynamic
   mark private
 
@@ -487,6 +492,25 @@ task read-keypair
   mark private
 
   back parse-json(fs-promise/read-file(file, <utf-8>))
+
+# the signing keypair this machine holds, as load-publish-keypair reads it with mint false, typed: none when there is
+# no key file or it is not JSON (item term-self-host-001-1914)
+task held-keypair
+  like maybe, like keypair
+  mark private
+
+  save file, kept-at(user-home(home-parts(<key>)), legacy-user-home(home-parts(<key>)))
+  save held, like maybe, like keypair
+    make none
+  fork
+    mark unsafe
+    save parsed, parse-json-value(read-text-file(file))
+    save pair, make(keypair, bind(public-key, field-text(parsed, <publicKey>)), bind(private-key, field-text(parsed, <privateKey>)))
+    save held, make(some, pair)
+  halt take
+    take error
+    save held, make none
+  back held
 
 # The signing keypair. A release is signed so authorship cannot be forged, and the scope's key set says which keys
 # may sign it. Minted on the first publish from this machine, at mode 0600.
@@ -589,42 +613,47 @@ task rotate-key-set
 # cannot repeat a push that landed: it is a new digest under a write-once tag
 task ping-held
   take name, like text
-  take version, like dynamic
+  take version, like text
   take route, like dynamic
   like void
   mark private
 
-  save keypair, load-publish-keypair(make(mint-ask, bind(mint, false)))
+  # the key file read typed, as load-publish-keypair reads it with mint false (item term-self-host-001-1914)
+  save held-pair, held-keypair()
   save transport, transport-for(route/registry/host, false)
-  # get-manifest answers a maybe (item term-self-host-001-1582), none when the version is not published
-  save answered, wait transport/get-manifest(make(held-ask, bind(repository, route/repository/name), bind(reference, version)))
-  save held, nothing()
-  sift held-index(answered)
+  # get-manifest answers a maybe (item term-self-host-001-1582), none when the version is not published. The
+  # transport is an oci-transport (item term-self-host-001-1914), so it is asked with its own manifest-request
+  save asked, make(manifest-request, bind(repository, <{route/repository/name}>), bind(reference, version))
+  save answered, wait transport/get-manifest(asked)
+  save digest, <>
+  sift answered
     case some
       link held-manifest
-      save held, held-manifest
+      save digest, held-manifest/digest
     case none
       report(make(problem-item, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <ping>), bind(subject, <{name}@{version} is not published at {route/registry/host}/{route/repository/name}>)))
       close-run(make(next-failure-close, bind(verdict, <Nothing was announced>), bind(next, <term host>), bind(failure, <usage>)))
       back
-  fork test, not(is-truthy(keypair))
-    hold
+  sift held-pair
+    case none
       report(make(problem-item, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <ping>), bind(subject, <There is no signing key on this machine, so it cannot claim the version>)))
       close-run(make(failure-close, bind(verdict, <Nothing was announced>), bind(failure, <environment>)))
       back
-  report(make(read-item, bind(glyph, <info>), bind(verb, <read>), bind(subject, <{name}@{version}>), bind(fields, one-field(field(<digest>, held/digest)))))
-  # the index checks the signer against the scope's key set, so it must exist and hold this key: created on the
-  # scope's first use, a refusal when this key is not a member
-  save keys, ensure-publisher(transport-for(route/registry/host, false), route/keys-repository, route/scope, keypair)
-  fork test, is-truthy(keys/created)
-    hold
-      report(make(located-item, bind(glyph, <changed>), bind(kind, <change>), bind(verb, <create>), bind(subject, <key set of {route/scope}>), bind(fields, one-field(field(<ref>, <{route/registry/host}/{route/keys-repository}>)))))
-  save sent, announce(make(announce-ask, bind(route, route), bind(digest, held/digest), bind(keypair, keypair)))
-  fork test, sent
-    hold
-      close-run(make(plain-close, bind(verdict, <Announced {name}@{version}>)))
-    miss
-      close-run(make(failure-close, bind(verdict, <The index did not take it>), bind(failure, <environment>)))
+    case some
+      link keypair
+      report(make(read-item, bind(glyph, <info>), bind(verb, <read>), bind(subject, <{name}@{version}>), bind(fields, one-field(field(<digest>, digest)))))
+      # the index checks the signer against the scope's key set, so it must exist and hold this key: created on the
+      # scope's first use, a refusal when this key is not a member
+      save keys, ensure-publisher(transport-for(route/registry/host, false), route/keys-repository, route/scope, keypair)
+      fork test, is-truthy(keys/created)
+        hold
+          report(make(located-item, bind(glyph, <changed>), bind(kind, <change>), bind(verb, <create>), bind(subject, <key set of {route/scope}>), bind(fields, one-field(field(<ref>, <{route/registry/host}/{route/keys-repository}>)))))
+      save sent, announce(make(announce-ask, bind(route, route), bind(digest, digest), bind(keypair, keypair)))
+      fork test, sent
+        hold
+          close-run(make(plain-close, bind(verdict, <Announced {name}@{version}>)))
+        miss
+          close-run(make(failure-close, bind(verdict, <The index did not take it>), bind(failure, <environment>)))
 
 # the dry run: build the artifact with an existing key or a throwaway one, upload nothing, print its manifest
 task build-dry
@@ -779,9 +808,11 @@ task call-host
     # message is oci-failure's pinned note (decision cli-in-term/007)
     fork test, is-oci-failure(error)
       hold
-        fail-run(oci-failure-message(error), input/root)
+        # a text, not an exception: said as node's fail-run said one, with no failure, no quote and no crash log
+        save no-quote, make list
+        fail-typed-run(oci-failure-message(error), <>, false, no-quote, <>)
       miss
-        fail-run(error, input/root)
+        fail-raised-run(error, input/root)
 
 # the parts of a path under a home, as home.ts took them as arguments (`userHome('code', version)`): each given one,
 # in order. An empty part is left out, as one `join` of them all leaves it out

@@ -58,16 +58,29 @@ do_deps() {
   say "swift: dependencies ready, flags in $FLAGS"
 }
 
-# the flag list, one argument per line so a caller can read it without quoting games
+# the flag list, one argument per line so a caller can read it without quoting games.
+#
+# TWO BUILD LAYOUTS. SwiftPM's own build system puts the .swiftmodule files in `<arch>/debug/Modules` and one module
+# map per C target beside its build. Swift 6.4's Swift Build (the default from Swift 6.4, the build Macs since
+# 2026-12) puts them in `out/Products/Debug` and the C targets' maps in `out/Intermediates.noindex/GeneratedModuleMaps`,
+# with a second map per Swift target under each target's own build folder, which a list of every map would name twice.
+# Read with the old layout only, swift 6.4 left no Modules folder: `flags` died, the gate's swiftc ran with no flags,
+# and every program importing Hummingbird stopped at "no such module 'HTTPTypes'" (item term-self-host-001-2064)
 write_flags() {
-  local modules
+  local modules maps
   modules="$(find "$BUILD" -type d -name Modules -path '*/debug/*' | head -1)"
+  maps="$BUILD"
+  if [ -z "$modules" ] && [ -d "$BUILD/out/Products/Debug" ]; then
+    modules="$BUILD/out/Products/Debug"
+    maps="$BUILD/out/Intermediates.noindex/GeneratedModuleMaps"
+  fi
   [ -n "$modules" ] || die "swift: no Modules directory under $BUILD, did the build fail?"
+  [ -d "$maps" ] || die "swift: no module maps under $maps, did the build fail?"
 
   {
     printf -- '-I\n%s\n' "$modules"
 
-    find "$BUILD" -name '*.modulemap' | while IFS= read -r map; do
+    find "$maps" -name '*.modulemap' | while IFS= read -r map; do
       printf -- '-Xcc\n-fmodule-map-file=%s\n' "$map"
     done
 

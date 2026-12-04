@@ -4,7 +4,11 @@
 // time/profile.tree. This face keeps the names, the object input and the defaults its callers know, and throws
 // `CompileFailure` for a file that does not compile.
 import type { Resolver } from '@term/make/code/compile/load'
-import { CompileFailure } from '@term/make/code/time/execute'
+import {
+  CompileFailure,
+  transformOrRefused,
+} from '@term/make/code/time/execute'
+import type { Transform } from '@term/make/code/time/execute'
 import { formatCpuResult } from '@term/make/code/time/profile'
 import type { CpuFrame, CpuResult } from '@term/make/code/time/profile'
 import * as profiling from '@term/make/code/time/cpu-profiling'
@@ -22,6 +26,8 @@ export async function runCpuProfile(input: {
   top?: number
   // how long, in milliseconds, each `time-*` task is called over and over under the profiler
   spend?: number
+  // the TypeScript to ES module transform: @term/call's bundle task, handed down (item term-self-host-001-1851)
+  transform?: Transform
 }): Promise<CpuResult> {
   const made = await profiling.runCpuProfile(
     input.text,
@@ -31,6 +37,7 @@ export async function runCpuProfile(input: {
     input.name,
     input.top ?? 15,
     input.spend ?? 500,
+    transformOrRefused(input.transform),
   )
 
   if (!made.ok) {

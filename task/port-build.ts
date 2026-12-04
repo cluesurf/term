@@ -294,7 +294,18 @@ function commandRoutes(program: Program): DockRoute[] {
 // Undefined when the module declares no hook; a task some route names that the port does not export is an error.
 // `exports` answers whether the port exports a task by its camel name: a whole port's text by its `export function`
 // lines, an entry shim's by the names it re-exports (THE UNITS)
-function runEntry(name: string, exports: (camel: string) => boolean, program: Program, toCamel: Compiler['toCamel']): { text: string } | { missing: string[] } | undefined {
+// `caught` names the module that exports the console's `__termCaught` (the exception prelude's guard helper): the whole
+// port itself, or under THE UNITS the unit the shim takes `failConsole` from. The entry's catch is the guard the
+// emitter writes (term/compiler decision 021 point 10a, lead ruling on 1812): the thrown value goes through
+// `__termCaught` first, so dispatch.tree `fail-line` takes a caught exception, never an unknown. A stop is answered
+// like any throw, as before: the entry is the top of the run, past every guard
+function runEntry(
+  name: string,
+  exports: (camel: string) => boolean,
+  program: Program,
+  toCamel: Compiler['toCamel'],
+  caught: string | undefined,
+): { text: string } | { missing: string[] } | undefined {
   const routes = commandRoutes(program)
 
   if (routes.length === 0) {
@@ -320,6 +331,10 @@ function runEntry(name: string, exports: (camel: string) => boolean, program: Pr
   const own: Array<[string, string]> = ['start-console', 'refuse-console', 'fail-console'].map(task => [task, toCamel(task)])
   const missing = [...tasks, ...own].filter(([, camel]) => !exports(camel)).map(([task]) => task)
 
+  if (caught === undefined) {
+    missing.push(CAUGHT)
+  }
+
   if (missing.length > 0) {
     return { missing }
   }
@@ -332,6 +347,7 @@ function runEntry(name: string, exports: (camel: string) => boolean, program: Pr
       `// THE RUN ENTRY of the Term console ${name}, written by task/port-build.ts beside its port (term-cli-in-term-0012).`,
       '// Generated: edit the console or port-build, never this file.',
       `import * as line from './${name.split('/').pop()!.replace(/\.tree$/, '')}'`,
+      `import { ${CAUGHT} } from '${caught}'`,
       "import { runCommandLine } from '@term/call/code/work/hook/running'",
       '',
       `const routes = ${data}`,
@@ -354,7 +370,7 @@ function runEntry(name: string, exports: (camel: string) => boolean, program: Pr
       '      process.exit(code)',
       '    }',
       '  } catch (error) {',
-      '    process.exit(line.failConsole(error))',
+      `    process.exit(line.failConsole(${CAUGHT}(error)))`,
       '  }',
       '}',
       '',
@@ -365,6 +381,28 @@ function runEntry(name: string, exports: (camel: string) => boolean, program: Pr
 // a whole port's text exports a task by an `export function` line
 function exportsFunction(content: string): (camel: string) => boolean {
   return camel => new RegExp(`^export (async )?function ${camel}\\(`, 'm').test(content)
+}
+
+// the exception prelude's guard helper, which the run entry's catch calls (THE RUN ENTRY)
+const CAUGHT = '__termCaught'
+
+// where a whole port's run entry takes the guard helper from: the port itself, when it exports it
+function portCaught(name: string, content: string): string | undefined {
+  return exportsFunction(content)(CAUGHT) ? `./${name.split('/').pop()!.replace(/\.tree$/, '')}` : undefined
+}
+
+// where a shim's run entry takes the guard helper from: the unit the shim re-exports `failConsole` from, the console's
+// own unit, whose exception prelude holds it (THE UNITS)
+function shimCaught(shim: string): string | undefined {
+  for (const match of shim.matchAll(/^export \{ ([^}]*) \} from '([^']*)'/gm)) {
+    const names = match[1]!.split(',').map(part => part.trim().split(/\s+as\s+/).pop())
+
+    if (names.includes('failConsole')) {
+      return match[2]
+    }
+  }
+
+  return undefined
 }
 
 // the value names an entry shim re-exports (`export { a, b as c } from '...'`), its type lines left out (THE UNITS)
@@ -388,16 +426,17 @@ function shimValues(shim: string): Set<string> {
 // loads, so the run a port prints through is ITS copy of work/output/printer.tree, and since 0221 that state is a plain
 // module `host` again (decision cli-in-term/018 part 3). A caller outside the port (a pair spec) that opens a run
 // through a separate printer import opens a run the port never sees, so every port whose closure holds the printer
-// exports the printer's open-run, close-run, set-output and is-run-open. The emitter exports every function it keeps,
-// and keeps only what a root reaches, so a module whose import closure holds the printer compiles with printerKeeper's
-// text after its own: tasks of the module (roots) that call the four. Its names are aliased, so no name the module
+// exports the printer's open-run, close-run and is-run-open. The emitter exports every function it keeps, and keeps
+// only what a root reaches, so a module whose import closure holds the printer compiles with printerKeeper's text after
+// its own: tasks of the module (roots) that call the three. The flags reach the printer typed, from the dispatcher
+// (item term-self-host-001-1752), so no port exports a reader of yargs' argv. Its names are aliased, so no name the module
 // defines or imports is shadowed. The source on disk is never changed. The closure is read off the import walk before
 // the compile (holdsPrinter), never off a first compile: compiling to find out, then again with the keeper, cost a
 // second compile and a discarded TypeScript emit for every such module, 230 s of a 752 s full build (term-cli-in-term-0252)
 const PRINTER = 'deck/call/code/work/output/printer.tree'
 
-// the printer's node-only face (decision 167 point 5, item term-self-host-001-1434): open-run, close-run and
-// set-output read the caller's objects there, and printer.tree's own are typed, so the keeper drives the face. The
+// the printer's node-only face (decision 167 point 5, item term-self-host-001-1434): open-run and close-run read the
+// caller's objects there, and printer.tree's own are typed, so the keeper drives the face. The
 // face loads the printer, so it shares the port's one run. Neither file's own port takes the keeper
 const PRINTER_INPUT = 'deck/call/code/work/output/printer-input.tree'
 
@@ -413,19 +452,13 @@ function printerKeeper(lean: boolean): string {
     'load @term/call/work/output/printer-input',
     '  find open-run, name port-printer-open-run',
     '  find close-run, name port-printer-close-run',
-    '  find set-output, name port-printer-set-output',
     '',
     'load @term/call/work/output/printer',
     '  find is-run-open, name port-printer-run-open',
     '',
     'task port-printer-run',
     '  take input, like dynamic',
-    '  take flags, like dynamic',
-    '  take tool-version, like text',
     '  like void',
-    '  call port-printer-set-output',
-    '    read flags',
-    '    read tool-version',
     '  call port-printer-open-run',
     '    read input',
     '  call port-printer-close-run',
@@ -1011,7 +1044,7 @@ function compileTurn(root: string, file: string, print: string | undefined): Tur
   const content = printerExports(portContent(result.program, result.typescript))
   // only the CLI's own consoles get a run entry: a hook module elsewhere (deck/test/code/fixture/hunt-cli.tree, a
   // test fixture whose hooks name tasks it never defines) is a library like any other port
-  const run = basename(root) === 'call' ? runEntry(name, exportsFunction(content), result.program, toCamel) : undefined
+  const run = basename(root) === 'call' ? runEntry(name, exportsFunction(content), result.program, toCamel, portCaught(name, content)) : undefined
   // the module's key ends with its prelude's reads
   const keys = endModule()
 
@@ -1349,7 +1382,7 @@ function shimOf(work: UnitWork, root: string, file: string, result: Compiled): {
   }
   const shim = c.entryShimText(result.exports, c.toCamel, c.toPascal, unitOf)
   const values = shimValues(shim)
-  const run = basename(root) === 'call' ? runEntry(relative(TERM, file), camel => values.has(camel), [...(result.surface ?? []), ...result.docks] as Program, c.toCamel) : undefined
+  const run = basename(root) === 'call' ? runEntry(relative(TERM, file), camel => values.has(camel), [...(result.surface ?? []), ...result.docks] as Program, c.toCamel, shimCaught(shim)) : undefined
 
   return { shimPath, shim, ...(run ? { run } : {}) }
 }
@@ -2900,7 +2933,7 @@ function stageTurn(c: Compiler, root: string, file: string, one: { out?: string;
   }
 
   const content = printerExports(portContent(result.program, result.typescript, c.nativePrelude))
-  const run = basename(root) === 'call' ? runEntry(name, exportsFunction(content), result.program, c.toCamel) : undefined
+  const run = basename(root) === 'call' ? runEntry(name, exportsFunction(content), result.program, c.toCamel, portCaught(name, content)) : undefined
   const runText = run && 'text' in run ? run.text : undefined
   const outPath = join(STAGE_SCRATCH, relative(TERM, portPath(root, file)))
 

@@ -29,6 +29,8 @@ enum runtime {
     var port: Int
     // the handler box its requests are answered by, which owns the event streams they opened (item 1048)
     var owner: AnyObject?
+    // whether it holds the program's loop open, from its start to its stop (item 1810)
+    var kept = false
     init(stop: (() async -> Void)?, port: Int) {
       self.stop = stop
       self.port = port
@@ -141,6 +143,9 @@ enum runtime {
     if let port = bound.port {
       running.port = port
     }
+    // listening, it holds the program's loop open until `stop` (item 1810): a wait on what a handler will send is no
+    // stall. Its handlers run in tasks the program did not start, which the loop does not count
+    running.kept = termLoop.open()
 
     return running
   }
@@ -164,6 +169,10 @@ enum runtime {
     let stop = server.stop
     server.stop = nil
     await stop?()
+    // the loop's hold is let go once the port is closed, once
+    let kept = server.kept
+    server.kept = false
+    termLoop.close(kept)
   }
 
   // THE EVENT STREAMS (network/server `open-stream`, item term-self-host-001-1048). A stream is an AsyncStream of
