@@ -1,17 +1,19 @@
 # The per-file build worker (node, `worker_threads`). Ported from call/code/build-worker.ts, term-cli-in-term-0026.
 #
 # The batch compiler (file-pool.tree) fans the project's .tree files out across a pool of these: each worker compiles
-# one whole file at a time through the ordinary `compile()` path, so routes, env binds and every other whole-program
+# one whole file at a time through the ordinary compile path, so routes, env binds and every other whole-program
 # transform are handled exactly as in a sequential build. The project's on-disk cache (`.base/@term/code/cache`) is
 # shared across workers, so the stdlib is parsed and milled once for the whole pool. The worker reads the file itself
 # (the driver sends only the path) and posts back the emitted output.
 #
 # Loading the module starts the listener (decision 003: the emitted port is bundled as its own entry and the pool
-# starts it). Outside a worker there is no parent port and it does nothing. Docked: compile/compile.ts, compile/native.ts
-# (withNativeEnv) and node's worker_threads. The resolver, the cache, the deck finder, the role readers, the parse memo
-# (work/cache/compile-store.tree `make-parse-memo`, where compile/load.ts was docked until term-self-host-001-0956) and
-# the file's reading are the build and cache lanes' ports (term-cli-in-term-0214). A warning is
-# drawn by work/output/diagnostic-report, loaded (term-cli-in-term-0196).
+# starts it). Outside a worker there is no parent port and it does nothing. Docked: node's worker_threads. A file
+# compiles through compile/program-entry.tree's `compile-text` over the build lane's `build-request`, where
+# compile/compile.ts was docked (decision 142 rule 5, item term-self-host-001-2049): the project resolver for the job's
+# env (as compile/native.ts `withNativeEnv` asked it), the build cache as compile.ts handed it, the worker's one parse
+# memo, the deck finder and the role reader. Its TypeScript is `emit-typescript` of the result. The cache and the
+# file's reading are the build and cache lanes' ports (term-cli-in-term-0214). A warning is drawn by
+# work/output/diagnostic-report, loaded (term-cli-in-term-0196).
 #
 # Surface (term-self-host-001-1396): `node:fs` and `node:path` moved to @term/base/file/blocking and @term/base/path.
 
@@ -21,60 +23,78 @@ load @term/base/file/blocking
 load @term/base/path
   find relative-path
 
+load @term/base/maybe
+  find maybe
+
 load @term/call/work/output/diagnostic-report
   find render-diagnostic
 
 load ../build/project-resolving
+  find project-resolver
   find make-project-resolver
 
 load ../build/deck-finding
+  find deck-finder
   find make-deck-finder
 
 load ../build/role-reading
+  find role-reader
   find make-role-reader
+  find role-of
 
-# the project resolver for the job's env, where compile/native.ts `withNativeEnv` was docked (item
-# term-self-host-001-2010, part of 1238)
-load ../build/project-search
-  find native-project-face
+# the compile, through the compiler's Term entry with the build cache (item term-self-host-001-2049)
+load ../build/project-compiling
+  find build-request
 
-load ../build/host-faces
-  find face-deck-finder
-  find face-role-reader
-  find face-lean-reader
+load @term/make/compile/program-entry
+  find compile-result
+  find compile-text
+  find emit-typescript
+
+load @term/make/compile/loading-parses
+  find parse-memo
+  find fresh-parse-memo
+
+load @term/make/parser/diagnostic
+  find diagnostic
 
 load ../cache/compile-store
   find project-cache
-  find make-parse-memo
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
 
 load ./source-faces
   find face-buildable
 
 dock load
   load <node:worker_threads>, name worker-threads
-  load <@term/make/code/compile/compile>, name compiling-module
 
 # What the worker holds between jobs, built once per project root and env and reused for every file it handles: the
 # resolver (the env selects which per-platform native impls it rewrites to), the shared cache, ONE parse memo for the
-# whole worker (every entry walks the same stdlib closure to work out its cache key), the deck resolver, and the role
-# and lean readers, rebuilt here from the root because a function cannot cross workerData (lean-0035)
+# whole worker (every entry walks the same stdlib closure to work out its cache key), the deck finder, and the role
+# reader, rebuilt here from the root because a reader cannot cross workerData (lean-0035)
+form file-worker-ready
+  link resolver, like project-resolver
+  link cache, like dynamic
+  link parsed, like parse-memo
+  link finder, like deck-finder
+  link reader, like role-reader
+
+# the key it was built for, and what it holds; none until the first job
 form file-worker-held
   mark shared
-  link key, like dynamic
-  link resolve, like dynamic
-  link cache, like dynamic
-  link parsed, like dynamic
-  link deck-of, like dynamic
-  link role-of, like dynamic
-  link lean-of, like dynamic
+  link key, like text
+  link ready, like maybe, like file-worker-ready
+
+host held, make(file-worker-held, bind(key, <>), bind(ready, make none))
 
 # `undefined`
 bind file-nothing
   like dynamic
   case node
     text <undefined>
-
-host held, make(file-worker-held, bind(key, file-nothing()), bind(resolve, file-nothing()), bind(cache, file-nothing()), bind(parsed, file-nothing()), bind(deck-of, file-nothing()), bind(role-of, file-nothing()), bind(lean-of, file-nothing()))
 
 # the key of a root and env, the two apart by a NUL as the original joined them
 bind file-key
@@ -84,21 +104,20 @@ bind file-key
   case node
     text <($root + String.fromCharCode(0) + ($env ?? ""))>
 
-# the worker is ready for this key: the same key, a resolver and a cache
-bind file-is-ready
-  take held, like dynamic
-  take key, like text
-  like boolean
-  case node
-    text <Boolean($held.key === $key && $held.resolve && $held.cache)>
-
 # the target a build resolves native modules for when none is given: a public stdlib module imports the ABSTRACT
 # `.../native/<name>`, and without an env every such import fails to resolve
 bind file-env-or-node
   take env, like dynamic
-  like dynamic
+  like text
   case node
     text <($env ?? "node")>
+
+# the env the compile is asked for, the empty text for none (compile.ts read an absent `env` so)
+bind file-env-text
+  take env, like dynamic
+  like text
+  case node
+    text <($env ?? "")>
 
 # The compiler fingerprint, PER CACHE KIND, handed down by the parent. A worker cannot work it out for itself: its
 # module is a bundle (host/build-worker.mjs, perhaps in an install with no source), so its own walk for the package
@@ -109,27 +128,36 @@ bind file-version-of
   case node
     text <($data)?.version>
 
+# what the worker holds for `root` and `env`: the same as the last job's when the key is the same, else built afresh.
+# Nothing is kept until all of it is built, so a job whose build of it fails leaves the next job to build it again
 task make-ready
   take root, like text
   take env, like dynamic
-  like void
+  like file-worker-ready
   mark private
 
   save key, file-key(root, env)
-  fork test, file-is-ready(held, key)
+  fork test, is-equal(held/key, key)
     hold
-      back void
+      sift held/ready
+        case some
+          link kept
+          back kept
+        case none
+          save nothing, 0
+  # the project resolver for the job's env: `.../native/<name>` rewrites to the concrete `.../native/<env>/<name>`
+  save ready
+    make file-worker-ready
+      bind resolver, make-project-resolver(root, file-env-or-node(env))
+      bind cache, project-cache(root, file-version-of(worker-threads/worker-data))
+      bind parsed, fresh-parse-memo(2048)
+      bind finder, make-deck-finder()
+      bind reader, make-role-reader(root)
+  save held/ready, make(some, ready)
   save held/key, key
-  # wrap the plain project resolver so `.../native/<name>` rewrites to the concrete `.../native/<env>/<name>`
-  save held/resolve, native-project-face(file-env-or-node(env), make-project-resolver(root))
-  save held/cache, project-cache(root, file-version-of(worker-threads/worker-data))
-  save held/parsed, make-parse-memo()
-  save held/deck-of, face-deck-finder(make-deck-finder())
-  save reader, make-role-reader(root)
-  save held/role-of, face-role-reader(reader)
-  save held/lean-of, face-lean-reader(reader)
+  back ready
 
-# ---- a job's fields and its compile, read as the original read them ----
+# ---- a job's fields, read as the original read them ----
 
 bind file-is-job
   take message, like dynamic
@@ -151,14 +179,6 @@ bind file-text-member
   case node
     text <String($value[$key])>
 
-# `roleOf?.(file)`
-bind file-role-for
-  take role, like dynamic
-  take file, like dynamic
-  like dynamic
-  case node
-    text <$role?.($file)>
-
 bind file-has-faults
   take unit, like dynamic
   like boolean
@@ -171,42 +191,21 @@ bind file-faults-text
   case node
     text <$unit.faults.join(" ")>
 
-# what compile is handed: the file and the unit's text
-bind file-input
-  take file, like dynamic
+# the text the build compiles, the unit's
+bind file-unit-text
   take unit, like dynamic
-  like dynamic
-  case node
-    text <(\{ file: $file, text: $unit.text \})>
-
-bind file-compile-options
-  take held, like dynamic
-  take env, like dynamic
-  like dynamic
-  case node
-    text <(\{ resolve: $held.resolve, cache: $held.cache, parsed: $held.parsed, env: $env, deckOf: $held.deckOf, roleOf: $held.roleOf, leanOf: $held.leanOf \})>
-
-bind file-is-ok
-  take result, like dynamic
-  like boolean
-  case node
-    text <Boolean($result.ok)>
-
-# the first diagnostic as one line, `compile failed` when there is none
-bind file-first-said
-  take result, like dynamic
   like text
   case node
-    text <($result.diagnostics[0] ? $result.diagnostics[0].name + ": " + $result.diagnostics[0].message : "compile failed")>
+    text <$unit.text>
 
 # every diagnostic, a test file's moved back onto the lines as written
 bind file-placed-problems
-  take result, like dynamic
+  take diagnostics, like list, like diagnostic
   take file, like dynamic
   take unit, like dynamic
   like dynamic
   case node
-    text <$result.diagnostics.map((d) =\> (d.file === $file ? $unit.place(d).diagnostic : d))>
+    text <$diagnostics.map((d) =\> (d.file === $file ? $unit.place(d).diagnostic : d))>
 
 # the source that frames the problems: a generated unit's own text, else the file as written when the unit rewrote it
 bind file-sent-text
@@ -216,26 +215,71 @@ bind file-sent-text
   case node
     text <($unit.generated ? $unit.text : $unit.text === $source ? undefined : $source)>
 
-bind file-is-css
-  take result, like dynamic
-  like boolean
-  case node
-    text <(typeof $result.css === "string")>
-
 # the file's own warnings, a test file's moved back onto the lines as written
 bind file-own-warnings
-  take result, like dynamic
+  take warnings, like list, like diagnostic
   take file, like dynamic
   take unit, like dynamic
   like list, like dynamic
   case node
-    text <$result.warnings.filter((w) =\> w.file === $file).map((w) =\> $unit.place(w).diagnostic)>
+    text <$warnings.filter((w) =\> w.file === $file).map((w) =\> $unit.place(w).diagnostic)>
 
 bind file-error-text
   take error, like dynamic
   like text
   case node
     text <String($error)>
+
+# ---- the compile's answer, as compile.ts answered it ----
+
+# the role the project gives a file, the empty text for none
+task role-text
+  take reader, like role-reader
+  take file, like text
+  like text
+  mark private
+
+  sift role-of(reader, file)
+    case some
+      link role
+      back role
+    case none
+      back <>
+
+# the first diagnostic as one line, `compile failed` when there is none
+task first-said
+  take result, like compile-result
+  like text
+  mark private
+
+  walk result/diagnostics
+    take first
+    back <{first/name}: {first/message}>
+  back <compile failed>
+
+# a text the result may hold, as compile.ts gave it: the text, else undefined
+task text-or-nothing
+  take held, like maybe, like text
+  like dynamic
+  mark private
+
+  sift held
+    case some
+      link text
+      back text
+    case none
+      back file-nothing()
+
+# the claims a compile left open, as compile.ts gave them: undefined when there are none
+task claims-or-nothing
+  take result, like compile-result
+  like dynamic
+  mark private
+
+  fork test, is-equal(result/open-claims/length, 0)
+    hold
+      back file-nothing()
+  back result/open-claims
 
 # ---- the replies ----
 
@@ -254,18 +298,23 @@ form failed-reply
   link text, like dynamic
 
 # the reply for a compiled file, written whole as the original wrote it: a form field `is-css` is emitted `isCSS` (an
-# acronym word is upper-cased), while the pool reads `isCss`
+# acronym word is upper-cased), while the pool reads `isCss`. The tier-0 tally is check/holds.ts's `Tally`, a host
+# value the result carries as it is, absent when the compile counted none
 bind file-built-reply
   take id, like dynamic
   take file, like dynamic
   take css, like boolean
-  take result, like dynamic
+  take output, like text
+  take style, like dynamic
+  take dark, like dynamic
+  take claims, like dynamic
+  take result, like compile-result
   take warnings, like list, like text
   take own, like list, like dynamic
   take text, like dynamic
   like dynamic
   case node
-    text <(\{ id: $id, file: $file, ok: true, isCss: $css, output: ($css ? $result.css : $result.typescript), style: ($css ? $result.style : undefined), styleDark: ($css ? $result.styleDark : undefined), openClaims: ("openClaims" in $result ? $result.openClaims : undefined), warnings: $warnings, problems: $own, text: $text, obligations: ($result.obligations ? (\{ total: $result.obligations.total, proven: $result.obligations.proven, kinds: $result.obligations.kinds \}) : undefined) \})>
+    text <(\{ id: $id, file: $file, ok: true, isCss: $css, output: $output, style: $style, styleDark: $dark, openClaims: $claims, warnings: $warnings, problems: $own, text: $text, obligations: ($result.obligations ? (\{ total: $result.obligations.total, proven: $result.obligations.proven, kinds: $result.obligations.kinds \}) : undefined) \})>
 
 task answer-job
   take message, like dynamic
@@ -282,23 +331,38 @@ task answer-job
   save env, file-member(message, <env>)
   fork
     mark unsafe
-    make-ready(root, env)
+    save ready, make-ready(root, env)
     # a file carrying `test <phrase>` blocks is not plain Term until the test preprocessor has rewritten them into
     # tasks, so a plain build rewrites them too
     save source, read-file(file)
-    save unit, face-buildable(file, source, file-role-for(held/role-of, file))
+    save unit, face-buildable(file, source, role-text(ready/reader, file))
     fork test, file-has-faults(unit)
       hold
         port/post-message(make(faults-reply, bind(id, id), bind(file, file), bind(ok, false), bind(error, <{relative-path(root, file)}: {file-faults-text(unit)}>)))
         back void
-    save result, compiling-module/compile(file-input(file, unit), file-compile-options(held, env))
-    fork test, not(file-is-ok(result))
+    save cache, ready/cache
+    save request, build-request(file, file-unit-text(unit), ready/resolver, ready/reader, file-env-text(env), ready/finder, compile-cache-state(cache), compile-cache-clean(cache), make(some, ready/parsed))
+    save result, compile-text(request)
+    fork test, not(result/ok)
       hold
         # every diagnostic travels back whole, so the parent draws each as a Problem item with its frame
-        port/post-message(make(failed-reply, bind(id, id), bind(file, file), bind(ok, false), bind(error, <{relative-path(root, file)}: {file-first-said(result)}>), bind(problems, file-placed-problems(result, file, unit)), bind(text, file-sent-text(unit, source))))
+        port/post-message(make(failed-reply, bind(id, id), bind(file, file), bind(ok, false), bind(error, <{relative-path(root, file)}: {first-said(result)}>), bind(problems, file-placed-problems(result/diagnostics, file, unit)), bind(text, file-sent-text(unit, source))))
         back void
-    save css, file-is-css(result)
-    save own, file-own-warnings(result, file, unit)
+    # a look sheet answers its CSS and style tables, anything else its TypeScript
+    save css, false
+    save output, <>
+    save style, file-nothing()
+    save style-dark, file-nothing()
+    sift result/css
+      case some
+        link sheet
+        save css, true
+        save output, sheet
+        save style, text-or-nothing(result/style)
+        save style-dark, text-or-nothing(result/style-dark)
+      case none
+        save output, emit-typescript(result)
+    save own, file-own-warnings(result/warnings, file, unit)
     # the file's own warnings, rendered, as the sequential build prints them
     save warnings, make list
     walk own
@@ -306,7 +370,7 @@ task answer-job
       warnings/push(render-diagnostic(warning, source))
     # the claims left open travel back too: the sequential build reports them on the build line
     save sent-text, file-sent-text(unit, source)
-    port/post-message(file-built-reply(id, file, css, result, warnings, own, sent-text))
+    port/post-message(file-built-reply(id, file, css, output, style, style-dark, claims-or-nothing(result), result, warnings, own, sent-text))
   halt take
     take error
     port/post-message(make(faults-reply, bind(id, id), bind(file, file), bind(ok, false), bind(error, <{relative-path(root, file)}: {file-error-text(error)}>)))
