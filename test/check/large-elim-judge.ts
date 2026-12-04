@@ -1,24 +1,22 @@
-// Soundness of the impredicative bottom universe. Making Type0 impredicative is what unblocks large recursion (an
-// operation that returns the inductive type itself, like plus : Nat -> Nat -> Nat -- see naturals-judge), because a
-// self-encoded Nat then lives in Type0, the universe of its own motive, instead of floating one level above it. But
-// impredicativity is the rule that, combined the wrong way, gives Girard / Coquand paradoxes. This test pins down
-// that the change is the bounded, consistent fragment (the impredicative-Set discipline, as in Coq), not Type : Type:
-//   - the bottom IS impredicative: a Pi into Type0 stays in Type0 regardless of the domain's universe.
-//   - everything ABOVE stays predicative: a Pi into Type1 takes the max, it does not collapse.
-//   - the universe is still stratified: Type0 : Type1, and Type0 : Type0 is rejected (no Type : Type).
-//   - Sigma stays predicative: there are no impredicative strong sums (those reintroduce the paradox).
+// Soundness of the predicative Type hierarchy with impredicative Prop (Sort 0). Making Type 0 predicative keeps
+// large elimination and Classical.choice consistent and makes pi-sort commute with universe substitution:
+//   - Type 0 is predicative: a Pi into Type 0 takes the max, it does not collapse.
+//   - everything above stays predicative: a Pi into Type 1 takes the max.
+//   - Prop (Sort 0) is impredicative: a Pi into Prop stays in Prop regardless of the domain's universe.
+//   - the universe is still stratified: Type 0 : Type 1, and Type 0 : Type 0 is rejected (no Type : Type).
+//   - Sigma stays predicative: there are no impredicative strong sums.
 // Run: npx tsx test/check/large-elim-judge.ts
 
 import type { Mult, Term } from '@term/make/code/check/judge'
 import {
   infer,
   contextWithSignature,
-  evaluate,
   litLevel,
 } from '@term/make/code/check/judge'
 
 const kc = (n: string): Term => ({ tag: 'const', name: n })
 const ty = (n: number): Term => ({ tag: 'type', level: litLevel(n) })
+const prop = (): Term => ({ tag: 'prop' })
 const pi = (m: Mult, domain: Term, codomain: Term): Term => ({
   tag: 'pi',
   mult: m,
@@ -33,9 +31,9 @@ const sigma = (m: Mult, domain: Term, codomain: Term): Term => ({
   codomain,
 })
 
-// postulated types dwelling at known universes, used as Pi codomains. "Into Type k" means the codomain is a type
-// that LIVES in Type k (like A : Type0, the universe a self-encoded Nat dwells in), not the universe Type k itself.
+// postulated types dwelling at known universes, plus a proposition P : Prop.
 const context = contextWithSignature([
+  { name: 'P', type: prop() }, // P : Prop
   { name: 'A', type: ty(0) }, // A : Type0
   { name: 'B', type: ty(1) }, // B : Type1
   { name: 'C', type: ty(2) }, // C : Type2
@@ -73,6 +71,25 @@ function expectLevel(name: string, typeTerm: Term, want: number): void {
   }
 }
 
+function expectProp(name: string, typeTerm: Term): void {
+  try {
+    const universe = infer(context, typeTerm).type
+
+    if (universe.v === 'prop') {
+      pass++
+      console.log(`ok    ${name} (Prop)`)
+    } else {
+      fail++
+      console.log(`FAIL  ${name} (wanted Prop, got ${universe.v})`)
+    }
+  } catch (error) {
+    fail++
+    console.log(
+      `FAIL  ${name}\n  ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+}
+
 function rejects(name: string, run: () => void): void {
   try {
     run()
@@ -84,20 +101,29 @@ function rejects(name: string, run: () => void): void {
   }
 }
 
-// the bottom is impredicative: a Pi whose codomain dwells in Type0 (here A) stays in Type0, even when its domain is
-// a HIGH universe. This is exactly the rule that keeps a self-encoded Nat in Type0.
+// Type 0 is predicative: a Pi whose codomain dwells in Type 0 takes the max with the domain's universe.
 expectLevel(
-  'a Pi into A:Type0 stays in Type 0 even from a B:Type1 domain (impredicative)',
+  'a Pi into A:Type0 from a B:Type1 domain takes the max, Type 1 (predicative Type 0)',
   pi('many', kc('B'), kc('A')),
-  0,
+  1,
 )
 expectLevel(
-  'a Pi into A:Type0 stays in Type 0 from a C:Type2 domain (impredicative)',
+  'a Pi into A:Type0 from a C:Type2 domain takes the max, Type 2 (predicative Type 0)',
   pi('many', kc('C'), kc('A')),
-  0,
+  2,
 )
 
-// above the bottom it is predicative: a Pi into B:Type1 takes the max, it does NOT collapse.
+// Prop (Sort 0) is impredicative: a Pi into P:Prop stays in Prop regardless of domain universe.
+expectProp(
+  'a Pi into P:Prop from a B:Type1 domain stays in Prop (impredicative Prop)',
+  pi('many', kc('B'), kc('P')),
+)
+expectProp(
+  'a Pi into P:Prop from a C:Type2 domain stays in Prop (impredicative Prop)',
+  pi('many', kc('C'), kc('P')),
+)
+
+// above Type 0 it stays predicative: a Pi into B:Type1 takes the max, it does NOT collapse.
 expectLevel(
   'a Pi into B:Type1 from a C:Type2 domain takes the max, Type 2 (predicative above)',
   pi('many', kc('C'), kc('B')),
@@ -109,9 +135,9 @@ expectLevel(
   1,
 )
 
-// the hierarchy is still stratified, so this is impredicative-Set, not Type : Type.
+// the hierarchy is still stratified, no Type : Type.
 expectLevel(
-  'Type 0 : Type 1 (the bottom universe is itself one level up)',
+  'Type 0 : Type 1 (the bottom Type universe is itself one level up)',
   ty(0),
   1,
 )
@@ -128,8 +154,7 @@ rejects(
   },
 )
 
-// Sigma stays predicative: a strong sum into Type0 from a Type1 domain does NOT collapse to Type0. Impredicative
-// strong sums are exactly what reintroduce Girard's paradox, so they must remain at the max.
+// Sigma stays predicative: a strong sum into Type0 from a Type1 domain does NOT collapse to Type0.
 expectLevel(
   'Sigma into A:Type0 from a B:Type1 domain is Type 1, not Type 0 (no impredicative strong sums)',
   sigma('many', kc('B'), kc('A')),
@@ -137,5 +162,5 @@ expectLevel(
 )
 
 console.log(
-  `\nimpredicative bottom universe is sound and bounded (judge.ts): ${pass} pass, ${fail} fail`,
+  `\npredicative Type hierarchy with impredicative Prop is sound and bounded (judge.ts): ${pass} pass, ${fail} fail`,
 )

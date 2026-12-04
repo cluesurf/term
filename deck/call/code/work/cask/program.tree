@@ -10,6 +10,37 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find trim, name text-trim
+  find ends-with, name text-ends-with
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/machine
+  find read-platform
+
+load @term/base/path
+  find join, name base-join
+  find directory, name base-directory
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find stat, name base-stat
+  find list, name base-list
+  find write-path, name base-write
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+load @term/base/file/remove
+  find remove-all, name base-remove-all
+
+load @term/base/process/run-wait
+  find run-wait
+
 load @term/call/cask-plan
   find minimum-of
   find driver-line
@@ -85,22 +116,6 @@ load @term/make/compile/kotlin-program
 load @term/make/compile/program-warnings
   find wake-group
 
-dock load
-  load <node:fs>, name node-fs
-  load <node:path>, name node-path
-  load <node:child_process>, name node-child
-  load <global:process>, name host-process
-
-form tool-text
-  link encoding, like text
-
-form program-folder
-  link recursive, like boolean
-
-form program-remove
-  link recursive, like boolean
-  link force, like boolean
-
 # what `buildProgram` is asked: the app's root, its cask entry, the top-level Swift line calling the program's `boot`,
 # the executable to write, where the intermediate Swift goes, the target (macos when not given) and the app's bundle
 # identifier, which an iOS simulator build carries in its entitlements
@@ -154,6 +169,16 @@ form android-built
   link dex, like text
   link native, like text
 
+task write-program-file
+  take path, like text
+  take body, like text
+  like void
+  mark private
+
+  fork test, not(base-write(path, body))
+    hold
+      halt <the build could not write {path}>
+
 # the wake an emitter is handed here: none, as the faces handed one when no `wake` was given
 task no-wake
   like list, like wake-group
@@ -192,7 +217,7 @@ task compile-entry
   like compile-result
   mark private
 
-  save text, <{node-fs/read-file-sync(entry, <utf8>)}>
+  save text, base-read(entry)
   save resolver, make-project-resolver(root, env)
   save hands, project-hands(resolver)
   save request
@@ -279,10 +304,10 @@ task build-program
   parts/push(<>)
   save source, join(parts, <\n>)
   save work, ask/work
-  save file, node-path/join(work, <app.swift>)
-  node-fs/mkdir-sync(work, make(program-folder, bind(recursive, true)))
-  node-fs/write-file-sync(file, source)
-  node-fs/mkdir-sync(node-path/dirname(ask/exe), make(program-folder, bind(recursive, true)))
+  save file, base-join(work, <app.swift>)
+  base-make-folder(work)
+  write-program-file(file, source)
+  base-make-folder(base-directory(ask/exe))
 
   save release, release-flags()
   fork test, is-equal(target, <ios>)
@@ -292,15 +317,18 @@ task build-program
       sdk-args/push(<-sdk>)
       sdk-args/push(<iphonesimulator>)
       sdk-args/push(<--show-sdk-path>)
-      save sdk-said, node-child/exec-file-sync(<xcrun>, sdk-args, make(tool-text, bind(encoding, <utf8>)))
-      save sdk, sdk-said/trim()
+      save sdk-said, run-wait(<xcrun>, sdk-args)
+      fork test, is-unequal(sdk-said/code, 0)
+        hold
+          halt <xcrun exited with code {sdk-said/code}: {bytes-to-text(sdk-said/error)}>
+      save sdk, text-trim(bytes-to-text(sdk-said/output))
       # The app's entitlements in the binary's __entitlements section, where the simulator reads them: its identifier
       # and its own keychain group (device-layer-0020). In the signature instead, the simulator refuses to launch it
       save section, make list
       fork test, is-truthy(ask/identifier)
         hold
-          save entitlements, node-path/join(work, <entitlements.plist>)
-          node-fs/write-file-sync(entitlements, simulator-entitlements(ask/identifier))
+          save entitlements, base-join(work, <entitlements.plist>)
+          write-program-file(entitlements, simulator-entitlements(ask/identifier))
           section/push(<-Xlinker>)
           section/push(<-sectcreate>)
           section/push(<-Xlinker>)
@@ -365,10 +393,10 @@ task cargo-manifest
       link stdlib
       fork test, is-unequal(stdlib, <>)
         hold
-          save own, node-path/join(stdlib, <code/native/rust/Cargo.toml>)
-          fork test, node-fs/exists-sync(own)
+          save own, base-join(stdlib, <code/native/rust/Cargo.toml>)
+          fork test, base-exists(own)
             hold
-              save own-text, <{node-fs/read-file-sync(own, <utf8>)}>
+              save own-text, base-read(own)
     case none
       save own-text, <>
   back plan-cargo-manifest(crate, own-text, source)
@@ -389,21 +417,27 @@ task build-rust-program
   parts/push(<fn main() \{\n  {ask/driver}\n\}>)
   parts/push(<>)
   save source, join(parts, <\n>)
-  save project, node-path/join(ask/work, <cargo>)
-  node-fs/mkdir-sync(node-path/join(project, <src>), make(program-folder, bind(recursive, true)))
-  node-fs/write-file-sync(node-path/join(project, <src/main.rs>), source)
-  node-fs/write-file-sync(node-path/join(project, <Cargo.toml>), cargo-manifest(ask/crate, source))
+  save project, base-join(ask/work, <cargo>)
+  base-make-folder(base-join(project, <src>))
+  write-program-file(base-join(project, <src/main.rs>), source)
+  write-program-file(base-join(project, <Cargo.toml>), cargo-manifest(ask/crate, source))
 
   save version-args, make list
   version-args/push(<--version>)
-  save cargo-said, node-child/spawn-sync(<cargo>, version-args, make(tool-text, bind(encoding, <utf8>)))
-  save cargo, is-equal(cargo-said/status, 0)
+  save cargo, false
+  fork
+    mark unsafe
+    save cargo-said, run-wait(<cargo>, version-args)
+    save cargo, is-equal(cargo-said/code, 0)
+  halt take
+    take problem
+    save cargo, false
   save native-parts, make list
   native-parts/push(prelude)
   native-parts/push(rust)
   save native, join(native-parts, <\n>)
 
-  fork test, is-equal(rust-platform(ask/target), host-process/platform)
+  fork test, is-equal(rust-platform(ask/target), read-platform())
     hold
       save build-args, make list
       build-args/push(<build>)
@@ -418,7 +452,7 @@ task build-rust-program
       back
         make rust-built
           bind project, project
-          bind exe, node-path/join(project, <target/release>, exe-name)
+          bind exe, base-join(base-join(project, <target/release>), exe-name)
           bind native, native
 
   fork test, cargo
@@ -458,18 +492,26 @@ task class-files
   like void
   mark private
 
-  # the directory's names the host answers (seam decision 004)
-  save names, like list, like dynamic
-    node-fs/readdir-sync(dir)
-  walk names
-    take name, like text
-    save full, node-path/join(dir, name)
-    save stat, node-fs/stat-sync(full)
-    fork test, stat/is-directory()
+  walk base-list(dir)
+    take entry
+    save name, entry/name
+    save full, base-join(dir, name)
+    save stat, base-stat(full)
+    save deep, false
+    sift stat/kind
+      case directory
+        save deep, true
+      case file
+        save deep, false
+      case link
+        save deep, false
+      case other
+        save deep, false
+    fork test, deep
       hold
         class-files(full, found)
       miss
-        fork test, name/ends-with(<.class>)
+        fork test, text-ends-with(name, <.class>)
           hold
             found/push(full)
 
@@ -496,14 +538,14 @@ task build-android-program
   save hoisted, hoist-kotlin-imports(join(parts, <\n>))
   save source, <package {ask/identifier}\n\n{hoisted}\n>
   save work, ask/work
-  save file, node-path/join(work, <app.kt>)
-  save classes, node-path/join(work, <classes>)
-  save dex-dir, node-path/join(work, <dex>)
-  node-fs/rm-sync(classes, make(program-remove, bind(recursive, true), bind(force, true)))
-  node-fs/rm-sync(dex-dir, make(program-remove, bind(recursive, true), bind(force, true)))
-  node-fs/mkdir-sync(classes, make(program-folder, bind(recursive, true)))
-  node-fs/mkdir-sync(dex-dir, make(program-folder, bind(recursive, true)))
-  node-fs/write-file-sync(file, source)
+  save file, base-join(work, <app.kt>)
+  save classes, base-join(work, <classes>)
+  save dex-dir, base-join(work, <dex>)
+  base-remove-all(classes)
+  base-remove-all(dex-dir)
+  base-make-folder(classes)
+  base-make-folder(dex-dir)
+  write-program-file(file, source)
 
   # Term's types already rule out a null where a non-null is declared, so kotlinc's own null checks are dead weight:
   # the three flags drop them (note/project/term/compiler/codegen/android.md, Build)
@@ -535,12 +577,12 @@ task build-android-program
     take one, like text
     dex-args/push(one)
   dex-args/push(tools/stdlib)
-  run-tool(node-path/join(tools/build-tools, <d8>), dex-args)
+  run-tool(base-join(tools/build-tools, <d8>), dex-args)
 
   save native-parts, make list
   native-parts/push(prelude)
   native-parts/push(kotlin)
   back
     make android-built
-      bind dex, node-path/join(dex-dir, <classes.dex>)
+      bind dex, base-join(dex-dir, <classes.dex>)
       bind native, join(native-parts, <\n>)

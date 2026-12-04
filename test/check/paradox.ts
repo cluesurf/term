@@ -223,6 +223,8 @@ type Logic = {
   holds: (p: Named) => Named
   pack: (a: Named) => Named
   kind: Named
+  // true when Type0 is retracted into `prop` (`code : Type0`), so U quantifies over codes in Type0
+  retract?: boolean
   // the universe U is declared in: Type0 only when the kinds are in Type0 and propositions are codes in Type0
   home: number
 }
@@ -231,13 +233,14 @@ function hurkens(sig: Signature, L: Logic): void {
   const P1 = (x: Named): Named => arrow(x, L.prop)
   const P2 = (x: Named): Named => arrow(P1(x), L.prop)
 
-  // U := (X : kind) -> (P2 X -> X) -> P2 X
-  // U is used INLINE (a notation, as in Rocq's file), since `check` meets it where a Pi is wanted. The definition is
-  // only the test of where it lives
+  // U := (X : kind) -> (P2 (holds X) -> holds X) -> P2 (holds X)
+  // U is used INLINE (a notation, as in Rocq's file), since `check` meets it where a Pi is wanted. Under a retract
+  // `kind = code : Type0` and `holds X = el X`, so U : Type0 even under predicative Type0.
+  const xTy = L.retract ? L.holds(v('X')) : v('X')
   const U = pi(
     'X',
     L.kind,
-    arrow(arrow(P2(v('X')), v('X')), P2(v('X'))),
+    arrow(arrow(P2(xTy), xTy), P2(xTy)),
   )
 
   define(sig, 'U', ty(L.home), U)
@@ -268,17 +271,19 @@ function hurkens(sig: Signature, L: Logic): void {
     ),
   )
 
-  // sigma s := s U tau
+  // sigma s := s (pack U) tau
   define(
     sig,
     'sigma',
     arrow(U, P2(U)),
-    lam('s', app(v('s'), U, c('tau'))),
+    lam('s', app(v('s'), L.retract ? L.pack(U) : U, c('tau'))),
   )
 
   const tau = (t: Named): Named => app(c('tau'), t)
   const sigma = (s: Named): Named => app(c('sigma'), s)
-  const bot: Named = pi('A', ty(0), v('A'))
+  const bot: Named = L.retract
+    ? pi('c', L.prop, L.holds(v('c')))
+    : pi('A', ty(0), v('A'))
   const neg = (a: Named): Named => arrow(a, bot)
 
   // the claim Delta y denies: every p that sigma y holds of, holds of tau (sigma y)
@@ -388,7 +393,17 @@ function hurkens(sig: Signature, L: Logic): void {
     ),
   )
 
-  define(sig, 'paradox', bot, app(c('lemma'), c('lemma0')))
+  if (L.retract) {
+    define(sig, 'paradoxCode', bot, app(c('lemma'), c('lemma0')))
+    define(
+      sig,
+      'paradox',
+      pi('A', ty(0), v('A')),
+      lam('A', app(c('paradoxCode'), L.pack(v('A')))),
+    )
+  } else {
+    define(sig, 'paradox', bot, app(c('lemma'), c('lemma0')))
+  }
 }
 
 // ---- 1. the bare kernel: propositions are Type0 itself, the kinds live in Type1. Refused. ----
@@ -476,7 +491,8 @@ function hurkens(sig: Signature, L: Logic): void {
     prop: c('code'),
     holds: p => app(c('el'), p),
     pack: a => app(c('wrap'), a),
-    kind: ty(0),
+    kind: c('code'),
+    retract: true,
     home: 0,
   })
 

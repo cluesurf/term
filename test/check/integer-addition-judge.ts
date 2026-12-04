@@ -1,8 +1,6 @@
-// Integer addition on the decided kernel (judge.ts). This is the hardest basic integer operation: add (pos a) and
-// add (negSucc a) each case-split on the second integer, and the mixed signs rest on a signed subtraction of two
-// naturals, intSub m n = m - n as an integer. intSub recurses on m with the motive (\ _. Nat -> Int) -- the motive
-// RETURNS A FUNCTION TYPE, which is only in Type0 because the bottom universe is impredicative. So this operation is
-// the sharpest demonstration that the impredicative universe earns its place. Everything type-checks and computes.
+// Integer addition on the decided kernel (judge.ts). Signed subtraction and addition, all four sign cases, type-check
+// and compute using primitive recursors natRec and intRec in predicative Type 0. Because Nat and Int live in Type 0,
+// the function-returning motives (\_. Nat -> Int) and (\_. Int -> Int) live in Type 0 predicatively.
 // Run: npx tsx test/check/integer-addition-judge.ts
 
 import type { Mult, Term } from '@term/make/code/check/judge'
@@ -26,7 +24,6 @@ const pi = (m: Mult, domain: Term, codomain: Term): Term => ({
 
 const lam = (body: Term): Term => ({ tag: 'lam', body })
 const app = (fun: Term, arg: Term): Term => ({ tag: 'app', fun, arg })
-const self = (body: Term): Term => ({ tag: 'self', body })
 const idt = (type: Term, left: Term, right: Term): Term => ({
   tag: 'id',
   type,
@@ -43,35 +40,43 @@ const refl = (type: Term, value: Term): Term => ({
 const aps = (f: Term, ...a: Term[]): Term =>
   a.reduce((g, x) => app(g, x), f)
 
-// ===== naturals, with plus =====
+// ===== naturals with primitive recursor natRec =====
 const natStep = pi(
   'many',
   kc('Nat'),
   pi('many', app(v(2), v(0)), app(v(3), app(kc('succ'), v(1)))),
 )
 
-const natBody = pi(
+const natRecType = pi(
   0,
   pi('many', kc('Nat'), ty(0)),
   pi(
     'many',
     app(v(0), kc('zero')),
-    pi('many', natStep, app(v(2), v(3))),
+    pi('many', natStep, pi('many', kc('Nat'), app(v(3), v(0)))),
   ),
 )
 
-const natTerm = self(natBody)
 const zeroValue = lam(lam(lam(v(1))))
 const succValue = lam(
   lam(lam(lam(app(app(v(0), v(3)), aps(v(3), v(2), v(1), v(0)))))),
 )
+const natRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
 const plusValue = lam(
-  lam(aps(v(1), lam(kc('Nat')), v(0), lam(lam(app(kc('succ'), v(0)))))),
+  lam(
+    aps(
+      kc('natRec'),
+      lam(kc('Nat')),
+      v(0),
+      lam(lam(app(kc('succ'), v(0)))),
+      v(1),
+    ),
+  ),
 )
 
-// ===== integers =====
-const intBody = pi(
+// ===== integers with primitive recursor intRec =====
+const intRecType = pi(
   0,
   pi('many', kc('Int'), ty(0)),
   pi(
@@ -80,76 +85,77 @@ const intBody = pi(
     pi(
       'many',
       pi('many', kc('Nat'), app(v(2), app(kc('negSucc'), v(0)))),
-      app(v(2), v(3)),
+      pi('many', kc('Int'), app(v(3), v(0))),
     ),
   ),
 )
 
-const intTerm = self(intBody)
 const posValue = lam(lam(lam(lam(app(v(1), v(3))))))
 const negSuccValue = lam(lam(lam(lam(app(v(0), v(3))))))
+const intRecValue = lam(lam(lam(lam(aps(v(0), v(3), v(2), v(1))))))
 
 const intMotive = lam(kc('Int')) // \ _. Int
-const natTerm_ = natTerm
-const natToInt = pi('many', natTerm_, intTerm)
-const intToInt = pi('many', intTerm, intTerm)
-const natToNatToInt = pi('many', natTerm_, natToInt)
+const natToInt = pi('many', kc('Nat'), kc('Int'))
+const intToInt = pi('many', kc('Int'), kc('Int'))
+const natToNatToInt = pi('many', kc('Nat'), natToInt)
 const natToNatToNat = pi(
   'many',
-  natTerm_,
-  pi('many', natTerm_, natTerm_),
+  kc('Nat'),
+  pi('many', kc('Nat'), kc('Nat')),
 )
 
 // ===== signed subtraction: intSub m n = m - n as an integer, by recursion on m with motive (\ _. Nat -> Int) =====
-// base (m = 0):    \ n. n (\_.Int) (pos 0) (\ k _. negSucc k)    -- 0 - 0 = 0 ; 0 - (k+1) = negSucc k = -(k+1)
 const intSubBase = lam(
   aps(
-    v(0),
+    kc('natRec'),
     intMotive,
     app(kc('pos'), kc('zero')),
     lam(lam(app(kc('negSucc'), v(1)))),
+    v(0),
   ),
 )
 
-// step (m = succ m'): \ m' rec n. n (\_.Int) (pos (succ m')) (\ k _. rec k)
-//   (succ m') - 0 = pos (succ m') ; (succ m') - (succ k) = m' - k = rec k
 const intSubStep = lam(
   lam(
     lam(
       aps(
-        v(0),
+        kc('natRec'),
         intMotive,
         app(kc('pos'), app(kc('succ'), v(2))),
         lam(lam(app(v(3), v(1)))),
+        v(0),
       ),
     ),
   ),
 )
 
-// intSub = \ m. m (\ _. Nat -> Int) base step
 const intSubValue = lam(
-  aps(v(0), lam(natToInt), kc('intSubBase'), kc('intSubStep')),
+  aps(
+    kc('natRec'),
+    lam(natToInt),
+    kc('intSubBase'),
+    kc('intSubStep'),
+    v(0),
+  ),
 )
 
 // ===== addition: add x y, by recursion on x with motive (\ _. Int -> Int) =====
-// add (pos a) = \ y. y (\_.Int) (\ b. pos (a + b)) (\ b. intSub a (succ b))
 const addPosCase = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       intMotive,
       lam(app(kc('pos'), aps(kc('plus'), v(2), v(0)))),
       lam(aps(kc('intSub'), v(2), app(kc('succ'), v(0)))),
+      v(0),
     ),
   ),
 )
 
-// add (negSucc a) = \ y. y (\_.Int) (\ b. intSub b (succ a)) (\ b. negSucc (succ (a + b)))
-//   negSucc a + pos b = b - (a+1) = intSub b (succ a) ; negSucc a + negSucc b = -(a+b+2) = negSucc (succ (a+b))
 const addNegCase = lam(
   lam(
     aps(
-      v(0),
+      kc('intRec'),
       intMotive,
       lam(aps(kc('intSub'), v(0), app(kc('succ'), v(2)))),
       lam(
@@ -158,40 +164,48 @@ const addNegCase = lam(
           app(kc('succ'), aps(kc('plus'), v(2), v(0))),
         ),
       ),
+      v(0),
     ),
   ),
 )
 
-// add = \ x. x (\ _. Int -> Int) addPosCase addNegCase
 const addValue = lam(
-  aps(v(0), lam(intToInt), kc('addPosCase'), kc('addNegCase')),
+  aps(
+    kc('intRec'),
+    lam(intToInt),
+    kc('addPosCase'),
+    kc('addNegCase'),
+    v(0),
+  ),
 )
 
 const context = contextWithSignature([
   { name: 'Nat', type: ty(0) },
   { name: 'zero', type: kc('Nat') },
   { name: 'succ', type: pi('many', kc('Nat'), kc('Nat')) },
+  { name: 'natRec', type: natRecType },
   { name: 'plus', type: natToNatToNat },
   { name: 'Int', type: ty(0) },
   { name: 'pos', type: pi('many', kc('Nat'), kc('Int')) },
   { name: 'negSucc', type: pi('many', kc('Nat'), kc('Int')) },
+  { name: 'intRec', type: intRecType },
   { name: 'intSubBase', type: natToInt },
   {
     name: 'intSubStep',
-    type: pi('many', natTerm_, pi('many', natToInt, natToInt)),
+    type: pi('many', kc('Nat'), pi('many', natToInt, natToInt)),
   },
   { name: 'intSub', type: natToNatToInt },
-  { name: 'addPosCase', type: pi('many', natTerm_, intToInt) },
-  { name: 'addNegCase', type: pi('many', natTerm_, intToInt) },
+  { name: 'addPosCase', type: pi('many', kc('Nat'), intToInt) },
+  { name: 'addNegCase', type: pi('many', kc('Nat'), intToInt) },
 ])
 
-defineConstant('Nat', evaluate([], natTerm))
 defineConstant('zero', evaluate([], zeroValue))
 defineConstant('succ', evaluate([], succValue))
+defineConstant('natRec', evaluate([], natRecValue))
 defineConstant('plus', evaluate([], plusValue))
-defineConstant('Int', evaluate([], intTerm))
 defineConstant('pos', evaluate([], posValue))
 defineConstant('negSucc', evaluate([], negSuccValue))
+defineConstant('intRec', evaluate([], intRecValue))
 defineConstant('intSubBase', evaluate([], intSubBase))
 defineConstant('intSubStep', evaluate([], intSubStep))
 defineConstant('intSub', evaluate([], intSubValue))
@@ -233,7 +247,7 @@ function computes(name: string, lhs: Term, rhs: Term): void {
 }
 
 ok(
-  'intSub : Nat -> Nat -> Int type-checks (motive returns a function type, impredicative)',
+  'intSub : Nat -> Nat -> Int type-checks (motive returns Nat -> Int : Type 0)',
   () => {
     check(context, intSubValue, evaluate([], natToNatToInt))
   },
@@ -257,7 +271,7 @@ computes('intSub 0 2 = -2', aps(kc('intSub'), nat(0), nat(2)), negN(2))
 computes('intSub 1 3 = -2', aps(kc('intSub'), nat(1), nat(3)), negN(2))
 
 ok('add : Int -> Int -> Int type-checks', () => {
-  check(context, addValue, evaluate([], pi('many', intTerm, intToInt)))
+  check(context, addValue, evaluate([], pi('many', kc('Int'), intToInt)))
 })
 computes(
   'add (pos 1) (pos 2) = pos 3',
