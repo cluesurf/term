@@ -2301,7 +2301,9 @@ async function main(): Promise<void> {
     true,
   )
 
-  // the public http interface compiles for every target, each wrapping that platform's HTTP library
+  // the public http interface compiles for every target, each wrapping that platform's HTTP library: on node the host
+  // fetch (native/node/network/http.tree's http-send bind), elsewhere the platform's http-exchange shim, which every
+  // native http.tree docks (the shims were `http.request` / `http::request` before it)
   const httpSrc = stdlib('@term/base/code/network/http')!.text
   const httpFor = (
     env: 'node' | 'browser' | 'rust' | 'swift' | 'kotlin',
@@ -2316,34 +2318,34 @@ async function main(): Promise<void> {
     (() => {
       const r = httpFor('node')
 
-      return r.ok && r.typescript.includes('http.request')
+      return r.ok && r.typescript.includes('await fetch(')
     })(),
     true,
   )
   expect(
-    'http compiles for rust (http shim)',
+    'http compiles for rust (http-exchange shim)',
     (() => {
       const r = httpFor('rust')
 
-      return r.ok && emitRust(r.program).includes('http::request')
+      return r.ok && emitRust(r.program).includes('http_exchange::request(')
     })(),
     true,
   )
   expect(
-    'http compiles for swift (http shim)',
+    'http compiles for swift (http-exchange shim)',
     (() => {
       const r = httpFor('swift')
 
-      return r.ok && emitSwift(r.program).includes('http.request')
+      return r.ok && emitSwift(r.program).includes('httpExchange.request(')
     })(),
     true,
   )
   expect(
-    'http compiles for kotlin (http shim)',
+    'http compiles for kotlin (http-exchange shim)',
     (() => {
       const r = httpFor('kotlin')
 
-      return r.ok && emitKotlin(r.program).includes('http.request')
+      return r.ok && emitKotlin(r.program).includes('httpExchange.request(')
     })(),
     true,
   )

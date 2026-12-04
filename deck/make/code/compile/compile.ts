@@ -311,6 +311,18 @@ function censusOf():
 // the parse memo a request's state carries, which the entry never reads while `hands` gives the caller's own
 const UNREAD_PARSES = freshParseMemo(1)
 
+// the process's own compile-state instances (prover, text hashes, overload binding, checker switches) with a fresh
+// parse memo, for Term callers (test/support/compiling.tree, Decision 164) calling compile/program-entry directly
+// while suites still read or mutate check/strict.ts or check/overload.ts singletons
+export function processCompileState(): unknown {
+  return {
+    driver: { refine: refineState, hashes: TEXT_HASHES },
+    bound: overloadBound,
+    switches: checkerSwitches,
+    parsed: freshParseMemo(2048),
+  }
+}
+
 export function compile(
   source: { file: string; text: string },
   options?: CompileOptions,

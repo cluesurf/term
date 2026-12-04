@@ -24,7 +24,8 @@ form signal
 
 # `queued` says the effect waits in a batch's queue and has not run since, so a second write in the batch does not
 # queue it again. A flag rather than a search of the queue, which would compare effects, and a native generic has no
-# equality to compare them with
+# equality to compare them with. `id` is the effect's own number, unique in the program, so `track` can tell an effect
+# already among a signal's observers by comparing numbers, for the same reason
 form effect
   mark shared
   link run
@@ -32,6 +33,7 @@ form effect
       halt exception
   link live, like boolean
   link queued, like boolean
+  link id, like number
 
 # an ownership scope (Solid's owner): the effects created while it is open, plus cleanup tasks to run when it is
 # disposed (so the listeners, timers, observers, and outside-click handlers those effects registered are released).
@@ -62,13 +64,18 @@ host owners
     like owner
 
 # batching defers effect runs until a batch completes (one update pass for many writes); pausing suppresses tracking
-# so an untracked read does not subscribe the running effect. One mutable cell holds both flags plus the deferred queue.
+# so an untracked read does not subscribe the running effect. One mutable cell holds both flags plus the deferred queue,
+# and the number the next effect made takes as its id. `mark shared`, as signal and effect: on Rust a host of a value
+# form is read by a clone (`MODULE_FLAGS.with(|v| v.clone()).batching = true`), so every write to a flag was lost there
+# (batching never on, untrack never paused, every effect id 0) until 2026-12-02 (item term-self-host-001-2139)
 form react-flags
+  mark shared
   link batching, like boolean
   link paused, like boolean
   link queue
     like list
       like effect
+  link next-id, like number
 
 host flags
   make react-flags
@@ -76,6 +83,7 @@ host flags
     bind paused, false
     bind queue
       make list
+    bind next-id, 0
 
 # `like signal t`, never a bare `like signal`: a bare generic form in a signature is seeded ONE fresh variable that is
 # not one of the task's generics, so every call shares it and the first call to bind it decides it for the whole
@@ -111,28 +119,66 @@ task write-signal
   save subscribers, read self/observers
   save self/observers
     make list
-  walk list, read subscribers
+  # a write is always one update pass. In a batch its effects join the batch's queue. Outside one it is a batch of its
+  # own: its effects are queued and flushed before the write returns, so an effect a flushed memo writes to joins the
+  # queue and runs once, after every memo of the pass. Running each effect at once, as until 2026-12-02, let a diamond
+  # (a read by two memos, both read by one effect) run the effect between the two memos, with one of them stale
+  # (item term-self-host-001-2139)
+  fork test
+    hook test
+      read flags/batching
+    hook hold
+      call queue-effects
+        bind effects, read subscribers
+    hook miss
+      save flags/batching, true
+      call queue-effects
+        bind effects, read subscribers
+      call flush-effects
+      save flags/batching, false
+
+# queue each effect for the batch's flush, once however many writes reach it
+task queue-effects
+  take effects
+    like list
+      like effect
+  walk list, read effects
     hook next
       take site, name observer
-      # in a batch, queue the effect for one flush after the batch, once however many writes reach it; otherwise run
-      # it now
       fork test
         hook test
-          read flags/batching
+          read observer/queued
         hook hold
-          fork test
-            hook test
-              read observer/queued
-            hook hold
-              save skip, code 0
-            hook miss
-              save observer/queued, true
-              call push
-                bind list, read flags/queue
-                bind item, read observer
+          save skip, code 0
         hook miss
-          call run-effect
-            bind effect, read observer
+          save observer/queued, true
+          call push
+            bind list, read flags/queue
+            bind item, read observer
+
+# run the queued effects in order, walking the queue as it grows (batching stays on, so an effect a flushed effect
+# writes to joins it), then empty it
+task flush-effects
+  save at, code 0
+  walk test
+    hook test
+      call is-below
+        read at
+        read flags/queue/length
+    hook hold
+      save effect
+        call get
+          read flags/queue
+          read at
+      save effect/queued, false
+      call run-effect
+        bind effect, read effect
+      save at
+        call add
+          read at
+          code 1
+  save flags/queue
+    make list
 
 task make-effect
   take run
@@ -144,6 +190,11 @@ task make-effect
       bind run, read run
       bind live, true
       bind queued, false
+      bind id, read flags/next-id
+  save flags/next-id
+    call add
+      read flags/next-id
+      code 1
   # register the effect to the innermost open scope, if any, so it can be disposed with that scope
   fork test
     hook test
@@ -266,7 +317,9 @@ task dispose-scope
 # downstream effects do not re-run when an unrelated signal updates. `fallback` is the value that means "not known":
 # a `compute` that raises is reported and the memo holds `fallback`, never its last value (Solid's
 # `createMemo(fn, value)` takes its first value the same way; decision 100 rule 6 of
-# note/project/term/self-host/change/001-finish-self-host)
+# note/project/term/self-host/change/001-finish-self-host). `compute` runs once when the memo is made, in the effect's
+# first run, which writes the signal before anything can read it: until 2026-12-02 it ran a second time before that,
+# for the first value (item term-self-host-001-2139)
 task make-memo
   head t
   take compute
@@ -275,18 +328,9 @@ task make-memo
       halt exception
   take fallback, like t
   like signal t
-  save first, read fallback
-  fork
-    mark unsafe
-    save first, call compute
-  halt take
-    take problem
-    call report-raise
-      text <make-memo/compute>
-      read problem
   save held
     call make-signal
-      bind value, read first
+      bind value, read fallback
   call make-effect
     bind run
       task recompute
@@ -316,7 +360,9 @@ task make-root
   send back, read own
 
 # subscribe the currently-running effect to a signal, if any effect is running (the top of the stack) and tracking is
-# not paused (untrack / on-mount suppress it)
+# not paused (untrack / on-mount suppress it). An effect already among the signal's observers is not pushed again: a
+# signal keeps its observers until it is written, so an effect re-run by another signal read this one again and, until
+# 2026-12-02, joined its observers once per run (item term-self-host-001-2139)
 task track
   head t
   take signal, like signal t
@@ -340,9 +386,26 @@ task track
             call get
               read running
               read index
-          call push
-            bind list, read signal/observers
-            bind item, read current
+          save known, false
+          walk list, read signal/observers
+            hook next
+              take site, name observer
+              fork test
+                hook test
+                  call is-equal
+                    read observer/id
+                    read current/id
+                hook hold
+                  save known, true
+          fork test
+            hook test
+              read known
+            hook hold
+              save skip, code 0
+            hook miss
+              call push
+                bind list, read signal/observers
+                bind item, read current
 
 # run all signal writes in `body` as one update pass: queued effects fire once after body completes, not per write.
 # The flush keeps batching on and walks the queue as it grows, so an effect that a flushed effect writes to (the
@@ -359,26 +422,7 @@ task batch
     hook miss
       save flags/batching, true
       call body
-      save at, code 0
-      walk test
-        hook test
-          call is-below
-            read at
-            read flags/queue/length
-        hook hold
-          save effect
-            call get
-              read flags/queue
-              read at
-          save effect/queued, false
-          call run-effect
-            bind effect, read effect
-          save at
-            call add
-              read at
-              code 1
-      save flags/queue
-        make list
+      call flush-effects
       save flags/batching, false
 
 # read signals in `body` without subscribing the running effect to them (Solid untrack). The pause is put back as it

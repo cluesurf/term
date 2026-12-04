@@ -14,10 +14,28 @@
 // it when they end: a cancelled job's wait never ends, so nothing after it runs, and the work is collected with its
 // promise. Nothing waits on a cancelled job and nothing it raises afterwards surfaces: before this, an unawaited job that
 // raised was an unhandled rejection, which ends the Node process. Reached only through the public task API.
+//
+// A cancel also clears the job's pending sleep (item term-self-host-001-2000). The clock's `delay` sleeps through
+// `__term_job_wait`, which registers its timeout on the job running it, and `cancel` clears every one: a pending
+// setTimeout is a handle that holds the event loop, so a program that cancelled a long timer (a 5-minute login wait)
+// could not end before the timer was due. Rust, Swift and Kotlin drop a cancelled job's wait the same way.
 import { AsyncLocalStorage as JobAsyncLocalStorage } from 'node:async_hooks'
 
-// the job whose work is running, read by a wait as it ends
-const __termJobCurrent = new JobAsyncLocalStorage<SeedJob>()
+// what this runtime keeps on globalThis: one store of the running job for the whole process, since a bundle that
+// inlines this runtime in several ports holds several copies of this module, and a wait must find a job any copy
+// started; and the two waits native/node/clock.tree reaches without loading this runtime
+type JobGlobals = {
+  __term_job_current?: JobAsyncLocalStorage<SeedJob>
+  __term_job_stop?: () => Promise<void> | undefined
+  __term_job_wait?: (ms: number) => Promise<void>
+}
+
+const __termJobGlobals = globalThis as JobGlobals
+
+// the job whose work is running, read by a wait as it starts and as it ends
+const __termJobCurrent: JobAsyncLocalStorage<SeedJob> =
+  (__termJobGlobals.__term_job_current ??=
+    new JobAsyncLocalStorage<SeedJob>())
 
 // a wait that never ends: what a cancelled job's next wait becomes
 const __termJobNever = (): Promise<void> => new Promise<void>(() => {})
@@ -29,9 +47,38 @@ const __termJobStop = (): Promise<void> | undefined =>
     ? __termJobNever()
     : undefined
 
-;(
-  globalThis as { __term_job_stop?: () => Promise<void> | undefined }
-).__term_job_stop = __termJobStop
+// the clock's sleep of `ms` milliseconds. Outside a job, a plain timeout. Inside one, the timeout is registered on the
+// job, so a cancel clears it (and the wait then never ends): nothing is left holding the event loop. A job cancelled
+// already never starts one
+const __termJobWait = (ms: number): Promise<void> => {
+  const self = __termJobCurrent.getStore()
+
+  if (self === undefined) {
+    return new Promise<void>(resolve => {
+      setTimeout(resolve, Math.max(0, ms))
+    })
+  }
+
+  if (self.state === 'cancelled') {
+    return __termJobNever()
+  }
+
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(
+      () => {
+        self.stops.delete(stop)
+        resolve()
+      },
+      Math.max(0, ms),
+    )
+    const stop = (): void => clearTimeout(timer)
+
+    self.stops.add(stop)
+  })
+}
+
+__termJobGlobals.__term_job_stop = __termJobStop
+__termJobGlobals.__term_job_wait = __termJobWait
 
 type SeedJob = {
   promise: Promise<void>
@@ -41,6 +88,8 @@ type SeedJob = {
   error: unknown
   // resolvers of every `settle` waiting on this job, released by settling OR by cancel
   waiting: (() => void)[]
+  // the clearers of the job's pending sleeps, each run by cancel
+  stops: Set<() => void>
 }
 
 const __termJobRelease = (self: SeedJob): void => {
@@ -64,6 +113,7 @@ const job = {
       result: undefined,
       error: undefined,
       waiting: [],
+      stops: new Set(),
     }
 
     self.promise = Promise.resolve()
@@ -183,6 +233,16 @@ const job = {
   cancel: (self: SeedJob): void => {
     if (self.state === 'running') {
       self.state = 'cancelled'
+
+      // its pending sleeps: cleared, so none holds the event loop, and the waits never end
+      const stops = [...self.stops]
+
+      self.stops.clear()
+
+      for (const stop of stops) {
+        stop()
+      }
+
       __termJobRelease(self)
     }
   },

@@ -51,6 +51,7 @@ import { parse, renderHead } from '@term/make/code/parser/tree'
 import type { Node as TreeNode } from '@term/make/code/parser/tree'
 import type { GroupNode } from '@term/make/code/parser/narrow'
 import { TERM_ROOT } from './root'
+import { commentUnlinkable, crateRoots, unlinkableUse } from './native-use'
 
 const ENTRY = 'deck/call/code/line/base.tree'
 const argv = process.argv.slice(2)
@@ -104,9 +105,6 @@ function emitEntry(entry: string): { source: string; preludeLines: number; names
   }
   return { source: [prelude, rust, 'fn main() {}', ''].join('\n'), preludeLines: prelude.split('\n').length, names }
 }
-
-// a `use` the emitter wrote for a dock that no crate holds
-const UNLINKABLE_USE = /^use (@[^;]+|[^ ;]*:[^:;][^;]*|node::[^;]+);/
 
 function useSource(spec: string): string {
   if (spec.startsWith('node::')) return 'node'
@@ -326,11 +324,14 @@ function main(): void {
     writeFileSync(kept, JSON.stringify({ preludeLines, names }))
   }
 
+  // the crates first: a `use` rooted at one links (a bind's trait load), so it is no unlinkable use (item 2144)
+  const crates = cratesNamed(source, read(join(TERM_ROOT, 'deck/base/code/native/rust/Cargo.toml')) ?? '')
+  const roots = crateRoots(crates)
   const uses = new Map<string, number>()
   const binds = new Map<string, number>()
   for (const line of source.split('\n')) {
-    const use = UNLINKABLE_USE.exec(line)
-    if (use) increment(uses, use[1])
+    const use = unlinkableUse(line, roots)
+    if (use !== undefined) increment(uses, use)
     for (const m of line.matchAll(/\bSEED_UNSUPPORTED_BIND_([A-Za-z0-9_]+)/g)) increment(binds, m[1])
   }
   const bySource = new Map<string, { modules: number; lines: number }>()
@@ -354,7 +355,6 @@ function main(): void {
   report.uses = { modules: uses.size, lines: sum(uses), bySource: Object.fromEntries(bySource), each: Object.fromEntries(uses) }
   report.binds = { names: binds.size, sites: sum(binds) }
 
-  const crates = cratesNamed(source, read(join(TERM_ROOT, 'deck/base/code/native/rust/Cargo.toml')) ?? '')
   writeFileSync(
     join(out, 'Cargo.toml'),
     `[package]\nname = "term-native-entry"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n${crates.join('\n')}\n`,
@@ -401,7 +401,7 @@ function main(): void {
   report.pass1 = { status: first.status, errors: first.errors.length, codes: Object.fromEntries(firstCodes) }
 
   // pass 2: the unlinkable uses commented out
-  writeFileSync(join(out, 'src/main.rs'), source.split('\n').map(line => (UNLINKABLE_USE.test(line) ? `// ${line}` : line)).join('\n'))
+  writeFileSync(join(out, 'src/main.rs'), commentUnlinkable(source, roots))
   const second = cargoCheck(out)
   writeFileSync(join(out, 'cargo-2.log'), second.log)
   writeFileSync(join(out, 'src/main.rs'), source)

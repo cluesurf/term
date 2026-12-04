@@ -1,4 +1,4 @@
-// tree/code in Term (`@term/host` code.tree) against the reference codec it replaced (tmp/retired/make/host-code.ts,
+// tree/code in Term (`@term/host` code.tree) against the reference codec it replaced (test/compile/reference/host-code.ts,
 // the TypeScript codec compile/host-code.ts was before it became a face over code.tree, decision 041 of
 // note/project/term/self-host/change/001-finish-self-host): the same value gives the same bytes from both, each reads
 // the other's bytes back to the same value, and a stream that is not canonical tree/code is refused by both with the
@@ -34,7 +34,7 @@ import {
 import {
   decodeTree,
   encodeTree,
-} from '../../tmp/retired/make/host-code'
+} from './reference/host-code'
 
 let pass = 0
 let fail = 0

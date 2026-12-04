@@ -5,9 +5,12 @@
 # Ported from compile/compile.ts's `programProofs`, `safeTerminating` and `provenByKernel` (item 0266 of
 # term/self-host/change/001, decision 031 part F), which stay as the face. The decisions:
 #   - the passes that are Term are loaded by their `.tree` names (check/claim, check/effects, check/async-resolve,
-#     check/contracts); the ones with no port yet are docks, each named for its module (decision 031 section 3):
-#     check/elaborate, check/holds, and check/totality.ts, the face that hands check/termination.tree the linear prover,
-#     a task Term cannot hand in
+#     check/contracts, check/termination); the ones whose face holds process state are docks, each named for its module
+#     (decision 031 section 3, ruling 0971 (a)): check/elaborate (the judge state) and check/holds (the hold memo)
+#   - totality is check/termination.tree itself, handed the linear prover over the run's state as a task (item 1988),
+#     where check/totality.ts built that task. Its guard, which turned a failed termination pass into no warnings, is a
+#     `mark unsafe` fork as `safeTerminating`'s is: a Term guard lets a stop (an integer past 2^53) through, where the
+#     face's catch took every throw
 #   - the program's facts (which tasks are pure, state free, fresh-returning, length keeping) are one record,
 #     check/program-facts.tree, made here once for the program the holds check and handed to check/holds.ts (item 0368,
 #     spec 4.8), where check/facts.ts kept the answer per program by identity
@@ -19,7 +22,7 @@
 #   - a set the original built is a list here, each name once in the order first met; a set of spans is a hash of
 #     `<line>:<column>`
 #   - THE PROVERS READ ONLY WHAT THE RUN HANDS THEM (ruling 1262 (a) of term/self-host/change/001-finish-self-host, item
-#     1649): check/elaborate.ts, check/holds.ts and check/totality.ts take the run's linear prover state (`refine`, the
+#     1649): check/elaborate.ts, check/holds.ts and check/termination.tree take the run's linear prover state (`refine`, the
 #     driver state's), and the holds its checker switches, as arguments, never check/refine.ts's or check/strict.ts's
 #     module state, so the run's count of uncertified answers is the count of this compile's own provers
 
@@ -47,6 +50,15 @@ load ../check/checker-switches
 
 load ../check/eliminate
   find refine-state
+  find proves-in
+
+load ../check/certificate
+  find inequality
+
+load ../check/termination
+  find positivity-errors
+  find terminating-functions
+  find termination-warnings
 
 load ../check/claim
   find claim-evidence
@@ -74,7 +86,6 @@ load ../check/program-facts
 dock load
   load <@term/make/code/check/elaborate>, name program-proofs-elaborate
   load <@term/make/code/check/holds>, name program-proofs-holds
-  load <@term/make/code/check/totality>, name program-proofs-totality
 
 # what the proofs read that the run does not hold: the checker's switches, and the linear prover's state the holds and
 # termination prove through
@@ -94,11 +105,6 @@ form kernel-report
   link declined, like list, like task-reason
   link statementwise, like list, like task-reason
   link discharged, like list, like span
-
-# strict positivity's errors and termination's warnings, as check/totality.ts answers them
-form totality-report
-  link errors, like list, like diagnostic
-  link warnings, like list, like diagnostic
 
 # the tier-0 tally check/holds.ts counts into: it writes `total`, `proven`, `failed`, and `seen` and `kinds` once it
 # counted something (check/holds.ts `Tally`)
@@ -169,28 +175,6 @@ task as-kernel-report
 
   back value
 
-task as-totality
-  take value, like dynamic
-  like totality-report
-  mark private
-
-  back value
-
-# a set the original built, as a list in its order
-bind proofs-set-list
-  take value, like dynamic
-  like list, like text
-  case node
-    text <[...$value]>
-  case browser
-    text <[...$value]>
-  case rust
-    text <Vec::new()>
-  case swift
-    text <[]>
-  case kotlin
-    text <kotlin.collections.mutableListOf()>
-
 # whether a host value the dock wrote is there at all. Natively no dock writes one, and a value is always there
 bind proofs-given-value
   take value, like dynamic
@@ -260,9 +244,40 @@ task safe-terminating
   like list, like text
   mark private
 
+  # the linear prover over the run's state, as check/totality.ts `provesOver` built it
+  save proves
+    task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+      back proves-in(refine, assumptions, goal)
   fork
     mark unsafe
-    save found, proofs-set-list(program-proofs-totality/terminating-functions(program, refine))
+    save found, once-each(terminating-functions(program, proves))
+    back found
+  halt take
+    take problem
+    back make list
+  back make list
+
+# termination's warnings, or none when the pass fails: it is best-effort and warnings-only, so a bug or a malformed
+# program degrades to no termination warnings, never a crashed compile (check/totality.ts `checkTotality`)
+task safe-termination-warnings
+  take program, like list, like statement
+  take file, like text
+  take refine, like refine-state
+  like list, like diagnostic
+  mark private
+
+  save proves
+    task
+      take assumptions, like list, like inequality
+      take goal, like inequality
+      like boolean
+      back proves-in(refine, assumptions, goal)
+  fork
+    mark unsafe
+    save found, termination-warnings(program, file, proves)
     back found
   halt take
     take problem
@@ -536,12 +551,14 @@ task program-proofs
       back proofs-refusal(hold-errors)
   save run/hold-warnings, hold-warnings
 
-  # totality: strict positivity refuses, termination warns
-  save totality, as-totality(program-proofs-totality/check-totality(run/program, file, given/refine))
-  fork test, is-above(totality/errors/length, 0)
+  # totality: strict positivity refuses, termination warns. Both are asked before the refusal, as the face asked them,
+  # so the run's prover state answers the same questions in the same order
+  save totality-errors, positivity-errors(run/program, file)
+  save totality-warnings, safe-termination-warnings(run/program, file, given/refine)
+  fork test, is-above(totality-errors/length, 0)
     hold
-      back proofs-refusal(totality/errors)
-  save run/totality-warnings, totality/warnings
+      back proofs-refusal(totality-errors)
+  save run/totality-warnings, totality-warnings
 
   back
     make proofs-answer

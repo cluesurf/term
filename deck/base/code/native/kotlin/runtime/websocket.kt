@@ -1,15 +1,64 @@
-// WebSocket client runtime over java.net.http.WebSocket. The opaque handle a seed socket holds is a holder pairing the
-// platform WebSocket with a blocking queue: the listener pushes every frame (and the close) onto the queue, and receive
-// takes the next one, so a frame arriving before receive is called is buffered, not dropped. receive returns the seed
-// `message` form. Reached only through the public WebSocket API.
+// WebSocket client runtime over java.net.http.WebSocket. A shared HttpClient is cached lazily across connections,
+// and every async operation (connect, send, receive, close) awaits a CompletableFuture through `termLoop.await`
+// rather than blocking the coroutine loop thread or pinning pool workers. Incoming frames and terminal close/error
+// events flow through `SeedWebSocketInbox`, which buffers frames arriving ahead of `receive` and wakes all pending
+// waiters with a close message on normal close OR abnormal `onError` disconnect. Reached only through the public
+// WebSocket API.
+class SeedWebSocketInbox {
+    private val lock = Any()
+    private val messages = java.util.ArrayDeque<Message>()
+    private val waiters = java.util.ArrayDeque<java.util.concurrent.CompletableFuture<Message>>()
+    private var closed = false
+
+    fun push(message: Message, terminal: Boolean = false) {
+        var waiter: java.util.concurrent.CompletableFuture<Message>? = null
+        var remaining: List<java.util.concurrent.CompletableFuture<Message>> = kotlin.collections.emptyList()
+        synchronized(lock) {
+            if (closed) return
+            if (terminal) closed = true
+            if (waiters.isNotEmpty()) {
+                waiter = waiters.removeFirst()
+            } else {
+                messages.addLast(message)
+            }
+            if (terminal && waiters.isNotEmpty()) {
+                remaining = waiters.toList()
+                waiters.clear()
+            }
+        }
+        waiter?.complete(message)
+        for (pending in remaining) {
+            pending.complete(message)
+        }
+    }
+
+    fun next(): java.util.concurrent.CompletableFuture<Message> {
+        synchronized(lock) {
+            if (messages.isNotEmpty()) {
+                return java.util.concurrent.CompletableFuture.completedFuture(messages.removeFirst())
+            }
+            if (closed) {
+                return java.util.concurrent.CompletableFuture.completedFuture(Message("close", ""))
+            }
+            val future = java.util.concurrent.CompletableFuture<Message>()
+            waiters.addLast(future)
+            return future
+        }
+    }
+}
+
 class SeedWebSocketHolder(
     val socket: java.net.http.WebSocket,
-    val queue: java.util.concurrent.BlockingQueue<Message>,
+    val inbox: SeedWebSocketInbox,
 )
 
 object websocket {
+    private val client: java.net.http.HttpClient by kotlin.lazy {
+        java.net.http.HttpClient.newHttpClient()
+    }
+
     suspend fun connect(url: String): SeedWebSocketHolder {
-        val queue = java.util.concurrent.LinkedBlockingQueue<Message>()
+        val inbox = SeedWebSocketInbox()
         val listener = object : java.net.http.WebSocket.Listener {
             val buffer = StringBuilder()
             override fun onText(
@@ -19,7 +68,7 @@ object websocket {
             ): java.util.concurrent.CompletionStage<*>? {
                 buffer.append(data)
                 if (last) {
-                    queue.put(Message("text", buffer.toString()))
+                    inbox.push(Message("text", buffer.toString()))
                     buffer.setLength(0)
                 }
                 webSocket.request(1)
@@ -31,24 +80,32 @@ object websocket {
                 statusCode: Int,
                 reason: String,
             ): java.util.concurrent.CompletionStage<*>? {
-                queue.put(Message("close", ""))
+                inbox.push(Message("close", ""), terminal = true)
                 return null
             }
+
+            override fun onError(
+                webSocket: java.net.http.WebSocket,
+                error: Throwable,
+            ) {
+                buffer.setLength(0)
+                inbox.push(Message("close", ""), terminal = true)
+            }
         }
-        val socket = java.net.http.HttpClient.newHttpClient()
-            .newWebSocketBuilder()
-            .buildAsync(java.net.URI.create(url), listener)
-            .get()
-        return SeedWebSocketHolder(socket, queue)
+        val socket = termLoop.await(
+            client.newWebSocketBuilder().buildAsync(java.net.URI.create(url), listener)
+        )
+        return SeedWebSocketHolder(socket, inbox)
     }
 
     suspend fun send(holder: SeedWebSocketHolder, data: String) {
-        holder.socket.sendText(data, true).get()
+        termLoop.await(holder.socket.sendText(data, true))
     }
 
-    suspend fun receive(holder: SeedWebSocketHolder): Message = holder.queue.take()
+    suspend fun receive(holder: SeedWebSocketHolder): Message =
+        termLoop.await(holder.inbox.next())
 
     suspend fun close(holder: SeedWebSocketHolder) {
-        holder.socket.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, "").get()
+        termLoop.await(holder.socket.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, ""))
     }
 }

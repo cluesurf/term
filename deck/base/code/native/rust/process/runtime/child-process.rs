@@ -1,4 +1,5 @@
 // Child processes over std::process::Command, held by number. `start` spawns the command with all three streams piped,
+// or with `keep_input` the input passed through to this process's own and the other two piped (nothing to write to),
 // or with `attached` all three passed through to this process's own (nothing to read, so both streams have ended at
 // once), and answers the child's number, `refusal` then holding why it could not start (the empty text when it
 // started). Each output stream is read to its end on a thread of its own into a buffer that `line`, `any_line` and
@@ -262,6 +263,7 @@ mod child_process {
         group: bool,
         attached: bool,
         without: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        keep_input: bool,
     ) -> i64 {
         let handle = NEXT.with(|next| {
             next.set(next.get() + 1);
@@ -300,6 +302,11 @@ mod child_process {
                 .stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit());
+        } else if keep_input {
+            shaped
+                .stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
         } else {
             shaped
                 .stdin(std::process::Stdio::piped())
@@ -507,6 +514,34 @@ mod child_process {
                 let fired = held.watch.lock().map(|state| state.fired).unwrap_or(false);
                 if fired { 0 } else { held.signal }
             }
+            None => 0,
+        })
+    }
+
+    // whether the child has exited, never waiting: one try_wait, which reaps it when it has. One that never started has
+    // ended
+    pub fn ended(handle: i64) -> bool {
+        HELD.with(|all| match all.borrow_mut().get_mut(&handle) {
+            Some(held) => {
+                poll(held);
+                held.child.is_none() || held.exited.is_some()
+            }
+            None => true,
+        })
+    }
+
+    // the code of an exited child, 128 plus the signal's number for a signal death, -1 for one that never started
+    pub fn code(handle: i64) -> i64 {
+        HELD.with(|all| match all.borrow().get(&handle) {
+            Some(held) => held.code,
+            None => -1,
+        })
+    }
+
+    // the signal that ended the child, 0 for none, a limit's TERM or KILL included
+    pub fn ended_signal(handle: i64) -> i64 {
+        HELD.with(|all| match all.borrow().get(&handle) {
+            Some(held) => held.signal,
             None => 0,
         })
     }

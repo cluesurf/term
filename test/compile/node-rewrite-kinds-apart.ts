@@ -2,13 +2,13 @@
 // own copy of a program, where a form named like a task, a parameter, a top-level host value or `type` is
 // `<name>__form` and a task named like a kernel constant `<name>__task`. Each case is held to the answer written here
 // AND to the reflective walk it replaces, check/elaborate.ts `kindsApart` in its reference copy
-// (tmp/retired/make/check/elaborate-kinds-apart.ts), json-sorted. The last cases hold that the program handed to a
+// (test/compile/reference/elaborate-kinds-apart.ts), json-sorted. The last cases hold that the program handed to a
 // caller that copies first is not written.
 // The port is the live one (deck/make/host/port), or the file NODE_REWRITE_PORT names (a draft's port).
 // Run: npx tsx test/compile/node-rewrite-kinds-apart.ts
 
 import { join } from 'node:path'
-import { kindsApart } from '../../tmp/retired/make/check/elaborate-kinds-apart'
+import { kindsApart } from './reference/elaborate-kinds-apart'
 
 const TERM = join(import.meta.dirname, '..', '..')
 const portPath =

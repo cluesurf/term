@@ -6,10 +6,9 @@
 // Swift's DispatchSource, the JVM's WatchService), so the Term API above it is the same everywhere. A callback
 // shape is not: it would need a `task` value crossing into a platform thread on three of the four.
 //
-// The wait for the next change is HANDED BACK (note/project/term/decision/001-native-work-hands-back-to-the-loop.md):
-// `crate::__term_hand_back` blocks a worker on the channel and wakes the loop when a change arrives, as aio.rs does
-// for a read. A tokio channel awaited in place only woke a tokio executor, and a program built as `term make --build`
-// builds one runs on Term's own loop, which saw a wait nothing would finish and stopped (item 1143).
+// `watch_next` polls the channel non-blockingly (`try_recv`) on Term's own loop with exponential backoff up to 8 ms
+// via `crate::__TERM_WAKE` (matching network/runtime/server.rs `Dispatch`), rather than pinning a blocking `recv()`
+// onto the 4-thread `__term_pool` (which deadlocked all async I/O when 4+ watchers were open concurrently).
 //
 // Reached only through the public file/watch API.
 mod watch_file {
@@ -18,8 +17,11 @@ mod watch_file {
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
 
+    // the longest the loop waits between two looks for a filesystem event, in microseconds
+    const QUIET_MOST: u64 = 8000;
+
     // the running watcher: the notify handle is held only to keep it alive (dropping it stops the watch and drops the
-    // sender, so a worker waiting on `take` answers), and the receiver is where changes arrive
+    // sender, so a waiting `watch_next` answers), and the receiver is where changes arrive
     pub struct WatchState {
         pub keep: Mutex<Option<notify::RecommendedWatcher>>,
         pub take: Mutex<Receiver<WatchEvent>>,
@@ -131,25 +133,71 @@ mod watch_file {
         watcher.refusal.clone()
     }
 
+    struct WatchNext {
+        watcher: Watcher,
+        tries: u32,
+    }
+
+    impl std::future::Future for WatchNext {
+        type Output = WatchEvent;
+
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<WatchEvent> {
+            let this = self.get_mut();
+            if this.watcher.shut.load(Ordering::SeqCst) {
+                crate::__term_progressed();
+                return std::task::Poll::Ready(empty());
+            }
+
+            let received = match this.watcher.take.lock() {
+                Ok(take) => take.try_recv(),
+                Err(_) => {
+                    crate::__term_progressed();
+                    return std::task::Poll::Ready(empty());
+                }
+            };
+
+            match received {
+                Ok(event) => {
+                    crate::__term_progressed();
+                    if this.watcher.shut.load(Ordering::SeqCst) {
+                        std::task::Poll::Ready(empty())
+                    } else {
+                        std::task::Poll::Ready(event)
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    crate::__term_progressed();
+                    std::task::Poll::Ready(empty())
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    // the first look again on the next round, then 50 us doubling up to QUIET_MOST
+                    let quiet = if this.tries == 0 {
+                        0
+                    } else {
+                        (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
+                    };
+                    this.tries = this.tries.saturating_add(1);
+                    let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
+                    crate::__TERM_WAKE.with(|wake| {
+                        wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
+                    });
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            }
+        }
+    }
+
     // the next change. A closed watcher answers with the empty event rather than blocking forever, so a caller
     // that loops on `watch_next` terminates after `watch_close`.
     pub async fn watch_next(watcher: Watcher) -> WatchEvent {
         if watcher.shut.load(Ordering::SeqCst) {
             return empty();
         }
-
-        crate::__term_hand_back(move || {
-            let take = match watcher.take.lock() {
-                Ok(take) => take,
-                Err(_) => return empty(),
-            };
-
-            match take.recv() {
-                Ok(event) if !watcher.shut.load(Ordering::SeqCst) => event,
-                _ => empty(),
-            }
-        })
-        .await
+        WatchNext { watcher, tries: 0 }.await
     }
 
     pub async fn watch_close(watcher: Watcher) {

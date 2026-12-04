@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { tempDir } from '../temp'
 import { LINE } from './cli'
 
@@ -74,15 +74,33 @@ writeFileSync(
 `,
 )
 
+// the deck.tree in `from` or the nearest folder above it, as `term show mark` finds its project, or undefined
+function manifestAbove(from: string): string | undefined {
+  for (let dir = resolve(from); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, 'deck.tree'))) {
+      return join(dir, 'deck.tree')
+    }
+
+    if (dirname(dir) === dir) {
+      return undefined
+    }
+  }
+}
+
 // ---- commands/show: outside a project ----
 {
   const empty = tempDir('term-exit-empty-')
-  const run = term(empty, 'show', 'mark')
+  // A folder outside every project. The temporary folder is one only when no deck.tree is above it: a TMPDIR inside a
+  // project (a proof kit's short TMPDIR under the Term repository's own tmp/, trap T-1754) has the repository's
+  // deck.tree above it, and `term show mark` rightly shows that project's version (item term-self-host-001-2093). The
+  // filesystem's root is then the folder, which the command only reads
+  const outside = manifestAbove(empty) ? parse(resolve(empty)).root : empty
+  const run = term(outside, 'show', 'mark')
 
   ok(
     '`term show mark` outside a project exits non-zero',
-    run.status !== 0,
-    run.out,
+    run.status !== 0 && /no deck\.tree here or above/.test(run.out),
+    `${outside}: ${run.out}`,
   )
 
   // from the project's own `code/` folder, the nearest deck.tree above it

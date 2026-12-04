@@ -6,6 +6,9 @@
 // An exchange's body stays an unread input stream: `read` takes up to `room` bytes of it, `fault` says after each read
 // whether it broke off (and lets go of an exchange whose body ended), `cancel` closes it unread.
 //
+// Shared HttpClient singletons (plain/secure x follow/no-follow) are cached lazily so requests reuse their selector
+// and worker pools instead of spinning up a fresh HttpClient per call.
+//
 // The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node and rust
 // (decision 179 rule 7, item term-self-host-001-1585). The client's own request timeout holds only until the headers,
 // so the deadline is the answer future's `orTimeout` from the call, and each read of an exchange is given only what is
@@ -19,6 +22,29 @@ class HttpExchangeHeld(var stream: java.io.InputStream?, val deadline: Long, val
 object httpExchange {
     private val held = java.util.concurrent.ConcurrentHashMap<Long, HttpExchangeHeld>()
     private val next = java.util.concurrent.atomic.AtomicLong(0)
+
+    private val plainFollowClient: java.net.http.HttpClient by kotlin.lazy {
+        java.net.http.HttpClient.newBuilder()
+            .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
+            .version(java.net.http.HttpClient.Version.HTTP_1_1)
+            .build()
+    }
+    private val plainNoFollowClient: java.net.http.HttpClient by kotlin.lazy {
+        java.net.http.HttpClient.newBuilder()
+            .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+            .version(java.net.http.HttpClient.Version.HTTP_1_1)
+            .build()
+    }
+    private val secureFollowClient: java.net.http.HttpClient by kotlin.lazy {
+        java.net.http.HttpClient.newBuilder()
+            .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
+            .build()
+    }
+    private val secureNoFollowClient: java.net.http.HttpClient by kotlin.lazy {
+        java.net.http.HttpClient.newBuilder()
+            .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+            .build()
+    }
 
     private fun failed(error: Throwable): MutableList<String> {
         val cause = if (error is java.util.concurrent.CompletionException) error.cause ?: error else error
@@ -38,12 +64,14 @@ object httpExchange {
         return builder.build()
     }
 
-    private fun client(url: String, wait: java.time.Duration, follow: Boolean): java.net.http.HttpClient {
+    private fun client(url: String, follow: Boolean): java.net.http.HttpClient {
         val plain = url.startsWith("http://", ignoreCase = true)
-        return java.net.http.HttpClient.newBuilder().connectTimeout(wait)
-            .followRedirects(if (follow) java.net.http.HttpClient.Redirect.ALWAYS else java.net.http.HttpClient.Redirect.NEVER)
-            .apply { if (plain) version(java.net.http.HttpClient.Version.HTTP_1_1) }
-            .build()
+        return when {
+            plain && follow -> plainFollowClient
+            plain -> plainNoFollowClient
+            follow -> secureFollowClient
+            else -> secureNoFollowClient
+        }
     }
 
     // the answer future awaited within `limit` milliseconds, cancelled when it is not done by then
@@ -64,7 +92,7 @@ object httpExchange {
                 if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
                 else java.net.http.HttpRequest.BodyPublishers.ofString(body)
             // a redirect answered as runtime/http.kt's client answered it, by the JDK's default (NEVER)
-            val asked = client(url, wait, false).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofString())
+            val asked = client(url, false).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofString())
             val response = within(asked, limit)
             val out = kotlin.collections.mutableListOf("ok", response.statusCode().toString(), response.body())
             for ((name, values) in response.headers().map()) {
@@ -92,7 +120,7 @@ object httpExchange {
         val publisher =
             if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
             else java.net.http.HttpRequest.BodyPublishers.ofByteArray(body)
-        val asked = client(url, wait, follow).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofInputStream())
+        val asked = client(url, follow).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofInputStream())
         val response = within(asked, limit)
         val ticket = next.incrementAndGet()
         held[ticket] = HttpExchangeHeld(response.body(), deadline, limit)

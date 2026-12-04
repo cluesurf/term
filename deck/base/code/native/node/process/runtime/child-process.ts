@@ -1,4 +1,5 @@
 // Child processes over node:child_process, held by number. `start` spawns the command with all three streams piped, or
+// with `keepInput` the input passed through to this process's own and the other two piped (nothing to write to), or
 // with `attached` all three passed through to this process's own (nothing to read, so both streams have ended at once),
 // and answers the child's number once it started or failed to (`refusal` then holds the reason, the empty text when it
 // started). Each stream decodes through one UTF-8 decoder and gathers into a buffer that `line`, `anyLine` and `rest`
@@ -185,6 +186,7 @@ const childProcess = {
     group: boolean,
     attached: boolean,
     without: string[],
+    keepInput: boolean,
   ): Promise<number> =>
     new Promise(resolve => {
       childProcessNext += 1
@@ -226,7 +228,9 @@ const childProcess = {
           },
           stdio: attached
             ? ['inherit', 'inherit', 'inherit']
-            : ['pipe', 'pipe', 'pipe'],
+            : keepInput
+              ? ['inherit', 'pipe', 'pipe']
+              : ['pipe', 'pipe', 'pipe'],
           detached: group,
         })
 
@@ -417,4 +421,18 @@ const childProcess = {
 
     return held === undefined || held.fired ? 0 : held.signal
   },
+
+  // whether the child has exited, never waiting: node's exitCode or signalCode set. One that never started has ended
+  ended: (handle: number): boolean => {
+    const held = childProcessHeld.get(handle)
+
+    return held === undefined || held.proc === undefined || held.exited
+  },
+
+  // the code of an exited child, 128 plus the signal's number for a signal death, -1 for one that never started
+  code: (handle: number): number => childProcessHeld.get(handle)?.code ?? -1,
+
+  // the signal that ended the child, 0 for none, a limit's TERM or KILL included
+  endedSignal: (handle: number): number =>
+    childProcessHeld.get(handle)?.signal ?? 0,
 }

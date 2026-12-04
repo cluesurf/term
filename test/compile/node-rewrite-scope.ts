@@ -1,12 +1,12 @@
 // compile/node-rewrite.tree's rules for the mint bridge's writing walks (item term-self-host-001-0302, decision 043):
 // `rename-local` and its scope guard, `apply-aliases`, `free-alias-targets`. Each case is held to the answer written
-// here AND to the reflective walk it replaces in the reference copy of mint-bridge.ts
-// (tmp/retired/make/compile/mint-bridge-minting.ts: renameLocal, applyAliases, freeAliasTargets), json-sorted.
+// here AND to the reflective walk it replaces, cut from the reference copy of mint-bridge.ts
+// (test/compile/reference/mint-bridge-alias-walks.ts: renameLocal, applyAliases, freeAliasTargets), json-sorted.
 // The port is the live one (deck/make/host/port), or the file NODE_REWRITE_PORT names (a draft's port).
 // Run: npx tsx test/compile/node-rewrite-scope.ts
 
 import { join } from 'node:path'
-import * as original from '../../tmp/retired/make/compile/mint-bridge-minting'
+import * as original from './reference/mint-bridge-alias-walks'
 
 const TERM = join(import.meta.dirname, '..', '..')
 const portPath = process.env.NODE_REWRITE_PORT ?? join(TERM, 'deck/make/host/port/code/compile/node-rewrite.ts')
