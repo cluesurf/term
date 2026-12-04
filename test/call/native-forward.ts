@@ -470,6 +470,22 @@ const VERB_CASES: Record<string, string[][]> = {
     ['self', 'back', '--log', 'json'],
     ['self', 'back', '--plain'],
   ],
+  // link (item term-self-host-001-1412): non-mutating runs in an empty folder in line, --log json, and --plain views.
+  // Mutating runs (global register, local path link, global consume, unlink) live in SURFACE_CASES under a redirected HOME
+  link: [
+    ['link'],
+    ['link', '--log', 'json'],
+    ['link', '--plain'],
+    ['link', 'nope-unregistered-package'],
+    ['link', 'nope-unregistered-package', '--log', 'json'],
+    ['link', 'nope-unregistered-package', '--plain'],
+    ['link', '--toss'],
+    ['link', '--toss', '--log', 'json'],
+    ['link', '--toss', '--plain'],
+    ['link', '--toss', 'nope'],
+    ['link', '--toss', 'nope', '--log', 'json'],
+    ['link', '--toss', 'nope', '--plain'],
+  ],
 }
 // the command words of a native task the hook binds under another name or subcommand, for its --help
 const VERB_WORDS: Record<string, string[]> = {
@@ -842,6 +858,52 @@ if (!existsSync(real)) {
         { verb: 'hunt', name: 'hunts a project with 2 fuzz runs and 1 seed', words: ['hunt', '--runs', '2', '--seeds', '1', '--json'], setup: sampleProject },
       ] as SurfaceCase[]
     })(),
+    // link over real packages under an isolated HOME (item term-self-host-001-1412)
+    ...(() => {
+      const linkHome = join(surfaceDir, 'link-home')
+      const linkEnv: NodeJS.ProcessEnv = { ...env, HOME: linkHome }
+      const linkColourless: NodeJS.ProcessEnv = { ...colourless, HOME: linkHome }
+      const linkPkg = (dir: string): void => {
+        mkdirSync(join(dir, 'link-home'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), 'deck @demo/pkg\n  mark <0.1.0>\n')
+      }
+      const linkLocal = (dir: string): void => {
+        mkdirSync(join(dir, 'link-home'), { recursive: true })
+        mkdirSync(join(dir, 'local-pkg'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), RELEASED)
+        writeFileSync(join(dir, 'local-pkg', 'deck.tree'), 'deck @demo/local\n  mark <0.2.0>\n')
+      }
+      const linkGlobalReady = (dir: string): void => {
+        mkdirSync(join(dir, 'link-home', '.base', '@term', 'code', 'link', '@demo'), { recursive: true })
+        mkdirSync(join(dir, 'reg-pkg'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), RELEASED)
+        writeFileSync(join(dir, 'reg-pkg', 'deck.tree'), 'deck @demo/reg\n  mark <0.3.0>\n')
+        symlinkSync(join(dir, 'reg-pkg'), join(dir, 'link-home', '.base', '@term', 'code', 'link', '@demo', 'reg'))
+      }
+      const linkToToss = (dir: string): void => {
+        linkLocal(dir)
+        mkdirSync(join(dir, 'link', '@demo'), { recursive: true })
+        symlinkSync(join(dir, 'local-pkg'), join(dir, 'link', '@demo', 'local'))
+      }
+      const expectPath = (rel: string, present: boolean) => (twin: Ran2): string => {
+        if (twin.code !== 0) return `node exit ${twin.code}, not 0`
+        const has = existsSync(join(surfaceDir, rel))
+        return has === present ? '' : `${rel} ${has ? 'exists' : 'is missing'} after the native run`
+      }
+      const cases: SurfaceCase[] = []
+      for (const view of [[], ['--log', 'json'], ['--plain']]) {
+        const shown = view.length > 0 ? `, ${view.join(' ')}` : ''
+        cases.push({ verb: 'link', name: `registers global link${shown}`, words: ['link', ...view], setup: linkPkg, env: linkEnv, check: expectPath('link-home/.base/@term/code/link/@demo/pkg', true) })
+        cases.push({ verb: 'link', name: `links local package path${shown}`, words: ['link', './local-pkg', ...view], setup: linkLocal, env: linkEnv, check: expectPath('link/@demo/local', true) })
+        cases.push({ verb: 'link', name: `consumes global link${shown}`, words: ['link', '@demo/reg', ...view], setup: linkGlobalReady, env: linkEnv, check: expectPath('link/@demo/reg', true) })
+        cases.push({ verb: 'link', name: `unlinks existing link${shown}`, words: ['link', '--toss', '@demo/local', ...view], setup: linkToToss, env: linkEnv, check: expectPath('link/@demo/local', false) })
+      }
+      cases.push({ verb: 'link', name: '--quiet after the verb', words: ['link', './local-pkg', '--quiet'], setup: linkLocal, env: linkEnv, check: expectPath('link/@demo/local', true) })
+      cases.push({ verb: 'link', name: '--strict after the verb', words: ['link', './local-pkg', '--strict'], setup: linkLocal, env: linkEnv, check: expectPath('link/@demo/local', true) })
+      cases.push({ verb: 'link', name: '--color never after the verb, NO_COLOR unset', words: ['link', './local-pkg', '--color', 'never'], setup: linkLocal, env: linkColourless, check: expectPath('link/@demo/local', true) })
+      cases.push({ verb: 'link', name: '--color always after the verb', words: ['link', '--toss', '--color', 'always'], env: linkEnv })
+      return cases
+    })(),
   ]
   // GLOBALS BEFORE THE VERB (item term-self-host-001-1459): a global take written before the verb is the same take as
   // after it, short or valued, inline or not, on node and natively. Each case names the line with the take after the
@@ -871,6 +933,10 @@ if (!existsSync(real)) {
     { verb: 'note', name: '-q before the verb', words: ['-q', 'note', 'nope'], after: ['note', 'nope', '-q'] },
     { verb: 'wash', name: '--log json before the verb', words: ['--log', 'json', 'wash', 'nope'], after: ['wash', 'nope', '--log', 'json'] },
     { verb: 'wash', name: '-q before the verb', words: ['-q', 'wash', 'nope'], after: ['wash', 'nope', '-q'] },
+    { verb: 'link', name: '--log json before the verb', words: ['--log', 'json', 'link', '--toss'], after: ['link', '--toss', '--log', 'json'] },
+    { verb: 'link', name: '-q before the verb', words: ['-q', 'link', '--toss', 'nope'], after: ['link', '--toss', 'nope', '-q'] },
+    { verb: 'scan', name: '--log json before the verb', words: ['--log', 'json', 'scan', 'missing.tree'], after: ['scan', 'missing.tree', '--log', 'json'] },
+    { verb: 'scan', name: '-q before the verb', words: ['-q', 'scan', 'missing.tree'], after: ['scan', 'missing.tree', '-q'] },
   ]
   for (const one of BEFORE_CASES) {
     const dir = join(out, 'surface')

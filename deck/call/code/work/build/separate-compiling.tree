@@ -15,16 +15,46 @@ load @term/base/list
   find list
   find push
   find get
+  find join
 
 load @term/base/maybe
   find maybe
 
 load @term/base/text
   find contains
+  find split
+  find trim
+  find starts-with
+  find substring
+  find char-count
+  find char-code-at
+
+load @term/base/bit
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
+load @term/base/float
+  find to-decimal
 
 load @term/base/environment
   find has-variable
   find variable
+
+load @term/base/process
+  find platform
+
+load @term/base/json
+  find parse, name parse-json
+  find get-field, name json-field
+  find is-null, name json-is-null
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find is-array, name json-is-array
+  find is-object, name json-is-object
+  find as-text, name json-as-text
+  find as-boolean, name json-as-boolean
+  find as-number, name json-as-number
 
 load @term/make/parser/diagnostic
   find diagnostic
@@ -42,6 +72,10 @@ load @term/make/compile/node
   find statement
   find expression
   find twin
+
+load @term/make/compile/import-scope
+  find file-scope
+  find scope-find
 
 load @term/make/compile/separate-units
   find compile-separate
@@ -84,6 +118,8 @@ load @term/make/compile/loading
   find collect-modules
   find scan-parsed
   find scope-list
+  find file-scope, name loaded-scope
+  find scope-find, name loaded-find
 
 load @term/make/compile/loading-parses
   find fresh-parse-memo
@@ -94,6 +130,11 @@ load @term/make/compile/program-entry
   find mill-ask
   find scan-stored-shape
   find scan-read-shape
+  find entry-absent
+  find entry-same-node
+  find entry-foreign
+  find entry-roll-of
+  find mill-key-gap
 
 load @term/make/compile/program-driver
   find program-input
@@ -118,6 +159,8 @@ load @term/make/compile/rolling-plain
 load @term/make/compile/cache-store
   find compile-cache
   find without-writes
+  find version-for
+  find scanned, name cache-scanned
 
 load @term/make/ir/cover
   find cover-target
@@ -154,7 +197,24 @@ load ../cache/node-compile-cache
   find compile-cache-clean
   find shared-text-hashes
 
-# ---- process-wide driver state, carried-shape trace, ledger and dirty-held store ----
+# ---- forms for pure-Term verify, held entries and walked sources ----
+
+form verify-config
+  link rate, like float
+  link twice, like boolean
+  link ledger, like boolean
+  link trace, like boolean
+
+form held-entry
+  link files, like list, like text
+  link key, like text
+  link portable, like text
+
+form walked-holder
+  mark shared
+  link sources, like list, like token-source
+
+# ---- process-wide driver state, carried-shape trace, verify cache and held store ----
 
 task make-driver-state
   like driver-state
@@ -171,6 +231,7 @@ task make-driver-state
 
 host separate-driver, make-driver-state()
 host separate-bound, fresh-overload-bound()
+host verify-modes, make hash
 
 # install the global carried-shape trace recorder and frame stack once per process (decision 103 item 3), sharing
 # `globalThis.termCarriedState` so any module copy in the same process records into the same active trace
@@ -179,113 +240,228 @@ bind install-trace-globals
   like boolean
   case node
     text <(() =\> \{ const g = globalThis as any; const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const note = (l: string) =\> \{ st.now?.add(l); for (const f of st.frames) f.seen.add(l) \}; g.termCarriedTrace = (s: any, k: string) =\> \{ note(loc(s, k === "body" ? "body" : "shape")); return true \}; g.termCarriedFrames = \{ open: () =\> \{ const id = st.next++; st.frames.push(\{ id, seen: new Set() \}); return id \}, close: (id: number) =\> \{ const at = st.frames.findIndex((f: any) =\> f.id === id); if (at \< 0) return []; const seen = st.frames[at].seen; st.frames.splice(at); return [...seen].sort() \}, replay: (ls: string[]) =\> \{ for (const l of ls) note(l); return true \} \}; return true \})()>
+  case browser
+    text <(() =\> \{ const g = globalThis as any; const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const note = (l: string) =\> \{ st.now?.add(l); for (const f of st.frames) f.seen.add(l) \}; g.termCarriedTrace = (s: any, k: string) =\> \{ note(loc(s, k === "body" ? "body" : "shape")); return true \}; g.termCarriedFrames = \{ open: () =\> \{ const id = st.next++; st.frames.push(\{ id, seen: new Set() \}); return id \}, close: (id: number) =\> \{ const at = st.frames.findIndex((f: any) =\> f.id === id); if (at \< 0) return []; const seen = st.frames[at].seen; st.frames.splice(at); return [...seen].sort() \}, replay: (ls: string[]) =\> \{ for (const l of ls) note(l); return true \} \}; return true \})()>
+  case rust
+    text <true>
+  case swift
+    text <true>
+  case kotlin
+    text <true>
 
 host trace-ready, install-trace-globals(0)
 
 # read TERM_TRACE_SINK once at module load, never inside a unit build (so the ledger never sees it as a unit input)
-bind read-trace-sink
-  take seed, like number
+task read-trace-sink
   like text
-  case node
-    text <(globalThis.process?.env?.TERM_TRACE_SINK ?? "")>
+  mark private
 
-host trace-sink-path, read-trace-sink(0)
+  fork test, has-variable(<TERM_TRACE_SINK>)
+    hold
+      back variable(<TERM_TRACE_SINK>)
+  back <>
 
-# ---- small node host helpers ----
+host trace-sink-path, read-trace-sink()
 
-bind js-undefined
-  take seed, like number
-  like dynamic
-  case node
-    text <undefined>
+# ---- small multi-backend host seam helpers ----
 
-bind js-is-present
+bind host-is-present
   take value, like dynamic
   like boolean
   case node
     text <($value !== undefined && $value !== null)>
+  case browser
+    text <($value !== undefined && $value !== null)>
+  case rust
+    text <(!($value).is::\<()\>() )>
+  case swift
+    text <(!($value is Void))>
+  case kotlin
+    text <($value !== Unit)>
 
-bind js-field
-  take obj, like dynamic
-  take key, like text
-  like dynamic
-  case node
-    text <($obj?.[$key])>
-
-bind js-flag
-  take obj, like dynamic
-  take key, like text
-  like boolean
-  case node
-    text <($obj?.[$key] === true)>
-
-bind js-text-or
-  take value, like dynamic
-  take fallback, like text
-  like text
-  case node
-    text <(typeof $value === "string" ? $value : $fallback)>
-
-bind js-call-1
+bind host-call-1
   take fn, like dynamic
-  take a, like dynamic
+  take a, like text
   like dynamic
   case node
     text <$fn($a)>
+  case browser
+    text <$fn($a)>
+  case rust
+    text <if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> std::rc::Rc\<dyn std::any::Any\>\>\>() \{ f(($a).clone()) \} else if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> String\>\>() \{ std::rc::Rc::new(f(($a).clone())) as std::rc::Rc\<dyn std::any::Any\> \} else if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> bool\>\>() \{ std::rc::Rc::new(f(($a).clone())) as std::rc::Rc\<dyn std::any::Any\> \} else \{ std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\> \}>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
 
-bind js-call-2
+bind host-call-parsed
+  take fn, like dynamic
+  take unit, like token-source
+  like parse-result
+  case node
+    text <$fn($unit)>
+  case browser
+    text <$fn($unit)>
+  case rust
+    text <if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(TokenSource) -\> ParseResult\>\>() \{ f($unit) \} else \{ panic!("separate-compiling: missing parse callback") \}>
+  case swift
+    text <($fn as! (TokenSource) -\> ParseResult)($unit)>
+  case kotlin
+    text <($fn as (TokenSource) -\> ParseResult)($unit)>
+
+bind host-call-2
   take fn, like dynamic
   take a, like dynamic
   take b, like dynamic
   like dynamic
   case node
     text <$fn($a, $b)>
+  case browser
+    text <$fn($a, $b)>
+  case rust
+    text <if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(std::rc::Rc\<dyn std::any::Any\>, std::rc::Rc\<dyn std::any::Any\>) -\> std::rc::Rc\<dyn std::any::Any\>\>\>() \{ f(std::rc::Rc::new($a) as std::rc::Rc\<dyn std::any::Any\>, std::rc::Rc::new($b) as std::rc::Rc\<dyn std::any::Any\>) \} else \{ std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\> \}>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
 
-bind js-call-3
-  take fn, like dynamic
-  take a, like dynamic
-  take b, like dynamic
-  take c, like dynamic
-  like dynamic
-  case node
-    text <$fn($a, $b, $c)>
-
-bind js-set-of
+bind host-set-of
   take items, like list, like text
   like dynamic
   case node
     text <new Set($items)>
+  case browser
+    text <new Set($items)>
+  case rust
+    text <(std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>)>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
 
-bind js-same-node
-  take left, like expression
-  take right, like expression
+# ---- pure-Term JSON field, text, flag, stub-export, separator and scope helpers ----
+
+task host-flag
+  take obj, like dynamic
+  take key, like text
   like boolean
-  case node
-    text <($left === $right)>
+  mark private
 
-bind js-is-foreign
-  take stmt, like statement
-  like boolean
-  case node
-    text <($stmt.form === "let" && ($stmt as any).foreign !== undefined)>
+  save val, json-field(obj, key)
+  fork test, json-is-boolean(val)
+    hold
+      back json-as-boolean(val)
+  back false
 
-bind js-has-stub-export
-  take stmt, like statement
-  like boolean
-  case node
-    text <(($stmt as any).stubExport !== undefined)>
-
-bind js-separator
-  take seed, like number
+task host-text-or
+  take value, like dynamic
+  take fallback, like text
   like text
-  case node
-    text <(globalThis.process?.platform === "win32" ? String.fromCharCode(92) : "/")>
+  mark private
 
-bind js-null-gap
-  take seed, like number
+  fork test, json-is-text(value)
+    hold
+      back json-as-text(value)
+  back fallback
+
+task host-bool-is-true
+  take value, like dynamic
+  like boolean
+  mark private
+
+  fork test, json-is-boolean(value)
+    hold
+      back json-as-boolean(value)
+  back false
+
+task has-stub-export
+  take one, like statement
+  like boolean
+  mark private
+
+  sift one
+    case function
+      back is-unequal(stub-export, <>)
+    case let
+      back is-unequal(stub-export, <>)
+    case record-type
+      back is-unequal(stub-export, <>)
+    case mask
+      back is-unequal(stub-export, <>)
+    miss
+      back false
+
+task platform-separator
   like text
-  case node
-    text <String.fromCharCode(0)>
+  mark private
+
+  save os, platform()
+  fork test, or(is-equal(os, <win32>), is-equal(os, <windows>))
+    hold
+      back <\\>
+  back </>
+
+task as-scope-find
+  take value, like loaded-find
+  like scope-find
+  mark private
+
+  save made
+    make scope-find
+      bind name, value/name
+      bind targets, value/targets
+  sift value/at
+    case some
+      link span
+      save made/at, make(some, span)
+    case none
+      save nothing, 0
+  back made
+
+task as-scope-finds
+  take value, like list, like loaded-find
+  like list, like scope-find
+  mark private
+
+  save out, make list
+  walk value
+    take one
+    push(out, as-scope-find(one))
+  back out
+
+task as-scopes
+  take value, like list, like loaded-scope
+  like list, like file-scope
+  mark private
+
+  save out, make list
+  walk value
+    take one
+    save made
+      make file-scope
+        bind file, one/file
+        bind finds, as-scope-finds(one/finds)
+        bind bears, one/bears
+    sift one/aliases
+      case some
+        link listed
+        save made/aliases, as-scope-finds(listed)
+      case none
+        save nothing, 0
+    sift one/plain
+      case some
+        link listed
+        save made/plain, as-scope-finds(listed)
+      case none
+        save nothing, 0
+    sift one/has-plain
+      case some
+        link kept
+        save made/has-plain, kept
+      case none
+        save nothing, 0
+    push(out, made)
+  back out
 
 # ---- import walk over compile/loading.tree ----
 
@@ -317,19 +493,6 @@ task as-walked-map
 
   back value
 
-task as-parse-result
-  take value, like dynamic
-  like parse-result
-  mark private
-
-  back value
-
-bind js-as-any
-  take value, like dynamic
-  like dynamic
-  case node
-    text <($value as any)>
-
 task as-module-scope-map
   take value, like dynamic
   like hash, like text, like module-scope
@@ -358,6 +521,20 @@ task as-unit-answer-map
 
   back value
 
+task as-module-hash
+  take value, like dynamic
+  like hash, like text, like dynamic
+  mark private
+
+  back value
+
+task as-unit-inputs
+  take value, like dynamic
+  like unit-inputs
+  mark private
+
+  back value
+
 # box a host resolver `(path, from, how) => Source | undefined` as compile/loading.tree's task
 bind wrap-resolve-load
   take resolve, like dynamic
@@ -368,6 +545,14 @@ bind wrap-resolve-load
     like maybe, like module-source
   case node
     text <((path: any, from: any, how: any) =\> \{ const found = $resolve(path, from, how.form === "some" ? how.value : undefined); return found ? \{ form: "some", value: found \} : \{ form: "none" \} \})>
+  case browser
+    text <((path: any, from: any, how: any) =\> \{ const found = $resolve(path, from, how.form === "some" ? how.value : undefined); return found ? \{ form: "some", value: found \} : \{ form: "none" \} \})>
+  case rust
+    text <std::rc::Rc::new(move |_path, _from, _how| Maybe::None)>
+  case swift
+    text <\{ (_path, _from, _how) in return Maybe.none \}>
+  case kotlin
+    text <\{ _path, _from, _how -\> Maybe.None \}>
 
 # THE IMPORT WALK FOR `deck/call`, through compile/loading.tree (replacing compile/load.ts `collectModules`).
 # `scan-of` is `(source, compute) => storedScan` or undefined when no cache is present; `walked` is a WalkMemo or undefined
@@ -379,20 +564,24 @@ task collect-project-modules
   take walked, like dynamic
   like collected
 
-  save has-scan, js-is-present(scan-of)
+  save has-scan, host-is-present(scan-of)
   save scan
     task
       take unit, like module-source
       like import-scan
+      save token-unit
+        make token-source
+          bind file, unit/file
+          bind text, unit/text
       fork test, has-scan
         hold
           save compute
             task
               like dynamic
-              back scan-stored-shape(scan-parsed(as-parse-result(js-call-1(parsed, unit))))
-          back scan-read-shape(js-call-2(scan-of, unit, compute))
-      back scan-parsed(as-parse-result(js-call-1(parsed, unit)))
-  save has-walked, js-is-present(walked)
+              back scan-stored-shape(scan-parsed(host-call-parsed(parsed, token-unit)))
+          back scan-read-shape(host-call-2(scan-of, unit, compute))
+      back scan-parsed(host-call-parsed(parsed, token-unit))
+  save has-walked, host-is-present(walked)
   save walk-map, make hash
   fork test, has-walked
     hold
@@ -400,13 +589,6 @@ task collect-project-modules
   back collect-modules(as-module-source(entry), wrap-resolve-load(resolve), scan, walk-map, has-walked)
 
 # ---- proved-heads (decision 093) ----
-
-bind walked-text-of
-  take walked, like dynamic
-  take file, like text
-  like dynamic
-  case node
-    text <($walked?.get($file)?.text)>
 
 # whether a module's text states a top-level `rule` (same fast-path as separate-units.tree `states-rule`)
 task file-states-rule
@@ -426,7 +608,7 @@ task file-states-rule
     make token-source
       bind file, file
       bind text, text
-  save result, as-parse-result(js-call-1(parsed, unit))
+  save result, host-call-parsed(parsed, unit)
   fork test, not(result/ok)
     hold
       back false
@@ -458,6 +640,12 @@ task proved-heads
   take parsed, like dynamic
   like hash, like text, like boolean
 
+  save has-walked, host-is-present(walked)
+  save walked-map, like hash, like text, like walked-module
+    make hash
+  fork test, has-walked
+    hold
+      save walked-map, as-walked-map(walked)
   save unit-of, make hash
   save at, 0
   walk cut
@@ -474,10 +662,10 @@ task proved-heads
     save states, false
     walk group
       take file
-      save text-val, walked-text-of(walked, file)
-      fork test, js-is-present(text-val)
+      fork test, walked-map/has(file)
         hold
-          fork test, file-states-rule(parsed, file, js-text-or(text-val, <>))
+          save walked-entry, walked-map/get(file)
+          fork test, file-states-rule(parsed, file, walked-entry/text)
             hold
               save states, true
               halt
@@ -518,20 +706,89 @@ task proved-heads
 
 # ---- held dirty entries (decision 098 rule 6) ----
 
-# process-shared WeakMap<cache.state, Map<place, { files, key, value }>> on globalThis
+# process-shared WeakMap<cache.state, Map<place, held-entry>> on JS; typed hash per cache on native
 bind held-map-for
-  take cache, like dynamic
-  like dynamic
+  take state, like compile-cache
+  take empty, like hash, like text, like held-entry
+  like hash, like text, like held-entry
   case node
-    text <(() =\> \{ const g = globalThis as any; const all = (g.termSeparateHeldEntries ??= new WeakMap()); let m = all.get($cache.state); if (!m) \{ m = new Map(); all.set($cache.state, m) \} return m \})()>
+    text <(() =\> \{ const g = globalThis as any; const all = (g.termSeparateHeldEntries ??= new WeakMap()); let m = all.get($state); if (!m) \{ m = new Map(); all.set($state, m) \} return m \})()>
+  case browser
+    text <(() =\> \{ const g = globalThis as any; const all = (g.termSeparateHeldEntries ??= new WeakMap()); let m = all.get($state); if (!m) \{ m = new Map(); all.set($state, m) \} return m \})()>
+  case rust
+    text <$empty>
+  case swift
+    text <$empty>
+  case kotlin
+    text <$empty>
 
-# flush every held entry whose files are all clean again back to the store
-bind flush-held-impl
-  take cache, like dynamic
-  take clean, like dynamic
+task held-place-key
+  take slot, like text
+  take files, like list, like text
+  like text
+  mark private
+
+  save gap, mill-key-gap(0)
+  back <{slot}{gap}{join(files, gap)}>
+
+task all-clean-files
+  take files, like list, like text
+  take has-clean, like boolean
+  take clean-fn, like dynamic
+  like boolean
+  mark private
+
+  fork test, not(has-clean)
+    hold
+      back true
+  walk files
+    take file
+    fork test, not(host-bool-is-true(host-call-1(clean-fn, file)))
+      hold
+        back false
+  back true
+
+task dirty-held-key-matches
+  take held, like hash, like text, like held-entry
+  take slot, like text
+  take files, like list, like text
+  take key, like text
+  like maybe, like text
+  mark private
+
+  save place, held-place-key(slot, files)
+  fork test, held/has(place)
+    hold
+      save entry, held/get(place)
+      fork test, is-equal(entry/key, key)
+        hold
+          back make(some, entry/portable)
+  back make none
+
+task held-delete-place
+  take held, like hash, like text, like held-entry
+  take slot, like text
+  take files, like list, like text
   like void
-  case node
-    text <(() =\> \{ if ($cache === undefined || $cache === null) return; const g = globalThis as any; const all = g.termSeparateHeldEntries; const held = all?.get($cache.state); if (!held) return; const nul = String.fromCharCode(0); for (const [place, entry] of held) \{ if (entry.files.every($clean)) \{ held.delete(place); if (place.startsWith("trace" + nul)) $cache.unitReplace(entry.key, entry.value); else $cache.unit(entry.key, () =\> entry.value) \} \} \})()>
+  mark private
+
+  held/remove(held-place-key(slot, files))
+
+task held-set-place
+  take held, like hash, like text, like held-entry
+  take slot, like text
+  take files, like list, like text
+  take key, like text
+  take portable, like text
+  like void
+  mark private
+
+  save entry
+    make held-entry
+      bind files, files
+      bind key, key
+      bind portable, portable
+  save held/{held-place-key(slot, files)}, entry
 
 # The held entries whose files are all clean again go to the store (compile/separate.ts `flushHeld`, decision 098 rule 6)
 task flush-held-entries
@@ -539,7 +796,26 @@ task flush-held-entries
   take is-clean, like dynamic
   like void
 
-  flush-held-impl(cache, is-clean)
+  fork test, not(host-is-present(cache))
+    hold
+      back void
+  save empty-held, like hash, like text, like held-entry
+    make hash
+  save held, held-map-for(compile-cache-state(cache), empty-held)
+  save has-clean, host-is-present(is-clean)
+  save trace-prefix, <trace{mill-key-gap(0)}>
+  save places, held/keys()
+  walk places
+    take place
+    save entry, held/get(place)
+    fork test, all-clean-files(entry/files, has-clean, is-clean)
+      hold
+        held/remove(place)
+        save slot, <unit>
+        fork test, starts-with(place, trace-prefix)
+          hold
+            save slot, <trace>
+        cache-unit-write(cache, slot, entry/key, entry/portable)
 
 # ---- stored unit entry JSON with $bigint tag ----
 
@@ -548,121 +824,311 @@ bind unit-store-json
   like text
   case node
     text <(() =\> \{ const a: any = $answer; const kept = (k: string, v: any) =\> v && v.form === "some" ? \{ [k]: v.value \} : \{\}; let val: any; if (a.refused.form === "some") \{ val = \{ diagnostics: a.refused.value \} \} else \{ const b = a.build.value; val = \{ files: b.files.map((f: any) =\> [f.file, f.emit]), stubs: b.stubs.map((s: any) =\> [s.file, s.statements]), interfaceHash: b.interfaceHash, ...kept("defs", b.defs), ...kept("docks", b.docks), ...kept("roll", b.roll), warnings: b.warnings, ...kept("openClaims", b.openClaims), ...kept("obligations", b.obligations) \} \} try \{ return JSON.stringify(val) \} catch \{ return JSON.stringify(val, (_k, v) =\> typeof v === "bigint" ? \{ ["$" + "bigint"]: v.toString() \} : v) \} \})()>
+  case browser
+    text <(() =\> \{ const a: any = $answer; const kept = (k: string, v: any) =\> v && v.form === "some" ? \{ [k]: v.value \} : \{\}; let val: any; if (a.refused.form === "some") \{ val = \{ diagnostics: a.refused.value \} \} else \{ const b = a.build.value; val = \{ files: b.files.map((f: any) =\> [f.file, f.emit]), stubs: b.stubs.map((s: any) =\> [s.file, s.statements]), interfaceHash: b.interfaceHash, ...kept("defs", b.defs), ...kept("docks", b.docks), ...kept("roll", b.roll), warnings: b.warnings, ...kept("openClaims", b.openClaims), ...kept("obligations", b.obligations) \} \} try \{ return JSON.stringify(val) \} catch \{ return JSON.stringify(val, (_k, v) =\> typeof v === "bigint" ? \{ ["$" + "bigint"]: v.toString() \} : v) \} \})()>
+  case rust
+    text <String::new()>
+  case swift
+    text <"">
+  case kotlin
+    text <"">
 
 bind unit-restore-json
   take text, like text
   like maybe, like unit-answer
   case node
     text <((() =\> \{ const none = \{ form: "none" \}; const some = (v: any) =\> (\{ form: "some", value: v \}); const given = (v: any) =\> v ? some(v) : none; try \{ const v: any = $text.includes("$" + "bigint") ? JSON.parse($text, (_k, x) =\> x !== null && typeof x === "object" && !Array.isArray(x) && typeof x["$" + "bigint"] === "string" && Object.keys(x).length === 1 ? BigInt(x["$" + "bigint"]) : x) : JSON.parse($text); if (Array.isArray(v.diagnostics)) return some(\{ refused: some(v.diagnostics), build: none \}); if (!Array.isArray(v.files) || !Array.isArray(v.stubs) || typeof v.interfaceHash !== "string" || typeof v.roll !== "object") return none; const files = v.files.map(([file, emit]: any) =\> (\{ file, emit \})); const stubs = v.stubs.map(([file, statements]: any) =\> (\{ file, statements \})); const defs = v.defs != null ? some(v.defs) : none; const docks = v.docks != null ? some(v.docks) : none; return some(\{ refused: none, build: some(\{ files, stubs, interfaceHash: v.interfaceHash, defs, docks, roll: given(v.roll), warnings: v.warnings, openClaims: given(v.openClaims), obligations: given(v.obligations) \}) \}) \} catch \{ return none \} \})() as any)>
+  case browser
+    text <((() =\> \{ const none = \{ form: "none" \}; const some = (v: any) =\> (\{ form: "some", value: v \}); const given = (v: any) =\> v ? some(v) : none; try \{ const v: any = $text.includes("$" + "bigint") ? JSON.parse($text, (_k, x) =\> x !== null && typeof x === "object" && !Array.isArray(x) && typeof x["$" + "bigint"] === "string" && Object.keys(x).length === 1 ? BigInt(x["$" + "bigint"]) : x) : JSON.parse($text); if (Array.isArray(v.diagnostics)) return some(\{ refused: some(v.diagnostics), build: none \}); if (!Array.isArray(v.files) || !Array.isArray(v.stubs) || typeof v.interfaceHash !== "string" || typeof v.roll !== "object") return none; const files = v.files.map(([file, emit]: any) =\> (\{ file, emit \})); const stubs = v.stubs.map(([file, statements]: any) =\> (\{ file, statements \})); const defs = v.defs != null ? some(v.defs) : none; const docks = v.docks != null ? some(v.docks) : none; return some(\{ refused: none, build: some(\{ files, stubs, interfaceHash: v.interfaceHash, defs, docks, roll: given(v.roll), warnings: v.warnings, openClaims: given(v.openClaims), obligations: given(v.obligations) \}) \}) \} catch \{ return none \} \})() as any)>
+  case rust
+    text <Maybe::None>
+  case swift
+    text <Maybe.none>
+  case kotlin
+    text <Maybe.None>
 
 # ---- TERM_CACHE_VERIFY (`hits`, `hits:\<rate\>`, `twice`, `ledger`, `trace`) and ledger recorder ----
 
-bind parse-cache-verify
+task parse-cache-verify
   take text, like text
-  like dynamic
-  case node
-    text <(() =\> \{ const g = globalThis as any; const modes = (g.termVerifyModes ??= new Map()); const known = modes.get($text); if (known !== undefined) return known; let rate = 0, twice = false, ledger = false, trace = false; for (const mode of $text.split(",").map((one: string) =\> one.trim()).filter(Boolean)) \{ if (mode === "twice") twice = true; else if (mode === "ledger") ledger = true; else if (mode === "trace") trace = true; else if (mode === "hits") rate = 1; else if (mode.startsWith("hits:")) \{ rate = Number(mode.slice(5)); if (!(rate \>= 0 && rate \<= 1)) throw new Error("TERM_CACHE_VERIFY: " + mode + " wants a share from 0 to 1") \} else throw new Error("TERM_CACHE_VERIFY: " + mode + " is not a verify mode (ledger, hits, hits:\<rate\>, twice, trace)") \} const hit = (key: string) =\> \{ if (rate \>= 1) return true; if (rate \<= 0) return false; let h = 0x811c9dc5; for (let i = 0; i \< key.length; i++) h = Math.imul(h ^ key.charCodeAt(i), 0x01000193) \>\>\> 0; return h / 4294967296 \< rate \}; const verify = \{ hit, twice, ledger, trace \}; modes.set($text, verify); return verify \})()>
+  like verify-config
+  mark private
+
+  fork test, verify-modes/has(text)
+    hold
+      back verify-modes/get(text)
+  save rate, 0.0
+  save twice, false
+  save ledger, false
+  save trace, false
+  walk split(text, <,>)
+    take raw
+    save mode, trim(raw)
+    fork test, is-equal(mode, <>)
+      hold
+        turn next
+    fork test, is-equal(mode, <twice>)
+      hold
+        save twice, true
+        turn next
+    fork test, is-equal(mode, <ledger>)
+      hold
+        save ledger, true
+        turn next
+    fork test, is-equal(mode, <trace>)
+      hold
+        save trace, true
+        turn next
+    fork test, is-equal(mode, <hits>)
+      hold
+        save rate, 1.0
+        turn next
+    fork test, starts-with(mode, <hits:>)
+      hold
+        save rate-text, substring(mode, 5, char-count(mode))
+        save parsed-rate, -1.0
+        fork
+          mark unsafe
+          save json-val, parse-json(rate-text)
+          fork test, and(not(json-is-null(json-val)), and(not(json-is-text(json-val)), and(not(json-is-boolean(json-val)), and(not(json-is-array(json-val)), not(json-is-object(json-val))))))
+            hold
+              save parsed-rate, json-as-number(json-val)
+        halt take
+          take problem
+          save parsed-rate, -1.0
+        fork test, not(and(is-minimum(parsed-rate, 0.0), is-maximum(parsed-rate, 1.0)))
+          hold
+            halt <TERM_CACHE_VERIFY: {mode} wants a share from 0 to 1>
+        save rate, parsed-rate
+        turn next
+    halt <TERM_CACHE_VERIFY: {mode} is not a verify mode (ledger, hits, hits:\<rate\>, twice, trace)>
+  save cfg
+    make verify-config
+      bind rate, rate
+      bind twice, twice
+      bind ledger, ledger
+      bind trace, trace
+  save verify-modes/{text}, cfg
+  back cfg
+
+task verify-hit-for
+  take rate, like float
+  take key, like text
+  like boolean
+  mark private
+
+  fork test, is-minimum(rate, 1.0)
+    hold
+      back true
+  fork test, is-maximum(rate, 0.0)
+    hold
+      back false
+  save h, 2166136261
+  save n, char-count(key)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save c, char-code-at(key, i)
+      save h, unsigned-shift-right(multiply-32(bitwise-exclusive-or(h, c), 16777619), 0)
+      save i, add(i, 1)
+  back is-below(divide(to-decimal(h), 4294967296.0), rate)
 
 # install the process-wide ledger hooks on node:fs and process.env once, sharing globalThis.termLedgerState
 bind install-ledger-hooks
   take seed, like number
-  like dynamic
+  like boolean
   case node
-    text <(() =\> \{ const g = globalThis as any; const ls = (g.termLedgerState ??= \{ open: undefined, paused: 0, installed: false \}); if (ls.installed) return ls; ls.installed = true; const host = g.process; const fs = host?.getBuiltinModule?.("node:fs"); const mod = host?.getBuiltinModule?.("node:module"); if (!host || !fs) return ls; const note = (reader: string, target: any, bytes?: any) =\> \{ const open = ls.open; if (!open || ls.paused \> 0 || typeof target !== "string") return; const matches = reader === "open" ? false : reader !== "read" ? true : bytes === undefined ? false : open.texts.get(target) === (typeof bytes === "string" ? bytes : String(bytes)); open.reads.push(\{ reader, target, matches \}) \}; const readers: [string, string][] = [["readFileSync", "read"], ["existsSync", "exists"], ["statSync", "stat"], ["lstatSync", "stat"], ["readdirSync", "list"], ["openSync", "open"]]; let depth = 0; for (const [name, reader] of readers) \{ const real = fs[name]; fs[name] = function (this: any, ...args: any[]) \{ if (depth \> 0) return real.apply(this, args); depth++; let answer: any; try \{ answer = real.apply(this, args) \} finally \{ depth-- \} if (ls.open !== undefined) note(reader, args[0], reader === "read" ? answer : undefined); return answer \} \} mod?.syncBuiltinESMExports?.(); host.env = new Proxy(host.env, \{ get(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.get(target, key) \}, set(target, key, value) \{ return Reflect.set(target, key, value) \}, has(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.has(target, key) \} \}); return ls \})()>
+    text <(() =\> \{ const g = globalThis as any; const ls = (g.termLedgerState ??= \{ open: undefined, paused: 0, installed: false \}); if (ls.installed) return true; ls.installed = true; const host = g.process; const fs = host?.getBuiltinModule?.("node:fs"); const mod = host?.getBuiltinModule?.("node:module"); if (!host || !fs) return true; const note = (reader: string, target: any, bytes?: any) =\> \{ const open = ls.open; if (!open || ls.paused \> 0 || typeof target !== "string") return; const matches = reader === "open" ? false : reader !== "read" ? true : bytes === undefined ? false : open.texts.get(target) === (typeof bytes === "string" ? bytes : String(bytes)); open.reads.push(\{ reader, target, matches \}) \}; const readers: [string, string][] = [["readFileSync", "read"], ["existsSync", "exists"], ["statSync", "stat"], ["lstatSync", "stat"], ["readdirSync", "list"], ["openSync", "open"]]; let depth = 0; for (const [name, reader] of readers) \{ const real = fs[name]; fs[name] = function (this: any, ...args: any[]) \{ if (depth \> 0) return real.apply(this, args); depth++; let answer: any; try \{ answer = real.apply(this, args) \} finally \{ depth-- \} if (ls.open !== undefined) note(reader, args[0], reader === "read" ? answer : undefined); return answer \} \} mod?.syncBuiltinESMExports?.(); host.env = new Proxy(host.env, \{ get(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.get(target, key) \}, set(target, key, value) \{ return Reflect.set(target, key, value) \}, has(target, key) \{ if (typeof key === "string") note("env", key); return Reflect.has(target, key) \} \}); return true \})()>
+  case browser
+    text <true>
+  case rust
+    text <true>
+  case swift
+    text <true>
+  case kotlin
+    text <true>
 
 bind ledger-open-call
-  take texts, like dynamic
+  take texts, like hash, like text, like text
   like boolean
   case node
     text <(() =\> \{ const g = globalThis as any; const ls = (g.termLedgerState ??= \{ open: undefined, paused: 0, installed: false \}); ls.open = \{ reads: [], texts: $texts \}; return true \})()>
+  case browser
+    text <true>
+  case rust
+    text <true>
+  case swift
+    text <true>
+  case kotlin
+    text <true>
 
 bind ledger-close-call
   take seed, like number
   like list, like ledger-read
   case node
     text <(() =\> \{ const g = globalThis as any; const ls = g.termLedgerState; const reads = ls?.open?.reads ?? []; if (ls) ls.open = undefined; return reads \})()>
+  case browser
+    text <[]>
+  case rust
+    text <std::rc::Rc::new(std::cell::RefCell::new(Vec::\<LedgerRead\>::new()))>
+  case swift
+    text <[]>
+  case kotlin
+    text <kotlin.collections.mutableListOf()>
 
 bind ledger-pause-around
-  take run, like dynamic
-  like dynamic
+  take run
+    like task
+      like separate-milled
+  like separate-milled
   case node
     text <(() =\> \{ const g = globalThis as any; const ls = g.termLedgerState; if (ls) ls.paused++; try \{ return $run() \} finally \{ if (ls) ls.paused-- \} \})()>
-
-bind ledger-new-texts
-  take seed, like number
-  like dynamic
-  case node
-    text <new Map()>
-
-bind ledger-fill-texts
-  take texts, like dynamic
-  take sources, like dynamic
-  like void
-  case node
-    text <(() =\> \{ for (const unit of $sources) $texts.set(unit.file, unit.text) \})()>
+  case browser
+    text <$run()>
+  case rust
+    text <($run)()>
+  case swift
+    text <($run)()>
+  case kotlin
+    text <($run)()>
 
 # run a unit compile with carried-shape tracing, TERM_TRACE_SINK, termLedgerPlant, and TERM_CACHE_VERIFY=trace
 bind run-unit-traced
-  take verify, like dynamic
+  take ledger, like boolean
+  take trace, like boolean
   take program, like list, like statement
   take files, like list, like text
-  take runner, like dynamic
+  take runner
+    like task
+      take prog, like list, like statement
+      like separate-compiled
   take sink, like text
   like separate-compiled
   case node
-    text <(() =\> \{ const g = globalThis as any; if ($verify.ledger) g.termLedgerPlant?.($files); const pristine = $verify.trace ? structuredClone($program) : undefined; const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const carriedOf = (prog: any[]) =\> \{ const out: string[] = []; for (const one of prog) \{ if (one?.form !== "function" || one.stub !== true) continue; if (one.stubShape !== undefined) out.push(loc(one, "shape")); if ((one.stubBody?.length ?? 0) \> 0) out.push(loc(one, "body")) \} return out.sort() \}; const strippedOf = (prog: any[], keep: Set\<string\>) =\> prog.map((one: any) =\> \{ if (one?.form !== "function" || one.stub !== true) return one; const copy = \{ ...one \}; if (copy.stubShape !== undefined && !keep.has(loc(one, "shape"))) delete copy.stubShape; if ((copy.stubBody?.length ?? 0) \> 0 && !keep.has(loc(one, "body"))) delete copy.stubBody; return copy \}); const bytesOf = (a: any) =\> JSON.stringify([a.ok, a.diagnostics, a.modules, a.warnings, a.roll, a.openClaims, a.obligations], (_k, v) =\> typeof v === "bigint" ? String(v) + "n" : v instanceof Map ? [...v] : v instanceof Set ? [...v] : v); const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const carried = carriedOf($program); const outer = st.now; st.now = new Set(); let r: any; let traced: Set\<string\>; try \{ r = $runner($program) \} finally \{ traced = st.now; st.now = outer \} const traceList = [...traced].sort(); const entry = \{ files: $files, carried, traced: traceList \}; g.termTraceSink?.(entry); if ($sink !== "") \{ const fs = g.process?.getBuiltinModule?.("node:fs"); fs?.appendFileSync($sink, JSON.stringify(entry) + String.fromCharCode(10)) \} if (pristine !== undefined) \{ const untraced = carried.filter((l: string) =\> !traced.has(l)); if (untraced.length \> 0) \{ const answer = bytesOf(r); const quiet = (given: any[]) =\> \{ const held = st.now; st.now = undefined; try \{ return bytesOf($runner(structuredClone(given))) \} finally \{ st.now = held \} \}; const stripped = quiet(strippedOf(pristine, traced)); if (stripped !== answer) \{ const moved = untraced.find((l: string) =\> quiet(strippedOf(pristine, new Set(carried.filter((one: string) =\> one !== l)))) !== answer) ?? untraced.join(", "); let at = 0; while (at \< answer.length && answer[at] === stripped[at]) at++; throw new Error("TERM_CACHE_VERIFY trace: unit " + $files.join(", ") + " answers otherwise with its untraced carried shapes and bodies stripped. Moved by " + moved + ". First differing byte at " + at + ": " + JSON.stringify(answer.slice(at, at + 80)) + " vs " + JSON.stringify(stripped.slice(at, at + 80))) \} \} \} return \{ ...r, trace: traceList \} \})()>
+    text <(() =\> \{ const g = globalThis as any; if ($ledger) g.termLedgerPlant?.($files); const pristine = $trace ? structuredClone($program) : undefined; const loc = (s: any, k: string) =\> (s?.span?.file ?? "") + "#" + (s?.stubExport ?? s?.name ?? "") + "#" + k; const carriedOf = (prog: any[]) =\> \{ const out: string[] = []; for (const one of prog) \{ if (one?.form !== "function" || one.stub !== true) continue; if (one.stubShape !== undefined) out.push(loc(one, "shape")); if ((one.stubBody?.length ?? 0) \> 0) out.push(loc(one, "body")) \} return out.sort() \}; const strippedOf = (prog: any[], keep: Set\<string\>) =\> prog.map((one: any) =\> \{ if (one?.form !== "function" || one.stub !== true) return one; const copy = \{ ...one \}; if (copy.stubShape !== undefined && !keep.has(loc(one, "shape"))) delete copy.stubShape; if ((copy.stubBody?.length ?? 0) \> 0 && !keep.has(loc(one, "body"))) delete copy.stubBody; return copy \}); const bytesOf = (a: any) =\> JSON.stringify([a.ok, a.diagnostics, a.modules, a.warnings, a.roll, a.openClaims, a.obligations], (_k, v) =\> typeof v === "bigint" ? String(v) + "n" : v instanceof Map ? [...v] : v instanceof Set ? [...v] : v); const st = (g.termCarriedState ??= \{ now: undefined, frames: [], next: 1 \}); const carried = carriedOf($program); const outer = st.now; st.now = new Set(); let r: any; let traced: Set\<string\>; try \{ r = $runner($program) \} finally \{ traced = st.now; st.now = outer \} const traceList = [...traced].sort(); const entry = \{ files: $files, carried, traced: traceList \}; g.termTraceSink?.(entry); if ($sink !== "") \{ const fs = g.process?.getBuiltinModule?.("node:fs"); fs?.appendFileSync($sink, JSON.stringify(entry) + String.fromCharCode(10)) \} if (pristine !== undefined) \{ const untraced = carried.filter((l: string) =\> !traced.has(l)); if (untraced.length \> 0) \{ const answer = bytesOf(r); const quiet = (given: any[]) =\> \{ const held = st.now; st.now = undefined; try \{ return bytesOf($runner(structuredClone(given))) \} finally \{ st.now = held \} \}; const stripped = quiet(strippedOf(pristine, traced)); if (stripped !== answer) \{ const moved = untraced.find((l: string) =\> quiet(strippedOf(pristine, new Set(carried.filter((one: string) =\> one !== l)))) !== answer) ?? untraced.join(", "); let at = 0; while (at \< answer.length && answer[at] === stripped[at]) at++; throw new Error("TERM_CACHE_VERIFY trace: unit " + $files.join(", ") + " answers otherwise with its untraced carried shapes and bodies stripped. Moved by " + moved + ". First differing byte at " + at + ": " + JSON.stringify(answer.slice(at, at + 80)) + " vs " + JSON.stringify(stripped.slice(at, at + 80))) \} \} \} return \{ ...r, trace: traceList \} \})()>
+  case browser
+    text <$runner($program)>
+  case rust
+    text <($runner)($program)>
+  case swift
+    text <($runner)($program)>
+  case kotlin
+    text <($runner)($program)>
 
 # ---- unit compile via compile/program-driver.tree ----
 
+task no-diagnostics
+  like list, like diagnostic
+  mark private
+
+  back make list
+
 # extract modules list from pending-emit, roll from program-run (via plain-roll), and obligations
-bind compiled-from-driver
+task compiled-from-driver
   take answer, like driver-answer
-  take plain, like dynamic
+  take plain
+    like task
+      take kinds, like list, like roll-kind
+      like dynamic
   like separate-compiled
-  case node
-    text <((() =\> \{ const a: any = $answer; const none = \{ form: "none" \}; const some = (v: any) =\> (\{ form: "some", value: v \}); if (a.refused.form === "some") return \{ ok: false, diagnostics: a.refused.value, program: [], modules: [], warnings: [], roll: none, openClaims: [], obligations: none, trace: [] \}; const pending = a.pending.value; const run = a.run; const modsMap = pending.modules?.form === "some" ? pending.modules.value : new Map(); const modules = [...modsMap].map(([file, emit]: any) =\> (\{ file, emit \})); const roll = run.roll !== undefined ? some($plain(run.roll)) : none; const obligations = run.obligations !== undefined ? some(run.obligations) : none; return \{ ok: true, diagnostics: [], program: pending.program, modules, warnings: run.warnings, roll, openClaims: run.openClaims ?? [], obligations, trace: [] \} \})() as any)>
+  mark private
 
-# ---- cache read/write/name-key callbacks over held dirty entries ----
+  sift answer/refused
+    case some
+      link diagnostics
+      back
+        make separate-compiled
+          bind ok, false
+          bind diagnostics, diagnostics
+          bind program, make list
+          bind modules, make list
+          bind warnings, no-diagnostics()
+          bind roll, make none
+          bind open-claims, make list
+          bind obligations, make none
+          bind trace, make list
+    case none
+      save program, like list, like statement
+        make list
+      save modules, like list, like unit-file
+        make list
+      sift answer/pending
+        case some
+          link pending
+          save program, pending/program
+          sift pending/modules
+            case some
+              link raw-mods
+              save mods-map, as-module-hash(raw-mods)
+              walk mods-map/keys()
+                take mod-file
+                save uf
+                  make unit-file
+                    bind file, mod-file
+                    bind emit, mods-map/get(mod-file)
+                push(modules, uf)
+            case none
+              save nothing, 0
+        case none
+          save nothing, 0
+      save run, answer/run
+      save roll, like maybe, like dynamic
+        make none
+      save run-roll, like maybe, like list, like roll-kind
+        entry-roll-of(run)
+      sift run-roll
+        case some
+          link kinds
+          save plain-val, plain(kinds)
+          save roll, make(some, plain-val)
+        case none
+          save nothing, 0
+      save obligations, like maybe, like dynamic
+        make none
+      fork test, host-is-present(run/obligations)
+        hold
+          save obligations, make(some, run/obligations)
+      back
+        make separate-compiled
+          bind ok, true
+          bind diagnostics, no-diagnostics()
+          bind program, program
+          bind modules, modules
+          bind warnings, run/warnings
+          bind roll, roll
+          bind open-claims, run/open-claims
+          bind obligations, obligations
+          bind trace, make list
 
-bind job-files-of
-  take job, like unit-job
-  like list, like text
-  case node
-    text <($job.state.files)>
+# ---- cache and explain host-seam callbacks ----
 
-bind all-clean-files
-  take files, like list, like text
-  take clean, like dynamic
-  like boolean
-  case node
-    text <($clean === undefined || $files.every((f: string) =\> Boolean($clean(f))))>
-
-bind dirty-held-key-matches
-  take held, like dynamic
-  take slot, like text
-  take files, like list, like text
-  take key, like text
+bind cache-scanned-call
+  take cache, like dynamic
+  take scan-fn
+    like task
+      take file, like text
+      take text, like text
+      take compute
+        like task
+          like unknown
+      like unknown
+  take file, like text
+  take text, like text
+  take compute
+    like task
+      like unknown
   like dynamic
   case node
-    text <(() =\> \{ const nul = String.fromCharCode(0); const entry = $held?.get($slot + nul + $files.join(nul)); return entry?.key === $key ? entry.value.portable : undefined \})()>
-
-bind held-delete-place
-  take held, like dynamic
-  take slot, like text
-  take files, like list, like text
-  like void
-  case node
-    text <(() =\> \{ const nul = String.fromCharCode(0); $held?.delete($slot + nul + $files.join(nul)) \})()>
-
-bind held-set-place
-  take held, like dynamic
-  take slot, like text
-  take files, like list, like text
-  take key, like text
-  take portable, like text
-  like void
-  case node
-    text <(() =\> \{ const nul = String.fromCharCode(0); $held?.set($slot + nul + $files.join(nul), \{ files: $files, key: $key, value: \{ portable: $portable \} \}) \})()>
+    text <$cache.scanned($file, $text, $compute)>
+  case browser
+    text <$cache.scanned($file, $text, $compute)>
+  case rust
+    text <($scan-fn)($file, $text, $compute)>
+  case swift
+    text <($scan-fn)($file, $text, $compute)>
+  case kotlin
+    text <($scan-fn)($file, $text, $compute)>
 
 bind cache-unit-stored
   take cache, like dynamic
@@ -670,6 +1136,14 @@ bind cache-unit-stored
   like dynamic
   case node
     text <($cache.unitStored($key)?.portable)>
+  case browser
+    text <($cache.unitStored($key)?.portable)>
+  case rust
+    text <(std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>)>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
 
 bind cache-unit-write
   take cache, like dynamic
@@ -678,15 +1152,80 @@ bind cache-unit-write
   take portable, like text
   like void
   case node
-    text <($slot === "trace" ? $cache.unitReplace($key, \{ portable: $portable \}) : $cache.unit($key, () =\> (\{ portable: $portable \})))>
+    text <(String($slot) === "trace" ? $cache.unitReplace($key, \{ portable: $portable \}) : $cache.unit($key, () =\> (\{ portable: $portable \})))>
+  case browser
+    text <(String($slot) === "trace" ? $cache.unitReplace($key, \{ portable: $portable \}) : $cache.unit($key, () =\> (\{ portable: $portable \})))>
+  case rust
+    text <()>
+  case swift
+    text <()>
+  case kotlin
+    text <Unit>
 
 bind cache-unit-name-key
   take cache, like dynamic
   take key, like text
-  take build, like dynamic
+  take build
+    like task
+      like text
   like text
   case node
     text <($cache.unit($key, () =\> (\{ portable: $build() \})).portable)>
+  case browser
+    text <($cache.unit($key, () =\> (\{ portable: $build() \})).portable)>
+  case rust
+    text <($build)()>
+  case swift
+    text <($build)()>
+  case kotlin
+    text <($build)()>
+
+bind explain-recall-call
+  take explain, like dynamic
+  take id, like text
+  like dynamic
+  case node
+    text <$explain.recall($id)>
+  case browser
+    text <$explain.recall($id)>
+  case rust
+    text <(std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>)>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
+
+bind explain-remember-call
+  take explain, like dynamic
+  take id, like text
+  take inputs, like unit-inputs
+  like void
+  case node
+    text <$explain.remember($id, $inputs)>
+  case browser
+    text <$explain.remember($id, $inputs)>
+  case rust
+    text <()>
+  case swift
+    text <()>
+  case kotlin
+    text <Unit>
+
+bind explain-reasons-set
+  take explain, like dynamic
+  take label, like text
+  take reasons, like list, like text
+  like void
+  case node
+    text <$explain.reasons.set($label, $reasons)>
+  case browser
+    text <$explain.reasons.set($label, $reasons)>
+  case rust
+    text <()>
+  case swift
+    text <()>
+  case kotlin
+    text <Unit>
 
 # ---- result conversion ----
 
@@ -697,12 +1236,14 @@ bind separate-result-of
   like dynamic
   case node
     text <(() =\> \{ const a: any = $answer; if (a.refused.form === "some") return \{ ok: false, diagnostics: a.refused.value \}; const kept = $keep ? \{ surface: a.surface, ...(a.program.form === "some" ? \{ program: a.program.value \} : \{\}) \} : \{\}; const claims = a.openClaims.form === "some" ? \{ openClaims: a.openClaims.value \} : \{\}; const owed = a.obligations.form === "some" ? \{ obligations: a.obligations.value \} : \{\}; const built = $proved.length \> 0 ? [...a.built, ...$proved] : a.built; return \{ ok: true, modules: a.modules, warnings: a.warnings, ...claims, ...owed, exports: a.exports, built, reused: a.reused, closureKey: a.closureKey, natives: a.natives, docks: a.docks, rolls: a.rolls.map((r: any) =\> [r.label, r.roll]), ...kept \} \})()>
-
-# ---- helper to hold walked sources across collect -> compileUnit ----
-
-form walked-holder
-  mark shared
-  link sources, like list, like token-source
+  case browser
+    text <(() =\> \{ const a: any = $answer; if (a.refused.form === "some") return \{ ok: false, diagnostics: a.refused.value \}; const kept = $keep ? \{ surface: a.surface, ...(a.program.form === "some" ? \{ program: a.program.value \} : \{\}) \} : \{\}; const claims = a.openClaims.form === "some" ? \{ openClaims: a.openClaims.value \} : \{\}; const owed = a.obligations.form === "some" ? \{ obligations: a.obligations.value \} : \{\}; const built = $proved.length \> 0 ? [...a.built, ...$proved] : a.built; return \{ ok: true, modules: a.modules, warnings: a.warnings, ...claims, ...owed, exports: a.exports, built, reused: a.reused, closureKey: a.closureKey, natives: a.natives, docks: a.docks, rolls: a.rolls.map((r: any) =\> [r.label, r.roll]), ...kept \} \})()>
+  case rust
+    text <(std::rc::Rc::new($answer) as std::rc::Rc\<dyn std::any::Any\>)>
+  case swift
+    text <($answer as Any)>
+  case kotlin
+    text <($answer as Any)>
 
 # ---- the entry ----
 
@@ -716,27 +1257,27 @@ task compile-separate-entry
   like dynamic
 
   save source, as-token-source(source-in)
-  save resolve-fn, js-field(options, <resolve>)
-  save raw-cache, js-field(options, <cache>)
-  save modules-fn, js-field(options, <modules>)
-  save env-raw, js-field(options, <env>)
-  save has-env, js-is-present(env-raw)
-  save env-text, js-text-or(env-raw, <>)
-  save role-fn, js-field(options, <roleOf>)
-  save lean-fn, js-field(options, <leanOf>)
-  save deck-fn, js-field(options, <deckOf>)
-  save parsed-raw, js-field(options, <parsed>)
-  save units-raw, js-field(options, <units>)
-  save walked-raw, js-field(options, <walked>)
-  save explain-raw, js-field(options, <explain>)
-  save keep-program, js-flag(options, <keepProgram>)
-  save answer-as-import, js-flag(options, <answerAsImport>)
-  save answer-under-proof, js-flag(options, <answerUnderProof>)
-  save is-clean-raw, js-field(options, <isClean>)
+  save resolve-fn, json-field(options, <resolve>)
+  save raw-cache, json-field(options, <cache>)
+  save modules-fn, json-field(options, <modules>)
+  save env-raw, json-field(options, <env>)
+  save has-env, json-is-text(env-raw)
+  save env-text, host-text-or(env-raw, <>)
+  save role-fn, json-field(options, <roleOf>)
+  save lean-fn, json-field(options, <leanOf>)
+  save deck-fn, json-field(options, <deckOf>)
+  save parsed-raw, json-field(options, <parsed>)
+  save units-raw, json-field(options, <units>)
+  save walked-raw, json-field(options, <walked>)
+  save explain-raw, json-field(options, <explain>)
+  save keep-program, host-flag(options, <keepProgram>)
+  save answer-as-import, host-flag(options, <answerAsImport>)
+  save answer-under-proof, host-flag(options, <answerUnderProof>)
+  save is-clean-raw, json-field(options, <isClean>)
 
   # parse memo: caller's, or a fresh one for this call
   save parsed-fn, parsed-raw
-  fork test, not(js-is-present(parsed-raw))
+  fork test, not(host-is-present(parsed-raw))
     hold
       save fresh-memo, fresh-parse-memo(2048)
       save make-parsed
@@ -747,20 +1288,14 @@ task compile-separate-entry
       save parsed-fn, make-parsed
 
   # cache + clean view + held dirty entries (decision 098 rule 6)
-  save has-raw-cache, js-is-present(raw-cache)
-  save has-clean, js-is-present(is-clean-raw)
+  save has-raw-cache, host-is-present(raw-cache)
+  save has-clean, host-is-present(is-clean-raw)
   save cache, raw-cache
   fork test, and(has-raw-cache, has-clean)
     hold
       save cache, clean-cache-view(raw-cache, is-clean-raw)
-  save held, js-undefined(0)
-  fork test, has-raw-cache
-    hold
-      save held, held-map-for(raw-cache)
-  fork test, has-clean
-    hold
-      flush-held-impl(raw-cache, is-clean-raw)
-
+  save held, like hash, like text, like held-entry
+    make hash
   save cache-state, like maybe, like compile-cache
     make none
   save cache-clean
@@ -770,6 +1305,13 @@ task compile-separate-entry
       back true
   fork test, has-raw-cache
     hold
+      save raw-state, compile-cache-state(raw-cache)
+      save empty-held, like hash, like text, like held-entry
+        make hash
+      save held, held-map-for(raw-state, empty-held)
+      fork test, has-clean
+        hold
+          flush-held-entries(raw-cache, is-clean-raw)
       save state-rec, compile-cache-state(cache)
       save cache-state, make(some, state-rec)
       save cache-clean, compile-cache-clean(cache)
@@ -780,10 +1322,12 @@ task compile-separate-entry
     hold
       save verify-text, variable(<TERM_CACHE_VERIFY>)
   save verify, parse-cache-verify(verify-text)
-  save verify-ledger, js-flag(verify, <ledger>)
-  save verify-twice, js-flag(verify, <twice>)
-  save verify-hit-fn, js-field(verify, <hit>)
-  save ledger-texts, ledger-new-texts(0)
+  save verify-rate, verify/rate
+  save verify-ledger, verify/ledger
+  save verify-twice, verify/twice
+  save verify-trace, verify/trace
+  save ledger-texts, like hash, like text, like text
+    make hash
   fork test, verify-ledger
     hold
       install-ledger-hooks(0)
@@ -803,85 +1347,99 @@ task compile-separate-entry
     task
       take file, like text
       like maybe, like deck-root
-      fork test, not(js-is-present(deck-fn))
+      fork test, not(host-is-present(deck-fn))
         hold
           back make none
-      save found, js-call-1(deck-fn, file)
-      fork test, not(js-is-present(found))
+      save found, host-call-1(deck-fn, file)
+      fork test, not(host-is-present(found))
         hold
           back make none
       save root-rec
         make deck-root
-          bind name, js-text-or(js-field(found, <name>), <>)
-          bind root, js-text-or(js-field(found, <root>), <>)
+          bind name, host-text-or(json-field(found, <name>), <>)
+          bind root, host-text-or(json-field(found, <root>), <>)
       back make(some, root-rec)
   save roll-deck-of
     task
       take file, like text
       like maybe, like roll-deck
-      fork test, not(js-is-present(deck-fn))
+      fork test, not(host-is-present(deck-fn))
         hold
           back make none
-      save found, js-call-1(deck-fn, file)
-      fork test, not(js-is-present(found))
+      save found, host-call-1(deck-fn, file)
+      fork test, not(host-is-present(found))
         hold
           back make none
       save deck-rec
         make roll-deck
-          bind name, js-text-or(js-field(found, <name>), <>)
-          bind root, js-text-or(js-field(found, <root>), <>)
+          bind name, host-text-or(json-field(found, <name>), <>)
+          bind root, host-text-or(json-field(found, <root>), <>)
       back make(some, deck-rec)
   save mark-of
     task
       take file, like text
       like text
-      fork test, not(js-is-present(deck-fn))
+      fork test, not(host-is-present(deck-fn))
         hold
           back <>
-      save found, js-call-1(deck-fn, file)
-      fork test, not(js-is-present(found))
+      save found, host-call-1(deck-fn, file)
+      fork test, not(host-is-present(found))
         hold
           back <>
-      back js-text-or(js-field(found, <mark>), <>)
+      back host-text-or(json-field(found, <mark>), <>)
   save role-of
     task
       take file, like text
       like text
-      fork test, not(js-is-present(role-fn))
+      fork test, not(host-is-present(role-fn))
         hold
           back <>
-      back js-text-or(js-call-1(role-fn, file), <>)
+      back host-text-or(host-call-1(role-fn, file), <>)
   save lean-of
     task
       take file, like text
       like boolean
-      fork test, not(js-is-present(lean-fn))
+      fork test, not(host-is-present(lean-fn))
         hold
           back false
-      back is-equal(js-call-1(lean-fn, file), true)
+      back host-bool-is-true(host-call-1(lean-fn, file))
   save module-of
     task
       take file, like text
       like text
-      back js-text-or(js-call-1(modules-fn, file), <>)
+      back host-text-or(host-call-1(modules-fn, file), <>)
   save parse-task
     task
       take unit, like token-source
       like parse-result
-      back as-parse-result(js-call-1(parsed-fn, unit))
+      back host-call-parsed(parsed-fn, unit)
 
   # walked sources shared between collect() and compileUnit()
   save walked-holder-rec, make(walked-holder, bind(sources, make list))
-  save scan-of, js-undefined(0)
-  fork test, has-raw-cache
-    hold
+  save scan-of, entry-absent(0)
+  sift cache-state
+    case some
+      link active-state
+      save scan-fallback
+        task
+          take file, like text
+          take text, like text
+          take compute
+            like task
+              like unknown
+          like unknown
+          back cache-scanned(active-state, file, text, compute)
       save scanned-cb
         task
           take unit, like dynamic
-          take compute, like dynamic
+          take compute
+            like task
+              like unknown
           like dynamic
-          back cache/scanned(js-field(unit, <file>), js-field(unit, <text>), compute)
+          back cache-scanned-call(cache, scan-fallback, host-text-or(json-field(unit, <file>), <>), host-text-or(json-field(unit, <text>), <>), compute)
       save scan-of, scanned-cb
+    case none
+      save nothing, 0
   save collect-task
     task
       like separate-collected
@@ -889,7 +1447,9 @@ task compile-separate-entry
       save walked-holder-rec/sources, as-token-sources(closure/sources)
       fork test, verify-ledger
         hold
-          ledger-fill-texts(ledger-texts, closure/sources)
+          walk closure/sources
+            take unit
+            save ledger-texts/{unit/file}, unit/text
       back as-separate-collected(closure)
 
   # one module milled through compile/program-entry.tree `milled-module` (pausing ledger over mill cache reads)
@@ -901,7 +1461,7 @@ task compile-separate-entry
       like separate-milled
       save run-mill
         task
-          like dynamic
+          like separate-milled
           save ask
             make mill-ask
               bind unit, unit
@@ -912,15 +1472,15 @@ task compile-separate-entry
               bind clean, cache-clean
               bind role, role-of(unit/file)
               bind lean, lean-of(unit/file)
-          back milled-module(ask)
-      back as-separate-milled(ledger-pause-around(run-mill))
+          back as-separate-milled(milled-module(ask))
+      back ledger-pause-around(run-mill)
 
   # plain roll converter for driver output
   save plain-roll-fn
     task
       take kinds, like list, like roll-kind
       like dynamic
-      back plain-roll(kinds, js-undefined(0))
+      back plain-roll(kinds, entry-absent(0))
 
   # compile one unit through compile/program-driver.tree `run-program`
   save same-node
@@ -928,12 +1488,12 @@ task compile-separate-entry
       take left, like expression
       take right, like expression
       like boolean
-      back js-same-node(left, right)
+      back entry-same-node(left, right)
   save is-foreign
     task
       take stmt, like statement
       like boolean
-      back js-is-foreign(stmt)
+      back entry-foreign(stmt)
   save compile-unit-task
     task
       take program, like list, like statement
@@ -942,14 +1502,14 @@ task compile-separate-entry
       take naming, like text
       take files, like list, like text
       like separate-compiled
-      save scopes-list, js-as-any(scope-list(as-module-scope-map(scope)))
+      save scopes-list, as-scopes(scope-list(as-module-scope-map(scope)))
       save driver-in
         make driver-given
           bind deck-of, roll-deck-of
           bind mark-of, mark-of
           bind host-deck-of, deck-fn
           bind modules-url, modules-fn
-          bind emit-only, js-set-of(files)
+          bind emit-only, host-set-of(files)
           bind switches, switches
           bind keep-bound, keep-bound
           bind same-node, same-node
@@ -993,13 +1553,13 @@ task compile-separate-entry
               bind cover, no-cover
               bind sources, walked-holder-rec/sources
           back compiled-from-driver(run-program(input, driver-in), plain-roll-fn)
-      back run-unit-traced(verify, program, files, run-one, trace-sink-path)
+      back run-unit-traced(verify-ledger, verify-trace, program, files, run-one, trace-sink-path)
 
   save has-stub-export-task
     task
       take one, like statement
       like boolean
-      back js-has-stub-export(one)
+      back has-stub-export(one)
   save portable-tasks-fn
     task
       take roots, like portable
@@ -1018,7 +1578,7 @@ task compile-separate-entry
   save switch-key-val, switch-key(switches)
   fork test, has-variable(<TERM_PROOF_BUDGET>)
     hold
-      save switch-key-val, <{switch-key-val}{js-null-gap(0)}proof-budget={variable(<TERM_PROOF_BUDGET>)}>
+      save switch-key-val, <{switch-key-val}{mill-key-gap(0)}proof-budget={variable(<TERM_PROOF_BUDGET>)}>
   save switch-key-task
     task
       like text
@@ -1026,10 +1586,12 @@ task compile-separate-entry
   save unit-version-task
     task
       like text
-      fork test, has-raw-cache
-        hold
-          back js-text-or(cache/version-of(<unit>), <>)
-      back <>
+      sift cache-state
+        case some
+          link active-state
+          back version-for(active-state, <unit>)
+        case none
+          back <>
 
   # cache callbacks for separate-units.tree
   save cached-read-task
@@ -1038,33 +1600,34 @@ task compile-separate-entry
       take key, like text
       take job, like unit-job
       like maybe, like text
-      save files, job-files-of(job)
-      fork test, and(has-clean, not(all-clean-files(files, is-clean-raw)))
+      save files, job/state/files
+      fork test, and(has-clean, not(all-clean-files(files, has-clean, is-clean-raw)))
         hold
-          save held-val, dirty-held-key-matches(held, slot, files, key)
-          fork test, js-is-present(held-val)
-            hold
-              save held-text, js-text-or(held-val, <>)
+          sift dirty-held-key-matches(held, slot, files, key)
+            case some
+              link held-text
               back make(some, held-text)
+            case none
+              save nothing, 0
       save stored-val, cache-unit-stored(cache, key)
-      fork test, js-is-present(stored-val)
+      fork test, host-is-present(stored-val)
         hold
-          save stored-text, js-text-or(stored-val, <>)
+          save stored-text, host-text-or(stored-val, <>)
           back make(some, stored-text)
       back make none
   save cached-built-task
     task
       take job, like unit-job
       like text
-      save files, job-files-of(job)
-      fork test, all-clean-files(files, is-clean-raw)
+      save files, job/state/files
+      fork test, all-clean-files(files, has-clean, is-clean-raw)
         hold
           back job-stored(job)
       save run-dirty
         task
           like unknown
           back job-stored(job)
-      back js-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
+      back host-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
   save cached-write-task
     task
       take slot, like text
@@ -1072,8 +1635,8 @@ task compile-separate-entry
       take job, like unit-job
       take value, like text
       like boolean
-      save files, job-files-of(job)
-      fork test, all-clean-files(files, is-clean-raw)
+      save files, job/state/files
+      fork test, all-clean-files(files, has-clean, is-clean-raw)
         hold
           held-delete-place(held, slot, files)
           cache-unit-write(cache, slot, key, value)
@@ -1085,24 +1648,26 @@ task compile-separate-entry
       take key, like text
       take job, like unit-job
       like text
-      save files, job-files-of(job)
+      save files, job/state/files
       save build-key
         task
           like text
           back job-named-key(job)
-      fork test, all-clean-files(files, is-clean-raw)
+      fork test, all-clean-files(files, has-clean, is-clean-raw)
         hold
           held-delete-place(held, <name>, files)
           back cache-unit-name-key(cache, key, build-key)
-      save kept-val, dirty-held-key-matches(held, <name>, files, key)
-      fork test, js-is-present(kept-val)
-        hold
-          back js-text-or(kept-val, <>)
+      sift dirty-held-key-matches(held, <name>, files, key)
+        case some
+          link kept-text
+          back kept-text
+        case none
+          save nothing, 0
       save run-dirty
         task
           like unknown
           back cache-unit-name-key(cache, key, build-key)
-      save built-val, js-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
+      save built-val, host-text-or(without-writes(compile-cache-state(raw-cache), run-dirty), <>)
       held-set-place(held, <name>, files, key, built-val)
       back built-val
 
@@ -1117,14 +1682,14 @@ task compile-separate-entry
       like maybe, like unit-answer
       back unit-restore-json(stored)
 
-  save has-units, js-is-present(units-raw)
+  save has-units, host-is-present(units-raw)
   save units-map, like hash, like text, like unit-answer
     make hash
   fork test, has-units
     hold
       save units-map, as-unit-answer-map(units-raw)
 
-  save has-explain, js-is-present(explain-raw)
+  save has-explain, host-is-present(explain-raw)
   save recall-task
     task
       take id, like text
@@ -1132,11 +1697,12 @@ task compile-separate-entry
       fork test, not(has-explain)
         hold
           back make none
-      save found, explain-raw/recall(id)
-      fork test, not(js-is-present(found))
+      save found, explain-recall-call(explain-raw, id)
+      fork test, not(host-is-present(found))
         hold
           back make none
-      back make(some, found)
+      save inputs, as-unit-inputs(found)
+      back make(some, inputs)
   save remember-task
     task
       take id, like text
@@ -1144,7 +1710,7 @@ task compile-separate-entry
       like boolean
       fork test, has-explain
         hold
-          explain-raw/remember(id, inputs)
+          explain-remember-call(explain-raw, id, inputs)
       back true
   save give-reasons-task
     task
@@ -1153,14 +1719,14 @@ task compile-separate-entry
       like boolean
       fork test, has-explain
         hold
-          explain-raw/reasons/set(label, reasons)
+          explain-reasons-set(explain-raw, label, reasons)
       back true
 
   save verify-hit-task
     task
       take key, like text
       like boolean
-      back is-equal(js-call-1(verify-hit-fn, key), true)
+      back verify-hit-for(verify-rate, key)
   save ledger-open-task
     task
       like boolean
@@ -1219,7 +1785,7 @@ task compile-separate-entry
           bind ledger, verify-ledger
           bind ledger-open, ledger-open-task
           bind ledger-close, ledger-close-task
-          bind separator, js-separator(0)
+          bind separator, platform-separator()
           bind state, state-pair
           bind proven-rules, proven-rules-task
       back compile-separate(source, given)

@@ -169,6 +169,10 @@ load ./rust-names
 load ./node-walk
   find statements-in
 
+load ./parallel-lower
+  find parallel-facts
+  find parallel-walk-fact
+
 load ../check/parallel
   find raise-crossing
   find walk-raises
@@ -1759,13 +1763,18 @@ task raise-codec-text
   push(lines, <#[allow(dead_code)]>)
   push(lines, <#[allow(clippy::too_many_arguments)]>)
   push(lines, <fn __term_raise_build(host: String, form: String, note: String, code: String, time: i64, link: Data, cause: Option\<TermException\>, at: String) -\> Result\<TermException, TermException\> \{>)
-  push(lines, <    let base = match cause \{ Some(value) =\> Maybe::Some \{ value \}, None =\> Maybe::None \};>)
-  push(lines, <    match form.clone().as_str() \{>)
-  walk build-arms
-    take arm
-    push(lines, arm)
-  push(lines, <        _ =\> \{ let _ = (host, note, code, time, link, base); Err(__term_mismatch(at, "is not in the form".to_string())) \}>)
-  push(lines, <    \}>)
+  fork test, is-above(build-arms/length, 0)
+    hold
+      push(lines, <    let base = match cause \{ Some(value) =\> Maybe::Some \{ value \}, None =\> Maybe::None \};>)
+      push(lines, <    match form.clone().as_str() \{>)
+      walk build-arms
+        take arm
+        push(lines, arm)
+      push(lines, <        _ =\> \{ let _ = (host, note, code, time, link, base); Err(__term_mismatch(at, "is not in the form".to_string())) \}>)
+      push(lines, <    \}>)
+    miss
+      push(lines, <    let _ = (host, form, note, code, time, link, cause);>)
+      push(lines, <    Err(__term_mismatch(at, "is not in the form".to_string()))>)
   push(lines, <\}>)
   back join-with(lines, <\n>)
 
@@ -2144,11 +2153,14 @@ task emit-rust-pass
   # ONE LIST SHAPE WHERE A WALKER IS WRITTEN (traps T-0421): every fill and melt walker reads and builds each list it
   # meets, `data`'s own hash and array lists, a form's list fields and the inner lists of a list of lists, as the shared
   # `Rc<RefCell<Vec>>`. A `fill` or `melt` call keeps every list shared (owned-fields and owned-elements-of see the call
-  # and own nothing), and the exception codec brings the same walkers with no such call, so it keeps them shared too
-  save codec-wanted, and(forms-by-name/has(<data>), turn-can-raise(program))
+  # and own nothing), and the exception codec and parallel walk bring the same walkers with no such call, so they keep
+  # them shared too
+  save pfacts, parallel-facts(program)
+  save has-parallel, is-above(pfacts/length, 0)
+  save codec-wanted, turn-can-raise(program)
   # the variant fields that own their lists, held as a plain `Vec`
   save field-lists, make hash
-  fork test, not(codec-wanted)
+  fork test, not(or(codec-wanted, has-parallel))
     hold
       save field-lists, flags-of(owned-fields(program, fresh, lend, flags-of(private/forms)))
   # every `+`, `-` and `*` the interval fact bounds inside the safe integers, with the counted steps
@@ -2189,8 +2201,8 @@ task emit-rust-pass
       like boolean
       back same-place(left, right)
   save elements, owned-elements-of(walked, ids, fresh, lend, key-of, same-node)
-  # the codec's walkers build every inner list shared, as a fill or melt does (backend-elements.tree is-walked)
-  fork test, codec-wanted
+  # the codec's and parallel walk's walkers build every inner list shared, as a fill or melt does (backend-elements.tree is-walked)
+  fork test, or(codec-wanted, has-parallel)
     hold
       save elements
         make owned-elements
@@ -2683,6 +2695,37 @@ task emit-rust-pass
       take right, like statement
       like boolean
       back same-statement-place(left, right)
+  save parallel-by-row, make hash
+  walk pfacts
+    take pfact
+    fork test, is-above(pfact/place, 0)
+      hold
+        save parallel-by-row/{pfact/place}, pfact
+  save parallel-of
+    task
+      take node, like statement
+      like maybe, like parallel-walk-fact
+      save row, place-row-of-statement(node)
+      fork test, and(is-above(row, 0), parallel-by-row/has(row))
+        hold
+          save found, parallel-by-row/get(row)
+          back make(some, found)
+      back make none
+  save enter-parallel
+    task
+      like boolean
+      save empty-reads
+        make rust-task-reads
+          bind cursors, make hash
+          bind slice-lets, make hash
+          bind move-nodes, make hash
+          bind many-moves, make hash
+          bind slot-lets, make hash
+          bind slot-reads, make hash
+      save stacked, stack/reads
+      push(stacked, empty-reads)
+      save stack/reads, stacked
+      back true
   save inspect-walkers, make hash
   save facts
     make rust-facts
@@ -2752,6 +2795,8 @@ task emit-rust-pass
       bind same-node, same-node
       bind same-statement, same-statement
       bind fail, fail
+      bind parallel-of, parallel-of
+      bind enter-parallel, enter-parallel
   save st, new-rust-state()
   # `use` declarations for native module bindings, then the `use` each called bind needs
   save uses, rust-uses(program, bind-imports(referenced-binds(program, binds), <rust>))
@@ -2916,15 +2961,15 @@ task emit-rust-pass
         push(codec-kept, form-name)
         push(codec-kept-props, props-name)
         push(codec-carried, carried)
-      fork test, is-above(codec-kept/length, 0)
+      fork test, or(is-above(codec-kept/length, 0), has-parallel)
         hold
           save st/carries, true
           save codec-text, raise-codec-text(codec-kept, codec-kept-props, codec-carried)
           walk codec-walkers
             take one
             save codec-text, <{codec-text}\n{one}>
-  # a fill walker raises `data-mismatch` through the carrier, the codec's own walkers too
-  save fills-forms, or(is-above(st/fill-specs/keys()/length, 0), is-unequal(codec-text, <>))
+  # a fill walker raises `data-mismatch` through the carrier, the codec's and parallel walk's walkers too
+  save fills-forms, or(or(is-above(st/fill-specs/keys()/length, 0), is-unequal(codec-text, <>)), st/parallel-used)
   save wake-texts, wake-chain(program, wake, st, facts)
   # A SOLE VALUE IS NEVER CLONED (term/affine-kinds decision 001), asked before `melt`'s clones are noted
   walk st/clone-forms/keys()
@@ -2969,14 +3014,16 @@ task emit-rust-pass
     fork test, is-unequal(walker, <>)
       hold
         push(form-walk, walker)
-  fork test, is-unequal(codec-text, <>)
+  fork test, or(is-unequal(codec-text, <>), st/parallel-used)
     hold
-      # the codec reads a map through the form walk's helpers, which a program whose props records the codec walks
-      # alone has no other walker to bring
+      # the codec and parallel walk read a map/scalar through the form walk's helpers, which a program whose walkers
+      # are primitives alone has no other walker to bring
       fork test, and(is-equal(fill-specs/length, 0), is-equal(melt-specs/length, 0))
         hold
           push(form-walk, rust-form-helpers())
-      push(form-walk, codec-text)
+      fork test, is-unequal(codec-text, <>)
+        hold
+          push(form-walk, codec-text)
   save input
     make rust-module-input
       bind uses, uses
@@ -2994,6 +3041,9 @@ task emit-rust-pass
       bind payloads, payload-entries
       bind form-walk, form-walk
       bind wake, wake-texts
+      bind parallel-used, st/parallel-used
+      bind parallel-has-data, forms-by-name/has(<data>)
+      bind parallel-turns, st/parallel-turns
   back rust-module(input, program)
 
 task file-of
