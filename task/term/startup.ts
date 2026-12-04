@@ -83,6 +83,9 @@ const CASES: Case[] = [
   { name: 'move nope', args: ['move', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // wash, native since item term-self-host-001-1505: a target that names nothing is refused, nothing removed
   { name: 'wash nope', args: ['wash', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // link and scan, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
+  { name: 'link --toss', args: ['link', '--toss'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'scan missing', args: ['scan', 'missing.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
 ]
 
 if (withMake) {

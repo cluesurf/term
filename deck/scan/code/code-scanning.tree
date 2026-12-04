@@ -2,17 +2,12 @@
 # applied. A file that will not read, parse or mill is skipped (the scanner is not a type checker; `term scan` is), so
 # a broken file never crashes the security scan. This is the code-scanning half of a full scan.
 #
-# Ported from deck/scan/code/code-scan.ts (term-cli-in-term-0096). The parser is the compiler's, docked (parser/tree),
-# and the mill is @term/make/compile/minting's `mill` (term-self-host-001-2087), called with role none and lean false,
-# as compile/mill.ts read an absent role. The constant defaultRules is a task, default-rules(), making the two built-in
-# rules; scan-files and scan-project take the rules positionally, nothing meaning the built-in set, and
-# find-tree-files its list to fill, as the original's `out`.
-
-dock load
-  load <node:fs/promises>, name fs-promise
-    mark async
-  load <node:path>, name node-path
-  load <@term/make/code/parser/tree>, name tree-parsing
+# Ported from deck/scan/code/code-scan.ts (term-cli-in-term-0096). The parser is @term/make/parser/tree's `parse`, the
+# mill is @term/make/compile/minting's `mill` (term-self-host-001-2087), called with role none and lean false, and
+# file reading and directory walking run over @term/base/file/blocking and @term/base/path (term-self-host-001-1761),
+# with no host docks or binds. The constant defaultRules is a task, default-rules(), making the two built-in rules;
+# scan-files and scan-project take the rules positionally, nothing meaning the built-in set, and find-tree-files its
+# list to fill, as the original's `out`.
 
 load ./rule-running
   find code-rule
@@ -31,6 +26,25 @@ load @term/base/maybe
   find maybe
   find none
 
+load @term/base/text
+  find ends-with
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find read, name read-file
+  find list, name list-dir
+  find stat, name stat-path
+  find entry-kind
+  find path-entry
+
+load @term/make/parser/token
+  find token-source
+
+load @term/make/parser/tree
+  find parse, name parse-tree
+
 # the mill is compile/minting.tree's `mill` (term-self-host-001-2087), where compile/mill.ts was docked
 load @term/make/compile/minting
   find mill
@@ -40,49 +54,39 @@ load ./scan-shapes
   find scan-finding
   find code-scan
 
-bind coding-asked
-  take file, like text
-  take text, like text
-  like dynamic
-  case node
-    text <<({ file: $file, text: $text })>>
-
-bind coding-ok
-  take result, like dynamic
+# whether a directory entry is a directory (following symbolic links, as stat does)
+task coding-is-directory
+  take full, like text
+  take kind, like entry-kind
   like boolean
-  case node
-    text <Boolean($result.ok)>
+  mark private
 
-bind coding-tree
-  take result, like dynamic
-  like dynamic
-  case node
-    text <$result.tree>
-
-bind coding-program
-  take result, like dynamic
-  like list, like dynamic
-  case node
-    text <$result.program>
-
-bind coding-is-directory
-  take stat, like dynamic
-  like boolean
-  case node
-    text <$stat.isDirectory()>
-
-bind coding-ends-tree
-  take entry, like text
-  like boolean
-  case node
-    text <<$entry.endsWith(".tree")>>
-
+  sift kind
+    case directory
+      back true
+    case link
+      fork
+        mark unsafe
+        save info, stat-path(full)
+        save target-kind, info/kind
+        sift target-kind
+          case directory
+            back true
+          miss
+            back false
+      halt take
+        take unread
+        back false
+    miss
+      back false
 
 # the built-in rule set; pass your own rules to scan-files to extend it
 task default-rules
   like list, like code-rule
 
-  save rules, make list
+  save rules
+    like list, like code-rule
+    make list
   rules/push(native-danger-rule())
   rules/push(taint-rule())
 
@@ -100,10 +104,13 @@ task scan-files
       link value
       save chosen, value
     case none
+      save nothing, 0
   save findings
     like list, like scan-finding
     make list
-  save skipped, make list
+  save skipped
+    like list, like text
+    make list
   save no-role
     like maybe, like text
     make none
@@ -113,7 +120,7 @@ task scan-files
     save unread, false
     fork
       mark unsafe
-      save text, fs-promise/read-file(file, <utf-8>)
+      save text, read-file(file)
     halt take
       take problem
       save unread, true
@@ -121,17 +128,21 @@ task scan-files
       hold
         skipped/push(file)
         turn next
-    host parsed, tree-parsing/parse(coding-asked(file, text))
-    fork test, not(coding-ok(parsed))
+    save source
+      make token-source
+        bind file, file
+        bind text, text
+    save parsed, parse-tree(source)
+    fork test, not(parsed/ok)
       hold
         skipped/push(file)
         turn next
-    save milled, mill(coding-tree(parsed), file, no-role, false)
+    save milled, mill(parsed/tree, file, no-role, false)
     fork test, not(milled/ok)
       hold
         skipped/push(file)
         turn next
-    walk run-rules(coding-program(milled), file, chosen)
+    walk run-rules(milled/program, file, chosen)
       take one
       findings/push(one)
 
@@ -144,25 +155,27 @@ task find-tree-files
   take out, like list, like text
   like list, like text
 
-  save entries, make list
+  save entries
+    like list, like path-entry
+    make list
   fork
     mark unsafe
-    save entries, fs-promise/readdir(dir)
+    save entries, list-dir(dir)
   halt take
     take unread
     back out
   walk entries
     take entry
-    fork test, or(is-equal(entry, <node_modules>), or(is-equal(entry, <host>), is-equal(entry, <.git>)))
+    save name, entry/name
+    fork test, or(is-equal(name, <node_modules>), or(is-equal(name, <host>), is-equal(name, <.git>)))
       hold
         turn next
-    host full, node-path/join(dir, entry)
-    host stat, fs-promise/stat(full)
-    fork test, coding-is-directory(stat)
+    host full, path-join(dir, name)
+    fork test, coding-is-directory(full, entry/kind)
       hold
         find-tree-files(full, out)
       miss
-        fork test, coding-ends-tree(entry)
+        fork test, ends-with(name, <.tree>)
           hold
             out/push(full)
 
@@ -174,7 +187,9 @@ task scan-project
   take rules, like maybe, like list, like code-rule
   like code-scan
 
-  save out, make list
+  save out
+    like list, like text
+    make list
   host files, find-tree-files(root, out)
 
   back scan-files(files, rules)

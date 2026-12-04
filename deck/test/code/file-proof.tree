@@ -9,9 +9,9 @@
 # list, which the cache keeps as it is (the original's object keyed by backend name).
 #
 # The compile is compile/program-entry.tree's `compile-text`, accepting either a `caller-hands` record (decision 2086
-# of term/self-host/change/001-finish-self-host) or a legacy TypeScript resolver function so existing callers keep
-# working with no edits. Its answer's `ok`, `warnings` and `diagnostics` are read directly from `compile-result`. The
-# differential's `emits` is a host object, read through @term/base/json.
+# of term/self-host/change/001-finish-self-host) or a legacy resolver function so existing callers keep working with no
+# edits. Its answer's `ok`, `warnings` and `diagnostics` are read directly from `compile-result`. The differential's
+# `emits` is a JSON object, read through @term/base/json.
 
 load @term/base/list
   find list
@@ -22,17 +22,26 @@ load @term/base/maybe
 load @term/base/hash
   find hash
 
+load @term/base/truth
+  find is-truthy
+
 load @term/base/text
   find split
 
 load ./obligation-store
   find backend-verdict
 
-# the differential's `emits` is a host object
+# the differential's `emits` and legacy resolver answers are read through @term/base/json
 load @term/base/json
   find get-field
   find field-boolean
   find object-keys
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find is-object, name json-is-object
+  find is-text, name json-is-text
+  find as-text, name json-as-text
 
 load ./diagnostic-gap
   find gaps-from-diagnostics
@@ -68,8 +77,8 @@ load @term/make/parser/tree
 load @term/make/compile/node
   find twin
 
-# what prove-file checks: the file, the resolver its loads go through (a `caller-hands` record or a legacy TypeScript
-# resolver function, handed on to cross-emit as it is), whether to run the differential, and the text the build compiles
+# what prove-file checks: the file, the resolver its loads go through (a `caller-hands` record or a legacy resolver
+# function, handed on to cross-emit as it is), whether to run the differential, and the text the build compiles
 form hold-proof-ask
   link file, like text
   link resolve, like dynamic
@@ -84,47 +93,56 @@ form file-report
   link backends, like list, like backend-verdict
   link ok, like boolean
 
-bind proof-is-hands
-  take given, like dynamic
-  like boolean
-  case node
-    text <<(typeof $given === "object" && $given !== null && typeof $given.resolve === "function" && typeof $given.parse === "function")>>
+task proof-resolver-of
+  take value, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+  mark private
 
-bind proof-as-hands
-  take given, like dynamic
-  like caller-hands
-  case node
-    text <$given>
+  back value
 
-bind proof-is-fn
-  take given, like dynamic
-  like boolean
-  case node
-    text <<(typeof $given === "function")>>
-
-bind proof-resolve-raw
-  take resolve, like dynamic
-  take path, like text
-  take from, like text
+task proof-how-of
   take how, like maybe, like module-load-how
   like dynamic
-  case node
-    text <<($resolve($path, $from, $how.form === "some" ? $how.value : undefined))>>
+  mark private
 
-bind proof-has-source
+  sift how
+    case some
+      link asked
+      save base, asked/base
+      fork test, is-equal(base, <>)
+        hold
+          back json-make-object()
+      back json-set-field(json-make-object(), <base>, json-from-text(base))
+    case none
+      back void
+
+task proof-decoded-source
   take found, like dynamic
-  like boolean
-  case node
-    text <<($found !== undefined && $found !== null)>>
+  like maybe, like module-source
+  mark private
 
-bind proof-as-source
-  take found, like dynamic
-  like module-source
-  case node
-    text <$found>
+  fork test, or(not(is-truthy(found)), not(json-is-object(found)))
+    hold
+      back make none
+  save file-val, get-field(found, <file>)
+  save text-val, get-field(found, <text>)
+  fork test, and(json-is-text(file-val), json-is-text(text-val))
+    hold
+      save shadowed-val, get-field(found, <shadowed>)
+      fork test, json-is-text(shadowed-val)
+        hold
+          save with-shadow, make(module-source, bind(file, json-as-text(file-val)), bind(text, json-as-text(text-val)), bind(shadowed, json-as-text(shadowed-val)))
+          back make(some, with-shadow)
+      save plain, make(module-source, bind(file, json-as-text(file-val)), bind(text, json-as-text(text-val)))
+      back make(some, plain)
+  back make none
 
-# build caller-hands around a legacy TypeScript resolver function (or absent resolver), as compile.ts's requestOf made
-# them: a parse memo of 2048, a fresh walk memo it does not keep, no twin rewrite, every file clean, and no census hook
+# build caller-hands around a legacy resolver function (or absent resolver), as compile.ts's requestOf made them: a
+# parse memo of 2048, a fresh walk memo it does not keep, no twin rewrite, every file clean, and no census hook
 task proof-build-hands
   take has-resolve, like boolean
   take given, like dynamic
@@ -140,11 +158,8 @@ task proof-build-hands
       like maybe, like module-source
       fork test, has-resolve
         hold
-          save found, proof-resolve-raw(given, path, from, how)
-          fork test, proof-has-source(found)
-            hold
-              save source-found, proof-as-source(found)
-              back make(some, source-found)
+          save call-resolve, proof-resolver-of(given)
+          back proof-decoded-source(call-resolve(path, from, proof-how-of(how)))
       back make none
   save parse
     task
@@ -186,12 +201,16 @@ task proof-hands-of
   like caller-hands
   mark private
 
-  fork test, proof-is-hands(given)
-    hold
-      back proof-as-hands(given)
-  back proof-build-hands(proof-is-fn(given), given)
+  sift given
+    case caller-hands
+      back given
+    miss
+      fork test, and(is-truthy(given), not(json-is-object(given)))
+        hold
+          back proof-build-hands(true, given)
+      back proof-build-hands(false, given)
 
-# each backend's verdict, from cross-emit's `emits` (backend name to its cross-emit, a host object)
+# each backend's verdict, from cross-emit's `emits` (backend name to its cross-emit, a JSON object)
 task backends-of
   take emits, like dynamic
   like list, like backend-verdict

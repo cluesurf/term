@@ -8,7 +8,8 @@
 # across functions (that needs a call graph).
 #
 # Ported from deck/scan/code/rule/taint.ts (term-cli-in-term-0095). The rule is a task answering the code-rule
-# record, taint-rule(), where the original was the constant taintRule; the face holds one. The tainted names are a
+# record, taint-rule(), where the original was the constant taintRule; the face holds one. Typed over
+# @term/make/compile/node and @term/base/text (term-self-host-001-1761), with no host binds. The tainted names are a
 # hash used as a set; a visitor that finds something records it in a list, which the closure shares with its task.
 
 load ./rule-running
@@ -29,94 +30,76 @@ load @term/base/maybe
   find some
   find none
 
+load @term/base/text
+  find to-lower-case
+  find contains
+  find ends-with
+
+load @term/make/compile/node
+  find statement
+  find expression
+  find function-param
+
 load ./scan-shapes
   find scan-finding
   find scan-point
   find trace-step
   find code-finding
 
-bind taint-form
-  take node, like dynamic
-  like dynamic
-  case node
-    text <$node.form>
-
-bind taint-part
-  take node, like dynamic
-  take key, like text
-  like dynamic
-  case node
-    text <$node[$key]>
-
-bind taint-parts
-  take node, like dynamic
-  take key, like text
-  like list, like dynamic
-  case node
-    text <$node[$key]>
-
-bind taint-name
-  take node, like dynamic
-  like text
-  case node
-    text <$node.name>
+form taint-sink
+  link handle, like text
+  link method, like text
 
 # a callee whose name signals escaping or validation: whatever passes through one is clean
-bind taint-is-sanitizer
-  take name, like dynamic
+task taint-is-sanitizer
+  take name, like text
   like boolean
-  case node
-    text <<Boolean($name && /escape|sanitiz|quote|encode|validate|allowlist|whitelist/i.test($name))>>
+  mark private
+
+  fork test, is-equal(name, <>)
+    hold
+      back false
+  save lower, to-lower-case(name)
+  fork test, or(contains(lower, <escape>), or(contains(lower, <sanitiz>), or(contains(lower, <quote>), contains(lower, <encode>))))
+    hold
+      back true
+  back or(contains(lower, <validate>), or(contains(lower, <allowlist>), contains(lower, <whitelist>)))
 
 # a host module whose methods execute commands or code
-bind taint-is-sink-module
-  take module, like dynamic
+task taint-is-sink-module
+  take module, like text
   like boolean
-  case node
-    text <<[/(^|[:/])child_process$/, /(^|[:/])vm$/].some(taintPattern => taintPattern.test($module))>>
+  mark private
+
+  fork test, or(is-equal(module, <child_process>), or(ends-with(module, <:child_process>), ends-with(module, </child_process>)))
+    hold
+      back true
+  back or(is-equal(module, <vm>), or(ends-with(module, <:vm>), ends-with(module, </vm>)))
 
 # a method that is a sink on any native handle (query builders, dynamic evaluation)
-bind taint-is-sink-method
-  take method, like dynamic
+task taint-is-sink-method
+  take method, like text
   like boolean
-  case node
-    text <<["exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync", "eval", "run", "runInThisContext", "runInNewContext", "runInContext", "query"].includes($method)>>
+  mark private
 
-bind taint-truthy
-  take value, like dynamic
-  like boolean
-  case node
-    text <Boolean($value)>
-
-bind taint-nothing
-  like dynamic
-  case node
-    text <undefined>
-
-bind taint-sink
-  take handle, like dynamic
-  take method, like dynamic
-  like dynamic
-  case node
-    text <<({ handle: $handle, method: $method })>>
-
-# the sink a call reaches, its handle and method, as text (the sink is a host record until 1761 types it)
-bind taint-sink-name
-  take sink, like dynamic
-  like text
-  case node
-    text <<`${$sink.handle}/${$sink.method}`>>
+  fork test, or(is-equal(method, <exec>), or(is-equal(method, <execSync>), or(is-equal(method, <execFile>), is-equal(method, <execFileSync>))))
+    hold
+      back true
+  fork test, or(is-equal(method, <spawn>), or(is-equal(method, <spawnSync>), or(is-equal(method, <eval>), is-equal(method, <run>))))
+    hold
+      back true
+  back or(is-equal(method, <runInThisContext>), or(is-equal(method, <runInNewContext>), or(is-equal(method, <runInContext>), is-equal(method, <query>))))
 
 # the finding, scan-shapes.tree's (term-self-host-001-1403): the original's `{ kind: "code", ruleId: "scan/taint",
 # severity: "high", message, at, trace: [source with its label when there is one, the sink with its label] }`
 task taint-finding
-  take sink, like dynamic
+  take sink, like taint-sink
   take at, like scan-point
   take source, like maybe, like scan-point
   like scan-finding
   mark private
 
-  save name, taint-sink-name(sink)
+  save name, <{sink/handle}/{sink/method}>
   save trace
     like list, like trace-step
     make list
@@ -125,103 +108,119 @@ task taint-finding
       link value
       trace/push(make(trace-step, bind(file, value/file), bind(line, value/line), bind(column, value/column), bind(label, <tainted input>)))
     case none
+      save nothing, 0
   trace/push(make(trace-step, bind(file, at/file), bind(line, at/line), bind(column, at/column), bind(label, <sink: {name}>)))
   back code-finding(<scan/taint>, <high>, <untrusted input reaches "{name}" without sanitizing; a command / code injection risk>, at, trace)
 
-# the callee's name, for a variable or a member; nothing for anything else
+# the callee's name, for a variable or a member; empty for anything else
 task callee-name
-  take expression, like dynamic
-  like dynamic
+  take expression, like expression
+  like text
   mark private
 
-  host form, taint-form(expression)
-  fork test, or(is-equal(form, <variable>), is-equal(form, <member>))
-    hold
-      back taint-name(expression)
-
-  back taint-nothing()
+  sift expression
+    case variable
+      back name
+    case member
+      back name
+    miss
+      back <>
 
 # does the expression read any of the tainted names?
 task mentions-any
-  take expression, like dynamic
+  take expression, like expression
   take names, like hash, like text, like boolean
   like boolean
   mark private
 
-  save hits, make list
+  save hits
+    like list, like boolean
+    make list
   save look
     task
-      take node, like dynamic
+      take node, like expression
       like void
-      fork test, and(is-equal(taint-form(node), <variable>), names/has(taint-name(node)))
-        hold
-          hits/push(true)
+      sift node
+        case variable
+          fork test, names/has(name)
+            hold
+              hits/push(true)
+        miss
+          save nothing, 0
   walk-expression(expression, look)
 
   back is-above(hits/length, 0)
 
 # is a sanitizer called anywhere in the expression?
 task has-sanitizer
-  take expression, like dynamic
+  take expression, like expression
   like boolean
   mark private
 
-  save hits, make list
+  save hits
+    like list, like boolean
+    make list
   save look
     task
-      take node, like dynamic
+      take node, like expression
       like void
-      fork test, is-equal(taint-form(node), <call>)
-        hold
-          host name, callee-name(taint-part(node, <callee>))
+      sift node
+        case call
+          host name, callee-name(callee)
           fork test, taint-is-sanitizer(name)
             hold
               hits/push(true)
+        miss
+          save nothing, 0
   walk-expression(expression, look)
 
   back is-above(hits/length, 0)
 
 # an expression carries taint when it reads a tainted name and is not sanitized within
 task is-tainted
-  take expression, like dynamic
+  take expression, like expression
   take tainted, like hash, like text, like boolean
   like boolean
   mark private
 
   back and(mentions-any(expression, tainted), not(has-sanitizer(expression)))
 
-# a call onto a native handle that is a sink, as its handle and method; nothing otherwise
+# a call onto a native handle that is a sink, as its handle and method; none otherwise
 task as-sink
-  take expression, like dynamic
+  take expression, like expression
   take natives, like hash, like text, like text
-  like dynamic
+  like maybe, like taint-sink
   mark private
 
-  fork test, not(is-equal(taint-form(expression), <call>))
-    hold
-      back taint-nothing()
-  host callee, taint-part(expression, <callee>)
-  fork test, or(not(is-equal(taint-form(callee), <member>)), not(is-equal(taint-form(taint-part(callee, <target>)), <variable>)))
-    hold
-      back taint-nothing()
-  host handle, taint-name(taint-part(callee, <target>))
-  host method, taint-name(callee)
-  fork test, not(natives/has(handle))
-    hold
-      back taint-nothing()
-  host module-name, natives/get(handle)
-  fork test, not(taint-truthy(module-name))
-    hold
-      back taint-nothing()
-  fork test, or(taint-is-sink-module(module-name), taint-is-sink-method(method))
-    hold
-      back taint-sink(handle, method)
-
-  back taint-nothing()
+  sift expression
+    case call
+      sift callee
+        case member
+          save method, name
+          sift target
+            case variable
+              save handle, name
+              fork test, not(natives/has(handle))
+                hold
+                  back make none
+              host module-name, natives/get(handle)
+              fork test, is-equal(module-name, <>)
+                hold
+                  back make none
+              fork test, or(taint-is-sink-module(module-name), taint-is-sink-method(method))
+                hold
+                  back make(some, bind(value, make(taint-sink, bind(handle, handle), bind(method, method))))
+              back make none
+            miss
+              back make none
+        miss
+          back make none
+    miss
+      back make none
 
 # the first tainted variable read inside an argument, pre-order, as the trace's source point; none when none
 task taint-source-point
-  take expression, like dynamic
+  take expression, like expression
   take tainted, like hash, like text, like boolean
   take file, like text
   like maybe, like scan-point
@@ -232,11 +231,15 @@ task taint-source-point
     make list
   save look
     task
-      take node, like dynamic
+      take node, like expression
       like void
-      fork test, and(is-equal(points/length, 0), and(is-equal(taint-form(node), <variable>), tainted/has(taint-name(node))))
-        hold
-          points/push(point-of(file, taint-part(node, <span>)))
+      sift node
+        case variable
+          fork test, and(is-equal(points/length, 0), tainted/has(name))
+            hold
+              points/push(point-of(file, span))
+        miss
+          save nothing, 0
   walk-expression(expression, look)
   fork test, is-equal(points/length, 0)
     hold
@@ -246,65 +249,79 @@ task taint-source-point
 
 # one function body, taint threaded through its bindings in source order, each sink tainted data reaches reported
 task check-function
-  take function, like dynamic
+  take params, like list, like function-param
+  take body, like list, like statement
   take natives, like hash, like text, like text
   take file, like text
   take findings, like list, like scan-finding
   like void
   mark private
 
-  save tainted, make hash
-  walk taint-parts(function, <params>)
+  save tainted
+    like hash, like text, like boolean
+    make hash
+  walk params
     take param
-    tainted/set(taint-name(param), true)
+    tainted/set(param/name, true)
 
   save visit-statement
     task
-      take statement, like dynamic
+      take statement, like statement
       like void
-      host form, taint-form(statement)
-      # through `save x, <expr>` / `host x, <expr>`
-      fork test, is-equal(form, <let>)
-        hold
-          fork test, is-tainted(taint-part(statement, <init>), tainted)
+      sift statement
+        # through `save x, <expr>` / `host x, <expr>`
+        case let
+          fork test, is-tainted(init, tainted)
             hold
-              tainted/set(taint-name(statement), true)
+              tainted/set(name, true)
             miss
-              tainted/remove(taint-name(statement))
-      # and through `save x` reassignment
-      fork test, and(is-equal(form, <assign>), is-equal(taint-form(taint-part(statement, <target>)), <variable>))
-        hold
-          host target, taint-part(statement, <target>)
-          fork test, is-tainted(taint-part(statement, <value>), tainted)
-            hold
-              tainted/set(taint-name(target), true)
+              tainted/remove(name)
+        # and through `save x` reassignment
+        case assign
+          sift target
+            case variable
+              fork test, is-tainted(value, tainted)
+                hold
+                  tainted/set(name, true)
+                miss
+                  tainted/remove(name)
             miss
-              tainted/remove(taint-name(target))
+              save nothing, 0
+        miss
+          save nothing, 0
 
   save visit-expression
     task
-      take expression, like dynamic
+      take expression, like expression
       like void
-      host sink, as-sink(expression, natives)
-      fork test, or(not(taint-truthy(sink)), not(is-equal(taint-form(expression), <call>)))
-        hold
-          back
-      save tainted-arguments, make list
-      walk taint-parts(expression, <args>)
-        take argument
-        fork test, is-tainted(argument, tainted)
-          hold
-            tainted-arguments/push(argument)
-            halt
-      fork test, is-equal(tainted-arguments/length, 0)
-        hold
-          back
-      save sink-point, point-of(file, taint-part(expression, <span>))
-      host first-tainted, read tainted-arguments/0
-      save source-point, taint-source-point(first-tainted, tainted, file)
-      findings/push(taint-finding(sink, sink-point, source-point))
+      save found-sink, as-sink(expression, natives)
+      sift found-sink
+        case some
+          link sink
+          sift expression
+            case call
+              save tainted-arguments
+                like list, like expression
+                make list
+              walk args
+                take argument
+                fork test, is-tainted(argument, tainted)
+                  hold
+                    tainted-arguments/push(argument)
+                    halt
+              fork test, is-equal(tainted-arguments/length, 0)
+                hold
+                  back
+              save sink-point, point-of(file, span)
+              host first-tainted, read tainted-arguments/0
+              save source-point, taint-source-point(first-tainted, tainted, file)
+              findings/push(taint-finding(sink, sink-point, source-point))
+            miss
+              save nothing, 0
+        case none
+          save nothing, 0
 
-  walk-statements(taint-parts(function, <body>), visit-statement, visit-expression)
+  walk-statements(body, visit-statement, visit-expression)
 
 task taint-id
   like text
@@ -312,7 +329,7 @@ task taint-id
   back <scan/taint>
 
 task check-taint
-  take program, like list, like dynamic
+  take program, like list, like statement
   take file, like text
   like list, like scan-finding
   mark private
@@ -323,9 +340,11 @@ task check-taint
     make list
   walk program
     take statement
-    fork test, is-equal(taint-form(statement), <function>)
-      hold
-        check-function(statement, natives, file, findings)
+    sift statement
+      case function
+        check-function(params, body, natives, file, findings)
+      miss
+        save nothing, 0
 
   back findings
 
@@ -334,7 +353,7 @@ task taint-rule
 
   save check
     task
-      take program, like list, like dynamic
+      take program, like list, like statement
       take file, like text
       like list, like scan-finding
       back check-taint(program, file)
