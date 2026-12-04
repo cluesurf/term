@@ -23,6 +23,7 @@ import { compileSeparate } from '@term/make/code/compile/separate'
 import type { UnitMemo } from '@term/make/code/compile/separate'
 import { isDataFile } from '@term/make/code/compile/host'
 import { makeParseMemo } from '@term/make/code/compile/load'
+import type { WalkMemo } from '@term/make/code/compile/load'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectCache } from '@term/call/code/cache-store'
 import { projectDeckOf } from '@term/call/code/deck-of'
@@ -89,7 +90,10 @@ for (const pkg of packages) {
       return 'faults' in unit || roleOf(file) === 'mill' ? [] : [{ file, text: unit.text }]
     })
 
-  // cold, then warm with the disk cache full and nothing in memory, as a second `term make` sees it
+  // cold, then warm with the disk cache full and nothing in memory, as a second `term make` sees it. Each leg holds one
+  // walk memo across its entries, as term make's session does (unit-pool.tree passes session/walked to every entry):
+  // without it each of @term/bind's 3,091 entries walked its whole closure again, 368 s of a warm separate pass against
+  // 199 s with one (term-self-host-001-0331)
   const time = (make: () => () => Map<string, string[]>): { answers: Map<string, string[]>; cold: number; warm: number } => {
     let started = Date.now()
     const answers = make()()
@@ -106,14 +110,16 @@ for (const pkg of packages) {
   const merged = time(() => {
     const cache = projectCache(mergedDir)
     const parsed = makeParseMemo()
+    const walked: WalkMemo = new Map()
 
-    return () => new Map(sources.map(s => [s.file, answerOf(s.file, () => compile(s, { resolve, cache, parsed, deckOf, roleOf, leanOf }))]))
+    return () => new Map(sources.map(s => [s.file, answerOf(s.file, () => compile(s, { resolve, cache, parsed, walked, deckOf, roleOf, leanOf }))]))
   })
 
   const separate = time(() => {
     const cache = projectCache(separateDir)
     const parsed = makeParseMemo()
     const units: UnitMemo = new Map()
+    const walked: WalkMemo = new Map()
 
     return () =>
       new Map(
@@ -121,8 +127,8 @@ for (const pkg of packages) {
           s.file,
           answerOf(s.file, () =>
             whole(s.file, s.text)
-              ? compile(s, { resolve, cache, parsed, deckOf, roleOf, leanOf })
-              : compileSeparate(s, { resolve, cache, parsed, units, deckOf, modules: f => `./${path.basename(f)}`, roleOf, leanOf }),
+              ? compile(s, { resolve, cache, parsed, walked, deckOf, roleOf, leanOf })
+              : compileSeparate(s, { resolve, cache, parsed, units, walked, deckOf, modules: f => `./${path.basename(f)}`, roleOf, leanOf }),
           ),
         ]),
       )

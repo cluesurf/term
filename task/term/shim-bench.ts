@@ -77,10 +77,24 @@ const SIZE = 2048
 const RULE = 1.2
 const CASES_VARIABLE = 'TERM_SHIM_BENCH_CASES'
 
-type Kind = 'number' | 'boolean' | 'text' | 'dynamic' | 'float'
+// `bytes`, on a node or browser op only: the answer is a byte buffer (a Uint8Array), compared as the shim's own hex of
+// it, so two buffers of the same bytes agree (item term-self-host-001-1256)
+type Kind = 'number' | 'boolean' | 'text' | 'dynamic' | 'float' | 'bytes'
 // `args`, on a native op only: each argument's kind (float, number or text), for an op whose arguments are not all
 // floats (items 1064 to 1066). Absent, every argument is a float, as fmath's are
-type Op = { op: string; shim_op: string; term_op: string; arity: number; kind: Kind; cases: string; args?: Kind[] }
+// `buffers`, on a node or browser op only: the places of the arguments that are byte buffers. The cases file holds each
+// as lower-case hex, and the program makes it a buffer once, through the shim's own `from-hex`, before any check or
+// timing (item term-self-host-001-1256)
+type Op = {
+  op: string
+  shim_op: string
+  term_op: string
+  arity: number
+  kind: Kind
+  cases: string
+  args?: Kind[]
+  buffers?: number[]
+}
 // `dynamic`, on a native spec only: the shim's ops take and answer the host's dynamic value (compare.rs takes
 // Rc<dyn Any>), so the typed program passes each argument through `shim-arg` (a task taking `like unknown`, which
 // boxes it as the candidate's own `like unknown` parameters are boxed) and reads each answer through a typed identity
@@ -254,6 +268,23 @@ function base64Text(): string {
   }
 }
 
+// ---- the byte buffer cases (item 1256): a buffer is written as lower-case hex, the program makes it a Uint8Array ----
+
+const EVERY_BYTE = Array.from({ length: 256 }, (_, at) => at)
+// the empty buffer, every byte value in order, a text's UTF-8, random bytes (most not UTF-8) of an odd or even length,
+// and now and then a buffer past 65,536 bytes (btoa's spread of String.fromCharCode, the shim's base64 path)
+function byteBuffer(): number[] {
+  switch (int(0, 9)) {
+    case 0: return []
+    case 1: return EVERY_BYTE
+    case 2:
+    case 3: return [...utf8(textValue())]
+    case 4: return random() < 0.04 ? Array.from({ length: 65537 + int(0, 8000) }, () => int(0, 255)) : Array.from({ length: int(1, 9) }, () => int(0, 255))
+    default: return Array.from({ length: int(0, 300) }, () => int(0, 255))
+  }
+}
+const bufferHex = (bytes: number[]): string => Buffer.from(bytes).toString('hex')
+
 // each case is its arguments, then 'plain' or 'record' (a case holding a record, counted apart when it differs)
 const many = (n: number, make: () => unknown[]): unknown[][] => Array.from({ length: n }, make)
 const GENERATORS: Record<string, (n: number) => unknown[][]> = {
@@ -320,6 +351,20 @@ const GENERATORS: Record<string, (n: number) => unknown[][]> = {
   'index-triples': n => many(n, () => { const text = textValue(); return [text, partOf(text), BigInt(int(-2, [...text].length + 2)), 'plain'] }),
   'slice-from-pairs': n => many(n, () => { const text = textValue(); return [text, BigInt(int(-2, [...text].length + 2)), 'plain'] }),
   'repeat-signed-pairs': n => many(n, () => [textValue(), BigInt(int(-3, 5)), 'plain']),
+  // the byte buffer generators (item 1256): a buffer argument is its hex, made a buffer by the program (`buffers`)
+  'buffer-singles': n => many(n, () => [bufferHex(byteBuffer()), 'plain']),
+  'buffer-pairs': n => many(n, () => [bufferHex(byteBuffer()), bufferHex(byteBuffer()), 'plain']),
+  // a start and an end from before the buffer to past it, negatives (counted from the end) and an end before the start
+  'buffer-slice-triples': n =>
+    many(n, () => {
+      const bytes = byteBuffer()
+      const size = bytes.length
+      return [bufferHex(bytes), int(-size - 2, size + 2), int(-size - 2, size + 3), 'plain']
+    }),
+  // text for the hex decoder: valid hex of a text, upper case, odd lengths, letters outside hex and signs and spaces
+  // parseInt reads ('-1', ' 4', '+f'), the empty text
+  'hex-text-singles': n =>
+    many(n, () => [random() < 0.15 ? pick(['', '-1', ' 41', '+f', '0g', '1G', 'zz', '😀', 'é1', '41 42', 'abc']) : hexText(), 'plain']),
 }
 
 // the cases depend only on the shim's global, so two candidates for one shim meet the same cases
@@ -347,8 +392,37 @@ function sink(kind: Kind): string[] {
   }
 }
 
+// two byte buffers agree when the shim's own hex of each does (only a byte shim answers `bytes`, docked as `shim`)
 const same = (kind: Kind): string =>
-  kind === 'number' ? 'or(is-equal(got, want), and(is-unequal(got, got), is-unequal(want, want)))' : 'is-equal(got, want)'
+  kind === 'number'
+    ? 'or(is-equal(got, want), and(is-unequal(got, got), is-unequal(want, want)))'
+    : kind === 'bytes'
+      ? 'is-equal(shim/to-hex(as-any(got)), shim/to-hex(as-any(want)))'
+      : 'is-equal(got, want)'
+
+// an op with `buffers`: its cases again, each buffer argument made a Uint8Array from its hex by the shim's own
+// from-hex, once, before the check and the timers read them
+function buffersTask(op: Op): string {
+  const places = new Set(op.buffers ?? [])
+  const args = Array.from({ length: op.arity }, (_, k) => (places.has(k) ? `as-any(shim/from-hex(c/${k}))` : `as-any(c/${k})`))
+  return [
+    `task buffer-cases-${op.op}`,
+    '  take cases, like dynamic',
+    '  like list, like dynamic',
+    '',
+    '  save out, like list, like dynamic',
+    '    make list',
+    '  save i, 0',
+    '  walk test',
+    '    hook test, is-below(i, cases/length)',
+    '    hook hold',
+    '      save c, cases/{i}',
+    `      push(out, as-any(make list(${[...args, `as-any(c/${op.arity})`].join(', ')})))`,
+    '      save i, add(i, 1)',
+    '  back out',
+    '',
+  ].join('\n')
+}
 
 function timer(task: string, call: string, kind: Kind): string {
   return [
@@ -449,6 +523,8 @@ function program(spec: Spec, label: string, load: string): string {
         '',
       ].join('\n'),
     )
+    const specOp = spec.ops.find(each => each.op === op)!
+    if (specOp.buffers?.length) out.push(buffersTask(specOp))
     out.push(timer(`time-shim-${op}`, shimCall, kind))
     out.push(timer(`time-term-${op}`, termCall, kind))
     out.push(timer(`time-base-${op}`, 'c/0', 'dynamic'))
@@ -485,9 +561,9 @@ function program(spec: Spec, label: string, load: string): string {
     `  log(<shim ${label} rounds ${spec.rounds} trials ${TRIALS}>)`,
     `  save all, cases-json/parse(read-cases(read-variable(<${CASES_VARIABLE}>)))`,
   ]
-  spec.ops.forEach(({ op }, index) => {
+  spec.ops.forEach(({ op, buffers }, index) => {
     run.push(
-      `  save cases-${op}, all/${index}`,
+      buffers?.length ? `  save cases-${op}, buffer-cases-${op}(all/${index})` : `  save cases-${op}, all/${index}`,
       `  save kept-${op}, make list`,
       `  save verdict-${op}, check-${op}(cases-${op}, kept-${op})`,
       `  save shim-${op}, -1`,

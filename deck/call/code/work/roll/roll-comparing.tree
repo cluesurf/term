@@ -21,6 +21,29 @@ load @term/base/maybe
 load @term/base/text
   find ends-with
   find substring
+  find trim
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find make-folder-link
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/run-wait
+  find run-wait
+  find wait-result
+
+load @term/base/bytes
+  find to-text
 
 load @term/call/roll-delta
   find roll-entry
@@ -36,33 +59,12 @@ load @term/call/work/context/reaching
 # the deck finder: the build lane's port, where deck-of.ts was docked (term-cli-in-term-0069)
 load @term/call/work/build/deck-finding
   find make-deck-finder
+  find find-deck
 
-load @term/call/work/build/host-faces
-  find face-deck-finder
-
-dock load
-  load <node:fs>, name node-fs
-  load <node:path>, name node-path
-  load <node:child_process>, name node-child
-
-# ---- the host values Term has no word for ----
-
-# `deckOf(file)?.root ?? fallback`: the folder of the deck a manifest names
-bind roll-deck-root
-  take decks, like dynamic
-  take file, like text
-  take fallback, like text
-  like text
-  case node
-    text <($decks($file)?.root ?? $fallback)>
-
-# `deckOf(file)?.name ?? '@local'`
-bind roll-deck-name
-  take decks, like dynamic
-  take file, like text
-  like text
-  case node
-    text <($decks($file)?.name ?? "@local")>
+# ---- the roll's own values ----
+# A roll is what the kept roll merger (@term/make/code/compile/roll, docked by roll-making.tree) answers, or a roll a
+# run wrote, read back in its shape. Its entries are read here as that dock answers them, so the five binds below stay
+# until the merger is Term (ruling 1694 (b), with the kept compile docks: they go when 1415 makes the compiler native).
 
 bind roll-is-list
   take value, like dynamic
@@ -96,60 +98,59 @@ bind roll-has-error
   case node
     text <("error" in $answer)>
 
-# `git -C root ...args` with its output as text: the status, stdout and stderr
-bind roll-run-git
-  take child, like dynamic
-  take root, like text
+# ---- the deck and the child runs ----
+
+# the folder of the deck a manifest names, else `fallback`
+task roll-deck-root
+  take file, like text
+  take fallback, like text
+  like text
+  mark private
+
+  sift find-deck(make-deck-finder(), file)
+    case some
+      link place
+      back place/root
+    case none
+      back fallback
+
+# the name of the deck a manifest names, else `@local`
+task roll-deck-name
+  take file, like text
+  like text
+  mark private
+
+  sift find-deck(make-deck-finder(), file)
+    case some
+      link place
+      back place/name
+    case none
+      back <@local>
+
+# a child run to its end, nothing on its standard input
+task roll-run
+  take command, like text
   take args, like list, like text
-  like dynamic
-  case node
-    text <$child.spawnSync("git", ["-C", $root, ...$args], \{ encoding: "utf8", maxBuffer: 64 * 1024 * 1024 \})>
+  like wait-result
+  mark private
 
-# `git -C top archive --format=tar <commit> [prefix]`, its output as bytes
-bind roll-run-archive
-  take child, like dynamic
-  take top, like text
-  take commit, like text
-  take prefix, like text
-  like dynamic
-  case node
-    text <$child.spawnSync("git", ["-C", $top, "archive", "--format=tar", $commit, ...($prefix ? [$prefix] : [])], \{ maxBuffer: 1024 * 1024 * 1024 \})>
+  back run-wait(command, args, <>)
 
-# `tar -x -C at`, the archive on its stdin
-bind roll-run-tar
-  take child, like dynamic
-  take at, like text
-  take archive, like dynamic
-  like dynamic
-  case node
-    text <$child.spawnSync("tar", ["-x", "-C", $at], \{ input: $archive \})>
-
-bind roll-status-zero
-  take run, like dynamic
-  like boolean
-  case node
-    text <($run.status === 0)>
-
-# `(run.stdout ?? '').trim()`
-bind roll-out-text
-  take run, like dynamic
+# what a run wrote to standard output, as text, trimmed
+task roll-out-text
+  take run, like wait-result
   like text
-  case node
-    text <($run.stdout ?? "").trim()>
+  mark private
 
-# `String(run.stderr ?? '').trim()`, also for a run that answered bytes
-bind roll-error-text
-  take run, like dynamic
+  back trim(to-text(run/output))
+
+# what a run wrote to standard error, as text, trimmed
+task roll-error-text
+  take run, like wait-result
   like text
-  case node
-    text <String($run.stderr ?? "").trim()>
+  mark private
 
-bind roll-make-folder
-  take fs, like dynamic
-  take folder, like text
-  like void
-  case node
-    text <$fs.mkdirSync($folder, \{ recursive: true \})>
+  back trim(to-text(run/error))
 
 # a run of git: whether it passed, and what it wrote, trimmed
 form git-answer
@@ -169,7 +170,7 @@ task own-host
   take root, like text
   like text
 
-  back roll-deck-name(face-deck-finder(make-deck-finder()), node-path/join(root, <deck.tree>))
+  back roll-deck-name(path-join(root, <deck.tree>))
 
 # every task of the project's own deck with the native modules it can reach, as `reach`, sorted. A dependency's task
 # is left as it is: what a deck the project loads can do is that deck's roll, and its tasks are reached through the
@@ -179,7 +180,7 @@ task add-reach
   take root, like text
   like void
 
-  save base, roll-deck-root(face-deck-finder(make-deck-finder()), node-path/join(root, <deck.tree>), root)
+  save base, roll-deck-root(path-join(root, <deck.tree>), root)
   save host, own-host(root)
   save graph, make-reach-graph(root)
   # the host roll's task entries (seam decision 004)
@@ -204,10 +205,16 @@ task run-git
   like git-answer
   mark private
 
-  save run, roll-run-git(node-child, root, args)
+  save asked, make list
+  asked/push(<-C>)
+  asked/push(root)
+  walk args
+    take arg
+    asked/push(arg)
+  save run, roll-run(<git>, asked)
   back
     make git-answer
-      bind ok, roll-status-zero(run)
+      bind ok, is-equal(run/code, 0)
       bind out, roll-out-text(run)
       bind error, roll-error-text(run)
 
@@ -230,10 +237,10 @@ task roll-before
       like dynamic
   like roll-earlier
 
-  save file, node-path/resolve(root, before)
-  fork test, and(node-fs/exists-sync(file), ends-with(before, <.json>))
+  save file, resolve-path(root, before)
+  fork test, and(path-exists(file), ends-with(before, <.json>))
     hold
-      save parsed, roll-parse-json(node-fs/read-file-sync(file, <utf8>))
+      save parsed, roll-parse-json(read-whole(file))
       fork test, roll-has-error(parsed)
         hold
           back refuse-before(<{before} is not a roll: {parsed/error}>)
@@ -262,26 +269,49 @@ task roll-before
   save prefix-run, run-git(root, prefix-args)
   save prefix, prefix-run/out
   # under the commit, so a second diff against it reads what the first wrote, and a ref that moved reads its new commit
-  save at, node-path/join(root, <tmp>, <roll-at-{substring(commit/out, 0, 12)}>)
-  save rolled, node-path/join(at, prefix)
+  save at, path-join(path-join(root, <tmp>), <roll-at-{substring(commit/out, 0, 12)}>)
+  save rolled, path-join(at, prefix)
 
-  fork test, not(node-fs/exists-sync(rolled))
+  fork test, not(path-exists(rolled))
     hold
-      roll-make-folder(node-fs, at)
-      save archive, roll-run-archive(node-child, top, commit/out, prefix)
-      fork test, not(roll-status-zero(archive))
+      make-folder(at)
+      # the archive goes to a file beside the folder and is unpacked from there, since a child's standard input takes
+      # text and a tar is bytes; the file is removed once unpacked, or once git refused it
+      save packed, <{at}.tar>
+      save archive-args, make list
+      archive-args/push(<-C>)
+      archive-args/push(top)
+      archive-args/push(<archive>)
+      archive-args/push(<--format=tar>)
+      archive-args/push(<--output={packed}>)
+      archive-args/push(commit/out)
+      fork test, is-unequal(prefix, <>)
         hold
+          archive-args/push(prefix)
+      save archive, roll-run(<git>, archive-args)
+      fork test, is-unequal(archive/code, 0)
+        hold
+          fork test, path-exists(packed)
+            hold
+              remove-all(packed)
           back refuse-before(<git archive could not read {before}: {roll-error-text(archive)}>)
-      save tar, roll-run-tar(node-child, at, archive/stdout)
-      fork test, not(roll-status-zero(tar))
+      save tar-args, make list
+      tar-args/push(<-x>)
+      tar-args/push(<-f>)
+      tar-args/push(packed)
+      tar-args/push(<-C>)
+      tar-args/push(at)
+      save tar, roll-run(<tar>, tar-args)
+      remove-all(packed)
+      fork test, is-unequal(tar/code, 0)
         hold
           back refuse-before(<the tree of {before} could not be unpacked: {roll-error-text(tar)}>)
 
   # the dependencies the project has now: `link/` is not in a commit, and a roll of the old tree needs them to resolve
-  save link, node-path/join(root, <link>)
-  fork test, and(node-fs/exists-sync(link), not(node-fs/exists-sync(node-path/join(rolled, <link>))))
+  save link, path-join(root, <link>)
+  fork test, and(path-exists(link), not(path-exists(path-join(rolled, <link>))))
     hold
-      node-fs/symlink-sync(link, node-path/join(rolled, <link>))
+      make-folder-link(link, path-join(rolled, <link>))
 
   save old, roll-at(rolled)
   add-reach(old, rolled)

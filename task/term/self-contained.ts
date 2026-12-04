@@ -16,7 +16,8 @@
 //                (ABSOLUTE), whose prefix is not on task/term/self-contained.allow
 //   home         a path that starts at the home folder (HOME) not on the allow list, and always one into the owner's
 //                own home layout (HOME_LAYOUT)
-//   climb        a relative path that resolves outside the root (from the file's own folder)
+//   climb        a relative path that resolves outside the root (from the file's own folder), not on the allow list
+//                (a `../` run. The quoted '..' arguments of a path.join name no path, so the list never covers them)
 //   symlink      a symlink whose target is absolute or resolves outside the root
 // PARENT NAMES (PARENT_NAME: the parent repository's notes, sites and data folders, its own path to this repository,
 // and its task folder named from a file outside `task/`, which in the tree counts only while the root has no
@@ -218,8 +219,10 @@ export function scanFile(input: { root: string; file: string; relative: string; 
 
     if (line.includes('..')) {
       let at = -1
+      // a climb on the allow list (a test's made-up name that climbs, which it shows is refused) is no leak, by the
+      // same match as the absolute, home and volume checks: the whole token, or the token going on at a separator
       for (const m of line.matchAll(CLIMB_SLASH)) {
-        if (outside(root, path.resolve(dir, m[1]))) {
+        if (outside(root, path.resolve(dir, m[1])) && !allowed(m[1], allow)) {
           at = m.index ?? 0
           break
         }

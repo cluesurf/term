@@ -1,0 +1,290 @@
+# A binding named like the original name of an aliased find hides the alias in its scope.
+#
+# `find now, name epoch-now` makes every read of `epoch-now` a read of the imported `now` (compile/minting-reads.tree
+# `apply-aliases`), so a binding of `now` in a scope that reads `epoch-now` takes those reads. A local whose scope reads
+# the alias after it takes a fresh name first (`free-alias-targets`), but some bindings are never renamed:
+#   - a task's parameter, whose name is a named argument callers write (T-1390: entry-layout.tree's `budget-due` took
+#     `now` beside `find now, name epoch-now`, and the checker said `epoch-now()` was a number, not callable, under every
+#     one of 82 importers with no line of its own)
+#   - a local saved AFTER the alias is read in its block (T-1513: lockfile-reading.tree read `read-text(file)` and then
+#     saved a local `read`, so TypeScript read the local in its dead zone, the task lost its await, and every lock file
+#     answered none with a clean build)
+#   - a case arm's `link` and a handler's caught name, over an arm or handler that reads the alias
+# Each is refused at the binding, naming it and the alias, before the types, so the build stops at the line that
+# causes it, the same on every backend (term-self-host-001-1539). Only a read or a call of the alias counts: a `like`
+# or a `make` of an aliased form names a type, which no value binding hides.
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ../parser/diagnostic
+  find diagnostic
+  find diagnose
+  find diagnostic-input
+  find span
+
+load ../compile/node
+  find expression
+  find statement
+  find match-case
+  find function-param
+
+load ../compile/node-walk
+  find expressions-in
+
+# the refusals found so far, and the task being walked: the targets of the aliases it reads, its name and its file
+form shadows-found
+  mark shared
+  link out, like list, like diagnostic
+  link targets, like list, like text
+  link file, like text
+  link task-name, like text
+
+task file-of
+  take at, like span
+  take fallback, like text
+  like text
+  mark private
+
+  sift at/file
+    case some
+      link written
+      fork test, is-equal(written, <>)
+        hold
+          back fallback
+      back written
+    case none
+      back fallback
+
+# the alias a read of the imported `target` is written with in these statements, or <> when none reads it
+task alias-read
+  take statements, like list, like statement
+  take target, like text
+  like text
+  mark private
+
+  walk expressions-in(statements)
+    take one
+    sift one
+      case variable
+        fork test, and(is-equal(name, target), and(is-unequal(alias, <>), is-unequal(alias, name)))
+          hold
+            back alias
+      miss
+        turn next
+  back <>
+
+# whether `bound` is the target of an alias the task reads at all: the cheap test before any scope is walked
+task is-target
+  take found, like shadows-found
+  take bound, like text
+  like boolean
+  mark private
+
+  walk found/targets
+    take one
+    fork test, is-equal(one, bound)
+      hold
+        back true
+  back false
+
+# a binding of `bound` at `at` whose scope `scope` reads an alias of it: refused
+task note-shadow
+  take found, like shadows-found
+  take bound, like text
+  take binding-kind, like text
+  take at, like span
+  take scope, like list, like statement
+  like void
+  mark private
+
+  fork test, not(is-target(found, bound))
+    hold
+      back
+  save written, alias-read(scope, bound)
+  fork test, is-equal(written, <>)
+    hold
+      back
+  save input
+    make diagnostic-input
+      bind file, file-of(at, found/file)
+      bind span, at
+      bind message, make(some, <the {binding-kind} "{bound}" in "{found/task-name}" hides "{written}", the alias of the imported "{bound}", so each "{written}" in its scope reads this {binding-kind}>)
+      bind hint, make(some, <rename the {binding-kind}, so "{written}" reaches the imported "{bound}">)
+  save kind, make alias-shadow
+  push(found/out, diagnose(kind, input))
+
+# a parameter's own span, else its task's
+task param-span
+  take given, like maybe, like span
+  take fallback, like span
+  like span
+  mark private
+
+  sift given
+    case some
+      link at
+      back at
+    case none
+      back fallback
+
+# each statement of a block, and the blocks under it: a `save` is refused when its block reads the alias anywhere (a
+# read after it would have renamed it, so such a read comes before it, or is its own value)
+task walk-block
+  take found, like shadows-found
+  take block, like list, like statement
+  like void
+  mark private
+
+  walk block
+    take one
+    sift one
+      case let
+        note-shadow(found, name, <local>, span, block)
+      case if
+        walk branches
+          take branch
+          walk-block(found, branch/body)
+        walk-maybe-block(found, otherwise)
+      case while
+        walk-block(found, body)
+      case for-each
+        walk-block(found, body)
+      case match
+        walk cases
+          take arm
+          walk-arm(found, arm, span)
+        walk-maybe-block(found, otherwise)
+      case guard
+        walk-block(found, body)
+        sift catch
+          case some
+            link clause
+            note-shadow(found, clause/name, <caught name>, clause/span, clause/body)
+            walk-block(found, clause/body)
+          case none
+            turn next
+      miss
+        turn next
+
+task walk-maybe-block
+  take found, like shadows-found
+  take block, like maybe, like list, like statement
+  like void
+  mark private
+
+  sift block
+    case some
+      link others
+      walk-block(found, others)
+    case none
+      back
+
+# a case arm: each name it links over the arm's body, then the body
+task walk-arm
+  take found, like shadows-found
+  take arm, like match-case
+  take at, like span
+  like void
+  mark private
+
+  walk arm/binds
+    take bound
+    note-shadow(found, bound, <case link>, at, arm/body)
+  walk-block(found, arm/body)
+
+# a task (always top level: a body cannot define one): each parameter over the whole body, then the body's blocks
+task walk-task
+  take found, like shadows-found
+  take params, like list, like function-param
+  take body, like list, like statement
+  take at, like span
+  like void
+  mark private
+
+  walk params
+    take param
+    note-shadow(found, param/name, <parameter>, param-span(param/span, at), body)
+  walk-block(found, body)
+
+# a closure's own block: its parameters a read of the alias renames (free-alias-targets), its locals as any block's
+task walk-closures
+  take found, like shadows-found
+  take statements, like list, like statement
+  like void
+  mark private
+
+  walk expressions-in(statements)
+    take one
+    sift one
+      case closure
+        walk-block(found, body)
+      miss
+        turn next
+
+# the targets of the aliases read anywhere in these statements, each once
+task targets-read
+  take statements, like list, like statement
+  like list, like text
+  mark private
+
+  save out, make list
+  walk expressions-in(statements)
+    take one
+    sift one
+      case variable
+        fork test, and(is-unequal(alias, <>), is-unequal(alias, name))
+          hold
+            fork test, not(has-text(out, name))
+              hold
+                push(out, name)
+      miss
+        turn next
+  back out
+
+task has-text
+  take values, like list, like text
+  take value, like text
+  like boolean
+  mark private
+
+  walk values
+    take one
+    fork test, is-equal(one, value)
+      hold
+        back true
+  back false
+
+# every binding of an aliased find's original name whose scope reads the alias, in every task of the program
+task check-alias-shadows
+  take program, like list, like statement
+  take file, like text
+  like list, like diagnostic
+
+  save found
+    make shadows-found
+      bind out, make list
+      bind targets, make list
+      bind file, file
+      bind task-name, <>
+  walk program
+    take one
+    sift one
+      case function
+        fork test, or(stub, is-equal(body/length, 0))
+          hold
+            turn next
+        save found/targets, targets-read(body)
+        fork test, is-equal(found/targets/length, 0)
+          hold
+            turn next
+        save found/file, file-of(span, file)
+        save found/task-name, name
+        walk-task(found, params, body, span)
+        walk-closures(found, body)
+      miss
+        turn next
+  back found/out
