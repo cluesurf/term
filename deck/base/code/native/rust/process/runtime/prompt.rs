@@ -2,29 +2,43 @@
 // than rebuilt per call, because it keeps whatever it read past the newline: build a new one each time and the second
 // line is the one the first read already swallowed.
 //
-// A wait for a line holds no pool worker (item 1153), as on node, whose readline over a terminal or a pipe is not on
-// libuv's pool. Standard input is asked with poll(2) whether a read would wait, and only read once it would not, so
-// its descriptor is never set non-blocking: that flag lives on the open file the shell shares with the program, and
-// would be left on the shell's terminal. A read that would wait answers pending and notes a wake time in the loop's
-// `__TERM_WAKE`, as a timer does, so `__term_block_on` sleeps until then and asks again: soon at first, backing off to
-// 8 ms while nothing is typed. tokio's asynchronous stdin ran its read on tokio's blocking pool, which a program built
-// as `term make --build` builds does not have (Term's loop has no tokio runtime), so the first line read panicked.
-// Without poll(2) (windows), and where poll(2) cannot report the end (a FIFO or pipe, a device that is not a
-// terminal: `handed_back`), the blocking read is HANDED BACK
-// (note/project/term/decision/001-native-work-hands-back-to-the-loop.md).
+// A wait for a line holds no pool worker (items 1153, 2141), as on node, whose readline over a terminal or a pipe is
+// not on libuv's pool. Standard input is asked with poll(2), timeout 0, whether a read would wait, and only read once
+// it would not, so its descriptor is never set non-blocking: that flag lives on the open file the shell shares with the
+// program, and would be left on the shell's terminal. A read that would wait answers pending and notes the descriptor
+// with the loop (`__term_wait_ready`), whose wait is kqueue on darwin and epoll on linux, so a quiet standard input
+// costs no wakeups and is read as soon as it is ready. tokio's asynchronous stdin ran its read on tokio's blocking pool,
+// which a program built as `term make --build` builds does not have (Term's loop has no tokio runtime), so the first
+// line read panicked. How each kind of standard input is read is `Way` (item 2141, trap T-2141).
 //
 // Reached only through the public process/line API.
 mod prompt {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    // what was read past the last line answered, whether standard input has ended, and whether its reads are handed
-    // back rather than asked of poll(2)
+    // how standard input is read (item 2141, trap T-2141):
+    //   Ready   a terminal, an anonymous pipe or a socket: asked of poll(2) with no wait, and when a read would wait,
+    //           noted with the loop, which waits in kqueue (darwin) or epoll (linux) and sees data and the end alike
+    //   Direct  a regular file or a device that is not a terminal (/dev/null): read at once, never noted, since such a
+    //           read never waits for long, and the loop's wait cannot hold it (kqueue refuses /dev/null and never fires
+    //           at a file's end, epoll refuses both)
+    //   Handed  a named FIFO on darwin alone: no readiness API there reports its end (poll, select and kqueue all miss
+    //           it, T-1163, T-2141), so each read is HANDED BACK to the pool as one blocking read
+    //           (note/project/term/decision/001-native-work-hands-back-to-the-loop.md), which sees the end
+    #[allow(dead_code)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Way {
+        Ready,
+        Direct,
+        Handed,
+    }
+
+    // what was read past the last line answered, whether standard input has ended, and how it is read
     #[allow(dead_code)]
     pub struct Input {
         bytes: Vec<u8>,
         ended: bool,
-        handed: bool,
+        way: Way,
     }
 
     pub type Tool = Rc<RefCell<Input>>;
@@ -33,29 +47,36 @@ mod prompt {
         Rc::new(RefCell::new(Input {
             bytes: Vec::new(),
             ended: false,
-            handed: handed_back(),
+            way: way_of_input(),
         }))
     }
 
-    // standard input whose end poll(2) cannot report: a FIFO (on macOS poll answers 0 for ever once its writer has
-    // closed, trap T-1163, and fstat calls a pipe a FIFO too) or a character device that is not a terminal (poll
-    // answers POLLNVAL for /dev/null and other devices). Its reads are HANDED BACK to the pool as one blocking read
-    // each (note/project/term/decision/001-native-work-hands-back-to-the-loop.md), which sees the end. One worker held
-    // for standard input is accepted (lead, 2026-11-10: stdin is one stream, unlike sockets) until the loop's own
-    // readiness wait (item 1160) replaces it. A terminal and a regular file are asked of poll(2) as before
+    // the kind of standard input, by fstat. A named FIFO and an anonymous pipe both fstat as S_IFIFO: a named one has a
+    // link in its filesystem (nlink 1 or more), a pipe none (nlink 0). No standard input at all (fstat refused) is read
+    // at once, and the read's error ends it
     #[cfg(unix)]
-    fn handed_back() -> bool {
+    fn way_of_input() -> Way {
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(0, &mut stat) } != 0 {
-            return false;
+            return Way::Direct;
         }
         let kind = stat.st_mode & libc::S_IFMT;
-        kind == libc::S_IFIFO || (kind == libc::S_IFCHR && unsafe { libc::isatty(0) } == 0)
+        if kind == libc::S_IFIFO {
+            if cfg!(target_vendor = "apple") && stat.st_nlink >= 1 {
+                return Way::Handed;
+            }
+            return Way::Ready;
+        }
+        if kind == libc::S_IFSOCK || (kind == libc::S_IFCHR && unsafe { libc::isatty(0) } != 0) {
+            return Way::Ready;
+        }
+        Way::Direct
     }
 
+    // no poll(2) (windows): every read is handed back
     #[cfg(not(unix))]
-    fn handed_back() -> bool {
-        true
+    fn way_of_input() -> Way {
+        Way::Handed
     }
 
     pub async fn line_ask(tool: Tool, prompt: String) -> String {
@@ -76,15 +97,12 @@ mod prompt {
         }
     }
 
-    // the longest a quiet standard input waits between two asks, in microseconds
-    #[cfg(unix)]
-    const QUIET_MOST: u64 = 8000;
-
-    // one read of standard input, retried each time the loop polls it until it no longer would wait
+    // one read of standard input. `ask`: asked of poll(2) first, and while a read would wait, standard input is noted
+    // with the loop and the read is pending. Without `ask` (Direct) it reads at once
     #[cfg(unix)]
     struct Arrival<'a> {
         chunk: &'a mut [u8],
-        tries: u32,
+        ask: bool,
     }
 
     #[cfg(unix)]
@@ -96,35 +114,29 @@ mod prompt {
         ) -> std::task::Poll<std::io::Result<usize>> {
             let this = self.get_mut();
             loop {
-                let mut asked = libc::pollfd {
-                    fd: 0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // any answer at all (data, the end, a hang-up, a closed descriptor) means a read does not wait
-                let ready = unsafe { libc::poll(&mut asked, 1, 0) };
-                if ready == 0 {
-                    // the first ask again on the next round, then 50 us doubling up to QUIET_MOST
-                    let quiet = if this.tries == 0 {
-                        0
-                    } else {
-                        (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
+                if this.ask {
+                    let mut asked = libc::pollfd {
+                        fd: 0,
+                        events: libc::POLLIN,
+                        revents: 0,
                     };
-                    this.tries = this.tries.saturating_add(1);
-                    let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                    crate::__TERM_WAKE.with(|wake| {
-                        wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
-                    });
-                    cx.waker().wake_by_ref();
-                    return std::task::Poll::Pending;
-                }
-                if ready < 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
+                    // any answer at all (data, the end, a hang-up, a closed descriptor) means a read does not wait
+                    let ready = unsafe { libc::poll(&mut asked, 1, 0) };
+                    if ready == 0 {
+                        // the loop waits on standard input beside every other descriptor, a hand-back and the next
+                        // timer, and this read asks again on the round after it wakes
+                        crate::__term_wait_ready(0, false);
+                        cx.waker().wake_by_ref();
+                        return std::task::Poll::Pending;
                     }
-                    crate::__term_progressed();
-                    return std::task::Poll::Ready(Err(error));
+                    if ready < 0 {
+                        let error = std::io::Error::last_os_error();
+                        if error.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        crate::__term_progressed();
+                        return std::task::Poll::Ready(Err(error));
+                    }
                 }
                 let count = unsafe {
                     libc::read(0, this.chunk.as_mut_ptr() as *mut libc::c_void, this.chunk.len())
@@ -150,7 +162,7 @@ mod prompt {
     pub async fn line_read(tool: Tool) -> String {
         let mut chunk = vec![0u8; 8192];
         loop {
-            let handed = {
+            let way = {
                 let mut input = tool.borrow_mut();
                 if let Some(at) = input.bytes.iter().position(|byte| *byte == b'\n') {
                     let line: Vec<u8> = input.bytes.drain(..=at).collect();
@@ -159,9 +171,9 @@ mod prompt {
                 if input.ended {
                     return text_of(std::mem::take(&mut input.bytes));
                 }
-                input.handed
+                input.way
             };
-            let arrived: std::io::Result<Vec<u8>> = if handed {
+            let arrived: std::io::Result<Vec<u8>> = if way == Way::Handed {
                 crate::__term_hand_back(|| {
                     let mut chunk = vec![0u8; 8192];
                     loop {
@@ -182,7 +194,7 @@ mod prompt {
             } else {
                 Arrival {
                     chunk: &mut chunk,
-                    tries: 0,
+                    ask: way == Way::Ready,
                 }
                 .await
                 .map(|count| chunk[..count].to_vec())

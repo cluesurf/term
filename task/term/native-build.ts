@@ -81,6 +81,37 @@ export function armsOf(rust: string): { native: string[]; forwarded: string[] } 
   return { native, forwarded }
 }
 
+// the machines a built binary runs on, as node names them (process.arch), read from its header: a Mach-O (thin or
+// universal) or an ELF. Undefined for any other format, which nothing here judges. host/native/term is not tracked,
+// so a copy of a checkout carries whatever the last build made: one built while cargo's default toolchain was
+// x86_64 cannot spawn on an arm64 Mac without Rosetta (EBADARCH, item term-self-host-001-2106)
+export function binaryArches(path: string): string[] | undefined {
+  let head: Buffer
+  try {
+    head = readFileSync(path).subarray(0, 4096)
+  } catch {
+    return undefined
+  }
+  if (head.length < 20) return undefined
+  const machCpu: Record<number, string> = { 0x01000007: 'x64', 0x0100000c: 'arm64', 7: 'ia32', 12: 'arm' }
+  // Mach-O, this machine's byte order (every Mac is little-endian): 0xfeedfacf or 0xfeedface
+  const magic = head.readUInt32LE(0)
+  if (magic === 0xfeedfacf || magic === 0xfeedface) return [machCpu[head.readInt32LE(4)] ?? `cpu ${head.readInt32LE(4)}`]
+  // a universal Mach-O, its header big-endian: one fat_arch of 20 bytes per slice from byte 8
+  if (head.readUInt32BE(0) === 0xcafebabe) {
+    const count = head.readUInt32BE(4)
+    if (count === 0 || count > 16 || 8 + count * 20 > head.length) return undefined
+    return Array.from({ length: count }, (_, i) => machCpu[head.readInt32BE(8 + i * 20)] ?? `cpu ${head.readInt32BE(8 + i * 20)}`)
+  }
+  // ELF: e_machine at byte 18, in the byte order EI_DATA names
+  if (head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46) {
+    const machine = head[5] === 2 ? head.readUInt16BE(18) : head.readUInt16LE(18)
+    const elfCpu: Record<number, string> = { 0x3e: 'x64', 0xb7: 'arm64', 0x03: 'ia32', 0x28: 'arm', 0xf3: 'riscv64' }
+    return [elfCpu[machine] ?? `machine ${machine}`]
+  }
+  return undefined
+}
+
 function main(): void {
   if (!existsSync(LINE)) fail(`there is no node build at ${LINE}: run pnpm run make:line first`)
   mkdirSync(WORK, { recursive: true })
@@ -99,6 +130,12 @@ function main(): void {
     .map(name => join(BUILD, name, 'target', 'release', name.slice(0, -'-cargo'.length)))
     .filter(path => existsSync(path) && statSync(path).isFile())
   if (binaries.length !== 1) fail(`expected one release binary under ${BUILD}, found ${binaries.length}`)
+  // cargo builds for its default toolchain's host, which need not be this machine's (an x86_64 rustup default on an
+  // arm64 Mac): the binary must run here natively, never through a translator (item term-self-host-001-2106)
+  const arches = binaryArches(binaries[0]!)
+  if (arches !== undefined && !arches.includes(process.arch)) {
+    fail(`cargo built ${binaries[0]} for ${arches.join(', ')}, and this machine is ${process.arch}: make the ${process.arch} toolchain cargo's default (rustup default stable) and run pnpm make:native again`)
+  }
   const sources = files.filter(path => path.endsWith('.rs')).filter(path => /CONSOLE_FORWARDED\b/.test(readFileSync(path, 'utf8')))
   if (sources.length === 0) fail(`no emitted Rust under ${BUILD} holds console-forwarded: the console was not lowered`)
   const rust = readFileSync(sources[0]!, 'utf8')

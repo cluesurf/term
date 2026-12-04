@@ -8,80 +8,93 @@
 # The shaped data is DATA, on stdout through printData, byte for byte, so `term mold x.tree --json | jq` reads it
 # clean. The run around it, and every diagnostic as a Problem item with its frame, is the human view on stderr.
 #
-# Ported from call/code/mold.ts (term-cli-in-term-0056). The data reader (compile/host), the tree/code codec
-# (compile/host-code) and the output library are docked until their own ports land.
+# Ported from call/code/mold.ts (term-cli-in-term-0056). The data reader (compile/host) and the tree/code codec
+# (compile/host-code) are docked until their own ports land. The input is found and read through @term/base (path
+# resolve-path, file/blocking read-bytes and read-input, bytes to-text), a Zstandard frame is packed and opened by
+# @term/base/zstd, handed to the codec as Term tasks, and the run prints through printer.tree's typed tasks. The binds
+# left feed or read the two docks.
 
 load @term/make/parser/diagnostic
   find diagnostic
 
 load @term/call/work/output/printer
   find print-data
+  find show-path
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+  find no-tallies
+  find no-item-fields
 
 load @term/call/work/output/printer-input
   find problem-entry
-  find close-run
-  find open-run
   find print-bytes
-  find report
   find report-problems
+
+load @term/base/path
+  find resolve-path
+
+load @term/base/file/blocking
+  find read-bytes, name read-file-bytes
+  find read-input, name read-all-input
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find to-hex, name bytes-to-hex
+  find length, name byte-count
+  find slice, name byte-slice
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/truth
+  find is-truthy
+
+load @term/base/terminal
+  find is-terminal
+
+load @term/base/zstd
+  find zstd
+  find unzstd-within
 
 dock load
   load <@term/make/code/compile/host-code>, name mold-code
   load <@term/make/code/compile/host>, name mold-data
-  load <node:fs>, name mold-fs
-  load <node:path>, name mold-path
-  load <node:zlib>, name mold-zlib
-  load <global:process>, name mold-process
 
-# ---- the host values Term has no word for ----
+# ---- the host values Term has no word for: each feeds or reads a kept dock (ruling 1694 (b)) ----
 
+# the anchors handed to writeCompact and writeLong when there are none, and the data before it is read
 bind mold-nothing
   like dynamic
   case node
     text <undefined>
 
-bind mold-truthy
-  take value, like dynamic
-  like boolean
-  case node
-    text <Boolean($value)>
-
-bind mold-or
-  take value, like dynamic
-  take fallback, like dynamic
-  like dynamic
-  case node
-    text <($value ?? $fallback)>
-
-# `--code` refuses a terminal: binary there draws garbage
-bind mold-stdout-terminal
-  take process, like dynamic
-  like boolean
-  case node
-    text <Boolean($process.stdout.isTTY)>
-
-bind mold-utf8
-  take raw, like dynamic
-  like text
-  case node
-    text <$raw.toString("utf8")>
-
-# the input starts with tree/code's header
+# the input starts with tree/code's header (the codec's MAGIC)
 bind mold-is-code
   take code, like dynamic
-  take raw, like dynamic
+  take raw, like bytes
   like boolean
   case node
     text <<$code.MAGIC.every((byte, at) => $raw[at] === byte)>>
 
-# tree/code decoded, every frame one value, its Zstandard frames opened with Node's zlib
+# tree/code decoded, every frame one value, its Zstandard frames opened by `unpack` (the frame's bytes and the size it
+# says it holds)
 bind mold-decode
   take code, like dynamic
-  take zlib, like dynamic
-  take raw, like dynamic
+  take raw, like bytes
+  take unpack
+    like task
+      take packed, like bytes
+      take size, like number
+      like bytes
   like dynamic
   case node
-    text <<$code.decodeTree(new Uint8Array($raw), { decompress: (packed, size) => new Uint8Array($zlib.zstdDecompressSync(packed, { maxOutputLength: size })) })>>
+    text <<$code.decodeTree(new Uint8Array($raw), { decompress: $unpack })>>
 
 # one frame is the value; a stream of several is a list of them
 bind mold-decoded-data
@@ -90,14 +103,18 @@ bind mold-decoded-data
   case node
     text <<($values.length === 1 ? $values[0] : { kind: "list", list: $values })>>
 
+# the data as tree/code, each frame packed by `pack` where that is smaller, or the canonical plain frames
 bind mold-encode
   take code, like dynamic
-  take zlib, like dynamic
   take data, like dynamic
-  take canonical, like dynamic
+  take canonical, like boolean
+  take pack
+    like task
+      take plain, like bytes
+      like bytes
   like dynamic
   case node
-    text <<$code.encodeTree($data, $canonical ? {} : { compress: plain => new Uint8Array($zlib.zstdCompressSync(plain)) })>>
+    text <<$code.encodeTree($data, $canonical ? {} : { compress: $pack })>>
 
 # compile/host.ts `fromJson` and `toJson`, called by their exact names: a dock member spelled to-json is emitted toJSON
 bind mold-from-json
@@ -115,34 +132,84 @@ bind mold-to-json
   case node
     text <$module.toJson($data, $keep)>
 
+# what a dock's throw says: fromJson and encodeTree throw host errors
 bind mold-thrown-message
   take problem, like dynamic
   like text
   case node
     text <($problem instanceof Error ? $problem.message : String($problem))>
 
-# ---- what is said ----
+# ---- the input ----
 
-form mold-open
-  link verb, like text
-  link root, like dynamic
-  link facts, like list, like text
+# the path the line named, or `fallback` when it named none (`named ?? fallback`: an empty path stays empty)
+task named-or
+  take named, like dynamic
+  take fallback, like text
+  like text
+  mark private
 
-form mold-problem
-  link glyph, like text
-  link kind, like text
-  link verb, like text
-  link subject, like text
+  fork test, is-truthy(named)
+    hold
+      back named
+  fork test, is-equal(named, <>)
+    hold
+      back <>
+  back fallback
 
-form mold-problem-said
-  link glyph, like text
-  link kind, like text
-  link verb, like text
-  link subject, like text
-  link message, like list, like text
+# the bytes as UTF-8 text, a byte order mark kept as U+FEFF, as node's Buffer decodes them
+task utf8-of
+  take raw, like bytes
+  like text
+  mark private
 
-form mold-close
-  link verdict, like text
+  save said, bytes-to-text(raw)
+  fork test, and(not(is-below(byte-count(raw), 3)), is-equal(bytes-to-hex(byte-slice(raw, 0, 3)), <efbbbf>))
+    hold
+      save order-mark, rune-to-text(65279)
+      fork test, not(said/starts-with(order-mark))
+        hold
+          back <{order-mark}{said}>
+  back said
+
+# ---- what is said: each item and the close through printer.tree's typed tasks (ruling 1748) ----
+
+# a problem item: its verb and subject, and the lines under it
+task mold-problem
+  take verb, like text
+  take subject, like text
+  take message, like list, like text
+  like void
+  mark private
+
+  report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, verb), bind(subject, subject), bind(message, message), bind(fields, no-item-fields()))))
+
+# the closing item, its verdict the closing's subject
+task mold-close
+  take verdict, like text
+  like void
+  mark private
+
+  close-typed-run(make(run-closing, bind(verdict, verdict), bind(counts, no-tallies()), bind(facts, no-lines()), bind(message, no-lines())))
+
+task no-lines
+  like list, like text
+  mark private
+
+  save out, like list, like text
+    make list
+  back out
+
+task mold-one
+  take value, like text
+  like list, like text
+  mark private
+
+  save out, like list, like text
+    make list
+  out/push(value)
+  back out
+
+# ---- the command ----
 
 form mold-source
   link file, like text
@@ -163,15 +230,6 @@ form mold-ask
   link code, like boolean
   link canonical, like boolean
 
-task mold-one
-  take value, like text
-  like list, like text
-  mark private
-
-  save out, make list
-  out/push(value)
-  back out
-
 # the run ends on the data's own defects, each with its frame. The docked data reader answers the compiler's
 # diagnostics as host values, each typed here where it arrives (the host boundary's one seam)
 task refuse-data
@@ -186,7 +244,7 @@ task refuse-data
     take diagnostic, like diagnostic
     problems/push(make(problem-entry, bind(diagnostic, diagnostic), bind(text, text)))
   report-problems(problems, root)
-  close-run(make(mold-close, bind(verdict, <The data does not read>)))
+  mold-close(<The data does not read>)
 
 task call-mold
   take input, like mold-ask
@@ -194,74 +252,76 @@ task call-mold
 
   save root, input/root
   save named, input/file
+  save has-file, is-truthy(named)
   save file, <\<stdin\>>
-  fork test, mold-truthy(named)
+  fork test, has-file
     hold
-      save file, mold-path/resolve(root, named)
+      save file, resolve-path(root, named)
   save shape, <long>
-  fork test, mold-truthy(input/check)
+  fork test, input/check
     hold
       save shape, <--check>
     miss
-      fork test, mold-truthy(input/json)
+      fork test, input/json
         hold
           save shape, <--json>
         miss
-          fork test, mold-truthy(input/pack)
+          fork test, input/pack
             hold
               save shape, <--pack>
             miss
-              fork test, mold-truthy(input/code)
+              fork test, input/code
                 hold
                   save shape, <--code>
-  save facts, make list
-  facts/push(mold-or(named, <stdin>))
+  save facts, like list, like text
+    make list
+  facts/push(named-or(named, <stdin>))
   facts/push(shape)
-  open-run(make(mold-open, bind(verb, <mold>), bind(root, root), bind(facts, facts)))
+  open-typed-run(make(run-opening, bind(verb, <mold>), bind(subject, show-path(root)), bind(has-subject, true), bind(counts, no-tallies()), bind(facts, facts)))
 
   # binary on a terminal draws garbage and can leave it in a strange state: `tree/code` goes to a pipe or a file
-  fork test, and(mold-truthy(input/code), mold-stdout-terminal(mold-process))
+  fork test, and(input/code, is-terminal())
     hold
-      report(make(mold-problem-said, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <write>), bind(subject, <tree/code is bytes, and standard output is a terminal>), bind(message, mold-one(<send it to a file or a pipe: term mold x.tree --code \> x.code>))))
-      close-run(make(mold-close, bind(verdict, <Nothing to mold>)))
+      mold-problem(<write>, <tree/code is bytes, and standard output is a terminal>, mold-one(<send it to a file or a pipe: term mold x.tree --code \> x.code>))
+      mold-close(<Nothing to mold>)
       back
 
-  save raw, mold-nothing()
+  save raw, bytes-from-text(<>)
   save read-ok, false
   fork
     mark unsafe
-    fork test, mold-truthy(named)
+    fork test, has-file
       hold
-        save raw, mold-fs/readFileSync(file)
+        save raw, read-file-bytes(file)
       miss
-        save raw, mold-fs/readFileSync(0)
+        save raw, read-all-input()
     save read-ok, true
   halt take
     take error, like dynamic
     save read-ok, false
   fork test, not(read-ok)
     hold
-      report(make(mold-problem, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <read>), bind(subject, <{mold-or(named, <Standard input>)} could not be read>)))
-      close-run(make(mold-close, bind(verdict, <Nothing to mold>)))
+      mold-problem(<read>, <{named-or(named, <Standard input>)} could not be read>, no-lines())
+      mold-close(<Nothing to mold>)
       back
 
-  save text, mold-utf8(raw)
+  save text, utf8-of(raw)
   save data, mold-nothing()
   save anchors, mold-nothing()
 
   fork test, mold-is-code(mold-code, raw)
     hold
       # tree/code, told by its header: every frame is one value, and a stream of several is a list of them
-      save decoded, mold-decode(mold-code, mold-zlib, raw)
-      fork test, not(mold-truthy(decoded/ok))
+      save decoded, mold-decode(mold-code, raw, unzstd-within)
+      fork test, not(is-truthy(decoded/ok))
         hold
           save problem, decoded/problem
-          report(make(mold-problem-said, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <read>), bind(subject, <The input is not valid tree/code ({problem/name})>), bind(message, mold-one(<{problem/message}, at byte {problem/at}>))))
-          close-run(make(mold-close, bind(verdict, <The data does not read>)))
+          mold-problem(<read>, <The input is not valid tree/code ({problem/name})>, mold-one(<{problem/message}, at byte {problem/at}>))
+          mold-close(<The data does not read>)
           back
       save data, mold-decoded-data(decoded/values)
     miss
-      fork test, or(mold-truthy(input/tree), file/ends-with(<.json>))
+      fork test, or(input/tree, file/ends-with(<.json>))
         hold
           save parsed-ok, false
           save problem-text, <>
@@ -274,57 +334,57 @@ task call-mold
             save problem-text, mold-thrown-message(error)
           fork test, not(parsed-ok)
             hold
-              report(make(mold-problem-said, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <read>), bind(subject, <The input is not JSON>), bind(message, mold-one(problem-text))))
-              close-run(make(mold-close, bind(verdict, <The data does not read>)))
+              mold-problem(<read>, <The input is not JSON>, mold-one(problem-text))
+              mold-close(<The data does not read>)
               back
         miss
-          fork test, mold-truthy(input/lines)
+          fork test, input/lines
             hold
               # a stream: one form per line, anchors re-declarable, each line expanded as it is read
               save stream, mold-data/readStream(make(mold-source, bind(file, file), bind(text, text)))
-              fork test, not(mold-truthy(stream/ok))
+              fork test, not(is-truthy(stream/ok))
                 hold
                   refuse-data(stream/diagnostics, text, root)
                   back
-              fork test, mold-truthy(input/check)
+              fork test, input/check
                 hold
-                  close-run(make(mold-close, bind(verdict, <The data reads>)))
+                  mold-close(<The data reads>)
                   back
               save data, stream/data
             miss
               save read, mold-data/readDataText(make(mold-source, bind(file, file), bind(text, text)))
-              fork test, not(mold-truthy(read/ok))
+              fork test, not(is-truthy(read/ok))
                 hold
                   refuse-data(read/diagnostics, text, root)
                   back
-              fork test, mold-truthy(input/check)
+              fork test, input/check
                 hold
                   save checked, mold-data/expandData(read/data, file)
-                  fork test, not(mold-truthy(checked/ok))
+                  fork test, not(is-truthy(checked/ok))
                     hold
                       refuse-data(checked/diagnostics, text, root)
                       back
-                  close-run(make(mold-close, bind(verdict, <The data reads>)))
+                  mold-close(<The data reads>)
                   back
               # `--trees` keeps the anchors as written; the default expands them, so the output is plain data
-              fork test, mold-truthy(input/trees)
+              fork test, input/trees
                 hold
                   save data, read/data/root
                   save anchors, read/data/trees
                 miss
                   save expanded, mold-data/expandData(read/data, file)
-                  fork test, not(mold-truthy(expanded/ok))
+                  fork test, not(is-truthy(expanded/ok))
                     hold
                       refuse-data(expanded/diagnostics, text, root)
                       back
                   save data, expanded/data
 
-  fork test, mold-truthy(input/check)
+  fork test, input/check
     hold
-      close-run(make(mold-close, bind(verdict, <The data reads>)))
+      mold-close(<The data reads>)
       back
 
-  fork test, mold-truthy(input/code)
+  fork test, input/code
     hold
       save bytes, mold-nothing()
       save encoded-ok, false
@@ -332,27 +392,27 @@ task call-mold
       save canonical, input/canonical
       fork
         mark unsafe
-        save bytes, mold-encode(mold-code, mold-zlib, data, canonical)
+        save bytes, mold-encode(mold-code, data, canonical, zstd)
         save encoded-ok, true
       halt take
         take error, like dynamic
         save problem-text, mold-thrown-message(error)
       fork test, not(encoded-ok)
         hold
-          report(make(mold-problem-said, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <write>), bind(subject, <The data cannot be written as tree/code>), bind(message, mold-one(problem-text))))
-          close-run(make(mold-close, bind(verdict, <The data does not encode>)))
+          mold-problem(<write>, <The data cannot be written as tree/code>, mold-one(problem-text))
+          mold-close(<The data does not encode>)
           back
       print-bytes(bytes)
     miss
-      fork test, mold-truthy(input/json)
+      fork test, input/json
         hold
           save keep, input/keep
           print-data(<{mold-to-json(mold-data, data, keep)}\n>)
         miss
-          fork test, mold-truthy(input/pack)
+          fork test, input/pack
             hold
               print-data(mold-data/writeCompact(data, anchors))
             miss
               print-data(mold-data/writeLong(data, anchors))
 
-  close-run(make(mold-close, bind(verdict, <Molded>)))
+  mold-close(<Molded>)

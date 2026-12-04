@@ -1566,7 +1566,7 @@ task box-unknown
   mark private
 
   save form, form-of(value)
-  save kind, held-kind-of-node(value)
+  save kind, held-kind-of-node(value, facts)
   # a whole number into a `float` slot (a field, a parameter) is made the `f64` there: Term's number is one, rustc
   # refused `0` and an `i64` where an `f64` is (E0308, knit/spend.tree's `bind(dollars, 0)`, term-self-host-001-1094)
   fork test, and(is-equal(kind-of(into), <float>), or(is-equal(form, <integer>), is-equal(kind, <number>)))
@@ -1578,6 +1578,14 @@ task box-unknown
   fork test, and(or(or(is-equal(form, <variable>), is-equal(form, <member>)), or(is-equal(form, <call>), is-equal(form, <await>))), or(is-equal(kind, <unknown>), is-equal(kind, <dynamic>)))
     hold
       back rendered
+  # a read whose type is a type variable nothing constrains spells the boxed dynamic already, as box-element has it:
+  # an item walked out of an untyped `make list` of parse answers, handed to a task's dynamic parameter, was boxed a
+  # second time and every json read of it answered null (term-self-host-001-1853)
+  fork test, and(or(or(is-equal(form, <variable>), is-equal(form, <member>)), or(is-equal(form, <call>), is-equal(form, <await>))), is-equal(kind, <variable>))
+    hold
+      fork test, is-equal(spell(expression-type(value), facts), <std::rc::Rc\<dyn std::any::Any\>>)
+        hold
+          back rendered
   fork test, is-equal(form, <integer>)
     hold
       back <(std::rc::Rc::new(({rendered}) as i64) as std::rc::Rc\<dyn std::any::Any\>)>
@@ -1589,11 +1597,14 @@ task box-unknown
 # the kind a value answers, seen through an `await` the async pass wrapped round a call after checking: that await
 # carries no type of its own, so the call inside says what it hands back. Read bare, an awaited call to a task that
 # answers `unknown` read as no kind and boxed a second time, `Rc<Rc<dyn Any>>`, and every read of it saw the outer box
-# (`strings::from_value` answered empty text: map-concurrent's run-lane, term-self-host-001-1252). Only `unknown` is
-# read through: an awaited `dock load` call typed `dynamic` may hand back a plain value from its shim, so it keeps
-# the kind it read before
+# (`strings::from_value` answered empty text: map-concurrent's run-lane, term-self-host-001-1252). An awaited call to
+# a Term task that answers `dynamic` is read through as well, since its Rust function answers the `Rc<dyn Any>` itself:
+# boxed again, every json read of a saved answer answered null (race-record's read-races, term-self-host-001-1853).
+# An awaited `dock load` call typed `dynamic` may hand back a plain value from its shim, so it keeps the kind it read
+# before
 task held-kind-of-node
   take node, like expression
+  take facts, like rust-facts
   like text
   mark private
 
@@ -1601,12 +1612,57 @@ task held-kind-of-node
   sift node
     case await
       link await-expr
-      fork test, and(is-equal(own, <>), is-equal(kind-of-node(await-expr), <unknown>))
+      save inner, kind-of-node(await-expr)
+      fork test, and(is-equal(own, <>), is-equal(inner, <unknown>))
         hold
           back <unknown>
+      fork test, and(is-equal(own, <>), and(is-equal(inner, <dynamic>), is-term-task-call(await-expr, facts)))
+        hold
+          back <dynamic>
       back own
     miss
       back own
+
+# the type of a walked list, seen through an `await` the async pass wrapped round a call after checking: that await
+# carries no type of its own, so the call inside says what it hands back. Read bare, `walk kept-items()` over a task
+# that is async read as no kind, and the walk was written `for one in kept_items().await?` over the
+# Rc<RefCell<Vec<..>>>, which rustc refuses (E0277, not an iterator); saved first, the same list walked (item 1855)
+task walked-type
+  take node, like expression
+  like maybe, like type
+  mark private
+
+  sift node
+    case await
+      link await-expr
+      sift expression-type(node)
+        case some
+          link known
+          back make(some, known)
+        case none
+          back expression-type(await-expr)
+    miss
+      back expression-type(node)
+
+# a call to a task of the program by its own name, whose Rust function answers what its Term type says: never a call
+# into a `dock load` module (`fs/read`), nor a found bind of a native module (`native-aliases`)
+task is-term-task-call
+  take node, like expression
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  sift node
+    case call
+      link call-callee
+      sift call-callee
+        case variable
+          link variable-name
+          back not(facts/native-aliases/has(variable-name))
+        miss
+          back false
+    miss
+      back false
 
 # An item pushed onto a list of the boxed dynamic boxes as a call's argument does, whichever way the push is written: an
 # identity task taking `unknown` inlines away with the box its call site would have made (term-self-host-001-0532). The
@@ -1640,7 +1696,7 @@ task box-element
     hold
       back rendered
   save form, form-of(item)
-  save held, held-kind-of-node(item)
+  save held, held-kind-of-node(item, facts)
   fork test, and(or(or(is-equal(form, <variable>), is-equal(form, <member>)), or(is-equal(form, <call>), is-equal(form, <await>))), is-equal(held, <variable>))
     hold
       back rendered
@@ -4026,7 +4082,9 @@ task emit-map
             save key, <TermKey::from({str-of(entry/key, st, facts)})>
           miss
             save key, emit-expr(entry/key, st, facts)
-        save entry-value, box-map-value(expression-type(node), entry/value, emit-expr(entry/value, st, facts), facts)
+        # given away as a list item or a call's argument is (`owned`): a local saved into several entries was moved
+        # into the first and refused at the second, E0382 (item term-self-host-001-1794)
+        save entry-value, box-map-value(expression-type(node), entry/value, owned(entry/value, st, facts), facts)
         push(pairs, <({key}, {entry-value})>)
       back <std::rc::Rc::new(std::cell::RefCell::new(TermMap::from([{join-texts(pairs, <, >)}])))>
     miss
@@ -6050,8 +6108,9 @@ task emit-let
         miss
           save nothing, 0
       # a local declared `like unknown` or `like dynamic` boxes its concrete init, and a boxed init is boxed already,
-      # an awaited call answering `unknown` too (held-kind-of-node, term-self-host-001-1252)
-      save boxed-kind, held-kind-of-node(let-init)
+      # an awaited call answering `unknown` too (held-kind-of-node, term-self-host-001-1252), and an awaited Term task
+      # answering `dynamic` (term-self-host-001-1853)
+      save boxed-kind, held-kind-of-node(let-init, facts)
       fork test, and(or(is-equal(kind-of(let-type), <unknown>), is-equal(kind-of(let-type), <dynamic>)), and(is-unequal(boxed-kind, <unknown>), is-unequal(boxed-kind, <dynamic>)))
         hold
           back <let {mut-of(let-name, st)}{vname(let-name)}: std::rc::Rc\<dyn std::any::Any\> = std::rc::Rc::new({owned(let-init, st, facts)});>
@@ -6851,8 +6910,10 @@ task emit-for-each
       link for-each-span
       link for-each-must
       link for-each-label
-      # a list is iterated over an owned clone of its elements, so the loop binds `T` and holds no borrow
-      save is-array, is-equal(kind-of-node(for-each-iterable), <array>)
+      # a list is iterated over an owned clone of its elements, so the loop binds `T` and holds no borrow. The type is
+      # read through an await, so a walk straight over an awaited task's list walks the list (walked-type)
+      save iterable-type, walked-type(for-each-iterable)
+      save is-array, is-equal(kind-of(iterable-type), <array>)
       save iterable, emit-expr(for-each-iterable, st, facts)
       fork test, is-array
         hold
@@ -6879,7 +6940,7 @@ task emit-for-each
           fork test, has-index
             hold
               save index, <let {vname(for-each-index)} = __at as i64; >
-          save element-type, element-of(expression-type(for-each-iterable))
+          save element-type, element-of(iterable-type)
           save element, <__item.clone()>
           fork test, copy-type(element-type)
             hold
@@ -8499,13 +8560,22 @@ task emit-function
         add-text(used, letter)
         context/var-names/set(id, letter)
         push(fresh, generic-bound(letter, has-number(marks/ids, id), has-number(array-bounds/eq-ids, id), has-number(array-bounds/display-ids, id)))
-      # a trait-bounded generic adds its trait to the bound
+      # a trait-bounded generic adds its traits to the bound, every `need` of its head (`bounds`, or the one `need` of a
+      # head written before several were allowed): `T: Sizer + Namer`, where the first alone was written (item
+      # term-self-host-001-1789)
       save need-trait, make hash
       walk fn-generics
         take generic
-        fork test, is-unequal(generic/need, <>)
+        save trait-names, make list
+        walk generic/bounds
+          take bound
+          push(trait-names, pascal(bound/mask))
+        fork test, and(is-equal(trait-names/length, 0), is-unequal(generic/need, <>))
           hold
-            need-trait/set(to-upper-case(generic/name), pascal(generic/need))
+            push(trait-names, pascal(generic/need))
+        fork test, is-above(trait-names/length, 0)
+          hold
+            need-trait/set(to-upper-case(generic/name), join-texts(trait-names, < + >))
       save decls, make list
       walk fn-generics
         take generic

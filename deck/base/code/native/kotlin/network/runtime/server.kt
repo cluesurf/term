@@ -101,7 +101,7 @@ object runtime {
   // the stream `id` names, taken once by the answer that is its body
   private fun taken(id: Long, owner: Any): Flow? {
     val flow = flows[id] ?: return null
-    synchronized(flow) {
+    kotlin.synchronized(flow) {
       if (flow.over || flow.taken) {
         return null
       }

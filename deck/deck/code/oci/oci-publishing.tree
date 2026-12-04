@@ -16,25 +16,42 @@
 #   - every task takes positional parameters: tag-of-target(target); build-oci-artifact(dir, package-name, version,
 #     link, keypair, annotations, include); publish-to-oci(dir, package-name, version, link, transport, repository,
 #     scope, keys-repository, keypair, annotations, include, concurrency, log). Each optional one is none (undefined)
-#     where left out
-#   - a built artifact and every answer are host records, built in binds in a fixed key order; the transport is the
-#     caller's host record, called with one record per method
-#   - the blobs go up through `concurrency` workers (8 by default) started together and waited together, each taking
-#     the next blob; the outcomes land at their blob's place
+#     where left out, and a target, include and concurrency are read through @term/base/json
+#   - the transport is registry-transport.tree's form oci-transport, each method called with its own record
+#     (manifest-request, blob-upload, manifest-upload); get-manifest answers a maybe, sifted here. The repository is
+#     the caller's record, read through @term/base/json into oci-address.tree's oci-repository (its Term callers hand
+#     records of forms of their own); the keypair is object/id-signing.tree's keypair, the artifact
+#     artifact-format.tree's built-artifact
+#   - the answers are the forms oci-built and oci-published, the original's records on TypeScript. Both tasks still
+#     answer them as dynamic: their Term readers move with term-self-host-001-2038 (decision 176 rule 2), and so does
+#     the caller's log, a host function called by publish-log until then
+#   - the blobs go up through `concurrency` workers (8 by default), started together with `tick` and waited together by
+#     @term/base/task's wait-all: worker k takes blobs k, k + width, k + 2 width..., and each outcome lands at its
+#     blob's place
 #   - every refusal is a halt of oci-failure (decision 007)
 
 load ./oci-address
   find pinned-reference
   find tag-of-version
+  find oci-repository
 
 load ./oci-failure
   find oci-failure
 
 load ./registry-transport
   find manifest-media-type
+  find oci-transport
+  find manifest-request
+  find blob-upload
+  find manifest-upload
 
 load ./artifact-format
   find build-artifact
+  find built-artifact
+  find artifact-blob
+
+load ./archive
+  find archive-entry
 
 load ./key-trust
   find ensure-publisher
@@ -43,197 +60,141 @@ load ./version-files
   find default-version-exclude
   find read-version-files
 
-bind pushing-truthy
-  take value, like dynamic
-  like boolean
-  case node
-    text <Boolean($value)>
+load ../object/id-signing
+  find keypair
 
-bind pushing-field
-  take record, like dynamic
-  take key, like text
-  like dynamic
-  case node
-    text <$record[$key]>
+load @term/base/task
+  find handle
+  find wait-all
 
-bind pushing-length
-  take value, like dynamic
-  like number
-  case node
-    text <$value.length>
+load @term/base/float
+  find to-number, name whole-number
 
-bind pushing-at
-  take items, like dynamic
-  take index, like number
-  like dynamic
-  case node
-    text <$items[$index]>
+load @term/base/bytes
+  find length, name byte-count
 
-bind pushing-is-version
-  take target, like dynamic
-  like boolean
-  case node
-    text <($target?.kind === "version")>
+load @term/base/json
+  find stringify, name json-text
+  find get-field, name json-field
+  find is-null, name json-is-null
+  find is-text, name json-is-text
+  find is-array, name json-is-array
+  find json-kind
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find array-size, name json-size
+  find array-item, name json-item
 
-bind pushing-kind
-  take target, like dynamic
-  like text
-  case node
-    text <String($target?.kind)>
+# build-oci-artifact's answer: the walked entries and the built artifact
+form oci-built
+  link entries, like list, like archive-entry
+  link artifact, like built-artifact
 
-bind pushing-or-list
-  take value, like dynamic
-  like list, like text
-  case node
-    text <($value ?? [])>
+# publish-to-oci's blob counts: all of them, and how many were uploaded, mounted and already present
+form blob-tally
+  link total, like number
+  link uploaded, like number
+  link mounted, like number
+  link present, like number
 
-bind pushing-built
-  take entries, like dynamic
-  take artifact, like dynamic
-  like dynamic
-  case node
-    text <<({ entries: $entries, artifact: $artifact })>>
+# publish-to-oci's byte counts: all the blobs' and the uploaded ones'
+form byte-tally
+  link total, like number
+  link uploaded, like number
 
-bind pushing-log
+# publish-to-oci's answer, in the original's key order
+form oci-published
+  link digest, like text
+  link reference, like text
+  link tag, like text
+  link layers, like number
+  link manifest-size, like number
+  link key-set, like text
+  link artifact, like built-artifact
+  link unchanged, like boolean
+  link blobs, like blob-tally
+  link bytes, like byte-tally
+
+# one blob's upload: its place among the artifact's blobs and put-blob's outcome
+form blob-outcome
+  link at, like number
+  link outcome, like text
+
+# the caller's log, a host function or none, called with one line (term-self-host-001-2038 types it)
+bind publish-log
   take log, like dynamic
   take message, like text
   like void
   case node
     text <<($log ? $log($message) : undefined)>>
 
-bind pushing-artifact-line
-  take artifact, like dynamic
+# a JSON value's text, or the empty text when it is not a text
+task text-of
+  take value, like dynamic
   like text
-  case node
-    text <<`artifact ${$artifact.digest}: 1 layer, ${$artifact.entries} entries archived in ${$artifact.archive.size} bytes`>>
+  mark private
 
-# the transport's get-manifest, which answers a maybe (registry-transport.tree's oci-transport, item
-# term-self-host-001-1582): the face hands every port the port's own transport (portTransport), so it is the box
-bind pushing-get-manifest
-  take transport, like dynamic
-  take repository, like dynamic
-  take reference, like dynamic
-  like maybe, like dynamic
-  case node
-    text <<$transport.getManifest({ repository: $repository, reference: $reference })>>
+  fork test, json-is-text(value)
+    hold
+      back json-as-text(value)
+  back <>
 
-bind pushing-put-manifest
-  take transport, like dynamic
-  take repository, like dynamic
-  take reference, like dynamic
-  take bytes, like dynamic
-  take kind, like text
-  like dynamic
-  case node
-    text <<$transport.putManifest({ repository: $repository, reference: $reference, bytes: $bytes, mediaType: $kind })>>
-
-bind pushing-put-blob
-  take transport, like dynamic
-  take repository, like dynamic
-  take digest, like dynamic
-  take bytes, like dynamic
-  like dynamic
-  case node
-    text <<$transport.putBlob({ repository: $repository, digest: $digest, bytes: $bytes })>>
-
-bind pushing-same
-  take left, like dynamic
-  take right, like dynamic
-  like boolean
-  case node
-    text <($left === $right)>
-
-bind pushing-unchanged
-  take digest, like dynamic
-  take reference, like text
-  take tag, like dynamic
-  take artifact, like dynamic
-  take created, like boolean
-  like dynamic
-  case node
-    text <<((sameBlobs) => ({ digest: $digest, reference: $reference, tag: $tag, layers: sameBlobs.length - 1, manifestSize: $artifact.manifest.length, keySet: $created ? "created" : "member", artifact: $artifact, unchanged: true, blobs: { total: sameBlobs.length, uploaded: 0, mounted: 0, present: sameBlobs.length }, bytes: { total: sameBlobs.reduce((sameSum, sameBlob) => sameSum + sameBlob.bytes.length, 0), uploaded: 0 } }))($artifact.blobs)>>
-
-bind pushing-slots
-  take count, like number
-  like dynamic
-  case node
-    text <new Array($count)>
-
-bind pushing-cursor
-  take start, like number
-  like dynamic
-  case node
-    text <<({ next: $start })>>
-
-bind pushing-take-next
-  take cursor, like dynamic
-  like number
-  case node
-    text <<((cursorAt) => { $cursor.next += 1; return cursorAt })($cursor.next)>>
-
-bind pushing-set-at
-  take items, like dynamic
-  take index, like number
-  take item, like dynamic
-  like void
-  case node
-    text <<($items[$index] = $item)>>
-
-bind pushing-width
-  take concurrency, like dynamic
-  like number
-  case node
-    text <($concurrency ?? 8)>
-
-bind pushing-workers
-  take width, like number
-  take count, like number
-  take worker, like dynamic
-  like dynamic
-  case node
-    text <<Promise.all(Array.from({ length: Math.min($width, $count) }, () => $worker()))>>
-
-bind pushing-count
-  take outcomes, like dynamic
-  take kind, like text
-  like number
-  case node
-    text <<$outcomes.filter(countOutcome => countOutcome === $kind).length>>
-
-bind pushing-landed-digest
-  take landed, like dynamic
-  like dynamic
-  case node
-    text <($landed?.digest)>
-
-bind pushing-landed-text
-  take landed, like dynamic
+# a target's kind as the original's String(target?.kind) wrote it
+task kind-of
+  take target, like dynamic
   like text
-  case node
-    text <<($landed?.digest ?? "nothing")>>
+  mark private
 
-bind pushing-published
-  take digest, like dynamic
-  take reference, like text
-  take tag, like dynamic
-  take artifact, like dynamic
-  take created, like boolean
-  take outcomes, like dynamic
-  like dynamic
-  case node
-    text <<((doneBlobs, doneCount) => ({ digest: $digest, reference: $reference, tag: $tag, layers: doneBlobs.length - 1, manifestSize: $artifact.manifest.length, keySet: $created ? "created" : "member", artifact: $artifact, unchanged: false, blobs: { total: doneBlobs.length, uploaded: doneCount("uploaded"), mounted: doneCount("mounted"), present: doneCount("present") }, bytes: { total: doneBlobs.reduce((doneSum, doneBlob) => doneSum + doneBlob.bytes.length, 0), uploaded: doneBlobs.reduce((doneUp, doneOne, doneAt) => doneUp + ($outcomes[doneAt] === "uploaded" ? doneOne.bytes.length : 0), 0) } }))($artifact.blobs, (doneKind) => $outcomes.filter(doneOutcome => doneOutcome === doneKind).length)>>
+  save kind, json-field(target, <kind>)
+  fork test, json-is-text(kind)
+    hold
+      back json-as-text(kind)
+  fork test, json-is-null(kind)
+    hold
+      back <undefined>
+  back json-text(kind)
 
 # the tag a publish target is written under. A target is a version, nothing else (decision 154 section 1)
 task tag-of-target
   take target, like dynamic
   like text
 
-  fork test, not(pushing-is-version(target))
+  save kind, kind-of(target)
+  fork test, not(and(json-is-text(json-field(target, <kind>)), is-equal(kind, <version>)))
     hold
-      save kind, pushing-kind(target)
       halt oci-failure
         bind thing, <only a version is published, not a {kind}>
-  back tag-of-version(pushing-field(target, <version>))
+  back tag-of-version(text-of(json-field(target, <version>)))
+
+# the paths to include, the empty list where none are given
+task include-of
+  take include, like dynamic
+  like list, like text
+  mark private
+
+  save paths, make list
+  fork test, not(json-is-array(include))
+    hold
+      back paths
+  save count, json-size(include)
+  save at, 0
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      paths/push(text-of(json-item(include, at)))
+      save at, add(at, 1)
+  back paths
+
+# how many blobs go up at once: the caller's number, 8 where none is given
+task width-of
+  take concurrency, like dynamic
+  like number
+  mark private
+
+  fork test, is-equal(json-kind(concurrency), <number>)
+    hold
+      back whole-number(json-as-number(concurrency))
+  back 8
 
 # the artifact a publish would push, built without contacting anything. `term host --dry` prints it. The answer holds
 # the walked entries and the built artifact
@@ -242,101 +203,186 @@ task build-oci-artifact
   take package-name, like text
   take version, like text
   take link, like dynamic
-  take keypair, like dynamic
+  take keypair, like keypair
   take annotations, like dynamic
   take include, like dynamic
   like dynamic
 
-  save entries, read-version-files(dir, default-version-exclude(), pushing-or-list(include))
+  save entries, read-version-files(dir, default-version-exclude(), include-of(include))
   save artifact, build-artifact(entries, package-name, version, tag-of-version(version), link, keypair, annotations)
-  back pushing-built(entries, artifact)
+  back make(oci-built, bind(entries, entries), bind(artifact, artifact))
+
+# the summed sizes of the blobs whose outcome is `kind`, or of every blob when `kind` is empty
+task blob-bytes
+  take blobs, like list, like artifact-blob
+  take outcomes, like list, like text
+  take kind, like text
+  like number
+  mark private
+
+  save sum, 0
+  save at, 0
+  walk blobs
+    take blob
+    fork test, or(is-equal(kind, <>), is-equal(outcomes/get(at), kind))
+      hold
+        save sum, add(sum, byte-count(blob/bytes))
+    save at, add(at, 1)
+  back sum
+
+# how many outcomes are `kind`
+task outcome-count
+  take outcomes, like list, like text
+  take kind, like text
+  like number
+  mark private
+
+  save count, 0
+  walk outcomes
+    take outcome
+    fork test, is-equal(outcome, kind)
+      hold
+        save count, add(count, 1)
+  back count
+
+# what publish-to-oci answers
+task published-of
+  take digest, like text
+  take reference, like text
+  take tag, like text
+  take artifact, like built-artifact
+  take created, like boolean
+  take unchanged, like boolean
+  take outcomes, like list, like text
+  like oci-published
+  mark private
+
+  save blobs, artifact/blobs
+  save key-set, <member>
+  fork test, created
+    hold
+      save key-set, <created>
+  save tally, make(blob-tally, bind(total, blobs/length), bind(uploaded, outcome-count(outcomes, <uploaded>)), bind(mounted, outcome-count(outcomes, <mounted>)), bind(present, outcome-count(outcomes, <present>)))
+  save sizes, make(byte-tally, bind(total, blob-bytes(blobs, outcomes, <>)), bind(uploaded, blob-bytes(blobs, outcomes, <uploaded>)))
+  back make(oci-published, bind(digest, digest), bind(reference, reference), bind(tag, tag), bind(layers, subtract(blobs/length, 1)), bind(manifest-size, byte-count(artifact/manifest)), bind(key-set, key-set), bind(artifact, artifact), bind(unchanged, unchanged), bind(blobs, tally), bind(bytes, sizes))
+
+# one worker's share of the blobs, `first`, `first + width` and on, each put, with its outcome at its place
+task upload-share
+  take transport, like oci-transport
+  take repository, like text
+  take blobs, like list, like artifact-blob
+  take first, like number
+  take width, like number
+  like list, like blob-outcome
+  mark async
+  mark private
+
+  save done, make list
+  save at, first
+  walk test
+    hook test, is-below(at, blobs/length)
+    hook hold
+      save blob, blobs/get(at)
+      save digest, text-of(json-field(blob/descriptor, <digest>))
+      save outcome, transport/put-blob(make(blob-upload, bind(repository, repository), bind(digest, digest), bind(bytes, blob/bytes)))
+      done/push(make(blob-outcome, bind(at, at), bind(outcome, outcome)))
+      save at, add(at, width)
+  back done
 
 task publish-to-oci
   take dir, like text
   take package-name, like text
   take version, like text
   take link, like dynamic
-  take transport, like dynamic
+  take transport, like oci-transport
   take repository, like dynamic
   take scope, like text
   take keys-repository, like text
-  take keypair, like dynamic
+  take keypair, like keypair
   take annotations, like dynamic
   take include, like dynamic
   take concurrency, like dynamic
   take log, like dynamic
   like dynamic
 
-  save repo, pushing-field(repository, <name>)
-  save built, build-oci-artifact(dir, package-name, version, link, keypair, annotations, include)
-  save artifact, pushing-field(built, <artifact>)
-  save tag, pushing-field(pushing-field(artifact, <config>), <tag>)
+  # the caller's repository record (host, namespace, name), read through json: its Term callers hand records of their
+  # own forms (the suites' edit-repository, global-repository and the rest), so it stays the original's host record
+  save repo, text-of(json-field(repository, <name>))
+  save at, make(oci-repository, bind(host, text-of(json-field(repository, <host>))), bind(namespace, text-of(json-field(repository, <namespace>))), bind(name, repo))
+  save artifact, build-artifact(read-version-files(dir, default-version-exclude(), include-of(include)), package-name, version, tag-of-version(version), link, keypair, annotations)
+  save tag, text-of(json-field(artifact/config, <tag>))
 
-  pushing-log(log, pushing-artifact-line(artifact))
+  publish-log(log, <artifact {artifact/digest}: 1 layer, {artifact/entries} entries archived in {json-text(json-field(artifact/archive, <size>))} bytes>)
 
   # 3. the key set: created on the scope's first publish, and otherwise this key must already be a member
   save keys, ensure-publisher(transport, keys-repository, scope, keypair)
-  save created, pushing-truthy(pushing-field(keys, <created>))
+  save created, keys/created
   fork test, created
     hold
-      pushing-log(log, <created the key set of {scope} with this machine's key>)
+      publish-log(log, <created the key set of {scope} with this machine's key>)
 
   # 4. write-once, by manifest digest: the tag names this manifest already, or it names another and is refused
-  save existing, wait pushing-get-manifest(transport, repo, tag)
-  save digest, pushing-field(artifact, <digest>)
-  save reference, pinned-reference(repository, digest)
+  save existing, transport/get-manifest(make(manifest-request, bind(repository, repo), bind(reference, tag)))
+  save digest, artifact/digest
+  save reference, pinned-reference(at, digest)
+  save outcomes, make list
 
   sift existing
     case some
       link standing
-      save held, pushing-field(standing, <digest>)
-      fork test, pushing-same(held, digest)
+      save held, standing/digest
+      fork test, is-equal(held, digest)
         hold
-          back pushing-unchanged(digest, reference, tag, artifact, created)
+          # unchanged: every blob is already present, nothing uploaded
+          walk artifact/blobs
+            take blob
+            outcomes/push(<present>)
+          back published-of(digest, reference, tag, artifact, created, true, outcomes)
       halt oci-failure
         bind thing, <{package-name}@{version} is already published as {held}. Versions are write-once: publish a new version>
     case none
       save unpublished, true
 
   # 5. blobs, the registry's HEAD deciding which are already there
-  save blobs, pushing-field(artifact, <blobs>)
-  save blob-count, pushing-length(blobs)
-  save outcomes, pushing-slots(blob-count)
-  save cursor, pushing-cursor(0)
-  save width, pushing-width(concurrency)
-  save worker
-    task
-      like void
-      mark async
-      save working, true
-      walk test
-        hook test, working
-        hook hold
-          save at, pushing-take-next(cursor)
-          fork test, not(is-below(at, blob-count))
-            hold
-              save working, false
-            miss
-              save blob, pushing-at(blobs, at)
-              save outcome, wait pushing-put-blob(transport, repo, pushing-field(pushing-field(blob, <descriptor>), <digest>), pushing-field(blob, <bytes>))
-              pushing-set-at(outcomes, at, outcome)
-  wait pushing-workers(width, blob-count, worker)
+  save blobs, artifact/blobs
+  save width, width-of(concurrency)
+  # each worker's first place, listed before any starts: a tick reads its arguments when the job runs, so a loop
+  # counter handed to it is read after the loop has moved it on
+  save firsts, make list
+  save worker, 0
+  walk test
+    hook test, and(is-below(worker, width), is-below(worker, blobs/length))
+    hook hold
+      firsts/push(worker)
+      save worker, add(worker, 1)
+  save started, make list
+  walk firsts
+    take first
+    started/push(tick upload-share(transport, repo, blobs, first, width))
+  save shares, wait-all(started)
+  walk blobs
+    take blob
+    outcomes/push(<>)
+  walk shares
+    take share
+    walk share
+      take done
+      outcomes/set(done/at, done/outcome)
 
-  save uploaded, pushing-count(outcomes, <uploaded>)
-  save present, pushing-count(outcomes, <present>)
-  pushing-log(log, <{uploaded} blobs uploaded, {present} already present>)
+  save uploaded, outcome-count(outcomes, <uploaded>)
+  save present, outcome-count(outcomes, <present>)
+  publish-log(log, <{uploaded} blobs uploaded, {present} already present>)
 
   # 6. the manifest, then the tag read back. A different digest here is a publish that raced this one
-  save manifest, pushing-field(artifact, <manifest>)
-  wait pushing-put-manifest(transport, repo, tag, manifest, manifest-media-type())
-  save landing, wait pushing-get-manifest(transport, repo, tag)
+  transport/put-manifest(make(manifest-upload, bind(repository, repo), bind(reference, tag), bind(bytes, artifact/manifest), bind(media-type, manifest-media-type())))
+  save landing, transport/get-manifest(make(manifest-request, bind(repository, repo), bind(reference, tag)))
   save raced, true
   save named, <nothing>
   sift landing
     case some
       link landed
-      save raced, not(pushing-same(pushing-landed-digest(landed), digest))
-      save named, pushing-landed-text(landed)
+      save raced, not(is-equal(landed/digest, digest))
+      save named, landed/digest
     case none
       save raced, true
   fork test, raced
@@ -344,4 +390,4 @@ task publish-to-oci
       halt oci-failure
         bind thing, <tag {tag} names {named} after the publish of {digest}: another publish raced this one>
 
-  back pushing-published(digest, reference, tag, artifact, created, outcomes)
+  back published-of(digest, reference, tag, artifact, created, false, outcomes)

@@ -15,8 +15,11 @@
 // loop, which needs a LocalSet nothing had made. hyper now runs on a thread of its own, on a current-thread runtime
 // inside a LocalSet, and hands each request back to the program's thread, where the handler runs, as node runs it on
 // its event loop. The handler is an `Rc` and never leaves that thread. A request waits on the program's loop as a
-// socket does (runtime/tcp.rs): `Dispatch` is a future the loop re-polls, noting a wake time in `__TERM_WAKE`, soon at
-// first and backing off to 8 ms while no request comes.
+// socket does (runtime/tcp.rs): `Dispatch` is a future the loop re-polls. The server thread rings the loop's ring
+// (`crate::__term_ring`) after it hands a request over and when it ends, and `Dispatch`, finding nothing, waits on the
+// ring (`crate::__term_wait_ring`, item 2142), so the loop waits in poll(2) and an idle server costs no wakeups. The
+// ring is made before `Dispatch` first looks, so no request is handed over unheard. Off unix it notes a wake time in
+// `__TERM_WAKE`, soon at first and backing off to 8 ms while no request comes.
 //
 // NO TERM FORM IS NAMED HERE (item 1218). This file is spliced into the emitted program as source, and a form's name
 // there is not its own: loaded beside network/http, the server's `response` is `Response__in0_1`. The handler is the
@@ -35,8 +38,18 @@
 mod runtime {
     // runtime-include: server-thread.rs
 
-    // the longest the loop waits between two looks for a request, in microseconds (runtime/tcp.rs QUIET_MOST)
+    // the longest the loop waits between two looks for a request off unix, in microseconds (runtime/tcp.rs QUIET_MOST)
+    #[cfg(not(unix))]
     const QUIET_MOST: u64 = 8000;
+
+    // what the server thread calls after it hands a request over: the loop's ring, so a wait in poll(2) ends
+    #[cfg(unix)]
+    fn ring() {
+        crate::__term_ring();
+    }
+
+    #[cfg(not(unix))]
+    fn ring() {}
 
     // a running server: how to halt its thread, how to learn it has closed its port, and the port it bound
     pub struct Running {
@@ -68,10 +81,16 @@ mod runtime {
         key: String,
     ) -> Server {
         let launched =
-            crate::__term_hand_back(move || launch(port, host, secure, certificate, key)).await;
+            crate::__term_hand_back(move || launch(port, host, secure, certificate, key, ring)).await;
 
         match launched {
             Ok(bound) => {
+                // the ring is made before Dispatch first looks: a request handed over before it existed is in the
+                // channel then, and every one after it rings
+                #[cfg(unix)]
+                {
+                    crate::__term_ring_made();
+                }
                 crate::__term_spawn(Dispatch {
                     asked: bound.asked,
                     handler,
@@ -120,8 +139,28 @@ mod runtime {
         }
     }
 
+    // no request yet: wait on the ring the server thread rings
+    #[cfg(unix)]
+    fn wait(_tries: &mut u32) {
+        crate::__term_wait_ring();
+    }
+
+    // off unix: the first look again on the next round, then 50 us doubling up to QUIET_MOST
+    #[cfg(not(unix))]
+    fn wait(tries: &mut u32) {
+        let quiet = if *tries == 0 {
+            0
+        } else {
+            (50u64 << (*tries - 1).min(16)).min(QUIET_MOST)
+        };
+        *tries = tries.saturating_add(1);
+        let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
+        crate::__TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+    }
+
     // the requests the server thread hands back, each answered on the program's thread. Ends when the server thread
     // has ended, which drops the last sender
+    #[allow(dead_code)]
     struct Dispatch {
         asked: std::sync::mpsc::Receiver<Asked>,
         handler: Handler,
@@ -150,17 +189,7 @@ mod runtime {
                         return std::task::Poll::Ready(());
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        // the first look again on the next round, then 50 us doubling up to QUIET_MOST
-                        let quiet = if this.tries == 0 {
-                            0
-                        } else {
-                            (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
-                        };
-                        this.tries = this.tries.saturating_add(1);
-                        let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                        crate::__TERM_WAKE.with(|wake| {
-                            wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
-                        });
+                        wait(&mut this.tries);
                         cx.waker().wake_by_ref();
 
                         return std::task::Poll::Pending;

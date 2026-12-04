@@ -24,8 +24,13 @@ export const repositoryOf = (input: {
   ) as OciRepository
 export const tagOfVersion = (version: string): string =>
   port.tagOfVersion(version)
-export const versionOfTag = (tag: string): string | undefined =>
-  port.versionOfTag(tag) as string | undefined
+// version-of-tag answers a maybe (decision 176 rule 2, item term-self-host-001-1538), unboxed to the original's undefined
+export const versionOfTag = (tag: string): string | undefined => {
+  const found = port.versionOfTag(tag) as
+    | { form: 'some'; value: string }
+    | { form: 'none' }
+  return found.form === 'some' ? found.value : undefined
+}
 export const assertTag = (tag: string): void => port.assertTag(tag)
 export const assertDigest = (digest: string): void =>
   port.assertDigest(digest)

@@ -20,6 +20,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { binaryArches } from '../../task/term/native-build'
 
 const TERM = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const LINE = join(TERM, 'host', 'line.js')
@@ -398,8 +399,14 @@ const NATIVE_RECORD = process.env.NATIVE_FORWARD_RECORD ?? join(TERM, 'host', 'n
 
 // THE REAL CLI, when it is built: a forwarded verb against node's host/line.js, in an empty folder
 const real = join(TERM, 'host', 'native', 'term')
+// host/native/term is not tracked, so a copy of a checkout carries the last build's binary, made for whatever cargo's
+// default toolchain was then: one for another machine cannot spawn here (EBADARCH on an arm64 Mac without Rosetta,
+// item term-self-host-001-2106), and one that runs translated is not this machine's build
+const realArches = existsSync(real) ? binaryArches(real) : undefined
 if (!existsSync(real)) {
   console.log('skip  the real native term  (host/native/term not built: pnpm make:native)')
+} else if (realArches !== undefined && !realArches.includes(process.arch)) {
+  console.log(`skip  the real native term  (host/native/term is built for ${realArches.join(', ')}, this machine is ${process.arch}: pnpm make:native)`)
 } else {
   const mask = (text: string): string =>
     text
@@ -860,6 +867,21 @@ if (!existsSync(real)) {
     ok(`${shown}: exit equals node's`, native.code === twin.code, `node ${twin.code}, native ${native.code}`)
     ok(`${shown}: stdout equals node's`, native.out === twin.out, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
     ok(`${shown}: stderr equals node's`, mask(native.err) === mask(twin.err), `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
+  }
+
+  // THE BARE LINE PRINTS THE BANNER (item term-self-host-001-1946, lead ruling 2026-11-30): `term` alone prints the
+  // banner on stdout with exit 0 on node, and the native term answers the same through its entry's bare-console, where
+  // its decision printed the program help with exit 2. Plain, and with FORCE_COLOR=1, so the colours are the same too
+  // (NO_COLOR left out there: node warns on stderr when both are set)
+  const { NO_COLOR: _plain, ...colorEnv } = env
+  for (const [shown, bareEnv] of [['bare: term', env], ['bare: term (FORCE_COLOR=1)', { ...colorEnv, FORCE_COLOR: '1' }]] as const) {
+    const ask = { words: [] as string[], cwd: empty, env: bareEnv }
+    const twin = await run([process.execPath, LINE], ask)
+    const native = await run([real], ask)
+    ok(`${shown}: node exits 0 with the banner on stdout and nothing on stderr`, twin.code === 0 && twin.out.includes('Usage: term <verb> [objects] [options]') && twin.err === '', `exit ${twin.code}\n${twin.out.slice(0, 300)}${twin.err.slice(0, 300)}`)
+    ok(`${shown}: exit equals node's`, native.code === twin.code, `node ${twin.code}, native ${native.code}`)
+    ok(`${shown}: stdout equals node's byte for byte`, native.out === twin.out, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
+    ok(`${shown}: stderr equals node's`, native.err === twin.err, `node ${JSON.stringify(twin.err.slice(0, 400))}\nnative ${JSON.stringify(native.err.slice(0, 400))}`)
   }
 
   // A VERB GOES NATIVE ONLY WITH ITS CASES (decision 167 point 6 of term/self-host/change/001-finish-self-host, item

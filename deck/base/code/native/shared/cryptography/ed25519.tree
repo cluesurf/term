@@ -1,0 +1,781 @@
+# Ed25519 (RFC 8032, section 5.1) in Term, SYNCHRONOUS and the same bytes on every backend: a key pair from a 32-byte
+# seed, a signature, a verification, all over byte lists, with the SHA-512 of native/shared/cryptography/sha512
+# (decision 1906 of note/project/term/self-host/change/001-finish-self-host, option b). Held byte-equal to node:crypto
+# by the RFC 8032 section 7.1 vectors and 1,000 seeded keys and messages (deck/base/test/ed25519.tree).
+#
+# A field element of GF(2^255 - 19) is 16 limbs of 16 bits, low first, as TweetNaCl writes it. Every product of
+# limbs and every sum of them stays below 2^47, so a host number holds it exactly on every backend, and a carry is
+# `shift-right(v, 16)`, a floor for a negative limb too. A point is extended coordinates (X, Y, Z, T). A scalar
+# multiple is double and add from the top bit: neither this module nor its callers are constant time, so it signs
+# where a timing side channel is no threat (a publisher's own key on its own machine). A verify is RFC 8032's
+# cofactorless check, as node:crypto's (OpenSSL's): S below the group order, A decoded, the encoding of [S]B - [k]A
+# equal to R's bytes.
+load @term/base/bit
+  find shift-right
+
+load @term/base/list
+  find list
+
+load @term/base/native/shared/cryptography/sha512
+  find calculate-sha512
+
+form ed25519-point
+  link x, like list, like number
+  link y, like list, like number
+  link z, like list, like number
+  link t, like list, like number
+
+host ed25519-d2
+  code 61785
+  code 9906
+  code 39828
+  code 60374
+  code 45398
+  code 33411
+  code 5274
+  code 224
+  code 53552
+  code 61171
+  code 33010
+  code 6542
+  code 64743
+  code 22239
+  code 55772
+  code 9222
+
+host ed25519-d
+  code 30883
+  code 4953
+  code 19914
+  code 30187
+  code 55467
+  code 16705
+  code 2637
+  code 112
+  code 59544
+  code 30585
+  code 16505
+  code 36039
+  code 65139
+  code 11119
+  code 27886
+  code 20995
+
+host ed25519-base-x
+  code 54554
+  code 36645
+  code 11616
+  code 51542
+  code 42930
+  code 38181
+  code 51040
+  code 26924
+  code 56412
+  code 64982
+  code 57905
+  code 49316
+  code 21502
+  code 52590
+  code 14035
+  code 8553
+
+host ed25519-base-y
+  code 26200
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+  code 26214
+
+host ed25519-base-t
+  code 56739
+  code 42423
+  code 35507
+  code 28126
+  code 21237
+  code 30545
+  code 40832
+  code 8432
+  code 58237
+  code 25771
+  code 20110
+  code 26346
+  code 30309
+  code 55179
+  code 24335
+  code 26503
+
+host ed25519-root-minus-one
+  code 41136
+  code 18958
+  code 6951
+  code 50414
+  code 58488
+  code 44335
+  code 6150
+  code 12099
+  code 55207
+  code 15867
+  code 153
+  code 11085
+  code 57099
+  code 20417
+  code 9344
+  code 11139
+
+host ed25519-order
+  code 237
+  code 211
+  code 245
+  code 92
+  code 26
+  code 99
+  code 18
+  code 88
+  code 214
+  code 156
+  code 247
+  code 162
+  code 222
+  code 249
+  code 222
+  code 20
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 0
+  code 16
+
+# ---------------------------------------------------------------- the field, 16 limbs of 16 bits
+
+# a field element of one small value
+task ed25519-number
+  take value, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  push(out, value)
+  save i, 1
+  walk test
+    hook test, is-below(i, 16)
+    hook hold
+      push(out, 0)
+      save i, add(i, 1)
+  back out
+
+# two carry passes: each limb to [0, 65536), its carry into the next, the top limb's times 38 into the first
+# (2^256 is 38 modulo p). What is left in the first limb is a little past 65535 at most
+task ed25519-carry
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save t, make list
+  walk value
+    take one
+    push(t, one)
+  save pass, 0
+  walk test
+    hook test, is-below(pass, 2)
+    hook hold
+      save i, 0
+      walk test
+        hook test, is-below(i, 16)
+        hook hold
+          save v, get(t, i)
+          save c, shift-right(v, 16)
+          set(t, i, subtract(v, multiply(c, 65536)))
+          fork test, is-below(i, 15)
+            hold
+              set(t, add(i, 1), add(get(t, add(i, 1)), c))
+            miss
+              set(t, 0, add(get(t, 0), multiply(c, 38)))
+          save i, add(i, 1)
+      save pass, add(pass, 1)
+  back t
+
+# a sum and a difference are left uncarried: their limbs stay below 2^18 in size, so a product of two of them,
+# summed 16 times and folded by 38, stays below 2^47
+task ed25519-add
+  take a, like list, like number
+  take b, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 16)
+    hook hold
+      push(out, add(get(a, i), get(b, i)))
+      save i, add(i, 1)
+  back out
+
+task ed25519-subtract
+  take a, like list, like number
+  take b, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 16)
+    hook hold
+      push(out, subtract(get(a, i), get(b, i)))
+      save i, add(i, 1)
+  back out
+
+task ed25519-multiply
+  take a, like list, like number
+  take b, like list, like number
+  like list, like number
+  mark private
+
+  save t, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 31)
+    hook hold
+      push(t, 0)
+      save i, add(i, 1)
+  save i, 0
+  walk test
+    hook test, is-below(i, 16)
+    hook hold
+      save ai, get(a, i)
+      save j, 0
+      walk test
+        hook test, is-below(j, 16)
+        hook hold
+          save at, add(i, j)
+          set(t, at, add(get(t, at), multiply(ai, get(b, j))))
+          save j, add(j, 1)
+      save i, add(i, 1)
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 15)
+    hook hold
+      push(out, add(get(t, i), multiply(get(t, add(i, 16)), 38)))
+      save i, add(i, 1)
+  push(out, get(t, 15))
+  back ed25519-carry(out)
+
+task ed25519-square
+  take a, like list, like number
+  like list, like number
+  mark private
+
+  back ed25519-multiply(a, a)
+
+# a to the power p - 2, the inverse
+task ed25519-invert
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save c, value
+  save bit, 253
+  walk test
+    hook test, is-minimum(bit, 0)
+    hook hold
+      save c, ed25519-square(c)
+      fork test, and(is-unequal(bit, 2), is-unequal(bit, 4))
+        hold
+          save c, ed25519-multiply(c, value)
+      save bit, subtract(bit, 1)
+  back c
+
+# a to the power (p - 5) / 8, for a square root
+task ed25519-power-2523
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save c, value
+  save bit, 250
+  walk test
+    hook test, is-minimum(bit, 0)
+    hook hold
+      save c, ed25519-square(c)
+      fork test, is-unequal(bit, 1)
+        hold
+          save c, ed25519-multiply(c, value)
+      save bit, subtract(bit, 1)
+  back c
+
+# the 32 little-endian bytes of a field element, fully reduced below p
+task ed25519-pack
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save t, ed25519-carry(ed25519-carry(value))
+  save round, 0
+  walk test
+    hook test, is-below(round, 2)
+    hook hold
+      # m = t - p, limb by limb with a borrow; kept when nothing is borrowed out of the top
+      save m, make list
+      save borrow, 0
+      save i, 0
+      walk test
+        hook test, is-below(i, 16)
+        hook hold
+          save limb, 65535
+          fork test, is-equal(i, 0)
+            hold
+              save limb, 65517
+          fork test, is-equal(i, 15)
+            hold
+              save limb, 32767
+          save v, subtract(subtract(get(t, i), limb), borrow)
+          save borrow, subtract(0, shift-right(v, 16))
+          push(m, add(v, multiply(borrow, 65536)))
+          save i, add(i, 1)
+      fork test, is-equal(borrow, 0)
+        hold
+          save t, m
+      save round, add(round, 1)
+  save out, make list
+  walk t
+    take limb
+    save high, shift-right(limb, 8)
+    push(out, subtract(limb, multiply(high, 256)))
+    push(out, high)
+  back out
+
+# a field element from 32 little-endian bytes, the top bit dropped
+task ed25519-unpack
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 15)
+    hook hold
+      push(out, add(get(value, multiply(i, 2)), multiply(get(value, add(multiply(i, 2), 1)), 256)))
+      save i, add(i, 1)
+  save top, get(value, 31)
+  push(out, add(get(value, 30), multiply(subtract(top, multiply(shift-right(top, 7), 128)), 256)))
+  back out
+
+task ed25519-same-bytes
+  take a, like list, like number
+  take b, like list, like number
+  like boolean
+  mark private
+
+  fork test, is-unequal(a/length, b/length)
+    hold
+      back false
+  save i, 0
+  walk test
+    hook test, is-below(i, a/length)
+    hook hold
+      fork test, is-unequal(get(a, i), get(b, i))
+        hold
+          back false
+      save i, add(i, 1)
+  back true
+
+task ed25519-same
+  take a, like list, like number
+  take b, like list, like number
+  like boolean
+  mark private
+
+  back ed25519-same-bytes(ed25519-pack(a), ed25519-pack(b))
+
+# the low bit of the reduced element
+task ed25519-parity
+  take value, like list, like number
+  like number
+  mark private
+
+  save low, get(ed25519-pack(value), 0)
+  back subtract(low, multiply(shift-right(low, 1), 2))
+
+# ---------------------------------------------------------------- the curve
+
+task ed25519-base
+  like ed25519-point
+  mark private
+
+  save x, make list
+  save y, make list
+  save t, make list
+  walk ed25519-base-x
+    take one
+    push(x, one)
+  walk ed25519-base-y
+    take one
+    push(y, one)
+  walk ed25519-base-t
+    take one
+    push(t, one)
+  back
+    make ed25519-point
+      bind x, x
+      bind y, y
+      bind z, ed25519-number(1)
+      bind t, t
+
+task ed25519-neutral
+  like ed25519-point
+  mark private
+
+  back
+    make ed25519-point
+      bind x, ed25519-number(0)
+      bind y, ed25519-number(1)
+      bind z, ed25519-number(1)
+      bind t, ed25519-number(0)
+
+# the sum of two points (the unified addition of RFC 8032 5.1.4, so it doubles as well)
+task ed25519-point-add
+  take p, like ed25519-point
+  take q, like ed25519-point
+  like ed25519-point
+  mark private
+
+  save d2, make list
+  walk ed25519-d2
+    take one
+    push(d2, one)
+  save a, ed25519-multiply(ed25519-subtract(p/y, p/x), ed25519-subtract(q/y, q/x))
+  save b, ed25519-multiply(ed25519-add(p/x, p/y), ed25519-add(q/x, q/y))
+  save c, ed25519-multiply(ed25519-multiply(p/t, q/t), d2)
+  save d, ed25519-multiply(p/z, q/z)
+  save d, ed25519-add(d, d)
+  save e, ed25519-subtract(b, a)
+  save f, ed25519-subtract(d, c)
+  save g, ed25519-add(d, c)
+  save h, ed25519-add(b, a)
+  back
+    make ed25519-point
+      bind x, ed25519-multiply(e, f)
+      bind y, ed25519-multiply(h, g)
+      bind z, ed25519-multiply(g, f)
+      bind t, ed25519-multiply(e, h)
+
+# the 32-byte encoding of a point: y, with the parity of x in the top bit
+task ed25519-encode
+  take p, like ed25519-point
+  like list, like number
+  mark private
+
+  save inverse, ed25519-invert(p/z)
+  save x, ed25519-multiply(p/x, inverse)
+  save out, ed25519-pack(ed25519-multiply(p/y, inverse))
+  set(out, 31, add(get(out, 31), multiply(ed25519-parity(x), 128)))
+  back out
+
+# [s]q for a 32-byte little-endian scalar s, from the top bit down
+task ed25519-scalar-multiply
+  take q, like ed25519-point
+  take s, like list, like number
+  like ed25519-point
+  mark private
+
+  save p, ed25519-neutral()
+  save i, 255
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      save p, ed25519-point-add(p, p)
+      save byte, get(s, shift-right(i, 3))
+      save bits, shift-right(byte, subtract(i, multiply(shift-right(i, 3), 8)))
+      fork test, is-equal(subtract(bits, multiply(shift-right(bits, 1), 2)), 1)
+        hold
+          save p, ed25519-point-add(p, q)
+      save i, subtract(i, 1)
+  back p
+
+# -A for an encoded point A, or a point whose x has no limbs when the bytes are no point on the curve
+task ed25519-decode-negated
+  take value, like list, like number
+  like ed25519-point
+  mark private
+
+  save one, ed25519-number(1)
+  save d, make list
+  walk ed25519-d
+    take limb
+    push(d, limb)
+  save root, make list
+  walk ed25519-root-minus-one
+    take limb
+    push(root, limb)
+  save y, ed25519-unpack(value)
+  save num, ed25519-square(y)
+  save den, ed25519-multiply(num, d)
+  save num, ed25519-subtract(num, one)
+  save den, ed25519-add(one, den)
+  save den2, ed25519-square(den)
+  save den4, ed25519-square(den2)
+  save den6, ed25519-multiply(den4, den2)
+  save t, ed25519-multiply(ed25519-multiply(den6, num), den)
+  save t, ed25519-power-2523(t)
+  save t, ed25519-multiply(ed25519-multiply(ed25519-multiply(t, num), den), den)
+  save x, ed25519-multiply(t, den)
+  fork test, not(ed25519-same(ed25519-multiply(ed25519-square(x), den), num))
+    hold
+      save x, ed25519-multiply(x, root)
+  fork test, not(ed25519-same(ed25519-multiply(ed25519-square(x), den), num))
+    hold
+      back
+        make ed25519-point
+          bind x, make list
+          bind y, y
+          bind z, one
+          bind t, y
+  fork test, is-equal(ed25519-parity(x), shift-right(get(value, 31), 7))
+    hold
+      save x, ed25519-subtract(ed25519-number(0), x)
+  back
+    make ed25519-point
+      bind x, x
+      bind y, y
+      bind z, one
+      bind t, ed25519-multiply(x, y)
+
+# ---------------------------------------------------------------- scalars modulo the group order L
+
+# a little-endian number of up to 64 bytes (each entry may run past 255) reduced modulo L, as 32 bytes: TweetNaCl's
+# modL. Each top byte folds down by 2^252 = -(L - 2^252) modulo L, a signed carry through `shift-right` (a floor),
+# then the part from bit 252 up the same way, then L taken off once
+task ed25519-reduce
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save x, make list
+  walk value
+    take one
+    push(x, one)
+  walk test
+    hook test, is-below(x/length, 64)
+    hook hold
+      push(x, 0)
+  save i, 63
+  walk test
+    hook test, is-minimum(i, 32)
+    hook hold
+      save c, 0
+      save j, subtract(i, 32)
+      save top, get(x, i)
+      walk test
+        hook test, is-below(j, subtract(i, 12))
+        hook hold
+          save v, add(get(x, j), subtract(c, multiply(multiply(16, top), get(ed25519-order, subtract(j, subtract(i, 32))))))
+          save c, shift-right(add(v, 128), 8)
+          set(x, j, subtract(v, multiply(c, 256)))
+          save j, add(j, 1)
+      set(x, j, add(get(x, j), c))
+      set(x, i, 0)
+      save i, subtract(i, 1)
+  save c, 0
+  save j, 0
+  walk test
+    hook test, is-below(j, 32)
+    hook hold
+      save v, add(get(x, j), subtract(c, multiply(shift-right(get(x, 31), 4), get(ed25519-order, j))))
+      save c, shift-right(v, 8)
+      set(x, j, subtract(v, multiply(c, 256)))
+      save j, add(j, 1)
+  save j, 0
+  walk test
+    hook test, is-below(j, 32)
+    hook hold
+      set(x, j, subtract(get(x, j), multiply(c, get(ed25519-order, j))))
+      save j, add(j, 1)
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 32)
+    hook hold
+      save k, shift-right(get(x, i), 8)
+      set(x, add(i, 1), add(get(x, add(i, 1)), k))
+      push(out, subtract(get(x, i), multiply(k, 256)))
+      save i, add(i, 1)
+  back out
+
+# whether a 32-byte little-endian scalar is below L
+task ed25519-below-order
+  take value, like list, like number
+  like boolean
+  mark private
+
+  save i, 31
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      fork test, is-below(get(value, i), get(ed25519-order, i))
+        hold
+          back true
+      fork test, is-above(get(value, i), get(ed25519-order, i))
+        hold
+          back false
+      save i, subtract(i, 1)
+  back false
+
+# ---------------------------------------------------------------- the scheme
+
+# the seed's SHA-512, its first half clamped into the secret scalar (RFC 8032 5.1.5)
+task ed25519-expand
+  take seed, like list, like number
+  like list, like number
+  mark private
+
+  save d, calculate-sha512(seed)
+  save first, get(d, 0)
+  set(d, 0, multiply(shift-right(first, 3), 8))
+  save last, get(d, 31)
+  set(d, 31, add(subtract(last, multiply(shift-right(last, 6), 64)), 64))
+  back d
+
+task ed25519-first-half
+  take value, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 32)
+    hook hold
+      push(out, get(value, i))
+      save i, add(i, 1)
+  back out
+
+# the bytes of a list after the first `from`
+task ed25519-rest
+  take value, like list, like number
+  take from, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  save i, from
+  walk test
+    hook test, is-below(i, value/length)
+    hook hold
+      push(out, get(value, i))
+      save i, add(i, 1)
+  back out
+
+task ed25519-joined
+  take a, like list, like number
+  take b, like list, like number
+  take c, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  walk a
+    take one
+    push(out, one)
+  walk b
+    take one
+    push(out, one)
+  walk c
+    take one
+    push(out, one)
+  back out
+
+# the 32-byte public key of a 32-byte seed (the private key of RFC 8032)
+task ed25519-public-key
+  take seed, like list, like number
+  like list, like number
+
+  save d, ed25519-expand(seed)
+  back ed25519-encode(ed25519-scalar-multiply(ed25519-base(), ed25519-first-half(d)))
+
+# the 64-byte signature of a message by a 32-byte seed (RFC 8032 5.1.6)
+task ed25519-sign
+  take seed, like list, like number
+  take message, like list, like number
+  like list, like number
+
+  save none, make list
+  save d, ed25519-expand(seed)
+  save scalar, ed25519-first-half(d)
+  save public, ed25519-encode(ed25519-scalar-multiply(ed25519-base(), scalar))
+  save r, ed25519-reduce(calculate-sha512(ed25519-joined(ed25519-rest(d, 32), message, none)))
+  save big-r, ed25519-encode(ed25519-scalar-multiply(ed25519-base(), r))
+  save k, ed25519-reduce(calculate-sha512(ed25519-joined(big-r, public, message)))
+  # S = r + k s, as 64 byte-sized sums reduced modulo L
+  save x, make list
+  save i, 0
+  walk test
+    hook test, is-below(i, 64)
+    hook hold
+      fork test, is-below(i, 32)
+        hold
+          push(x, get(r, i))
+        miss
+          push(x, 0)
+      save i, add(i, 1)
+  save i, 0
+  walk test
+    hook test, is-below(i, 32)
+    hook hold
+      save ki, get(k, i)
+      save j, 0
+      walk test
+        hook test, is-below(j, 32)
+        hook hold
+          save at, add(i, j)
+          set(x, at, add(get(x, at), multiply(ki, get(scalar, j))))
+          save j, add(j, 1)
+      save i, add(i, 1)
+  back ed25519-joined(big-r, ed25519-reduce(x), none)
+
+# whether a 64-byte signature is the 32-byte public key's over the message (RFC 8032 5.1.7, cofactorless)
+task ed25519-verify
+  take public, like list, like number
+  take message, like list, like number
+  take signature, like list, like number
+  like boolean
+
+  fork test, or(is-unequal(public/length, 32), is-unequal(signature/length, 64))
+    hold
+      back false
+  save s, ed25519-rest(signature, 32)
+  fork test, not(ed25519-below-order(s))
+    hold
+      back false
+  save a, ed25519-decode-negated(public)
+  fork test, is-equal(a/x/length, 0)
+    hold
+      back false
+  save big-r, ed25519-first-half(signature)
+  save k, ed25519-reduce(calculate-sha512(ed25519-joined(big-r, public, message)))
+  save sum, ed25519-point-add(ed25519-scalar-multiply(a, k), ed25519-scalar-multiply(ed25519-base(), s))
+  back ed25519-same-bytes(ed25519-encode(sum), big-r)
