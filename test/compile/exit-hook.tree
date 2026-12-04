@@ -1,0 +1,135 @@
+note <process/current listen of exit runs its handlers once as a program ends normally, never on a signal's default end, and test/temp removes its folders at that end>
+
+# Item 1995 of term/self-host/change/001-finish-self-host. One program is built on each backend by
+# test/support/running.tree and run once per case, HOOK_CASE naming it. Its exit handler writes `ended` to the file
+# HOOK_MARK names. The program ends by returning (at once, or after a wait), by `exit` 3, by a raise nothing caught, with
+# its handler ended first, with process/ending's code 4, by a TERM nothing listens for (the signal's own end: no
+# handler), and by a TERM whose handler calls `exit` 143 (the handlers run). Two handlers run in the order they began.
+# test/temp's folder is gone after a return, and after a TERM, which its own handler answers. A shell runs each and
+# prints `<exit status> <mark>`, the mark `none` when no handler wrote one, `gone` or `left` for a folder.
+#
+# Swift's signal handlers run on the main queue, which waits on the entry's thread, so a TERM handler there never runs
+# (child-send.tree's listen-backends leave swift out too): the two cases a TERM handler answers run on node, rust and
+# kotlin. So does the raise, until item 2127 lands (raise-backends).
+
+load ../support/running
+  find build-text
+  find backends
+
+load @term/base/test/temp
+  find temp-folder
+
+load ../support/compiling
+  find compile-choice
+
+load @term/base/process/run
+  find run
+
+load @term/base/text
+  find trim
+
+load @term/base/list
+  find join
+
+# the program: an exit handler, and the end HOOK_CASE names
+host hooked, <load @term/base/process/current\n  find listen\n  find stop-listening\n  find exit\n  find read, name own-process\n\nload @term/base/process/signal\n  find send-signal\n\nload @term/base/process/ending\n  find set-exit-code\n\nload @term/base/environment\n  find variable\n\nload @term/base/file/blocking\n  find read, name read-file\n  find write-path\n\nload @term/base/clock\n  find sleep\n\nload @term/base/test/temp\n  find temp-folder\n\ntask mark-it\n  like void\n\n  fork\n    mark unsafe\n    save done, write-path(variable(\<HOOK_MARK\>), \<ended\>)\n  halt take\n    take problem\n    save ignored, 0\n\ntask mark-one\n  like void\n\n  fork\n    mark unsafe\n    save done, write-path(variable(\<HOOK_MARK\>), \<one\>)\n  halt take\n    take problem\n    save ignored, 0\n\ntask mark-two\n  like void\n\n  fork\n    mark unsafe\n    save was, read-file(variable(\<HOOK_MARK\>))\n    save done, write-path(variable(\<HOOK_MARK\>), \<\{was\} two\>)\n  halt take\n    take problem\n    save ignored, 0\n\ntask end-it\n  like void\n\n  fork\n    mark unsafe\n    exit(143)\n  halt take\n    take problem\n    save ignored, 0\n\ntask kill-self\n  like void\n\n  save own, own-process()\n  save sent, send-signal(own/id)\n\ntask run\n  like void\n  mark async\n\n  save chosen, variable(\<HOOK_CASE\>)\n  fork test, is-equal(chosen, \<ordered\>)\n    hold\n      save first, listen(\<exit\>, mark-one)\n      save second, listen(\<exit\>, mark-two)\n      back\n  fork test, is-equal(chosen, \<temp\>)\n    hold\n      save folder, temp-folder(\<exit-hook-\>)\n      save noted, write-path(variable(\<HOOK_MARK\>), folder)\n      back\n  fork test, is-equal(chosen, \<temp-killed\>)\n    hold\n      save folder, temp-folder(\<exit-hook-\>)\n      save noted, write-path(variable(\<HOOK_MARK\>), folder)\n      kill-self()\n      sleep(5000)\n      back\n  save heard, listen(\<exit\>, mark-it)\n  fork test, is-equal(chosen, \<waited\>)\n    hold\n      sleep(20)\n  fork test, is-equal(chosen, \<exited\>)\n    hold\n      exit(3)\n  fork test, is-equal(chosen, \<raised\>)\n    hold\n      halt \<boom\>\n  fork test, is-equal(chosen, \<stopped\>)\n    hold\n      stop-listening(heard)\n  fork test, is-equal(chosen, \<coded\>)\n    hold\n      set-exit-code(4)\n  fork test, is-equal(chosen, \<killed\>)\n    hold\n      kill-self()\n      sleep(5000)\n  fork test, is-equal(chosen, \<handled\>)\n    hold\n      save stop, listen(\<terminate\>, end-it)\n      kill-self()\n      sleep(5000)\n>
+
+# the shell around one run: the program's own output away, then its exit status and what the mark file says. For a
+# test/temp case the mark is a folder, read as `gone` or `left`
+host hook-script, <"$@" \> /dev/null 2\>&1; c=$?; m=none; if [ -s "$HOOK_MARK" ]; then m=$(cat "$HOOK_MARK"); case "$HOOK_CASE" in temp*) if [ -e "$m" ]; then m=left; else m=gone; fi;; esac; fi; printf '%s %s' "$c" "$m">
+
+# no variables yet
+task no-variables
+  like hash, like text, like text
+
+  back make hash
+
+# how the built command ended for the case `chosen`, its mark in `folder`
+task outcome
+  take command, like list, like text
+  take chosen, like text
+  take folder, like text
+  like text
+
+  save words, make list(<-c>, hook-script, <sh>)
+  walk command
+    take part, like text
+    words/push(part)
+  save variables, no-variables()
+  variables/set(<HOOK_CASE>, chosen)
+  variables/set(<HOOK_MARK>, <{folder}/{chosen}.mark>)
+  save result, run(<sh>, words, bind(environment, variables))
+  back trim(result/output)
+
+# the cases every backend answers, and the two a TERM handler answers
+task exit-cases
+  like list, like text
+
+  back make list(<ends>, <waited>, <exited>, <stopped>, <coded>, <killed>, <ordered>, <temp>)
+
+# the backends where a raise nothing caught leaves through exit(3). Swift's async entry raises out of top-level code to
+# Swift's own trap (exit 133), which runs no atexit hook (T-2127): item 2127 fixes the main, and swift joins this list
+# once it lands
+task raise-backends
+  like list, like text
+
+  back make list(<typescript>, <rust>, <kotlin>)
+
+task handler-cases
+  like list, like text
+
+  back make list(<handled>, <temp-killed>)
+
+# the backends whose TERM handler runs while the program waits
+task handler-backends
+  like list, like text
+
+  back make list(<typescript>, <rust>, <kotlin>)
+
+# every case of `cases` on `backend`, or why the program did not build
+task outcomes-on
+  take backend, like text
+  take cases, like list, like text
+  like text
+
+  save folder, temp-folder(<exit-hook-run->)
+  save built, build-text(hooked, backend, folder, <hooked>, make(compile-choice, bind(lean, true)))
+  fork test, is-equal(built/state, <skipped>)
+    hold
+      back <skipped>
+  fork test, is-unequal(built/state, <built>)
+    hold
+      back <{built/state} {built/stage}: {built/reason}>
+  save parts, make list
+  walk cases
+    take chosen, like text
+    save said, outcome(built/command, chosen, folder)
+    parts/push(<{chosen}: {said}>)
+  back join(parts, < / >)
+
+test <the exit handlers run once as the program ends normally, in the order they began, and never on a signal's own end>
+  take backend, like text
+    walk backends()
+  host out, outcomes-on(backend, exit-cases())
+  fork test, is-equal(out, <skipped>)
+    hold
+      skip <the backend's toolchain is not installed>
+  want hold, is-equal(out, <ends: 0 ended / waited: 0 ended / exited: 3 ended / stopped: 0 none / coded: 4 ended / killed: 143 none / ordered: 0 one two / temp: 0 gone>)
+
+test <a raise nothing caught ends the program with 1 and runs the exit handlers>
+  take backend, like text
+    walk raise-backends()
+  host out, outcomes-on(backend, make list(<raised>))
+  fork test, is-equal(out, <skipped>)
+    hold
+      skip <the backend's toolchain is not installed>
+  want hold, is-equal(out, <raised: 1 ended>)
+
+test <an exit a TERM handler calls runs the exit handlers, and test/temp's own handler removes its folders>
+  take backend, like text
+    walk handler-backends()
+  host out, outcomes-on(backend, handler-cases())
+  fork test, is-equal(out, <skipped>)
+    hold
+      skip <the backend's toolchain is not installed>
+  want hold, is-equal(out, <handled: 143 ended / temp-killed: 143 gone>)

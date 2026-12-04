@@ -41,9 +41,88 @@ object current {
     }
   }
 
+  // the JVM's exit runs the exit handlers (the shutdown hook `listenExit` adds). Called from one of them, the process
+  // ends at once with this code, the handlers after it not run (node's `process.exit` inside an `exit` listener),
+  // through halt, since System.exit from inside a shutdown hook waits on itself forever
   fun exit(code: Long): Nothing {
+    if (ending) {
+      System.out.flush()
+      System.err.flush()
+      Runtime.getRuntime().halt(code.toInt())
+    }
     System.exit(code.toInt())
     throw RuntimeException("unreachable")
+  }
+
+  // the handlers of the process's normal end (`listen` of "exit"), by the number `listen` answered, in the order they
+  // began; whether they have run (once) and are running now; whether a signal's default end has begun; and whether the
+  // hooks that run them are set. Guarded by `this`
+  private val exits = java.util.LinkedHashMap<Long, () -> Unit>()
+  @Volatile private var ended = false
+  @Volatile private var ending = false
+  @Volatile var bySignal = false
+  private var endHooked = false
+
+  // the JVM runs its shutdown hooks on every end: the main's return, System.exit, a raise nothing caught, AND the end
+  // its own TERM, INT and HUP handlers make (exit 128 plus the number). So each of those three is first heard here, the
+  // handler before it kept: this marks the end as a signal's and hands the signal on, and the hook then runs nothing,
+  // as node runs no `exit` listener on a signal's default end. A Term handler that listens for the signal replaces
+  // this one while it listens (`listen` keeps this as the handler before it), and an exit it calls runs the handlers
+  private class SignalEnd(@Volatile var prior: sun.misc.SignalHandler?) : sun.misc.SignalHandler {
+    override fun handle(signal: sun.misc.Signal) {
+      current.bySignal = true
+      val handOn = prior
+      if (handOn == null) {
+        Runtime.getRuntime().halt(128 + signal.number)
+        return
+      }
+      try {
+        handOn.handle(signal)
+      } catch (problem: java.lang.Exception) {
+        Runtime.getRuntime().halt(128 + signal.number)
+      }
+    }
+  }
+
+  // every exit handler, in the order they began, once, on the shutdown hook's thread: Kotlin's module values are
+  // globals, so the thread does not matter
+  private fun runExits() {
+    val called = synchronized(this) {
+      if (ended || bySignal) return
+      ended = true
+      exits.values.toList()
+    }
+    ending = true
+    for (handler in called) {
+      handler()
+    }
+    ending = false
+  }
+
+  // the answer is the number `unlisten` takes, from the signals' count
+  private fun listenExit(handler: () -> Unit): Long {
+    synchronized(this) {
+      last += 1
+      exits[last] = handler
+      if (!endHooked) {
+        endHooked = true
+        for (name in kotlin.collections.listOf("TERM", "INT", "HUP")) {
+          try {
+            val prior = before[name]
+            if (prior != null) {
+              before[name] = SignalEnd(prior)
+            } else {
+              val end = SignalEnd(null)
+              end.prior = sun.misc.Signal.handle(sun.misc.Signal(name), end)
+            }
+          } catch (problem: java.lang.Exception) {
+            // a signal the JVM does not let us hear (ignored at start, or -Xrs): its end is not ours to mark
+          }
+        }
+        Runtime.getRuntime().addShutdownHook(Thread { runExits() })
+      }
+      return last
+    }
   }
 
   // the JVM's name of a signal `listen` takes, null for any other
@@ -74,6 +153,7 @@ object current {
   // node, rust and swift (ruling 1787): a real handler through sun.misc.Signal, never a shutdown hook, which runs only
   // once the JVM is already ending
   fun listen(signal: String, handler: () -> Unit): Long {
+    if (signal == "exit") return listenExit(handler)
     val name = signalName(signal) ?: return 0L
     synchronized(this) {
       if (!before.containsKey(name)) {
@@ -89,6 +169,7 @@ object current {
   // comes back (the JVM's own, which ends the program), as it was before anything listened
   fun unlisten(id: Long) {
     synchronized(this) {
+      if (exits.remove(id) != null) return
       val gone = listening.remove(id) ?: return
       val name = gone.first
       if (listening.values.none { it.first == name }) {
@@ -100,6 +181,7 @@ object current {
 
   // how many handlers listen for `signal` now, 0 for any other name
   fun listeningCount(signal: String): Long {
+    if (signal == "exit") return synchronized(this) { exits.size.toLong() }
     val name = signalName(signal) ?: return 0L
     return synchronized(this) { listening.values.count { it.first == name }.toLong() }
   }

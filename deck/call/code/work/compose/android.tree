@@ -50,6 +50,7 @@ load ./toolchain
   find compile-whole
   find stage-entry
   find nul-text
+  find write-or-raise
 
 load ../workers/kotlin-compiler
   find kotlinc
@@ -66,12 +67,42 @@ load ../build/host-faces
 load @term/make/compile/kotlin-program
   find emit-kotlin
 
+# node's path module, over `/` on every backend
+load @term/base/path
+  find join, name base-join
+  find file-name, name base-file-name
+
+# existsSync, readFileSync, statSync, readdirSync and renameSync on node
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find stat, name base-stat
+  find list, name base-list
+  find rename-path, name base-rename
+  find entry-kind
+
+# mkdirSync with recursive on node
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+# rmSync with recursive and force on node
+load @term/base/file/remove
+  find remove-all, name base-remove-all
+
+# createHash('sha256') of a text's UTF-8 bytes, as hex, without awaiting
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+# process.pid on node
+load @term/base/process/current
+  find read, name read-process-info
+
+# copyFileSync on node (term-self-host-001-1745)
+load @term/base/file/copy
+  find copy-path, name base-copy
+
 dock load
-  load <node:fs>, name node-fs
-  load <node:path>, name node-path
-  load <node:crypto>, name node-crypto
   load <node:child_process>, name node-child
-  load <global:process>, name host-process
   load <@term/make/code/compile/compile>, name compile-module
   load <@term/make/code/compile/native>, name native-module
 
@@ -98,13 +129,6 @@ form android-run-options
 
 form android-utf8
   link encoding, like text
-
-form android-make-folder
-  link recursive, like boolean
-
-form android-remove-folder
-  link recursive, like boolean
-  link force, like boolean
 
 # what an Android build is asked: as compose-ask (desktop.tree), and the app's package, `identifier`, and `assets`, the
 # files the APK carries, by name, which the program reads as `asset:<name>` (an emulator cannot read the build
@@ -294,14 +318,26 @@ task files-under
   like list, like text
 
   save found, make list
-  fork test, not(node-fs/exists-sync(dir))
+  fork test, not(base-exists(dir))
     hold
       back found
-  walk node-fs/readdir-sync(dir)
-    take name, like text
-    save full, node-path/join(dir, name)
-    save stat, node-fs/stat-sync(full)
-    fork test, stat/is-directory()
+  walk base-list(dir)
+    take entry
+    save name, entry/name
+    save full, base-join(dir, name)
+    # statSync follows a link, as readdir's own kind does not
+    save stat, base-stat(full)
+    save deep, false
+    sift stat/kind
+      case directory
+        save deep, true
+      case file
+        save deep, false
+      case link
+        save deep, false
+      case other
+        save deep, false
+    fork test, deep
       hold
         walk files-under(full, suffix)
           take one, like text
@@ -323,7 +359,7 @@ task dex-files
 task android-cache
   like text
 
-  back node-path/join(runtime-cache(), <..>, <compose-android>)
+  back base-join(runtime-cache(), <../compose-android>)
 
 # d8 over one jar, against everything it calls, so d8 can desugar across the boundary as one dexing of the whole did
 task run-d8
@@ -346,7 +382,7 @@ task run-d8
   args/push(<--output>)
   args/push(out)
   args/push(jar)
-  run-step(node-path/join(tools/build-tools, <d8>), args)
+  run-step(base-join(tools/build-tools, <d8>), args)
 
 # ---- the kept folders ----
 
@@ -362,15 +398,15 @@ task kept-whole
   take dir, like text
   like boolean
 
-  save list, node-path/join(dir, kept-list-name())
-  fork test, not(node-fs/exists-sync(list))
+  save list, base-join(dir, kept-list-name())
+  fork test, not(base-exists(list))
     hold
       back false
-  walk split-on(node-fs/read-file-sync(list, <utf8>), <\n>)
+  walk split-on(base-read(list), <\n>)
     take one, like text
     fork test, not(is-equal(one, <>))
       hold
-        fork test, not(node-fs/exists-sync(node-path/join(dir, one)))
+        fork test, not(base-exists(base-join(dir, one)))
           hold
             back false
   back true
@@ -384,21 +420,21 @@ task kept
   take stage, like kept-stage
   like text
 
-  save done, node-path/join(root, key)
-  fork test, and(node-fs/exists-sync(done), kept-whole(done))
+  save done, base-join(root, key)
+  fork test, and(base-exists(done), kept-whole(done))
     hold
       back done
 
-  node-fs/rm-sync(done, make(android-remove-folder, bind(recursive, true), bind(force, true)))
-  save fresh, node-path/join(root, <{key}.{host-process/pid}.{now-ms()}>)
-  node-fs/mkdir-sync(fresh, make(android-make-folder, bind(recursive, true)))
+  base-remove-all(done)
+  save fresh, base-join(root, <{key}.{read-process-info()/id}.{now-ms()}>)
+  base-make-folder(fresh)
 
   fork
     mark unsafe
     make-kept-stage(stage, fresh)
   halt take
     take problem
-    node-fs/rm-sync(fresh, make(android-remove-folder, bind(recursive, true), bind(force, true)))
+    base-remove-all(fresh)
     halt kink, problem
 
   # every file the stage made, by its path inside the folder, for `kept-whole` to find again
@@ -407,15 +443,12 @@ task kept
   walk files-under(fresh, <>)
     take one, like text
     inside/push(units-from(one, cut))
-  node-fs/write-file-sync(node-path/join(fresh, kept-list-name()), <{join-on(inside, <\n>)}\n>)
+  write-or-raise(base-join(fresh, kept-list-name()), <{join-on(inside, <\n>)}\n>)
 
-  fork
-    mark unsafe
-    node-fs/rename-sync(fresh, done)
-  halt take
-    take problem
-    # another build finished the same stage first: its folder is the same, and this one goes
-    node-fs/rm-sync(fresh, make(android-remove-folder, bind(recursive, true), bind(force, true)))
+  # a rename that was not made: another build finished the same stage first, its folder is the same, and this one goes
+  fork test, not(base-rename(fresh, done))
+    hold
+      base-remove-all(fresh)
   back done
 
 # make one kept folder's content into `into`
@@ -441,9 +474,22 @@ task make-kept-stage
       walk dex-jars
         take jar, like text
         args/push(jar)
-      run-step(node-path/join(dex-tools/build-tools, <d8>), args)
+      run-step(base-join(dex-tools/build-tools, <d8>), args)
     case runtime-dex
       run-d8(runtime-tools, into, runtime-jar, runtime-against)
+
+# a file name with `suffix` cut off its end, as node's `basename(path, suffix)` cuts it: only when the name ends with it
+# and is more than it
+task name-without
+  take name, like text
+  take suffix, like text
+  like text
+  mark private
+
+  fork test, and(ends-with-units(name, suffix), not(is-equal(name, suffix)))
+    hold
+      back head-units(name, subtract(unit-length(name), unit-length(suffix)))
+  back name
 
 # a key for what a stage is made from: its parts, and each FILE's size and time, so a library the toolchain replaced
 # is a new key
@@ -458,11 +504,9 @@ task key-of
     all/push(part)
   walk files
     take one, like text
-    save stat, node-fs/stat-sync(one)
-    all/push(<{one}:{stat/size}:{stat/mtime-ms}>)
-  save hash, node-crypto/create-hash(<sha256>)
-  save hashed, hash/update(join-on(all, nul-text()))
-  back head-units(hashed/digest(<hex>), 32)
+    save stat, base-stat(one)
+    all/push(<{one}:{stat/size}:{stat/changed}>)
+  back head-units(digest-sha256-text(join-on(all, nul-text())), 32)
 
 # ---- the libraries and the link ----
 
@@ -487,8 +531,8 @@ task unpack-libraries
     take aar, like text
     fork test, ends-with-units(aar, <.aar>)
       hold
-        save unpacked, node-path/join(into, <aar>, <{index}>)
-        node-fs/mkdir-sync(unpacked, make(android-make-folder, bind(recursive, true)))
+        save unpacked, base-join(into, <aar/{index}>)
+        base-make-folder(unpacked)
         save unzip, make list
         unzip/push(<-q>)
         unzip/push(<-o>)
@@ -496,35 +540,35 @@ task unpack-libraries
         unzip/push(<-d>)
         unzip/push(unpacked)
         run-step(<unzip>, unzip)
-        save classes, node-path/join(unpacked, <classes.jar>)
-        fork test, node-fs/exists-sync(classes)
+        save classes, base-join(unpacked, <classes.jar>)
+        fork test, base-exists(classes)
           hold
             jars/push(classes)
-        walk files-under(node-path/join(unpacked, <libs>), <.jar>)
+        walk files-under(base-join(unpacked, <libs>), <.jar>)
           take bundled, like text
           jars/push(bundled)
-        save manifest, node-path/join(unpacked, <AndroidManifest.xml>)
-        fork test, node-fs/exists-sync(manifest)
+        save manifest, base-join(unpacked, <AndroidManifest.xml>)
+        fork test, base-exists(manifest)
           hold
-            save found, manifest-package(node-fs/read-file-sync(manifest, <utf8>))
+            save found, manifest-package(base-read(manifest))
             fork test, and(not(is-equal(found, <>)), not(contains(packages, found)))
               hold
                 packages/push(found)
 
         # its resources compiled, when it has any
-        save res, node-path/join(unpacked, <res>)
+        save res, base-join(unpacked, <res>)
         save resources, files-under(res, <>)
         fork test, is-above(resources/length, 0)
           hold
-            save flat, node-path/join(into, <flat>, <{index}.zip>)
-            node-fs/mkdir-sync(node-path/join(into, <flat>), make(android-make-folder, bind(recursive, true)))
+            save flat, base-join(into, <flat/{index}.zip>)
+            base-make-folder(base-join(into, <flat>))
             save compile, make list
             compile/push(<compile>)
             compile/push(<--dir>)
             compile/push(res)
             compile/push(<-o>)
             compile/push(flat)
-            run-step(node-path/join(tools/build-tools, <aapt2>), compile)
+            run-step(base-join(tools/build-tools, <aapt2>), compile)
             flats/push(flat)
         save index, add(index, 1)
 
@@ -538,7 +582,7 @@ task unpack-libraries
   walk flats
     take one, like text
     inside-flats/push(inside-of(one, into, cut))
-  node-fs/write-file-sync(node-path/join(into, <libraries.json>), libraries-json(inside-jars, inside-flats, packages))
+  write-or-raise(base-join(into, <libraries.json>), libraries-json(inside-jars, inside-flats, packages))
 
 # a path inside the kept folder written relative to it, any other as it is
 task inside-of
@@ -561,7 +605,7 @@ task listed-at
   fork test, starts-with-units(one, </>)
     hold
       back one
-  back node-path/join(dir, one)
+  back base-join(dir, one)
 
 # 2. the libraries unpacked, made once per library set
 task prepare-android-libraries
@@ -574,8 +618,8 @@ task prepare-android-libraries
   parts/push(tools/build-tools)
   save key, key-of(parts, files)
   save stage, make(library-set, bind(library-files, files), bind(library-tools, tools))
-  save dir, kept(node-path/join(android-cache(), <libraries>), key, stage)
-  save listed, libraries-listed(node-fs/read-file-sync(node-path/join(dir, <libraries.json>), <utf8>))
+  save dir, kept(base-join(android-cache(), <libraries>), key, stage)
+  save listed, libraries-listed(base-read(base-join(dir, <libraries.json>)))
   save jars, make list
   walk listed/jars
     take one, like text
@@ -600,21 +644,21 @@ task link-into
   take into, like text
   like void
 
-  save manifest, node-path/join(into, <AndroidManifest.xml>)
-  node-fs/write-file-sync(manifest, manifest-text)
+  save manifest, base-join(into, <AndroidManifest.xml>)
+  write-or-raise(manifest, manifest-text)
 
   # the files the APK carries, in one folder aapt2 adds as the APK's assets
-  save asset-dir, node-path/join(into, <assets>)
-  node-fs/mkdir-sync(asset-dir, make(android-make-folder, bind(recursive, true)))
+  save asset-dir, base-join(into, <assets>)
+  base-make-folder(asset-dir)
   walk entries-of(assets)
     take entry, like list, like dynamic
-    node-fs/copy-file-sync(<{entry/1}>, node-path/join(asset-dir, <{entry/0}>))
+    base-copy(<{entry/1}>, base-join(asset-dir, <{entry/0}>))
 
-  save generated, node-path/join(into, <gen>)
+  save generated, base-join(into, <gen>)
   save args, make list
   args/push(<link>)
   args/push(<-o>)
-  args/push(node-path/join(into, <base.apk>))
+  args/push(base-join(into, <base.apk>))
   args/push(<-I>)
   args/push(tools/platform)
   args/push(<--manifest>)
@@ -632,11 +676,11 @@ task link-into
     take flat, like text
     args/push(<-R>)
     args/push(flat)
-  run-step(node-path/join(tools/build-tools, <aapt2>), args)
+  run-step(base-join(tools/build-tools, <aapt2>), args)
 
   # the R classes, compiled and dexed
-  save r-classes, node-path/join(into, <r>)
-  node-fs/mkdir-sync(r-classes, make(android-make-folder, bind(recursive, true)))
+  save r-classes, base-join(into, <r>)
+  base-make-folder(r-classes)
   save javac, make list
   javac/push(<--release>)
   javac/push(<17>)
@@ -649,12 +693,12 @@ task link-into
   run-step(<javac>, javac)
   save jar, make list
   jar/push(<cf>)
-  jar/push(node-path/join(into, <r.jar>))
+  jar/push(base-join(into, <r.jar>))
   jar/push(<-C>)
   jar/push(r-classes)
   jar/push(<.>)
   run-step(<jar>, jar)
-  node-fs/mkdir-sync(node-path/join(into, <r-dex>), make(android-make-folder, bind(recursive, true)))
+  base-make-folder(base-join(into, <r-dex>))
   save dex, make list
   dex/push(<--release>)
   dex/push(<--lib>)
@@ -662,9 +706,9 @@ task link-into
   dex/push(<--min-api>)
   dex/push(<{minimum-sdk()}>)
   dex/push(<--output>)
-  dex/push(node-path/join(into, <r-dex>))
-  dex/push(node-path/join(into, <r.jar>))
-  run-step(node-path/join(tools/build-tools, <d8>), dex)
+  dex/push(base-join(into, <r-dex>))
+  dex/push(base-join(into, <r.jar>))
+  run-step(base-join(tools/build-tools, <d8>), dex)
 
 # 3. the link, made once per library set, package, label and assets. `native` is the program's native half, whose
 # device capabilities decide the permissions declared (device-declare.ts): part of the manifest's text, so of the
@@ -691,8 +735,8 @@ task link-android-app
     files/push(<{member-of(assets, one)}>)
   save key, key-of(parts, files)
   save stage, make(app-link, bind(link-libraries, libraries), bind(link-tools, tools), bind(manifest-text, manifest-text), bind(link-assets, assets))
-  save dir, kept(node-path/join(android-cache(), <link>), key, stage)
-  back make(android-linked, bind(base, node-path/join(dir, <base.apk>)), bind(r-jar, node-path/join(dir, <r.jar>)), bind(r-dex, node-path/join(dir, <r-dex>)))
+  save dir, kept(base-join(android-cache(), <link>), key, stage)
+  back make(android-linked, bind(base, base-join(dir, <base.apk>)), bind(r-jar, base-join(dir, <r.jar>)), bind(r-dex, base-join(dir, <r-dex>)))
 
 # ---- the build ----
 
@@ -713,9 +757,9 @@ task build-compose-android
   save text, ask/text
   save identifier, ask/identifier
   save assets, value-or(ask/assets, empty-record())
-  save work, node-path/join(ask/dir, <{name}-android>)
-  node-fs/rm-sync(work, make(android-remove-folder, bind(recursive, true), bind(force, true)))
-  node-fs/mkdir-sync(work, make(android-make-folder, bind(recursive, true)))
+  save work, base-join(ask/dir, <{name}-android>)
+  base-remove-all(work)
+  base-make-folder(work)
 
   # the `compose-android` env: Android's natives, the toolkit dom, and the runtime the prelude finds for it,
   # deck/site/code/dom/native/toolkit/runtime/compose-android/native-view.kt (the shared Compose runtime and the
@@ -805,14 +849,14 @@ task build-compose-android
   fork
     mark unsafe
     save dex-started, now-ms()
-    save library-dex, kept(node-path/join(android-cache(), <dex>), libraries/key, make(library-dex, bind(dex-tools, tools), bind(dex-jars, libraries/jars)))
+    save library-dex, kept(base-join(android-cache(), <dex>), libraries/key, make(library-dex, bind(dex-tools, tools), bind(dex-jars, libraries/jars)))
     stages/push(stage-entry(<library dex>, subtract(now-ms(), dex-started)))
   halt take
     take problem
     back make(failed, bind(stage, <d8>), bind(reason, failure-of(problem)))
 
   # 4. the program, with the Compose plugin, against android.jar, the libraries and the R classes, its runtime kept
-  save app-jar, node-path/join(work, <app.jar>)
+  save app-jar, base-join(work, <app.jar>)
   save program-parts, make list
   program-parts/push(kotlin)
   program-parts/push(driver)
@@ -850,10 +894,10 @@ task build-compose-android
 
   # 5. the program dexed, and its runtime's dex, kept beside that runtime's jar. Each against everything it calls, so
   # d8 can desugar across the boundary as one dexing of the whole did
-  save program-dex, node-path/join(work, <dex>)
+  save program-dex, base-join(work, <dex>)
   fork
     mark unsafe
-    node-fs/mkdir-sync(program-dex, make(android-make-folder, bind(recursive, true)))
+    base-make-folder(program-dex)
     save program-against, make list
     walk compiled/runtime-jars
       take one, like text
@@ -880,9 +924,9 @@ task build-compose-android
       runtime-against/push(one)
     walk compiled/runtime-jars
       take jar, like text
-      save jar-name, node-path/basename(jar, <.jar>)
+      save jar-name, name-without(base-file-name(jar), <.jar>)
       save stage, make(runtime-dex, bind(runtime-tools, tools), bind(runtime-jar, jar), bind(runtime-against, runtime-against))
-      runtime-dexes/push(kept(node-path/join(android-cache(), <runtime-dex>), <{jar-name}-{libraries/key}>, stage))
+      runtime-dexes/push(kept(base-join(android-cache(), <runtime-dex>), <{jar-name}-{libraries/key}>, stage))
     stages/push(stage-entry(<runtime dex>, subtract(now-ms(), runtime-dex-started)))
   halt take
     take problem
@@ -890,15 +934,15 @@ task build-compose-android
 
   # 6. every dex into a copy of the base APK, numbered as Android loads them (classes.dex, classes2.dex, ...), aligned
   # and signed with the debug key, as the cask signs its own
-  save staged, node-path/join(work, <staged>)
-  save base, node-path/join(work, <{name}-base.apk>)
-  save aligned, node-path/join(work, <{name}-aligned.apk>)
-  save apk, node-path/join(work, <{name}.apk>)
+  save staged, base-join(work, <staged>)
+  save base, base-join(work, <{name}-base.apk>)
+  save aligned, base-join(work, <{name}-aligned.apk>)
+  save apk, base-join(work, <{name}.apk>)
   save home, <>
   fork test, has-variable(<HOME>)
     hold
       save home, variable(<HOME>)
-  save keystore, node-path/join(home, <.android>, <debug.keystore>)
+  save keystore, base-join(home, <.android/debug.keystore>)
 
   fork
     mark unsafe
@@ -926,7 +970,7 @@ task package-apk
   take keystore, like text
   like void
 
-  node-fs/mkdir-sync(staged, make(android-make-folder, bind(recursive, true)))
+  base-make-folder(staged)
   save folders, make list
   folders/push(program-dex)
   walk runtime-dexes
@@ -940,14 +984,14 @@ task package-apk
     take folder, like text
     walk dex-files(folder)
       take dex, like text
-      save to, node-path/join(staged, <classes.dex>)
+      save to, base-join(staged, <classes.dex>)
       fork test, is-above(index, 0)
         hold
-          save to, node-path/join(staged, <classes{add(index, 1)}.dex>)
-      node-fs/copy-file-sync(dex, to)
+          save to, base-join(staged, <classes{add(index, 1)}.dex>)
+      base-copy(dex, to)
       numbered/push(to)
       save index, add(index, 1)
-  node-fs/copy-file-sync(linked/base, base)
+  base-copy(linked/base, base)
   save zip, make list
   zip/push(<-q>)
   zip/push(<-j>)
@@ -962,11 +1006,11 @@ task package-apk
   align/push(<4>)
   align/push(base)
   align/push(aligned)
-  run-step(node-path/join(tools/build-tools, <zipalign>), align)
+  run-step(base-join(tools/build-tools, <zipalign>), align)
 
-  fork test, not(node-fs/exists-sync(keystore))
+  fork test, not(base-exists(keystore))
     hold
-      node-fs/mkdir-sync(node-path/join(keystore, <..>), make(android-make-folder, bind(recursive, true)))
+      base-make-folder(base-join(keystore, <..>))
       save key, make list
       key/push(<-genkeypair>)
       key/push(<-keystore>)
@@ -1000,7 +1044,7 @@ task package-apk
   sign/push(<--out>)
   sign/push(apk)
   sign/push(aligned)
-  run-step(node-path/join(tools/build-tools, <apksigner>), sign)
+  run-step(base-join(tools/build-tools, <apksigner>), sign)
 
 # the toolchain script (toolchain.tree), read here before the libraries are listed, as the original read it outside
 # that step's guard: a missing script is thrown, not reported

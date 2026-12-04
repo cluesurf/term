@@ -130,12 +130,14 @@ const BROWSER_GAP = [
 // a file one native target cannot answer, each a named skip there with its reason, never a pass (D025, item 0190)
 const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   // @term/base/find reaches its driver through native/node/find/send only; the native hosts come with the OS backends
-  // (note/project/term/find, spec section 2)
-  ...(['rust', 'swift', 'kotlin'] as Native[]).map(env => ({
+  // (note/project/term/find, spec section 2, decision 006: find/send is absent on rust, swift and kotlin on purpose).
+  // Every test of find loads it: find.tree through the engine, iterm.tree through find/tool/iterm, whose program the
+  // front end refuses for want of find/send on each native (item term-self-host-001-1896)
+  ...(['rust', 'swift', 'kotlin'] as Native[]).flatMap(env => ['find', 'iterm'].map(name => ({
     env,
-    file: 'deck/base/test/find/find.tree',
+    file: `deck/base/test/find/${name}.tree`,
     reason: 'find has a node driver host only so far (native/node/find/send), the native hosts are a later item',
-  })),
+  }))),
   // one DispatchSource kqueue source on the watched path (note/project/term/stdlib/native-async-file-and-server.md)
   {
     env: 'swift',

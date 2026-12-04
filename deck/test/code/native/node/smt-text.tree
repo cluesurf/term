@@ -1,16 +1,336 @@
-# node's solver binding, through the smt-text runtime shim (runtime/smt-text.ts, z3-solver in WebAssembly). Internal:
-# smt-query.tree reaches it through `@term/test/native/{platform}/smt-text` and calls `evaluate-smt`.
+# node's solver binding in Term over host binds (decision 132 point 1, decision 143, item term-self-host-001-1076):
+# SMT-LIB2 text in, Z3's answer out. Z3 is the `z3-solver` package (WebAssembly), opened once on first use. Every host
+# call is a bind, one host expression each, and the decisions (the one-at-a-time queue, the retry on an error answer,
+# the heap copy freed only after the answer) are Term tasks. Internal: smt-query.tree reaches it through
+# `@term/test/native/{platform}/smt-text` and calls `evaluate-smt`, and the browser twin loads this file's task, so
+# every bind carries a `case browser` with the node text (base-gate's browser leg runs it under node's web globals).
+#
+# The package is resolved from the working directory, because the module this is emitted into may be written anywhere
+# (`term test` writes it to a temporary directory, where no package resolves).
+#
+# The script is copied to Z3's heap and freed only once the answer is back. The package's own `eval_smtlib2_string`
+# passes it as a ccall 'string', which Emscripten writes on the main thread's stack and releases the moment ccall
+# returns, while the call itself runs on a worker thread that reads the text later. Now and then the main thread
+# reused that stack first, Z3 read a script cut short, and answered a valid query with `(error "... invalid
+# s-expression, unexpected end of file")`: 3 in 10,000 queries on one context, 0 in 30,000 once copied
+# (term-cli-in-term-0128). The line in that error is large because Z3 counts lines across every script a context
+# reads; the count is harmless and is not the cause.
+#
+# An answer whose first line is an error is never handed on as an answer: the context is dropped and the query asked
+# once more on a fresh one. A second error goes back as it is, and smt-query.tree's `check-sat` raises on it.
+#
+# One call runs at a time. z3-solver runs its async calls on one worker and refuses a second while one is out ("you
+# can't execute multiple async functions at the same time"), so callers that ask at once (concurrency.tree's
+# map-concurrent over proofs) each wait for the call before theirs. The queue holds the whole of a call, the retry and
+# the swap of a dropped context included, so no query ever runs on a context being replaced (term-cli-in-term-0173,
+# test/smt-text-queue.tree).
 
 dock load
-  load <global:smt-text>, name smt-text
+  load <node:module>, name smt-node-module
 
-# Z3's answer to one SMT-LIB2 script. A task, never the dock alias found from smt-query.tree: `term test` builds the two
-# as separate units, and a found alias reached smt-query's as an undefined `smtText` (item 1075)
+dock load
+  load <node:path>, name smt-node-path
+
+dock load
+  load <node:url>, name smt-node-url
+
+load @term/base/text
+  find trim-start, name smt-trim-start
+  find starts-with, name smt-starts-with
+
+# --- the module's own cell: the solver once opened, its context, and the tail of the queue
+
+bind smt-make-cell
+  like dynamic
+  case node
+    text <(\{ smtSolver: undefined as any, smtContext: undefined as any, smtTail: Promise.resolve() as Promise\<unknown\> \})>
+  case browser
+    text <(\{ smtSolver: undefined as any, smtContext: undefined as any, smtTail: Promise.resolve() as Promise\<unknown\> \})>
+
+host smt-cell
+  call smt-make-cell
+
+# --- the queue: a call takes its turn at once (the tail moves to a turn that opens when this call ends), waits for the
+# turn before it, and opens its own when it answers or raises
+
+bind smt-turn-take
+  take cell, like dynamic
+  like dynamic
+  case node
+    text <((smtQueue: any) =\> \{ const smtBefore = smtQueue.smtTail; let smtOpen: () =\> void = () =\> undefined; smtQueue.smtTail = new Promise\<void\>((smtDone) =\> \{ smtOpen = smtDone \}); return \{ smtBefore, smtOpen \} \})($cell)>
+  case browser
+    text <((smtQueue: any) =\> \{ const smtBefore = smtQueue.smtTail; let smtOpen: () =\> void = () =\> undefined; smtQueue.smtTail = new Promise\<void\>((smtDone) =\> \{ smtOpen = smtDone \}); return \{ smtBefore, smtOpen \} \})($cell)>
+
+bind smt-turn-before
+  take turn, like dynamic
+  like dynamic
+  case node
+    text <($turn).smtBefore>
+  case browser
+    text <($turn).smtBefore>
+
+bind smt-turn-open
+  take turn, like dynamic
+  like void
+  case node
+    text <($turn).smtOpen()>
+  case browser
+    text <($turn).smtOpen()>
+
+# --- the solver, opened once: its promise is kept, so a failed open fails every later call alike
+
+bind smt-solver-absent
+  take cell, like dynamic
+  like boolean
+  case node
+    text <(($cell).smtSolver === undefined)>
+  case browser
+    text <(($cell).smtSolver === undefined)>
+
+bind smt-work-directory
+  like text
+  case node
+    text <process.cwd()>
+  case browser
+    text <process.cwd()>
+
+bind smt-resolve-solver
+  take require, like dynamic
+  like text
+  case node
+    text <($require).resolve('z3-solver')>
+  case browser
+    text <($require).resolve('z3-solver')>
+
+bind smt-file-address
+  take address, like dynamic
+  like text
+  case node
+    text <($address).href>
+  case browser
+    text <($address).href>
+
+bind smt-solver-open
+  take cell, like dynamic
+  take address, like text
+  like void
+  case node
+    text <((smtKeep: any, smtAt: string) =\> \{ smtKeep.smtSolver = import(smtAt).then((smtModule: any) =\> smtModule.init()) \})($cell, $address)>
+  case browser
+    text <((smtKeep: any, smtAt: string) =\> \{ smtKeep.smtSolver = import(smtAt).then((smtModule: any) =\> smtModule.init()) \})($cell, $address)>
+
+bind smt-solver-opened
+  take cell, like dynamic
+  like dynamic
+  case node
+    text <($cell).smtSolver>
+  case browser
+    text <($cell).smtSolver>
+
+# --- the context: made on first use, replaced after an error answer
+
+bind smt-context-held
+  take cell, like dynamic
+  take solver, like dynamic
+  like dynamic
+  case node
+    text <((smtKeep: any, smtZ3: any) =\> (smtKeep.smtContext ??= smtZ3.mk_context(smtZ3.mk_config())))($cell, ($solver).Z3)>
+  case browser
+    text <((smtKeep: any, smtZ3: any) =\> (smtKeep.smtContext ??= smtZ3.mk_context(smtZ3.mk_config())))($cell, ($solver).Z3)>
+
+bind smt-context-renew
+  take cell, like dynamic
+  take solver, like dynamic
+  like dynamic
+  case node
+    text <((smtKeep: any, smtZ3: any) =\> \{ smtZ3.del_context(smtKeep.smtContext); return (smtKeep.smtContext = smtZ3.mk_context(smtZ3.mk_config())) \})($cell, ($solver).Z3)>
+  case browser
+    text <((smtKeep: any, smtZ3: any) =\> \{ smtZ3.del_context(smtKeep.smtContext); return (smtKeep.smtContext = smtZ3.mk_context(smtZ3.mk_config())) \})($cell, ($solver).Z3)>
+
+# --- Z3's heap: the script as UTF-8 with a closing zero, the call on its worker, the free
+
+bind smt-script-bytes
+  take script, like text
+  like dynamic
+  case node
+    text <new TextEncoder().encode($script)>
+  case browser
+    text <new TextEncoder().encode($script)>
+
+bind smt-heap-take
+  take solver, like dynamic
+  take bytes, like dynamic
+  like number
+  case node
+    text <((smtEm: any, smtBytes: Uint8Array) =\> smtEm._malloc(smtBytes.length + 1))(($solver).em, $bytes)>
+  case browser
+    text <((smtEm: any, smtBytes: Uint8Array) =\> smtEm._malloc(smtBytes.length + 1))(($solver).em, $bytes)>
+
+# HEAPU8 is read after the malloc, which may have grown the memory and replaced the view
+bind smt-heap-put
+  take solver, like dynamic
+  take bytes, like dynamic
+  take at, like number
+  like void
+  case node
+    text <((smtEm: any, smtBytes: Uint8Array, smtAt: number) =\> \{ smtEm.HEAPU8.set(smtBytes, smtAt); smtEm.HEAPU8[smtAt + smtBytes.length] = 0 \})(($solver).em, $bytes, $at)>
+  case browser
+    text <((smtEm: any, smtBytes: Uint8Array, smtAt: number) =\> \{ smtEm.HEAPU8.set(smtBytes, smtAt); smtEm.HEAPU8[smtAt + smtBytes.length] = 0 \})(($solver).em, $bytes, $at)>
+
+bind smt-heap-ask
+  take solver, like dynamic
+  take context, like dynamic
+  take at, like number
+  like dynamic
+  case node
+    text <((smtEm: any, smtContextAt: any, smtAt: number) =\> smtEm.async_call(() =\> smtEm._async_Z3_eval_smtlib2_string(smtContextAt, smtAt)))(($solver).em, $context, $at)>
+  case browser
+    text <((smtEm: any, smtContextAt: any, smtAt: number) =\> smtEm.async_call(() =\> smtEm._async_Z3_eval_smtlib2_string(smtContextAt, smtAt)))(($solver).em, $context, $at)>
+
+bind smt-heap-free
+  take solver, like dynamic
+  take at, like number
+  like void
+  case node
+    text <($solver).em._free($at)>
+  case browser
+    text <($solver).em._free($at)>
+
+# --- the Term tasks
+
+# the solver, opened on the first call
+task smt-solver
+  mark async
+  mark private
+  like dynamic
+
+  fork test
+    hook test
+      call smt-solver-absent
+        read smt-cell
+    hook hold
+      save anchor
+        call smt-node-path/join
+          call smt-work-directory
+          text <noop.js>
+      save found
+        call smt-resolve-solver
+          call smt-node-module/createRequire
+            read anchor
+      save address
+        call smt-file-address
+          call smt-node-url/pathToFileURL
+            read found
+      call smt-solver-open
+        read smt-cell
+        read address
+  send back
+    call smt-solver-opened
+      read smt-cell
+      wait true
+
+# Z3's answer to one script on one context, the script copied to Z3's heap and freed only once the answer is back,
+# whether it answered or raised
+task smt-ask-on
+  mark async
+  mark private
+  take solver, like dynamic
+  take context, like dynamic
+  take script, like text
+  like text
+
+  save bytes
+    call smt-script-bytes
+      read script
+  save at
+    call smt-heap-take
+      read solver
+      read bytes
+  call smt-heap-put
+    read solver
+    read bytes
+    read at
+  save answer, <>
+  fork
+    mark unsafe
+    save answer
+      call smt-heap-ask
+        read solver
+        read context
+        read at
+        wait true
+  halt take
+    take problem
+    call smt-heap-free
+      read solver
+      read at
+    halt kink, problem
+  call smt-heap-free
+    read solver
+    read at
+  send back, answer
+
+# one call, on its turn: an answer whose first line is an error is asked once more on a fresh context
+task smt-evaluate-now
+  mark async
+  mark private
+  take script, like text
+  like text
+
+  save solver
+    call smt-solver
+  save context
+    call smt-context-held
+      read smt-cell
+      read solver
+  save answer
+    call smt-ask-on
+      read solver
+      read context
+      read script
+  fork test
+    hook test
+      call not
+        call smt-starts-with
+          call smt-trim-start
+            read answer
+          text <(error>
+    hook hold
+      send back, answer
+  save renewed
+    call smt-context-renew
+      read smt-cell
+      read solver
+  send back
+    call smt-ask-on
+      read solver
+      read renewed
+      read script
+
+# Z3's answer to one SMT-LIB2 script, one call at a time. The turn is taken before the first wait, so calls run in the
+# order they were asked, and a raise goes to its caller while the queue moves on
 task evaluate-smt
   mark async
   take script, like text
   like text
-  send back
-    call smt-text/evaluate
-      read script
-      wait true
+
+  save turn
+    call smt-turn-take
+      read smt-cell
+  call smt-turn-before
+    read turn
+    wait true
+  save answer, <>
+  fork
+    mark unsafe
+    save answer
+      call smt-evaluate-now
+        read script
+  halt take
+    take problem
+    call smt-turn-open
+      read turn
+    halt kink, problem
+  call smt-turn-open
+    read turn
+  send back, answer

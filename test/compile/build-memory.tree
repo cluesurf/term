@@ -1,0 +1,109 @@
+note <Does a project build hold memory FLAT as the file count grows?>
+
+# Ported from build-memory.ts by statement (item 0569), its one `ok` as one test. `@term/bind` once exhausted an 8 GB heap:
+# the compile cache kept one full compile result per ENTRY FILE, about 370 KB each, and its hit rate in a project build is
+# zero by construction. Both caches are LRU-bounded now. The compiler is correct either way, and a build that runs out of
+# memory at 3,000 files passes every suite at 300, so what is asserted is the SHAPE of the curve: retained heap after a
+# forced collection at a low and a high file count, the second at most a small multiple of the first.
+#
+# The files are the first of deck/bind's, the largest package, compiled one at a time through one compile cache, as a
+# project build does: the node stdlib over the project, each file's deck read as the project's. compile/cache and
+# call/make are the subject (decision 106). The original ran under `node --expose-gc` (pnpm term:build-memory). term test's
+# node has no such flag, so the one bind below sets it at run time and takes `gc` from a fresh context.
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find file-text
+
+load @term/base/console
+  find log
+
+dock load
+  load <@term/make/code/compile/cache>, name memory-cache
+  load <@term/call/code/make>, name memory-make
+  load <node:path>, name memory-path
+  load <node:v8>, name memory-v8
+  load <node:vm>, name memory-vm
+
+# the largest package in the tree, the only one big enough for the curve to show
+host package, memory-path/resolve(<deck/bind>)
+
+# how many files are compiled at the low and the high sample. The high one has to be several times the low, or a linear
+# leak and a flat curve look the same
+host low, 200
+host high, 1200
+
+# retained heap at the high sample may be at most this multiple of it at the low one. A leak of one full compile result
+# per file put the real ratio near 6 at these counts, and a flat curve sits near 1. Three is well clear of both
+host limit, 3
+
+# host native: term test's node has no --expose-gc, so the flag is set at run time and `gc` taken from a fresh context.
+# Two full collections, then the heap still in use, in MB: the RETAINED heap, not what the collector has not got to yet
+bind retained-mb
+  take v8, like dynamic
+  take vm, like dynamic
+  like number
+  case node
+    text <($v8.setFlagsFromString('--expose-gc'), $vm.runInNewContext('gc')(), $vm.runInNewContext('gc')(), Math.round(process.memoryUsage().heapUsed / 1048576))>
+
+# host value: the subject's own walk of a package, every platform's tree the node build reads, as a project build lists them
+bind tree-files-of
+  take module, like dynamic
+  take root, like text
+  like list, like text
+  case node
+    text <$module.findTreeFiles($root, [], 'node')>
+
+bind new-cache
+  take module, like dynamic
+  like dynamic
+  case node
+    text <new $module.CompileCache()>
+
+# what the walk saw: the files compiled, and the retained heap at each sample
+form tally
+  mark shared
+  link files, like number
+  link done, like number
+  link low-mb, like number
+  link high-mb, like number
+
+# compile the first `high` files of the package through one cache, reading the retained heap after `low` and `high` of them
+task measure
+  like tally
+
+  save files, tree-files-of(memory-make, package)
+  save now, make(tally, bind(files, files/length), bind(done, 0), bind(low-mb, 0), bind(high-mb, 0))
+  save cache, new-cache(memory-cache)
+  walk files
+    take file, like text
+    fork test, is-below(now/done, high)
+      hold
+        save out, compile-text(file-text(file), make(compile-choice, bind(file, file), bind(stdlib, <node>), bind(project, package), bind(project-deck, true), bind(cache, cache)))
+        save now/done, add(now/done, 1)
+        fork test, is-equal(now/done, low)
+          hold
+            save now/low-mb, retained-mb(memory-v8, memory-vm)
+        fork test, is-equal(now/done, high)
+          hold
+            save now/high-mb, retained-mb(memory-v8, memory-vm)
+  back now
+
+# the high sample's retained heap as a multiple of the low one's
+task ratio-of
+  take seen, like tally
+  like number
+
+  fork test, is-above(seen/low-mb, 0)
+    hold
+      back divide(seen/high-mb, seen/low-mb)
+  back 1000000
+
+test <retained heap at 1200 files is at most 3 times the heap at 200>
+  save seen, measure()
+  save ratio, ratio-of(seen)
+  log(<  {seen/low-mb} MB at {low} files, {seen/high-mb} MB at {high}, ratio {ratio} (limit {limit}), {seen/files} files in the package>)
+  want hold, is-maximum(high, seen/files)
+  want hold, is-equal(seen/done, high)
+  want hold, is-maximum(ratio, limit)

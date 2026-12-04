@@ -2,8 +2,8 @@
 //
 // The compiler reads Term through the grammar in `deck/mill/code/tree/code`. It cannot go looking for those files at
 // run time: a compiled project need not depend on `@term/mill`, and `host/line.js` is a single bundled file with
-// no package tree beside it. So the merged grammar text is generated into a Term data module the compiler docks
-// (compile/mill-grammar.tree), the same way `pnpm term:grammar-bundle` bakes the text grammars (decision 028 point 4:
+// no package tree beside it. So the merged grammar text is generated into a Term data module the compiler loads
+// (compile/mill-grammar.tree, three tasks that answer text and nothing else), the same way `pnpm term:grammar-bundle` bakes the text grammars (decision 028 point 4:
 // a generated file is generated Term, never TypeScript).
 //
 // Run from the Term root. Reports by default; writes only with `--commit`.
@@ -83,19 +83,6 @@ export function bakedOf(input: { role: string; mineText: string; mintText: strin
       'the two as compile/mill-running.tree reads them (compile/mill-grammar-text.tree), one JSON text',
       read,
     ),
-    '# the JSON text back as the three tables the mint grammar holds. A host value read once per process',
-    'bind grammar-of-json',
-    '  take text, like text',
-    '  like dynamic',
-    '  case node',
-    '    text <(() =\\> \\{ const read = JSON.parse($text); return \\{ mine: new Map(read.mine), mint: new Map(read.mint), lean: new Map(read.lean.map((rule) =\\> [rule, true])) \\} \\})()>',
-    '',
-    '# the grammar the compiler mills with: all compile/minting.tree needs',
-    'task read-grammar',
-    '  like dynamic',
-    '',
-    '  back grammar-of-json(baked-read-text())',
-    '',
   ].join('\n')
 }
 

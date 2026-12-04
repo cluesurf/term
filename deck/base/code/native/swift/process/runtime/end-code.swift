@@ -26,6 +26,9 @@ enum endCode {
             if endCode.kept < 0 || !Thread.isMainThread {
                 return
             }
+            // process/current's exit handlers, when any listen, run before the _exit below skips their atexit hook
+            // (hooks run last first). Posted by name, so this file needs no other runtime shim beside it
+            NotificationCenter.default.post(name: Notification.Name("term-process-ending"), object: nil)
             fflush(nil)
             _exit(endCode.kept)
         }
