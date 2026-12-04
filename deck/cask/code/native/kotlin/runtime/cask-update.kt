@@ -1,7 +1,7 @@
 // Over-the-air page updates on Android (native-dom-0023): the client half, the twin of the Apple one
 // (../../swift/runtime/cask-update.swift), which documents the order a launch runs in. The publisher is
-// deck/call/code/update.ts. Reached through ../cask.tree as `caskUpdate.launchPath`, `caskUpdate.check`,
-// `caskUpdate.ready`.
+// deck/call/code/work/self/page-update.tree. Reached through ../cask.tree as `caskUpdate.launchPath`,
+// `caskUpdate.check`, `caskUpdate.ready`.
 //
 // Two things differ from Apple, both because Android ships the app as an APK:
 //
@@ -11,17 +11,17 @@
 //   - the shipped page is the asset directory `page`, so the path for it is that name, which `load-bundle` loads as an
 //     asset. A downloaded update is a directory on disk, an absolute path, which `load-bundle` loads as a file
 //
-// Nothing here trusts the network: a manifest is used only after its exact bytes verify (SHA256withRSA) against the key
-// inside the APK, and an asset only after its sha256 equals the one the signed manifest names.
+// Nothing here trusts the network: a manifest is used only after its exact bytes verify (Ed25519) against the key
+// inside the APK (`update-key.ed25519`, the 32 raw bytes of the public key), and an asset only after its sha256 equals
+// the one the signed manifest names. The verify is @term/base's own: `eddsa.verify`, the runtime its
+// cryptography/signature `verify` forwards to on Kotlin, which ../cask.tree docks so it is in every cask program. It is
+// called here, on the worker thread, because a Term task cannot run off the main thread.
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import java.io.File
 import java.net.URL
-import java.security.KeyFactory
 import java.security.MessageDigest
-import java.security.Signature
-import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
@@ -75,8 +75,10 @@ object caskUpdate {
         File(updates(data), "launching").delete()
     }
 
-    // `sig=":<base64>:", keyid="root", alg="rsa-v1_5-sha256"`, the form the publisher writes
+    // `sig=":<base64>:", keyid="root", alg="ed25519"`, the form the publisher writes. A line naming any other
+    // algorithm is no signature
     private fun signature(header: String): ByteArray? {
+        if (!header.contains("alg=\"ed25519\"")) return null
         val start = header.indexOf("sig=\":")
         if (start < 0) return null
         val end = header.indexOf(":\"", start + 6)
@@ -89,15 +91,11 @@ object caskUpdate {
     }
 
     private fun verified(manifest: ByteArray, header: String): Boolean {
-        val der = asset("update-key.spki.der") ?: return false
+        val key = asset("update-key.ed25519") ?: return false
         val sig = signature(header) ?: return false
+        // eddsa.verify throws on a key or signature of the wrong length, which is no signature either
         return try {
-            val key = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(der))
-            Signature.getInstance("SHA256withRSA").run {
-                initVerify(key)
-                update(manifest)
-                verify(sig)
-            }
+            eddsa.verify(key, manifest, sig)
         } catch (_: kotlin.Exception) {
             false
         }

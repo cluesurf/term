@@ -21,7 +21,11 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
-import { carriesTests, preprocessTests } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noRewriteOptions,
+  preprocessTests,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
@@ -87,12 +91,12 @@ try {
 
     const text = readFileSync(file, 'utf8')
 
-    // the test preprocessor's own answer, the one `term make` and `term test` take (call/code/test-preprocess.ts)
+    // the test preprocessor's own answer, the one `term make` and `term test` take (call/code/work/preprocess/test-rewriting.tree)
     if (carriesTests(text)) {
       // written in the file's own folder under the scratch name would dirty the tree, so a relative load is left to
       // the file's own: test files load packages, and one that loads relatively is reported as what it is
       const lowered = join(scratch, at.replace(/\//g, '_'))
-      writeFileSync(lowered, preprocessTests(text).text)
+      writeFileSync(lowered, preprocessTests(text, noRewriteOptions()).text)
       rows.push({ at, how: 'test file', ...run(TERM, 'make', '--all', '--emit', 'node', lowered) })
     } else {
       rows.push({ at, how: 'other', ...run(dirname(file), 'make', '--all', '--emit', 'node', file) })

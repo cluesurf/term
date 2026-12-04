@@ -3,12 +3,14 @@
 # which holds the run. Like work/hook/running.tree, this file stays out of the native verb closures (halt, wake, mind):
 # every task here reads a JavaScript value, which has no meaning on Rust.
 #
-# THE INPUTS ARE THE CALLER'S OBJECTS. `set-output` takes yargs' argv, and `make-item`, `open-run`, `report`,
-# `progress` and `close-run` take the original's object shapes, reading each key as the original did: `x ?? d` where
+# THE INPUTS ARE THE CALLER'S OBJECTS. `make-item`, `open-run`, `report`, `progress` and `close-run` take the
+# original's object shapes, reading each key as the original did: `x ?? d` where
 # it wrote `??`, `x !== undefined` where it tested that, and the truth of `x` where it tested `if (x)`. So a caller
 # that leaves a key out, or passes `null`, is answered as the original answered it. A child process, a tool's run
-# (execFileSync), a thrown Error and the timers are node's too, so a toolchain step, a followed child, a batch of
-# problems and the failure nobody caught are here whole.
+# (execFileSync) and the timers are node's too, so a toolchain step, a followed child and a batch of problems are
+# here whole. The global flags are not: every opener hands printer.tree its typed `output-flags` (item
+# term-self-host-001-1752). Nor is the failure nobody caught: a caught raise ends the run through printer.tree's
+# fail-raised-run, and a failed step raises its run-failure (item term-self-host-001-1755).
 
 load @term/base/time
   find now
@@ -65,16 +67,12 @@ load @term/call/work/output/printer
   find run-closing
   find progress-input
   find no-spans
-  find output-setting
-  find output-flags
-  find make-output-setting
   find open-typed-run
   find report-typed
   find close-typed-run
   find step-typed-progress
   find keep-ticker
   find tick-live
-  find set-typed-output
   find is-run-open
   find held-runner
   find run-verb
@@ -87,9 +85,7 @@ load @term/call/work/output/printer
   find field
   find location
   find show-path
-  find is-bug-form
-  find fail-typed-run
-  find write-typed-crash-log
+  find raise-run-failure
 
 # ---- the caller's objects, read as the original read them ----
 
@@ -146,13 +142,6 @@ bind as-event
   case node
     text <($value)>
 
-# yargs' first positional, the command's verb: `String(flags._[0])` when there is one
-bind first-word
-  take flags, like dynamic
-  like text
-  case node
-    text <((($flags)._ && ($flags)._.length \> 0) ? String(($flags)._[0]) : "")>
-
 # `undefined`, what a variable that is not set reads as
 bind no-value
   like dynamic
@@ -168,38 +157,6 @@ bind start-ticker
   like number
   case node
     text <((timer) =\> (timer.unref(), Number(timer)))(setInterval($tick, $ms))>
-
-# ---- the flags ----
-
-# the flags, read once before any command runs (a yargs middleware), the tool's version for the opening item, and the
-# command's own verb (`argv._[0]`), so a failure before the command opens its run is still under its verb
-task set-output
-  take flags, like dynamic
-  take tool-version, like text
-  like void
-
-  # read into the printer's output-flags, which the native term's open-console builds too (term/compiler decision 019
-  # point 3): a `log` or `color` left out reads as the empty text, which is neither `json` nor a choice of color
-  save read
-    make output-flags
-      quiet(entry-or(flags, <quiet>, false))
-      verbose(entry-or(flags, <verbose>, false))
-      trace(entry-or(flags, <trace>, false))
-      log(entry-or(flags, <log>, <>))
-      color(entry-or(flags, <color>, <>))
-      utc(entry-or(flags, <utc>, false))
-      plain(entry-or(flags, <plain>, false))
-      strict(entry-or(flags, <strict>, false))
-      # yargs reads `--no-motion` as `motion: false`
-      motion(entry-or(flags, <motion>, true))
-      yes(entry-or(flags, <yes>, false))
-      raw(entry-or(flags, <raw>, false))
-      source(entry-or(flags, <source>, <>))
-      all(entry-or(flags, <all>, false))
-      version(tool-version)
-      verb(first-word(flags))
-
-  set-typed-output(make-output-setting(read))
 
 # ---- events ----
 
@@ -471,14 +428,6 @@ bind written-of
   case node
     text <`$\{$ran.error?.stdout ?? ""\}$\{$ran.error?.stderr ?? ""\}`>
 
-bind raise-tool-failure
-  take message, like text
-  take quote, like list, like text
-  take missing, like boolean
-  like void
-  case node
-    text <(() =\> \{ throw Object.assign(new Error($message), \{ expected: true, quote: $quote, failure: $missing ? "environment" : undefined \}) \})()>
-
 bind no-setting
   like dynamic
   case node
@@ -543,7 +492,7 @@ task print-bytes
 
 # a toolchain step run for its result (a compiler, a linker, a signer, a device bridge): its output is the TOOL's, so
 # it is never mixed into the run's own lines (section 15). On success its stdout is handed back. On failure the step
-# throws an error that names the tool and its exit, carrying the output as `quote`. A tool that is not installed is
+# raises a run-failure (printer.tree) that names the tool and its exit, carrying the output as `quote`. A tool that is not installed is
 # `environment`, exit 3. Under `--raw` the tool writes to the terminal as it runs
 task run-tool
   take command, like text
@@ -563,7 +512,11 @@ task run-tool
 
   save missing, is-missing(ran)
   save said, tool-failure-of(file-name(command), missing, signal-of(ran), status-of(ran), written-of(ran))
-  raise-tool-failure(said/message, said/quote, missing)
+  save failure, <>
+  fork test, missing
+    hold
+      save failure, <environment>
+  raise-run-failure(said/message, failure, said/quote)
   back <>
 
 # what one followed child holds between its events: the plain lines of the burst not yet quoted, the timer that
@@ -771,66 +724,6 @@ bind without-problem-cap
   case node
     text <(\{ ...($one), caps: \{ ...($one).caps, problems: 0 \} \})>
 
-# ---- a thrown error, read as the original read it ----
-
-bind is-error
-  take problem, like dynamic
-  like boolean
-  case node
-    text <($problem instanceof Error)>
-
-# `error.message` of an Error, `String(error)` of anything else
-bind message-of
-  take problem, like dynamic
-  like text
-  case node
-    text <($problem instanceof Error ? $problem.message : String($problem))>
-
-# the failure an Error names for itself, when it is one of section 18's: <usage>, <environment>, <bug>,
-# <interrupted>. Empty otherwise. Read with Reflect.get: an Error has no `failure` in TypeScript's own types
-bind failure-of
-  take problem, like dynamic
-  like text
-  case node
-    text <(($problem instanceof Error && ["usage", "environment", "bug", "interrupted"].includes(Reflect.get($problem, "failure")) && String(Reflect.get($problem, "failure"))) || "")>
-
-# JavaScript's own kind of error, which no input should be able to cause, unless the thrower said it expected it
-bind is-host-bug-kind
-  take problem, like dynamic
-  like boolean
-  case node
-    text <(($problem)?.expected !== true && [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind =\> $problem instanceof kind))>
-
-# the form a Term raise names (`defect`, `failure`, ...), read off the TermException every raise throws: an Error with
-# a text `form` and a `flow` list. Told by those fields, never by the class or its name, since each emitted unit has a
-# class of its own and a bundle may rename it (`_TermException` in a test build); empty for anything else. Read with
-# Reflect.get: an Error has no `form` or `flow` in TypeScript's own types
-bind raised-form-name
-  take problem, like dynamic
-  like text
-  case node
-    text <(($problem) instanceof Error && typeof Reflect.get($problem, "form") === "string" && Array.isArray(Reflect.get($problem, "flow")) ? String(Reflect.get($problem, "form")) : "")>
-
-# a BUG in the tool: JavaScript's own kind of error, or a Term raise of a form the printer judges a bug (a `defect`,
-# term/compiler decision 021 point 8)
-task is-bug-kind
-  take problem, like dynamic
-  like boolean
-
-  back or(is-host-bug-kind(problem), is-bug-form(raised-form-name(problem)))
-
-bind quote-of
-  take problem, like dynamic
-  like list, like text
-  case node
-    text <(($problem)?.quote ?? [])>
-
-bind stack-of
-  take problem, like dynamic
-  like text
-  case node
-    text <($problem.stack ?? $problem.message)>
-
 # ---- problems ----
 
 form problem-input
@@ -981,36 +874,3 @@ task report-problems
   walk faults
     take fault
     report(make fault-input, glyph(<failed>), kind(<problem>), verb(<check>), subject(fault))
-
-# ---- a failure nobody caught ----
-
-# a thrown error ends the run: its message as a ✗ item and the closing item. An error a command or the filesystem
-# raises exits 1. A BUG in the tool, a TypeError, a ReferenceError, a RangeError and the like, says so, writes the
-# stack to a crash log instead of the human view, and exits 70 (section 12)
-# The Error read here, the report and close in printer.tree's typed fail-typed-run, which the native term's
-# catch-console calls too (term/compiler decision 021 point 9, item term-self-host-001-1464)
-task fail-run
-  take problem, like dynamic
-  take root, like text
-  like number
-
-  save message, message-of(problem)
-  save failure, failure-of(problem)
-  save bug, and(or(is-equal(failure, <bug>), and(is-equal(failure, <>), is-bug-kind(problem))), is-error(problem))
-
-  save shown, <>
-  fork test, bug
-    hold
-      save log, write-crash-log(problem, root)
-      fork test, is-unequal(log, <>)
-        hold
-          save shown, show-path(log, root)
-
-  back fail-typed-run(message, failure, bug, quote-of(problem), shown)
-
-task write-crash-log
-  take problem, like dynamic
-  take root, like text
-  like text
-
-  back write-typed-crash-log(stack-of(problem), root)

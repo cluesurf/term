@@ -29,9 +29,11 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
+import type { Stats } from 'node:fs'
 import { cpus, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -48,7 +50,10 @@ import { expandTemplates } from '@term/make/code/compile/template'
 import { emitRust } from '@term/make/code/compile/rust'
 import { emitSwift } from '@term/make/code/compile/swift'
 import { emitKotlin, hoistKotlinImports } from '@term/make/code/compile/kotlin'
-import { preprocessTests } from '@term/call/code/test-preprocess'
+import {
+  noRewriteOptions,
+  preprocessTests,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { projectLeanOf } from '@term/call/code/role-of'
 import { TERM_ROOT } from './root'
 
@@ -112,6 +117,7 @@ const NATIVES: Native[] = ['rust', 'swift', 'kotlin']
 // file/stream/reader, and deck/make/test/kotlin-bare-error.tree walks the runtimes' folders through file/blocking and
 // file/directory, which a page has none of (item term-self-host-001-1899)
 const BROWSER_GAP = [
+  'test/worker.tree',
   'test/network/',
   'deck/base/test/http-header.tree',
   'deck/make/test/stream-blocks.tree',
@@ -147,11 +153,15 @@ const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   // network/server's swift runtime is Hummingbird over swift-nio: the flags here make those modules importable, and
   // their libraries are not linked, so a program that serves fails to link (HTTPTypes and NIOCore symbols not found,
   // item term-self-host-001-1544). `term test --env swift` builds it as a package and runs it
-  {
-    env: 'swift',
-    file: 'deck/base/test/network/http-exchange.tree',
+  // The same holds for every test that starts its own network/server. Under Swift 6.4 (the build Macs since 2026-12)
+  // the flags were empty (toolchain/swift.sh read only the old build layout), so these two stopped earlier, at "no
+  // such module 'HTTPTypes'"; with the flags whole they import and stop at the link, as http-exchange does (item
+  // term-self-host-001-2064)
+  ...['http-exchange', 'http-json-place', 'server-stream'].map(name => ({
+    env: 'swift' as Native,
+    file: `deck/base/test/network/${name}.tree`,
     reason: 'network/server links Hummingbird and swift-nio, which the gate imports but does not link: term test --env swift runs it',
-  },
+  })),
 ]
 const REPORT = 'gate-report'
 
@@ -208,6 +218,19 @@ const work = mkdtempSync(join(tmpdir(), 'term-base-gate-'))
 if (process.env.BG_KEEP) {
   console.log(`note   sources kept in ${work}`)
 }
+// the scratch goes with the run, pass or fail, at every end the guards above name (the tally's exit, a crash, a
+// drained loop, a test's own exit, a signal), since each ends through process.exit and so through 'exit'. Every run
+// left a term-base-gate-* folder in TMPDIR (item term-self-host-001-1168). This listener comes after the verdict
+// guard's, so the exit code is set before the scratch goes. Only BG_KEEP keeps it
+process.on('exit', () => {
+  if (!process.env.BG_KEEP) {
+    try {
+      rmSync(work, { recursive: true, force: true, maxRetries: 2 })
+    } catch (error) {
+      console.log(`note   could not remove the scratch ${work}: ${String(error).slice(0, 160)}`)
+    }
+  }
+})
 
 // ---------------------------------------------------------------- sources
 
@@ -250,6 +273,15 @@ const resolver = (path: string, from?: string): Source | undefined => {
 const readRuntime = (path: string): string | undefined =>
   existsSync(path) ? readFileSync(path, 'utf8') : undefined
 
+// the entry's stat through any links, or nothing when it cannot be followed (gone, dangling, a loop)
+const statOf = (path: string): Stats | undefined => {
+  try {
+    return statSync(path)
+  } catch {
+    return undefined
+  }
+}
+
 function walk(dir: string, into: string[] = []): string[] {
   if (!existsSync(dir)) {
     return into
@@ -267,7 +299,21 @@ function walk(dir: string, into: string[] = []): string[] {
       continue
     }
 
-    if (statSync(path).isDirectory()) {
+    // an entry the walk cannot follow is no test: a dangling link (a pnpm link whose target a cleanup took) or a file
+    // another process removed between the listing and here. statSync threw ENOENT on either and the gate crashed
+    // before any test (item term-self-host-001-0927). A link loop (ELOOP) is the same. A dot folder is a tool's state,
+    // never tests
+    const stat = statOf(path)
+
+    if (!stat) {
+      continue
+    }
+
+    if (stat.isDirectory()) {
+      if (name.startsWith('.')) {
+        continue
+      }
+
       if (!existsSync(join(path, 'draft.tree')) && !existsSync(join(path, 'deck.tree'))) {
         walk(path, into)
       }
@@ -291,7 +337,7 @@ function prepare(file: string): Prepared | { skip: string } {
     return { skip: 'shelved' }
   }
 
-  const { text, labels } = preprocessTests(source)
+  const { text, labels } = preprocessTests(source, noRewriteOptions())
   const parsed = parse({ file, text })
 
   if (!parsed.ok) {

@@ -4,27 +4,29 @@
 //
 // The SHAPE is Expo's (docs/pages/technical-specs/expo-updates-1.mdx in expo/expo, read 2026-10-02), so the
 // reasoning carries: a manifest names one launch asset and the other assets by content hash, the manifest's exact
-// bytes are signed RSA PKCS#1 v1.5 with SHA-256 under a key whose public half is inside the app, and an asset is
-// trusted because its hash is in the signed manifest. See note/project/term/app/research/13-expo-lessons.md, rank 1.
+// bytes are signed under a key whose public half is inside the app, and an asset is trusted because its hash is in the
+// signed manifest. See note/project/term/app/research/13-expo-lessons.md, rank 1. The signature is Ed25519 (ruling
+// 2026-11-29 on item term-self-host-001-1830), the one work/self/page-update.tree signs with @term/base and every cask
+// runtime verifies with @term/base's own Ed25519 runtime.
 //
 // THE TRANSPORT IS STATIC, which is where this departs from Expo. Expo's client asks a server, which picks the newest
 // update by header. Here the publisher writes files and anything that serves files serves updates, R2 included, with
 // no compute and nothing to keep running:
 //
 //   <out>/<platform>/<runtime-version>/<channel>.json       the manifest, the newest for that channel
-//   <out>/<platform>/<runtime-version>/<channel>.json.sig   `sig=":<base64>:", keyid="root", alg="rsa-v1_5-sha256"`
+//   <out>/<platform>/<runtime-version>/<channel>.json.sig   `sig=":<base64>:", keyid="root", alg="ed25519"`
 //   <out>/assets/<sha256 hex>                               every asset, immutable, shared by every update
 //
 // A client fetches the manifest for its own platform, runtime version and channel, so it can never be offered an
 // update built against another native half: the path itself is the compatibility check, and the signed
 // `runtimeVersion` field is checked again on the device.
 //
-// The signing key never leaves this machine: `~/.base/@term/code/update/<identifier>.pem`, written 0600 and never
-// overwritten. Its public half goes into the app at build time, in the two encodings the runtimes read.
+// The signing key never leaves this machine: `~/.base/@term/code/update/<identifier>`, the 32-byte private seed and
+// the 32-byte public key in hex, written 0600 and never overwritten. Its public half goes into the app at build time
+// as `update-key.ed25519`, the 32 raw bytes every runtime reads.
 import {
   createHash,
   createPrivateKey,
-  createPublicKey,
   generateKeyPairSync,
   randomUUID,
   sign,
@@ -75,54 +77,56 @@ const CONTENT_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
 }
 
+// the 16 bytes an Ed25519 PKCS#8 private key starts with, before its 32-byte seed
+const ED25519_PKCS8_PREFIX = Buffer.from(
+  '302e020100300506032b657004220420',
+  'hex',
+)
+
 // where the private key for an app lives
 export function updateKeyPath(identifier: string): string {
-  return userHome('update', `${identifier}.pem`)
+  return userHome('update', identifier)
 }
 
 // the app's update key: read when it exists, made once when it does not. Never overwritten, because every installed
-// copy of the app trusts only this key, and a new one would orphan them all
+// copy of the app trusts only this key, and a new one would orphan them all. The file holds the 32-byte private seed
+// and the 32-byte public key, in hex, as work/self/page-update.tree writes it
 export function updateKey(
   identifier: string,
   keyFile?: string,
-): { privatePem: string; made: boolean } {
+): { privateKey: Buffer; publicKey: Buffer; made: boolean } {
   const file = keyFile ?? updateKeyPath(identifier)
 
   if (existsSync(file)) {
-    return { privatePem: readFileSync(file, 'utf8'), made: false }
+    const stored = Buffer.from(readFileSync(file, 'utf8').trim(), 'hex')
+
+    return {
+      privateKey: stored.subarray(0, 32),
+      publicKey: stored.subarray(32, 64),
+      made: false,
+    }
   }
 
-  const { privateKey } = generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-  })
-
-  const privatePem = privateKey
-    .export({ type: 'pkcs8', format: 'pem' })
-    .toString()
+  const pair = generateKeyPairSync('ed25519')
+  const privateDer = pair.privateKey.export({ type: 'pkcs8', format: 'der' })
+  const publicDer = pair.publicKey.export({ type: 'spki', format: 'der' })
+  const privateKey = privateDer.subarray(privateDer.length - 32)
+  const publicKey = publicDer.subarray(publicDer.length - 32)
 
   mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, privatePem, { mode: 0o600 })
+  // `wx`: made here or not at all, so an existing key is never written over
+  writeFileSync(
+    file,
+    Buffer.concat([privateKey, publicKey]).toString('hex'),
+    { mode: 0o600, flag: 'wx' },
+  )
   chmodSync(file, 0o600)
 
-  return { privatePem, made: true }
+  return { privateKey, publicKey, made: true }
 }
 
-// the public half, in the encodings the runtimes read: PKCS#1 DER for Apple's Security framework and SubjectPublicKeyInfo
-// DER for the JVM's X509EncodedKeySpec and Rust
-export function publicKeyFiles(privatePem: string): {
-  pkcs1: Buffer
-  spki: Buffer
-} {
-  const key = createPublicKey(createPrivateKey(privatePem))
-
-  return {
-    pkcs1: key.export({ type: 'pkcs1', format: 'der' }) as Buffer,
-    spki: key.export({ type: 'spki', format: 'der' }) as Buffer,
-  }
-}
-
-// write the public key into an app's resources, beside its runtime version
-// `keyFile` overrides where the private key is read, which a test points at a temporary directory
+// write the public key into an app's resources, beside its runtime version: its 32 raw bytes, the form every runtime
+// reads. `keyFile` overrides where the private key is read, which a test points at a temporary directory
 export function stampUpdateKey({
   identifier,
   into,
@@ -132,13 +136,10 @@ export function stampUpdateKey({
   into: string
   keyFile?: string
 }): void {
-  const { pkcs1, spki } = publicKeyFiles(
-    updateKey(identifier, keyFile).privatePem,
-  )
+  const { publicKey } = updateKey(identifier, keyFile)
 
   mkdirSync(into, { recursive: true })
-  writeFileSync(path.join(into, 'update-key.der'), pkcs1)
-  writeFileSync(path.join(into, 'update-key.spki.der'), spki)
+  writeFileSync(path.join(into, 'update-key.ed25519'), publicKey)
 }
 
 // every file under a directory, as paths relative to it, in a stable order
@@ -178,15 +179,16 @@ function assetOf(page: string, key: string, out: string): UpdateAsset {
 // the signature header value over a manifest's exact bytes, in the structured-field form Expo's client reads
 export function signManifest(
   bytes: Buffer,
-  privatePem: string,
+  privateKey: Buffer,
 ): string {
-  const signature = sign(
-    'sha256',
-    bytes,
-    createPrivateKey(privatePem),
-  ).toString('base64')
+  const key = createPrivateKey({
+    key: Buffer.concat([ED25519_PKCS8_PREFIX, privateKey]),
+    format: 'der',
+    type: 'pkcs8',
+  })
+  const signature = sign(null, bytes, key).toString('base64')
 
-  return `sig=":${signature}:", keyid="root", alg="rsa-v1_5-sha256"`
+  return `sig=":${signature}:", keyid="root", alg="ed25519"`
 }
 
 // publish one update: the page directory's files as content-addressed assets, and a signed manifest naming them as
@@ -235,7 +237,7 @@ export function publishUpdate({
   writeFileSync(file, bytes)
   writeFileSync(
     `${file}.sig`,
-    signManifest(bytes, updateKey(identifier, keyFile).privatePem),
+    signManifest(bytes, updateKey(identifier, keyFile).privateKey),
   )
 
   return { manifest, file }

@@ -1,10 +1,9 @@
 // A RAISE TERM CODE CAUGHT ENDS THE RUN THROUGH THE PRINTER'S fail-raised-run (term/compiler decision 021 points 10 and
 // 10a, item term-self-host-001-1478). A probe program catches one raise (`halt take`) and hands it to fail-raised-run
-// with the working folder as its root, and a twin hands the same raise to node's fail-run (printer-input.tree), the
-// answer node gives today. Each is built and run by this checkout's CLI (`term make --emit <target> --run`), once per
+// with the working folder as its root. Each is built and run by this checkout's CLI (`term make --emit <target> --run`), once per
 // raise: a Term failure, a Term defect, a file failure (a folder read as a file, node's words on every backend), and on
 // node a host Error (node's ENOENT) and a host TypeError, which the TypeScript catch reads as a failure and a defect.
-// On node fail-raised-run's exit, stdout and stderr equal fail-run's, the time and the crash log's stamp masked. On Rust
+// On node fail-raised-run says what node's fail-run said before it retired (item term-self-host-001-1755). On Rust
 // (when cargo is installed) they equal node's for the raises a Rust program can meet. A defect and a TypeError are a
 // bug in Term: exit 70, the crash item, one crash log under the root, fail-raised-run's holding the Term stack.
 // Run: npx tsx test/call/printer-raised.ts
@@ -37,13 +36,17 @@ for (const name of ['TERM_DEPTH', 'TERM_LINE_NAME', 'TERM_LINE_LOCK', 'TERM_LINE
 
 const out = mkdtempSync(join(tmpdir(), 'term-printer-raised-'))
 
-// each raise as the body of the probe's `raise` task, and whether a Rust program can meet it
-const RAISES: Record<string, { body: string; rust: boolean }> = {
+// each raise as the body of the probe's `raise` task, whether a Rust program can meet it, and the exit when not 1 or 70.
+// The run-failure raises (item term-self-host-001-1755) close with their failure: usage 2, environment 3, a quote shown
+const RAISES: Record<string, { body: string; rust: boolean; exit?: number }> = {
   failure: { body: '  halt <probe failure>\n', rust: true },
   defect: { body: '  halt defect\n    bind thing, <probe>\n', rust: true },
   folder: { body: '  call read-file\n    text <code>\n', rust: true },
   host: { body: '  call host-read\n    text </no/such/term-1478>\n', rust: false },
   type: { body: '  call type-read\n    text <abc>\n', rust: false },
+  usage: { body: '  raise-run-failure(<no target named tv>, <usage>, make list)\n', rust: true, exit: 2 },
+  environment: { body: '  raise-run-failure(<no Android platform 36>, <environment>, make list)\n', rust: true, exit: 3 },
+  quote: { body: '  raise-run-failure(<cc exited 4>, <>, make(list, <first line>, <second line>))\n', rust: true },
 }
 
 // the node binds that throw a host value, loaded only by the node-only raises
@@ -62,11 +65,14 @@ bind type-read
 `
 
 // a probe program: raise, catch, end the run through `reporter`
-function program(kind: string, reporter: 'fail-raised-run' | 'fail-run'): string {
+function program(kind: string): string {
   const raise = RAISES[kind]!
-  const from = reporter === 'fail-run' ? '@term/call/work/output/printer-input' : '@term/call/work/output/printer'
-  return `load ${from}
-  find ${reporter}
+  return `load @term/call/work/output/printer
+  find fail-raised-run
+  find raise-run-failure
+
+load @term/base/list
+  find list
 
 load @term/base/environment
   find current-directory
@@ -89,7 +95,7 @@ task boot
   halt take
     take raised
     save code
-      call ${reporter}
+      call fail-raised-run
         read raised
         call current-directory
 `
@@ -105,9 +111,9 @@ for (const one of ['base', 'call']) symlinkSync(join(TERM, 'deck', one), join(ro
 
 type Ran = { status: number | null; stdout: string; stderr: string; logs: string[] }
 
-function run(kind: string, reporter: 'fail-raised-run' | 'fail-run', target: string): Ran {
-  const file = `${reporter === 'fail-run' ? 'run' : 'raised'}-${kind}.tree`
-  writeFileSync(join(root, 'code', file), program(kind, reporter))
+function run(kind: string, target: string): Ran {
+  const file = `raised-${kind}.tree`
+  writeFileSync(join(root, 'code', file), program(kind))
   rmSync(join(root, '.term'), { recursive: true, force: true })
   const made = spawnSync('node', [LINE, 'make', '--emit', target, `code/${file}`, '--run'], { cwd: root, encoding: 'utf8', env, maxBuffer: 1 << 26 })
   const folder = join(root, '.term')
@@ -134,18 +140,19 @@ const SAID: Record<string, RegExp> = {
   folder: /✗ term EISDIR: illegal operation on a directory, read\n✗ term Failed\n/,
   host: /✗ term ENOENT: no such file or directory, open '\/no\/such\/term-1478'\n✗ term Failed\n/,
   type: /✗ term Term stopped on an internal error: Cannot read properties of undefined\s+\(reading 'deeper'\)\n/,
+  usage: /✗ term no target named tv\n✗ term Failed\n/,
+  environment: /✗ term no Android platform 36\n✗ term Failed\n/,
+  quote: /✗ term cc exited 4\n  ⇒ first line\n    second line\n✗ term Failed\n/,
 }
 
 const nodeRaised: Record<string, Ran> = {}
 for (const kind of Object.keys(RAISES)) {
-  const raised = run(kind, 'fail-raised-run', 'node')
-  const before = run(kind, 'fail-run', 'node')
+  const raised = run(kind, 'node')
   nodeRaised[kind] = raised
   const bug = BUGS.has(kind)
-  ok(`node ${kind}: fail-raised-run exits ${bug ? 70 : 1}`, raised.status === (bug ? 70 : 1), show(raised))
+  ok(`node ${kind}: fail-raised-run exits ${bug ? 70 : (RAISES[kind]!.exit ?? 1)}`, raised.status === (bug ? 70 : (RAISES[kind]!.exit ?? 1)), show(raised))
   ok(`node ${kind}: fail-raised-run says what node's fail-run says`, SAID[kind]!.test(`${raised.stdout}${raised.stderr}`), show(raised))
-  ok(`node ${kind}: fail-raised-run's exit, stdout and stderr equal fail-run's`, raised.status === before.status && mask(raised.stdout) === mask(before.stdout) && mask(raised.stderr) === mask(before.stderr), `raised ${show(raised)}\n        fail-run ${show(before)}`)
-  ok(`node ${kind}: ${bug ? 'one crash log' : 'no crash log'}, as fail-run`, raised.logs.length === (bug ? 1 : 0) && before.logs.length === raised.logs.length, `${raised.logs.length} and ${before.logs.length}`)
+  ok(`node ${kind}: ${bug ? 'one crash log' : 'no crash log'}`, raised.logs.length === (bug ? 1 : 0), String(raised.logs.length))
   if (bug) {
     const form = kind === 'defect' ? 'defect: Invalid' : "defect: Cannot read properties of undefined (reading 'deeper')"
     ok(`node ${kind}: the crash log holds the Term stack`, (raised.logs[0] ?? '').startsWith(`${form}\n  at `), JSON.stringify((raised.logs[0] ?? '').slice(0, 300)))
@@ -157,10 +164,10 @@ if (cargo.status !== 0) {
   console.log('skip  the Rust runs  (cargo not installed)')
 } else {
   for (const kind of Object.keys(RAISES).filter(one => RAISES[one]!.rust)) {
-    const raised = run(kind, 'fail-raised-run', 'rust')
+    const raised = run(kind, 'rust')
     const node = nodeRaised[kind]!
     const bug = BUGS.has(kind)
-    ok(`rust ${kind}: fail-raised-run exits ${bug ? 70 : 1}`, raised.status === (bug ? 70 : 1), show(raised))
+    ok(`rust ${kind}: fail-raised-run exits ${bug ? 70 : (RAISES[kind]!.exit ?? 1)}`, raised.status === (bug ? 70 : (RAISES[kind]!.exit ?? 1)), show(raised))
     ok(`rust ${kind}: exit, stdout and stderr equal node's`, raised.status === node.status && mask(raised.stdout) === mask(node.stdout) && mask(raised.stderr) === mask(node.stderr), `rust ${show(raised)}\n        node ${show(node)}`)
     ok(`rust ${kind}: ${bug ? 'one crash log' : 'no crash log'}`, raised.logs.length === (bug ? 1 : 0), String(raised.logs.length))
     if (bug) ok(`rust ${kind}: the crash log holds the Term stack`, (raised.logs[0] ?? '').startsWith('defect: Invalid\n  at '), JSON.stringify((raised.logs[0] ?? '').slice(0, 300)))

@@ -2,11 +2,21 @@
 // ES module, write it to a folder under the project, and run it with `node` in a child process. The work is Term,
 // time/execute-steps.tree (item term-self-host-change-001-finish-self-host-0010), whose header says what changed. This
 // face keeps the names and shapes its callers know, and the `CompileFailure` class they test with `instanceof`.
+// The type strip is the caller's `transform` (item term-self-host-001-1851): @term/make knows no bundler, and a caller
+// that hands none gets execute-steps.tree's `no-transform`, which raises.
 
 import type { Program } from '@term/make/code/compile/node'
 import type { Resolver } from '@term/make/code/compile/load'
 import type { Diagnostic } from '@term/make/code/parser/diagnostic'
 import * as steps from '@term/make/code/time/execute-steps'
+
+// TypeScript text in, the ES module out
+export type Transform = (code: string) => Promise<string>
+
+// the caller's transform, or the one that raises when it handed none
+export function transformOrRefused(transform?: Transform): Transform {
+  return transform ?? steps.noTransform
+}
 
 export class CompileFailure extends Error {
   constructor(public diagnostics: Diagnostic[]) {
@@ -41,12 +51,18 @@ export function compileToModule(input: {
 }
 
 // the emitted TypeScript as an ES module in a fresh folder under the project; the answer is the folder
-export function prepareModuleDir(input: {
+export async function prepareModuleDir(input: {
   root: string
   code: string
   tag: string
+  transform?: Transform
 }): Promise<string> {
-  return steps.prepareModuleDir(input.root, input.code, input.tag)
+  return steps.prepareModuleDir(
+    input.root,
+    input.code,
+    input.tag,
+    transformOrRefused(input.transform),
+  )
 }
 
 // run an ES module with `node` and answer its stdout. `gc` exposes `global.gc` for memory work

@@ -204,6 +204,10 @@ async function main(): Promise<void> {
   // `--cpu` profiles the `time-*` tasks themselves, not node loading the module, and leaves no scratch folder
   {
     const { runCpuProfile } = await import('@term/make/code/time/cpu')
+    // the type strip the profilers are handed, `term time`'s own (item term-self-host-001-1851)
+    const { timeTransform } = await import(
+      '@term/call/code/work/tool/time-command'
+    )
     const root = await makeProject('')
     const spin = `task spin-sum\n  take n, like number\n  like number\n  save total, code 0\n  walk size\n    bind base, code 0\n    bind head, read n\n    hook next\n      take site, name i\n      save total, add(total, i)\n  send back, read total\n\ntask time-spin\n  like number\n  send back, spin-sum(5000)\n`
     const result = await runCpuProfile({
@@ -213,6 +217,7 @@ async function main(): Promise<void> {
       name: 'bench',
       top: 5,
       spend: 300,
+      transform: timeTransform,
     })
     const names = result.frames.map(frame => frame.name)
     // the simplifier may inline `spin-sum` into `time-spin`, so the hottest frame is one or the other, never a loader's
@@ -260,12 +265,29 @@ async function main(): Promise<void> {
       root,
       name: 'bench',
       resolve: projectResolver(root, 'node', root),
+      transform: timeTransform,
     })
     ok(
       '`--memory` runs the `time-*` tasks, so what they keep is counted',
       memory.heapUsedAfterBytes - memory.heapUsedBeforeBytes >
         4_000_000,
       `${memory.heapUsedBeforeBytes} -> ${memory.heapUsedAfterBytes}`,
+    )
+
+    // @term/make knows no bundler: a profile handed no transform raises, never strips the types some other way
+    let untransformed = ''
+
+    try {
+      // `spin` compiles alone (no load), so what raises is the missing transform, never the compile
+      await runMemoryProfile({ text: spin, file: 'bench.tree', root, name: 'bench' })
+    } catch (error) {
+      untransformed = (error as Error).message
+    }
+
+    ok(
+      'a profile handed no transform raises, naming the missing transform',
+      /no transform given/.test(untransformed),
+      untransformed || 'not refused',
     )
   }
 

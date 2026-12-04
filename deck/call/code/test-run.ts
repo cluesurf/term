@@ -25,7 +25,7 @@ import type { NativeEnv } from '@term/make/code/compile/native'
 import type { Diagnostic } from '@term/make/code/parser/diagnostic'
 import type { Resolver } from '@term/make/code/compile/load'
 import type { RoleOf } from '@term/call/code/role-of'
-import type { Snapshots } from '@term/call/code/test-preprocess'
+import type { SnapshotAsk } from '@term/call/code/work/preprocess/test-rewriting'
 
 // one test: whether it held, how long it took in milliseconds, and the error it threw when it threw one
 export type TestResult = {
@@ -59,7 +59,7 @@ export async function runTestFile(input: {
   roleOf?: RoleOf
   leanOf?: (file: string) => boolean
   select?: (test: { name: string; label: string }) => boolean
-  snapshots?: Snapshots
+  snapshots?: SnapshotAsk
   limit?: number
 }): Promise<TestRun> {
   return (await runInChild(input)) as unknown as TestRun

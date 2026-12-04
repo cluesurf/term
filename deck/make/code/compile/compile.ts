@@ -71,6 +71,12 @@ import {
 } from '@term/make/code/check/overload'
 import type { DeckOf, Roll, RollEntry } from '@term/make/code/compile/roll'
 import type { Tally } from '@term/make/code/check/holds'
+import { holdState } from '@term/make/code/check/holds'
+import {
+  productProfile,
+  productWork,
+} from '@term/make/code/check/product'
+import { judgeState } from '@term/make/code/check/judge'
 import { checkerSwitches } from '@term/make/code/check/strict'
 import type { CoverTarget } from '@term/make/code/ir/cover'
 import type { ModuleEmit } from '@term/make/code/compile/modules'
@@ -311,12 +317,23 @@ function censusOf():
 // the parse memo a request's state carries, which the entry never reads while `hands` gives the caller's own
 const UNREAD_PARSES = freshParseMemo(1)
 
-// the process's own compile-state instances (prover, text hashes, overload binding, checker switches) with a fresh
-// parse memo, for Term callers (test/support/compiling.tree, Decision 164) calling compile/program-entry directly
-// while suites still read or mutate check/strict.ts or check/overload.ts singletons
+// THE RUN'S STATE (compile/program-driver.tree `driver-state`): the one instance of each this process holds
+function driverState(): unknown {
+  return {
+    refine: refineState,
+    hashes: TEXT_HASHES,
+    holds: holdState(),
+    work: productWork,
+    profile: productProfile,
+    judge: judgeState(),
+  }
+}
+
+// the process's own compile-state instances (prover, text hashes, holds, product, judge, overload binding, checker
+// switches) with a fresh parse memo, for Term callers (test/support/compiling.tree, Decision 164)
 export function processCompileState(): unknown {
   return {
-    driver: { refine: refineState, hashes: TEXT_HASHES },
+    driver: driverState(),
     bound: overloadBound,
     switches: checkerSwitches,
     parsed: freshParseMemo(2048),
@@ -379,7 +396,7 @@ function requestOf(
           : some({ kind: 'cover-target-of', target: cover }),
     budget: '',
     state: some({
-      driver: { refine: refineState, hashes: TEXT_HASHES },
+      driver: driverState(),
       bound: overloadBound,
       switches: checkerSwitches,
       parsed: UNREAD_PARSES,
@@ -776,9 +793,8 @@ function givenOf(
     sameNode: (left: unknown, right: unknown) => left === right,
     foreign: (statement: Statement) =>
       statement.form === 'let' && statement.foreign !== undefined,
-    // the run's state, the one instance of each this process holds: check/refine.ts's prover state, which holds.ts and
-    // totality.ts share, and compile/cache.ts's text hashes, which every cache shares (decision 142 rule 2)
-    state: { refine: refineState, hashes: TEXT_HASHES },
+    // the run's state, the one instance of each this process holds (`driverState`)
+    state: driverState(),
   } as DriverGiven
 }
 

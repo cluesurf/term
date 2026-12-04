@@ -31,7 +31,11 @@ import type { Expression, Statement } from '@term/make/code/compile/node'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { TERM_ROOT, parentPaths } from './root'
 
 // the pnpm script runs this from the Term root
@@ -85,7 +89,7 @@ let allDirect = 0
 let allDivisionTasks = 0
 let over = 0
 
-const tested = (text: string): string => (carriesTests(text) ? readable(text).text : text)
+const tested = (text: string): string => (carriesTests(text) ? readable(text, noSnapshots()).text : text)
 
 // every integer step in a body, a closure's included, since a closure's step raises in the closure's caller
 function stepsIn(node: unknown, out: Expression[]): void {

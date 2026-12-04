@@ -35,6 +35,9 @@ load ./node-children
   find node-children
   find block-handles
 
+load ./backend-names
+  find let-names
+
 load ./rust-names
   find rust-type-context
   find rust-type
@@ -777,36 +780,65 @@ task form-key-indices
 
 # ---- module bindings ----
 
-# what each top-level binding is on Rust: a `const` (a number, float, boolean or text literal nothing assigns), a text
-# one among them (a `&'static str`), or a slot filled later (`host current, like context`), a `RefCell<Option<T>>`
+# what each top-level binding is on Rust: a `const` (a number, float, boolean or text literal nothing assigns, or a list
+# of one kind of those that nothing names, a `&'static [T]`), a text one among them (a `&'static str`), or a slot filled
+# later (`host current, like context`), a `RefCell<Option<T>>`
 form module-bindings
   link scalars, like list, like text
   link texts, like list, like text
   link slots, like list, like text
 
+# `names` the module bindings some task assigns, `locals` the names the task being walked binds itself (its parameters
+# and its `let`s, as the emitter's emit-function counts them), and `reads` every name an expression names anywhere
 form assign-scan
   mark shared
   link names, like list, like text
+  link locals, like hash, like text, like boolean
+  link reads, like hash, like text, like boolean
 
+# An assignment to a name the enclosing task binds itself is the task's own: the emitter writes it to the local, so it
+# keeps no module binding from being a `const`. Every task's `save home` once made `host home, <@term/code>` a
+# `thread_local` (item term-self-host-001-2059, 07-the-binary.md L2)
 task assigned-visit
   take handle, like node-handle
   take st, like assign-scan
   mark private
 
+  save outer, st/locals
   sift handle
     case statement-handle
       link node
       sift node
+        case function
+          link fn-name
+          link fn-params
+          link fn-body
+          save inner, make hash
+          walk fn-params
+            take param
+            inner/set(param/name, true)
+          walk let-names(fn-body)
+            take name
+            inner/set(name, true)
+          save st/locals, inner
         case assign
           link assign-target
           sift assign-target
             case variable
               link variable-name
-              fork test, and(is-unequal(variable-name, <>), not(has-text(st/names, variable-name)))
+              fork test, and(and(is-unequal(variable-name, <>), not(st/locals/has(variable-name))), not(has-text(st/names, variable-name)))
                 hold
                   push(st/names, variable-name)
             miss
               save nothing, 0
+        miss
+          save nothing, 0
+    case expression-handle
+      link node
+      sift node
+        case variable
+          link variable-name
+          st/reads/set(variable-name, true)
         miss
           save nothing, 0
     miss
@@ -814,6 +846,49 @@ task assigned-visit
   walk node-children(handle, type-and-span())
     take child
     assigned-visit(child, st)
+  save st/locals, outer
+
+# the kind of a literal item (`string`, `integer`, `float`, `boolean`), or `` for anything else
+task literal-kind
+  take item, like expression
+  like text
+  mark private
+
+  sift item
+    case string
+      back <string>
+    case integer
+      back <integer>
+    case float
+      back <float>
+    case boolean
+      back <boolean>
+    miss
+      back <>
+
+# whether a list's items are all literals of one kind, and there is at least one
+task literal-list
+  take init, like expression
+  like boolean
+
+  sift init
+    case array
+      link array-items
+      fork test, is-equal(array-items/length, 0)
+        hold
+          back false
+      save first, literal-kind(get(array-items, 0))
+      fork test, is-equal(first, <>)
+        hold
+          back false
+      walk array-items
+        take item
+        fork test, is-unequal(literal-kind(item), first)
+          hold
+            back false
+      back true
+    miss
+      back false
 
 task module-bindings-of
   take program, like list, like statement
@@ -822,6 +897,8 @@ task module-bindings-of
   save st
     make assign-scan
       bind names, make list
+      bind locals, make hash
+      bind reads, make hash
   walk block-handles(program)
     take handle
     assigned-visit(handle, st)
@@ -876,6 +953,12 @@ task module-bindings-of
           case string
             save scalar, true
             save text, true
+          # a list of literals no expression names is never read or written on Rust: a `const` slice in the binary's
+          # read-only data (`host console-forwarded`, which `term:native-verbs` reads from the Rust's text)
+          case array
+            fork test, and(literal-list(let-init), not(st/reads/has(let-name)))
+              hold
+                save scalar, true
           miss
             save nothing, 0
         fork test, and(scalar, not(has-text(scalars, let-name)))

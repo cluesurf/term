@@ -160,6 +160,26 @@ enum termLoop {
     lock.unlock()
   }
 
+  // A LISTENING SERVER KEEPS THE LOOP OPEN, as it keeps node's (item term-self-host-001-1810): pending from its start
+  // to its stop, so a task waiting on what a handler will send (a channel receive) is not a stall. The handler's tasks
+  // are not the program's own, so nothing else counts them. Answers whether it was counted, which `close` passes back
+  static func open() -> Bool {
+    guard counted else { return false }
+    lock.lock()
+    pending += 1
+    lock.unlock()
+    return true
+  }
+
+  // the server stopped: its hold is let go
+  static func close(_ was: Bool) {
+    guard was else { return }
+    lock.lock()
+    pending -= 1
+    stall()
+    lock.unlock()
+  }
+
   // nothing running, no timer, nothing handed out: nothing can ever wake the program. Called holding the lock
   private static func stall() {
     if on && running <= 0 && pending == 0 {

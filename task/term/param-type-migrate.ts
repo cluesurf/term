@@ -28,7 +28,11 @@ import { setInferStrict } from '@term/make/code/check/strict'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import type { Diagnostic, Span } from '@term/make/code/parser/diagnostic'
 import { parse, renderHead } from '@term/make/code/parser/tree'
 import { spanOfNode } from '@term/make/code/compile/mill-run'
@@ -150,7 +154,7 @@ for (const root of roots) {
     const build: Build = text => {
       const built = buildable(file, text, roleOf(file))
       const body = 'faults' in built ? text : built.text
-      const compiled = carriesTests(body) ? readable(body) : undefined
+      const compiled = carriesTests(body) ? readable(body, noSnapshots()) : undefined
 
       return { result: compile({ file, text: compiled?.text ?? body }, { resolve, deckOf, roleOf, leanOf, env: 'node' }), place: compiled?.place }
     }

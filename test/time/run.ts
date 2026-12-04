@@ -14,6 +14,8 @@ import {
   fromSaved,
 } from '@term/make/code/time/output'
 import * as os from 'node:os'
+// the type strip the runner is handed, `term time`'s own (item term-self-host-001-1851)
+import { timeTransform } from '@term/call/code/work/tool/time-command'
 
 let pass = 0
 let fail = 0
@@ -105,6 +107,7 @@ async function main(): Promise<void> {
       baseline: {
         results: [fromSaved({ name: 'time-noop', mean_ns: 1e9 })],
       },
+      transform: timeTransform,
     })
 
     ok('driver produced one result', run.suite.results.length === 1)

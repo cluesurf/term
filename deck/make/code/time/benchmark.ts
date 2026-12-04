@@ -5,7 +5,11 @@
 // `CompileFailure` for a file that does not compile.
 import type { Suite } from '@term/make/code/time/output'
 import type { Comparison, Side } from '@term/make/code/time/compare'
-import { CompileFailure } from '@term/make/code/time/execute'
+import {
+  CompileFailure,
+  transformOrRefused,
+} from '@term/make/code/time/execute'
+import type { Transform } from '@term/make/code/time/execute'
 import * as driving from '@term/make/code/time/benchmark-driving'
 
 // a saved baseline is the JSON `results` array of a prior suite, each read back as one side of a comparison
@@ -29,6 +33,8 @@ export async function benchmark(input: {
   iterations?: number
   baseline?: Baseline
   maxRegressionPct?: number
+  // the TypeScript to ES module transform: @term/call's bundle task, handed down (item term-self-host-001-1851)
+  transform?: Transform
 }): Promise<BenchmarkRun> {
   const made = await driving.driveBenchmarks(
     input.text,
@@ -41,6 +47,7 @@ export async function benchmark(input: {
     Boolean(input.baseline),
     (input.baseline?.results ?? []) as never,
     input.maxRegressionPct ?? 10,
+    transformOrRefused(input.transform),
   )
 
   if (!made.ok) {

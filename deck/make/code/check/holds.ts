@@ -75,6 +75,11 @@ function callsOver(refine: RefineState | undefined): typeof CALLS {
   )
 }
 
+// the one hold state, which compile/compile.ts hands the compile driver in `driver-state` (Decide 1997 (b) of
+// term/self-host/change/001-finish-self-host, item 1998): compile/program-proofs.tree checks the holds through it, so
+// the memo, `provenRules` and `holdsReplayed` read what the run wrote
+export const holdState = (): HoldState => STATE
+
 // how many tasks' walks were answered from the memo, for the step's test (test/check/hold-memo.ts): hold-state's count
 export const holdsReplayed = {
   get tasks(): number {

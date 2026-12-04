@@ -30,6 +30,7 @@ load @term/base/text
   find char-at
   find char-code-at
   find substring
+  find index-of
   find to-upper-case
   find replace-all
 
@@ -793,6 +794,57 @@ task expression-kind
 
   back kind-of(expression-type(node))
 
+# the type of an expression seen through an `await` the async pass wrapped round a call after checking: that await
+# carries no type of its own, so the call inside says what it hands back (Swift's and Rust's walked-type)
+task walked-type
+  take node, like expression
+  like maybe, like type
+  mark private
+
+  sift node
+    case await
+      link awaited
+      sift expression-type(node)
+        case some
+          link known
+          back make(some, known)
+        case none
+          back expression-type(awaited)
+    miss
+      back expression-type(node)
+
+# whether a kind is a host value, Kotlin's `Any`, which only a JSON read reads into (term-self-host-001-2163)
+task kotlin-host-kind
+  take kind, like text
+  like boolean
+  mark private
+
+  back or(is-equal(kind, <dynamic>), is-equal(kind, <unknown>))
+
+# a path through a host value that went through a key on the way (`table/{capability}`, and `table/{capability}/kind`
+# after it): a JSON read all the way, since a key names no Kotlin member (term-self-host-001-2163)
+task kotlin-keyed-host
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case member
+      # links rename the case's fields in declaration order: target, name, index (trap T-2146)
+      link host-target
+      link host-name
+      link host-index
+      fork test, not(kotlin-host-kind(expression-kind(host-target)))
+        hold
+          back false
+      sift host-index
+        case some
+          back true
+        case none
+          back kotlin-keyed-host(host-target)
+    miss
+      back false
+
 # an arm's `link` names, copied
 task arm-binds
   take arm, like match-case
@@ -875,6 +927,9 @@ task kotlin-type
           # a value typed `exception` is the carrier a caught raise is, whatever its props argument (decision 085)
           fork test, is-equal(named-name, <exception>)
             hold
+              # the carrier's class is the exception prelude's, so a field or a list typed `exception` in a program
+              # that raises nothing asks for it too (exception.tree's bundle link list, term-self-host-001-2077)
+              needs-add(<exception>, st)
               back <TermException>
           fork test, facts/opaque/has(named-name)
             hold
@@ -3267,6 +3322,35 @@ task kt-member
           save indexed, true
         case none
           save nothing, 0
+      # a read of a host value by a key is a JSON read: by a text key the field of that name, by a number the item,
+      # and a field name or a literal slot after such a read the same. As a subscript of the value itself kotlinc
+      # refused it (`lists[access]`, no 'get' operator method, term-self-host-001-2163, Rust's 2146)
+      fork test, kotlin-host-kind(expression-kind(member-target))
+        hold
+          sift member-index
+            case some
+              link host-key
+              save host-text, kt-expr(member-target, st, facts)
+              save key-text, kt-expr(host-key, st, facts)
+              save key-kind, expression-kind(host-key)
+              fork test, is-equal(key-kind, <number>)
+                hold
+                  back <json.getItem({host-text}, {key-text})>
+              fork test, is-equal(key-kind, <float>)
+                hold
+                  back <json.getItem({host-text}, ({key-text}).toLong())>
+              fork test, is-equal(key-kind, <string>)
+                hold
+                  back <json.getField({host-text}, {key-text})>
+              back <json.getField({host-text}, ({key-text}).toString())>
+            case none
+              fork test, kotlin-keyed-host(member-target)
+                hold
+                  save host-text, kt-expr(member-target, st, facts)
+                  fork test, is-digits(member-name)
+                    hold
+                      back <json.getItem({host-text}, {member-name}L)>
+                  back <json.getField({host-text}, {json-quote(member-name)})>
       # the kept field of a carrier that holds it alone
       save target-name, variable-name-of(member-target)
       fork test, and(and(is-unequal(target-name, <>), not(indexed)), st/carrier-locals/has(target-name))
@@ -3902,7 +3986,7 @@ task kt-statement
           link thrown-name
           fork test, facts/exception-forms/has(thrown-name)
             hold
-              back kt-told(<kotlin.run \{ val raised = {kt-expr(thrown, st, facts)}; TermException(raised.host, raised.form, raised.note, raised.code, raised.time, raised.link, raised) \}>, node, facts)
+              back kt-told(<kotlin.run \{ val raised = {kt-expr(thrown, st, facts)}; TermException(raised.host, raised.form, raised.note, raised.code, raised.time, raised.link, raised, {kotlin-string(kotlin-raise-identity(node))}) \}>, node, facts)
         miss
           save nothing, 0
       # a raised carrier keeps the flow it has and gains this raise's frame
@@ -3978,8 +4062,25 @@ task kt-statement
     case record-type
       back kt-record-type(node, depth, st, facts)
     case mask
+      # renamed, so every field up to the parents in the case's order (traps T-1094, T-2146)
       link mask-name
       link mask-methods
+      link mask-tasks
+      link mask-stub
+      link mask-span
+      link mask-row
+      link mask-heads
+      link mask-parents
+      # the mask's parents are the interfaces it extends (`interface FullAlg : LeftAlg, RightAlg`), so a bound by the
+      # mask holds each parent's too (item term-self-host-001-1788)
+      save supers, make list
+      walk mask-parents
+        take parent
+        push(supers, kotlin-pascal(parent/mask))
+      save extends, <>
+      fork test, is-above(supers/length, 0)
+        hold
+          save extends, < : {join-texts(supers, <, >)}>
       save method-lines, make list
       fork test, facts/instance-targets/has(mask-name)
         hold
@@ -3995,8 +4096,8 @@ task kt-statement
                     push(method-lines, <{pad(add(depth, 1))}{line}>)
       fork test, is-above(method-lines/length, 0)
         hold
-          back <interface {kotlin-pascal(mask-name)} \{\n{join-texts(method-lines, <\n>)}\n{pad(depth)}\}>
-      back <interface {kotlin-pascal(mask-name)} \{\}>
+          back <interface {kotlin-pascal(mask-name)}{extends} \{\n{join-texts(method-lines, <\n>)}\n{pad(depth)}\}>
+      back <interface {kotlin-pascal(mask-name)}{extends} \{\}>
     case instance
       back <>
     case hold
@@ -4908,6 +5009,45 @@ task form-named
         save nothing, 0
   back make none
 
+# the `form` a raise of the arm's form carries: the written name (check/extend `written-form`), where the program may
+# have split it by file (`refusal__in0_1`, check/scope). The record is still cast by the split name
+task kotlin-raised-form
+  take label, like text
+  like text
+  mark private
+
+  save at, index-of(label, <__in>, 0)
+  fork test, is-below(at, 0)
+    hold
+      back label
+  back substring(label, 0, at)
+
+# WHICH FORM (rulings 1950 and 1956, item term-self-host-001-1942): an arm naming a declared form matches a raise of
+# that form alone, told by the identity both carry. A raise with no identity (a text raised as `failure`, a host's or a
+# prelude's) is told by `form` alone, and so is an arm whose name no declared form has
+task kotlin-identity-guard
+  take carrier, like text
+  take identity, like text
+  like text
+  mark private
+
+  fork test, is-equal(identity, <>)
+    hold
+      back <>
+  back < && ({carrier}.kind.isEmpty() || {carrier}.kind == {kotlin-string(identity)})>
+
+# the raised form's identity, `''` for a raise that names no declared form (item term-self-host-001-1942)
+task kotlin-raise-identity
+  take node, like statement
+  like text
+  mark private
+
+  sift node
+    case throw
+      back identity
+    miss
+      back <>
+
 task kt-match
   take node, like statement
   take depth, like number
@@ -4981,10 +5121,12 @@ task kt-match
             take arm
             save shared-names, make list
             save link-names, make list
+            save arm-identity, <>
             walk caught-arms
               take one
               fork test, and(is-equal(shared-names/length, 0), is-equal(one/label, arm/label))
                 hold
+                  save arm-identity, one/identity
                   walk one/shared
                     take name
                     push(shared-names, name)
@@ -5014,17 +5156,21 @@ task kt-match
                     miss
                       push(lines, <{pad(add(depth, 2))}val {kotlin-camel(bound/local)} = {carrier}.{kotlin-camel(bound/field)}>)
             push(lines, body-text)
-            push(arms, <{pad(add(depth, 1))}{json-quote(arm/label)} -\> \{\n{join-texts(lines, <\n>)}\n{pad(add(depth, 1))}\}>)
-          # the checker holds the arms to the guarded body's raise set; the else passes the carrier on
+            push(arms, <{pad(add(depth, 1))}{carrier}.form == {json-quote(kotlin-raised-form(arm/label))}{kotlin-identity-guard(carrier, arm-identity)} -\> \{\n{join-texts(lines, <\n>)}\n{pad(add(depth, 1))}\}>)
+          # the checker holds the arms to the guarded body's raise set; the else passes the carrier on. A `when` with no
+          # subject, so an arm tests the identity beside `form` (item 1942)
           push(arms, else-arm(match-otherwise, add(depth, 1), < throw {carrier} >, st, facts))
-          back <when ({carrier}.form) \{\n{join-texts(arms, <\n>)}\n{pad(depth)}\}>
+          back <when \{\n{join-texts(arms, <\n>)}\n{pad(depth)}\}>
       save booleans, is-above(match-cases/length, 0)
       walk match-cases
         take arm
         fork test, not(or(is-equal(arm/label, <true>), is-equal(arm/label, <false>)))
           hold
             save booleans, false
-      save subject-type, expression-type(match-subject)
+      # the subject's type is read through an await (walked-type): a sift straight over an async task's `maybe`
+      # answer read no type, so its `none` arm took the class of whichever form last named one (`Primitive.None`
+      # where a `Maybe` is matched, boot-running's rebuild, term-self-host-001-2155, Rust's 2150)
+      save subject-type, walked-type(match-subject)
       # a fork case over a TEXT subject: the labels are string values, matched by literal
       fork test, is-equal(kind-of(subject-type), <string>)
         hold

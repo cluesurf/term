@@ -28,7 +28,11 @@ import { analyze } from '@term/make/code/analyze'
 import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
 import { projectDeckOf } from '@term/call/code/deck-of'
 import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { carriesTests, readable } from '@term/call/code/test-preprocess'
+import {
+  carriesTests,
+  noSnapshots,
+  readable,
+} from '@term/call/code/work/preprocess/test-rewriting'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
 const TERM = TERM_ROOT
@@ -148,7 +152,7 @@ let flaggedAll = 0
 const unproven: string[] = []
 const inlineAt: string[] = []
 
-const tested = (text: string): string => (carriesTests(text) ? readable(text).text : text)
+const tested = (text: string): string => (carriesTests(text) ? readable(text, noSnapshots()).text : text)
 // the rewrite adds lines, so in a TEST file every `want` after one is tagged with a later line: those tags, and only
 // those, are read without their number
 const untagged = (text: string, out: string): string =>
