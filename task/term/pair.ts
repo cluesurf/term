@@ -3,7 +3,8 @@
 //
 //   sh tmp/run-term.sh npx tsx task/term/pair.ts <name> [--sample N] [--seed S] [--timeout ms] [--keep]
 //
-// `<name>` is a module at tmp/self-host/pairs/<name>.ts exporting `pair: PairSpec`. For each
+// `<name>` is a module at tmp/self-host/pairs/<name>.ts (a working pair), else at task/term/pair/spec/<name>.ts (one
+// a gate runs, in the repository), exporting `pair: PairSpec`. For each
 // input the runner runs `original` and `port`, each under the timeout, and files the case as:
 //
 //   equal       both answered, and the answers are the same under `compare`
@@ -365,9 +366,13 @@ function inputText(input: unknown): string {
 async function main(): Promise<void> {
   const options = parseArguments(process.argv.slice(2))
   const term = process.cwd()
-  const file = join(term, 'tmp/self-host/pairs', `${options.name}.ts`)
+  // a working pair's spec is a scratch file; a spec a gate runs ships in the repository (task/term/pair/spec/), since
+  // tmp/ is never in a clone (item term-self-host-001-2108)
+  const scratchFile = join(term, 'tmp/self-host/pairs', `${options.name}.ts`)
+  const shippedFile = join(term, 'task/term/pair/spec', `${options.name}.ts`)
+  const file = existsSync(scratchFile) ? scratchFile : shippedFile
 
-  if (!existsSync(file)) usage(`no pair spec at ${file} (run from the Term root)`)
+  if (!existsSync(file)) usage(`no pair spec at ${scratchFile} or ${shippedFile} (run from the Term root)`)
 
   // the run's temporary folder, before the spec loads: a spec makes its folders at load time as well as per case
   sweepStaleRuns()

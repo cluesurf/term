@@ -149,8 +149,10 @@ const PARSES = 82
 const READS = 34
 const MILLS = 34
 const DROPPING = 0
-// of the MILLS that mill, how many survive the whole front end: resolve, extend, overloads, typecheck
-const COMPILES = 11
+// of the MILLS that mill, how many survive the whole front end: resolve, extend, overloads, typecheck. 11 to 12 on
+// 2026-11-13: `text/json/mine.tree` wrote its eleven `mine list / mine form, form whitespace` reads in the short form
+// (they were `mine` with `list`, `mine form` and `form whitespace` as loose children), and its reader now typechecks
+const COMPILES = 12
 // grammars that REFER to a rule they never define, and how many distinct names in total
 const DANGLING = 23
 const DANGLING_NAMES = 86
@@ -172,7 +174,8 @@ const NEITHER = 18
 // per-rule pin in feed-mill-json.ts, one level deeper.
 //
 // 2034 to 2050 on 2026-10-06: the LaTeX grammar's `verb-wide` (a `\verb` delimiter past printable ASCII), 16 objects.
-const RULES = 2050
+// 2050 to 2061 on 2026-11-13: the JSON grammar's eleven whitespace reads in the short form, one object more each.
+const RULES = 2061
 
 let pass = 0
 let fail = 0

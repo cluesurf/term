@@ -7,12 +7,9 @@
 // each read whether it broke off (and lets go of an exchange whose body ended), `cancel` drops it unread. The public
 // http module (base/code/network/http.tree) raises from these, so every backend answers alike.
 //
-// The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node (decision 179
-// rule 7, item term-self-host-001-1585). reqwest's blocking `timeout` bounds each connect, read and write on its own,
-// so a body that trickles in under it never ends: it is kept at the same milliseconds (it then never ends a request
-// the deadline would not), and the send and each read run on a thread of their own, waited only for what is left of
-// the deadline set at the call. Past it the answer is `timeout`, and the thread is left to end by itself, its answer
-// dropped (reqwest's own limit ends it at the latest).
+// Two shared blocking clients (follow and no-follow) are initialized once via OnceLock so requests reuse their
+// connection pools and worker runtime instead of building a new client per call; each request sets its own timeout
+// on the RequestBuilder alongside the total-answer deadline enforced by `within`.
 //
 // The send and each read are HANDED BACK (`crate::__term_hand_back`, decision 001), as runtime/http.rs's request is:
 // they run on the runtime's pool and the waiting task resumes on the program's thread, so other jobs run meanwhile. A
@@ -28,6 +25,11 @@ mod http_exchange {
         deadline: ::std::time::Instant,
         timeout: i64,
     }
+
+    static CLIENT_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+        ::std::sync::OnceLock::new();
+    static CLIENT_NO_FOLLOW: ::std::sync::OnceLock<Result<::reqwest::blocking::Client, String>> =
+        ::std::sync::OnceLock::new();
 
     thread_local! {
         static HELD: std::cell::RefCell<std::collections::HashMap<i64, Held>> =
@@ -76,13 +78,21 @@ mod http_exchange {
         }
     }
 
-    fn client(timeout: i64, follow: bool) -> Result<::reqwest::blocking::Client, Vec<String>> {
-        let policy = if follow { ::reqwest::redirect::Policy::default() } else { ::reqwest::redirect::Policy::none() };
-        ::reqwest::blocking::Client::builder()
-            .timeout(::std::time::Duration::from_millis(timeout.max(0) as u64))
-            .redirect(policy)
-            .build()
-            .map_err(|error| failed(&error))
+    fn shared_client(follow: bool) -> Result<&'static ::reqwest::blocking::Client, Vec<String>> {
+        let slot = if follow { &CLIENT_FOLLOW } else { &CLIENT_NO_FOLLOW };
+        slot.get_or_init(|| {
+            let policy = if follow {
+                ::reqwest::redirect::Policy::default()
+            } else {
+                ::reqwest::redirect::Policy::none()
+            };
+            ::reqwest::blocking::Client::builder()
+                .redirect(policy)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| vec!["outage".to_string(), error.clone()])
     }
 
     fn head_of(response: &::reqwest::blocking::Response) -> Vec<String> {
@@ -112,15 +122,14 @@ mod http_exchange {
     // the whole answer to a text request, its body read as text, as runtime/http.rs answered it (the redirects
     // reqwest's default policy follows)
     fn ask(method: String, url: String, body: String, header: Vec<(String, String)>, timeout: i64) -> Vec<String> {
-        let client = match ::reqwest::blocking::Client::builder()
-            .timeout(::std::time::Duration::from_millis(timeout.max(0) as u64))
-            .build()
-        {
+        let client = match shared_client(true) {
             Ok(client) => client,
-            Err(error) => return failed(&error),
+            Err(out) => return out,
         };
         let verb = method.parse::<::reqwest::Method>().unwrap_or(::reqwest::Method::GET);
-        let mut builder = client.request(verb, &url);
+        let mut builder = client
+            .request(verb, &url)
+            .timeout(::std::time::Duration::from_millis(timeout.max(0) as u64));
         for (name, value) in header.iter() {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -190,9 +199,11 @@ mod http_exchange {
         timeout: i64,
         follow: bool,
     ) -> Result<(Vec<String>, ::reqwest::blocking::Response), Vec<String>> {
-        let client = client(timeout, follow)?;
+        let client = shared_client(follow)?;
         let verb = method.parse::<::reqwest::Method>().unwrap_or(::reqwest::Method::GET);
-        let mut builder = client.request(verb, &url);
+        let mut builder = client
+            .request(verb, &url)
+            .timeout(::std::time::Duration::from_millis(timeout.max(0) as u64));
         for (name, value) in header.iter() {
             builder = builder.header(name.as_str(), value.as_str());
         }

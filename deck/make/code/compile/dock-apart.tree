@@ -13,20 +13,41 @@
 #
 # Ported from compile/dock-apart.ts (self-hosting, 2026-10-05): the renaming is compile/node-rewrite's `rename-tasks`
 # rule, over a copy of the program, since the emitter that asks is handed the program every backend shares.
+#
+# `keep-hosts-apart` keeps two docks of ONE name apart in a program emitted as one TypeScript module, where every
+# module's dock is a top-level binding of the same scope (term-self-host-001-2040). @term/base's process/child docks
+# its runtime shim `<global:child-process>` as `child-process`, so the prelude declares `const childProcess`, and
+# work/registry/publishing.tree docks `<node:child_process>` under the same name: the merged boot bundle of
+# task/release.tree declared `childProcess` twice and esbuild refused it. A `<global:X>` dock keeps its name, since
+# the shim's object is fixed in the prelude, and so does the first import of a name. Every other import of that name
+# takes a name of its own in the file that docks it, with every free reference there (node-rewrite's `rename-local`,
+# which stops where a local binds the name anew).
 
 load @term/base/list
   find list
+  find get
+
+load @term/base/hash
+  find hash
 
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find starts-with
+  find substring
+
 load ./node
   find statement
+  find statement-span
 
 load ./node-rewrite
   find rewrite-rule
   find rewrite-program
   find copy-program
+
+load ./ts-names
+  find to-camel
 
 task keep-docks-apart
   take program, like list, like statement
@@ -87,3 +108,163 @@ task has-text
       hold
         back true
   back false
+
+# ---- two docks of one name, in one TypeScript module ----
+
+# an import that takes a name of its own: the file docking it, the name written there and the name it takes
+form host-apart
+  link file, like text
+  link from, like text
+  link to, like text
+
+# the file a top-level statement came from, the empty text for the entry's own
+task file-of
+  take one, like statement
+  like text
+  mark private
+
+  save at, statement-span(one)
+  sift at/file
+    case some
+      link written
+      back written
+    case none
+      back <>
+
+# whether a dock binds a module, not a `dock type` handle
+task is-module-dock
+  take one, like statement
+  like boolean
+  mark private
+
+  sift one
+    case native
+      sift kind
+        case some
+          link given
+          sift given
+            case type
+              back false
+            case module
+              back true
+        case none
+          back true
+    miss
+      back false
+
+# a name no top-level binding of the program spells: `<alias>-docked`, then `-docked-2` and on
+task fresh-name
+  take alias, like text
+  take taken, like hash, like text, like boolean
+  like text
+  mark private
+
+  save fresh, <{alias}-docked>
+  save count, 1
+  walk test
+    hook test, taken/has(to-camel(fresh))
+    hook hold
+      save count, add(count, 1)
+      save fresh, <{alias}-docked-{count}>
+  back fresh
+
+# the dock of a moved name, under the name it takes
+task renamed-dock
+  take one, like statement
+  take move, like host-apart
+  like statement
+  mark private
+
+  sift one
+    case native
+      fork test, is-equal(alias, move/from)
+        hold
+          save one/alias, move/to
+    miss
+      back one
+  back one
+
+task keep-hosts-apart
+  take program, like list, like statement
+  like list, like statement
+
+  # what a `<global:X>` dock holds: the global's own name and its alias, as emitted, and every top-level name taken
+  save held, make hash
+  save taken, make hash
+  walk program
+    take one
+    sift one
+      case native
+        taken/set(to-camel(alias), true)
+        fork test, starts-with(module, <global:>)
+          hold
+            held/set(to-camel(substring(module, 7, module/length)), module)
+            held/set(to-camel(alias), module)
+      case function
+        taken/set(to-camel(name), true)
+      miss
+        turn next
+
+  # an import keeps its name when nothing holds it or when the same module does, and takes one of its own else, the
+  # same one for every file docking that module under that name
+  save fresh-of, make hash
+  save moves, make list
+  walk program
+    take one
+    fork test, not(is-module-dock(one))
+      hold
+        turn next
+    sift one
+      case native
+        fork test, starts-with(module, <global:>)
+          hold
+            turn next
+        save spelled, to-camel(alias)
+        fork test, not(held/has(spelled))
+          hold
+            held/set(spelled, module)
+            turn next
+        fork test, is-equal(held/get(spelled), module)
+          hold
+            turn next
+        save key, <{alias} {module}>
+        fork test, not(fresh-of/has(key))
+          hold
+            save fresh, fresh-name(alias, taken)
+            taken/set(to-camel(fresh), true)
+            fresh-of/set(key, fresh)
+        push(moves, make(host-apart, bind(file, file-of(one)), bind(from, alias), bind(to, fresh-of/get(key))))
+      miss
+        turn next
+
+  fork test, is-equal(moves/length, 0)
+    hold
+      back program
+
+  # each statement of a file that docks a moved import, copied and renamed there, and every other as it was
+  save out, make list
+  walk program
+    take one
+    save file, file-of(one)
+    save moved, make list
+    push(moved, one)
+    save touched, false
+    walk moves
+      take move
+      fork test, is-unequal(move/file, file)
+        hold
+          turn next
+      fork test, not(touched)
+        hold
+          save moved, copy-program(moved)
+          save touched, true
+      save rule
+        make rename-local
+          bind from, move/from
+          bind to, move/to
+      save moved, rewrite-program(moved, rule)
+      save renamed, make list
+      push(renamed, renamed-dock(get(moved, 0), move))
+      save moved, renamed
+    push(out, get(moved, 0))
+  back out

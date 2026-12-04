@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
+import * as zlib from 'node:zlib'
 import type { Data } from '@term/make/code/compile/host'
 import {
   expandData,
@@ -38,10 +38,37 @@ const FIXTURE = join(
   '../../deck/host/test/fixture',
 )
 
+// zstd came to node:zlib in node 22.15, and the build Macs' job node is 22.14: a named import of it ended the run at
+// its start there, before any case ran (item term-self-host-001-2109, as tree-code-http.ts under 1902's lead ruling
+// of 2026-11-30). The Zstandard cases and the sizes table ask for the codec first and are skipped, said so by name and
+// counted, where this node has none. Every other case still runs
+type Zstd = {
+  compress: (bytes: Uint8Array) => Buffer
+  decompress: (bytes: Uint8Array, options?: { maxOutputLength?: number }) => Buffer
+}
+const zstdOf = (): Zstd | undefined => {
+  const codec = zlib as unknown as {
+    zstdCompressSync?: Zstd['compress']
+    zstdDecompressSync?: Zstd['decompress']
+  }
+  return codec.zstdCompressSync && codec.zstdDecompressSync
+    ? { compress: codec.zstdCompressSync, decompress: codec.zstdDecompressSync }
+    : undefined
+}
+const zstd = zstdOf()
+
+// a zstd case this node cannot run, said by name and counted, never a pass
+let skips = 0
+
+function skipped(name: string): void {
+  skips++
+  console.log(`skipped: node ${process.version} has no zstd: ${name}`)
+}
+
 const compress = (plain: Uint8Array): Uint8Array =>
-  new Uint8Array(zstdCompressSync(plain))
+  new Uint8Array(zstd!.compress(plain))
 const decompress = (packed: Uint8Array, size: number): Uint8Array =>
-  new Uint8Array(zstdDecompressSync(packed, { maxOutputLength: size }))
+  new Uint8Array(zstd!.decompress(packed, { maxOutputLength: size }))
 
 function hex(bytes: Uint8Array): string {
   return [...bytes].map(b => b.toString(16).padStart(2, '0')).join(' ')
@@ -519,77 +546,87 @@ function main(): void {
   // ---- Zstandard frames ----
 
   const records = dataset(1000)
-  const plain = encodeTree(records)
-  const packed = encodeTree(records, { compress })
-  const unpacked = decodeTree(packed, { decompress })
 
-  ok(
-    'a large frame is stored as Zstandard, and is smaller',
-    packed[4] === 0x02 && packed.length < plain.length,
-    `${packed.length} vs ${plain.length}`,
-  )
-  ok(
-    '...and decodes to the same value',
-    unpacked.ok && same([records], unpacked.values),
-  )
-  ok(
-    '...and a decoder without a decompressor says so',
-    refusal(hex(packed)) === 'no-decompressor',
-  )
-  ok(
-    '...and one that declares more than the limit is refused before decompressing',
-    !decodeTree(packed, { decompress, limits: { frame: 100 } }).ok &&
-      (
-        decodeTree(packed, { decompress, limits: { frame: 100 } }) as {
-          problem: { name: string }
-        }
-      ).problem.name === 'too-large',
-  )
+  if (!zstd) {
+    skipped('a large frame is stored as Zstandard, and is smaller')
+    skipped('...and decodes to the same value')
+    skipped('...and a decoder without a decompressor says so')
+    skipped('...and one that declares more than the limit is refused before decompressing')
+    skipped('a tiny value stays a plain frame even when compression is offered')
+    skipped('the sizes table (its JSON+zstd and tree/code+zstd columns)')
+  } else {
+    const plain = encodeTree(records)
+    const packed = encodeTree(records, { compress })
+    const unpacked = decodeTree(packed, { decompress })
 
-  const tiny = encodeTree({ kind: 'flag', value: true }, { compress })
+    ok(
+      'a large frame is stored as Zstandard, and is smaller',
+      packed[4] === 0x02 && packed.length < plain.length,
+      `${packed.length} vs ${plain.length}`,
+    )
+    ok(
+      '...and decodes to the same value',
+      unpacked.ok && same([records], unpacked.values),
+    )
+    ok(
+      '...and a decoder without a decompressor says so',
+      refusal(hex(packed)) === 'no-decompressor',
+    )
+    ok(
+      '...and one that declares more than the limit is refused before decompressing',
+      !decodeTree(packed, { decompress, limits: { frame: 100 } }).ok &&
+        (
+          decodeTree(packed, { decompress, limits: { frame: 100 } }) as {
+            problem: { name: string }
+          }
+        ).problem.name === 'too-large',
+    )
 
-  ok(
-    'a tiny value stays a plain frame even when compression is offered',
-    tiny[4] === 0x01 && tiny.length === 7,
-    hex(tiny),
-  )
+    const tiny = encodeTree({ kind: 'flag', value: true }, { compress })
 
-  // ---- sizes ----
+    ok(
+      'a tiny value stays a plain frame even when compression is offered',
+      tiny[4] === 0x01 && tiny.length === 7,
+      hex(tiny),
+    )
 
-  console.log('')
-  console.log(
-    '  bytes                         JSON   JSON+zstd   compact   tree/code   tree/code+zstd',
-  )
+    // ---- sizes ----
 
-  const rows: [string, Data][] = [
-    [
-      'basic.tree',
-      treeOf(
-        readFileSync(join(FIXTURE, 'basic.tree'), 'utf8'),
+    console.log('')
+    console.log(
+      '  bytes                         JSON   JSON+zstd   compact   tree/code   tree/code+zstd',
+    )
+
+    const rows: [string, Data][] = [
+      [
         'basic.tree',
-      ),
-    ],
-    ['the worked example', example],
-    ['1000 records', records],
-  ]
-
-  for (const [label, value] of rows) {
-    const json = new TextEncoder().encode(toJson(value))
-    const cells = [
-      json.length,
-      zstdCompressSync(json).length,
-      new TextEncoder().encode(writeCompact(value)).length,
-      encodeTree(value).length,
-      encodeTree(value, { compress, compressAbove: 0 }).length,
+        treeOf(
+          readFileSync(join(FIXTURE, 'basic.tree'), 'utf8'),
+          'basic.tree',
+        ),
+      ],
+      ['the worked example', example],
+      ['1000 records', records],
     ]
 
-    console.log(
-      `  ${label.padEnd(28)}${cells.map(c => String(c).padStart(c === cells[0] ? 6 : 12)).join('')}`,
-    )
+    for (const [label, value] of rows) {
+      const json = new TextEncoder().encode(toJson(value))
+      const cells = [
+        json.length,
+        zstd.compress(json).length,
+        new TextEncoder().encode(writeCompact(value)).length,
+        encodeTree(value).length,
+        encodeTree(value, { compress, compressAbove: 0 }).length,
+      ]
+
+      console.log(
+        `  ${label.padEnd(28)}${cells.map(c => String(c).padStart(c === cells[0] ? 6 : 12)).join('')}`,
+      )
+    }
   }
 
   console.log('')
-  console.log(`host-code: ${pass} pass, ${fail} fail`)
+  console.log(`host-code: ${pass} pass, ${fail} fail${skips ? `, ${skips} skipped (node ${process.version} has no zstd)` : ''}`)
 
   if (fail > 0) {
     process.exit(1)

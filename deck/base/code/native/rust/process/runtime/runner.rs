@@ -150,11 +150,23 @@ mod runner {
         }
     }
 
-    // a captured run under a limit above 0: stdout and stderr each read on a thread, the child waited by a poll and
-    // ended at the limit, and the answer taken once both readers are done or 500 ms after the exit (a grandchild may
-    // hold a pipe). Code -2 when the limit ended it
-    fn captured_limited(mut shaped: std::process::Command, input: Option<String>, limit: i64, group: bool) -> RunResult {
+    // write `input` to `stdin` on a dedicated writer thread so writing a large payload while the child fills stdout or
+    // stderr never deadlocks, and a child ignoring stdin under a limit cannot stall the deadline
+    fn feed_stdin(stdin: Option<std::process::ChildStdin>, input: Option<String>) {
         use std::io::Write;
+        if let (Some(mut stdin), Some(text)) = (stdin, input) {
+            if !text.is_empty() {
+                let _ = std::thread::spawn(move || {
+                    let _ = stdin.write_all(text.as_bytes());
+                });
+            }
+        }
+    }
+
+    // a captured run under a limit above 0: stdout and stderr each read on a thread, stdin written on a thread, the
+    // child waited by a poll and ended at the limit, and the answer taken once both readers are done or 500 ms after
+    // the exit (a grandchild may hold a pipe). Code -2 when the limit ended it
+    fn captured_limited(mut shaped: std::process::Command, input: Option<String>, limit: i64, group: bool) -> RunResult {
         let spawned = shaped
             .stdin(if input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
@@ -172,9 +184,7 @@ mod runner {
             Some(stream) => reading(stream),
             None => reading(std::io::empty()),
         };
-        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-            let _ = stdin.write_all(text.as_bytes());
-        }
+        feed_stdin(child.stdin.take(), input);
         let (status, ended) = wait_limited(&mut child, limit, 10, group, &mut |_| {});
         let drained = std::time::Instant::now();
         while !(output_reader.is_finished() && error_reader.is_finished())
@@ -190,8 +200,9 @@ mod runner {
         RunResult { code, output: read_text(&output), error: read_text(&error), signal }
     }
 
-    // `argument_list` arrives as the seed list representation (a reference-counted mutable vec); borrow it to read the
-    // arguments without taking ownership.
+    // `argument_list` arrives as the seed list representation (a reference-counted mutable vec); borrow it on the main
+    // thread to build the Send `Command`, then hand the blocking subprocess wait back to the runtime pool so timers
+    // and sibling tasks keep progressing.
     pub async fn run(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -200,13 +211,17 @@ mod runner {
         limit: i64,
         group: bool,
     ) -> RunResult {
-        if limit > 0 {
-            return captured_limited(shaped(&command, &argument_list, &directory, &environment, group), None, limit, group);
-        }
-        match shaped(&command, &argument_list, &directory, &environment, group).output() {
-            Ok(out) => answered(out),
-            Err(cause) => refused(cause),
-        }
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
+        crate::__term_hand_back(move || {
+            if limit > 0 {
+                return captured_limited(cmd, None, limit, group);
+            }
+            match cmd.output() {
+                Ok(out) => answered(out),
+                Err(cause) => refused(cause),
+            }
+        })
+        .await
     }
 
     // The signals an attached child waits through, as system(3) handles them, with no crate: INT and QUIT ignored (the
@@ -295,7 +310,7 @@ mod runner {
     // a signal death), -1 when it could not start. While it runs, INT and QUIT are ignored here and TERM and HUP sent to
     // this process are passed to it (`passing`, as system(3) does). The wait is a poll of `try_wait` with a short sleep,
     // so a recorded signal is passed within a few milliseconds. A `limit` above 0 ends the child as `wait_limited` does,
-    // and answers -2
+    // and answers -2. Runs on the hand-back pool so the main executor thread is not frozen.
     pub async fn attached(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -303,21 +318,27 @@ mod runner {
         environment: Environment,
         limit: i64,
     ) -> i64 {
-        let mut child = match shaped(&command, &argument_list, &directory, &environment, false).spawn() {
-            Ok(child) => child,
-            Err(_) => return -1,
-        };
-        let held = passing::hold();
-        let (status, ended) = wait_limited(&mut child, limit, 5, false, &mut |pid| passing::pass(pid));
-        passing::release(held);
-        match status {
-            _ if ended => -2,
-            Some(status) => finished(status).0,
-            None => -1,
-        }
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, false);
+        crate::__term_hand_back(move || {
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(_) => return -1,
+            };
+            let held = passing::hold();
+            let (status, ended) = wait_limited(&mut child, limit, 5, false, &mut |pid| passing::pass(pid));
+            passing::release(held);
+            match status {
+                _ if ended => -2,
+                Some(status) => finished(status).0,
+                None => -1,
+            }
+        })
+        .await
     }
 
-    // the command with `input` written to its standard input and then closed, its output captured as `run` captures it
+    // the command with `input` written to its standard input and then closed, its output captured as `run` captures it.
+    // Runs on the hand-back pool with stdin written concurrently on a separate thread so large input + output never
+    // deadlocks.
     pub async fn with_input(
         command: String,
         argument_list: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -327,25 +348,26 @@ mod runner {
         limit: i64,
         group: bool,
     ) -> RunResult {
-        use std::io::Write;
-        if limit > 0 {
-            return captured_limited(shaped(&command, &argument_list, &directory, &environment, group), Some(input), limit, group);
-        }
-        let spawned = shaped(&command, &argument_list, &directory, &environment, group)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn();
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(cause) => return refused(cause),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input.as_bytes());
-        }
-        match child.wait_with_output() {
-            Ok(out) => answered(out),
-            Err(cause) => refused(cause),
-        }
+        let mut cmd = shaped(&command, &argument_list, &directory, &environment, group);
+        crate::__term_hand_back(move || {
+            if limit > 0 {
+                return captured_limited(cmd, Some(input), limit, group);
+            }
+            let spawned = cmd
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn();
+            let mut child = match spawned {
+                Ok(child) => child,
+                Err(cause) => return refused(cause),
+            };
+            feed_stdin(child.stdin.take(), Some(input));
+            match child.wait_with_output() {
+                Ok(out) => answered(out),
+                Err(cause) => refused(cause),
+            }
+        })
+        .await
     }
 }

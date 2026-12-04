@@ -32,6 +32,7 @@ import { parse } from '@term/make/code/parser/tree'
 import { stdlibResolver } from '@term/make/code/resolve'
 import { mill } from '@term/make/code/compile/mill'
 import { bindModules, stampModule } from '@term/make/code/check/bind-modules'
+import { pendingValues } from '@term/make/code/check/pending'
 import { resolve as resolveNames } from '@term/make/code/check/resolve'
 import { check } from '@term/make/code/check/infer'
 import { resolveAsync } from '@term/make/code/check/async-resolve'
@@ -198,6 +199,18 @@ function front(
 
       program.push(...built.program)
     }
+
+    // A TICKED CALL USED AS A VALUE IS THE PENDING JOB (check/pending.tree): `save started, tick f(x)` becomes a `spawn`
+    // of the call, a `handle` of what it answers, before names are bound, as compile/program-gate.tree runs it. Without
+    // this pass the front checked the tick as the call itself, so clock/timer.tree's `bind job, read started` met a
+    // boolean where its `handle` field stands and failed on every backend, while `term make --emit` built it
+    const pending = pendingValues(program, file)
+
+    if (pending.diagnostics.length) {
+      return { fail: `pending: ${pending.diagnostics[0]?.message ?? ''}` }
+    }
+
+    program.splice(0, program.length, ...pending.program)
 
     // module scope, as `compileProgram` binds it (check/bind-modules.ts)
     const unbound = bindModules(program, scope, file)

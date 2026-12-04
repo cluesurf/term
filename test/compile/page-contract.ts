@@ -48,8 +48,10 @@ task visit
     call page-path
 `
 
+// the env goes to the compiler too, as `term make --env` hands it: a bind's text is chosen by it, and without it each
+// bind of the browser page is written as an unsupported-bind placeholder (term-self-host-001-2111)
 const build = (env: string, text: string) =>
-  compile({ file: FILE, text }, { resolve: projectResolver(TERM, env) })
+  compile({ file: FILE, text }, { resolve: projectResolver(TERM, env), env })
 
 const reasons = (result: ReturnType<typeof build>) =>
   result.ok
@@ -69,9 +71,17 @@ const bodyOf = (typescript: string, name: string) => {
 
 const browser = build('browser', PAGE)
 ok('the page compiles for the browser', browser.ok, reasons(browser))
+// the browser page's binds since 2026-11-11 (has-document, put-document-title): the title written straight to the live
+// document, once one is there
 ok(
   'the browser sets the live document title',
-  bodyOf(browser.typescript ?? '', 'setTitle').includes('title.set('),
+  bodyOf(browser.typescript ?? '', 'setTitle').includes(
+    '(document.title = text)',
+  ) &&
+    bodyOf(browser.typescript ?? '', 'setTitle').includes(
+      'typeof document !== "undefined"',
+    ) &&
+    !(browser.typescript ?? '').includes('SEED_UNSUPPORTED_BIND'),
   bodyOf(browser.typescript ?? '', 'setTitle'),
 )
 
@@ -93,7 +103,7 @@ ok(
   "cloudflare stashes like node, not the browser's live document",
   bodyOf(cloudflare.typescript ?? '', 'setTitle').includes(
     'stashTitle(',
-  ) && !(cloudflare.typescript ?? '').includes('title.set('),
+  ) && !(cloudflare.typescript ?? '').includes('document.title'),
   bodyOf(cloudflare.typescript ?? '', 'setTitle'),
 )
 
@@ -109,7 +119,9 @@ ok(
   bodyOf(bare.typescript ?? '', 'setTitle').startsWith(
     'function setTitle(',
   ) &&
-    !/doc\.|title\.set/.test(bodyOf(bare.typescript ?? '', 'setTitle')),
+    !/doc\.|document\.title|stashTitle/.test(
+      bodyOf(bare.typescript ?? '', 'setTitle'),
+    ),
   bodyOf(bare.typescript ?? '', 'setTitle'),
 )
 

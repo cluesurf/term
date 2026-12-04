@@ -40,6 +40,7 @@ import type {
 import type { Program } from '@term/make/code/compile/node'
 import { stdlibBase } from '@term/make/code/resolve'
 import * as prelude from '@term/make/code/compile/runtime-prelude'
+import { swiftMapText } from '@term/make/code/compile/swift-program'
 import type { NativeEnv as Env } from '@term/make/code/compile/native-env'
 
 // the platforms a native module can target, their runtime extensions, fallback chains and docks are Term,
@@ -64,7 +65,8 @@ export function joinTypeScriptPrelude(
 // `usedIn` is the emitted code the prelude will sit in front of: when given, a shim is included only if its alias
 // appears there (or in a shim already taken), so a dock the program never calls does not pull its dependency in. Omit
 // it to include every dock. `linkedFrom` is that code for a caller that includes every dock: it decides only what the
-// emitter links with no dock (Rust's compare.rs)
+// emitter links with no dock (Rust's compare.rs). A Swift shim that names the map runtime the program lacks brings it
+// (`shim-map`): its text is the Swift emitter's own, handed in here so the Term collector never loads the emitter
 export function nativePrelude(
   program: Program,
   env: NativeEnv,
@@ -78,6 +80,7 @@ export function nativePrelude(
     path => maybeOf(readRuntime(path)),
     maybeOf(usedIn),
     () => maybeOf(stdlibBase()),
+    swiftMapText,
     linkedFrom ?? '',
   )
 

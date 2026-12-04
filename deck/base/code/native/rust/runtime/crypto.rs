@@ -31,6 +31,9 @@ mod crypto {
         mac.finalize().into_bytes().to_vec()
     }
     pub fn random_bytes(size: i64) -> Vec<u8> {
+        if size <= 0 {
+            return Vec::new();
+        }
         use ::rand::RngCore;
         use ::rand::rngs::OsRng;
         let mut buffer = vec![0u8; size as usize];
@@ -41,6 +44,9 @@ mod crypto {
     // keeps the optimizer from turning the fold back into an early exit. A length difference answers at once
     // PBKDF2 over HMAC-SHA256 (RFC 8018), written out so its bytes are the other backends' by construction
     pub fn pbkdf2_sha256(password: Vec<u8>, salt: Vec<u8>, iterations: i64, length: i64) -> Vec<u8> {
+        if length <= 0 {
+            return Vec::new();
+        }
         let mut out: Vec<u8> = Vec::new();
         let mut block: u32 = 1;
         while (out.len() as i64) < length {
@@ -58,28 +64,36 @@ mod crypto {
             out.extend_from_slice(&t);
             block += 1;
         }
-        out.truncate(length.max(0) as usize);
+        out.truncate(length as usize);
         out
     }
-    // HKDF over HMAC-SHA256 (RFC 5869): extract with the salt (32 zero bytes when empty), then expand with the info
+    // HKDF over HMAC-SHA256 (RFC 5869): extract with the salt (32 zero bytes when empty), then expand with the info.
+    // RFC 5869 section 2.3 caps output length at 255 * HashLen (8160 bytes for SHA-256).
     pub fn hkdf_sha256(key: Vec<u8>, salt: Vec<u8>, info: Vec<u8>, length: i64) -> Vec<u8> {
+        const HKDF_MAX_LENGTH: i64 = 255 * 32;
+        if length <= 0 {
+            return Vec::new();
+        }
+        if length > HKDF_MAX_LENGTH {
+            panic!("hkdf_sha256: length {} exceeds RFC 5869 maximum {}", length, HKDF_MAX_LENGTH);
+        }
         let salt = if salt.is_empty() { vec![0u8; 32] } else { salt };
         let mut extract = Hmac::<Sha256>::new_from_slice(&salt).unwrap();
         extract.update(&key);
         let prk = extract.finalize().into_bytes().to_vec();
-        let mut out: Vec<u8> = Vec::new();
+        let mut out: Vec<u8> = Vec::with_capacity(length as usize);
         let mut t: Vec<u8> = Vec::new();
-        let mut i: u8 = 1;
+        let mut i: u16 = 1;
         while (out.len() as i64) < length {
             let mut expand = Hmac::<Sha256>::new_from_slice(&prk).unwrap();
             expand.update(&t);
             expand.update(&info);
-            expand.update(&[i]);
+            expand.update(&[i as u8]);
             t = expand.finalize().into_bytes().to_vec();
             out.extend_from_slice(&t);
-            i = i.wrapping_add(1);
+            i += 1;
         }
-        out.truncate(length.max(0) as usize);
+        out.truncate(length as usize);
         out
     }
     pub fn equal_secret(a: Vec<u8>, b: Vec<u8>) -> bool {

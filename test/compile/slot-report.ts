@@ -570,8 +570,8 @@ const VALUE_REPORTS: [string, number][] = [
   ['render-each-keyed/key: failure: no key c', 2],
   ['render-each-keyed/build: failure: no build b', 2],
   ['render-gate/status: failure: no status', 1],
-  // the memo's own raise on the bad run, and the late memo's first call and its effect's first run
-  ['make-memo/compute: failure: no memo', 3],
+  // the memo's own raise on the bad run, and the late memo's first run (a memo computes once when made, item 2139)
+  ['make-memo/compute: failure: no memo', 2],
 ]
 
 const count = (text: string, line: string): number =>

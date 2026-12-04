@@ -15,7 +15,10 @@
 // Reached only through the public file/watch API.
 import Dispatch
 import Foundation
-#if canImport(CoreServices)
+// FSEvents is macOS's alone: iOS can import CoreServices but has no FSEventStream, so every FSEvents line is gated to
+// macOS, never to canImport(CoreServices), and an iOS build of a program that reaches this file typechecks
+// (term-self-host-001-2112)
+#if os(macOS)
   import CoreServices
 #endif
 
@@ -26,7 +29,7 @@ enum watchFile {
     let lock = NSLock()
     var descriptor: Int32 = -1
     var source: DispatchSourceProtocol?
-    #if canImport(CoreServices)
+    #if os(macOS)
       var stream: FSEventStreamRef?
     #endif
     // the queue every event of this watch is read on, one at a time, so they are posted in the order they came
@@ -114,7 +117,12 @@ enum watchFile {
       var facts = stat()
 
       if stat(path, &facts) == 0 && (facts.st_mode & S_IFMT) == S_IFDIR {
-        openStream(watcher)
+        #if os(macOS)
+          openStream(watcher)
+        #else
+          // iOS, tvOS, watchOS: no FSEvents, so a directory is refused by name rather than watched with other events
+          fail(watcher, "a directory watch needs FSEvents, which only macOS has: \(path)")
+        #endif
       } else {
         openSource(watcher)
       }
@@ -129,7 +137,7 @@ enum watchFile {
     watcher.closed = true
   }
 
-  #if canImport(CoreServices)
+  #if os(macOS)
     // the kinds one FSEvents batch on a path splits into, in notify's order (its fsevent.rs translate_flags)
     static func streamKinds(_ flags: FSEventStreamEventFlags) -> [String] {
       func has(_ flag: Int) -> Bool {
@@ -496,14 +504,14 @@ enum watchFile {
     watcher.waiting = nil
     let source = watcher.source
     watcher.source = nil
-    #if canImport(CoreServices)
+    #if os(macOS)
       let stream = watcher.stream
       watcher.stream = nil
     #endif
     watcher.lock.unlock()
 
     source?.cancel()
-    #if canImport(CoreServices)
+    #if os(macOS)
       if let stream = stream {
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)

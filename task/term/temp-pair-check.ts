@@ -3,8 +3,10 @@
 //
 //   npx tsx task/term/temp-pair-check.ts [pair] [--sample N]
 //
-// Three runs of task/term/pair.ts on a pair whose cases each make temporary folders (need-version by default, the one
-// that left 17,680 of them): one to its end, one stopped with SIGINT (ctrl-c) mid-run, and one under --keep. After
+// Three runs of task/term/pair.ts on a pair whose cases each make temporary folders (by default temp-folders, the
+// repository's own, task/term/pair/spec/temp-folders.ts, so the gate runs in any clone: the need-version pair, the one
+// that left 17,680 of them, is a scratch file under tmp/, item term-self-host-001-2108): one to its end, one stopped
+// with SIGINT (ctrl-c) mid-run, and one under --keep. After
 // each, the run's own scratch folder (tp<pid>-XXXXXX) must be gone (kept and then removed by this check for --keep),
 // and the machine's temporary folder must hold no new mkdtemp-shaped entry. Prints `temp-pair: N pass, M fail`.
 
@@ -18,7 +20,7 @@ import { TERM_ROOT } from './root'
 const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
 const args = process.argv.slice(2)
-const pair = args.find(arg => !arg.startsWith('--') && args[args.indexOf(arg) - 1] !== '--sample') ?? 'need-version'
+const pair = args.find(arg => !arg.startsWith('--') && args[args.indexOf(arg) - 1] !== '--sample') ?? 'temp-folders'
 const sample = args.includes('--sample') ? args[args.indexOf('--sample') + 1]! : '40'
 
 let pass = 0
