@@ -28,6 +28,7 @@ import {
   storeBigint,
   cleanView,
   withoutWrites,
+  TEXT_HASHES,
 } from '@term/make/code/compile/cache'
 import type { CompileCache } from '@term/make/code/compile/cache'
 import type { Template } from '@term/make/code/compile/template'
@@ -35,7 +36,9 @@ import {
   checkerSwitchKey,
   unknownSeamOn,
 } from '@term/make/code/check/strict'
+import { provenRules } from '@term/make/code/check/holds'
 import type { Tally } from '@term/make/code/check/holds'
+import { refineState } from '@term/make/code/check/refine'
 import * as port from '@term/make/code/compile/separate-units'
 
 // `term make --explain`: the inputs each unit was last built from, by its identity, and why each unit built this run was
@@ -982,6 +985,12 @@ export function compileSeparate(
       return reads as never
     },
     separator: globalThis.process?.platform === 'win32' ? '\\' : '/',
+    // THE RUN'S STATE (ruling 1993 (a)): the instances compile.ts hands the driver, so the separate build and every
+    // compile it runs share one memo of each text's hash and one linear prover state
+    state: { refine: refineState, hashes: TEXT_HASHES },
+    // the proof pass of the unit just compiled ran before this is read (separate-units.tree `known-of`), so the hold
+    // record's proven rules are that unit's
+    provenRules: () => new Map(provenRules()),
   } as never)
 
   const answer = answerOf(false)
