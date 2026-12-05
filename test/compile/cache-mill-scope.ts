@@ -44,12 +44,12 @@ function ok(name: string, cond: boolean, info = ''): void {
 
 const TERM = process.cwd()
 
-// mill files a compile reaches only through a port's dock: the grammar text, the mill face, the mill engine's port
+// mill files in the live mill cache scope: the grammar text and port, the mill engine, and its runner source and port
 const MILL_FILES = [
   'deck/make/code/compile/mill-grammar.tree',
   'deck/make/host/port/code/compile/mill-grammar.ts',
-  'deck/make/code/compile/mill.ts',
-  'deck/make/code/compile/mill-run.ts',
+  'deck/make/code/compile/minting.tree',
+  'deck/make/code/compile/mill-running.tree',
   'deck/make/host/port/code/compile/mill-running.ts',
 ]
 
