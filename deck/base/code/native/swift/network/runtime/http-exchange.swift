@@ -2,17 +2,19 @@ import Foundation
 
 // HTTP over URLSession: whole requests, and exchanges held by number. `request` sends a text body and answers `ok`,
 // the status, the body as text, then each response header as a lower-case name and its value. `open` sends the
-// request, its body as bytes (none when empty), redirects followed only under `follow` (else a task delegate that
-// declines each one, so the redirect is answered as it is), and answers `ok`, the exchange's number, the status, then
-// each response header the same way. Either answers `timeout` / `outage` and the host's message instead. An exchange's
-// body stays unread: `read` takes up to `room` bytes of it, `fault` says after each read whether it broke off (and lets
+// request, its body as bytes (none when empty), redirects followed only under `follow` (else declined by the shared
+// delegate, so the redirect is answered as it is), and answers `ok`, the exchange's number, the status, then each
+// response header the same way. Either answers `timeout` / `outage` and the host's message instead. An exchange's
+// body arrives chunk by chunk through URLSessionDataDelegate: `read` drains up to `room` bytes of it, `readPart`
+// takes the next available bytes as they arrive (at most `room`, waiting at most `pieceTimeout` ms when non-negative,
+// delivering all buffered bytes before any drop fault), `fault` says after each read whether it broke off (and lets
 // go of an exchange whose body ended), `cancel` cancels its task unread.
 //
 // The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node and rust
 // (decision 179 rule 7, item term-self-host-001-1585): an `HttpDeadline` armed at the call, which cancels whatever is
-// still waiting when it passes, so each read gets only what is left of it. URLSession's own timeoutInterval counts
-// between two arrivals (a stall limit); it is set to the same milliseconds, so it never ends a request the deadline
-// would not. The public http module (base/code/network/http.tree) raises from these, so every backend answers alike.
+// still waiting when it passes, so each read gets only what is left of it. `readPart` additionally arms a per-piece
+// `HttpDeadline` when `pieceTimeout` is non-negative. The public http module (base/code/network/http.tree) raises
+// from these, so every backend answers alike.
 
 // one deadline, armed when made: when it passes it marks itself passed and runs every cancel handed to it (each at
 // once when it has already passed). `stop` disarms it once the answer is whole or let go
@@ -72,6 +74,7 @@ final class HttpDeadline: @unchecked Sendable {
   }
 
   var answer: [String] { ["timeout", "timed out after \(ms) ms"] }
+  var partAnswer: [String] { ["timeout-part", "timed out after \(ms) ms"] }
 }
 
 // what a waiting Task answers, carried out of it whole: URLSession's answers are not all Sendable on every SDK
@@ -80,28 +83,219 @@ final class HttpAnswered<Value>: @unchecked Sendable {
   init(_ value: Value) { self.value = value }
 }
 
+// per-exchange chunk queue fed by URLSessionDataDelegate: received Data chunks stay strictly ahead of any terminal
+// completion or error so mid-stream drops always answer buffered bytes first
 final class HttpExchangeHeld: @unchecked Sendable {
-  var bytes: URLSession.AsyncBytes.AsyncIterator?
-  let task: URLSessionDataTask
+  private let lock = NSLock()
+  let follow: Bool
   let deadline: HttpDeadline
+  var task: URLSessionDataTask?
+  private var openWaiter: CheckedContinuation<HTTPURLResponse, Error>?
+  private var openResponse: HTTPURLResponse?
+  private var openError: Error?
+  private var chunks: [Data] = []
+  private var rest = Data()
+  private var streamEnded = false
+  private var streamError: Error?
+  private var dataWaiter: CheckedContinuation<Void, Never>?
   var done = false
   var fault = ["", ""]
-  init(_ bytes: URLSession.AsyncBytes.AsyncIterator, _ task: URLSessionDataTask, _ deadline: HttpDeadline) {
-    self.bytes = bytes
-    self.task = task
+
+  init(_ follow: Bool, _ deadline: HttpDeadline) {
+    self.follow = follow
     self.deadline = deadline
+  }
+
+  func awaitResponse() async throws -> HTTPURLResponse {
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
+      lock.lock()
+      if let resp = openResponse {
+        lock.unlock()
+        cont.resume(returning: resp)
+        return
+      }
+      if let err = openError {
+        lock.unlock()
+        cont.resume(throwing: err)
+        return
+      }
+      openWaiter = cont
+      lock.unlock()
+    }
+  }
+
+  func deliverResponse(_ response: URLResponse) {
+    let http = response as? HTTPURLResponse
+    lock.lock()
+    if let http = http {
+      openResponse = http
+      let waiter = openWaiter
+      openWaiter = nil
+      lock.unlock()
+      waiter?.resume(returning: http)
+    } else {
+      let err = URLError(.badServerResponse)
+      openError = err
+      let waiter = openWaiter
+      openWaiter = nil
+      lock.unlock()
+      waiter?.resume(throwing: err)
+    }
+  }
+
+  func deliverData(_ data: Data) {
+    if data.isEmpty { return }
+    lock.lock()
+    chunks.append(data)
+    let waiter = dataWaiter
+    dataWaiter = nil
+    lock.unlock()
+    waiter?.resume()
+  }
+
+  func deliverComplete(_ error: Error?) {
+    lock.lock()
+    var ow: CheckedContinuation<HTTPURLResponse, Error>? = nil
+    var oerr: Error? = nil
+    if openResponse == nil && openError == nil {
+      let err = error ?? URLError(.unknown)
+      openError = err
+      oerr = err
+      ow = openWaiter
+      openWaiter = nil
+    }
+    streamEnded = true
+    if let error = error {
+      streamError = error
+    }
+    let dw = dataWaiter
+    dataWaiter = nil
+    lock.unlock()
+    if let ow = ow, let oerr = oerr { ow.resume(throwing: oerr) }
+    dw?.resume()
+  }
+
+  func wakeWaiter() {
+    lock.lock()
+    let dw = dataWaiter
+    dataWaiter = nil
+    lock.unlock()
+    dw?.resume()
+  }
+
+  func takeBuffered(upTo room: Int) -> Data? {
+    if room <= 0 { return nil }
+    lock.lock()
+    defer { lock.unlock() }
+    if !rest.isEmpty {
+      let n = min(room, rest.count)
+      let out = Data(rest.prefix(n))
+      rest = Data(rest.dropFirst(n))
+      return out
+    }
+    if !chunks.isEmpty {
+      let chunk = chunks.removeFirst()
+      if chunk.count <= room {
+        return chunk
+      }
+      let out = Data(chunk.prefix(room))
+      rest = Data(chunk.dropFirst(room))
+      return out
+    }
+    return nil
+  }
+
+  func nextTerminal() -> (ended: Bool, error: Error?) {
+    lock.lock()
+    defer { lock.unlock() }
+    if !rest.isEmpty || !chunks.isEmpty {
+      return (false, nil)
+    }
+    return (streamEnded, streamError)
+  }
+
+  func waitForEvent(_ pieceDeadline: HttpDeadline?) async {
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+      lock.lock()
+      if !rest.isEmpty || !chunks.isEmpty || streamEnded || deadline.passed || (pieceDeadline?.passed ?? false) {
+        lock.unlock()
+        cont.resume()
+        return
+      }
+      dataWaiter = cont
+      lock.unlock()
+    }
   }
 }
 
-// declines every redirect, so URLSession answers it as it is
-final class HttpExchangeStay: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+// one shared URLSession routing delegate callbacks by taskIdentifier to each open HttpExchangeHeld
+final class HttpExchangeRouter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  static let shared = HttpExchangeRouter()
+  private let lock = NSLock()
+  nonisolated(unsafe) private var byTask: [Int: HttpExchangeHeld] = [:]
+  private let queue: OperationQueue
+  nonisolated(unsafe) private var sessionRef: URLSession?
+
+  override init() {
+    let q = OperationQueue()
+    q.maxConcurrentOperationCount = 1
+    self.queue = q
+    super.init()
+    let config = URLSessionConfiguration.ephemeral
+    config.urlCache = nil
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    self.sessionRef = URLSession(configuration: config, delegate: self, delegateQueue: q)
+  }
+
+  func start(_ request: URLRequest, _ follow: Bool, _ deadline: HttpDeadline) -> HttpExchangeHeld {
+    let one = HttpExchangeHeld(follow, deadline)
+    let task = sessionRef!.dataTask(with: request)
+    one.task = task
+    lock.lock()
+    byTask[task.taskIdentifier] = one
+    lock.unlock()
+    deadline.onPass {
+      task.cancel()
+      one.wakeWaiter()
+    }
+    task.resume()
+    return one
+  }
+
+  private func lookup(_ task: URLSessionTask) -> HttpExchangeHeld? {
+    lock.lock()
+    defer { lock.unlock() }
+    return byTask[task.taskIdentifier]
+  }
+
   func urlSession(
     _ session: URLSession,
     task: URLSessionTask,
     willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest
   ) async -> URLRequest? {
-    return nil
+    guard let one = lookup(task) else { return nil }
+    return one.follow ? request : nil
+  }
+
+  func urlSession(
+    _ session: URLSession,
+    dataTask: URLSessionDataTask,
+    didReceive response: URLResponse
+  ) async -> URLSession.ResponseDisposition {
+    lookup(dataTask)?.deliverResponse(response)
+    return .allow
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    lookup(dataTask)?.deliverData(data)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    lock.lock()
+    let one = byTask.removeValue(forKey: task.taskIdentifier)
+    lock.unlock()
+    one?.deliverComplete(error)
   }
 }
 
@@ -140,7 +334,7 @@ enum httpExchange {
   private static func made(_ method: String, _ address: URL, _ header: SeedMap<String, String>, _ timeout: Int) -> URLRequest {
     var request = URLRequest(url: address)
     request.httpMethod = method
-    request.timeoutInterval = Double(max(0, timeout)) / 1000
+    request.timeoutInterval = Double(max(1, timeout)) / 1000
     for (name, value) in header.data { request.setValue(value, forHTTPHeaderField: name) }
     return request
   }
@@ -176,24 +370,18 @@ enum httpExchange {
     guard let address = URL(string: url) else { return ["outage", "not a url: \(url)"] }
     var request = made(method, address, header, timeout)
     if !body.isEmpty { request.httpBody = body }
-    let asked = request
     let deadline = HttpDeadline(timeout)
-    let waiting = Task { HttpAnswered(try await URLSession.shared.bytes(for: asked, delegate: follow ? nil : HttpExchangeStay())) }
-    deadline.onPass { waiting.cancel() }
+    let one = HttpExchangeRouter.shared.start(request, follow, deadline)
     do {
-      let (bytes, response) = try await waiting.value.value
+      let answer = try await one.awaitResponse()
       if deadline.passed {
         deadline.stop()
-        bytes.task.cancel()
+        one.task?.cancel()
         return deadline.answer
       }
-      let answer = response as? HTTPURLResponse
-      let one = HttpExchangeHeld(bytes.makeAsyncIterator(), bytes.task, deadline)
-      // from here the deadline ends the body: a read waiting on it then breaks off
-      deadline.onPass { one.task.cancel() }
       let ticket = keep(one)
-      var out = ["ok", String(ticket), String(answer?.statusCode ?? 0)]
-      for (name, value) in answer?.allHeaderFields ?? [:] {
+      var out = ["ok", String(ticket), String(answer.statusCode)]
+      for (name, value) in answer.allHeaderFields {
         out.append(String(describing: name).lowercased())
         out.append(String(describing: value))
       }
@@ -201,6 +389,7 @@ enum httpExchange {
     } catch {
       let late = deadline.passed
       deadline.stop()
+      one.task?.cancel()
       return late ? deadline.answer : failed(error)
     }
   }
@@ -212,41 +401,129 @@ enum httpExchange {
       _ = letGo(ticket)
       return Data()
     }
-    guard var bytes = one.bytes else {
-      one.done = true
-      one.deadline.stop()
-      return Data()
-    }
-    one.bytes = nil
-    // the deadline passed before this read: nothing is left of it
+    one.fault = ["", ""]
+    let want = max(0, room)
     if one.deadline.passed {
       one.fault = one.deadline.answer
       one.done = true
-      one.task.cancel()
+      one.task?.cancel()
       return Data()
     }
     var out = Data()
-    do {
-      while out.count < room {
-        guard let byte = try await bytes.next() else {
-          one.done = true
-          // the body ended, but only after the deadline: as late as one that never ended
-          if one.deadline.passed {
-            one.fault = one.deadline.answer
-            return Data()
-          }
-          one.deadline.stop()
-          return out
-        }
-        out.append(byte)
+    while out.count < want {
+      if let chunk = one.takeBuffered(upTo: want - out.count) {
+        out.append(chunk)
+        continue
       }
-      one.bytes = bytes
-    } catch {
-      one.fault = one.deadline.passed ? one.deadline.answer : failed(error)
-      one.done = true
-      one.deadline.stop()
+      let term = one.nextTerminal()
+      if term.ended {
+        one.done = true
+        if one.deadline.passed {
+          one.fault = one.deadline.answer
+          return Data()
+        }
+        one.deadline.stop()
+        if let err = term.error {
+          one.fault = failed(err)
+        }
+        return out
+      }
+      if one.deadline.passed {
+        one.fault = one.deadline.answer
+        one.done = true
+        one.task?.cancel()
+        return Data()
+      }
+      await one.waitForEvent(nil)
     }
     return out
+  }
+
+  static func readPart(_ ticket: Int, _ room: Int, _ pieceTimeout: Int) async -> Data {
+    guard let one = find(ticket) else { return Data() }
+    if one.done {
+      _ = letGo(ticket)
+      return Data()
+    }
+    one.fault = ["", ""]
+    let want = max(0, room)
+    if want > 0, let got = one.takeBuffered(upTo: want) {
+      return got
+    }
+    let firstTerm = one.nextTerminal()
+    if firstTerm.ended {
+      one.done = true
+      let late = one.deadline.passed
+      one.deadline.stop()
+      if late {
+        one.fault = one.deadline.answer
+      } else if let err = firstTerm.error {
+        one.fault = failed(err)
+      }
+      return Data()
+    }
+    if want == 0 { return Data() }
+    if one.deadline.passed {
+      one.fault = one.deadline.answer
+      one.done = true
+      one.task?.cancel()
+      return Data()
+    }
+    let pieceDeadline: HttpDeadline? = pieceTimeout >= 0 ? HttpDeadline(pieceTimeout) : nil
+    if let pd = pieceDeadline {
+      if pieceTimeout == 0 {
+        pd.stop()
+        one.fault = pd.partAnswer
+        one.done = true
+        one.deadline.stop()
+        one.task?.cancel()
+        return Data()
+      }
+      pd.onPass {
+        one.task?.cancel()
+        one.wakeWaiter()
+      }
+    }
+    while true {
+      if let got = one.takeBuffered(upTo: want) {
+        pieceDeadline?.stop()
+        return got
+      }
+      let term = one.nextTerminal()
+      if term.ended {
+        let overallLate = one.deadline.passed
+        let partLate = pieceDeadline?.passed ?? false
+        let partAns = pieceDeadline?.partAnswer
+        pieceDeadline?.stop()
+        one.done = true
+        one.deadline.stop()
+        if overallLate {
+          one.fault = one.deadline.answer
+        } else if partLate, let ans = partAns {
+          one.fault = ans
+        } else if let err = term.error {
+          one.fault = failed(err)
+        }
+        return Data()
+      }
+      if one.deadline.passed {
+        pieceDeadline?.stop()
+        one.fault = one.deadline.answer
+        one.done = true
+        one.task?.cancel()
+        return Data()
+      }
+      if let pd = pieceDeadline, pd.passed {
+        let ans = pd.partAnswer
+        pd.stop()
+        one.fault = ans
+        one.done = true
+        one.deadline.stop()
+        one.task?.cancel()
+        return Data()
+      }
+      await one.waitForEvent(pieceDeadline)
+    }
   }
 
   static func fault(_ ticket: Int) -> [String] {
@@ -258,6 +535,7 @@ enum httpExchange {
   static func cancel(_ ticket: Int) {
     guard let one = letGo(ticket) else { return }
     one.deadline.stop()
-    one.task.cancel()
+    one.task?.cancel()
+    one.wakeWaiter()
   }
 }

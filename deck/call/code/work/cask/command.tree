@@ -74,8 +74,8 @@ load @term/base/process/current
   find listen, name listen-signal
   find stop-listening
 
-load @term/base/task
-  find handle
+load @term/base/exception
+  find exception
 
 load @term/base/channel
   find channel
@@ -183,6 +183,7 @@ load ../tool/show-command
 
 # the page's dev server: lane serve's port of dev/server.ts, where it was imported at run time
 load ../serve/dev-serving
+  find dev-server
   find start-dev-server
 
 load @term/call/work/output/printer
@@ -424,12 +425,12 @@ task stream-face
       like void
       fork test, is-equal(name, <data>)
         hold
-          state/data-listeners/push(handler)
           save pending, state/buffered
           save state/buffered, make list
           walk pending
             take chunk, like text
             handler(chunk)
+          state/data-listeners/push(handler)
           back
       fork test, is-equal(name, <end>)
         hold
@@ -451,8 +452,8 @@ task emit-stream-line
       state/buffered/push(chunk)
       back
   walk state/data-listeners
-    take listener
-    listener(chunk)
+    take handler
+    handler(chunk)
 
 task finish-stream
   take state, like bridge-stream-state
@@ -461,8 +462,8 @@ task finish-stream
 
   save state/ended, true
   walk state/end-listeners
-    take listener
-    listener(0)
+    take handler
+    handler(0)
   save state/end-listeners, make list
 
 task make-bridge-child
@@ -494,13 +495,14 @@ task finish-bridge-child
 
   save state/closed, true
   walk state/close-listeners
-    take listener
-    listener(0)
+    take handler
+    handler(0)
   save state/close-listeners, make list
 
 task pump-bridge-child
   take child, like base-child
   take state, like bridge-child-state
+  take done, like channel, like boolean
   like void
   mark async
   mark private
@@ -525,15 +527,17 @@ task pump-bridge-child
     finish-stream(state/err)
     save waited, wait-child(child)
     finish-bridge-child(state)
+    done/send(true)
   halt take
     take problem
     finish-stream(state/out)
     finish-stream(state/err)
     finish-bridge-child(state)
+    done/send(true)
 
 task watch-cask-files
   take root, like text
-  take server, like dynamic
+  take server, like dev-server
   take state, like cask-watch
   like void
   mark async
@@ -560,7 +564,8 @@ task watch-cask-files
             save rooted, </{file}>
             fork test, and(ends-with(file, <.tree>), not(text-contains(rooted, </host/>)))
               hold
-                server/update(base-join(root, file))
+                save update-fn, server/update
+                save ignored-update, update-fn(base-join(root, file))
   halt take
     take problem
     save dropped, problem
@@ -735,22 +740,24 @@ task report-program
 
 # a launch on a device or simulator when one is there, or a skipped `launch` item saying why not
 task launch-on
-  take found, like dynamic
+  take missing, like text
   take launch
     like task
-      take found, like dynamic
+      mark async
       like void
+      halt exception
   take where, like text
   like void
+  mark async
 
-  fork test, has-key(found, <missing>)
+  fork test, is-unequal(missing, <>)
     hold
       save fields, make list
-      fields/push(field(<reason>, found/missing))
+      fields/push(field(<reason>, missing))
       report(make(fielded-item, bind(glyph, <skipped>), bind(verb, <launch>), bind(subject, where), bind(fields, fields)))
       send back
   save started, now-ms()
-  launch(found)
+  launch()
   report(make(launched-item, bind(glyph, <done>), bind(verb, <launch>), bind(subject, where), bind(duration, subtract(now-ms(), started))))
 
 # the app's place as the build's last item, and the run closed when makeCask opened it
@@ -909,10 +916,11 @@ task make-cask
     hold
       # a simulator build runs unsigned. A device build is signed with the identity and profile the next item brings
       save app, bundle/app
+      save found, simulator()
       launch-on
-        simulator()
+        found/missing
         task
-          take found, like dynamic
+          mark async
           like void
           launch-on-simulator(make(simulator-ask, bind(udid, found/udid), bind(app, app), bind(identifier, identifier)))
         <simulator>
@@ -1118,10 +1126,11 @@ task make-android-cask
         bind assets, assets
         bind work, work
         bind native, program/native
+  save found, android-device()
   launch-on
-    android-device()
+    found/missing
     task
-      take found, like dynamic
+      mark async
       like void
       launch-on-android(make(android-launch-ask, bind(serial, found/serial), bind(apk, apk), bind(identifier, identifier)))
     <device>
@@ -1188,9 +1197,11 @@ task work-cask
         close-child-input(child)
         save bridge-state, make-bridge-state()
         save bridge, make-bridge-child(bridge-state)
-        save pump, tick pump-bridge-child(child, bridge-state)
+        save pump-done, like channel, like boolean
+          make-channel()
+        tick pump-bridge-child(child, bridge-state, pump-done)
         follow-child(bridge, name)
-        wait(pump)
+        save pump-finished, pump-done/receive()
         close-run(make(run-stopped, bind(verdict, <Stopped>), bind(uptime, true)))
       miss
         save said, make list
@@ -1217,7 +1228,9 @@ task work-cask
   halt take
     take problem
     stop-cask-watch(watch-state)
-    server/close()
+    save close-err, server/close
+    close-err()
     halt kink, problem
   stop-cask-watch(watch-state)
-  server/close()
+  save close-ok, server/close
+  close-ok()

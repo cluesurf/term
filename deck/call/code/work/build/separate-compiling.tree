@@ -55,6 +55,13 @@ load @term/base/json
   find as-text, name json-as-text
   find as-boolean, name json-as-boolean
   find as-number, name json-as-number
+  find make-object, name json-make-object
+  find set-field, name json-set-field
+  find from-text, name json-from-text
+  find make-null, name json-make-null
+
+load ./project-resolving
+  find source, name resolved-source
 
 load @term/make/parser/diagnostic
   find diagnostic
@@ -63,6 +70,7 @@ load @term/make/parser/token
   find token-source
 
 load @term/make/parser/tree
+  find root-node
   find parse-result
 
 load @term/make/parser/words
@@ -294,20 +302,43 @@ bind host-call-1
   case kotlin
     text <(Unit as Any)>
 
-bind host-call-parsed
+task as-parse-fn
+  take fn, like dynamic
+  like task
+    take given, like module-source
+    like parse-result
+  mark private
+
+  back fn
+
+task make-fresh-parse-fn
+  take memo, like parse-memo
+  like task
+    take unit, like module-source
+    like parse-result
+  mark private
+
+  back
+    task
+      take unit, like module-source
+      like parse-result
+      fork
+        mark unsafe
+        back parse-remembered(memo, unit)
+      halt take
+        take problem
+        save ignored, problem/note
+        save empty-tree, make(root, bind(nodes, make list))
+        back make(parse-result, bind(ok, false), bind(tree, empty-tree), bind(diagnostics, make list))
+
+task host-call-parsed
   take fn, like dynamic
   take unit, like token-source
   like parse-result
-  case node
-    text <$fn($unit)>
-  case browser
-    text <$fn($unit)>
-  case rust
-    text <if let Some(f) = ($fn).downcast_ref::\<std::rc::Rc\<dyn Fn(TokenSource) -\> ParseResult\>\>() \{ f($unit) \} else \{ panic!("separate-compiling: missing parse callback") \}>
-  case swift
-    text <($fn as! (TokenSource) -\> ParseResult)($unit)>
-  case kotlin
-    text <($fn as (TokenSource) -\> ParseResult)($unit)>
+  mark private
+
+  save call-it, as-parse-fn(fn)
+  back call-it(make(module-source, bind(file, unit/file), bind(text, unit/text)))
 
 bind host-call-2
   take fn, like dynamic
@@ -535,24 +566,71 @@ task as-unit-inputs
 
   back value
 
+task as-resolve-fn
+  take resolve, like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like dynamic
+    like dynamic
+  mark private
+
+  back resolve
+
+task as-resolved-source
+  take value, like dynamic
+  like resolved-source
+  mark private
+
+  back value
+
 # box a host resolver `(path, from, how) => Source | undefined` as compile/loading.tree's task
-bind wrap-resolve-load
+task wrap-resolve-load
   take resolve, like dynamic
   like task
     take path, like text
     take from, like text
     take how, like maybe, like load-how
     like maybe, like module-source
-  case node
-    text <((path: any, from: any, how: any) =\> \{ const found = $resolve(path, from, how.form === "some" ? how.value : undefined); return found ? \{ form: "some", value: found \} : \{ form: "none" \} \})>
-  case browser
-    text <((path: any, from: any, how: any) =\> \{ const found = $resolve(path, from, how.form === "some" ? how.value : undefined); return found ? \{ form: "some", value: found \} : \{ form: "none" \} \})>
-  case rust
-    text <std::rc::Rc::new(move |_path, _from, _how| Maybe::None)>
-  case swift
-    text <\{ (_path, _from, _how) in return Maybe.none \}>
-  case kotlin
-    text <\{ _path, _from, _how -\> Maybe.None \}>
+  mark private
+
+  save resolve-fn, as-resolve-fn(resolve)
+  back
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like module-source
+      fork
+        mark unsafe
+        save how-val, json-make-null()
+        sift how
+          case some
+            link asked
+            save obj, json-make-object()
+            save base-dir, host-text-or(asked/base, <>)
+            fork test, is-unequal(base-dir, <>)
+              hold
+                json-set-field(obj, <base>, json-from-text(base-dir))
+            save how-val, obj
+          case none
+            save skipped, 0
+        save got, resolve-fn(path, from, how-val)
+        fork test, not(host-is-present(got))
+          hold
+            back make none
+        save src, as-resolved-source(got)
+        save hid, host-text-or(src/shadowed, <>)
+        fork test, is-unequal(hid, <>)
+          hold
+            save made, make(module-source, bind(file, src/file), bind(text, src/text), bind(shadowed, hid))
+            back make(some, made)
+        save made, make(module-source, bind(file, src/file), bind(text, src/text))
+        back make(some, made)
+      halt take
+        take problem
+        save ignored, problem/note
+        back make none
 
 # THE IMPORT WALK FOR `deck/call`, through compile/loading.tree (replacing compile/load.ts `collectModules`).
 # `scan-of` is `(source, compute) => storedScan` or undefined when no cache is present; `walked` is a WalkMemo or undefined
@@ -1280,12 +1358,7 @@ task compile-separate-entry
   fork test, not(host-is-present(parsed-raw))
     hold
       save fresh-memo, fresh-parse-memo(2048)
-      save make-parsed
-        task
-          take unit, like token-source
-          like parse-result
-          back parse-remembered(fresh-memo, as-module-source(unit))
-      save parsed-fn, make-parsed
+      save parsed-fn, make-fresh-parse-fn(fresh-memo)
 
   # cache + clean view + held dirty entries (decision 098 rule 6)
   save has-raw-cache, host-is-present(raw-cache)

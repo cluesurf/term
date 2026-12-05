@@ -86,6 +86,9 @@ const CASES: Case[] = [
   // link and scan, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
   { name: 'link --toss', args: ['link', '--toss'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   { name: 'scan missing', args: ['scan', 'missing.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // make and work, native since items term-self-host-001-1414 and 1415: fast non-mutating refusals
+  { name: 'make demo.tree', args: ['make', 'demo.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'work --help', args: ['work', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
 ]
 
 if (withMake) {
