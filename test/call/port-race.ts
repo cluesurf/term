@@ -110,7 +110,7 @@ function clone(): void {
 
   // every module port-build.ts imports from task/, and the stage0 pin it compiles with (decision 036): without them
   // build A died at its import and the race waited 600 s for a hold that never came
-  for (const file of ['task/port-trace.ts', 'task/port-shelved.ts', 'task/stage0.ts', 'task/stage0.json', 'package.json']) {
+  for (const file of ['task/port-trace.ts', 'task/port-shelved.ts', 'task/stage0.json', 'package.json']) {
     cpSync(join(TERM, file), join(copy, file))
   }
 
