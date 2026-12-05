@@ -23,6 +23,9 @@ load ../support/running
 load ../support/temp
   find temp-folder
 
+load @term/base/clock
+  find sleep
+
 load @term/base/process/run
   find run
   find run-result
@@ -30,34 +33,197 @@ load @term/base/process/run
 load @term/base/list
   find push
 
+dock load
+  load <node:net>, name ping-net
+
 host limit, 20000
 host most-switches, 60
 host most-round-trip, 2
 
-# host native: a server on 127.0.0.1 that pings its first connection 20 times, waiting 300 ms before the first and 30 ms
+bind perf-now
+  like number
+  case node
+    text <performance.now()>
+
+bind float-div
+  take first, like number
+  take second, like number
+  like number
+  case node
+    text <($first / $second)>
+
+bind server-port
+  take server, like dynamic
+  like number
+  case node
+    text <$server.address().port>
+
+bind await-promise
+  take run
+    like task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+  like dynamic
+  mark async
+  case node
+    text <(await new Promise($run))>
+
+bind fire-one
+  take fn, like dynamic
+  take arg, like dynamic
+  like void
+  case node
+    text <void $fn($arg)>
+
+bind call-done
+  take fn, like dynamic
+  like void
+  case node
+    text <$fn(0)>
+
+bind match-number
+  take report, like text
+  take expr, like text
+  like number
+  case node
+    text <Number(new RegExp($expr).exec($report)?.[1] ?? -1)>
+
+form ping-state
+  mark shared
+  link mean, like number
+  link times, like list, like number
+  link sent, like number
+  link waiting, like boolean
+  link heard, like dynamic
+
+host ping, make(ping-state, bind(mean, -1), bind(times, make list), bind(sent, 0), bind(waiting, false), bind(heard, void))
+
+task ignore-error
+  take cause, like dynamic
+  like void
+
+  save ignored, cause
+
+task on-ping-data
+  take chunk, like dynamic
+  like void
+
+  fork test, ping/waiting
+    hold
+      ping/times/push(subtract(perf-now(), ping/sent))
+      save go, ping/heard
+      save ping/waiting, false
+      call-done(go)
+
+task ping-one
+  take socket, like dynamic
+  like void
+  mark async
+
+  await-promise
+    task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+      save ping/heard, done
+      save ping/waiting, true
+      save ping/sent, perf-now()
+      socket/write(<ping>)
+
+task drive-pings
+  take socket, like dynamic
+  like void
+  mark async
+
+  sleep(300)
+  save beat, 0
+  walk test
+    hook test, is-below(beat, 20)
+    hook hold
+      fork test, is-above(beat, 0)
+        hold
+          sleep(30)
+      ping-one(socket)
+      save beat, add(beat, 1)
+  save total, 0
+  walk ping/times
+    take one, like number
+    save total, add(total, one)
+  save ping/mean, float-div(total, ping/times/length)
+  socket/end()
+
+# a server on 127.0.0.1 that pings its first connection 20 times, waiting 300 ms before the first and 30 ms
 # after each answer, and keeps the mean round trip in milliseconds for `ping-mean`. Its port. It runs in this process,
 # which `run` never blocks while the program runs in its child, and `unref` lets the process end
-bind ping-server
+task ping-server
   take seed, like number
   like number
   mark async
-  case node
-    text <<(await new Promise(done => { const pingNet = process.getBuiltinModule("node:net"); const pingServer = pingNet.createServer(pingSocket => { pingServer.close(); pingSocket.setNoDelay(true); const pingTimes = []; let pingSent = 0; let pingHeard = null; pingSocket.on("error", () => {}); pingSocket.on("data", () => { if (pingHeard) { pingTimes.push(performance.now() - pingSent); const pingGo = pingHeard; pingHeard = null; pingGo() } }); (async () => { await new Promise(pingGo => setTimeout(pingGo, 300)); for (let pingBeat = 0; pingBeat < 20; pingBeat++) { if (pingBeat > 0) await new Promise(pingGo => setTimeout(pingGo, 30)); await new Promise(pingGo => { pingHeard = pingGo; pingSent = performance.now(); pingSocket.write("ping") }) } globalThis.termSocketWaitMean = pingTimes.reduce((pingSum, pingTime) => pingSum + pingTime, 0) / pingTimes.length; pingSocket.end() })() }); pingServer.listen(0, "127.0.0.1", () => { pingServer.unref(); done(pingServer.address().port) }) }))>>
 
-# host native: the mean round trip the ping server measured, -1 before it has
-bind ping-mean
+  save ping/mean, -1
+  save ping/times, make list
+  save ping/waiting, false
+  save server
+    ping-net/create-server
+      task
+        take socket, like dynamic
+        like void
+        socket/set-no-delay(true)
+        socket/on(<error>, ignore-error)
+        socket/on(<data>, on-ping-data)
+        fire-one(drive-pings, socket)
+  await-promise
+    task
+      take done
+        like task
+          take value, like dynamic
+          like void
+      like void
+      server/listen
+        code 0
+        text <127.0.0.1>
+        task
+          like void
+          server/unref()
+          done(0)
+  back server-port(server)
+
+# the mean round trip the ping server measured, -1 before it has
+task ping-mean
   take seed, like number
   like number
-  case node
-    text <<(globalThis.termSocketWaitMean ?? -1)>>
 
-# host native: the context switches /usr/bin/time reported, voluntary and involuntary together (darwin's -l counts
+  back ping/mean
+
+task pick-count
+  take report, like text
+  take first, like text
+  take second, like text
+  like number
+
+  save found, match-number(report, first)
+  fork test, is-above(found, -1)
+    hold
+      back found
+  back match-number(report, second)
+
+# the context switches /usr/bin/time reported, voluntary and involuntary together (darwin's -l counts
 # every wait of a sleeping thread as involuntary, and voluntary as 0), darwin's or linux's (-v), -1 when it said none
-bind context-switches
+task context-switches
   take report, like text
   like number
-  case node
-    text <<((switchReport => { const switchPick = (...switchForms) => { for (const switchForm of switchForms) { const switchFound = switchForm.exec(switchReport); if (switchFound) return Number(switchFound[1]) } return -1 }; const switchMine = switchPick(/([0-9]+) +voluntary context switches/, /Voluntary context switches: *([0-9]+)/); const switchTaken = switchPick(/([0-9]+) +involuntary context switches/, /Involuntary context switches: *([0-9]+)/); return switchMine < 0 || switchTaken < 0 ? -1 : switchMine + switchTaken })($report))>>
+
+  save mine, pick-count(report, <([0-9]+) +voluntary context switches>, <Voluntary context switches: *([0-9]+)>)
+  save taken, pick-count(report, <([0-9]+) +involuntary context switches>, <Involuntary context switches: *([0-9]+)>)
+  fork test, or(is-below(mine, 0), is-below(taken, 0))
+    hold
+      back -1
+  back add(mine, taken)
 
 # one case's run: `state` <ran>, <skipped>, <failed> (did not build) or <hung> (past the limit)
 form wait-run

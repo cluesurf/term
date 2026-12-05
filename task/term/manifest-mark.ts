@@ -24,8 +24,8 @@
 
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { manifestName } from '../../deck/call/code/manifest-name'
-import { rewriteManifestSpellings } from '../../deck/deck/code/package/manifest'
+import { manifestName as portManifestName } from '@term/make/code/manifest-read'
+import { rewriteManifestSpellings } from '@term/deck/code/package/spelling'
 import { TERM_ROOT } from './root'
 
 const ROOT = TERM_ROOT
@@ -87,7 +87,7 @@ for (const file of files.sort()) {
   const where = relative(ROOT, file)
   const text = readFileSync(file, 'utf8')
 
-  if (manifestName(text, file) === undefined) {
+  if (portManifestName(text, file).form === 'none') {
     skipped.push(`${where}: not a manifest (no top-level \`deck\` statement naming a package)`)
     continue
   }
@@ -97,7 +97,7 @@ for (const file of files.sort()) {
     continue
   }
 
-  const fixed = rewriteManifestSpellings({ text, file })
+  const fixed = rewriteManifestSpellings(text, file)
 
   if (fixed.changes.length === 0) {
     clean++

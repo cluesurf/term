@@ -17,10 +17,10 @@
 //   pnpm term:pattern-bench --only rust          one backend
 //   pnpm term:pattern-bench --strict             a rule loss fails too
 //
-// The built programs come from test/compile/pattern-build.ts, the same builder the differential uses.
+// The built programs come from task/term/pattern-build.ts.
 
 import { join } from 'node:path'
-import { chunked, runProgram, type Backend } from '../../test/compile/pattern-build'
+import { chunked, runProgram, type Backend } from './pattern-build'
 import { TERM_ROOT } from './root'
 
 const args = process.argv.slice(2)

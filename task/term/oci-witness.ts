@@ -21,10 +21,13 @@ import os from 'os'
 import path from 'path'
 import { promisify } from 'util'
 
-import { generateKeypair } from '../../deck/deck/code/object/sign'
-import { layoutTransport } from '../../deck/deck/code/oci/layout'
-import { installOciVersion, readOciVersion } from '../../deck/deck/code/oci/install'
-import { publishToOci } from '../../deck/deck/code/oci/publish'
+import { generateKeypair } from '@term/deck/code/object/id-signing'
+import { layoutTransport } from '@term/deck/code/oci/image-layout'
+import { installOciVersion, readOciVersion } from '@term/deck/code/oci/version-installing'
+import { publishToOci } from '@term/deck/code/oci/oci-publishing'
+
+const NONE = { form: 'none' as const }
+const some = <T>(value: T): { form: 'some'; value: T } => ({ form: 'some', value })
 
 const run = promisify(execFile)
 const mustRun = process.argv.includes('--require')
@@ -117,48 +120,55 @@ async function main(): Promise<void> {
 
   // a single-repository layout with bare tags, which is the shape `oras --oci-layout <dir>:<tag>` reads and writes
   const layout = path.join(work, 'layout')
-  const transport = layoutTransport({ dir: layout, bare: true })
+  const transport = layoutTransport(layout, '', true)
   const repository = { host: 'layout', namespace: 'term', name: 'term/witness' }
   const keypair = generateKeypair()
 
-  const published = await publishToOci({
-    dir: source,
-    package: '@term/witness',
-    version: '1.0.0',
-    link: [],
+  const published = await publishToOci(
+    source,
+    '@term/witness',
+    '1.0.0',
+    [],
     transport,
     repository,
-    scope: '@term',
-    keysRepository: 'term',
+    '@term',
+    'term',
     keypair,
-  })
+    NONE,
+    NONE,
+    NONE,
+    NONE,
+  )
 
-  const manifest = JSON.parse(published.artifact.manifest.toString('utf8')) as {
+  const manifest = JSON.parse(Buffer.from(published.artifact.manifest).toString('utf8')) as {
     artifactType: string
     config: { mediaType: string; digest: string }
     layers: { mediaType: string; digest: string; annotations: Record<string, string> }[]
   }
 
   const install = async (input: { dir: string; reference: string; into: string }): Promise<string | undefined> => {
-    const from = layoutTransport({ dir: input.dir, bare: true })
-    const version = await readOciVersion({
-      transport: from,
-      repository: 'term/witness',
-      package: '@term/witness',
-      reference: input.reference,
-      scope: '@term',
-      keysRepository: 'term',
-      host: 'layout',
-      trustDir: path.join(work, `trust-${path.basename(input.into)}`),
-      env: { TERM_TRUSTED_KEYS: `@term=${keypair.publicKey}` },
-    })
+    const from = layoutTransport(input.dir, '', true)
+    const version = await readOciVersion(
+      from,
+      'term/witness',
+      '@term/witness',
+      input.reference,
+      '@term',
+      'term',
+      'layout',
+      path.join(work, `trust-${path.basename(input.into)}`),
+      NONE,
+      NONE,
+      some({ TERM_TRUSTED_KEYS: `@term=${keypair.publicKey}` }),
+    )
 
-    await installOciVersion({
-      transport: from,
-      repository: 'term/witness',
+    await installOciVersion(
+      from,
+      'term/witness',
       version,
-      dest: input.into,
-    })
+      input.into,
+      NONE,
+    )
 
     const marker = await fs.readFile(path.join(input.into, MARKER), 'utf8')
 

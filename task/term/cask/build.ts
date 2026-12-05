@@ -11,7 +11,7 @@ import { compile } from '@term/make/code/compile/compile'
 import { nativePrelude } from '@term/make/code/compile/native'
 import { emitSwift } from '@term/make/code/compile/swift'
 import { projectResolver } from '@term/call/code/make'
-import { nativeFlags } from '../../../test/compile/native-flags'
+import { nativeFlags } from './native-flags'
 import { TERM_ROOT } from '../root'
 
 export const TERM = TERM_ROOT

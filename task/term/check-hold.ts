@@ -1,5 +1,5 @@
 // The machine-wide device hold (beat-term-0035, spec.md 4 D017): `holdDevice` in
-// test/compile/shared/device-hold.ts. Each case runs under a fresh TERM_HOLD_HOME, so it never
+// task/term/gate/device-hold.ts. Each case runs under a fresh TERM_HOLD_HOME, so it never
 // touches the real hold under ~/.base/hold and never waits on a person's run. Nothing here drives a device.
 //
 //   npx tsx task/term/check-hold.ts
@@ -12,7 +12,7 @@ import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync, writeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { holdDevice, holdDeviceSync, holderOf } from '../../test/compile/shared/device-hold'
+import { holdDevice, holdDeviceSync, holderOf } from './gate/device-hold'
 
 // the child: `child <device> <who> <hold ms>`. Prints `held <ms>` once it holds, `releasing <ms>` just before it lets go
 async function runChild(): Promise<void> {
