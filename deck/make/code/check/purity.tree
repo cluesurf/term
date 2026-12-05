@@ -785,6 +785,12 @@ form pure-state
   link writes, like hash, like text, like list, like number
   link sites, like hash, like text, like list, like call-site
   link known, like hash, like text, like bindings
+  link param-aliases, like hash, like text, like hash, like text, like list, like number
+
+form alias-info
+  mark shared
+  link sources, like hash, like text, like list, like number
+  link non-param, like hash, like text, like boolean
 
 # The pure tasks of a program. A task is IMPURE when any of these holds, and the set closes over calls:
 #
@@ -813,6 +819,7 @@ task purity
       bind writes, make hash
       bind sites, make hash
       bind known, make hash
+      bind param-aliases, make hash
   walk program
     take one
     sift one
@@ -902,6 +909,182 @@ task scan-pure
     miss
       save nothing, 0
 
+task expr-param-sources
+  take value, like expression
+  take sources, like hash, like text, like list, like number
+  like list, like number
+  mark private
+
+  save out, make list
+  sift value
+    case variable
+      fork test, sources/has(name)
+        hold
+          walk sources/get(name)
+            take one
+            add-number(out, one)
+    case member
+      walk expr-param-sources(target, sources)
+        take one
+        add-number(out, one)
+    case array
+      walk items
+        take item
+        walk expr-param-sources(item, sources)
+          take one
+          add-number(out, one)
+    case map
+      walk entries
+        take entry
+        walk expr-param-sources(entry/value, sources)
+          take one
+          add-number(out, one)
+    case record
+      walk fields
+        take field
+        walk expr-param-sources(field/value, sources)
+          take one
+          add-number(out, one)
+      walk positional
+        take item
+        walk expr-param-sources(item, sources)
+          take one
+          add-number(out, one)
+    case conditional
+      walk branches
+        take branch
+        walk expr-param-sources(branch/value, sources)
+          take one
+          add-number(out, one)
+      sift otherwise
+        case some
+          link other
+          walk expr-param-sources(other, sources)
+            take one
+            add-number(out, one)
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+  back out
+
+task expr-has-non-param
+  take value, like expression
+  take info, like alias-info
+  take known, like bindings
+  like boolean
+  mark private
+
+  fork test, is-made(value)
+    hold
+      back false
+  sift value
+    case variable
+      fork test, info/non-param/has(name)
+        hold
+          back true
+      fork test, or(info/sources/has(name), made-here(known, name))
+        hold
+          back false
+      back true
+    case member
+      back expr-has-non-param(target, info, known)
+    miss
+      back true
+
+task add-alias-sources
+  take info, like alias-info
+  take name, like text
+  take incoming, like list, like number
+  like boolean
+  mark private
+
+  fork test, is-equal(incoming/length, 0)
+    hold
+      back false
+  save held, make list
+  fork test, info/sources/has(name)
+    hold
+      save held, info/sources/get(name)
+    miss
+      save info/sources/{name}, held
+  save before, held/length
+  walk incoming
+    take idx
+    add-number(held, idx)
+  back is-unequal(held/length, before)
+
+task param-aliases-of
+  take params, like list, like function-param
+  take seen, like reached
+  take known, like bindings
+  like alias-info
+  mark private
+
+  save info
+    make alias-info
+      bind sources, make hash
+      bind non-param, make hash
+  save at, 0
+  walk params
+    take param
+    save own, make list
+    push(own, at)
+    save info/sources/{param/name}, own
+    save at, add(at, 1)
+  save changed, true
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk seen/statements
+        take one
+        sift one
+          case let
+            fork test, add-alias-sources(info, name, expr-param-sources(init, info/sources))
+              hold
+                save changed, true
+            fork test, and(not(info/non-param/has(name)), expr-has-non-param(init, info, known))
+              hold
+                save info/non-param/{name}, true
+                save changed, true
+          case assign
+            save root, root-text(target)
+            fork test, is-unequal(root, <>)
+              hold
+                fork test, add-alias-sources(info, root, expr-param-sources(value, info/sources))
+                  hold
+                    save changed, true
+                fork test, and(not(info/non-param/has(root)), expr-has-non-param(value, info, known))
+                  hold
+                    save info/non-param/{root}, true
+                    save changed, true
+          case for-each
+            fork test, add-alias-sources(info, item, expr-param-sources(iterable, info/sources))
+              hold
+                save changed, true
+            fork test, and(not(info/non-param/has(item)), expr-has-non-param(iterable, info, known))
+              hold
+                save info/non-param/{item}, true
+                save changed, true
+          case match
+            save sub-sources, expr-param-sources(subject, info/sources)
+            save sub-non, expr-has-non-param(subject, info, known)
+            walk cases
+              take arm
+              walk arm/binds
+                take bound
+                fork test, add-alias-sources(info, bound, sub-sources)
+                  hold
+                    save changed, true
+                fork test, and(not(info/non-param/has(bound)), sub-non)
+                  hold
+                    save info/non-param/{bound}, true
+                    save changed, true
+          miss
+            save nothing, 0
+  back info
+
 task scan-body
   take state, like pure-state
   take task-name, like text
@@ -923,6 +1106,8 @@ task scan-body
   save at-sites, make list
   save dirty, false
   save seen, reach-block(statements)
+  save alias, param-aliases-of(params, seen, known)
+  save state/param-aliases/{task-name}, alias/sources
   walk seen/statements
     take one
     sift one
@@ -938,13 +1123,17 @@ task scan-body
           miss
             sift target
               case member
-                # a write through a record is visible to the caller unless this task made the record. A parameter, or
-                # a name it never bound (`self`, a global), belongs to someone else.
-                save parameter, param-index(params, root)
-                fork test, is-minimum(parameter, 0)
+                # a write through a record is visible to the caller unless this task made the record. A parameter, an
+                # alias of a parameter, or a name it never bound (`self`, a global), belongs to someone else.
+                fork test, alias/sources/has(root)
                   hold
-                    # a write through a parameter: the call site decides (see `writes`)
-                    add-number(written, parameter)
+                    # a write through a parameter or its alias: the call site decides (see `writes`)
+                    walk alias/sources/get(root)
+                      take parameter
+                      add-number(written, parameter)
+                    fork test, alias/non-param/has(root)
+                      hold
+                        save dirty, true
                   miss
                     fork test, not(own-flags/has(root))
                       hold
@@ -984,12 +1173,19 @@ task scan-body
           miss
             fork test, not(collection-call-is-pure(callee, params, known))
               hold
-                # a native list or map WRITE through a parameter (`self/push` in `list_push`) is a write through
-                # that parameter, which the call site decides; anything else is impure
-                save index, collection-write-param(callee, params)
-                fork test, is-minimum(index, 0)
+                # a native list or map WRITE through a parameter, an aliased parameter (`save y, xs; y/push(...)`),
+                # or a collection field of a record parameter (`box/items/push(...)`) is a write through that
+                # parameter, which the call site decides; anything else is impure
+                save indices, collection-write-params(callee, alias/sources)
+                fork test, is-above(indices/length, 0)
                   hold
-                    add-number(written, index)
+                    walk indices
+                      take idx
+                      add-number(written, idx)
+                    save recv-root, collection-write-root(callee)
+                    fork test, and(is-unequal(recv-root, <>), alias/non-param/has(recv-root))
+                      hold
+                        save dirty, true
                   miss
                     save dirty, true
       case variable
@@ -1010,11 +1206,10 @@ task scan-body
     hold
       save state/impure/{task-name}, true
 
-# the parameter a native list or map write lands in, `-1` for any other call
-task collection-write-param
+# the root variable name of a native list or map write receiver, `<>` for any other call
+task collection-write-root
   take callee, like expression
-  take params, like list, like function-param
-  like number
+  like text
   mark private
 
   sift callee
@@ -1023,14 +1218,23 @@ task collection-write-param
       link method
       fork test, not(and(contains(collection-writes(), method), is-collection(expression-type(receiver))))
         hold
-          back -1
-      sift receiver
-        case variable
-          back param-index(params, name)
-        miss
-          back -1
+          back <>
+      back root-text(receiver)
     miss
-      back -1
+      back <>
+
+# the parameters a native list or map write lands in (including aliased params and record collection fields)
+task collection-write-params
+  take callee, like expression
+  take sources, like hash, like text, like list, like number
+  like list, like number
+  mark private
+
+  save root, collection-write-root(callee)
+  fork test, and(is-unequal(root, <>), sources/has(root))
+    hold
+      back sources/get(root)
+  back make list
 
 task collection-call-is-pure
   take callee, like expression
@@ -1062,8 +1266,8 @@ task collection-call-is-pure
 
 # close over calls. A task that calls an impure one is impure. A call to a task that writes through parameter i is pure
 # here when argument i is a list or map THIS task made (`made-here`), a write through this task's own parameter when
-# argument i is that parameter, and impure otherwise. A task named as a value (in `calls` but at no site) must be pure
-# outright, as before.
+# argument i is that parameter (or aliases it / reads a field of it), and impure otherwise. A task named as a value (in
+# `calls` but at no site) must be pure outright, as before.
 task close-pure
   take state, like pure-state
   like void
@@ -1076,14 +1280,15 @@ task close-pure
       save changed, false
       walk state/order
         take name
-        fork test, or(state/impure/has(name), is-claim(state/functions/get(name)))
+        fork test, or(is-claim(state/functions/get(name)), not(state/known/has(name)))
           hold
             turn next
+        save was-impure, state/impure/has(name)
         save mine, state/writes/get(name)
         save before, mine/length
         save tainted, taints(state, name, mine)
         save state/writes/{name}, mine
-        fork test, tainted
+        fork test, and(tainted, not(was-impure))
           hold
             save state/impure/{name}, true
             save changed, true
@@ -1099,38 +1304,40 @@ task taints
   like boolean
   mark private
 
-  save params, task-params(state/functions/get(name))
   save known, state/known/get(name)
+  save sources, state/param-aliases/get(name)
   save at-site, make list
+  save saw-impure, false
   walk state/sites/get(name)
     take site
     push(at-site, site/callee)
-    fork test, state/impure/has(site/callee)
-      hold
-        back true
     walk state/writes/get(site/callee)
       take at
-      save arg-name, <>
       fork test, is-below(at, site/args/length)
         hold
-          save arg-name, variable-name(get(site/args, at))
-      save own, -1
-      fork test, is-unequal(arg-name, <>)
-        hold
-          save own, param-index(params, arg-name)
-      fork test, is-minimum(own, 0)
-        hold
-          add-number(mine, own)
-        miss
-          fork test, not(and(is-unequal(arg-name, <>), made-here(known, arg-name)))
+          save arg, get(site/args, at)
+          save srcs, expr-param-sources(arg, sources)
+          fork test, is-above(srcs/length, 0)
             hold
-              back true
+              walk srcs
+                take own
+                add-number(mine, own)
+            miss
+              save arg-name, variable-name(arg)
+              fork test, not(and(is-unequal(arg-name, <>), made-here(known, arg-name)))
+                hold
+                  save saw-impure, true
+        miss
+          save saw-impure, true
+    fork test, state/impure/has(site/callee)
+      hold
+        save saw-impure, true
   walk state/calls/get(name)
     take callee
     fork test, and(not(contains(at-site, callee)), or(state/impure/has(callee), is-above(state/writes/get(callee)/length, 0)))
       hold
-        back true
-  back false
+        save saw-impure, true
+  back saw-impure
 
 task task-params
   take one, like statement

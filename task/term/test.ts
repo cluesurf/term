@@ -598,6 +598,8 @@ const SUITES: Suite[] = [
   // the lean surface: every fixture written lean and long must build the same program, and every refusal
   // must say why. note/project/term/mill/lean.md
   { name: 'compile/lean', file: 'test/compile/lean.ts', timeout: 300 },
+  // parallel walks on Node worker threads and Rust OS threads (items 0234 and 0235, decision 021)
+  { name: 'compile/parallel-walk-native', run: treeSuite('test/compile/parallel-walk-native.tree', 600), timeout: 600, slow: 30 },
   // every port's module on the native backends: over 1,020 checks, which ran 1,663s on a loaded machine and were
   // killed at 900s with nothing failed (2026-10-06), then at 2400s the same way at load 15 to 50 (item 0528). One suite
   // per backend, so the limit holds a quarter of the work and the pool's --jobs still bounds the parallelism. `slow`

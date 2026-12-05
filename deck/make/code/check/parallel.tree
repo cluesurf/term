@@ -74,9 +74,13 @@ load ./effects
   find raise-sets
   find raise-sets-of
 
+load ./arm
+  find arm-locals
+
 # what one check of a program holds: its file, the refusals found, the record forms melt and fill can walk (a form with
 # no cases and no `mark shared`) and the unions (backend-shapes.tree `union-shapes-of`), the shared forms and `dock type`
-# handles by name, the exception forms and the props record each declares, and the parameter positions each task writes
+# handles by name, the exception forms and the props record each declares, the parameter positions each task writes, the
+# module-level `host` and `let` bindings, and the variant fields each `sift` arm can bind
 form parallel-scan
   mark shared
   link file, like text
@@ -88,6 +92,9 @@ form parallel-scan
   link exceptions, like hash, like text, like boolean
   link props-of, like hash, like text, like text
   link writes, like hash, like text, like list, like number
+  link module-hosts, like hash, like text, like boolean
+  link module-lets, like hash, like text, like boolean
+  link variant-fields, like hash, like text, like list, like text
 
 # a slot list a turn writes, its element's type, and where it is first written
 form slot
@@ -101,16 +108,44 @@ form capture
   link given, like maybe, like type
   link at, like span
 
+# a binding write recorded during the lexical walk so freshness/spoiling iterates to a fixed point
+form binding-write
+  link id, like text
+  link value, like expression
+  link scope, like hash, like text, like text
+
+# a non-slot assignment recorded during the lexical walk, checked after spoiling settles
+form write-site
+  link target, like expression
+  link at, like span
+  link scope, like hash, like text, like text
+
+# a call recorded during the lexical walk, checked after spoiling settles
+form turn-call-site
+  link expr, like expression
+  link at, like span
+  link scope, like hash, like text, like text
+
+# a parallel walk found in the program together with the module bindings it may not use as slot targets
+form scoped-walk
+  link node, like statement
+  link disallowed, like hash, like text, like boolean
+
 # what a check of one turn holds
 form turn
   mark shared
   link item-name, like text
   link index-name, like text
   link label-name, like text
-  # every name the turn binds, and those some binding of which may hold a value made outside it
-  link locals, like hash, like text, like boolean
-  link spoiled, like hash, like text, like boolean
-  # reads of each name, the slot writes into each slot list, the slot lists and the captures in order of meeting
+  # lexical binding ids allocated inside the turn, and which binding ids may hold an outside value
+  link next-id, like number
+  link spoiled-ids, like hash, like text, like boolean
+  link binding-writes, like list, like binding-write
+  link write-sites, like list, like write-site
+  link call-sites, like list, like turn-call-site
+  link disallowed-slots, like hash, like text, like boolean
+  link variant-fields, like hash, like text, like list, like text
+  # reads of each outer name, the slot writes into each slot list, the slot lists and the captures in order of meeting
   link refs, like hash, like text, like number
   link slot-writes, like hash, like text, like number
   link slots, like list, like slot
@@ -216,18 +251,112 @@ task element-of
       save nothing, 0
   back make none
 
-# a value the expression makes afresh: a list, a hash or a form
+# an immutable scalar type whose value can never alias an outer mutable collection
+task is-scalar-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case number
+          back true
+        case float
+          back true
+        case boolean
+          back true
+        case string
+          back true
+        case unit
+          back true
+        miss
+          back false
+    case none
+      back false
+
+# an expression that produces an immutable scalar value
+task is-scalar
+  take value, like expression
+  like boolean
+  mark private
+
+  sift value
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case template
+      back true
+    case unit
+      back true
+    case null
+      back true
+    miss
+      back is-scalar-type(expression-type(value))
+
+# a nested part inside a fresh array, map or record literal: safe when scalar, recursively fresh, or an unspoiled local
+task is-fresh-part
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take value, like expression
+  like boolean
+  mark private
+
+  fork test, is-scalar(value)
+    hold
+      back true
+  fork test, is-fresh(facts, scope, value)
+    hold
+      back true
+  sift value
+    case variable
+      fork test, scope/has(name)
+        hold
+          back not(facts/spoiled-ids/has(scope/get(name)))
+      back false
+    miss
+      back false
+
+# a value the expression makes afresh: a list, a hash or a form whose nested non-scalar parts are all fresh or unspoiled locals
 task is-fresh
+  take facts, like turn
+  take scope, like hash, like text, like text
   take value, like expression
   like boolean
   mark private
 
   sift value
     case array
+      walk items
+        take item
+        fork test, not(is-fresh-part(facts, scope, item))
+          hold
+            back false
       back true
     case map
+      walk entries
+        take entry
+        fork test, or(not(is-fresh-part(facts, scope, entry/key)), not(is-fresh-part(facts, scope, entry/value)))
+          hold
+            back false
       back true
     case record
+      walk fields
+        take field
+        fork test, not(is-fresh-part(facts, scope, field/value))
+          hold
+            back false
+      walk positional
+        take item
+        fork test, not(is-fresh-part(facts, scope, item))
+          hold
+            back false
       back true
     miss
       back false
@@ -312,6 +441,44 @@ task refuse
 
 # ---- what crosses ----
 
+# every variant's (and variantless record's) field names, for lexical `sift` arm bindings
+task program-variant-fields
+  take program, like list, like statement
+  like hash, like text, like list, like text
+
+  save out, make hash
+  walk program
+    take one
+    sift one
+      case record-type
+        fork test, is-above(fields/length, 0)
+          hold
+            save own, make list
+            walk fields
+              take field
+              push(own, field/name)
+            save out/{name}, own
+        walk variants
+          take variant
+          save vname, variant/name
+          save merged, make list
+          fork test, out/has(vname)
+            hold
+              walk out/get(vname)
+                take kept
+                fork test, not(has-text(merged, kept))
+                  hold
+                    push(merged, kept)
+          walk variant/fields
+            take field
+            fork test, not(has-text(merged, field/name))
+              hold
+                push(merged, field/name)
+          save out/{vname}, merged
+      miss
+        save nothing, 0
+  back out
+
 task new-scan
   take program, like list, like statement
   take file, like text
@@ -329,11 +496,19 @@ task new-scan
       bind exceptions, make hash
       bind props-of, make hash
       bind writes, make hash
+      bind module-hosts, make hash
+      bind module-lets, make hash
+      bind variant-fields, program-variant-fields(program)
   save exception-key, <exception>
   save scan/exceptions/{exception-key}, true
   walk program
     take one
     sift one
+      case let
+        save scan/module-lets/{name}, true
+        fork test, not(mutable)
+          hold
+            save scan/module-hosts/{name}, true
       case record-type
         fork test, shared
           hold
@@ -586,6 +761,8 @@ task new-turn
   take item-name, like text
   take index-name, like text
   take label-name, like text
+  take disallowed, like hash, like text, like boolean
+  take variant-fields, like hash, like text, like list, like text
   like turn
   mark private
 
@@ -594,95 +771,94 @@ task new-turn
       bind item-name, item-name
       bind index-name, index-name
       bind label-name, label-name
-      bind locals, make hash
-      bind spoiled, make hash
+      bind next-id, 0
+      bind spoiled-ids, make hash
+      bind binding-writes, make list
+      bind write-sites, make list
+      bind call-sites, make list
+      bind disallowed-slots, disallowed
+      bind variant-fields, variant-fields
       bind refs, make hash
       bind slot-writes, make hash
       bind slots, make list
       bind captured, make hash
       bind captures, make list
 
-# every name the turn binds, and those a binding of which may hold a value made outside it: a `let` of anything but a
-# fresh list, hash or form, a plain assignment of such a value, a nested walk's item, a task's or a closure's parameter,
-# a handler's caught name
-task bind-locals
-  take facts, like turn
-  take seen, like reached
+task clone-scope
+  take scope, like hash, like text, like text
+  like hash, like text, like text
   mark private
 
-  walk seen/statements
-    take one
-    sift one
-      case let
-        save facts/locals/{name}, true
-        fork test, not(is-fresh(init))
+  save out, make hash
+  walk scope/keys()
+    take key
+    save out/{key}, scope/get(key)
+  back out
+
+task clone-flags
+  take flags, like hash, like text, like boolean
+  like hash, like text, like boolean
+  mark private
+
+  save out, make hash
+  walk flags/keys()
+    take key
+    save out/{key}, flags/get(key)
+  back out
+
+task bind-id
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take name, like text
+  take start-spoiled, like boolean
+  like text
+  mark private
+
+  save id, <{facts/next-id}>
+  save facts/next-id, add(facts/next-id, 1)
+  save scope/{name}, id
+  fork test, start-spoiled
+    hold
+      save facts/spoiled-ids/{id}, true
+  back id
+
+task note-binding-write
+  take facts, like turn
+  take id, like text
+  take value, like expression
+  take scope, like hash, like text, like text
+  mark private
+
+  save made
+    make binding-write
+      bind id, id
+      bind value, value
+      bind scope, clone-scope(scope)
+  push(facts/binding-writes, made)
+
+# close spoiling to a fixed point so multi-hop local aliasing of outer values cannot bypass parallel-write
+task close-spoiled
+  take facts, like turn
+  mark private
+
+  save changed, true
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk facts/binding-writes
+        take bw
+        fork test, not(facts/spoiled-ids/has(bw/id))
           hold
-            save facts/spoiled/{name}, true
-      case for-each
-        save facts/locals/{item}, true
-        save facts/spoiled/{item}, true
-        fork test, is-unequal(index, <>)
-          hold
-            save facts/locals/{index}, true
-      case function
-        walk params
-          take param
-          save facts/locals/{param/name}, true
-          save facts/spoiled/{param/name}, true
-      case guard
-        sift catch
-          case some
-            link clause
-            save facts/locals/{clause/name}, true
-            save facts/spoiled/{clause/name}, true
-          case none
-            save nothing, 0
-      case match
-        walk cases
-          take arm
-          walk arm/binds
-            take bound
-            save facts/locals/{bound}, true
-            save facts/spoiled/{bound}, true
-        walk exception-arms
-          take arm
-          walk arm/shared
-            take field-name
-            save facts/locals/{field-name}, true
-            save facts/spoiled/{field-name}, true
-          walk arm/link
-            take field-name
-            save facts/locals/{field-name}, true
-            save facts/spoiled/{field-name}, true
-      miss
-        save nothing, 0
-  walk seen/expressions
-    take one
-    sift one
-      case closure
-        walk params
-          take param
-          save facts/locals/{param/name}, true
-          save facts/spoiled/{param/name}, true
-      miss
-        save nothing, 0
-  walk seen/statements
-    take one
-    sift one
-      case assign
-        sift read(target)
-          case variable
-            fork test, and(facts/locals/has(name), not(is-fresh(read(value))))
+            fork test, not(is-fresh(facts, bw/scope, bw/value))
               hold
-                save facts/spoiled/{name}, true
-          miss
-            save nothing, 0
-      miss
-        save nothing, 0
+                save facts/spoiled-ids/{bw/id}, true
+                save changed, true
 
 # what writing to `root` (through it, when `through`) does to another turn, `<>` when the turn may
 task write-refusal
   take facts, like turn
+  take scope, like hash, like text, like text
   take root, like text
   take through, like boolean
   like text
@@ -691,24 +867,80 @@ task write-refusal
   fork test, is-equal(root, <>)
     hold
       back <>
+  fork test, scope/has(root)
+    hold
+      fork test, and(through, facts/spoiled-ids/has(scope/get(root)))
+        hold
+          back <through `{root}`, which may hold a value made outside the turn>
+      back <>
   fork test, is-equal(root, facts/item-name)
     hold
       back <its item `{root}`, the caller's own value>
   fork test, and(is-unequal(facts/index-name, <>), is-equal(root, facts/index-name))
     hold
       back <its index `{root}`, which names its slot>
-  fork test, not(facts/locals/has(root))
-    hold
-      back <`{root}`, which is declared outside the turn>
-  fork test, and(through, facts/spoiled/has(root))
-    hold
-      back <through `{root}`, which may hold a value made outside the turn>
-  back <>
+  back <`{root}`, which is declared outside the turn>
 
-# the slot list a write is a slot write into (`save out/{index}, value`, `out` a list declared outside the turn and
-# `index` the turn's own), `<>` for any other write
+# refusal for an argument handed to a task that mutates that parameter: catches direct outer roots and outer values
+# wrapped inline inside a fresh array, map or record literal
+task arg-write-refusal
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take given, like expression
+  like text
+  mark private
+
+  save root, root-of(given)
+  fork test, is-unequal(root, <>)
+    hold
+      back write-refusal(facts, scope, root, true)
+  sift given
+    case array
+      walk items
+        take item
+        fork test, not(is-scalar(item))
+          hold
+            save why, arg-write-refusal(facts, scope, item)
+            fork test, is-unequal(why, <>)
+              hold
+                back why
+      back <>
+    case map
+      walk entries
+        take entry
+        fork test, not(is-scalar(entry/value))
+          hold
+            save why, arg-write-refusal(facts, scope, entry/value)
+            fork test, is-unequal(why, <>)
+              hold
+                back why
+      back <>
+    case record
+      walk fields
+        take field
+        fork test, not(is-scalar(field/value))
+          hold
+            save why, arg-write-refusal(facts, scope, field/value)
+            fork test, is-unequal(why, <>)
+              hold
+                back why
+      walk positional
+        take item
+        fork test, not(is-scalar(item))
+          hold
+            save why, arg-write-refusal(facts, scope, item)
+            fork test, is-unequal(why, <>)
+              hold
+                back why
+      back <>
+    miss
+      back <>
+
+# the slot list a write is a slot write into (`save out/{index}, value`, `out` a local list declared outside the turn
+# and `index` the turn's own unshadowed index), `<>` for any other write
 task slot-of
   take facts, like turn
+  take scope, like hash, like text, like text
   take target, like expression
   take op, like assign-op
   like text
@@ -730,7 +962,7 @@ task slot-of
           link at
           sift at
             case variable
-              save index-is-own, is-equal(name, facts/index-name)
+              save index-is-own, and(is-equal(name, facts/index-name), not(scope/has(name)))
             miss
               save nothing, 0
         case none
@@ -744,7 +976,7 @@ task slot-of
           back <>
       sift list-value
         case variable
-          fork test, or(facts/locals/has(name), is-equal(name, facts/item-name))
+          fork test, or(or(scope/has(name), is-equal(name, facts/item-name)), facts/disallowed-slots/has(name))
             hold
               back <>
           back name
@@ -770,38 +1002,274 @@ task note-slot
       push(facts/slots, made)
   save facts/slot-writes/{slot-name}, add(count-of(facts/slot-writes, slot-name), 1)
 
+# lexical walk over one turn's body: scopes locals per block, records slot writes, outer refs, captures, binding
+# writes, non-slot write sites, and calls with their exact lexical scopes
+task walk-turn-block
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take block, like list, like statement
+  mark private
+
+  walk block
+    take one
+    walk-turn-statement(facts, scope, one)
+
+task walk-turn-statement
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take one, like statement
+  mark private
+
+  sift one
+    case let
+      save before, clone-scope(scope)
+      walk-turn-expression(facts, before, init)
+      save id, bind-id(facts, scope, name, false)
+      note-binding-write(facts, id, init, before)
+    case assign
+      save slot-name, slot-of(facts, scope, read(target), op)
+      fork test, is-unequal(slot-name, <>)
+        hold
+          note-slot(facts, slot-name, read(target), span)
+          walk-turn-expression(facts, scope, read(target))
+          walk-turn-expression(facts, scope, read(value))
+          back
+      walk-turn-expression(facts, scope, read(target))
+      walk-turn-expression(facts, scope, read(value))
+      sift read(target)
+        case variable
+          fork test, scope/has(name)
+            hold
+              note-binding-write(facts, scope/get(name), read(value), scope)
+        miss
+          save nothing, 0
+      save site
+        make write-site
+          bind target, read(target)
+          bind at, span
+          bind scope, clone-scope(scope)
+      push(facts/write-sites, site)
+    case expression
+      walk-turn-expression(facts, scope, expr)
+    case if
+      walk branches
+        take branch
+        walk-turn-expression(facts, scope, branch/cond)
+        walk-turn-block(facts, clone-scope(scope), branch/body)
+      sift otherwise
+        case some
+          link other
+          walk-turn-block(facts, clone-scope(scope), other)
+        case none
+          save nothing, 0
+    case while
+      walk-turn-expression(facts, scope, cond)
+      walk-turn-block(facts, clone-scope(scope), body)
+    case for-each
+      walk-turn-expression(facts, scope, iterable)
+      save inner, clone-scope(scope)
+      bind-id(facts, inner, item, true)
+      fork test, is-unequal(index, <>)
+        hold
+          bind-id(facts, inner, index, false)
+      walk-turn-block(facts, inner, body)
+    case match
+      walk-turn-expression(facts, scope, subject)
+      walk cases
+        take arm
+        save inner, clone-scope(scope)
+        save binds, make list
+        walk arm/binds
+          take bound
+          push(binds, bound)
+          bind-id(facts, inner, bound, true)
+        fork test, facts/variant-fields/has(arm/label)
+          hold
+            walk arm-locals(facts/variant-fields/get(arm/label), binds)
+              take field-local
+              fork test, not(inner/has(field-local/local))
+                hold
+                  bind-id(facts, inner, field-local/local, true)
+        walk exception-arms
+          take ex-arm
+          fork test, is-equal(ex-arm/label, arm/label)
+            hold
+              walk ex-arm/shared
+                take field-name
+                bind-id(facts, inner, field-name, true)
+              walk ex-arm/link
+                take field-name
+                bind-id(facts, inner, field-name, true)
+        walk-turn-block(facts, inner, arm/body)
+      sift otherwise
+        case some
+          link other
+          walk-turn-block(facts, clone-scope(scope), other)
+        case none
+          save nothing, 0
+    case guard
+      walk-turn-block(facts, clone-scope(scope), body)
+      sift catch
+        case some
+          link clause
+          save inner, clone-scope(scope)
+          bind-id(facts, inner, clause/name, true)
+          walk-turn-block(facts, inner, clause/body)
+        case none
+          save nothing, 0
+    case return
+      sift read(value)
+        case some
+          link given
+          walk-turn-expression(facts, scope, given)
+        case none
+          save nothing, 0
+    case throw
+      walk-turn-expression(facts, scope, read(value))
+    case hold
+      walk-turn-expression(facts, scope, expr)
+    case function
+      save inner, clone-scope(scope)
+      walk params
+        take param
+        sift param/fallback
+          case some
+            link fb
+            walk-turn-expression(facts, inner, fb)
+          case none
+            save nothing, 0
+        bind-id(facts, inner, param/name, true)
+      walk-turn-block(facts, inner, body)
+    miss
+      save nothing, 0
+
+task walk-turn-expression
+  take facts, like turn
+  take scope, like hash, like text, like text
+  take one, like expression
+  mark private
+
+  sift one
+    case variable
+      fork test, not(scope/has(name))
+        hold
+          save facts/refs/{name}, add(count-of(facts/refs, name), 1)
+          save outside, not(or(is-equal(name, facts/item-name), is-equal(name, facts/index-name)))
+          save held, false
+          sift read(binding)
+            case some
+              link how
+              sift how
+                case parameter
+                  save held, true
+                case local
+                  save held, true
+                miss
+                  save nothing, 0
+            case none
+              save nothing, 0
+          fork test, and(and(outside, held), not(facts/captured/has(name)))
+            hold
+              save facts/captured/{name}, true
+              save made
+                make capture
+                  bind name, name
+                  bind given, expression-type(one)
+                  bind at, span
+              push(facts/captures, made)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            walk-turn-expression(facts, scope, inner)
+          case chunk
+            save nothing, 0
+    case binary
+      walk-turn-expression(facts, scope, left)
+      walk-turn-expression(facts, scope, right)
+    case unary
+      walk-turn-expression(facts, scope, operand)
+    case call
+      walk-turn-expression(facts, scope, callee)
+      walk args
+        take arg
+        walk-turn-expression(facts, scope, arg)
+      save csite
+        make turn-call-site
+          bind expr, one
+          bind at, span
+          bind scope, clone-scope(scope)
+      push(facts/call-sites, csite)
+    case array
+      walk items
+        take item
+        walk-turn-expression(facts, scope, item)
+    case map
+      walk entries
+        take entry
+        walk-turn-expression(facts, scope, entry/key)
+        walk-turn-expression(facts, scope, entry/value)
+    case record
+      walk fields
+        take field
+        walk-turn-expression(facts, scope, field/value)
+      walk positional
+        take item
+        walk-turn-expression(facts, scope, item)
+    case member
+      walk-turn-expression(facts, scope, read(target))
+      sift index
+        case some
+          link idx
+          walk-turn-expression(facts, scope, idx)
+        case none
+          save nothing, 0
+    case await
+      walk-turn-expression(facts, scope, expr)
+    case closure
+      save inner, clone-scope(scope)
+      walk params
+        take param
+        bind-id(facts, inner, param/name, true)
+      walk-turn-block(facts, inner, body)
+    case conditional
+      walk branches
+        take branch
+        walk-turn-expression(facts, scope, branch/cond)
+        walk-turn-expression(facts, scope, branch/value)
+      sift otherwise
+        case some
+          link other
+          walk-turn-expression(facts, scope, other)
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+
 task check-writes
   take scan, like parallel-scan
   take facts, like turn
-  take seen, like reached
   mark private
 
   save hint, <write the turn's answer into its own slot instead, `save out/\{index\}, value`, where `out` is a list declared before the walk and `index` the walk's index `take`>
-  walk seen/statements
-    take one
-    sift one
-      case assign
-        save slot-name, slot-of(facts, read(target), op)
-        fork test, is-unequal(slot-name, <>)
-          hold
-            note-slot(facts, slot-name, read(target), span)
-            turn next
-        save why, write-refusal(facts, root-of(read(target)), is-member(read(target)))
-        fork test, is-unequal(why, <>)
-          hold
-            refuse(scan, make(parallel-write),span, <a parallel walk's turn writes {why}>, hint)
-      miss
-        save nothing, 0
-  walk seen/expressions
-    take one
-    sift one
+  walk facts/write-sites
+    take site
+    save why, write-refusal(facts, site/scope, root-of(site/target), is-member(site/target))
+    fork test, is-unequal(why, <>)
+      hold
+        refuse(scan, make(parallel-write),site/at, <a parallel walk's turn writes {why}>, hint)
+  walk facts/call-sites
+    take csite
+    sift csite/expr
       case call
-        save at, span
+        save at, csite/at
         sift callee
           case member
             fork test, and(is-mutator(name), is-collection(expression-type(read(target))))
               hold
-                save why, write-refusal(facts, root-of(read(target)), true)
+                save why, write-refusal(facts, csite/scope, root-of(read(target)), true)
                 fork test, is-unequal(why, <>)
                   hold
                     refuse(scan, make(parallel-write),at, <a parallel walk's turn changes {why}, by `{name}`>, hint)
@@ -813,12 +1281,10 @@ task check-writes
                   fork test, is-below(position, args/length)
                     hold
                       save given, get(args, position)
-                      fork test, is-collection(expression-type(given))
+                      save why, arg-write-refusal(facts, csite/scope, given)
+                      fork test, is-unequal(why, <>)
                         hold
-                          save why, write-refusal(facts, root-of(given), true)
-                          fork test, is-unequal(why, <>)
-                            hold
-                              refuse(scan, make(parallel-write),at, <a parallel walk's turn hands {why}, to `{name}`, which writes it>, hint)
+                          refuse(scan, make(parallel-write),at, <a parallel walk's turn hands {why}, to `{name}`, which writes it>, hint)
           miss
             save nothing, 0
       miss
@@ -849,8 +1315,8 @@ task check-waits
       miss
         save nothing, 0
 
-# a `back`, a bare `halt` of the walk itself, and a `halt` or `turn next` naming a loop outside the turn. A closure's
-# and a task's own statements are their own, and are not entered
+# a `back`, `halt flow`, a bare `halt` of the walk itself, and a `halt` or `turn next` naming a loop outside the turn.
+# A closure's and a task's own statements are their own, and are not entered
 task check-escapes
   take scan, like parallel-scan
   take facts, like turn
@@ -865,6 +1331,8 @@ task check-escapes
     sift one
       case return
         refuse(scan, make(parallel-escape),span, <a parallel walk's turn sends a value back with `back`>, hint)
+      case exit
+        refuse(scan, make(parallel-escape),span, <a parallel walk's turn stops the program with `halt flow`>, hint)
       case break
         fork test, is-equal(label, <>)
           hold
@@ -928,43 +1396,6 @@ task check-escapes
       miss
         save nothing, 0
 
-# the reads of every name, and the captures: a parameter or a local declared outside the turn that the turn reads
-task note-reads
-  take facts, like turn
-  take seen, like reached
-  mark private
-
-  walk seen/expressions
-    take one
-    sift one
-      case variable
-        save facts/refs/{name}, add(count-of(facts/refs, name), 1)
-        save outside, not(or(or(facts/locals/has(name), is-equal(name, facts/item-name)), is-equal(name, facts/index-name)))
-        save held, false
-        sift read(binding)
-          case some
-            link how
-            sift how
-              case parameter
-                save held, true
-              case local
-                save held, true
-              miss
-                save nothing, 0
-          case none
-            save nothing, 0
-        fork test, and(and(outside, held), not(facts/captured/has(name)))
-          hold
-            save facts/captured/{name}, true
-            save made
-              make capture
-                bind name, name
-                bind given, expression-type(one)
-                bind at, span
-            push(facts/captures, made)
-      miss
-        save nothing, 0
-
 task check-holds
   take scan, like parallel-scan
   take facts, like turn
@@ -1002,17 +1433,19 @@ task check-holds
 task check-turn
   take scan, like parallel-scan
   take walk-node, like statement
+  take disallowed, like hash, like text, like boolean
   mark private
 
   sift walk-node
     case for-each
-      save facts, new-turn(item, index, label)
+      save facts, new-turn(item, index, label, disallowed, scan/variant-fields)
+      save start-scope, make hash
+      walk-turn-block(facts, start-scope, body)
+      close-spoiled(facts)
+      check-writes(scan, facts)
       save seen, reach-statements(body, skipped())
-      bind-locals(facts, seen)
-      check-writes(scan, facts, seen)
       check-waits(scan, seen)
       check-escapes(scan, facts, body, 0, make list)
-      note-reads(facts, seen)
       check-holds(scan, facts, iterable, span)
     miss
       save nothing, 0
@@ -1020,37 +1453,29 @@ task check-turn
 # one parallel walk's turn as the refusals above read it: its slot lists in first-write order and its captures in
 # first-read order (a slot list is among the captures too, as it is read). compile/parallel-lower.tree lifts a turn
 # from these facts, so the emitters and the checker cannot disagree about a capture or a slot (item 0233)
-task turn-facts
+task turn-facts-in
   take walk-node, like statement
+  take disallowed, like hash, like text, like boolean
+  take variant-fields, like hash, like text, like list, like text
   like turn
 
   sift walk-node
     case for-each
-      save facts, new-turn(item, index, label)
-      save seen, reach-statements(body, skipped())
-      bind-locals(facts, seen)
-      note-slots(facts, seen)
-      note-reads(facts, seen)
+      save facts, new-turn(item, index, label, disallowed, variant-fields)
+      save start-scope, make hash
+      walk-turn-block(facts, start-scope, body)
+      close-spoiled(facts)
       back facts
     miss
-      back new-turn(<>, <>, <>)
+      back new-turn(<>, <>, <>, disallowed, variant-fields)
 
-# the slot writes of a turn, as check-writes notes them
-task note-slots
-  take facts, like turn
-  take seen, like reached
-  mark private
+task turn-facts
+  take walk-node, like statement
+  like turn
 
-  walk seen/statements
-    take one
-    sift one
-      case assign
-        save slot-name, slot-of(facts, read(target), op)
-        fork test, is-unequal(slot-name, <>)
-          hold
-            note-slot(facts, slot-name, read(target), span)
-      miss
-        save nothing, 0
+  save no-disallowed, make hash
+  save no-variants, make hash
+  back turn-facts-in(walk-node, no-disallowed, no-variants)
 
 # each walk's raise set, in the walks' order: its body as a stand-in task, so the set is check/effects.tree's own. The
 # one reading of what a turn can raise, for the refusals below and compile/parallel-lower.tree (item 0233)
@@ -1164,6 +1589,220 @@ task check-raises
 
 # ---- the check ----
 
+task disallowed-from
+  take in-fn, like boolean
+  take enclosing, like hash, like text, like boolean
+  take module-hosts, like hash, like text, like boolean
+  take module-lets, like hash, like text, like boolean
+  like hash, like text, like boolean
+  mark private
+
+  save source, module-hosts
+  fork test, in-fn
+    hold
+      save source, module-lets
+  save out, make hash
+  walk source/keys()
+    take key
+    fork test, not(enclosing/has(key))
+      hold
+        save out/{key}, true
+  back out
+
+task collect-scoped-expr
+  take expr, like expression
+  take in-fn, like boolean
+  take enclosing, like hash, like text, like boolean
+  take module-hosts, like hash, like text, like boolean
+  take module-lets, like hash, like text, like boolean
+  take out, like list, like scoped-walk
+  mark private
+
+  sift expr
+    case closure
+      save inner, clone-flags(enclosing)
+      walk params
+        take param
+        save inner/{param/name}, true
+      collect-scoped-block(body, true, inner, module-hosts, module-lets, out)
+    case call
+      collect-scoped-expr(callee, in-fn, enclosing, module-hosts, module-lets, out)
+      walk args
+        take arg
+        collect-scoped-expr(arg, in-fn, enclosing, module-hosts, module-lets, out)
+    case array
+      walk items
+        take item
+        collect-scoped-expr(item, in-fn, enclosing, module-hosts, module-lets, out)
+    case map
+      walk entries
+        take entry
+        collect-scoped-expr(entry/key, in-fn, enclosing, module-hosts, module-lets, out)
+        collect-scoped-expr(entry/value, in-fn, enclosing, module-hosts, module-lets, out)
+    case record
+      walk fields
+        take field
+        collect-scoped-expr(field/value, in-fn, enclosing, module-hosts, module-lets, out)
+      walk positional
+        take item
+        collect-scoped-expr(item, in-fn, enclosing, module-hosts, module-lets, out)
+    case binary
+      collect-scoped-expr(left, in-fn, enclosing, module-hosts, module-lets, out)
+      collect-scoped-expr(right, in-fn, enclosing, module-hosts, module-lets, out)
+    case unary
+      collect-scoped-expr(operand, in-fn, enclosing, module-hosts, module-lets, out)
+    case member
+      collect-scoped-expr(read(target), in-fn, enclosing, module-hosts, module-lets, out)
+      sift index
+        case some
+          link idx
+          collect-scoped-expr(idx, in-fn, enclosing, module-hosts, module-lets, out)
+        case none
+          save nothing, 0
+    case await
+      collect-scoped-expr(read(expr), in-fn, enclosing, module-hosts, module-lets, out)
+    case conditional
+      walk branches
+        take branch
+        collect-scoped-expr(branch/cond, in-fn, enclosing, module-hosts, module-lets, out)
+        collect-scoped-expr(branch/value, in-fn, enclosing, module-hosts, module-lets, out)
+      sift otherwise
+        case some
+          link other
+          collect-scoped-expr(other, in-fn, enclosing, module-hosts, module-lets, out)
+        case none
+          save nothing, 0
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-scoped-expr(inner, in-fn, enclosing, module-hosts, module-lets, out)
+          case chunk
+            save nothing, 0
+    miss
+      save nothing, 0
+
+task collect-scoped-block
+  take block, like list, like statement
+  take in-fn, like boolean
+  take enclosing, like hash, like text, like boolean
+  take module-hosts, like hash, like text, like boolean
+  take module-lets, like hash, like text, like boolean
+  take out, like list, like scoped-walk
+  mark private
+
+  walk block
+    take one
+    sift one
+      case let
+        collect-scoped-expr(init, in-fn, enclosing, module-hosts, module-lets, out)
+        fork test, in-fn
+          hold
+            save enclosing/{name}, true
+      case assign
+        collect-scoped-expr(read(target), in-fn, enclosing, module-hosts, module-lets, out)
+        collect-scoped-expr(read(value), in-fn, enclosing, module-hosts, module-lets, out)
+      case expression
+        collect-scoped-expr(expr, in-fn, enclosing, module-hosts, module-lets, out)
+      case return
+        sift read(value)
+          case some
+            link given
+            collect-scoped-expr(given, in-fn, enclosing, module-hosts, module-lets, out)
+          case none
+            save nothing, 0
+      case throw
+        collect-scoped-expr(read(value), in-fn, enclosing, module-hosts, module-lets, out)
+      case if
+        walk branches
+          take branch
+          collect-scoped-expr(branch/cond, in-fn, enclosing, module-hosts, module-lets, out)
+          collect-scoped-block(branch/body, in-fn, clone-flags(enclosing), module-hosts, module-lets, out)
+        sift otherwise
+          case some
+            link other
+            collect-scoped-block(other, in-fn, clone-flags(enclosing), module-hosts, module-lets, out)
+          case none
+            save nothing, 0
+      case while
+        collect-scoped-expr(cond, in-fn, enclosing, module-hosts, module-lets, out)
+        collect-scoped-block(body, in-fn, clone-flags(enclosing), module-hosts, module-lets, out)
+      case for-each
+        collect-scoped-expr(iterable, in-fn, enclosing, module-hosts, module-lets, out)
+        fork test, parallel
+          hold
+            save made
+              make scoped-walk
+                bind node, one
+                bind disallowed, disallowed-from(in-fn, enclosing, module-hosts, module-lets)
+            push(out, made)
+        save inner, clone-flags(enclosing)
+        save inner/{item}, true
+        fork test, is-unequal(index, <>)
+          hold
+            save inner/{index}, true
+        collect-scoped-block(body, in-fn, inner, module-hosts, module-lets, out)
+      case match
+        collect-scoped-expr(subject, in-fn, enclosing, module-hosts, module-lets, out)
+        walk cases
+          take arm
+          save inner, clone-flags(enclosing)
+          walk arm/binds
+            take bound
+            save inner/{bound}, true
+          collect-scoped-block(arm/body, in-fn, inner, module-hosts, module-lets, out)
+        sift otherwise
+          case some
+            link other
+            collect-scoped-block(other, in-fn, clone-flags(enclosing), module-hosts, module-lets, out)
+          case none
+            save nothing, 0
+      case guard
+        collect-scoped-block(body, in-fn, clone-flags(enclosing), module-hosts, module-lets, out)
+        sift catch
+          case some
+            link clause
+            save inner, clone-flags(enclosing)
+            save inner/{clause/name}, true
+            collect-scoped-block(clause/body, in-fn, inner, module-hosts, module-lets, out)
+          case none
+            save nothing, 0
+      case function
+        fork test, not(is-equal(stub, true))
+          hold
+            save inner, clone-flags(enclosing)
+            walk params
+              take param
+              save inner/{param/name}, true
+            collect-scoped-block(body, true, inner, module-hosts, module-lets, out)
+      miss
+        save nothing, 0
+
+# every parallel walk in `program` with the module-level bindings that may not be slot-written there
+task scoped-walks-in
+  take program, like list, like statement
+  take block, like list, like statement
+  like list, like scoped-walk
+
+  save module-hosts, make hash
+  save module-lets, make hash
+  walk program
+    take top
+    sift top
+      case let
+        save module-lets/{name}, true
+        fork test, not(mutable)
+          hold
+            save module-hosts/{name}, true
+      miss
+        save nothing, 0
+  save out, make list
+  save start-enclosing, make hash
+  collect-scoped-block(block, false, start-enclosing, module-hosts, module-lets, out)
+  back out
+
 task check-parallel-walks
   take program, like list, like statement
   take file, like text
@@ -1183,23 +1822,29 @@ task check-parallel-walks
     fork test, not(carried)
       hold
         push(own, top)
-  save walks, make list
+  save has-any, false
   walk statements-in(own)
     take one
     sift one
       case for-each
         fork test, parallel
           hold
-            push(walks, one)
+            save has-any, true
+            halt
       miss
         save nothing, 0
-  fork test, is-equal(walks/length, 0)
+  fork test, not(has-any)
     hold
       back make list
   save scan, new-scan(program, file)
   save scan/writes, purity(program)/writes
-  walk walks
-    take one
-    check-turn(scan, one)
+  save scoped, make list
+  save start-enclosing, make hash
+  collect-scoped-block(own, false, start-enclosing, scan/module-hosts, scan/module-lets, scoped)
+  save walks, make list
+  walk scoped
+    take entry
+    push(walks, entry/node)
+    check-turn(scan, entry/node, entry/disallowed)
   check-raises(scan, program, walks)
   back scan/out

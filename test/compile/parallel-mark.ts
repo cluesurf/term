@@ -1,8 +1,8 @@
 // `walk xs, mark parallel` (decision 021 section 1 of note/project/term/self-host/change/001-finish-self-host): the walk
 // grammar's `mark` part, whose one word is `parallel`, mints a `for-each` with `parallel` set, in lean and in longhand,
 // beside `name outer`. An unmarked walk mints no `parallel` key. `mark parallel` on `walk size` or `walk test`, and any
-// other word in a walk's `mark`, is refused as `parallel-walk-mode`. Nothing runs in parallel yet: a marked walk emits
-// the same TypeScript and Rust as the unmarked one. Item term-self-host-001-0231.
+// other word in a walk's `mark`, is refused as `parallel-walk-mode`. A marked walk emits the parallel runtime
+// (`__termParallelWalk` on Node, `__term_parallel_run` on Rust) while an unmarked walk does not. Item term-self-host-001-0231.
 // Run: npx tsx test/compile/parallel-mark.ts (from deck/term/deck/term)
 
 import { mkdtempSync } from 'node:fs'
@@ -209,7 +209,7 @@ ok(
   JSON.stringify(other.said),
 )
 
-// every emitter ignores the field: the marked walk emits what the unmarked one does
+// a marked walk emits the parallel runtime while an unmarked walk does not
 const dir = mkdtempSync(join(tmpdir(), 'term-parallel-mark-'))
 const program = (marked: boolean): string => `load @term/base/list
   find list
@@ -244,11 +244,15 @@ for (const env of ['node', 'rust']) {
   }
   const before = emitted(false)
   const after = emitted(true)
+  const marker = env === 'rust' ? '__term_parallel_run' : '__termParallelWalk'
   ok(
-    `${env === 'rust' ? 'Rust' : 'TypeScript'}: a marked walk emits what the unmarked one does`,
+    `${env === 'rust' ? 'Rust' : 'TypeScript'}: a marked walk emits the parallel runtime while an unmarked one does not`,
     before !== undefined &&
+      after !== undefined &&
       !String(before).startsWith('refused') &&
-      before === after,
+      !String(after).startsWith('refused') &&
+      !String(before).includes(marker) &&
+      String(after).includes(marker),
     `${String(before).slice(0, 200)} / ${String(after).slice(0, 200)}`,
   )
 }
