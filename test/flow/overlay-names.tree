@@ -67,6 +67,48 @@ bind names-open
   case node
     text <(\{ textDocument: \{ uri: "file://" + $file, languageId: "tree", version: 1, text: $text \} \})>
 
+bind names-change
+  take file, like text
+  take version, like number
+  take text, like text
+  like dynamic
+  case node
+    text <(\{ textDocument: \{ uri: "file://" + $file, version: $version \}, contentChanges: [\{ text: $text \}] \})>
+
+bind names-close
+  take file, like text
+  like dynamic
+  case node
+    text <(\{ textDocument: \{ uri: "file://" + $file \} \})>
+
+bind names-watched
+  take file, like text
+  take kind, like number
+  like dynamic
+  case node
+    text <(\{ changes: [\{ uri: "file://" + $file, type: $kind \}] \})>
+
+bind names-request
+  take id, like number
+  take method, like text
+  take params, like dynamic
+  like dynamic
+  case node
+    text <(\{ jsonrpc: "2.0", id: $id, method: $method, params: $params \})>
+
+bind names-code-action
+  take file, like text
+  take diagnostics, like list, like dynamic
+  like dynamic
+  case node
+    text <(\{ textDocument: \{ uri: "file://" + $file \}, range: ($diagnostics[0]?.range ?? \{ start: \{ line: 0, character: 0 \}, end: \{ line: 0, character: 1 \} \}), context: \{ diagnostics: $diagnostics \} \})>
+
+bind names-action-titles
+  take out, like list, like dynamic
+  like text
+  case node
+    text <(($out[0]?.result ?? []).map((a: any) =\> a.title).join("\n"))>
+
 bind names-diagnostics
   take published, like dynamic
   like list, like dynamic
@@ -84,8 +126,26 @@ form names-state
   link first, like text
   link later, like text
   link clean, like text
+  # a.tree renamed unsaved, closed, rewritten on disk, and announced with didChangeWatchedFiles type 2 in one live server
+  link watched-diag, like text
+  link watched-actions, like text
 
-host names-now, make(names-state, bind(made, false), bind(overlay, <>), bind(disk, <>), bind(first, <>), bind(later, <>), bind(clean, <>))
+host names-now, make(names-state, bind(made, false), bind(overlay, <>), bind(disk, <>), bind(first, <>), bind(later, <>), bind(clean, <>), bind(watched-diag, <>), bind(watched-actions, <>))
+
+# the last diagnostics list published for `file`, empty for none
+task last-published-list
+  take out, like list, like dynamic
+  take file, like text
+  like list, like dynamic
+
+  save found, like list, like dynamic
+    make list
+  walk out
+    take one, like dynamic
+    fork test, and(is-equal(one/method, <textDocument/publishDiagnostics>), is-equal(one/params/uri, names-uri(file)))
+      hold
+        save found, names-diagnostics(one)
+  back found
 
 # the messages of the last diagnostics published for `file`, the empty text for none
 task last-published
@@ -185,6 +245,25 @@ task names-scenes
   save names-now/later, names-opened(near-root, <>)
   names-file/write-file-sync(b-file, <# clean {stamp}\n{calls}>)
   save names-now/clean, names-opened(near-root, <>)
+  # term-self-host-001-1617: in one live server, rename unsaved (trumpet -> trumpey), close a.tree, rewrite on disk
+  # with trumpez, send workspace/didChangeWatchedFiles type 2, and check both diagnostics and code actions
+  save watched, <# watched {stamp}\n>
+  save watched-root, names-project(<watched>)
+  save wa-file, names-path/join(watched-root, <code>, <a.tree>)
+  save wb-file, names-path/join(watched-root, <code>, <b.tree>)
+  names-file/write-file-sync(wa-file, a-text(watched, <shout>, <trumpet>))
+  names-file/write-file-sync(wb-file, <{watched}{calls}>)
+  save live, names-serving(watched-root)
+  save wa-opened, wait live/dispatch(names-message(<textDocument/didOpen>, names-open(wa-file, a-text(watched, <shout>, <trumpet>))))
+  save wb-opened, wait live/dispatch(names-message(<textDocument/didOpen>, names-open(wb-file, <{watched}{calls}>)))
+  save wa-changed, wait live/dispatch(names-message(<textDocument/didChange>, names-change(wa-file, 2, a-text(watched, <shout>, <trumpey>))))
+  save wa-closed, wait live/dispatch(names-message(<textDocument/didClose>, names-close(wa-file)))
+  names-file/write-file-sync(wa-file, a-text(watched, <shout>, <trumpez>))
+  save watched-out, wait live/dispatch(names-message(<workspace/didChangeWatchedFiles>, names-watched(wa-file, 2)))
+  save names-now/watched-diag, last-published(watched-out, wb-file)
+  save watched-diags, last-published-list(watched-out, wb-file)
+  save actions-out, wait live/dispatch(names-request(2, <textDocument/codeAction>, names-code-action(wb-file, watched-diags)))
+  save names-now/watched-actions, names-action-titles(actions-out)
   back names-now
 
 test <an unsaved file that no longer defines a found name refuses the find>
@@ -210,3 +289,19 @@ test <once that name is renamed on the disk, a new server on the same store no l
 test <and answers what a build no store holds answers>
   save state, names-scenes()
   want hold, is-equal(state/later, state/clean)
+
+test <a closed file changed on disk updates a live server's suggestion on a watched-file event>
+  save state, names-scenes()
+  want hold, contains(state/watched-diag, <did you mean "trumpez"?>)
+
+test <and never offers the closed unsaved name in the diagnostic>
+  save state, names-scenes()
+  want hold, not(contains(state/watched-diag, <trumpey>))
+
+test <its code action offers the disk name after the watched-file event>
+  save state, names-scenes()
+  want hold, contains(state/watched-actions, <Write "trumpez">)
+
+test <and never offers the closed unsaved name as a code action>
+  save state, names-scenes()
+  want hold, not(contains(state/watched-actions, <trumpey>))

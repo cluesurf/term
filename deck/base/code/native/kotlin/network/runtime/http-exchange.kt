@@ -3,8 +3,10 @@
 // request, its body as bytes (none when empty), redirects followed only under `follow` (`Redirect.ALWAYS`, as node's
 // fetch follows any; else `NEVER`, which answers the redirect as it is), and answers `ok`, the exchange's number, the
 // status, then each response header the same way. Either answers `timeout` / `outage` and the host's message instead.
-// An exchange's body stays an unread input stream: `read` takes up to `room` bytes of it, `fault` says after each read
-// whether it broke off (and lets go of an exchange whose body ended), `cancel` closes it unread.
+// An exchange's body is backed by a backpressured BodySubscriber whose FIFO chunk queue keeps every received byte
+// ahead of any drop error: `read` drains up to `room` bytes of it, `readPart` takes the next available bytes as they
+// arrive (at most `room`, waiting at most `pieceTimeout` ms when non-negative), `fault` says after each read whether
+// it broke off (and lets go of an exchange whose body ended), `cancel` cancels its subscription unread.
 //
 // Shared HttpClient singletons (plain/secure x follow/no-follow) are cached lazily so requests reuse their selector
 // and worker pools instead of spinning up a fresh HttpClient per call.
@@ -12,9 +14,172 @@
 // The timeout is one deadline over the whole answer, from the call to the body's last byte, as on node and rust
 // (decision 179 rule 7, item term-self-host-001-1585). The client's own request timeout holds only until the headers,
 // so the deadline is the answer future's `orTimeout` from the call, and each read of an exchange is given only what is
-// left of it. A blocking read runs off the loop and is awaited through `termLoop.await` (decision 001). The public
-// http module (base/code/network/http.tree) raises from these, so every backend answers alike.
-class HttpExchangeHeld(var stream: java.io.InputStream?, val deadline: Long, val timeout: Long) {
+// left of it (or `pieceTimeout` when shorter). All waits go through `termLoop.await` (decision 001). The public http
+// module (base/code/network/http.tree) raises from these, so every backend answers alike.
+class HttpExchangeBody : java.net.http.HttpResponse.BodySubscriber<HttpExchangeBody> {
+    private val lock = Any()
+    private var subscription: java.util.concurrent.Flow.Subscription? = null
+    private val chunks = java.util.ArrayDeque<ByteArray>()
+    private var ended = false
+    private var error: Throwable? = null
+    private var waiter: java.util.concurrent.CompletableFuture<Boolean>? = null
+    private var requested = false
+    private var cancelled = false
+
+    override fun getBody(): java.util.concurrent.CompletionStage<HttpExchangeBody> =
+        java.util.concurrent.CompletableFuture.completedFuture(this)
+
+    override fun onSubscribe(s: java.util.concurrent.Flow.Subscription) {
+        var shouldCancel = false
+        var shouldRequest = false
+        synchronized(lock) {
+            subscription = s
+            if (cancelled) {
+                shouldCancel = true
+            } else {
+                requested = true
+                shouldRequest = true
+            }
+        }
+        if (shouldCancel) {
+            s.cancel()
+        } else if (shouldRequest) {
+            s.request(1)
+        }
+    }
+
+    override fun onNext(items: MutableList<java.nio.ByteBuffer>) {
+        val fresh = kotlin.collections.mutableListOf<ByteArray>()
+        for (buf in items) {
+            val rem = buf.remaining()
+            if (rem > 0) {
+                val arr = ByteArray(rem)
+                buf.get(arr)
+                fresh.add(arr)
+            }
+        }
+        var wake: java.util.concurrent.CompletableFuture<Boolean>? = null
+        var askMore: java.util.concurrent.Flow.Subscription? = null
+        synchronized(lock) {
+            requested = false
+            if (!cancelled) {
+                for (arr in fresh) {
+                    chunks.addLast(arr)
+                }
+            }
+            if (chunks.isNotEmpty()) {
+                wake = waiter
+                waiter = null
+            } else if (waiter != null && !cancelled && !ended && subscription != null) {
+                requested = true
+                askMore = subscription
+            }
+        }
+        wake?.complete(true)
+        askMore?.request(1)
+    }
+
+    override fun onError(throwable: Throwable) {
+        var wake: java.util.concurrent.CompletableFuture<Boolean>? = null
+        synchronized(lock) {
+            if (error == null) error = throwable
+            ended = true
+            wake = waiter
+            waiter = null
+        }
+        wake?.complete(true)
+    }
+
+    override fun onComplete() {
+        var wake: java.util.concurrent.CompletableFuture<Boolean>? = null
+        synchronized(lock) {
+            ended = true
+            wake = waiter
+            waiter = null
+        }
+        wake?.complete(true)
+    }
+
+    fun takeImmediate(): ByteArray? {
+        synchronized(lock) {
+            return if (chunks.isNotEmpty()) chunks.removeFirst() else null
+        }
+    }
+
+    fun terminalError(): Throwable? {
+        synchronized(lock) {
+            return if (chunks.isEmpty()) error else null
+        }
+    }
+
+    fun isTerminalEof(): Boolean {
+        synchronized(lock) {
+            return chunks.isEmpty() && error == null && ended
+        }
+    }
+
+    suspend fun nextChunk(timeoutMs: Long): ByteArray? {
+        val deadlineAt = System.nanoTime() + timeoutMs * 1_000_000L
+        while (true) {
+            var future: java.util.concurrent.CompletableFuture<Boolean>? = null
+            var askMore: java.util.concurrent.Flow.Subscription? = null
+            synchronized(lock) {
+                if (chunks.isNotEmpty()) {
+                    return chunks.removeFirst()
+                }
+                val err = error
+                if (err != null) {
+                    throw err
+                }
+                if (ended) {
+                    return null
+                }
+                val f = java.util.concurrent.CompletableFuture<Boolean>()
+                waiter = f
+                future = f
+                if (!requested && subscription != null) {
+                    requested = true
+                    askMore = subscription
+                }
+            }
+            askMore?.request(1)
+            val leftMs = (deadlineAt - System.nanoTime() + 999_999L) / 1_000_000L
+            if (leftMs <= 0L) {
+                synchronized(lock) {
+                    if (waiter === future) waiter = null
+                }
+                throw java.util.concurrent.TimeoutException("timed out after $timeoutMs ms")
+            }
+            try {
+                termLoop.await(future!!.orTimeout(leftMs, java.util.concurrent.TimeUnit.MILLISECONDS))
+            } catch (err: Throwable) {
+                synchronized(lock) {
+                    if (waiter === future) waiter = null
+                }
+                throw err
+            }
+        }
+    }
+
+    fun cancel() {
+        var sub: java.util.concurrent.Flow.Subscription? = null
+        var wake: java.util.concurrent.CompletableFuture<Boolean>? = null
+        synchronized(lock) {
+            cancelled = true
+            ended = true
+            chunks.clear()
+            sub = subscription
+            subscription = null
+            wake = waiter
+            waiter = null
+        }
+        try { sub?.cancel() } catch (ignored: Throwable) {}
+        wake?.cancel(true)
+    }
+}
+
+class HttpExchangeHeld(val body: HttpExchangeBody, val deadline: Long, val timeout: Long) {
+    var rest: ByteArray = ByteArray(0)
     var done = false
     var fault: MutableList<String> = kotlin.collections.mutableListOf("", "")
 }
@@ -54,6 +219,9 @@ object httpExchange {
 
     private fun late(timeout: Long): MutableList<String> =
         kotlin.collections.mutableListOf("timeout", "timed out after $timeout ms")
+
+    private fun latePart(timeout: Long): MutableList<String> =
+        kotlin.collections.mutableListOf("timeout-part", "timed out after $timeout ms")
 
     // the request, its body as `publisher`, and the client, HTTP/1.1 on a plain http:// url as runtime/http.kt asks
     // (item term-self-host-001-1218)
@@ -120,7 +288,10 @@ object httpExchange {
         val publisher =
             if (body.isEmpty()) java.net.http.HttpRequest.BodyPublishers.noBody()
             else java.net.http.HttpRequest.BodyPublishers.ofByteArray(body)
-        val asked = client(url, follow).sendAsync(made(method, url, publisher, header, wait), java.net.http.HttpResponse.BodyHandlers.ofInputStream())
+        val asked = client(url, follow).sendAsync(
+            made(method, url, publisher, header, wait),
+            java.net.http.HttpResponse.BodyHandler { HttpExchangeBody() }
+        )
         val response = within(asked, limit)
         val ticket = next.incrementAndGet()
         held[ticket] = HttpExchangeHeld(response.body(), deadline, limit)
@@ -139,36 +310,119 @@ object httpExchange {
             held.remove(ticket)
             return ByteArray(0)
         }
-        val stream = one.stream
-        if (stream == null) {
-            one.done = true
-            return ByteArray(0)
-        }
+        one.fault = kotlin.collections.mutableListOf("", "")
         val want = room.coerceIn(0L, (Int.MAX_VALUE - 8).toLong()).toInt()
-        // what is left of the deadline set at open; none left is a timeout before a byte is read
-        val left = (one.deadline - System.nanoTime()) / 1_000_000L
-        if (left <= 0L) {
-            one.fault = late(one.timeout)
-            one.done = true
-            one.stream = null
-            try { stream.close() } catch (ignored: Throwable) {}
-            return ByteArray(0)
+        val out = java.io.ByteArrayOutputStream()
+        if (one.rest.isNotEmpty()) {
+            val take = kotlin.comparisons.minOf(want, one.rest.size)
+            out.write(one.rest, 0, take)
+            one.rest = if (take < one.rest.size) one.rest.copyOfRange(take, one.rest.size) else ByteArray(0)
         }
-        return try {
-            val reading = java.util.concurrent.CompletableFuture.supplyAsync { stream.readNBytes(want) }
-                .orTimeout(left, java.util.concurrent.TimeUnit.MILLISECONDS)
-            val got = termLoop.await(reading)
-            if (got.size < want) {
-                one.done = true
-                one.stream = null
-                stream.close()
+        try {
+            while (out.size() < want) {
+                val left = (one.deadline - System.nanoTime()) / 1_000_000L
+                if (left <= 0L) {
+                    one.fault = late(one.timeout)
+                    one.done = true
+                    one.body.cancel()
+                    return ByteArray(0)
+                }
+                val chunk = one.body.nextChunk(left)
+                if (chunk == null) {
+                    one.done = true
+                    one.body.cancel()
+                    break
+                }
+                val need = want - out.size()
+                if (chunk.size <= need) {
+                    out.write(chunk)
+                } else {
+                    out.write(chunk, 0, need)
+                    one.rest = chunk.copyOfRange(need, chunk.size)
+                }
             }
-            got
+            return out.toByteArray()
         } catch (error: Throwable) {
             one.fault = failed(error)
             one.done = true
-            one.stream = null
-            try { stream.close() } catch (ignored: Throwable) {}
+            one.body.cancel()
+            return ByteArray(0)
+        }
+    }
+
+    suspend fun readPart(ticket: Long, room: Long, pieceTimeout: Long): ByteArray {
+        val one = held[ticket] ?: return ByteArray(0)
+        if (one.done) {
+            held.remove(ticket)
+            return ByteArray(0)
+        }
+        one.fault = kotlin.collections.mutableListOf("", "")
+        val want = room.coerceIn(0L, (Int.MAX_VALUE - 8).toLong()).toInt()
+        if (one.rest.isNotEmpty()) {
+            if (want == 0) return ByteArray(0)
+            val take = kotlin.comparisons.minOf(want, one.rest.size)
+            val out = one.rest.copyOfRange(0, take)
+            one.rest = if (take < one.rest.size) one.rest.copyOfRange(take, one.rest.size) else ByteArray(0)
+            return out
+        }
+        if (want > 0) {
+            val immediate = one.body.takeImmediate()
+            if (immediate != null) {
+                if (immediate.size <= want) return immediate
+                one.rest = immediate.copyOfRange(want, immediate.size)
+                return immediate.copyOfRange(0, want)
+            }
+        }
+        val priorError = one.body.terminalError()
+        if (priorError != null) {
+            one.fault = failed(priorError)
+            one.done = true
+            one.body.cancel()
+            return ByteArray(0)
+        }
+        if (one.body.isTerminalEof()) {
+            one.done = true
+            one.body.cancel()
+            return ByteArray(0)
+        }
+        if (want == 0) return ByteArray(0)
+        val overallLeft = (one.deadline - System.nanoTime()) / 1_000_000L
+        if (overallLeft <= 0L) {
+            one.fault = late(one.timeout)
+            one.done = true
+            one.body.cancel()
+            return ByteArray(0)
+        }
+        val pieceWins = pieceTimeout >= 0L && pieceTimeout < overallLeft
+        val waitMs = if (pieceWins) pieceTimeout else overallLeft
+        if (waitMs <= 0L) {
+            one.fault = if (pieceWins) latePart(kotlin.comparisons.maxOf(0L, pieceTimeout)) else late(one.timeout)
+            one.done = true
+            one.body.cancel()
+            return ByteArray(0)
+        }
+        return try {
+            val chunk = one.body.nextChunk(waitMs)
+            if (chunk == null) {
+                one.done = true
+                one.body.cancel()
+                ByteArray(0)
+            } else if (chunk.size <= want) {
+                chunk
+            } else {
+                one.rest = chunk.copyOfRange(want, chunk.size)
+                chunk.copyOfRange(0, want)
+            }
+        } catch (error: Throwable) {
+            val cause = if (error is java.util.concurrent.CompletionException) error.cause ?: error else error
+            val timed = cause is java.net.http.HttpTimeoutException || cause is java.util.concurrent.TimeoutException
+            one.fault = when {
+                timed && pieceWins -> latePart(kotlin.comparisons.maxOf(0L, pieceTimeout))
+                timed -> late(one.timeout)
+                else -> failed(error)
+            }
+            one.done = true
+            one.body.cancel()
             ByteArray(0)
         }
     }
@@ -181,6 +435,6 @@ object httpExchange {
 
     fun cancel(ticket: Long) {
         val one = held.remove(ticket) ?: return
-        try { one.stream?.close() } catch (ignored: Throwable) {}
+        one.body.cancel()
     }
 }

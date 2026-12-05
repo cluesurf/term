@@ -3,9 +3,11 @@
 // lower-case name and its value. `open` sends the request, its body as bytes (none when empty), redirects followed
 // only under `follow` (else reqwest's `Policy::none`, which answers the redirect as it is), and answers `ok`, the
 // exchange's number, the status, then each response header the same way. Either answers `timeout` / `outage` and the
-// host's message instead. An exchange's body stays unread: `read` takes up to `room` bytes of it, `fault` says after
-// each read whether it broke off (and lets go of an exchange whose body ended), `cancel` drops it unread. The public
-// http module (base/code/network/http.tree) raises from these, so every backend answers alike.
+// host's message instead. An exchange's body stays unread: `read` drains up to `room` bytes of it, `read_part` takes
+// the next available bytes as they arrive (at most `room`, waiting at most `piece_timeout` ms when non-negative,
+// answering prior bytes before any drop fault), `fault` says after each read whether it broke off (and lets go of an
+// exchange whose body ended), `cancel` drops it unread. The public http module (base/code/network/http.tree) raises
+// from these, so every backend answers alike.
 //
 // Two shared blocking clients (follow and no-follow) are initialized once via OnceLock so requests reuse their
 // connection pools and worker runtime instead of building a new client per call; each request sets its own timeout
@@ -50,6 +52,10 @@ mod http_exchange {
 
     fn late(timeout: i64) -> Vec<String> {
         vec!["timeout".to_string(), format!("timed out after {} ms", timeout.max(0))]
+    }
+
+    fn late_part(timeout: i64) -> Vec<String> {
+        vec!["timeout-part".to_string(), format!("timed out after {} ms", timeout.max(0))]
     }
 
     // the deadline of a call made now with `timeout`
@@ -222,7 +228,10 @@ mod http_exchange {
                 table.remove(&ticket);
                 return None;
             }
-            table.get_mut(&ticket).map(|one| (one.response.take(), one.deadline, one.timeout))
+            table.get_mut(&ticket).map(|one| {
+                one.fault = vec![String::new(), String::new()];
+                (one.response.take(), one.deadline, one.timeout)
+            })
         });
         let (response, deadline, timeout) = match taken {
             None => return Vec::new(),
@@ -259,6 +268,94 @@ mod http_exchange {
         .await;
         HELD.with(|held| {
             // let go meanwhile by `cancel`: nothing is put back
+            if let Some(one) = held.borrow_mut().get_mut(&ticket) {
+                one.done = back.is_none();
+                one.response = back;
+                if let Some(fault) = fault {
+                    one.fault = fault;
+                }
+            }
+        });
+        bytes
+    }
+
+    pub async fn read_part(ticket: i64, room: i64, piece_timeout: i64) -> Vec<u8> {
+        let taken = HELD.with(|held| {
+            let mut table = held.borrow_mut();
+            if table.get(&ticket).is_some_and(|one| one.done) {
+                table.remove(&ticket);
+                return None;
+            }
+            table.get_mut(&ticket).map(|one| {
+                one.fault = vec![String::new(), String::new()];
+                (one.response.take(), one.deadline, one.timeout)
+            })
+        });
+        let (response, deadline, timeout) = match taken {
+            None => return Vec::new(),
+            Some((None, _, _)) => {
+                HELD.with(|held| {
+                    if let Some(one) = held.borrow_mut().get_mut(&ticket) {
+                        one.done = true;
+                    }
+                });
+                return Vec::new();
+            }
+            Some((Some(response), deadline, timeout)) => (response, deadline, timeout),
+        };
+        let cap = (room.max(0) as usize).min(65536);
+        let now = ::std::time::Instant::now();
+        let overall_left = deadline.saturating_duration_since(now);
+        if overall_left.is_zero() {
+            HELD.with(|held| {
+                if let Some(one) = held.borrow_mut().get_mut(&ticket) {
+                    one.done = true;
+                    one.fault = late(timeout);
+                }
+            });
+            drop(response);
+            return Vec::new();
+        }
+        let (eff_deadline, piece_wins, waited_ms) = if piece_timeout >= 0 {
+            let piece_dur = ::std::time::Duration::from_millis(piece_timeout as u64);
+            if piece_dur < overall_left {
+                (now + piece_dur, true, piece_timeout)
+            } else {
+                (deadline, false, timeout)
+            }
+        } else {
+            (deadline, false, timeout)
+        };
+        let (bytes, back, fault) = crate::__term_hand_back(move || {
+            let reading = within(eff_deadline, move || {
+                let mut response = response;
+                if cap == 0 {
+                    return (Vec::new(), Some(response), None);
+                }
+                let mut buf = vec![0u8; cap];
+                loop {
+                    match std::io::Read::read(&mut response, &mut buf) {
+                        Ok(0) => return (Vec::new(), None, None),
+                        Ok(n) => {
+                            buf.truncate(n);
+                            return (buf, Some(response), None);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return (Vec::new(), None, Some(broke(&error))),
+                    }
+                }
+            });
+            match reading {
+                Ok(read) => read,
+                Err(true) => {
+                    let fault = if piece_wins { late_part(waited_ms) } else { late(timeout) };
+                    (Vec::new(), None, Some(fault))
+                }
+                Err(false) => (Vec::new(), None, Some(vec!["outage".to_string(), "the read's thread ended without an answer".to_string()])),
+            }
+        })
+        .await;
+        HELD.with(|held| {
             if let Some(one) = held.borrow_mut().get_mut(&ticket) {
                 one.done = back.is_none();
                 one.response = back;

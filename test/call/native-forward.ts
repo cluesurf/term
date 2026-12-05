@@ -486,15 +486,97 @@ const VERB_CASES: Record<string, string[][]> = {
     ['link', '--toss', 'nope', '--log', 'json'],
     ['link', '--toss', 'nope', '--plain'],
   ],
+  // make and work + newly-native verbs (items term-self-host-001-1414, 1415): non-mutating runs in an empty folder in
+  // line, --log json, and --plain views. Real-project compile runs for `make` live in SURFACE_CASES
+  'make-project': [
+    ['make', 'demo.tree'],
+    ['make', 'demo.tree', '--log', 'json'],
+    ['make', 'demo.tree', '--plain'],
+  ],
+  work: [
+    ['work', '--target', 'nope', '-p', '0'],
+    ['work', '--target', 'nope', '-p', '0', '--log', 'json'],
+    ['work', '--target', 'nope', '-p', '0', '--plain'],
+  ],
+  bind: [
+    ['bind', '--help'],
+  ],
+  'self-load': [
+    ['self', 'load', '--help'],
+  ],
+  'self-pick': [
+    ['self', 'pick', '9.9.9-nope'],
+    ['self', 'pick', '9.9.9-nope', '--log', 'json'],
+    ['self', 'pick', '9.9.9-nope', '--plain'],
+  ],
+  'self-need': [
+    ['self', 'need'],
+    ['self', 'need', '--log', 'json'],
+    ['self', 'need', '--plain'],
+  ],
+  'self-show': [
+    ['self', 'show'],
+    ['self', 'show', '--log', 'json'],
+    ['self', 'show', '--plain'],
+  ],
+  'self-wash': [
+    ['self', 'wash'],
+    ['self', 'wash', '--log', 'json'],
+    ['self', 'wash', '--plain'],
+  ],
+  'self-check': [
+    ['self', 'check', '--help'],
+  ],
+  'self-update': [
+    ['self', 'update', '--help'],
+  ],
+  time: [
+    ['time'],
+    ['time', '--log', 'json'],
+    ['time', '--plain'],
+  ],
+  cast: [
+    ['cast'],
+    ['cast', '--log', 'json'],
+    ['cast', '--plain'],
+  ],
+  roll: [
+    ['roll'],
+    ['roll', '--log', 'json'],
+    ['roll', '--plain'],
+    ['roll', '--json'],
+  ],
+  mold: [
+    ['mold', 'missing.tree'],
+    ['mold', 'missing.tree', '--log', 'json'],
+    ['mold', 'missing.tree', '--plain'],
+  ],
+  show: [
+    ['show', 'kink', 'type-mismatch'],
+    ['show', 'kink', 'type-mismatch', '--back', 'json'],
+    ['show', 'kink', 'nope-kink'],
+    ['show', 'kink', 'nope-kink', '--back', 'json'],
+    ['show', 'mark'],
+    ['show', 'mark', '--log', 'json'],
+    ['show', 'mark', '--plain'],
+  ],
 }
 // the command words of a native task the hook binds under another name or subcommand, for its --help
 const VERB_WORDS: Record<string, string[]> = {
   'bump-code': ['move'],
+  'make-project': ['make'],
   'mark-bench': ['mark'],
   'walk-project': ['walk'],
   'self-list': ['self', 'list'],
   'self-find': ['self', 'find'],
+  'self-load': ['self', 'load'],
+  'self-pick': ['self', 'pick'],
+  'self-need': ['self', 'need'],
+  'self-show': ['self', 'show'],
   'self-toss': ['self', 'toss'],
+  'self-wash': ['self', 'wash'],
+  'self-check': ['self', 'check'],
+  'self-update': ['self', 'update'],
   'self-back': ['self', 'back'],
 }
 const NATIVE_RECORD = process.env.NATIVE_FORWARD_RECORD ?? join(TERM, 'host', 'native', 'build.json')
@@ -904,6 +986,24 @@ if (!existsSync(real)) {
       cases.push({ verb: 'link', name: '--color always after the verb', words: ['link', '--toss', '--color', 'always'], env: linkEnv })
       return cases
     })(),
+    // make over a real .tree project and global flags (item term-self-host-001-1415)
+    ...(() => {
+      const SAMPLE = 'task answer\n  like number\n  send back\n    code 42\n'
+      const sampleProject = (dir: string): void => {
+        mkdirSync(join(dir, 'code'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), RELEASED)
+        writeFileSync(join(dir, 'code', 'answer.tree'), SAMPLE)
+      }
+      return [
+        { verb: 'make-project', name: 'emits a .tree file for node', words: ['make', '--emit', 'node', 'code/answer.tree'], setup: sampleProject },
+        { verb: 'make-project', name: '--quiet after the verb', words: ['make', 'demo.tree', '--quiet'] },
+        { verb: 'make-project', name: '--strict after the verb', words: ['make', 'demo.tree', '--strict'] },
+        { verb: 'make-project', name: '--color never after the verb, NO_COLOR unset', words: ['make', 'demo.tree', '--color', 'never'], env: colourless },
+        { verb: 'make-project', name: '--color always after the verb', words: ['make', 'demo.tree', '--color', 'always'] },
+        { verb: 'work', name: '--quiet after the verb', words: ['work', '--target', 'nope', '-p', '0', '--quiet'] },
+        { verb: 'work', name: '--color never after the verb, NO_COLOR unset', words: ['work', '--target', 'nope', '-p', '0', '--color', 'never'], env: colourless },
+      ] as SurfaceCase[]
+    })(),
   ]
   // GLOBALS BEFORE THE VERB (item term-self-host-001-1459): a global take written before the verb is the same take as
   // after it, short or valued, inline or not, on node and natively. Each case names the line with the take after the
@@ -937,6 +1037,10 @@ if (!existsSync(real)) {
     { verb: 'link', name: '-q before the verb', words: ['-q', 'link', '--toss', 'nope'], after: ['link', '--toss', 'nope', '-q'] },
     { verb: 'scan', name: '--log json before the verb', words: ['--log', 'json', 'scan', 'missing.tree'], after: ['scan', 'missing.tree', '--log', 'json'] },
     { verb: 'scan', name: '-q before the verb', words: ['-q', 'scan', 'missing.tree'], after: ['scan', 'missing.tree', '-q'] },
+    { verb: 'make-project', name: '--log json before the verb', words: ['--log', 'json', 'make', 'demo.tree'], after: ['make', 'demo.tree', '--log', 'json'] },
+    { verb: 'make-project', name: '-q before the verb', words: ['-q', 'make', 'demo.tree'], after: ['make', 'demo.tree', '-q'] },
+    { verb: 'work', name: '--log json before the verb', words: ['--log', 'json', 'work', '--target', 'nope', '-p', '0'], after: ['work', '--target', 'nope', '-p', '0', '--log', 'json'] },
+    { verb: 'work', name: '-q before the verb', words: ['-q', 'work', '--target', 'nope', '-p', '0'], after: ['work', '--target', 'nope', '-p', '0', '-q'] },
   ]
   for (const one of BEFORE_CASES) {
     const dir = join(out, 'surface')
