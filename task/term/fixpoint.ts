@@ -54,13 +54,14 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CALLER_CWD, TERM_ROOT } from './root'
 
 const USAGE =
@@ -82,6 +83,51 @@ const sha = (data: string | Buffer): string => createHash('sha256').update(data)
 const clock = (): string => `${new Date().toISOString().slice(11, 19)}Z`
 // the deck folders port-build's plan covers (task/port-build.tree `decks`)
 const PORT_DECKS = ['make', 'deck', 'flow', 'scan', 'test', 'call']
+// the exports `port-build --units` calls on stage0 (task/port-build.tree). A stage0 pinned before --units (such as
+// published 2.10.0) lacks them and boots the working tree's compiler closure whole-program first (Step 0)
+const UNITS_EXPORTS = [
+  'compileSeparate',
+  'CompileCache',
+  'diskCacheStore',
+  'projectDeckOf',
+  'projectRoleOf',
+  'unitSlugOf',
+  'entryShimText',
+  'toPascal',
+] as const
+// the compiler closure Step 0 compiles whole-program without --units to bundle a stage1 compiler carrying --units:
+// deck/make, the two deck/deck role/grammar ports role-of.ts reaches, and the 7 deck/call ports STAGE0_SOURCES reaches
+const BOOT_CLOSURE_FILTERS = [
+  'deck/make/',
+  'deck/deck/code/package/role-reading.tree',
+  'deck/deck/code/package/grammar-reading.tree',
+  'deck/call/code/make-plan.tree',
+  'deck/call/code/role-check.tree',
+  'deck/call/code/work/build/host-faces.tree',
+  'deck/call/code/work/build/project-resolving.tree',
+  'deck/call/code/work/cache/compile-store.tree',
+  'deck/call/code/work/cache/entry-layout.tree',
+  'deck/call/code/work/small/manifest-mark.tree',
+] as const
+
+async function missingUnitsExports(id: string): Promise<string[]> {
+  const file = join(homedir(), '.base', '@term', 'code', 'stage0', id, 'compile.mjs')
+
+  if (!existsSync(file)) {
+    return []
+  }
+
+  const loaded = (await import(pathToFileURL(file).href)) as Record<string, unknown>
+  return UNITS_EXPORTS.filter(name => typeof loaded[name] !== 'function')
+}
+
+function wipeBootOutputs(dir: string): void {
+  rmSync(join(dir, 'host', 'unit'), { recursive: true, force: true })
+
+  for (const deck of PORT_DECKS) {
+    rmSync(join(dir, 'deck', deck, 'host', 'port'), { recursive: true, force: true })
+  }
+}
 
 // ---- the copy ----
 
@@ -550,6 +596,67 @@ async function run(): Promise<void> {
 
   const pin = JSON.parse(readFileSync(join(tree, 'task', 'stage0.json'), 'utf8')) as { id: string }
   say(`${clock()} stage0 ${pin.id}`)
+
+  // Step 0: when stage0 lacks --units exports (e.g. published 2.10.0), bootstrap the compiler closure whole-program
+  // in a cold scratch copy (all pre-existing host/unit and host/port wiped), bundle stage1 via `stage0 pin`, and hand
+  // that fresh stage1 bundle (carrying --units) to A -> B -> C.
+  const lackingUnits = await missingUnitsExports(pin.id)
+
+  if (lackingUnits.length > 0) {
+    const bootTree = join(out, 'boot-tree')
+    say(`${clock()} 0 stage0 ${pin.id.slice(0, 12)} lacks ${lackingUnits.join(', ')}: cold compiler-only bootstrap in ${bootTree}`)
+
+    try {
+      copyRoot(TERM_ROOT, bootTree)
+    } catch (error) {
+      stop(`0: boot copy failed: ${(error as Error).message}`)
+    }
+
+    copyFileSync(join(tree, 'task', 'stage0.json'), join(bootTree, 'task', 'stage0.json'))
+    wipeBootOutputs(bootTree)
+
+    for (const [at, filter] of BOOT_CLOSURE_FILTERS.entries()) {
+      const tag = filter.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '')
+      const logBoot = join(logs, `0-port-build-${String(at + 1).padStart(2, '0')}-${tag}.log`)
+      const bootArgs = filter === 'deck/make/' ? ['port-build', '--only', filter] : ['port-build', '--jobs', '1', '--only', filter]
+      const ran = launchStep(bootTree, logBoot, bootArgs)
+      const summary = lastLine(logBoot, /^term port-build: /)
+
+      if (ran.signal) {
+        stop(`0 (${filter}) killed by ${ran.signal} (memory?): ${logBoot}`)
+      }
+
+      const refused = stageOneRefusals(logBoot)
+
+      if (ran.status !== 0 || refused.length > 0) {
+        stop(`0 (${filter}): stage0 cannot build compiler closure, ${refused.length} refused (${refused.slice(0, 2).join('; ')}), ${logBoot}`)
+      }
+
+      say(`${clock()} 0 [${at + 1}/${BOOT_CLOSURE_FILTERS.length}] ${filter}: ${summary}`)
+    }
+
+    const logBootPin = join(logs, '0-stage0-pin.log')
+    const bootPin = launchStep(bootTree, logBootPin, ['stage0', 'pin'])
+
+    if (bootPin.signal || bootPin.status !== 0) {
+      stop(`0: cold stage1 bundle failed (${bootPin.signal ? `killed by ${bootPin.signal}` : `exit ${bootPin.status}`}): ${logBootPin}`)
+    }
+
+    const bootStage1Pin = JSON.parse(readFileSync(join(bootTree, 'task', 'stage0.json'), 'utf8')) as { id: string }
+    const stillLacking = await missingUnitsExports(bootStage1Pin.id)
+
+    if (stillLacking.length > 0) {
+      stop(`0: cold stage1 bundle ${bootStage1Pin.id} still lacks ${stillLacking.join(', ')}: ${logBootPin}`)
+    }
+
+    copyFileSync(join(bootTree, 'task', 'stage0.json'), join(tree, 'task', 'stage0.json'))
+
+    if (only.length === 0) {
+      wipeBootOutputs(tree)
+    }
+
+    say(`${clock()} 0 cold stage1 bundle ${bootStage1Pin.id} (from ${pin.id.slice(0, 12)}, 0 warm leaks)`)
+  }
 
   const stages = {
     stage1: { dir: join(out, 'stage1'), target: 'ts' },

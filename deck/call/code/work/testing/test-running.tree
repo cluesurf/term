@@ -54,6 +54,9 @@ load @term/base/file/create
 load @term/base/process/current
   find read, name own-process
 
+load @term/base/machine
+  find read-runtime
+
 load @term/base/cryptography/digest
   find digest-sha256-text
 
@@ -63,7 +66,10 @@ load @term/base/json
   find json-kind
   find get-field, name json-field
   find field-text, name json-field-text
+  find field-boolean, name json-field-boolean
   find as-text, name json-as-text
+  find as-boolean, name json-as-boolean
+  find is-object, name json-is-object
   find object-keys, name json-keys
   find make-object, name json-object
   find make-array, name json-array
@@ -115,6 +121,9 @@ load ./report-running
 load @term/call/boot-plan
   find node-banner
 
+load @term/call/make-plan
+  find shim-export
+
 load ../need/running-install
   find find-install-root
 
@@ -123,8 +132,15 @@ load ../cache/compile-store
   find project-cache
   find make-parse-memo
 
+load ../cache/node-compile-cache
+  find compile-cache-state
+
+load ../build/deck-finding
+  find deck-finder
+
 load ../build/project-resolving
   find make-project-resolver
+  find source, name resolved-source
 
 load ../build/host-faces
   find face-project-resolver
@@ -136,6 +152,7 @@ load ../build/unit-naming
   find unit-slug
 
 load ../build/build-graph
+  find build-graph
   find build-request
   find entry-ask
   find document-of
@@ -170,13 +187,20 @@ load @term/make/compile/rolling
   find roll-deck
 
 load @term/make/compile/loading
+  find source, name module-source
+  find load-how
   find walked-module
 
 load @term/make/compile/cache-store
   find compile-cache
+  find version-for
 
 load @term/make/ir/selection
   find task-choice
+
+load @term/make/compile/separate-units
+  find separate-answer
+  find export-entry
 
 load @term/make/compile/program-entry
   find compile-request
@@ -184,6 +208,9 @@ load @term/make/compile/program-entry
   find caller-hands
   find compile-text
   find emit-typescript
+
+load @term/make/compile/program-emit
+  find emitted-module
 
 load @term/make/compile/runtime-prelude
   find native-prelude
@@ -265,7 +292,7 @@ form test-run
     like text
     need false
   link diagnostics
-    like list, like dynamic
+    like list, like diagnostic
     need false
   link text
     like text
@@ -337,6 +364,16 @@ form case-ask
 
 # ---- what the unit and merged builds take ----
 
+form test-units
+  link root, like text
+  link cache, like dynamic
+  link bundles, like text
+  # the finder as the compiler takes it (a function), and as the unit naming port takes it (the record)
+  link deck-of, like dynamic
+  link finder, like deck-finder
+  # the run's one build graph (decision 094 rule 1): every test file is built through its `build-request`
+  link graph, like build-graph
+
 form source-ask
   link file, like text
   link text, like text
@@ -344,13 +381,23 @@ form source-ask
 # a unit build, the native modules its closure docks as its program, which is all the prelude reads of one
 form units-built
   link ok, like boolean
-  link program, like dynamic
-  link warnings, like dynamic
+  link diagnostics, like list, like diagnostic
+  link program, like list, like statement
+  link warnings, like list, like diagnostic
   link modules, like dynamic
-  link names, like dynamic
+  link names
+    like task
+      take file, like text
+      like text
   link entry, like text
   link closure-key, like text
-  link exports, like dynamic
+  link exports, like list, like shim-export
+
+form test-build-answer
+  case whole
+    link built, like compile-result
+  case units
+    link built, like units-built
 
 # ---- host shape conversions and Term compiler entries (item term-self-host-001-2015) ----
 
@@ -408,6 +455,36 @@ task host-lookup-of
 
   back value
 
+bind call-text-lookup
+  take lookup, like dynamic
+  take path, like text
+  like text
+  case node
+    text <(typeof $lookup($path) === "string" ? $lookup($path) : "")>
+  case browser
+    text <(typeof $lookup($path) === "string" ? $lookup($path) : "")>
+  case rust
+    text <if let Some(f) = ($lookup).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> std::rc::Rc\<dyn std::any::Any\>\>\>() \{ let v = f(($path).clone()); v.downcast_ref::\<String\>().cloned().unwrap_or_default() \} else if let Some(f) = ($lookup).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> String\>\>() \{ f(($path).clone()) \} else \{ String::new() \}>
+  case swift
+    text <(String(describing: ($lookup as? (String) -\> Any)?($path) ?? ""))>
+  case kotlin
+    text <((($lookup as? ((String) -\> Any))?.invoke($path) as? String) ?: "")>
+
+bind call-boolean-lookup
+  take lookup, like dynamic
+  take path, like text
+  like boolean
+  case node
+    text <Boolean($lookup($path))>
+  case browser
+    text <Boolean($lookup($path))>
+  case rust
+    text <if let Some(f) = ($lookup).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> bool\>\>() \{ f(($path).clone()) \} else if let Some(f) = ($lookup).downcast_ref::\<std::rc::Rc\<dyn Fn(String) -\> std::rc::Rc\<dyn std::any::Any\>\>\>() \{ let v = f(($path).clone()); v.downcast_ref::\<bool\>().copied().unwrap_or(false) \} else \{ false \}>
+  case swift
+    text <(Bool(($lookup as? (String) -\> Bool)?($path) ?? false))>
+  case kotlin
+    text <((($lookup as? ((String) -\> Boolean))?.invoke($path)) ?: ((($lookup as? ((String) -\> Any))?.invoke($path)) as? Boolean) ?: false)>
+
 task host-resolver-of
   take value, like dynamic
   like task
@@ -433,9 +510,22 @@ task program-of
 
   back value
 
-task compile-result-of
+task compile-result-of-maybe
   take value, like dynamic
-  like compile-result
+  like maybe, like compile-result
+  mark private
+
+  sift value
+    case compile-result
+      back make(some, value)
+    miss
+      back make none
+
+task module-parse-task-of
+  take value, like dynamic
+  like task
+    take unit, like module-source
+    like parse-result
   mark private
 
   back value
@@ -447,26 +537,124 @@ task parse-task-of
     like parse-result
   mark private
 
-  back value
+  save parse-fn, module-parse-task-of(value)
+  back
+    task
+      take unit, like token-source
+      like parse-result
+      back parse-fn(make(module-source, bind(file, unit/file), bind(text, unit/text)))
 
-task host-how-of
-  take how, like dynamic
+task as-dynamic
+  take value, like unknown
   like dynamic
   mark private
 
-  fork test, is-equal(text-or-empty(json-field(how, <form>)), <some>)
-    hold
-      save asked, json-field(how, <value>)
-      save base, text-or-empty(json-field(asked, <base>))
-      fork test, is-equal(base, <>)
-        hold
-          back json-object()
-      back json-set(json-object(), <base>, json-text-value(base))
-  back void
+  back value
+
+task test-units-of
+  take value, like dynamic
+  like test-units
+  mark private
+
+  back value
+
+task snapshot-ask-of
+  take value, like dynamic
+  like snapshot-ask
+  mark private
+
+  back value
+
+task separate-answer-of
+  take value, like dynamic
+  like maybe, like separate-answer
+  mark private
+
+  sift value
+    case separate-answer
+      back make(some, value)
+    miss
+      back make none
+
+bind host-is-present
+  take value, like dynamic
+  like boolean
+  case node
+    text <($value !== undefined && $value !== null)>
+  case browser
+    text <($value !== undefined && $value !== null)>
+  case rust
+    text <(!($value).is::\<()\>() )>
+  case swift
+    text <(!($value is Void))>
+  case kotlin
+    text <($value !== Unit)>
+
+task as-resolved-source
+  take value, like dynamic
+  like resolved-source
+  mark private
+
+  back value
+
+task shim-exports-from-dynamic
+  take value, like dynamic
+  like list, like shim-export
+  mark private
+
+  back value
+
+task shim-exports-of
+  take exports, like list, like export-entry
+  like list, like shim-export
+  mark private
+
+  save out, like list, like shim-export
+    make list
+  walk exports
+    take one
+    out/push(make(shim-export, bind(name, one/name), bind(exported, one/exported), bind(file, one/file), bind(type, one/type)))
+  back out
+
+bind call-select
+  take select, like dynamic
+  take asked, like case-ask
+  like boolean
+  case node
+    text <Boolean($select($asked))>
+  case browser
+    text <Boolean($select($asked))>
+  case rust
+    text <<if let Some(f) = ($select).downcast_ref::<std::rc::Rc<dyn Fn(CaseAsk) -> bool> >() { f($asked) } else { false }>>
+  case swift
+    text <<(($select as? (CaseAsk) -> Bool)?($asked) ?? false)>>
+  case kotlin
+    text <<(($select as? ((CaseAsk) -> Boolean))?.invoke($asked) ?: false)>>
+
+bind box-select
+  take selector
+    like task
+      take asked, like case-ask
+      like boolean
+  like dynamic
+  case node
+    text <$selector>
+  case browser
+    text <$selector>
+  case rust
+    text <<({ let __select: std::rc::Rc<dyn Fn(CaseAsk) -> bool> = $selector; std::rc::Rc::new(__select) as std::rc::Rc<dyn std::any::Any> })>>
+  case swift
+    text <($selector as Any)>
+  case kotlin
+    text <($selector as Any)>
 
 task resolve-for-hands
   take resolve, like dynamic
-  like dynamic
+  like task
+    take path, like text
+    take from, like text
+    take how, like maybe, like load-how
+    like maybe, like module-source
   mark private
 
   fork test, not(is-truthy(resolve))
@@ -475,28 +663,46 @@ task resolve-for-hands
         task
           take path, like text
           take from, like text
-          take how, like dynamic
-          like dynamic
+          take how, like maybe, like load-how
+          like maybe, like module-source
           back make none
   save call-resolve, host-resolver-of(resolve)
   back
     task
       take path, like text
       take from, like text
-      take how, like dynamic
-      like dynamic
-      save found, call-resolve(path, from, host-how-of(how))
-      fork test, json-is-null(found)
-        hold
-          back make none
-      save found-file, text-or-empty(json-field(found, <file>))
-      save found-text, text-or-empty(json-field(found, <text>))
-      save found-shadowed, text-or-empty(json-field(found, <shadowed>))
-      save out, json-set(json-set(json-object(), <file>, json-text-value(found-file)), <text>, json-text-value(found-text))
-      fork test, is-unequal(found-shadowed, <>)
-        hold
-          save out, json-set(out, <shadowed>, json-text-value(found-shadowed))
-      back make(some, out)
+      take how, like maybe, like load-how
+      like maybe, like module-source
+      fork
+        mark unsafe
+        save host-how, like dynamic
+          void
+        sift how
+          case some
+            link asked
+            save base, text-or-empty(asked/base)
+            fork test, is-equal(base, <>)
+              hold
+                save host-how, json-object()
+              miss
+                save host-how, json-set(json-object(), <base>, json-text-value(base))
+          case none
+            save host-how, void
+        save found, call-resolve(path, from, host-how)
+        fork test, not(host-is-present(found))
+          hold
+            back make none
+        save src, as-resolved-source(found)
+        save found-file, src/file
+        save found-text, src/text
+        save found-shadowed, text-or-empty(src/shadowed)
+        fork test, is-unequal(found-shadowed, <>)
+          hold
+            back make(some, make(module-source, bind(file, found-file), bind(text, found-text), bind(shadowed, found-shadowed)))
+        back make(some, make(module-source, bind(file, found-file), bind(text, found-text)))
+      halt take
+        take problem
+        back make none
 
 # each diagnostic of the file moved back onto its line as written
 task as-written
@@ -536,15 +742,12 @@ task render-each
 
 # the warnings a build left that are holds it could not prove
 task unproven-of
-  take warnings, like dynamic
+  take warnings, like list, like diagnostic
   like list, like diagnostic
   mark private
 
   save out, make list
-  fork test, not(is-truthy(warnings))
-    hold
-      back out
-  walk diagnostics-of(warnings)
+  walk warnings
     take one, like diagnostic
     fork test, is-equal(one/name, <unchecked-hold>)
       hold
@@ -667,8 +870,7 @@ task compile-test-file
       fork test, not(is-truthy(raw-role-of))
         hold
           back <>
-      save lookup, host-lookup-of(raw-role-of)
-      back text-or-empty(lookup(path))
+      back call-text-lookup(raw-role-of, path)
   save leans
     task
       take path, like text
@@ -676,8 +878,7 @@ task compile-test-file
       fork test, not(is-truthy(raw-lean-of))
         hold
           back false
-      save lookup, host-lookup-of(raw-lean-of)
-      back boolean-or-false(lookup(path))
+      back call-boolean-lookup(raw-lean-of, path)
   save decks
     task
       take path, like text
@@ -929,10 +1130,17 @@ task tests-of
 # whether a test is one `term test --case <phrase>` asked for: the phrase in its label or its task's name, in any case
 task case-matches
   take phrase, like text
-  take test, like dynamic
+  take test, like listed-test
   like boolean
 
-  back words-case-matches(phrase, host-text(test/name), host-text(test/label))
+  back words-case-matches(phrase, test/name, test/label)
+
+task case-ask-matches
+  take phrase, like text
+  take test, like case-ask
+  like boolean
+
+  back words-case-matches(phrase, test/name, test/label)
 
 # ---- building ----
 
@@ -940,28 +1148,41 @@ task case-matches
 # reads of a program
 task compile-units
   take source, like source-ask
-  take input, like dynamic
-  take units, like dynamic
-  like dynamic
+  take input, like run-ask
+  take units, like test-units
+  like units-built
+  mark private
 
   save names
     task
       take file, like text
       like text
       back unit-slug(units/root, file, units/finder)
-  save modules
-    task
-      take file, like text
-      like text
-      back <./{names(file)}>
   # through the run's build graph (decision 094 rule 1): the file as the preprocessor rewrote it, with its snapshots,
   # is the caller's text, and the session the run turned for the round is read as it stands (decision 097)
   save answer, document-of(build-request(units/graph, entry-ask(source/file, source/text), units/cache))
   save result, answer/result
-  fork test, not(is-truthy(result/ok))
+  sift separate-answer-of(result)
+    case some
+      link a
+      sift a/refused
+        case some
+          link refused
+          back make(units-built, bind(ok, false), bind(diagnostics, refused), bind(program, make list), bind(warnings, make list), bind(modules, make hash), bind(names, names), bind(entry, source/file), bind(closure-key, <>), bind(exports, make list))
+        case none
+          back make(units-built, bind(ok, true), bind(diagnostics, make list), bind(program, a/natives), bind(warnings, a/warnings), bind(modules, as-dynamic(a/modules)), bind(names, names), bind(entry, source/file), bind(closure-key, a/closure-key), bind(exports, shim-exports-of(a/exports)))
+    case none
+      save nothing, 0
+  sift compile-result-of-maybe(result)
+    case some
+      link c
+      back make(units-built, bind(ok, c/ok), bind(diagnostics, c/diagnostics), bind(program, c/program), bind(warnings, c/warnings), bind(modules, make hash), bind(names, names), bind(entry, source/file), bind(closure-key, <>), bind(exports, make list))
+    case none
+      save nothing, 0
+  fork test, not(json-field-boolean(result, <ok>))
     hold
-      back result
-  back make(units-built, bind(ok, true), bind(program, result/natives), bind(warnings, result/warnings), bind(modules, result/modules), bind(names, names), bind(entry, source/file), bind(closure-key, host-text(result/closure-key)), bind(exports, result/exports))
+      back make(units-built, bind(ok, false), bind(diagnostics, diagnostics-of(json-field(result, <diagnostics>))), bind(program, make list), bind(warnings, make list), bind(modules, make hash), bind(names, names), bind(entry, source/file), bind(closure-key, <>), bind(exports, make list))
+  back make(units-built, bind(ok, true), bind(diagnostics, make list), bind(program, program-of(json-field(result, <natives>))), bind(warnings, diagnostics-of(json-field(result, <warnings>))), bind(modules, json-field(result, <modules>)), bind(names, names), bind(entry, source/file), bind(closure-key, json-field-text(result, <closureKey>)), bind(exports, shim-exports-from-dynamic(json-field(result, <exports>))))
 
 # ---- a program's docks, resolved as the project's own build resolves them (decision 009) ----
 #
@@ -1467,17 +1688,17 @@ task inlined-of
   like list, like inlined-source
   mark private
 
-  save json, parse-json(raw)
-  fork test, not(is-equal(json-kind(json), <array>))
+  save parsed, parse-json(raw)
+  fork test, not(is-equal(json-kind(parsed), <array>))
     hold
       halt <not a list of inlined sources>
   save inlined, make list
-  save size, json-size(json)
+  save size, json-size(parsed)
   save at, 0
   walk test
     hook test, is-below(at, size)
     hook hold
-      save one, json-item(json, at)
+      save one, json-item(parsed, at)
       fork test, not(is-equal(json-kind(one), <object>))
         hold
           halt <not a list of inlined sources>
@@ -1547,13 +1768,13 @@ task bundle-units
   take built, like units-built
   take prelude, like text
   take root, like text
-  take units, like dynamic
+  take units, like test-units
   like text
   mark async
 
   # the closure key names what was built and not what built it, so the compiler's own fingerprint goes in beside it
-  save kept, host-text(units/bundles)
-  save version, host-text(units/cache/version-of(<unit>))
+  save kept, units/bundles
+  save version, version-for(compile-cache-state(units/cache), <unit>)
   # a stored key, so hash-key (decision 080 of note/project/term/self-host/change/001-finish-self-host)
   save docks, dock-key(root)
   save key, hash-key(<{bundle-epoch()}\nesbuild@{bundler-version()}\n{version}\n{docks}\n{built/closure-key}\n{prelude}>)
@@ -1600,7 +1821,25 @@ task modules-hash-of
 
   back value
 
-# `[...map]` as a list of `[file, emit]` pairs for write-unit-bundle
+task as-emitted-module
+  take value, like dynamic
+  like emitted-module
+  mark private
+
+  back value
+
+task test-emit-code
+  take emit, like dynamic
+  like text
+  mark private
+
+  fork test, json-is-object(emit)
+    hold
+      back json-field-text(emit, <code>)
+  save mod, as-emitted-module(emit)
+  back mod/code
+
+# `[...map]` as a list of `[file, { code }]` pairs for write-unit-bundle
 task entries-of
   take map, like dynamic
   like list, like dynamic
@@ -1611,18 +1850,13 @@ task entries-of
     make list
   walk held/keys()
     take file, like text
+    save mod-obj, json-object()
+    json-set(mod-obj, <code>, json-text-value(test-emit-code(held/get(file))))
     save pair, json-array()
     json-push(pair, json-text-value(file))
-    json-push(pair, held/get(file))
+    json-push(pair, mod-obj)
     out/push(pair)
   back out
-
-task units-built-of
-  take value, like dynamic
-  like units-built
-  mark private
-
-  back value
 
 # ---- running ----
 
@@ -1635,7 +1869,7 @@ task project-root-of
 
   fork test, is-truthy(units)
     hold
-      back host-text(units/root)
+      back test-units-of(units)/root
   save check-exists
     task
       take path, like text
@@ -1651,7 +1885,7 @@ task project-root-of
 # a run that failed before any test ran
 task failed-run
   take failure, like text
-  take diagnostics, like dynamic
+  take diagnostics, like list, like diagnostic
   take source, like text
   like test-run
 
@@ -1664,13 +1898,23 @@ task failed-run
 task build-test-file
   take entry, like source-ask
   take input, like run-ask
-  like dynamic
+  like test-build-answer
   mark private
 
   fork test, is-truthy(input/units)
     hold
-      back compile-units(entry, input, input/units)
-  back compile-test-file(entry, input)
+      back make(units, bind(built, compile-units(entry, input, test-units-of(input/units))))
+  back make(whole, bind(built, compile-test-file(entry, input)))
+
+# the node executable that runs a built test bundle: process.execPath under node, `node` under native targets
+task node-executable
+  like text
+  mark private
+
+  fork test, starts-with(read-runtime(), <node >)
+    hold
+      back own-process()/executable
+  back <node>
 
 # One test file compiled, imported and run. `input` holds the original's record: file, source, resolve, env,
 # readRuntime, and when given roleOf, leanOf, units (build through units, with what one build learns kept for the
@@ -1698,7 +1942,7 @@ task run-test-file
       hold
         names/push(name)
       miss
-        fork test, is-truthy(input/select(make(case-ask, bind(name, name), bind(label, label-of(made/labels, name)))))
+        fork test, call-select(input/select, make(case-ask, bind(name, name), bind(label, label-of(made/labels, name))))
           hold
             names/push(name)
           miss
@@ -1707,16 +1951,42 @@ task run-test-file
                 names/push(name)
                 save chosen-of/{name}, input/chosen
   save entry, make(source-ask, bind(file, file), bind(text, rewritten))
-  save result, build-test-file(entry, input)
+  save answer, build-test-file(entry, input)
+  save built-ok, false
+  save built-diagnostics, like list, like diagnostic
+    make list
+  save built-warnings, like list, like diagnostic
+    make list
+  save built-program, like list, like statement
+    make list
+  save built-units, like maybe, like units-built
+    make none
+  save built-whole, like maybe, like compile-result
+    make none
+  sift answer
+    case units
+      link built
+      save built-ok, built/ok
+      save built-diagnostics, built/diagnostics
+      save built-warnings, built/warnings
+      save built-program, built/program
+      save built-units, make(some, built)
+    case whole
+      link built
+      save built-ok, built/ok
+      save built-diagnostics, built/diagnostics
+      save built-warnings, built/warnings
+      save built-program, built/program
+      save built-whole, make(some, built)
   # named for itself, never `readable`: a local named like a task the file imports shadows the call (traps.md)
   save as-read, readable(source, options/snapshots)
-  fork test, not(is-truthy(result/ok))
+  fork test, not(built-ok)
     hold
-      save diagnostics, as-written(diagnostics-of(result/diagnostics), file, as-read/place)
+      save diagnostics, as-written(built-diagnostics, file, as-read/place)
       back failed-run(<{render-each(diagnostics, source)}\ndid not compile>, diagnostics, source)
   # a proof obligation the compiler could not discharge is only a warning, but for `term test` an unproven `hold` is a
   # failure: a stated proposition with no accepted proof must not pass
-  save unproven, unproven-of(result/warnings)
+  save unproven, unproven-of(built-warnings)
   fork test, is-above(unproven/length, 0)
     hold
       save diagnostics, as-written(unproven, file, as-read/place)
@@ -1727,23 +1997,29 @@ task run-test-file
   fork test, is-equal(names/length, 0)
     hold
       back make(test-run, bind(ok, true), bind(results, make list))
-  save prelude, test-native-prelude(program-of(result/program), input/env, runtime-reader-for(input/read-runtime))
+  save prelude, test-native-prelude(built-program, input/env, runtime-reader-for(input/read-runtime))
   # the module is built and imported inside the project (decision 009): the units' project, else the nearest folder
   # above the file holding a `link/` or a `deck.tree`, else the file's own folder
   save root, project-root-of(input/units, file)
   save out, <>
-  fork test, is-truthy(input/units)
-    hold
-      save out, bundle-units(units-built-of(result), prelude, root, input/units)
-    miss
-      # the merged program goes through the same bundle step as the units, from an entry written in its own folder
-      save dir, run-folder(root, <merged>)
-      save merged-entry, join-path(dir, <module.ts>)
-      write-text(merged-entry, <{prelude}\n{emit-typescript(compile-result-of(result))}>)
-      save out, join-path(dir, <module.mjs>)
-      save bundled, bundle-docks(root, merged-entry, dir, project-banner(root), <node>)
-      write-text(out, bundled/text)
-      link-install-modules(dir)
+  sift built-units
+    case some
+      link units-built-rec
+      save out, bundle-units(units-built-rec, prelude, root, test-units-of(input/units))
+    case none
+      sift built-whole
+        case some
+          link whole-built-rec
+          # the merged program goes through the same bundle step as the units, from an entry written in its own folder
+          save dir, run-folder(root, <merged>)
+          save merged-entry, join-path(dir, <module.ts>)
+          write-text(merged-entry, <{prelude}\n{emit-typescript(whole-built-rec)}>)
+          save out, join-path(dir, <module.mjs>)
+          save bundled, bundle-docks(root, merged-entry, dir, project-banner(root), <node>)
+          write-text(out, bundled/text)
+          link-install-modules(dir)
+        case none
+          save nothing, 0
   # THE CHILD: the test file's own bundle and the report's, joined by a start file, under its own node. What it reported
   # stands however it ended
   save report-bundle, reporter-bundle(root, input/units)
@@ -1754,8 +2030,8 @@ task run-test-file
     save chosen, text-at(chosen-of, name)
     asked/push(make(child-test, bind(name, name), bind(exported, to-camel(name)), bind(line, at-line), bind(cases, cases-of(made/cases, name)), bind(cases-exported, to-camel(<{name}-cases>)), bind(case-exported, to-camel(<{name}-case>)), bind(label, label-of(made/labels, name)), bind(chosen, chosen)))
   save command, make list
-  # the program a node child runs under: this one's
-  command/push(own-process()/executable)
+  # the program a node child runs under: node (process.execPath under node, `node` natively)
+  command/push(node-executable())
   command/push(write-start(root, out, report-bundle, asked))
   # built: the run pool's next file may build, and this one waits for a run slot (item 0158)
   wait-gate(input/gate)
@@ -1876,7 +2152,7 @@ task reporter-bundle
     save sources, <{sources}{source-hash(join-path(install, source))}>
   save kept, join-path(join-path(project-cache-dir(root), <test>), <reporter>)
   save cache, project-cache(root)
-  save version, host-text(cache/version-of(<unit>))
+  save version, version-for(compile-cache-state(cache), <unit>)
   save key, hash-key(<{bundle-epoch()}\nesbuild@{bundler-version()}\n{version}\n{sources}>)
   save at, join-path(kept, <{key}.mjs>)
   fork test, exists(at)
@@ -1986,4 +2262,4 @@ task run-options
   fork test, not(is-truthy(snapshots))
     hold
       back make(rewrite-options, bind(plain-wants, false), bind(snapshots, no-snapshots()))
-  back make(rewrite-options, bind(plain-wants, false), bind(snapshots, snapshots))
+  back make(rewrite-options, bind(plain-wants, false), bind(snapshots, snapshot-ask-of(snapshots)))

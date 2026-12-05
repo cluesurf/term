@@ -30,7 +30,7 @@
 //   pnpm term:startup --bin host/native/term --make --commit --note "<conditions>"
 
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { loadavg, tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { CALLER_CWD, TERM_ROOT, parentRoot } from './root'
@@ -52,6 +52,7 @@ const RUNS = 20
 const WARM = 2
 // what the stand-in `node` exits with: a row that answers it forwarded
 const FORWARD_CODE = 97
+const EMPTY = mkdtempSync(join(tmpdir(), 'term-startup-empty-'))
 
 type Case = {
   name: string
@@ -89,6 +90,16 @@ const CASES: Case[] = [
   // make and work, native since items term-self-host-001-1414 and 1415: fast non-mutating refusals
   { name: 'make demo.tree', args: ['make', 'demo.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   { name: 'work --help', args: ['work', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
+  // final 9 native verbs, items term-self-host-001-1413 and 1416: fast non-mutating refusals in empty/root dirs
+  { name: 'load --offline', args: ['load', '--offline'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'save', args: ['save'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'toss', args: ['toss'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'seek', args: ['seek'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'host', args: ['host'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'test missing', args: ['test', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'boot missing', args: ['boot', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'hold missing', args: ['hold', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'knit', args: ['knit'], cwd: TERM, runs: RUNS, budget: [10, 15] },
 ]
 
 if (withMake) {
@@ -249,4 +260,8 @@ function main(): void {
   }
 }
 
-main()
+try {
+  main()
+} finally {
+  rmSync(EMPTY, { recursive: true, force: true })
+}
