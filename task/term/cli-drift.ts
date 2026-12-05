@@ -26,16 +26,21 @@
 
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { binaryArches } from './native-build'
 import { dropLine, dropsOf, readConsole, type Console } from './take-reach'
-import { TERM_ROOT } from './root'
+import { CALLER_CWD, TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is
 const TERM = TERM_ROOT
 const CLI = join(TERM, 'host/line.js')
+const NATIVE = join(TERM, 'host/native/term')
 const TREE = join(TERM, 'deck/call/code/line/base.tree')
 
-const verbose = process.argv.includes('--verbose')
+const argv = process.argv.slice(2)
+const verbose = argv.includes('--verbose')
+const binAt = argv.indexOf('--bin')
+const binArg = binAt >= 0 ? resolve(CALLER_CWD, argv[binAt + 1]!) : undefined
 
 // the four yargs adds to every command. They are the framework's, not the CLI's surface, so neither side owes them.
 const UNIVERSAL = new Set(['help', 'hint', 'back', 'version'])
@@ -59,10 +64,11 @@ const OPAQUE: Record<string, string> = {
 
 type Flag = { name: string; short?: string; type?: string }
 type Command = { name: string; flags: Map<string, Flag> }
+type Target = { label: string; file: string; lead: string[] }
 
-function ask(args: string[]): string {
+function ask(target: Target, args: string[]): string {
   try {
-    return execFileSync('node', [CLI, ...args], {
+    return execFileSync(target.file, [...target.lead, ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -75,10 +81,10 @@ function ask(args: string[]): string {
 }
 
 // every verb `term --help` lists, and every subcommand each of those lists in turn
-function shippedCommands(): string[] {
+function shippedCommands(target: Target): string[] {
   const top = [
     ...new Set(
-      [...ask(['--help']).matchAll(/^ {2,}(?:term|seed) ([a-z][a-z-]*)/gm)].map(
+      [...ask(target, ['--help']).matchAll(/^ {2,}(?:term|seed) ([a-z][a-z-]*)/gm)].map(
         m => m[1] as string,
       ),
     ),
@@ -94,7 +100,7 @@ function shippedCommands(): string[] {
     }
 
     // `Commands:` lists a verb's subcommands as `  term base init  ...`
-    const help = ask([verb, '--help'])
+    const help = ask(target, [verb, '--help'])
     const block = /\nCommands:\n([\s\S]*?)(?:\n\s*\n|$)/.exec(help)?.[1] ?? ''
 
     for (const found of block.matchAll(
@@ -113,8 +119,8 @@ function shippedCommands(): string[] {
 // prints it under `Positionals:`, while a `hook` writes it as an ordinary `take` and the dispatcher fills it from
 // position. Reading only the options block reported every positional as "in the tree and not in the CLI", which is
 // 17 of the first 19 differences this gate found and none of them real.
-function shippedFlags(command: string[]): Map<string, Flag> {
-  const text = ask([...command, '--help'])
+function shippedFlags(target: Target, command: string[]): Map<string, Flag> {
+  const text = ask(target, [...command, '--help'])
   const flags = new Map<string, Flag>()
 
   // `Positionals:` up to the blank line before `Options:`
@@ -193,13 +199,11 @@ function treeCommands(read: Console): Command[] {
   }))
 }
 
-function main(): void {
-  const shipped = shippedCommands()
-  const read = treeConsole()
-  const tree = read === undefined ? undefined : read === 'broken' ? [] : treeCommands(read)
+function checkTarget(target: Target, tree: Command[] | undefined, read: Console | undefined | 'broken'): { missing: number; drifted: number } {
+  const shipped = shippedCommands(target)
 
   console.log(
-    `term cli-drift: ${shipped.length} commands ship, ${tree === undefined ? 'the Term command tree does not exist yet' : `${tree.length} in the Term tree`}`,
+    `term cli-drift (${target.label}): ${shipped.length} commands ship, ${tree === undefined ? 'the Term command tree does not exist yet' : `${tree.length} in the Term tree`}`,
   )
 
   if (tree === undefined) {
@@ -213,7 +217,7 @@ function main(): void {
       `term cli-drift: ${shipped.length} commands to write, 0 drifted`,
     )
 
-    return
+    return { missing: shipped.length, drifted: 0 }
   }
 
   const byName = new Map(tree.map(c => [c.name, c]))
@@ -232,7 +236,7 @@ function main(): void {
       continue
     }
 
-    const want = shippedFlags(command.split(' '))
+    const want = shippedFlags(target, command.split(' '))
     const gaps: string[] = []
 
     for (const [name, flag] of want) {
@@ -274,6 +278,40 @@ function main(): void {
     console.log(`  in the tree and not in the CLI: ${extra.join(', ')}`)
   }
 
+  return { missing: missing.length, drifted: drifted + extra.length }
+}
+
+function main(): void {
+  const read = treeConsole()
+  const tree = read === undefined ? undefined : read === 'broken' ? [] : treeCommands(read)
+
+  const targets: Target[] = []
+  if (binArg !== undefined) {
+    if (!existsSync(binArg)) {
+      console.error(`term cli-drift: binary not found: ${binArg}`)
+      process.exit(2)
+    }
+    targets.push({ label: binArg, file: binArg, lead: [] })
+  } else {
+    targets.push({ label: 'node host/line.js', file: process.execPath, lead: [CLI] })
+    const arches = existsSync(NATIVE) ? binaryArches(NATIVE) : undefined
+    if (existsSync(NATIVE) && (arches === undefined || arches.includes(process.arch))) {
+      targets.push({ label: 'native host/native/term', file: NATIVE, lead: [] })
+    }
+  }
+
+  let totalMissing = 0
+  let totalDrifted = 0
+  for (const target of targets) {
+    const result = checkTarget(target, tree, read)
+    totalMissing += result.missing
+    totalDrifted += result.drifted
+  }
+
+  if (tree === undefined) {
+    return
+  }
+
   for (const [command, why] of Object.entries(OPAQUE)) {
     console.log(`  not comparable  ${command}: ${why}`)
   }
@@ -287,10 +325,10 @@ function main(): void {
 
   console.log('')
   console.log(
-    `term cli-drift: ${missing.length} commands to write, ${drifted + extra.length} drifted, ${drops.length} dropped, ${Object.keys(OPAQUE).length} not comparable`,
+    `term cli-drift: ${totalMissing} commands to write, ${totalDrifted} drifted, ${drops.length} dropped, ${Object.keys(OPAQUE).length} not comparable (${targets.length} target(s))`,
   )
 
-  if (drifted + extra.length + drops.length > 0 || read === 'broken') {
+  if (totalDrifted + drops.length > 0 || read === 'broken') {
     process.exitCode = 1
   }
 }
