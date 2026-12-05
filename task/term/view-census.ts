@@ -23,9 +23,8 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-// by path: `@term/deck` has no alias in the Term root's tsconfig, and the reader is the one shared flattening of a parse
-import { readTree } from '../../deck/deck/code/package/read'
-import type { Form } from '../../deck/deck/code/package/read'
+import { readTree } from '@term/deck/code/package/tree-reading'
+import type { TreeForm as Form } from '@term/deck/code/package/tree-reading'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
@@ -173,7 +172,7 @@ function takeCensus(files: string[]): Census {
     classes: new Map(),
   }
   const parsed = files.map(file => {
-    const result = readTree({ file, text: readFileSync(file, 'utf8') })
+    const result = readTree(file, readFileSync(file, 'utf8'))
 
     if (!result.ok) {
       throw new Error(`${relative(ROOT, file)} does not parse: ${result.diagnostics.map(d => d.message).join(', ')}`)

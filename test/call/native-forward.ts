@@ -669,11 +669,11 @@ if (!existsSync(real)) {
   const mask = (text: string): string =>
     text
       .replace(/\d\d:\d\d:\d\d\.\d\d\d/g, 'HH:MM:SS.mmm')
-      .replace(/\b\d+(\.\d+)?(ms|s)\b/g, 'ELAPSED')
+      // under --color always the unit is coloured apart from its number: `3\e[90mms\e[0m` or `1.18\e[90ms\e[0m` (must run before plain elapsed mask so `\e[90ms` is not misread as `90ms`)
+      .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2$3')
+      .replace(/(?<!\x1b\[)\b\d+(\.\d+)?(ms|s)\b/g, 'ELAPSED')
       // --log json and hunt --json give elapsed time as a number field, as the line view's `4ms`
       .replace(/"ms":\s*\d+(\.\d+)?/g, '"ms":ELAPSED')
-      // under --color always the unit is coloured apart from its number: `3\e[90mms\e[0m`
-      .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2$3')
       // items >= 1000ms show a leading clock before elapsed (`clock-from 1000` in standard.tree); node and native cross 1s at different speeds
       .replace(/(?:\x1b\[[0-9;]*m)*HH:MM:SS\.mmm(?:\x1b\[[0-9;]*m)*\s+(?:\x1b\[[0-9;]*m)*·(?:\x1b\[[0-9;]*m)*\s+(?=(?:\x1b\[[0-9;]*m)*ELAPSED)/g, '')
       // knit default run names carry an ISO timestamp

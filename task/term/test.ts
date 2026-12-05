@@ -34,7 +34,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { cpus, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { holdDevice } from '../../test/compile/shared/device-hold'
+import { holdDevice } from './gate/device-hold'
 import { makeCache } from './gate/cache'
 import { compileLegs } from './gate/compile-packages'
 import { termTestResult } from './gate/term-test-counts'
@@ -51,7 +51,7 @@ const TERM = TERM_ROOT
 if (process.env.TERM_LINE) process.env.TERM_LINE = resolve(process.env.TERM_LINE)
 const LINE = process.env.TERM_LINE ?? join(TERM, 'host/line.js')
 
-if (!existsSync(join(TERM, 'deck/make/code/compile/compile.ts'))) {
+if (!existsSync(join(TERM, 'deck/make/deck.tree'))) {
   console.log(`run this from the repository root: ${TERM} is not the Term package`)
   process.exit(1)
 }
@@ -61,7 +61,7 @@ type Suite = {
   // the script, relative to the package root; or a custom runner, handed the environment its processes must carry
   // (the input tracker's, see task/term/gate/cache.ts)
   file?: string
-  run?: (env: Record<string, string>) => Result | Promise<Result>
+  run?: (env: Record<string, string>, timeout?: number) => Result | Promise<Result>
   // false for a suite whose answer depends on something outside the files it reads (a live database, a remote box,
   // vitest's own worker pool that loads tests where the tracker cannot see): it runs every time
   cache?: boolean
@@ -441,19 +441,50 @@ function packageTests(pack: string, dir = join(TERM, 'deck', pack), timeout = 90
 }
 
 // a single `.tree` suite run through the built CLI from the Term root
-function treeSuite(file: string, timeout = 900): (env: Record<string, string>) => Promise<Result> {
-  return async (env = {}) => {
-    const run = await child('node', [LINE, 'test', file, '--env', 'node', '--color', 'never', '--no-motion', '--limit', String(timeout)], TERM, timeout, env)
+function treeSuite(file: string, fixedTimeout?: number): (env: Record<string, string>, suiteTimeout?: number) => Promise<Result> {
+  return async (env = {}, suiteTimeout?: number) => {
+    const limit = fixedTimeout ?? suiteTimeout ?? 900
+    const run = await child('node', [LINE, 'test', file, '--env', 'node', '--color', 'never', '--no-motion', '--limit', String(limit)], TERM, limit, env)
     return termTestResult(run.status, `${run.stdout}\n${run.stderr}`)
   }
 }
 
-// every script under a test directory, each its own suite
+// every suite under a test directory, each its own suite. Skips match by stem so a skipped `.ts` also skips its
+// `.tree` twin. When a `.tree` suite exists for a stem, it runs through `treeSuite`; a `.ts`-only suite (such as an
+// unported device suite) still runs through `tsx`.
 function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
-  return readdirSync(join(TERM, 'test', dir))
-    .filter(name => name.endsWith('.ts') && !skip.includes(name))
-    .sort()
-    .map(name => ({ name: `${prefix}/${name.replace(/\.ts$/, '')}`, file: `test/${dir}/${name}` }))
+  const skipped = new Set(skip.map(name => name.replace(/\.(ts|tree)$/, '')))
+  const byStem = new Map<string, { ts?: string; tree?: string }>()
+
+  for (const name of readdirSync(join(TERM, 'test', dir))) {
+    if (!name.endsWith('.ts') && !name.endsWith('.tree')) {
+      continue
+    }
+
+    const stem = name.replace(/\.(ts|tree)$/, '')
+
+    if (skipped.has(stem)) {
+      continue
+    }
+
+    const pair = byStem.get(stem) ?? {}
+
+    if (name.endsWith('.tree')) {
+      pair.tree = name
+    } else {
+      pair.ts = name
+    }
+
+    byStem.set(stem, pair)
+  }
+
+  return [...byStem.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([stem, pair]) =>
+      pair.tree
+        ? { name: `${prefix}/${stem}`, run: treeSuite(`test/${dir}/${pair.tree}`) }
+        : { name: `${prefix}/${stem}`, file: `test/${dir}/${pair.ts}` },
+    )
 }
 
 // the self-contained gate (decision 004 of note/project/term): no absolute path, no climb out of the root, parent names
@@ -498,7 +529,7 @@ async function assetDeclarations(env: Record<string, string> = {}): Promise<Resu
   }
 }
 
-const SUITES: Suite[] = [
+const RAW_SUITES: Suite[] = [
   // the generated asset declarations JSON matches the compiled declarations.tree
   { name: 'asset-declarations', run: assetDeclarations, cache: false, slow: 60, timeout: 1800 },
   { name: 'self-contained', run: selfContained, cache: false, slow: 10, timeout: 600 },
@@ -543,13 +574,13 @@ const SUITES: Suite[] = [
   // the facts the emitters read (ir/facts/), each held both ways: proven where it holds, refused at a counterexample
   ...each('ir/facts', 'ir/facts'),
   // the checker: every suite under test/check, each on its own
-  ...each('check', 'check').map(suite => (suite.name === 'check/cad-nvar' ? { ...suite, slow: 240 } : suite)),
+  ...each('check', 'check', ['caught-form-split-forms.tree', 'parallel-walk-kinds.tree', 'zz-0900-probe.tree']).map(suite => (suite.name === 'check/cad-nvar' ? { ...suite, slow: 240 } : suite)),
   // the compile driver and the backends
   // feed-mill-bench builds the same program through rustc, swiftc and kotlinc, so it costs more than a suite that
   // only runs TypeScript. MEASURED at 15.6s on 2026-08-31, not guessed: the first version of this line said 120
   // on the assumption that three toolchains must mean minutes, and an inflated hint misorders the schedule just
   // as surely as a missing one.
-  ...each('compile', 'compile', ['roundtrip.ts', 'host-native.ts', 'remote-cache.ts', 'server-roundtrip.ts', 'watch.ts', 'guard-native.ts', 'unknown-native.ts', 'shared-native.ts', 'render-native.ts', 'toolkit-view.ts', 'blog-native.ts', 'toolkit-words.ts', 'toolkit-font.ts', 'toolkit-grow.ts', 'toolkit-compose.ts', 'text-golden.ts', 'toolkit-accessibility.ts', 'toolkit-navigation.ts', 'toolkit-swiftui.ts', 'toolkit-keys.ts', 'toolkit-leak.ts', 'route-table.ts', 'hive-native.ts', 'key-native.ts', 'tag-native.ts', 'inspect-native.ts', 'loop-name-native.ts', 'mask-native.ts', 'unknown-narrow.ts', 'lowered-members.ts', 'spawn-native.ts', 'caught-prop-native.ts','build-memory.ts', 'twin-diff.ts', 'compose-view.ts', 'compose-make.ts', 'compose-work.ts', 'device-features.ts', 'permission-prompt.ts', 'device-watch.ts', 'notification-prompt.ts', 'photos-prompt.ts', 'device-audio.ts', 'device-transfer.ts', 'beat-term.ts', 'beat-term-build.ts', 'uikit-make.ts', 'manifest-boot.ts', 'slot-report.ts', 'shake-differential.ts']).map(
+  ...each('compile', 'compile', ['roundtrip.ts', 'host-native.ts', 'remote-cache.ts', 'server-roundtrip.ts', 'watch.ts', 'guard-native.ts', 'unknown-native.ts', 'shared-native.ts', 'render-native.ts', 'toolkit-view.ts', 'blog-native.ts', 'toolkit-words.ts', 'toolkit-font.ts', 'toolkit-grow.ts', 'toolkit-compose.ts', 'text-golden.ts', 'toolkit-accessibility.ts', 'toolkit-navigation.ts', 'toolkit-swiftui.ts', 'toolkit-keys.ts', 'toolkit-leak.ts', 'route-table.ts', 'hive-native.ts', 'key-native.ts', 'tag-native.ts', 'inspect-native.ts', 'loop-name-native.ts', 'mask-native.ts', 'unknown-narrow.ts', 'lowered-members.ts', 'spawn-native.ts', 'caught-prop-native.ts','build-memory.ts', 'twin-diff.ts', 'compose-view.ts', 'compose-make.ts', 'compose-work.ts', 'device-features.ts', 'permission-prompt.ts', 'device-watch.ts', 'notification-prompt.ts', 'photos-prompt.ts', 'device-audio.ts', 'device-transfer.ts', 'beat-term.ts', 'beat-term-build.ts', 'uikit-make.ts', 'manifest-boot.ts', 'slot-report.ts', 'shake-differential.ts', 'host-code-term.tree', 'parallel-walk-native.tree']).map(
     suite =>
       suite.name === 'compile/feed-mill-bench'
         ? { ...suite, slow: 20 }
@@ -566,7 +597,7 @@ const SUITES: Suite[] = [
   // 481s under a full concurrent run, and killed at 600s on the next with nothing failed (2026-10-06)
   { name: 'compile/build-memory', file: 'test/compile/build-memory.ts', timeout: 1500, slow: 500, env: { NODE_OPTIONS: '--expose-gc --max-old-space-size=8192' } },
   // the `view` role: the sandboxed document dialect
-  ...each('view', 'view', ['terminal-host.ts', 'terminal-input.ts', 'terminal-keys.ts', 'terminal-words.ts', 'terminal-routes.ts', 'terminal-pty.ts']),
+  ...each('view', 'view', ['terminal-host.ts', 'terminal-input.ts', 'terminal-keys.ts', 'terminal-words.ts', 'terminal-routes.ts', 'terminal-pty.ts', 'catalog.tree']),
   // a program that owns a real terminal, in a pseudo-terminal, on the two backends with terminal natives
   ...(['typescript', 'rust'] as const).map(backend => ({
     name: `view/terminal-pty ${backend}`,
@@ -643,7 +674,7 @@ const SUITES: Suite[] = [
   { name: 'call/emit-build kotlin', file: 'test/call/emit-build.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 60, env: { EMIT_BUILD_ONLY: 'kotlin' } },
   // a forwarded verb of the native term against its node twin (item 0161): a probe console built for Rust, and the real
   // host/native/term when `pnpm make:native` built it (its --version and --help equal node's, decision term/compiler 018)
-  { name: 'call/native-forward', file: 'test/call/native-forward.ts', needs: ['cargo'], timeout: 1500, slow: 120 },
+  { name: 'call/native-forward', run: treeSuite('test/call/native-forward.tree', 600), needs: ['cargo'], timeout: 1500, slow: 120 },
   // task/port-build.tree's skip on a clone of the tree: an edited stdlib file, port and compiler file each make the skip
   // run write what a --full run writes, and --check still catches a stale or missing port (term-cli-in-term-0002). Five
   // full builds of 614 modules: 2988 s alone at load 6 to 9 once the printer keeper stopped compiling twice
@@ -1065,6 +1096,28 @@ const SUITES: Suite[] = [
   { name: 'compile/caught-prop-native kotlin', file: 'test/compile/caught-prop-native.ts', needs: ['kotlinc', 'java'], timeout: 900, slow: 20, env: { CAUGHT_ONLY: 'kotlin' } },
 ]
 
+// When a retired `.ts` test file is absent while its `.tree` twin is present (post-Batch-4), run the `.tree` twin
+// through `treeSuite` with `file` cleared so the result cache tracks the `.tree` reads instead of a removed `.ts`.
+const SUITES: Suite[] = RAW_SUITES.map(suite => {
+  if (suite.run || !suite.file || !suite.file.endsWith('.ts')) {
+    return suite
+  }
+
+  if (existsSync(resolve(TERM, suite.file))) {
+    return suite
+  }
+
+  const tree = suite.file.replace(/\.ts$/, '.tree')
+
+  if (!existsSync(resolve(TERM, tree))) {
+    return suite
+  }
+
+  const { file: _retired, ...rest } = suite
+
+  return { ...rest, run: treeSuite(tree) }
+})
+
 const args = process.argv.slice(2)
 const only = args.includes('--only') ? args[args.indexOf('--only') + 1] ?? '' : ''
 const list = args.includes('--list')
@@ -1142,8 +1195,8 @@ async function runOne(suite: Suite): Promise<void> {
 
   const track = cacheable(suite) ? cache.trackDir(suite.name) : undefined
   // a suite with `holds` runs under the machine-wide hold the worker took: its child inherits it through TERM_HELD, so
-  // a harness that takes the same hold itself answers at once (test/compile/shared/device-hold.ts)
-  const heldHere = suite.holds
+  // a harness that takes the same hold itself answers at once (task/term/gate/device-hold.ts)
+  const heldHere: Record<string, string> = suite.holds
     ? { TERM_HELD: [...(process.env.TERM_HELD ?? '').split(',').filter(name => name !== ''), suite.holds].join(',') }
     : {}
   // the suite's own temporary folder: everything it makes through os.tmpdir() lands there, and is removed below
@@ -1162,7 +1215,7 @@ async function runOne(suite: Suite): Promise<void> {
   }
 
   const started = Date.now()
-  const ran = suite.run ? await suite.run(env) : await script(suite.file!, suite.timeout, env)
+  const ran = suite.run ? await suite.run(env, suite.timeout) : await script(suite.file!, suite.timeout, env)
   // what the suite left in its temporary folder: removed below either way, named at the end of the run, and a failure
   // under --temp-strict. A test removes what it makes (test/temp.ts `tempDir`)
   const left = leftIn(scratch)
