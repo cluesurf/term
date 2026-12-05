@@ -18,6 +18,7 @@
 
 load @term/base/list
   find list
+  find get
   find join
   find contains
 
@@ -31,6 +32,9 @@ load @term/base/text
   find substring
   find char-count
   find index-of
+
+load @term/base/text/number
+  find parse-integer
 
 load @term/make/term/hash
   find hash-key
@@ -80,25 +84,26 @@ load @term/base/process/current
 
 # JSON.parse and JSON.stringify, and every read and write of a value the snapshot's JSON or the compiler hands back
 load @term/base/json
-  find parse, name graph-parse
   find stringify, name graph-stringify
-  find get-field, name graph-field
   find set-field, name graph-set
   find make-object, name graph-object
   find make-array, name graph-array
   find push-item, name graph-push
-  find array-size, name graph-size
-  find array-item, name graph-item
-  find object-keys, name graph-keys
-  find json-kind, name graph-kind
-  find is-null, name graph-null
-  find as-text, name graph-text
-  find as-number, name graph-number
-  find as-boolean, name graph-boolean
-  find field-text, name graph-field-text
-  find field-boolean, name graph-field-boolean
   find from-text, name graph-from-text
   find from-number, name graph-from-number
+  find from-boolean, name graph-from-boolean
+
+load @term/make/parser/token
+  find token-source
+
+load @term/make/compile/loading
+  find walked-module
+
+load @term/make/check/holding
+  find owed
+  find owed-kinds
+  find owed-count
+  find owed-count-at
 
 load ./project-resolving
   find source
@@ -164,6 +169,9 @@ load ../output/printer-input
 
 load ../workers/worker-codec
   find decode-diagnostic
+  find encode-diagnostic
+  find encode-owed
+  find encode-owed-dynamic
 
 load ../small/home-folder
   find project-home
@@ -175,6 +183,9 @@ load @term/call/code/launch-only
 load ./separate-compiling
   find flush-held-entries
   find compile-separate-entry
+  find separate-entry-options
+  find separate-answer-of
+  find box-module-url
 
 # the store as a document request sees it: no mill or scan write of a file the overlay holds (decision 098 rule 6)
 load ../cache/node-compile-cache
@@ -345,12 +356,21 @@ task has-unresolved-load
   like boolean
   mark private
 
-  walk graph-items(graph-field(walked, <diagnostics>))
-    take one
-    fork test, is-equal(graph-field-text(one, <name>), <unresolved-load>)
-      hold
-        back true
-  back false
+  sift walked
+    case walked-module
+      walk walked/diagnostics
+        take one
+        fork test, is-equal(one/name, <unresolved-load>)
+          hold
+            back true
+      back false
+    miss
+      walk graph-items(graph-field(walked, <diagnostics>))
+        take one
+        fork test, is-equal(graph-field-text(one, <name>), <unresolved-load>)
+          hold
+            back true
+      back false
 
 # THE ENTRY. Every caller's build goes through here
 task build-request
@@ -569,8 +589,27 @@ task request-document
                 take diagnostic
                 problems/push(framed(unit, file, diagnostic))
           back make(document-answer, bind(ok, one/ok), bind(problems, problems), bind(faults, faults), bind(result, one/result))
-      save options, make(entry-options, bind(resolve, resolve), bind(cache, cache), bind(modules, modules), bind(role-of, role-of-file), bind(lean-of, lean-of-file), bind(deck-of, deck-of), bind(parsed, session/parsed), bind(units, session/units), bind(walked, session/walked), bind(explain, void), bind(env, emit-env), bind(keep-program, keeps-program), bind(is-clean, is-clean))
-      save result, compile-separate-entry(make(compile-source, bind(file, file), bind(text, unit-text)), options)
+      save options, make(separate-entry-options, bind(resolve, resolve), bind(cache, cache), bind(modules, box-module-url(modules)), bind(role-of, role-of-file), bind(lean-of, lean-of-file), bind(deck-of, deck-of), bind(parsed, session/parsed), bind(units, session/units), bind(walked, session/walked), bind(explain, void), bind(env, emit-env), bind(keep-program, keeps-program), bind(answer-as-import, false), bind(answer-under-proof, false), bind(is-clean, is-clean))
+      save result, compile-separate-entry(make(token-source, bind(file, file), bind(text, unit-text)), options)
+      sift separate-answer-of(result)
+        case some
+          link ans
+          sift ans/refused
+            case some
+              link refused-diags
+              walk refused-diags
+                take diagnostic
+                problems/push(framed(unit, file, diagnostic))
+              back make(document-answer, bind(ok, false), bind(problems, problems), bind(faults, faults), bind(result, result))
+            case none
+              walk ans/warnings
+                take warning
+                fork test, is-own-warning(warning, file, and(grammar, is-equal(caller-text, <>)))
+                  hold
+                    problems/push(framed(unit, file, warning))
+              back make(document-answer, bind(ok, true), bind(problems, problems), bind(faults, faults), bind(result, result))
+        case none
+          save nothing, 0
       fork test, not(graph-field-boolean(result, <ok>))
         hold
           walk graph-items(graph-field(result, <diagnostics>))
@@ -1019,35 +1058,193 @@ task snapshot-note
 
   back make(file-note, bind(stamp, graph-field-text(value, <stamp>)), bind(inode, graph-field-text(value, <inode>)), bind(hash, graph-field-text(value, <hash>)))
 
-# the items of a JSON array, or of a list the compiler hands back, in order; none for anything else
-task graph-items
+# Zero-clone borrowing JSON accessors for the graph snapshot so Rust reads large snapshots in O(N) instead of cloning
+# the entire serde_json::Value container on every field/item access.
+
+bind graph-parse
+  take text, like text
+  like dynamic
+  case node
+    text <JSON.parse($text)>
+  case browser
+    text <JSON.parse($text)>
+  case rust
+    text <json::parse(($text).clone())>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
+
+bind graph-field
   take value, like dynamic
-  like list, like dynamic
-  mark private
+  take key, like text
+  like dynamic
+  case node
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, k) ? v[k] : null)($value, $key))>
+  case browser
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, k) ? v[k] : null)($value, $key))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __key = ($key).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Object(__m) =\> match __m.get(&__key) \{ Some(serde_json::Value::Null) | None =\> std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>, Some(serde_json::Value::Bool(__b)) =\> std::rc::Rc::new(*__b) as std::rc::Rc\<dyn std::any::Any\>, Some(serde_json::Value::String(__s)) =\> std::rc::Rc::new(__s.clone()) as std::rc::Rc\<dyn std::any::Any\>, Some(serde_json::Value::Number(__n)) =\> match __n.as_i64() \{ Some(__i) =\> std::rc::Rc::new(__i) as std::rc::Rc\<dyn std::any::Any\>, None =\> std::rc::Rc::new(__n.as_f64().unwrap_or(0.0)) as std::rc::Rc\<dyn std::any::Any\> \}, Some(__o) =\> std::rc::Rc::new(std::cell::RefCell::new(__o.clone())) as std::rc::Rc\<dyn std::any::Any\> \}, _ =\> std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\> \} \} else \{ std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\> \} \}>
+  case swift
+    text <(() as Any)>
+  case kotlin
+    text <(Unit as Any)>
 
-  save out, like list, like dynamic
-    make list
-  save count, graph-size(value)
-  save at, 0
-  walk test
-    hook test
-      is-below(at, count)
-    hook hold
-      out/push(graph-item(value, at))
-      save at, add(at, 1)
-  back out
-
-# the texts of a JSON array of texts
-task graph-texts
+bind graph-keys
   take value, like dynamic
   like list, like text
-  mark private
+  case node
+    text <(((v: any) =\> v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : [])($value))>
+  case browser
+    text <(((v: any) =\> v !== null && v !== undefined && typeof v === "object" && !Array.isArray(v) ? Object.keys(v) : [])($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __out: Vec\<String\> = if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Object(__m) =\> __m.keys().cloned().collect(), _ =\> Vec::new() \} \} else \{ Vec::new() \}; std::rc::Rc::new(std::cell::RefCell::new(__out)) \}>
+  case swift
+    text <[]>
+  case kotlin
+    text <kotlin.collections.mutableListOf()>
 
-  save out, make list
-  walk graph-items(value)
-    take item
-    out/push(graph-text(item))
-  back out
+bind graph-items
+  take value, like dynamic
+  like list, like dynamic
+  case node
+    text <(((v: any) =\> Array.isArray(v) ? v : [])($value))>
+  case browser
+    text <(((v: any) =\> Array.isArray(v) ? v : [])($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __out: Vec\<std::rc::Rc\<dyn std::any::Any\>\> = if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Array(__a) =\> __a.iter().map(|__x| match __x \{ serde_json::Value::Null =\> std::rc::Rc::new(()) as std::rc::Rc\<dyn std::any::Any\>, serde_json::Value::Bool(__b) =\> std::rc::Rc::new(*__b) as std::rc::Rc\<dyn std::any::Any\>, serde_json::Value::String(__s) =\> std::rc::Rc::new(__s.clone()) as std::rc::Rc\<dyn std::any::Any\>, serde_json::Value::Number(__n) =\> match __n.as_i64() \{ Some(__i) =\> std::rc::Rc::new(__i) as std::rc::Rc\<dyn std::any::Any\>, None =\> std::rc::Rc::new(__n.as_f64().unwrap_or(0.0)) as std::rc::Rc\<dyn std::any::Any\> \}, __o =\> std::rc::Rc::new(std::cell::RefCell::new(__o.clone())) as std::rc::Rc\<dyn std::any::Any\> \}).collect(), _ =\> Vec::new() \} \} else if let Some(__l) = __v.downcast_ref::\<std::rc::Rc\<std::cell::RefCell\<Vec\<std::rc::Rc\<dyn std::any::Any\>\>\>\>\>() \{ __l.borrow().clone() \} else if let Some(__l) = __v.downcast_ref::\<std::rc::Rc\<std::cell::RefCell\<Vec\<String\>\>\>\>() \{ __l.borrow().iter().map(|__s| std::rc::Rc::new(__s.clone()) as std::rc::Rc\<dyn std::any::Any\>).collect() \} else \{ Vec::new() \}; std::rc::Rc::new(std::cell::RefCell::new(__out)) \}>
+  case swift
+    text <[]>
+  case kotlin
+    text <kotlin.collections.mutableListOf()>
+
+bind graph-texts
+  take value, like dynamic
+  like list, like text
+  case node
+    text <(((v: any) =\> Array.isArray(v) ? v.map((x: any) =\> typeof x === "string" ? x : "") : [])($value))>
+  case browser
+    text <(((v: any) =\> Array.isArray(v) ? v.map((x: any) =\> typeof x === "string" ? x : "") : [])($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __out: Vec\<String\> = if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Array(__a) =\> __a.iter().map(|__x| __x.as_str().map(|__s| __s.to_string()).unwrap_or_default()).collect(), _ =\> Vec::new() \} \} else if let Some(__l) = __v.downcast_ref::\<std::rc::Rc\<std::cell::RefCell\<Vec\<String\>\>\>\>() \{ __l.borrow().clone() \} else \{ Vec::new() \}; std::rc::Rc::new(std::cell::RefCell::new(__out)) \}>
+  case swift
+    text <[]>
+  case kotlin
+    text <kotlin.collections.mutableListOf()>
+
+bind graph-kind
+  take value, like dynamic
+  like text
+  case node
+    text <(((v: any) =\> v === null || v === undefined ? "null" : typeof v === "string" ? "text" : typeof v === "boolean" ? "boolean" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : "number")($value))>
+  case browser
+    text <(((v: any) =\> v === null || v === undefined ? "null" : typeof v === "string" ? "text" : typeof v === "boolean" ? "boolean" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : "number")($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if __v.is::\<()\>() \{ "null".to_string() \} else if __v.is::\<String\>() \{ "text".to_string() \} else if __v.is::\<bool\>() \{ "boolean".to_string() \} else if __v.is::\<i64\>() || __v.is::\<f64\>() \{ "number".to_string() \} else if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Null =\> "null".to_string(), serde_json::Value::String(_) =\> "text".to_string(), serde_json::Value::Bool(_) =\> "boolean".to_string(), serde_json::Value::Array(_) =\> "array".to_string(), serde_json::Value::Object(_) =\> "object".to_string(), serde_json::Value::Number(_) =\> "number".to_string() \} \} else \{ "null".to_string() \} \}>
+  case swift
+    text <"null">
+  case kotlin
+    text <"null">
+
+bind graph-null
+  take value, like dynamic
+  like boolean
+  case node
+    text <(((v: any) =\> v === null || v === undefined)($value))>
+  case browser
+    text <(((v: any) =\> v === null || v === undefined)($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if __v.is::\<()\>() \{ true \} else if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ __c.borrow().is_null() \} else \{ false \} \}>
+  case swift
+    text <true>
+  case kotlin
+    text <true>
+
+bind graph-is-text
+  take value, like dynamic
+  like boolean
+  case node
+    text <(typeof ($value) === "string")>
+  case browser
+    text <(typeof ($value) === "string")>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; __v.is::\<String\>() \}>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
+bind graph-text
+  take value, like dynamic
+  like text
+  case node
+    text <(((v: any) =\> typeof v === "string" ? v : "")($value))>
+  case browser
+    text <(((v: any) =\> typeof v === "string" ? v : "")($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__s) = __v.downcast_ref::\<String\>() \{ __s.clone() \} else \{ String::new() \} \}>
+  case swift
+    text <"">
+  case kotlin
+    text <"">
+
+bind graph-number
+  take value, like dynamic
+  like float
+  case node
+    text <(((v: any) =\> typeof v === "number" ? v : 0)($value))>
+  case browser
+    text <(((v: any) =\> typeof v === "number" ? v : 0)($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__n) = __v.downcast_ref::\<f64\>() \{ *__n \} else if let Some(__i) = __v.downcast_ref::\<i64\>() \{ *__i as f64 \} else \{ 0.0 \} \}>
+  case swift
+    text <0.0>
+  case kotlin
+    text <0.0>
+
+bind graph-boolean
+  take value, like dynamic
+  like boolean
+  case node
+    text <(((v: any) =\> typeof v === "boolean" ? v : false)($value))>
+  case browser
+    text <(((v: any) =\> typeof v === "boolean" ? v : false)($value))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__b) = __v.downcast_ref::\<bool\>() \{ *__b \} else \{ false \} \}>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
+bind graph-field-text
+  take value, like dynamic
+  take key, like text
+  like text
+  case node
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && typeof v[k] === "string" ? v[k] : "")($value, $key))>
+  case browser
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && typeof v[k] === "string" ? v[k] : "")($value, $key))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __key = ($key).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Object(__m) =\> __m.get(&__key).and_then(|__x| __x.as_str()).map(|__s| __s.to_string()).unwrap_or_default(), _ =\> String::new() \} \} else \{ String::new() \} \}>
+  case swift
+    text <"">
+  case kotlin
+    text <"">
+
+bind graph-field-boolean
+  take value, like dynamic
+  take key, like text
+  like boolean
+  case node
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && typeof v[k] === "boolean" ? v[k] : false)($value, $key))>
+  case browser
+    text <(((v: any, k: string) =\> v !== null && v !== undefined && typeof v === "object" && typeof v[k] === "boolean" ? v[k] : false)($value, $key))>
+  case rust
+    text <\{ let __raw = ($value).clone(); let __key = ($key).clone(); let __v: &dyn std::any::Any = &__raw; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; let __v: &dyn std::any::Any = match __v.downcast_ref::\<std::rc::Rc\<dyn std::any::Any\>\>() \{ Some(__i) =\> __i.as_ref(), None =\> __v \}; if let Some(__c) = __v.downcast_ref::\<std::cell::RefCell\<serde_json::Value\>\>() \{ match &*__c.borrow() \{ serde_json::Value::Object(__m) =\> __m.get(&__key).and_then(|__x| __x.as_bool()).unwrap_or(false), _ =\> false \} \} else \{ false \} \}>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
 
 # a name a folder walk keeps: no hidden folder, no installed packages, no build output or scratch
 task kept-name
@@ -1395,7 +1592,7 @@ task take-snapshot
 # already, finds it as a build does
 task carried-files
   take session, like build-session
-  take body, like dynamic
+  take body, like graph-snapshot
   take line, like number
   take platform, like text
   like list, like text
@@ -1557,7 +1754,7 @@ task write-coded
   mark private
 
   save root, session/root
-  save stable, hash-key(graph-stringify(coded))
+  save stable, hash-key(graph-stringify(coded-graph-json(coded)))
   save path, snapshot-held-at(root, snapshot-at)
   fork test, and(is-equal(stable, session/snapshot-sum), base-exists(path))
     hold
@@ -1566,7 +1763,7 @@ task write-coded
   save coded/generation, generation
   save coded/taken, started
   save coded/stable, stable
-  save body-text, graph-stringify(coded)
+  save body-text, graph-stringify(coded-graph-json(coded))
   save text, <{snapshot-header}\n{hash-key(body-text)}\n{body-text}>
   base-make-folder(base-directory(path))
   save me, base-process()
@@ -1617,10 +1814,15 @@ task module-note
   save sum, <>
   fork test, session/walked/has(file)
     hold
-      save walked-text, graph-field(session/walked/get(file), <text>)
-      fork test, is-equal(graph-kind(walked-text), <text>)
-        hold
-          save sum, hash-key(graph-text(walked-text))
+      save walked-item, session/walked/get(file)
+      sift walked-item
+        case walked-module
+          save sum, hash-key(walked-item/text)
+        miss
+          save walked-text, graph-field(walked-item, <text>)
+          fork test, is-equal(graph-kind(walked-text), <text>)
+            hold
+              save sum, hash-key(graph-text(walked-text))
   fork test, is-equal(sum, <>)
     hold
       save sum, hash-of-file(file)
@@ -1688,6 +1890,17 @@ task carried
 
 # Each table of the session as a JSON object, its keys in the table's order (node's `Object.fromEntries` of the map),
 # one task for each kind of value a table holds
+task file-note-json
+  take note, like file-note
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save obj, graph-set(obj, <stamp>, graph-from-text(note/stamp))
+  save obj, graph-set(obj, <inode>, graph-from-text(note/inode))
+  save obj, graph-set(obj, <hash>, graph-from-text(note/hash))
+  back obj
+
 task notes-object
   take table, like hash, like text, like file-note
   like dynamic
@@ -1696,7 +1909,7 @@ task notes-object
   save out, graph-object()
   walk table/keys()
     take key
-    save out, graph-set(out, key, table/get(key))
+    save out, graph-set(out, key, file-note-json(table/get(key)))
   back out
 
 task edges-object
@@ -1714,6 +1927,58 @@ task edges-object
     save out, graph-set(out, key, edges)
   back out
 
+task problem-entry-json
+  take problem, like problem-entry
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save obj, graph-set(obj, <diagnostic>, encode-diagnostic(problem/diagnostic))
+  fork test, graph-is-text(problem/text)
+    hold
+      save obj, graph-set(obj, <text>, graph-from-text(graph-text(problem/text)))
+  back obj
+
+task owed-value-json
+  take val, like dynamic
+  like dynamic
+  mark private
+
+  sift val
+    case owed
+      back encode-owed(val)
+    miss
+      back encode-owed-dynamic(val)
+
+task entry-outcome-json
+  take outcome, like entry-outcome
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save probs, graph-array()
+  walk outcome/problems
+    take problem
+    save probs, graph-push(probs, problem-entry-json(problem))
+  save obj, graph-set(obj, <problems>, probs)
+  save opens, graph-array()
+  walk outcome/open
+    take claim
+    save opens, graph-push(opens, graph-from-text(claim))
+  save obj, graph-set(obj, <open>, opens)
+  save owed-val, owed-value-json(outcome/obligations)
+  fork test, not(graph-null(owed-val))
+    hold
+      save obj, graph-set(obj, <obligations>, owed-val)
+  save obj, graph-set(obj, <units>, graph-from-number(base-decimal(outcome/units)))
+  save obj, graph-set(obj, <closureKey>, graph-from-text(outcome/closure-key))
+  save arts, graph-array()
+  walk outcome/artifacts
+    take artifact
+    save arts, graph-push(arts, graph-from-text(artifact))
+  save obj, graph-set(obj, <artifacts>, arts)
+  back obj
+
 task outcomes-object
   take table, like hash, like text, like entry-outcome
   like dynamic
@@ -1722,7 +1987,7 @@ task outcomes-object
   save out, graph-object()
   walk table/keys()
     take key
-    save out, graph-set(out, key, table/get(key))
+    save out, graph-set(out, key, entry-outcome-json(table/get(key)))
   back out
 
 task rolls-object
@@ -1736,6 +2001,27 @@ task rolls-object
     save out, graph-set(out, key, table/get(key))
   back out
 
+task folder-note-json
+  take note, like folder-note
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save obj, graph-set(obj, <stamp>, graph-from-text(note/stamp))
+  save obj, graph-set(obj, <listing>, graph-from-text(note/listing))
+  save obj, graph-set(obj, <linked>, graph-from-boolean(note/linked))
+  save items, graph-array()
+  walk note/entries
+    take entry
+    save item, graph-object()
+    save item, graph-set(item, <name>, graph-from-text(entry/name))
+    save item, graph-set(item, <folder>, graph-from-boolean(entry/folder))
+    save item, graph-set(item, <kept>, graph-from-boolean(entry/kept))
+    save item, graph-set(item, <stamp>, graph-from-text(entry/stamp))
+    save items, graph-push(items, item)
+  save obj, graph-set(obj, <entries>, items)
+  back obj
+
 task walk-object
   take table, like hash, like text, like folder-note
   like dynamic
@@ -1744,8 +2030,40 @@ task walk-object
   save out, graph-object()
   walk table/keys()
     take key
-    save out, graph-set(out, key, table/get(key))
+    save out, graph-set(out, key, folder-note-json(table/get(key)))
   back out
+
+task coded-graph-json
+  take coded, like coded-graph
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save obj, graph-set(obj, <root>, graph-from-text(coded/root))
+  save obj, graph-set(obj, <fingerprint>, graph-from-text(coded/fingerprint))
+  save obj, graph-set(obj, <env>, graph-from-text(coded/env))
+  save obj, graph-set(obj, <generation>, graph-from-number(base-decimal(coded/generation)))
+  save obj, graph-set(obj, <taken>, graph-from-number(base-decimal(coded/taken)))
+  save obj, graph-set(obj, <stable>, graph-from-text(coded/stable))
+  save paths-arr, graph-array()
+  walk coded/paths
+    take p
+    save paths-arr, graph-push(paths-arr, graph-from-text(p))
+  save obj, graph-set(obj, <paths>, paths-arr)
+  save known-arr, graph-array()
+  walk coded/known
+    take idx
+    save known-arr, graph-push(known-arr, graph-from-number(base-decimal(idx)))
+  save obj, graph-set(obj, <known>, known-arr)
+  save obj, graph-set(obj, <files>, coded/files)
+  save obj, graph-set(obj, <edges>, coded/edges)
+  save obj, graph-set(obj, <decks>, coded/decks)
+  save obj, graph-set(obj, <folders>, coded/folders)
+  save obj, graph-set(obj, <entries>, coded/entries)
+  save obj, graph-set(obj, <rolls>, coded/rolls)
+  save obj, graph-set(obj, <artifacts>, coded/artifacts)
+  save obj, graph-set(obj, <walk>, coded/walk)
+  back obj
 
 # ---- the snapshot as written (decision 083) ----
 #
@@ -1989,6 +2307,19 @@ task paths-at
     out/push(paths/{at})
   back out
 
+task paths-at-json
+  take paths, like list, like text
+  take indexes, like dynamic
+  like dynamic
+  mark private
+
+  save out, graph-array()
+  walk graph-items(indexes)
+    take item
+    save at, graph-whole(item)
+    save out, graph-push(out, graph-from-text(paths/{at}))
+  back out
+
 # an object keyed by paths, keyed by their indexes, its values as they are
 task index-keys
   take table, like path-table
@@ -2180,18 +2511,17 @@ task decode-outcome
     save item, graph-field(outcome, key)
     fork test, is-equal(key, <artifacts>)
       hold
-        save out, graph-set(out, key, paths-at(names/paths, item))
+        save out, graph-set(out, key, paths-at-json(names/paths, item))
         turn next
     fork test, is-equal(key, <problems>)
       hold
-        save problems, like list, like dynamic
-          make list
+        save problems, graph-array()
         walk graph-items(item)
           take problem
           sift decode-problem(names, files, texts, problem)
             case some
               link decoded
-              problems/push(decoded)
+              save problems, graph-push(problems, decoded)
             case none
               back make none
         save out, graph-set(out, key, problems)
@@ -2279,7 +2609,7 @@ task decode-body
   save coded-edges, graph-field(coded, <edges>)
   walk graph-keys(coded-edges)
     take key
-    save edges, graph-set(edges, path-named(names, key), paths-at(paths, graph-field(coded-edges, key)))
+    save edges, graph-set(edges, path-named(names, key), paths-at-json(paths, graph-field(coded-edges, key)))
   save texts, make hash
   save dropped, 0
   save entries, graph-object()
@@ -2366,3 +2696,768 @@ task reclaim-snapshots
   halt take
     take problem
     save nothing, 0
+
+# ---- the 0-change fast manifest ----
+#
+# A compact, line-oriented manifest kept beside the graph cache (`cache/fast/<compiler>`), holding only what a warm
+# no-op `term make` needs to verify freshness and report the identical build output without parsing or re-encoding the
+# multi-megabyte `rolls` JSON tree or rewriting `host/roll.json`.
+#
+# ADVISORY AND SOUND: checked with a SHA-256 checksum header, project root, platform, compiler fingerprint, environment
+# hash, every walked project folder (plus draft/deck sentinels on skipped subfolders), every external package folder,
+# every source file, unkept `.tree` file and setting, every emitted artifact, `host/roll.json`, and `artifacts.txt`.
+# Any addition, deletion, rename, edit, or missing artifact misses immediately and runs the full incremental build.
+# Files modified within the 2 s racy-clean window fall back to per-file content hashing or folder listing checks.
+
+host fast-header, <# term fast 1>
+
+form fast-build-hit
+  link file-count, like number
+  link compiled, like number
+  link reused, like number
+  link problems, like list, like problem-entry
+  link open, like list, like text
+  link obligations, like owed
+  link roll-exceptions, like number
+  link roll-tasks, like number
+  link roll-routes, like number
+  link roll-tells, like number
+
+task fast-path
+  take root, like text
+  like text
+  mark private
+
+  save parts, make list
+  parts/push(<cache>)
+  parts/push(<fast>)
+  parts/push(hash-key(compiler-fingerprint()))
+  back project-home(root, parts)
+
+task drop-fast-build
+  take root, like text
+
+  fork
+    mark unsafe
+    save path, fast-path(root)
+    fork test, base-exists(path)
+      hold
+        base-remove(path)
+  halt take
+    take problem
+    save nothing, 0
+
+task is-link-kind
+  take kind, like entry-kind
+  like boolean
+  mark private
+
+  sift kind
+    case link
+      back true
+    miss
+      back false
+
+# the hash of a walked project folder's listing (ignoring `.base/` and `host/` which builds create inside the root),
+# or `linked` / `missing`
+task fast-walk-listing
+  take dir, like text
+  like text
+  mark private
+
+  fork
+    mark unsafe
+    save entries, base-entries(dir)
+    save names, make list
+    walk entries
+      take entry
+      fork test, is-link-kind(entry/kind)
+        hold
+          back <linked>
+      save name, entry/name
+      fork test, and(is-folder-kind(entry/kind), or(is-equal(name, <.base>), is-equal(name, <host>)))
+        hold
+          turn next
+      fork test, is-folder-kind(entry/kind)
+        hold
+          save name, <{name}/>
+      names/push(name)
+    back hash-key(join(sorted-texts(names), <\n>))
+  halt take
+    take problem
+    back <missing>
+
+task fast-root-unchanged
+  take root, like text
+  take note, like folder-note
+  like boolean
+  mark private
+
+  save known, make hash
+  walk note/entries
+    take item
+    save known/{item/name}, true
+  fork
+    mark unsafe
+    walk base-entries(root)
+      take entry
+      fork test, is-link-kind(entry/kind)
+        hold
+          back false
+      fork test, and(not(is-folder-kind(entry/kind)), ends-with(entry/name, <.tree>))
+        hold
+          fork test, not(known/has(entry/name))
+            hold
+              back false
+    back true
+  halt take
+    take problem
+    back false
+
+task fast-safe-path
+  take path, like text
+  like boolean
+  mark private
+
+  fork test, is-minimum(index-of(path, <\t>), 0)
+    hold
+      back false
+  fork test, is-minimum(index-of(path, <\n>), 0)
+    hold
+      back false
+  back true
+
+task fast-owed-pair
+  take kinds, like owed-kinds
+  take kind, like text
+  like text
+  mark private
+
+  sift owed-count-at(kinds, kind)
+    case some
+      link c
+      back <{c/total}\t{c/proven}>
+    case none
+      back <-1\t-1>
+
+task encode-fast-owed
+  take value, like owed
+  like text
+  mark private
+
+  save tail, <-1\t-1\t-1\t-1\t-1\t-1\t-1\t-1>
+  sift value/kinds
+    case some
+      link kinds
+      save p1, fast-owed-pair(kinds, <index>)
+      save p2, fast-owed-pair(kinds, <zero>)
+      save p3, fast-owed-pair(kinds, <ends>)
+      save p4, fast-owed-pair(kinds, <width>)
+      save tail, <{p1}\t{p2}\t{p3}\t{p4}>
+    case none
+      save nothing, 0
+  back <O\t{value/total}\t{value/proven}\t{tail}>
+
+task decode-fast-owed
+  take parts, like list, like text
+  like owed
+  mark private
+
+  save total, parse-integer(get(parts, 1))
+  save proven, parse-integer(get(parts, 2))
+  save idx-t, parse-integer(get(parts, 3))
+  save idx-p, parse-integer(get(parts, 4))
+  save zero-t, parse-integer(get(parts, 5))
+  save zero-p, parse-integer(get(parts, 6))
+  save ends-t, parse-integer(get(parts, 7))
+  save ends-p, parse-integer(get(parts, 8))
+  save wid-t, parse-integer(get(parts, 9))
+  save wid-p, parse-integer(get(parts, 10))
+  save any-kind, or(is-minimum(idx-t, 0), or(is-minimum(zero-t, 0), or(is-minimum(ends-t, 0), is-minimum(wid-t, 0))))
+  fork test, not(any-kind)
+    hold
+      back make(owed, bind(total, total), bind(proven, proven))
+  save kinds, make owed-kinds
+  fork test, is-minimum(idx-t, 0)
+    hold
+      save kinds/index, make(some, make(owed-count, bind(total, idx-t), bind(proven, idx-p)))
+  fork test, is-minimum(zero-t, 0)
+    hold
+      save kinds/zero, make(some, make(owed-count, bind(total, zero-t), bind(proven, zero-p)))
+  fork test, is-minimum(ends-t, 0)
+    hold
+      save kinds/ends, make(some, make(owed-count, bind(total, ends-t), bind(proven, ends-p)))
+  fork test, is-minimum(wid-t, 0)
+    hold
+      save kinds/width, make(some, make(owed-count, bind(total, wid-t), bind(proven, wid-p)))
+  back make(owed, bind(total, total), bind(proven, proven), bind(kinds, make(some, kinds)))
+
+task fast-disk-note
+  take session, like build-session
+  take file, like text
+  like file-note
+  mark private
+
+  save now, seen-now(file)
+  fork test, is-equal(now/stamp, <missing>)
+    hold
+      back make(file-note, bind(stamp, <missing>), bind(inode, <>), bind(hash, <>))
+  back make(file-note, bind(stamp, now/stamp), bind(inode, now/inode), bind(hash, hash-of-file(file)))
+
+task fast-checked-note
+  take session, like build-session
+  take file, like text
+  like file-note
+  mark private
+
+  save was, <moved>
+  fork test, session/stamps/has(file)
+    hold
+      save was, session/stamps/get(file)
+  save now, seen-now(file)
+  fork test, is-unequal(was, now/stamp)
+    hold
+      back make(file-note, bind(stamp, <moved>), bind(inode, <>), bind(hash, <>))
+  fork test, is-equal(now/stamp, <missing>)
+    hold
+      back make(file-note, bind(stamp, <missing>), bind(inode, <>), bind(hash, <>))
+  back make(file-note, bind(stamp, now/stamp), bind(inode, now/inode), bind(hash, hash-of-file(file)))
+
+task fast-problem-json
+  take problem, like problem-entry
+  like dynamic
+  mark private
+
+  save obj, graph-object()
+  save obj, graph-set(obj, <diagnostic>, encode-diagnostic(problem/diagnostic))
+  fork test, graph-is-text(problem/text)
+    hold
+      save text, graph-text(problem/text)
+      save same, false
+      fork
+        mark unsafe
+        save disk, base-read(problem/diagnostic/file)
+        save same, is-equal(disk, text)
+      halt take
+        take err
+        save same, false
+      fork test, not(same)
+        hold
+          save obj, graph-set(obj, <text>, graph-from-text(text))
+  back obj
+
+task fast-write-text
+  take path, like text
+  take body-text, like text
+  take started, like number
+  mark private
+
+  save full, <{fast-header}\n{hash-key(body-text)}\n{body-text}>
+  base-make-folder(base-directory(path))
+  save me, base-process()
+  save temp, <{path}.{me/id}.{started}.tmp>
+  save written, base-write(temp, full)
+  fork test, written
+    hold
+      save written, base-rename(temp, path)
+  fork test, not(written)
+    hold
+      fork
+        mark unsafe
+        base-remove(temp)
+      halt take
+        take missing
+        back
+      back
+  reclaim-snapshots(path)
+
+task save-fast-build
+  take session, like build-session
+  take started, like number
+  take platform, like text
+  take file-count, like number
+  take compiled, like number
+  take problems, like list, like problem-entry
+  take open, like list, like text
+  take obligations, like owed
+  take roll-exceptions, like number
+  take roll-tasks, like number
+  take roll-routes, like number
+  take roll-tells, like number
+
+  fork
+    mark unsafe
+    write-fast-build(session, started, platform, file-count, compiled, problems, open, obligations, roll-exceptions, roll-tasks, roll-routes, roll-tells)
+  halt take
+    take problem
+    save nothing, 0
+
+task write-fast-build
+  take session, like build-session
+  take started, like number
+  take platform, like text
+  take file-count, like number
+  take compiled, like number
+  take problems, like list, like problem-entry
+  take open, like list, like text
+  take obligations, like owed
+  take roll-exceptions, like number
+  take roll-tasks, like number
+  take roll-routes, like number
+  take roll-tells, like number
+  mark private
+
+  save root, session/root
+  fork test, or(not(fast-safe-path(root)), is-equal(compiled, 0))
+    hold
+      back
+  save line, subtract(started, 2000)
+  save reused-units, 0
+  save artifacts-seen, make hash
+  save artifact-lines, make list
+  walk session/entries/keys()
+    take entry
+    save outcome, session/entries/get(entry)
+    save reused-units, add(reused-units, outcome/units)
+    walk outcome/artifacts
+      take artifact
+      fork test, not(artifacts-seen/has(artifact))
+        hold
+          fork test, not(fast-safe-path(artifact))
+            hold
+              back
+          save artifacts-seen/{artifact}, true
+          save note, artifact-note(session, artifact)
+          fork test, or(is-equal(note/stamp, <moved>), is-equal(note/stamp, <missing>))
+            hold
+              back
+          artifact-lines/push(<A\t{note/stamp}\t{note/inode}\t{note/hash}\t{artifact}>)
+  save roll-path, base-join(root, <host/roll.json>)
+  fork test, not(fast-safe-path(roll-path))
+    hold
+      back
+  save roll-note, fast-disk-note(session, roll-path)
+  fork test, is-equal(roll-note/stamp, <missing>)
+    hold
+      back
+  save artifacts-seen/{roll-path}, true
+  artifact-lines/push(<A\t{roll-note/stamp}\t{roll-note/inode}\t{roll-note/hash}\t{roll-path}>)
+  save art-parts, make list
+  art-parts/push(<artifacts.txt>)
+  save art-record, project-home(root, art-parts)
+  fork test, base-exists(art-record)
+    hold
+      fork test, not(fast-safe-path(art-record))
+        hold
+          back
+      save rec-note, fast-disk-note(session, art-record)
+      fork test, is-equal(rec-note/stamp, <missing>)
+        hold
+          back
+      artifact-lines/push(<A\t{rec-note/stamp}\t{rec-note/inode}\t{rec-note/hash}\t{art-record}>)
+      walk split(base-read(art-record), <\n>)
+        take rel
+        fork test, starts-with(rel, <host/>)
+          hold
+            save full, base-join(root, rel)
+            fork test, not(artifacts-seen/has(full))
+              hold
+                fork test, not(fast-safe-path(full))
+                  hold
+                    back
+                save artifacts-seen/{full}, true
+                save fn, fast-disk-note(session, full)
+                fork test, is-equal(fn/stamp, <missing>)
+                  hold
+                    back
+                artifact-lines/push(<A\t{fn/stamp}\t{fn/inode}\t{fn/hash}\t{full}>)
+  save dir-lines, make list
+  save file-seen, make hash
+  save file-lines, make list
+  walk session/folder-notes/keys()
+    take dir
+    save note, session/folder-notes/get(dir)
+    fork test, or(note/linked, not(fast-safe-path(dir)))
+      hold
+        back
+    save now, seen-now(dir)
+    fork test, is-equal(now/stamp, <missing>)
+      hold
+        back
+    fork test, is-unequal(now/stamp, note/stamp)
+      hold
+        fork test, or(is-unequal(dir, root), not(fast-root-unchanged(root, note)))
+          hold
+            back
+    save listing-now, fast-walk-listing(dir)
+    fork test, or(is-equal(listing-now, <linked>), is-equal(listing-now, <missing>))
+      hold
+        back
+    dir-lines/push(<D\t{now/stamp}\t{now/inode}\t{listing-now}\t{dir}>)
+    walk note/entries
+      take item
+      save full, base-join(dir, item/name)
+      fork test, item/folder
+        hold
+          fork test, not(session/folder-notes/has(full))
+            hold
+              save draft-at, base-join(full, <draft.tree>)
+              fork test, not(file-seen/has(draft-at))
+                hold
+                  fork test, not(fast-safe-path(draft-at))
+                    hold
+                      back
+                  save file-seen/{draft-at}, true
+                  save dn, fast-disk-note(session, draft-at)
+                  file-lines/push(<F\t{dn/stamp}\t{dn/inode}\t{dn/hash}\t{draft-at}>)
+              save deck-at, base-join(full, <deck.tree>)
+              fork test, not(file-seen/has(deck-at))
+                hold
+                  fork test, not(fast-safe-path(deck-at))
+                    hold
+                      back
+                  save file-seen/{deck-at}, true
+                  save kn, fast-disk-note(session, deck-at)
+                  file-lines/push(<F\t{kn/stamp}\t{kn/inode}\t{kn/hash}\t{deck-at}>)
+        miss
+          fork test, not(file-seen/has(full))
+            hold
+              fork test, not(fast-safe-path(full))
+                hold
+                  back
+              save file-seen/{full}, true
+              fork test, session/stamps/has(full)
+                hold
+                  save mn, fast-checked-note(session, full)
+                  fork test, is-equal(mn/stamp, <moved>)
+                    hold
+                      back
+                  file-lines/push(<F\t{mn/stamp}\t{mn/inode}\t{mn/hash}\t{full}>)
+                miss
+                  save mn, fast-disk-note(session, full)
+                  fork test, is-unequal(mn/stamp, item/stamp)
+                    hold
+                      back
+                  file-lines/push(<F\t{mn/stamp}\t{mn/inode}\t{mn/hash}\t{full}>)
+  save packages, make hash
+  save memo, make hash
+  save prefix, <{root}{graph-separator}>
+  walk session/stamps/keys()
+    take file
+    fork test, not(starts-with(file, prefix))
+      hold
+        save package, package-of(base-directory(file), memo)
+        fork test, and(is-unequal(package, <>), is-unequal(package, root))
+          hold
+            save packages/{package}, true
+    fork test, not(file-seen/has(file))
+      hold
+        fork test, not(fast-safe-path(file))
+          hold
+            back
+        save file-seen/{file}, true
+        save mn, fast-checked-note(session, file)
+        fork test, is-equal(mn/stamp, <moved>)
+          hold
+            back
+        file-lines/push(<F\t{mn/stamp}\t{mn/inode}\t{mn/hash}\t{file}>)
+  walk session/settings
+    take file
+    fork test, not(file-seen/has(file))
+      hold
+        fork test, not(fast-safe-path(file))
+          hold
+            back
+        save file-seen/{file}, true
+        save mn, fast-checked-note(session, file)
+        fork test, is-equal(mn/stamp, <moved>)
+          hold
+            back
+        file-lines/push(<F\t{mn/stamp}\t{mn/inode}\t{mn/hash}\t{file}>)
+  save ext-folders, make hash
+  save ext-lines, make list
+  walk sorted-texts(packages/keys())
+    take package
+    walk deck-settings(package)
+      take file
+      fork test, not(file-seen/has(file))
+        hold
+          fork test, not(fast-safe-path(file))
+            hold
+              back
+          save file-seen/{file}, true
+          save sn, setting-note(session, file, line)
+          fork test, is-equal(sn/stamp, <moved>)
+            hold
+              back
+          file-lines/push(<F\t{sn/stamp}\t{sn/inode}\t{sn/hash}\t{file}>)
+    fork test, carried-folders(session, package, line, ext-folders)
+      hold
+        turn next
+    save listings, make hash
+    folders-listed(package, listings)
+    walk listings/keys()
+      take folder
+      save now, seen-now(folder)
+      fork test, is-equal(now/stamp, <missing>)
+        hold
+          back
+      save ext-folders/{folder}, make(file-note, bind(stamp, now/stamp), bind(inode, now/inode), bind(hash, listings/get(folder)))
+  walk ext-folders/keys()
+    take folder
+    fork test, not(fast-safe-path(folder))
+      hold
+        back
+    save note, ext-folders/get(folder)
+    fork test, or(is-equal(note/hash, <moved>), is-equal(note/stamp, <missing>))
+      hold
+        back
+    ext-lines/push(<X\t{note/stamp}\t{note/inode}\t{note/hash}\t{folder}>)
+  save lines, make list
+  lines/push(<H\t{root}>)
+  lines/push(<P\t{platform}>)
+  lines/push(<C\t{compiler-fingerprint()}>)
+  lines/push(<E\t{hash-key(env-text())}>)
+  lines/push(<T\t{started}>)
+  lines/push(<N\t{file-count}\t{compiled}\t{reused-units}\t{roll-exceptions}\t{roll-tasks}\t{roll-routes}\t{roll-tells}>)
+  lines/push(encode-fast-owed(obligations))
+  walk open
+    take claim
+    fork test, not(fast-safe-path(claim))
+      hold
+        back
+    lines/push(<K\t{claim}>)
+  walk problems
+    take problem
+    lines/push(<W\t{graph-stringify(fast-problem-json(problem))}>)
+  walk dir-lines
+    take one
+    lines/push(one)
+  walk ext-lines
+    take one
+    lines/push(one)
+  walk file-lines
+    take one
+    lines/push(one)
+  walk artifact-lines
+    take one
+    lines/push(one)
+  fast-write-text(fast-path(root), join(lines, <\n>), started)
+
+task try-fast-build
+  take root, like text
+  take started, like number
+  take platform, like text, fall <node>
+  like maybe, like fast-build-hit
+
+  fork
+    mark unsafe
+    back check-fast-build(root, started, platform)
+  halt take
+    take problem
+    back make none
+
+task check-fast-build
+  take root, like text
+  take started, like number
+  take platform, like text
+  like maybe, like fast-build-hit
+  mark private
+
+  save path, fast-path(root)
+  fork test, not(base-exists(path))
+    hold
+      back make none
+  save raw, base-read(path)
+  save head, <{fast-header}\n>
+  save at, char-count(head)
+  fork test, is-below(char-count(raw), add(at, 33))
+    hold
+      back make none
+  fork test, is-unequal(substring(raw, 0, at), head)
+    hold
+      back make none
+  save sum, substring(raw, at, add(at, 32))
+  save body-text, substring(raw, add(at, 33))
+  fork test, is-unequal(hash-key(body-text), sum)
+    hold
+      back make none
+  save lines, split(body-text, <\n>)
+  fork test, is-below(lines/length, 7)
+    hold
+      back make none
+  fork test, is-unequal(get(lines, 0), <H\t{root}>)
+    hold
+      back make none
+  fork test, is-unequal(get(lines, 1), <P\t{platform}>)
+    hold
+      back make none
+  fork test, is-unequal(get(lines, 2), <C\t{compiler-fingerprint()}>)
+    hold
+      back make none
+  fork test, is-unequal(get(lines, 3), <E\t{hash-key(env-text())}>)
+    hold
+      back make none
+  save t-parts, split(get(lines, 4), <\t>)
+  fork test, or(is-unequal(t-parts/length, 2), is-unequal(get(t-parts, 0), <T>))
+    hold
+      back make none
+  save taken, parse-integer(get(t-parts, 1))
+  save line, subtract(taken, 2000)
+  save n-parts, split(get(lines, 5), <\t>)
+  fork test, or(is-unequal(n-parts/length, 8), is-unequal(get(n-parts, 0), <N>))
+    hold
+      back make none
+  save file-count, parse-integer(get(n-parts, 1))
+  save compiled, parse-integer(get(n-parts, 2))
+  save reused, parse-integer(get(n-parts, 3))
+  save roll-exc, parse-integer(get(n-parts, 4))
+  save roll-task, parse-integer(get(n-parts, 5))
+  save roll-dock, parse-integer(get(n-parts, 6))
+  save roll-tell, parse-integer(get(n-parts, 7))
+  save o-parts, split(get(lines, 6), <\t>)
+  fork test, or(is-unequal(o-parts/length, 11), is-unequal(get(o-parts, 0), <O>))
+    hold
+      back make none
+  save obligations, decode-fast-owed(o-parts)
+  save open, make list
+  save raw-warnings, make list
+  save rehashed, false
+  save stamp-matched, true
+  save idx, 7
+  walk test
+    hook test, is-below(idx, lines/length)
+    hook hold
+      save row, get(lines, idx)
+      save idx, add(idx, 1)
+      fork test, is-equal(row, <>)
+        hold
+          turn next
+      save parts, split(row, <\t>)
+      save tag, get(parts, 0)
+      fork test, is-equal(tag, <F>)
+        hold
+          fork test, is-unequal(parts/length, 5)
+            hold
+              back make none
+          save note, make(file-note, bind(stamp, get(parts, 1)), bind(inode, get(parts, 2)), bind(hash, get(parts, 3)))
+          save target, get(parts, 4)
+          save now, seen-now(target)
+          save state, check-note(target, note, now, line)
+          fork test, is-equal(state, <moved>)
+            hold
+              back make none
+          fork test, is-equal(state, <rehashed>)
+            hold
+              save rehashed, true
+              fork test, or(is-unequal(now/stamp, note/stamp), is-unequal(now/inode, note/inode))
+                hold
+                  save stamp-matched, false
+          turn next
+      fork test, is-equal(tag, <A>)
+        hold
+          fork test, is-unequal(parts/length, 5)
+            hold
+              back make none
+          save note, make(file-note, bind(stamp, get(parts, 1)), bind(inode, get(parts, 2)), bind(hash, get(parts, 3)))
+          save target, get(parts, 4)
+          save now, seen-now(target)
+          save state, check-note(target, note, now, line)
+          fork test, is-equal(state, <moved>)
+            hold
+              back make none
+          fork test, is-equal(state, <rehashed>)
+            hold
+              save rehashed, true
+              fork test, or(is-unequal(now/stamp, note/stamp), is-unequal(now/inode, note/inode))
+                hold
+                  save stamp-matched, false
+          turn next
+      fork test, is-equal(tag, <D>)
+        hold
+          fork test, is-unequal(parts/length, 5)
+            hold
+              back make none
+          save stamp, get(parts, 1)
+          save inode, get(parts, 2)
+          save listing, get(parts, 3)
+          save target, get(parts, 4)
+          save now, seen-now(target)
+          fork test, is-equal(now/stamp, <missing>)
+            hold
+              back make none
+          fork test, not(and(is-equal(now/stamp, stamp), and(is-equal(now/inode, inode), is-before-line(now/mtime, line))))
+            hold
+              fork test, is-unequal(fast-walk-listing(target), listing)
+                hold
+                  back make none
+              save rehashed, true
+              fork test, or(is-unequal(now/stamp, stamp), is-unequal(now/inode, inode))
+                hold
+                  save stamp-matched, false
+          turn next
+      fork test, is-equal(tag, <X>)
+        hold
+          fork test, is-unequal(parts/length, 5)
+            hold
+              back make none
+          save stamp, get(parts, 1)
+          save inode, get(parts, 2)
+          save listing, get(parts, 3)
+          save target, get(parts, 4)
+          save now, seen-now(target)
+          fork test, is-equal(now/stamp, <missing>)
+            hold
+              back make none
+          fork test, not(and(is-equal(now/stamp, stamp), and(is-equal(now/inode, inode), is-before-line(now/mtime, line))))
+            hold
+              fork test, is-unequal(listing-hash(target), listing)
+                hold
+                  back make none
+              save rehashed, true
+              fork test, or(is-unequal(now/stamp, stamp), is-unequal(now/inode, inode))
+                hold
+                  save stamp-matched, false
+          turn next
+      fork test, is-equal(tag, <K>)
+        hold
+          fork test, is-unequal(parts/length, 2)
+            hold
+              back make none
+          open/push(get(parts, 1))
+          turn next
+      fork test, is-equal(tag, <W>)
+        hold
+          fork test, is-below(char-count(row), 2)
+            hold
+              back make none
+          raw-warnings/push(substring(row, 2))
+          turn next
+      back make none
+  # once the racy-clean window has passed with every stamp unchanged, advance `taken` so later runs do zero hashes
+  fork test, and(rehashed, and(stamp-matched, is-minimum(subtract(started, taken), 2500)))
+    hold
+      save refreshed, make list
+      save ri, 0
+      walk test
+        hook test, is-below(ri, lines/length)
+        hook hold
+          fork test, is-equal(ri, 4)
+            hold
+              refreshed/push(<T\t{started}>)
+            miss
+              refreshed/push(get(lines, ri))
+          save ri, add(ri, 1)
+      fast-write-text(path, join(refreshed, <\n>), started)
+  save problems, like list, like problem-entry
+    make list
+  walk raw-warnings
+    take raw-json
+    save parsed, graph-parse(raw-json)
+    save diag, decode-diagnostic(graph-field(parsed, <diagnostic>))
+    save text, graph-field(parsed, <text>)
+    fork test, not(graph-is-text(text))
+      hold
+        save text, void
+    problems/push(make(problem-entry, bind(diagnostic, diag), bind(text, text)))
+  back make(some, make(fast-build-hit, bind(file-count, file-count), bind(compiled, compiled), bind(reused, reused), bind(problems, problems), bind(open, open), bind(obligations, obligations), bind(roll-exceptions, roll-exc), bind(roll-tasks, roll-task), bind(roll-routes, roll-dock), bind(roll-tells, roll-tell)))

@@ -16,6 +16,7 @@
 // Run: npx tsx test/call/native-forward.ts   (NATIVE_FORWARD_RECORD=<file> reads another build record)
 
 import { spawn, spawnSync } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -126,7 +127,7 @@ const cwd = folderAt('cwd')
 const other = folderAt('another folder')
 
 const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: '1' }
-for (const name of ['TERM_DEPTH', 'TERM_LINE_NAME', 'TERM_LINE_LOCK', 'TERM_LINE_LOCK_BY', 'TERM_ROOT', 'TERM_STDLIB', 'TERM_PROBE_VALUE', 'FORCE_COLOR', 'CI'])
+for (const name of ['TERM_DEPTH', 'TERM_LINE_NAME', 'TERM_LINE_LOCK', 'TERM_LINE_LOCK_BY', 'TERM_ROOT', 'TERM_STDLIB', 'TERM_PROBE_VALUE', 'FORCE_COLOR', 'CI', 'ANTHROPIC_API_KEY', 'TERM_TOKEN', 'TERM_OCI_TOKEN', 'TERM_OCI_HOST'])
   delete env[name]
 
 const tail = (r: { stdout: string; stderr: string }, size: number): string => `${r.stdout}${r.stderr}`.slice(-size)
@@ -560,12 +561,85 @@ const VERB_CASES: Record<string, string[][]> = {
     ['show', 'mark', '--log', 'json'],
     ['show', 'mark', '--plain'],
   ],
+  // load, save, toss, seek, host, test-project, boot, hold, knit (items term-self-host-001-1413 and 1416):
+  // non-mutating, non-networked runs in an empty folder in line, --log json and --plain views. Runs over real
+  // projects, packages, --global, --commit, tests and booted CLIs live in SURFACE_CASES
+  load: [
+    ['load'],
+    ['load', '--log', 'json'],
+    ['load', '--plain'],
+    ['load', '--offline'],
+    ['load', '--clean', '--offline'],
+  ],
+  save: [
+    ['save'],
+    ['save', '--log', 'json'],
+    ['save', '--plain'],
+    ['save', '@demo/pkg'],
+    ['save', '@demo/pkg', '--log', 'json'],
+    ['save', '@demo/pkg', '--plain'],
+  ],
+  toss: [
+    ['toss'],
+    ['toss', '--log', 'json'],
+    ['toss', '--plain'],
+    ['toss', '@demo/pkg'],
+    ['toss', '@demo/pkg', '--log', 'json'],
+    ['toss', '@demo/pkg', '--plain'],
+  ],
+  seek: [
+    ['seek'],
+    ['seek', '--log', 'json'],
+    ['seek', '--plain'],
+    ['seek', '--audit', '--code', '--format', 'json'],
+    ['seek', '--audit', '--format', 'sarif'],
+  ],
+  host: [
+    ['host'],
+    ['host', '--log', 'json'],
+    ['host', '--plain'],
+    ['host', '--dry'],
+    ['host', '--dry', '--log', 'json'],
+    ['host', '--dry', '--plain'],
+  ],
+  'test-project': [
+    ['test'],
+    ['test', '--log', 'json'],
+    ['test', '--plain'],
+    ['test', '--merged'],
+    ['test', '--env', 'nonesuch'],
+  ],
+  boot: [
+    ['boot'],
+    ['boot', '--log', 'json'],
+    ['boot', '--plain'],
+    ['boot', 'missing.tree'],
+    ['boot', 'missing.tree', '--log', 'json'],
+    ['boot', 'missing.tree', '--plain'],
+  ],
+  hold: [
+    ['hold'],
+    ['hold', '--log', 'json'],
+    ['hold', '--plain'],
+    ['hold', '--json'],
+  ],
+  knit: [
+    ['knit'],
+    ['knit', '--log', 'json'],
+    ['knit', '--plain'],
+    ['knit', 'a counter', '--law', 'nope'],
+    ['knit', 'a counter', '--name', 'demo'],
+    ['knit', 'a counter', '--name', 'demo', '--log', 'json'],
+    ['knit', 'a counter', '--name', 'demo', '--plain'],
+    ['knit', 'a counter'],
+  ],
 }
 // the command words of a native task the hook binds under another name or subcommand, for its --help
 const VERB_WORDS: Record<string, string[]> = {
   'bump-code': ['move'],
   'make-project': ['make'],
   'mark-bench': ['mark'],
+  'test-project': ['test'],
   'walk-project': ['walk'],
   'self-list': ['self', 'list'],
   'self-find': ['self', 'find'],
@@ -600,6 +674,10 @@ if (!existsSync(real)) {
       .replace(/"ms":\s*\d+(\.\d+)?/g, '"ms":ELAPSED')
       // under --color always the unit is coloured apart from its number: `3\e[90mms\e[0m`
       .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2$3')
+      // items >= 1000ms show a leading clock before elapsed (`clock-from 1000` in standard.tree); node and native cross 1s at different speeds
+      .replace(/(?:\x1b\[[0-9;]*m)*HH:MM:SS\.mmm(?:\x1b\[[0-9;]*m)*\s+(?:\x1b\[[0-9;]*m)*·(?:\x1b\[[0-9;]*m)*\s+(?=(?:\x1b\[[0-9;]*m)*ELAPSED)/g, '')
+      // knit default run names carry an ISO timestamp
+      .replace(/\bknit-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\b/g, 'knit-TIMESTAMP')
   const empty = folderAt('empty')
 
   // EACH NATIVE VERB'S SURFACE (item term-self-host-001-1409, procedure task/native-surface.md section B): every other
@@ -1004,6 +1082,195 @@ if (!existsSync(real)) {
         { verb: 'work', name: '--color never after the verb, NO_COLOR unset', words: ['work', '--target', 'nope', '-p', '0', '--color', 'never'], env: colourless },
       ] as SurfaceCase[]
     })(),
+    // load, save, toss, seek, host, test-project, boot, hold, knit (items term-self-host-001-1413 and 1416)
+    ...(() => {
+      const SAMPLE = 'task answer\n  like number\n  back 42\n'
+      const UNGUARDED = 'task first\n  take items, like list, like number\n  like number\n  save head, items/0\n  back head\n'
+      const CLI_TREE = [
+        'load @term/base/console',
+        '  find log',
+        '',
+        'hook cli',
+        '  hook say',
+        '    slot who, like text',
+        '    take times',
+        '      like number',
+        '      bind code 2',
+        '    task say-who',
+        '  hook greet',
+        '    take loud, like boolean',
+        '    task do-greet',
+        '',
+        'task say-who',
+        '  take who, like text',
+        '  take times, like number',
+        '  like number',
+        '  log(<{who}:{times}>)',
+        '  back 0',
+        '',
+        'task do-greet',
+        '  take loud, like boolean',
+        '  like number',
+        '  fork test, is-equal(loud, true)',
+        '    hold',
+        '      log(<HI>)',
+        '    miss',
+        '      log(<hi>)',
+        '  back 0',
+        '',
+      ].join('\n')
+      const isoHome = join(surfaceDir, 'home')
+      const isoEnv: NodeJS.ProcessEnv = { ...env, HOME: isoHome }
+      const isoColourless: NodeJS.ProcessEnv = { ...colourless, HOME: isoHome }
+      const kp = generateKeyPairSync('ed25519')
+      const fixedKeyJson = JSON.stringify({
+        publicKey: kp.publicKey.export({ format: 'der', type: 'spki' }).toString('base64'),
+        privateKey: kp.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64'),
+      }, null, 2)
+      const pkgBase = 'deck @demo/pkg\n  mark <0.1.0>\n  head <Demo>\n'
+      const samplePkg = (dir: string): void => {
+        mkdirSync(join(dir, 'code'), { recursive: true })
+        writeFileSync(join(dir, 'deck.tree'), pkgBase)
+        writeFileSync(join(dir, 'code', 'base.tree'), SAMPLE)
+      }
+      const cleanLoadSetup = (dir: string): void => {
+        samplePkg(dir)
+        mkdirSync(join(dir, 'link', '@demo', 'dep'), { recursive: true })
+      }
+      const globalEmptySetup = (dir: string): void => {
+        mkdirSync(join(dir, 'home'), { recursive: true })
+      }
+      const tossSetup = (dir: string): void => {
+        samplePkg(dir)
+        writeFileSync(join(dir, 'deck.tree'), `${pkgBase}  link @demo/dep, mark <0.1.0>\n`)
+        mkdirSync(join(dir, 'link', '@demo', 'dep'), { recursive: true })
+      }
+      const seekMissingSetup = (dir: string): void => {
+        samplePkg(dir)
+        writeFileSync(join(dir, 'deck.tree'), `${pkgBase}  link @demo/missing, mark <0.1.0>\n`)
+      }
+      const hostKeySetup = (dir: string): void => {
+        samplePkg(dir)
+        mkdirSync(join(dir, 'home', '.base', '@term', 'code'), { recursive: true })
+        writeFileSync(join(dir, 'home', '.base', '@term', 'code', 'key'), fixedKeyJson)
+      }
+      const testSetup = (dir: string): void => {
+        samplePkg(dir)
+        mkdirSync(join(dir, 'test'), { recursive: true })
+        mkdirSync(join(dir, 'link', '@term'), { recursive: true })
+        symlinkSync(join(TERM, 'deck', 'base'), join(dir, 'link', '@term', 'base'))
+        writeFileSync(join(dir, 'test', 'answer.tree'), 'load ../code/base\n  find answer\n\ntest <checks answer>\n  want hold, is-equal(answer(), 42)\n')
+      }
+      const testFailSetup = (dir: string): void => {
+        testSetup(dir)
+        writeFileSync(join(dir, 'test', 'answer.tree'), 'load ../code/base\n  find answer\n\ntest <checks answer>\n  want hold, is-equal(answer(), 99)\n')
+      }
+      const cliSetup = (dir: string): void => {
+        samplePkg(dir)
+        mkdirSync(join(dir, 'link', '@term'), { recursive: true })
+        symlinkSync(join(TERM, 'deck', 'base'), join(dir, 'link', '@term', 'base'))
+        writeFileSync(join(dir, 'code', 'cli.tree'), CLI_TREE)
+      }
+      const unguardedSetup = (dir: string): void => {
+        samplePkg(dir)
+        writeFileSync(join(dir, 'code', 'first.tree'), UNGUARDED)
+      }
+      const knitExistingSetup = (dir: string): void => {
+        mkdirSync(join(dir, 'tmp', 'knit', 'demo', 'project'), { recursive: true })
+      }
+      const checkBootedCli = (twin: Ran2): string => {
+        if (twin.code !== 0) return `node exit ${twin.code}, not 0`
+        const runJs = join(surfaceDir, 'dist', 'run.mjs')
+        if (!existsSync(runJs)) return 'dist/run.mjs is missing after the native run'
+        const expected: Array<[string[], number, string]> = [
+          [['say', 'alice', '--times', '5'], 0, 'alice:5\n'],
+          [['say', 'bob'], 0, 'bob:2\n'],
+          [['greet', '--loud'], 0, 'HI\n'],
+          [['--version'], 0, '0.1.0\n'],
+        ]
+        for (const [args, code, outText] of expected) {
+          const ran = spawnSync(process.execPath, [runJs, ...args], { cwd: surfaceDir, encoding: 'utf8', timeout: 10000 })
+          if (ran.status !== code || ran.stdout !== outText) {
+            return `booted run ${args.join(' ')}: exit ${ran.status}, stdout ${JSON.stringify(ran.stdout)}`
+          }
+        }
+        return ''
+      }
+      return [
+        // load
+        { verb: 'load', name: 'cleans unreferenced link offline', words: ['load', '--clean', '--offline'], setup: cleanLoadSetup, check: (twin: Ran2) => (twin.code !== 0 ? `node exit ${twin.code}` : existsSync(join(surfaceDir, 'link', '@demo', 'dep')) ? 'stale link remains' : '') },
+        { verb: 'load', name: 'initializes global base offline', words: ['load', '--global', '--offline'], setup: globalEmptySetup, env: isoEnv, check: (twin: Ran2) => (twin.code !== 0 ? `node exit ${twin.code}` : existsSync(join(surfaceDir, 'home', '.base', 'deck.tree')) ? '' : '~/.base/deck.tree missing') },
+        { verb: 'load', name: '--quiet after the verb', words: ['load', '--offline', '--quiet'] },
+        { verb: 'load', name: '--strict after the verb', words: ['load', '--offline', '--strict'] },
+        { verb: 'load', name: '--color never after the verb, NO_COLOR unset', words: ['load', '--offline', '--color', 'never'], env: colourless },
+        { verb: 'load', name: '--color always after the verb', words: ['load', '--offline', '--color', 'always'] },
+        // save
+        { verb: 'save', name: '--global without deck', words: ['save', '--global'], setup: globalEmptySetup, env: isoEnv },
+        { verb: 'save', name: '--quiet after the verb', words: ['save', '--quiet'] },
+        { verb: 'save', name: '--strict after the verb', words: ['save', '--strict'] },
+        { verb: 'save', name: '--color never after the verb, NO_COLOR unset', words: ['save', '--color', 'never'], env: colourless },
+        { verb: 'save', name: '--color always after the verb', words: ['save', '--color', 'always'] },
+        // toss
+        { verb: 'toss', name: 'removes declared dependency and link', words: ['toss', '@demo/dep'], setup: tossSetup, check: (twin: Ran2) => (twin.code !== 0 ? `node exit ${twin.code}` : existsSync(join(surfaceDir, 'link', '@demo', 'dep')) ? 'link/@demo/dep still exists' : deckRead(surfaceDir) === pkgBase ? '' : `deck.tree left ${JSON.stringify(deckRead(surfaceDir))}`) },
+        { verb: 'toss', name: '--quiet after the verb', words: ['toss', '--quiet'] },
+        { verb: 'toss', name: '--strict after the verb', words: ['toss', '--strict'] },
+        { verb: 'toss', name: '--color never after the verb, NO_COLOR unset', words: ['toss', '--color', 'never'], env: colourless },
+        { verb: 'toss', name: '--color always after the verb', words: ['toss', '--color', 'always'] },
+        // seek
+        { verb: 'seek', name: 'clean project', words: ['seek'], setup: samplePkg },
+        { verb: 'seek', name: 'missing declared package', words: ['seek'], setup: seekMissingSetup },
+        { verb: 'seek', name: 'missing declared package, --log json', words: ['seek', '--log', 'json'], setup: seekMissingSetup },
+        { verb: 'seek', name: 'missing declared package, --plain', words: ['seek', '--plain'], setup: seekMissingSetup },
+        { verb: 'seek', name: '--audit --code --sarif writes SARIF cleanly', words: ['seek', '--audit', '--code', '--sarif', 'out.sarif'], setup: samplePkg, check: (twin: Ran2) => (twin.code !== 0 ? `node exit ${twin.code}` : existsSync(join(surfaceDir, 'out.sarif')) ? '' : 'out.sarif missing') },
+        { verb: 'seek', name: '--quiet after the verb', words: ['seek', '--quiet'], setup: seekMissingSetup },
+        { verb: 'seek', name: '--strict after the verb', words: ['seek', '--strict'], setup: samplePkg },
+        { verb: 'seek', name: '--color never after the verb, NO_COLOR unset', words: ['seek', '--color', 'never'], setup: seekMissingSetup, env: colourless },
+        { verb: 'seek', name: '--color always after the verb', words: ['seek', '--color', 'always'], setup: seekMissingSetup },
+        // host
+        { verb: 'host', name: 'dry run with saved keypair', words: ['host', '--dry'], setup: hostKeySetup, env: isoEnv },
+        { verb: 'host', name: 'dry run with saved keypair, --log json', words: ['host', '--dry', '--log', 'json'], setup: hostKeySetup, env: isoEnv },
+        { verb: 'host', name: 'dry run with saved keypair, --plain', words: ['host', '--dry', '--plain'], setup: hostKeySetup, env: isoEnv },
+        { verb: 'host', name: '--quiet after the verb', words: ['host', '--dry', '--quiet'], setup: hostKeySetup, env: isoEnv },
+        { verb: 'host', name: '--strict after the verb', words: ['host', '--dry', '--strict'], setup: hostKeySetup, env: isoEnv },
+        { verb: 'host', name: '--color never after the verb, NO_COLOR unset', words: ['host', '--dry', '--color', 'never'], setup: hostKeySetup, env: isoColourless },
+        { verb: 'host', name: '--color always after the verb', words: ['host', '--dry', '--color', 'always'], setup: hostKeySetup, env: isoEnv },
+        // test-project
+        { verb: 'test-project', name: 'runs passing test merged', words: ['test', '--merged'], setup: testSetup },
+        { verb: 'test-project', name: 'runs passing test merged, --log json', words: ['test', '--merged', '--log', 'json'], setup: testSetup },
+        { verb: 'test-project', name: 'runs passing test merged, --plain', words: ['test', '--merged', '--plain'], setup: testSetup },
+        { verb: 'test-project', name: 'filters by --case merged', words: ['test', '--merged', '--case', 'checks'], setup: testSetup },
+        { verb: 'test-project', name: 'reports failing want comparison merged', words: ['test', '--merged'], setup: testFailSetup },
+        { verb: 'test-project', name: 'refuses unknown env on project', words: ['test', '--env', 'nonesuch'], setup: testSetup },
+        { verb: 'test-project', name: '--quiet after the verb', words: ['test', '--merged', '--quiet'], setup: testSetup },
+        { verb: 'test-project', name: '--strict after the verb', words: ['test', '--merged', '--strict'], setup: testSetup },
+        { verb: 'test-project', name: '--color never after the verb, NO_COLOR unset', words: ['test', '--merged', '--color', 'never'], setup: testSetup, env: colourless },
+        { verb: 'test-project', name: '--color always after the verb', words: ['test', '--merged', '--color', 'always'], setup: testSetup },
+        // boot
+        { verb: 'boot', name: 'builds CLI bundle with --out dist', words: ['boot', 'code/cli.tree', '--out', 'dist'], setup: cliSetup, env: { ...env, TERM_BOOT_MERGED: '1' }, check: checkBootedCli },
+        { verb: 'boot', name: 'runs CLI command after --', words: ['boot', 'code/cli.tree', '--', 'say', 'alice', '--times', '4'], setup: cliSetup, env: { ...env, TERM_BOOT_MERGED: '1' } },
+        { verb: 'boot', name: 'refuses non-cli --out dist', words: ['boot', 'code/base.tree', '--out', 'dist'], setup: samplePkg, env: { ...env, TERM_BOOT_MERGED: '1' } },
+        { verb: 'boot', name: '--quiet after the verb', words: ['boot', 'missing.tree', '--quiet'] },
+        { verb: 'boot', name: '--strict after the verb', words: ['boot', 'missing.tree', '--strict'] },
+        { verb: 'boot', name: '--color never after the verb, NO_COLOR unset', words: ['boot', 'missing.tree', '--color', 'never'], env: colourless },
+        { verb: 'boot', name: '--color always after the verb', words: ['boot', 'missing.tree', '--color', 'always'] },
+        // hold
+        { verb: 'hold', name: 'passes clean project', words: ['hold'], setup: samplePkg },
+        { verb: 'hold', name: 'prints JSON report on clean project', words: ['hold', '--json'], setup: samplePkg },
+        { verb: 'hold', name: 'refuses unguarded index', words: ['hold'], setup: unguardedSetup },
+        { verb: 'hold', name: 'commits baseline to hold.json', words: ['hold', '--commit'], setup: unguardedSetup, check: (twin: Ran2) => (twin.code !== 0 ? `node exit ${twin.code}` : existsSync(join(surfaceDir, 'hold.json')) && readFileSync(join(surfaceDir, 'hold.json'), 'utf8').includes('code/first.tree first index 0') ? '' : `hold.json mismatch: ${existsSync(join(surfaceDir, 'hold.json')) ? readFileSync(join(surfaceDir, 'hold.json'), 'utf8') : 'missing'}`) },
+        { verb: 'hold', name: '--quiet after the verb', words: ['hold', '--quiet'], setup: unguardedSetup },
+        { verb: 'hold', name: '--strict after the verb', words: ['hold', '--strict'], setup: samplePkg },
+        { verb: 'hold', name: '--color never after the verb, NO_COLOR unset', words: ['hold', '--color', 'never'], setup: unguardedSetup, env: colourless },
+        { verb: 'hold', name: '--color always after the verb', words: ['hold', '--color', 'always'], setup: unguardedSetup },
+        // knit
+        { verb: 'knit', name: 'refuses existing run directory', words: ['knit', 'a counter', '--name', 'demo'], setup: knitExistingSetup },
+        { verb: 'knit', name: 'thrown: missing --spec-file', words: ['knit', '--spec-file', 'missing.txt'], check: thrownOnNode },
+        { verb: 'knit', name: '--quiet after the verb', words: ['knit', '--quiet'] },
+        { verb: 'knit', name: '--strict after the verb', words: ['knit', '--strict'] },
+        { verb: 'knit', name: '--color never after the verb, NO_COLOR unset', words: ['knit', '--color', 'never'], env: colourless },
+        { verb: 'knit', name: '--color always after the verb', words: ['knit', '--color', 'always'] },
+      ] as SurfaceCase[]
+    })(),
   ]
   // GLOBALS BEFORE THE VERB (item term-self-host-001-1459): a global take written before the verb is the same take as
   // after it, short or valued, inline or not, on node and natively. Each case names the line with the take after the
@@ -1041,6 +1308,24 @@ if (!existsSync(real)) {
     { verb: 'make-project', name: '-q before the verb', words: ['-q', 'make', 'demo.tree'], after: ['make', 'demo.tree', '-q'] },
     { verb: 'work', name: '--log json before the verb', words: ['--log', 'json', 'work', '--target', 'nope', '-p', '0'], after: ['work', '--target', 'nope', '-p', '0', '--log', 'json'] },
     { verb: 'work', name: '-q before the verb', words: ['-q', 'work', '--target', 'nope', '-p', '0'], after: ['work', '--target', 'nope', '-p', '0', '-q'] },
+    { verb: 'load', name: '--log json before the verb', words: ['--log', 'json', 'load', '--offline'], after: ['load', '--offline', '--log', 'json'] },
+    { verb: 'load', name: '-q before the verb', words: ['-q', 'load', '--offline'], after: ['load', '--offline', '-q'] },
+    { verb: 'save', name: '--log json before the verb', words: ['--log', 'json', 'save'], after: ['save', '--log', 'json'] },
+    { verb: 'save', name: '-q before the verb', words: ['-q', 'save'], after: ['save', '-q'] },
+    { verb: 'toss', name: '--log json before the verb', words: ['--log', 'json', 'toss'], after: ['toss', '--log', 'json'] },
+    { verb: 'toss', name: '-q before the verb', words: ['-q', 'toss'], after: ['toss', '-q'] },
+    { verb: 'seek', name: '--log json before the verb', words: ['--log', 'json', 'seek'], after: ['seek', '--log', 'json'] },
+    { verb: 'seek', name: '-q before the verb', words: ['-q', 'seek'], after: ['seek', '-q'] },
+    { verb: 'host', name: '--log json before the verb', words: ['--log', 'json', 'host', '--dry'], after: ['host', '--dry', '--log', 'json'] },
+    { verb: 'host', name: '-q before the verb', words: ['-q', 'host', '--dry'], after: ['host', '--dry', '-q'] },
+    { verb: 'test-project', name: '--log json before the verb', words: ['--log', 'json', 'test'], after: ['test', '--log', 'json'] },
+    { verb: 'test-project', name: '-q before the verb', words: ['-q', 'test'], after: ['test', '-q'] },
+    { verb: 'boot', name: '--log json before the verb', words: ['--log', 'json', 'boot', 'missing.tree'], after: ['boot', 'missing.tree', '--log', 'json'] },
+    { verb: 'boot', name: '-q before the verb', words: ['-q', 'boot', 'missing.tree'], after: ['boot', 'missing.tree', '-q'] },
+    { verb: 'hold', name: '--log json before the verb', words: ['--log', 'json', 'hold'], after: ['hold', '--log', 'json'] },
+    { verb: 'hold', name: '-q before the verb', words: ['-q', 'hold'], after: ['hold', '-q'] },
+    { verb: 'knit', name: '--log json before the verb', words: ['--log', 'json', 'knit'], after: ['knit', '--log', 'json'] },
+    { verb: 'knit', name: '-q before the verb', words: ['-q', 'knit'], after: ['knit', '-q'] },
   ]
   for (const one of BEFORE_CASES) {
     const dir = join(out, 'surface')
@@ -1106,16 +1391,16 @@ if (!existsSync(real)) {
   const PINNED_NATIVE = 'term [command]'
   const firstLine = (text: string): string => text.slice(0, Math.max(0, text.indexOf('\n')))
   const afterFirst = (text: string): string => text.slice(text.indexOf('\n') + 1)
-  for (const words of [['--version'], ['make', '--help'], ['self', '--help'], ['--help']]) {
+  for (const words of [['--version'], ['make', '--help'], ['self', '--help'], ['--help'], ['--hint'], ['make', '--hint'], ['knit', '--hint']]) {
     const ask = { words, cwd: empty, env }
     const twin = await run(['node', LINE], ask)
     const native = await run([real], ask)
     const shown = words.join(' ')
     ok(`real: term ${shown} exit equals node's`, native.code === twin.code, `node ${twin.code}, native ${native.code}`)
-    if (shown === '--help') {
-      ok(`real: term --help line 1 on node is the pinned ${JSON.stringify(PINNED_NODE)}`, firstLine(twin.out) === PINNED_NODE, JSON.stringify(firstLine(twin.out)))
-      ok(`real: term --help line 1 natively is the pinned ${JSON.stringify(PINNED_NATIVE)}`, firstLine(native.out) === PINNED_NATIVE, JSON.stringify(firstLine(native.out)))
-      ok('real: term --help stdout equals node\'s byte for byte from line 2 on', afterFirst(native.out) === afterFirst(twin.out) && twin.out.length > 0, `node ${JSON.stringify(afterFirst(twin.out).slice(0, 400))}\nnative ${JSON.stringify(afterFirst(native.out).slice(0, 400))}`)
+    if (shown === '--help' || shown === '--hint') {
+      ok(`real: term ${shown} line 1 on node is the pinned ${JSON.stringify(PINNED_NODE)}`, firstLine(twin.out) === PINNED_NODE, JSON.stringify(firstLine(twin.out)))
+      ok(`real: term ${shown} line 1 natively is the pinned ${JSON.stringify(PINNED_NATIVE)}`, firstLine(native.out) === PINNED_NATIVE, JSON.stringify(firstLine(native.out)))
+      ok(`real: term ${shown} stdout equals node's byte for byte from line 2 on`, afterFirst(native.out) === afterFirst(twin.out) && twin.out.length > 0, `node ${JSON.stringify(afterFirst(twin.out).slice(0, 400))}\nnative ${JSON.stringify(afterFirst(native.out).slice(0, 400))}`)
     } else {
       ok(`real: term ${shown} stdout equals node's byte for byte`, native.out === twin.out && twin.out.length > 0, `node ${JSON.stringify(twin.out.slice(0, 400))}\nnative ${JSON.stringify(native.out.slice(0, 400))}`)
     }

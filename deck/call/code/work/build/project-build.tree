@@ -87,6 +87,7 @@ load ./build-input
   find place-problem
 
 load ./project-resolving
+  find source
   find make-project-resolver
 
 load ./kept-answers
@@ -100,6 +101,10 @@ load ./host-faces
 load ../cache/compile-store
   find project-cache
   find make-parse-memo
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
 
 load ../output/printer-input
   find problem-entry
@@ -243,7 +248,7 @@ task compile-project
         walk result/open-claims
           take claim
           save open/{claim}, true
-        add-result-owed(obligations, json-field(result, <obligations>))
+        add-result-owed(obligations, result/obligations)
         # a mill definition is checked, not built: it has no output
         fork test, is-equal(role, <mill>)
           hold
@@ -349,16 +354,24 @@ task resolve-for-hands
           case none
             save host-how, void
         save found, call-resolve(path, from, host-how)
-        fork test, json-is-null(found)
+        fork test, not(is-value-present(found))
           hold
             back make none
-        save file, text-or-empty(json-field(found, <file>))
-        save text, text-or-empty(json-field(found, <text>))
-        save shadowed, text-or-empty(json-field(found, <shadowed>))
-        fork test, is-unequal(shadowed, <>)
-          hold
-            back make(some, make(module-source, bind(file, file), bind(text, text), bind(shadowed, shadowed)))
-        back make(some, make(module-source, bind(file, file), bind(text, text)))
+        sift found
+          case source
+            save hid, text-or-empty(found/shadowed)
+            fork test, is-unequal(hid, <>)
+              hold
+                back make(some, make(module-source, bind(file, found/file), bind(text, found/text), bind(shadowed, hid)))
+            back make(some, make(module-source, bind(file, found/file), bind(text, found/text)))
+          miss
+            save file, text-or-empty(json-field(found, <file>))
+            save text, text-or-empty(json-field(found, <text>))
+            save shadowed, text-or-empty(json-field(found, <shadowed>))
+            fork test, is-unequal(shadowed, <>)
+              hold
+                back make(some, make(module-source, bind(file, file), bind(text, text), bind(shadowed, shadowed)))
+            back make(some, make(module-source, bind(file, file), bind(text, text)))
       halt take
         take problem
         back make none
@@ -379,6 +392,29 @@ task clean-task-of
 
   back value
 
+bind is-value-present
+  take value, like dynamic
+  like boolean
+  case node
+    text <($value !== undefined && $value !== null)>
+  case browser
+    text <($value !== undefined && $value !== null)>
+  case rust
+    text <(!($value).is::\<()\>() )>
+  case swift
+    text <(!($value is Void))>
+  case kotlin
+    text <($value !== Unit)>
+
+task parse-module-fn-of
+  take value, like dynamic
+  like task
+    take unit, like module-source
+    like parse-result
+  mark private
+
+  back value
+
 task parse-task-of
   take value, like dynamic
   like task
@@ -386,14 +422,67 @@ task parse-task-of
     like parse-result
   mark private
 
-  back value
+  save call-parse, parse-module-fn-of(value)
+  back
+    task
+      take unit, like token-source
+      like parse-result
+      back call-parse(make(module-source, bind(file, unit/file), bind(text, unit/text)))
+
+bind walked-typed-of
+  take value, like dynamic
+  like maybe, like hash, like text, like walked-module
+  case node
+    text <($value instanceof Map ? \{ form: "some", value: $value \} : \{ form: "none" \})>
+  case browser
+    text <($value instanceof Map ? \{ form: "some", value: $value \} : \{ form: "none" \})>
+  case rust
+    text <if let Some(m) = ($value).downcast_ref::\<std::rc::Rc\<std::cell::RefCell\<TermMap\<String, WalkedModule\>\>\>\>() \{ Maybe::Some \{ value: m.clone() \} \} else \{ Maybe::None \}>
+  case swift
+    text <(($value as? [String: WalkedModule]).map \{ Maybe.some($0) \} ?? Maybe.none)>
+  case kotlin
+    text <((($value as? MutableMap\<String, WalkedModule\>)?.let \{ Maybe.Some(it) \}) ?: Maybe.None)>
+
+bind walked-dynamic-of
+  take value, like dynamic
+  like maybe, like hash, like text, like dynamic
+  case node
+    text <(\{ form: "none" \})>
+  case browser
+    text <(\{ form: "none" \})>
+  case rust
+    text <if let Some(m) = ($value).downcast_ref::\<std::rc::Rc\<std::cell::RefCell\<TermMap\<String, std::rc::Rc\<dyn std::any::Any\>\>\>\>\>() \{ Maybe::Some \{ value: m.clone() \} \} else \{ Maybe::None \}>
+  case swift
+    text <(($value as? [String: Any]).map \{ Maybe.some($0) \} ?? Maybe.none)>
+  case kotlin
+    text <((($value as? MutableMap\<String, Any\>)?.let \{ Maybe.Some(it) \}) ?: Maybe.None)>
 
 task walked-of
   take value, like dynamic
   like hash, like text, like walked-module
   mark private
 
-  back value
+  sift walked-typed-of(value)
+    case some
+      link typed-map
+      back typed-map
+    case none
+      save out, like hash, like text, like walked-module
+        make hash
+      sift walked-dynamic-of(value)
+        case some
+          link dyn-map
+          walk dyn-map/keys()
+            take file
+            save item, dyn-map/get(file)
+            sift item
+              case walked-module
+                save out/{file}, item
+              miss
+                save skipped, 0
+        case none
+          save nothing, 0
+      back out
 
 # One file compiled through compile/program-entry.tree `compile-text`, with the build lane's resolver, cache (a
 # `CompileCache` or `cleanView` whose `state` and optional `isClean` are read off it), shared parse and walk memos,
@@ -414,20 +503,16 @@ task compile-build-file
 
   save cache, like maybe, like compile-cache
     make none
-  save raw-state, json-field(store, <state>)
-  fork test, not(json-is-null(raw-state))
-    hold
-      save state-record, compile-cache-of(raw-state)
-      save cache, make(some, state-record)
   save clean
     task
       take path, like text
       like boolean
       back true
-  save raw-clean, json-field(store, <isClean>)
-  fork test, not(json-is-null(raw-clean))
+  fork test, is-value-present(store)
     hold
-      save clean, clean-task-of(raw-clean)
+      save state-record, compile-cache-state(store)
+      save cache, make(some, state-record)
+      save clean, compile-cache-clean(store)
   save decks
     task
       take path, like text
@@ -607,18 +692,20 @@ task add-result-owed
   take from, like dynamic
   like void
 
-  fork test, and(is-unequal(from, void), not(json-is-null(from)))
+  fork test, is-value-present(from)
     hold
       sift from
         case owed
           add-owed(into, from)
         miss
-          sift decode-owed(from)
-            case some
-              link got
-              add-owed(into, got)
-            case none
-              save dropped, 0
+          fork test, not(json-is-null(from))
+            hold
+              sift decode-owed(from)
+                case some
+                  link got
+                  add-owed(into, got)
+                case none
+                  save dropped, 0
 
 task items-of
   take value, like dynamic

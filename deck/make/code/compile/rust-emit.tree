@@ -408,6 +408,7 @@ form rust-state
   link current-raising, like boolean
   link current-params, like hash, like text, like boolean
   link current-result, like maybe, like type
+  link current-fn, like text
   link closure-hint, like maybe, like type
   # the generic names of the callee whose slot gave `closure-hint`, which mean nothing where the closure is written
   link closure-hint-letters, like list, like text
@@ -499,6 +500,7 @@ task new-rust-state
       bind current-raising, false
       bind current-params, make hash
       bind current-result, make none
+      bind current-fn, <>
       bind closure-hint, make none
       bind closure-hint-letters, make list
       bind slot-param-types, make hash
@@ -1620,6 +1622,54 @@ task plain-list
 # type. A read or a call whose own type is unknown is already the boxed dynamic, and so is one whose type is `dynamic`,
 # a native module's answer: a channel's `receive` hands back the `Rc<dyn Any>` it was sent, and boxing that again put
 # an `Rc` where the receiver's downcast wanted the message (test/compile/roundtrip.ts, the two Rust channel programs)
+# A closure, task local or top-level task boxed into an `unknown` or `dynamic` slot must coerce to its trait-object type
+# `Rc<dyn Fn(...)>` so a caller's `downcast_ref::<Rc<dyn Fn(...)>>` succeeds instead of seeing the uncoerced closure or
+# function-item type. Leaves unresolved generic signatures uncoerced so type inference stays free
+task box-function
+  take value, like expression
+  take rendered, like text
+  take facts, like rust-facts
+  like text
+  mark private
+
+  sift expression-type(value)
+    case some
+      link known
+      sift known
+        case function
+          link fn-params
+          link fn-result
+          link fn-effects
+          save has-free, false
+          walk collect-vars(make(some, known))
+            take id
+            fork test, not(facts/context/var-names/has(id))
+              hold
+                save has-free, true
+          fork test, has-free
+            hold
+              back <>
+          save form, form-of(value)
+          save unraised, or(is-equal(form, <closure>), and(is-equal(form, <variable>), starts-with(rendered, <std::rc::Rc::new(>)))
+          save clean-effects, make list
+          walk fn-effects
+            take effect
+            save is-halt, and(is-unequal(effect, <halt kink>), starts-with(effect, <halt >))
+            fork test, not(and(unraised, is-halt))
+              hold
+                push(clean-effects, effect)
+          save shaped
+            make type/function
+              bind params, fn-params
+              bind result, fn-result
+              bind effects, clean-effects
+          save fn-type, spell-type(shaped, facts)
+          back <(\{ let __fn: {fn-type} = {rendered}; std::rc::Rc::new(__fn) as std::rc::Rc\<dyn std::any::Any\> \})>
+        miss
+          back <>
+    case none
+      back <>
+
 task box-unknown
   take into, like maybe, like type
   take value, like expression
@@ -1658,6 +1708,12 @@ task box-unknown
   fork test, or(is-equal(kind, <array>), is-equal(kind, <map>))
     hold
       back <(std::rc::Rc::\<{spell(expression-type(value), facts)}\>::new({rendered}) as std::rc::Rc\<dyn std::any::Any\>)>
+  fork test, is-equal(kind, <function>)
+    hold
+      save fn-boxed, box-function(value, rendered, facts)
+      fork test, is-unequal(fn-boxed, <>)
+        hold
+          back fn-boxed
   back <(std::rc::Rc::new({rendered}) as std::rc::Rc\<dyn std::any::Any\>)>
 
 # the kind a value answers, seen through an `await` the async pass wrapped round a call after checking: that await
@@ -2279,7 +2335,20 @@ task collection-expr
   save arg, make list
   walk args
     take one
+    take arg-at
+    save outer-slot, st/value-slot
+    fork test, and(and(is-equal(op/kind, <array>), is-equal(name, <push>)), is-equal(arg-at, 0))
+      hold
+        sift element-of(expression-type(op-target))
+          case some
+            link elem
+            fork test, is-equal(kind-of(make(some, elem)), <function>)
+              hold
+                save st/value-slot, make(some, elem)
+          case none
+            save nothing, 0
     push(arg, owned(one, st, facts))
+    save st/value-slot, outer-slot
   save first, <>
   fork test, is-above(arg/length, 0)
     hold
@@ -4255,18 +4324,47 @@ task emit-member
         hold
           note-clone(given, st, facts)
           back <(\{ let __shared_read = {member-path(node, st, facts)}.clone(); __shared_read \})>
-      # a field of a caught exception, read: cloned out of the carrier
-      sift member-target
-        case variable
-          link variable-name
-          fork test, and(st/caught-names/has(variable-name), not(copy-type(given)))
+      # a field read off a subscript, a shared ancestor, or a borrowed/slice/lent/caught carrier: cloned rather than moved out
+      fork test, and(is-unequal(kind-of(given), <>), not(copy-type(given)))
+        hold
+          save alias-root, variable-name-of(member-target)
+          fork test, and(not(and(is-variable(member-target), and(facts/aliases/has(alias-root), not(st/local-names/has(alias-root))))), member-needs-clone(member-target, st, facts))
             hold
+              note-clone(given, st, facts)
               back <{member-path(node, st, facts)}.clone()>
-        miss
-          save nothing, 0
       back member-path(node, st, facts)
     miss
       back <>
+
+# whether a member's target holds a borrow/subscript/shared ancestor so reading a field cannot move out of it
+task member-needs-clone
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  fork test, is-shared(resolved-type(target, st, facts), facts)
+    hold
+      back true
+  sift target
+    case variable
+      link variable-name
+      back or(or(st/borrowed-names/has(variable-name), st/slice-names/has(variable-name)), or(st/lent-names/has(variable-name), st/caught-names/has(variable-name)))
+    case member
+      link inner-target
+      link inner-name
+      link inner-index
+      sift inner-index
+        case some
+          back true
+        case none
+          fork test, is-digit-text(inner-name)
+            hold
+              back true
+          back member-needs-clone(inner-target, st, facts)
+    miss
+      back false
 
 # the expression's checked type, filled in from a closure's slot parameter type when the parameter had no `like`
 # written on it, so a field read off it (`req/path`) sees the slot's struct rather than `Rc<dyn Any>`
@@ -4362,6 +4460,26 @@ task is-some-expression
     case none
       back false
 
+# a direct self-recursive async call must be boxed in `Box::pin(...)` before `.await` so rustc can size the future (E0733)
+task pin-await
+  take inner, like text
+  take await-expr, like expression
+  take st, like rust-state
+  like text
+  mark private
+
+  fork test, is-equal(st/closure-depth, 0)
+    hold
+      sift await-expr
+        case call
+          link call-callee
+          fork test, and(is-variable(call-callee), is-equal(variable-name-of(call-callee), st/current-fn))
+            hold
+              back <std::boxed::Box::pin({inner})>
+        miss
+          save nothing, 0
+  back inner
+
 task emit-await
   take node, like expression
   take st, like rust-state
@@ -4377,7 +4495,7 @@ task emit-await
       fork test, slot-call-raises(await-expr, st)
         hold
           push(st/awaited-calls, await-expr)
-          save inner, emit-expr(await-expr, st, facts)
+          save inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st)
           back <{inner}.await{raise-suffix(st, frames-of(await-expr))}>
       sift await-expr
         case call
@@ -4388,7 +4506,7 @@ task emit-await
               fork test, facts/raising/has(variable-name)
                 hold
                   push(st/awaited-calls, await-expr)
-                  save inner, emit-expr(await-expr, st, facts)
+                  save inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st)
                   back <{inner}.await{raise-suffix(st, frames-of(await-expr))}>
             miss
               save nothing, 0
@@ -4402,7 +4520,7 @@ task emit-await
               back emit-expr(await-expr, st, facts)
         miss
           save nothing, 0
-      back <{emit-expr(await-expr, st, facts)}.await>
+      back <{pin-await(emit-expr(await-expr, st, facts), await-expr, st)}.await>
     miss
       back <>
 
@@ -5692,7 +5810,8 @@ task emit-call
                     push(hoisted, <let __lend_{i} = {get(arg-list, i)};>)
                     save arg-list/{i}, <__lend_{i}>
 
-      save unit, or(is-equal(kind-of(call-type), <>), is-equal(kind-of(call-type), <unit>))
+      save awaited-call, or(is-in-list(st/awaited-calls, node, facts), or(is-async-call(call-callee, facts), function-async(expression-type(call-callee))))
+      save unit, and(not(awaited-call), or(is-equal(kind-of(call-type), <>), is-equal(kind-of(call-type), <unit>)))
       save fresh, and(and(not(raw), callee-variable), and(not(local-callee), facts/fresh-lists/has(callee-name)))
 
       # a call to a task that only fills a list is the list made in one allocation
@@ -6533,7 +6652,8 @@ task emit-let
       save boxed-kind, held-kind-of-node(let-init, facts)
       fork test, and(or(is-equal(kind-of(let-type), <unknown>), is-equal(kind-of(let-type), <dynamic>)), and(is-unequal(boxed-kind, <unknown>), is-unequal(boxed-kind, <dynamic>)))
         hold
-          back <let {mut-of(let-name, st)}{vname(let-name)}: std::rc::Rc\<dyn std::any::Any\> = std::rc::Rc::new({owned(let-init, st, facts)});>
+          save boxed-init, bare(box-unknown(let-type, let-init, owned(let-init, st, facts), facts))
+          back <let {mut-of(let-name, st)}{vname(let-name)}: std::rc::Rc\<dyn std::any::Any\> = {boxed-init};>
       # a call whose type argument nothing constrains: the argument is any type, so the binding names it `()`
       save init-call, false
       sift let-init
@@ -6689,19 +6809,115 @@ task emit-append
       save nothing, 0
   back <{pushed}.push_str(&{emit-expr(append/rest, st, facts)});>
 
-# a field of a match subject written in the arm that narrowed it to `label`: the value is read first (a clone of the
-# subject when it holds it), then the subject's case is written through `&mut`, its payload made unique when an `Rc`
-# shares it (decision 115 section 3)
-task arm-write
+# root variable of a plain unindexed member chain (`one/span/file` -> `one`, `one/items/0` -> empty)
+task plain-member-root
+  take node, like expression
+  like text
+  mark private
+
+  sift node
+    case variable
+      link variable-name
+      back variable-name
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back <>
+        case none
+          fork test, and(is-digit-text(member-name), is-equal(kind-of-node(member-target), <array>))
+            hold
+              back <>
+          back plain-member-root(member-target)
+    miss
+      back <>
+
+form arm-target
+  link root, like expression
+  link label, like text
+  link field, like text
+  link suffix, like list, like text
+
+# an unindexed member chain rooted at a narrowed match subject (`one/span` or `one/span/file`) whose inner steps are
+# value fields rather than `mark shared` handles or collections
+task arm-write-target
   take target, like expression
-  take label, like text
-  take field-name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like maybe, like arm-target
+  mark private
+
+  sift target
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back make none
+        case none
+          save nothing, 0
+      save target-kind, kind-of-node(member-target)
+      fork test, or(and(is-digit-text(member-name), is-equal(target-kind, <array>)), is-shared(expression-type(member-target), facts))
+        hold
+          back make none
+      sift member-target
+        case variable
+          link arm-root
+          fork test, st/narrowing/has(arm-root)
+            hold
+              save arm-label, st/narrowing/get(arm-root)
+              fork test, has-text(arm-case-fields(member-target, arm-label, facts), member-name)
+                hold
+                  save made
+                    make arm-target
+                      bind root, member-target
+                      bind label, arm-label
+                      bind field, member-name
+                      bind suffix, make list
+                  back make(some, made)
+          back make none
+        case member
+          sift arm-write-target(member-target, st, facts)
+            case some
+              link inner
+              save suffix, make list
+              walk inner/suffix
+                take part
+                push(suffix, part)
+              push(suffix, member-name)
+              save made
+                make arm-target
+                  bind root, inner/root
+                  bind label, inner/label
+                  bind field, inner/field
+                  bind suffix, suffix
+              back make(some, made)
+            case none
+              back make none
+        miss
+          back make none
+    miss
+      back make none
+
+# a field (or nested value subfield) of a match subject written in the arm that narrowed it to `label`: the value is
+# read first (a clone of the subject when it holds it), then the subject's case is written through `&mut`, its payload
+# made unique when an `Rc` shares it (decision 115 section 3)
+task arm-write
+  take assign-target, like expression
+  take found, like arm-target
+  take op, like text
   take value, like expression
   take st, like rust-state
   take facts, like rust-facts
   like text
   mark private
 
+  save target, found/root
+  save label, found/label
+  save field-name, found/field
   save subject-name, variable-name-of(target)
   save owner, named-of(expression-type(target))
   fork test, and(is-equal(owner, <>), facts/variant-owner/has(label))
@@ -6715,6 +6931,11 @@ task arm-write
       save has-payload, true
     case none
       save nothing, 0
+  save tail, <>
+  walk found/suffix
+    take sub
+    save tail, <{tail}.{snake(sub)}>
+  save nested, is-above(found/suffix/length, 0)
   save holder, <std::rc::Rc>
   fork test, facts/boxed-forms/has(owner)
     hold
@@ -6723,27 +6944,44 @@ task arm-write
   fork test, is-equal(variable-name-of(value), subject-name)
     hold
       save value-text, <{vname(subject-name)}.clone()>
-      fork test, and(not(has-payload), facts/recursive-fields/has(key))
+      fork test, and(not(nested), and(not(has-payload), facts/recursive-fields/has(key)))
         hold
           save value-text, <{holder}::new({value-text})>
     miss
-      fork test, facts/field-lists/has(key)
+      fork test, and(not(nested), facts/field-lists/has(key))
         hold
           save value-text, plain-list(value, st, facts)
         miss
-          save value-text, bare(owned(value, st, facts))
-          fork test, and(not(has-payload), facts/recursive-fields/has(key))
+          save st/infer-free, is-form(value, <record>)
+          save assigned-text, owned(value, st, facts)
+          save st/infer-free, false
+          save value-text, bare(box-unknown(expression-type(assign-target), value, assigned-text, facts))
+          fork test, and(not(nested), and(not(has-payload), facts/recursive-fields/has(key)))
             hold
               save value-text, <{holder}::new({value-text})>
   save subject-text, vname(subject-name)
+  fork test, st/cell-vars/has(subject-name)
+    hold
+      save subject-text, <*{vname(subject-name)}.borrow_mut()>
   fork test, has-payload
     hold
       save through, <__w>
       fork test, not(facts/boxed-forms/has(owner))
         hold
           save through, <std::rc::Rc::make_mut(__w)>
-      back <\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)}(__w) = &mut {subject-text} \{ {through}.{snake(field-name)} = __arm; \} \}>
-  back <\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)} \{ {snake(field-name)}: __w, .. \} = &mut {subject-text} \{ *__w = __arm; \} \}>
+      back <\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)}(__w) = &mut {subject-text} \{ {through}.{snake(field-name)}{tail} {op} __arm; \} \}>
+  fork test, not(nested)
+    hold
+      back <\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)} \{ {snake(field-name)}: __w, .. \} = &mut {subject-text} \{ *__w {op} __arm; \} \}>
+  save deref-target, <(*__w){tail}>
+  fork test, facts/recursive-fields/has(key)
+    hold
+      fork test, facts/boxed-forms/has(owner)
+        hold
+          save deref-target, <(**__w){tail}>
+        miss
+          save deref-target, <std::rc::Rc::make_mut(__w){tail}>
+  back <\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)} \{ {snake(field-name)}: __w, .. \} = &mut {subject-text} \{ {deref-target} {op} __arm; \} \}>
 
 task emit-assign
   take node, like statement
@@ -6782,17 +7020,14 @@ task emit-assign
               # concrete value failed rustc (E0308 expected `Rc<dyn Any>`, found `DevServer`, term-self-host-001-1094)
               save value, bare(box-unknown(expression-type(assign-target), assign-value, owned(assign-value, st, facts), facts))
               back <\{ let __shared_value = {value}; {member-path(member-target, st, facts)}.borrow_mut().{snake(member-name)} {op} __shared_value; \}>
-          # a field of a match subject written in the arm that narrowed it: the subject's own case is written, never the
-          # arm's local (decision 115 section 3)
-          fork test, and(not(has-index), is-equal(op, <=>))
-            hold
-              save arm-root, variable-name-of(member-target)
-              fork test, and(is-unequal(arm-root, <>), st/narrowing/has(arm-root))
-                hold
-                  save arm-label, st/narrowing/get(arm-root)
-                  fork test, has-text(arm-case-fields(member-target, arm-label, facts), member-name)
-                    hold
-                      back arm-write(member-target, arm-label, member-name, assign-value, st, facts)
+          # a field (or nested value subfield) of a match subject written in the arm that narrowed it: the subject's own
+          # case is written, never the arm's local (decision 115 section 3)
+          sift arm-write-target(assign-target, st, facts)
+            case some
+              link found
+              back arm-write(assign-target, found, op, assign-value, st, facts)
+            case none
+              save nothing, 0
           # a write to a list slot or a map entry by a computed key goes through `borrow_mut`, the value and the key
           # computed first. A literal slot, `save xs/0, ...`, is a member named `0`: the same write at that index
           save literal, false
@@ -6927,6 +7162,27 @@ task emit-assign
 
 # ---- an expression statement ----
 
+task emit-push-item
+  take list-type, like maybe, like type
+  take item, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+  mark private
+
+  save outer-slot, st/value-slot
+  sift element-of(list-type)
+    case some
+      link elem
+      fork test, is-equal(kind-of(make(some, elem)), <function>)
+        hold
+          save st/value-slot, make(some, elem)
+    case none
+      save nothing, 0
+  save rendered, owned(item, st, facts)
+  save st/value-slot, outer-slot
+  back bare(box-pushed(list-type, item, rendered, facts))
+
 task emit-expression-statement
   take node, like statement
   take st, like rust-state
@@ -6950,7 +7206,7 @@ task emit-expression-statement
                   save list, variable-name-of(get(call-args, 0))
                   fork test, and(is-unequal(list, <>), st/owned-names/has(list))
                     hold
-                      back <{vname(list)}.push({bare(box-pushed(expression-type(get(call-args, 0)), get(call-args, 1), owned(get(call-args, 1), st, facts), facts))});>
+                      back <{vname(list)}.push({emit-push-item(expression-type(get(call-args, 0)), get(call-args, 1), st, facts)});>
             case member
               sift collection-call(call-callee)
                 case some
@@ -6958,7 +7214,7 @@ task emit-expression-statement
                   save list, variable-name-of(op/target)
                   fork test, and(and(is-equal(op/kind, <array>), is-equal(op/op, <push>)), and(is-unequal(list, <>), st/owned-names/has(list)))
                     hold
-                      back <{vname(list)}.push({bare(box-pushed(expression-type(op/target), get(call-args, 0), owned(get(call-args, 0), st, facts), facts))});>
+                      back <{vname(list)}.push({emit-push-item(expression-type(op/target), get(call-args, 0), st, facts)});>
                 case none
                   save nothing, 0
             miss
@@ -7909,14 +8165,10 @@ task emit-seq-for-each
       fork test, and(is-unequal(walked-name, <>), st/lent-names/has(walked-name))
         hold
           save lent-as, st/lent-names/get(walked-name)
-      # an inner list of a list of lists that owns it, only read in the walk: read in place
+      save outer-lent, st/lent-names
+      save outer-owned, st/owned-names
+      # an inner list of a list of lists that owns it, only read in the walk: read in place when iterated by reference
       save inner, facts/owns-inner-walk(node)
-      fork test, inner
-        hold
-          st/lent-names/set(for-each-item, <read>)
-          fork test, is-unequal(lent-as, <read>)
-            hold
-              st/owned-names/set(for-each-item, false)
       # a list lent for reading cannot change under the walk: an iterator. Nor can a written list whose walk never
       # mentions it
       save untouched, false
@@ -7933,7 +8185,9 @@ task emit-seq-for-each
           fork test, has-index
             hold
               save each, <(__at, __item) in {frames}.iter().enumerate()>
+          clear-loop-item(for-each-item, outer-lent, outer-owned, st)
           save walked, emit-block(for-each-body, add(depth, 1), st, facts)
+          restore-loop-scope(outer-lent, outer-owned, st)
           back <{named}for {each} \{\n{pad(add(depth, 1))}let {item-mut}{vname(for-each-item)} = __item.to_string(); {index}\n{trace-line}{budget}{walked}\n{pad(depth)}\}>
       save path, owned-path(for-each-iterable, facts)
       fork test, or(and(or(is-equal(lent-as, <read>), untouched), is-unequal(walked-name, <>)), path)
@@ -7962,7 +8216,20 @@ task emit-seq-for-each
               save widened, copy-flags(st/borrowed-names)
               widened/set(for-each-item, true)
               save st/borrowed-names, widened
+          fork test, and(inner, by-ref)
+            hold
+              save next-lent, copy-texts(outer-lent)
+              next-lent/set(for-each-item, <read>)
+              save st/lent-names, next-lent
+              fork test, is-unequal(lent-as, <read>)
+                hold
+                  save next-owned, copy-flags(outer-owned)
+                  next-owned/set(for-each-item, false)
+                  save st/owned-names, next-owned
+            miss
+              clear-loop-item(for-each-item, outer-lent, outer-owned, st)
           save walked, emit-block(for-each-body, add(depth, 1), st, facts)
+          restore-loop-scope(outer-lent, outer-owned, st)
           save st/borrowed-names, outer-borrowed
           save bound, element
           fork test, by-ref
@@ -7978,14 +8245,43 @@ task emit-seq-for-each
       fork test, and(is-equal(lent-as, <write>), is-unequal(walked-name, <>))
         hold
           save list, vname(walked-name)
-          back <\{ let mut __at: usize = 0; {named}while __at \< {list}.len() \{ let {item-mut}{vname(for-each-item)} = {list}[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\} \}>
+          clear-loop-item(for-each-item, outer-lent, outer-owned, st)
+          save walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
+          restore-loop-scope(outer-lent, outer-owned, st)
+          back <\{ let mut __at: usize = 0; {named}while __at \< {list}.len() \{ let {item-mut}{vname(for-each-item)} = {list}[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
       save walked, emit-expr(for-each-iterable, st, facts)
-      back <\{ let __walked = &({walked}); let mut __at: usize = 0; {named}while __at \< __walked.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __walked.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\} \}>
+      clear-loop-item(for-each-item, outer-lent, outer-owned, st)
+      save walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
+      restore-loop-scope(outer-lent, outer-owned, st)
+      back <\{ let __walked = &({walked}); let mut __at: usize = 0; {named}while __at \< __walked.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __walked.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
   # a walk that names its index enumerates, `i64` because that is what a Term number is here
   fork test, has-index
     hold
       back <{named}for ({vname(for-each-index)}, {item-mut}{vname(for-each-item)}) in {iterable}.into_iter().enumerate().map(|(i, v)| (i as i64, v)) \{\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
   back <{named}for {item-mut}{vname(for-each-item)} in {iterable} \{\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
+
+task clear-loop-item
+  take name, like text
+  take outer-lent, like hash, like text, like text
+  take outer-owned, like hash, like text, like boolean
+  take st, like rust-state
+  mark private
+
+  save next-lent, copy-texts(outer-lent)
+  next-lent/delete(name)
+  save st/lent-names, next-lent
+  save next-owned, copy-flags(outer-owned)
+  next-owned/delete(name)
+  save st/owned-names, next-owned
+
+task restore-loop-scope
+  take outer-lent, like hash, like text, like text
+  take outer-owned, like hash, like text, like boolean
+  take st, like rust-state
+  mark private
+
+  save st/lent-names, outer-lent
+  save st/owned-names, outer-owned
 
 task emit-if
   take node, like statement
@@ -8690,6 +8986,7 @@ task emit-case-arm
       save st/narrowed-fields, next-nf
       save written-sf, make list
       written-subject-fields-into(statement-handles(branch/body), subject-var, written-sf)
+      written-nested-subject-fields-into(statement-handles(branch/body), subject-var, written-sf)
       fork test, is-above(written-sf/length, 0)
         hold
           save next-wf, copy-texts(st/written-arm-fields)
@@ -8989,8 +9286,7 @@ task writes-field-of
             link written-target
             sift written-target
               case member
-                link written-holder
-                fork test, is-equal(variable-name-of(written-holder), name)
+                fork test, is-equal(plain-member-root(written-target), name)
                   hold
                     back true
               miss
@@ -9875,6 +10171,8 @@ task emit-function
       save previous-async, st/current-async
       save st/current-async, fn-async
       save previous-result, st/current-result
+      save previous-fn, st/current-fn
+      save st/current-fn, fn-name
       save previous-params, st/current-params
       # its parameters and every name its body binds (`bound-names-into`): a call through one is never the task of
       # that name, so it takes no `?` (seam-0029)
@@ -9993,6 +10291,7 @@ task emit-function
       save st/current-raising, previous-raising
       save st/current-async, previous-async
       save st/current-result, previous-result
+      save st/current-fn, previous-fn
       save st/fn-returns-array, previous-returns-array
       save st/lent-names, previous-lent
       save st/owned-names, previous-owned

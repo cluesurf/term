@@ -5,8 +5,8 @@
 
 import { existsSync, readFileSync, statSync } from 'fs'
 import path from 'path'
-import { parseRoleFile, matchRoleRule } from '@cluesurf/deck.tree'
-import type { RoleConfig, RoleRule } from '@cluesurf/deck.tree'
+import { parseRoleFile, matchRoleRule } from '@term/deck/code/package/role'
+import type { RoleConfig, RoleRule } from '@term/deck/code/form'
 import { manifestValueOf } from '@term/call/code/manifest-name'
 import * as port from '@term/call/code/role-check'
 
