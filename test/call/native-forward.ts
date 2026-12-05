@@ -670,7 +670,7 @@ if (!existsSync(real)) {
     text
       .replace(/\d\d:\d\d:\d\d\.\d\d\d/g, 'HH:MM:SS.mmm')
       // under --color always the unit is coloured apart from its number: `3\e[90mms\e[0m` or `1.18\e[90ms\e[0m` (must run before plain elapsed mask so `\e[90ms` is not misread as `90ms`)
-      .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2$3')
+      .replace(/\b\d+(\.\d+)?(\x1b\[\d+m)(ms|s)\b/g, 'ELAPSED$2UNIT')
       .replace(/(?<!\x1b\[)\b\d+(\.\d+)?(ms|s)\b/g, 'ELAPSED')
       // --log json and hunt --json give elapsed time as a number field, as the line view's `4ms`
       .replace(/"ms":\s*\d+(\.\d+)?/g, '"ms":ELAPSED')

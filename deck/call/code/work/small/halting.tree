@@ -844,6 +844,11 @@ task netstat-pids
   fork
     mark unsafe
     save text, run-output(<netstat>, args, 0)
+    # on macOS, an empty netstat output (missing the table header) means netstat could not read the kernel table;
+    # return none so pids-on-port falls back to lsof on its short leash
+    fork test, is-equal(trim(text), <>)
+      hold
+        back make none
     back read-netstat-pids(text, port)
   halt take
     take error
@@ -889,6 +894,24 @@ task lsof-pids
     take error
     back make list
 
+# whether no process is bound to `port` on loopback or wildcard IPv4/IPv6. Checks all four addresses because
+# std::net::TcpListener::bind sets SO_REUSEADDR on Unix, which on macOS allows binding 0.0.0.0 when 127.0.0.1 is
+# already bound (and vice versa). Drops each listener immediately before the next bind; any AddrInUse,
+# PermissionDenied, or out-of-range port answers false so the caller falls back to netstat/ss/lsof
+bind halt-port-free
+  take port, like number
+  like boolean
+  case node
+    text <false>
+  case browser
+    text <false>
+  case rust
+    text <<($port > 0 && $port <= 65535 && std::net::TcpListener::bind(("0.0.0.0", $port as u16)).map(drop).is_ok() && std::net::TcpListener::bind(("127.0.0.1", $port as u16)).map(drop).is_ok() && match std::net::TcpListener::bind(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, $port as u16, 0, 0)) { Ok(l) => { drop(l); true }, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(47) || e.raw_os_error() == Some(97) => true, Err(_) => false } && match std::net::TcpListener::bind(std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, $port as u16, 0, 0)) { Ok(l) => { drop(l); true }, Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(47) || e.raw_os_error() == Some(97) => true, Err(_) => false })>>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
 # The process ids listening on a TCP port, from the kernel's socket table: `netstat -anv` on macOS, `ss` on Linux,
 # neither of which reads a mount. `lsof` stats every mount, and a hard network mount that stopped answering
 # (a NAS share, once) holds it in the kernel past any signal, so it is only the last resort, on a short leash
@@ -898,6 +921,9 @@ task pids-on-port
   mark async
   mark private
 
+  fork test, halt-port-free(port)
+    hold
+      back make list
   save platform, platform-name()
   save found, make none
   fork test, is-equal(platform, <darwin>)
@@ -1098,17 +1124,22 @@ task call-halt
         facts/push(<:{port}>)
       open-typed-run(make(run-opening, bind(verb, <halt>), bind(root, root), bind(facts, facts)))
       save stopped, 0
-      # a program a `term boot` started is stopped through its boot, as bare `halt` does
+      # a program a `term boot` started is stopped through its boot, as bare `halt` does; read the process table
+      # lazily only once a port has a live listener so an unused port spawns neither netstat nor ps
       save owner, make hash
-      save running-boots, boots()
-      walk running-boots
-        take one
-        save program-key, <{one/program}>
-        save owner/{program-key}, one/target
+      save boots-read, false
       walk ports
         take port
         save pids, make list
         save listening, pids-on-port(port)
+        fork test, and(is-above(listening/length, 0), not(boots-read))
+          hold
+            save boots-read, true
+            save running-boots, boots()
+            walk running-boots
+              take one
+              save program-key, <{one/program}>
+              save owner/{program-key}, one/target
         walk listening
           take pid
           save key, <{pid}>

@@ -51,8 +51,30 @@ mod current {
     }
 
     // the handlers of the process's normal end (`listen` of "exit"), as (its number, the handler), in the order they
-    // began. Kept apart from the signals' table, so the signal watcher never runs for them
-    static EXITS: std::sync::Mutex<Vec<(i64, Trampoline)>> = std::sync::Mutex::new(Vec::new());
+    // began. Held per-thread inside ExitTable (whose Drop runs them on thread exit) so Rc closures never cross threads
+    // and never depend on drop order against a separate guard TLS
+    struct ExitTable(std::cell::RefCell<Vec<(i64, std::rc::Rc<dyn Fn()>)>>);
+
+    impl Drop for ExitTable {
+        fn drop(&mut self) {
+            if ENDED.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let called: Vec<std::rc::Rc<dyn Fn()>> = self
+                .0
+                .get_mut()
+                .iter()
+                .map(|(_, handler)| handler.clone())
+                .collect();
+            if !called.is_empty() {
+                run_exit_list(called);
+            }
+        }
+    }
+
+    thread_local! {
+        static EXITS: ExitTable = const { ExitTable(std::cell::RefCell::new(Vec::new())) };
+    }
     // whether the exit handlers have run (they run once), whether they are running now, and whether the C library's
     // exit hook is registered
     static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -61,14 +83,10 @@ mod current {
 
     // every exit handler, in the order they began, once, each called after the table is let go. A panic in one is
     // caught: the handlers may run while the thread's locals are dropped, where a panic would abort the process
-    fn run_exits() {
+    fn run_exit_list(called: Vec<std::rc::Rc<dyn Fn()>>) {
         if ENDED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let called: Vec<std::rc::Rc<dyn Fn()>> = match EXITS.lock() {
-            Ok(table) => table.iter().map(|(_, trampoline)| trampoline.0.clone()).collect(),
-            Err(_) => Vec::new(),
-        };
         ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
         for handler in called {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler()));
@@ -76,28 +94,36 @@ mod current {
         ENDING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    // The handlers run on the thread that listened, the entry's: the program's module values live in its thread
-    // locals, so the main thread (which only joins it and prints the answer) would see none of them. The entry's
-    // thread ends in one of two ways. It returns (the main returned, or a panic unwound it): Rust drops this guard with
-    // the thread's other locals, and the handlers run. Or it calls the C library's exit itself (`exit` above runs them
-    // first; the exit 1 of a raise nothing caught does not): the atexit hook below runs them there, on that thread,
-    // where its locals are still whole on macOS (glibc's exit drops them first, and so runs the guard). The main's own
-    // exit after the entry's thread ended finds them run. A signal's default end runs neither
-    struct EndGuard;
-
-    impl Drop for EndGuard {
-        fn drop(&mut self) {
-            run_exits();
+    fn run_exits() {
+        if ENDED.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
         }
+        let called: Vec<std::rc::Rc<dyn Fn()>> = EXITS
+            .try_with(|table| {
+                table
+                    .0
+                    .borrow()
+                    .iter()
+                    .map(|(_, handler)| handler.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        run_exit_list(called);
     }
 
-    thread_local! { static END_GUARD: EndGuard = const { EndGuard }; }
+    // The handlers run on the thread that listened, the entry's: the program's module values live in its thread
+    // locals, so the main thread (which only joins it and prints the answer) would see none of them. The entry's
+    // thread ends in one of two ways. It returns (the main returned, or a panic unwound it): Rust drops EXITS with
+    // the thread's other locals, and its Drop runs the handlers. Or it calls the C library's exit itself (`exit` above
+    // runs them first; the exit 1 of a raise nothing caught does not): the atexit hook below runs them there, on that
+    // thread, where its locals are still whole on macOS (glibc's exit drops them first, and so runs ExitTable::drop).
+    // The main's own exit after the entry's thread ended finds them run. A signal's default end runs neither.
     // whether this thread listened for the end: no destructor, so it reads the same while the thread's locals drop
     thread_local! { static LISTENED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
     #[cfg(unix)]
     extern "C" fn end_at_exit() {
-        if LISTENED_HERE.with(|here| here.get()) {
+        if LISTENED_HERE.try_with(|here| here.get()).unwrap_or(false) {
             run_exits();
         }
     }
@@ -106,10 +132,9 @@ mod current {
     fn listen_exit(handler: std::rc::Rc<dyn Fn()>) -> i64 {
         let id = LAST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 
-        if let Ok(mut table) = EXITS.lock() {
-            table.push((id, Trampoline(handler)));
-        }
-        END_GUARD.with(|_| {});
+        EXITS.with(|table| {
+            table.0.borrow_mut().push((id, handler));
+        });
         LISTENED_HERE.with(|here| here.set(true));
         #[cfg(unix)]
         {
@@ -126,15 +151,13 @@ mod current {
         id
     }
 
-    // the handler is an Rc closure, so not Send by construction. The emitted program is single threaded, and the table
-    // keeps the closure alive until it is unlistened, so asserting Send/Sync on the table is sound here.
-    struct Trampoline(std::rc::Rc<dyn Fn()>);
-    unsafe impl Send for Trampoline {}
-    unsafe impl Sync for Trampoline {}
-
-    // every handler listening, as (its number, the signal, the handler), in the order they began, as node's
-    // process.on keeps them; and the last number given
-    static HANDLERS: std::sync::Mutex<Vec<(i64, i32, Trampoline)>> = std::sync::Mutex::new(Vec::new());
+    // every handler listening on this thread, as (its number, the signal, the handler), in the order they began, as
+    // node's process.on keeps them; and the last number given. Signal delivery only sets atomic bits in PENDING, and
+    // the entry thread's watcher dispatches them here, so the table stays thread-local with zero unsafe Send/Sync
+    thread_local! {
+        static HANDLERS: std::cell::RefCell<Vec<(i64, i32, std::rc::Rc<dyn Fn()>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
     // signal(2) through extern "C", as signals.rs does, so it builds with a bare rustc and no crate
@@ -167,14 +190,14 @@ mod current {
             if bits & (1u32 << signum) == 0 {
                 continue;
             }
-            let called: Vec<std::rc::Rc<dyn Fn()>> = match HANDLERS.lock() {
-                Ok(table) => table
+            let called: Vec<std::rc::Rc<dyn Fn()>> = HANDLERS.with(|table| {
+                table
+                    .borrow()
                     .iter()
                     .filter(|(_, known, _)| *known == signum)
-                    .map(|(_, _, trampoline)| trampoline.0.clone())
-                    .collect(),
-                Err(_) => continue,
-            };
+                    .map(|(_, _, handler)| handler.clone())
+                    .collect()
+            });
             for handler in called {
                 handler();
             }
@@ -189,7 +212,7 @@ mod current {
     async fn watch() {
         loop {
             dispatch();
-            let any = HANDLERS.lock().map(|table| !table.is_empty()).unwrap_or(false);
+            let any = HANDLERS.with(|table| !table.borrow().is_empty());
             if !any {
                 WATCHING.with(|watching| watching.set(false));
                 return;
@@ -211,13 +234,13 @@ mod current {
         };
         let id = LAST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
 
-        if let Ok(mut table) = HANDLERS.lock() {
-            table.push((id, number, Trampoline(handler)));
-        }
+        HANDLERS.with(|table| {
+            table.borrow_mut().push((id, number, handler));
+        });
         #[cfg(unix)]
         {
             unsafe {
-                self::signal(number, notice as usize);
+                self::signal(number, notice as *const () as usize);
             }
         }
         if !WATCHING.with(|watching| watching.replace(true)) {
@@ -229,21 +252,28 @@ mod current {
     // end the handler `listen` answered `id` for. Once no handler listens for its signal, the signal's default comes
     // back (SIG_DFL), so it ends the process as before anything listened, as node's does
     pub fn unlisten(id: i64) {
-        let mut left: Option<(i32, bool)> = None;
-
-        if let Ok(mut table) = EXITS.lock() {
-            if let Some(at) = table.iter().position(|(known, _)| *known == id) {
-                table.remove(at);
-                return;
+        let removed_exit = EXITS.with(|table| {
+            let mut entries = table.0.borrow_mut();
+            if let Some(at) = entries.iter().position(|(known, _)| *known == id) {
+                entries.remove(at);
+                true
+            } else {
+                false
             }
+        });
+        if removed_exit {
+            return;
         }
-        if let Ok(mut table) = HANDLERS.lock() {
-            if let Some(at) = table.iter().position(|(known, _, _)| *known == id) {
-                let (_, number, _) = table.remove(at);
-                let still = table.iter().any(|(_, other, _)| *other == number);
-                left = Some((number, still));
+        let left: Option<(i32, bool)> = HANDLERS.with(|table| {
+            let mut entries = table.borrow_mut();
+            if let Some(at) = entries.iter().position(|(known, _, _)| *known == id) {
+                let (_, number, _) = entries.remove(at);
+                let still = entries.iter().any(|(_, other, _)| *other == number);
+                Some((number, still))
+            } else {
+                None
             }
-        }
+        });
         #[cfg(unix)]
         {
             if let Some((number, false)) = left {
@@ -264,12 +294,15 @@ mod current {
             "terminate" => 15,
             "interrupt" => 2,
             "hangup" => 1,
-            "exit" => return EXITS.lock().map(|table| table.len() as i64).unwrap_or(0),
+            "exit" => return EXITS.with(|table| table.0.borrow().len() as i64),
             _ => return 0,
         };
-        match HANDLERS.lock() {
-            Ok(table) => table.iter().filter(|(_, other, _)| *other == number).count() as i64,
-            Err(_) => 0,
-        }
+        HANDLERS.with(|table| {
+            table
+                .borrow()
+                .iter()
+                .filter(|(_, other, _)| *other == number)
+                .count() as i64
+        })
     }
 }

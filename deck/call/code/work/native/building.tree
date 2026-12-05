@@ -369,7 +369,30 @@ task pin-cargo-project
   save epoch, variable-or(<SOURCE_DATE_EPOCH>, <315532800>)
   save config, path-join(project, <.cargo>)
   make-folder(config)
-  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build']\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = '{epoch}', force = false \}\n>)
+  # macOS ld64 hashes N_OSO object paths into LC_UUID for C/asm crates (ring/aws-lc-sys) unless -oso_prefix strips
+  # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps (Linux/Windows use [build].rustflags only)
+  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build']\n\n[target.'cfg(target_os = "macos")']\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build', '-C', 'link-arg=-Wl,-oso_prefix,{real}/']\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = '{epoch}', force = false \}\nZERO_AR_DATE = \{ value = '1', force = false \}\n>)
+
+# avoid linking macOS Security/SystemConfiguration/CoreServices/CoreFoundation frameworks at startup (07-the-binary.md):
+# reqwest uses pure-Rust rustls with bundled webpki roots, and notify uses BSD kqueue on macOS (Linux/Windows unaffected)
+task lean-crates
+  take crates, like list, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  walk crates
+    take line, like text
+    fork test, starts-with(line, <reqwest = >)
+      hold
+        out/push(<<reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "charset", "http2"] }>>)
+        turn next
+    fork test, starts-with(line, <notify = >)
+      hold
+        out/push(<<notify = { version = "7", default-features = false, features = ["macos_kqueue"] }>>)
+        turn next
+    out/push(line)
+  back out
 
 # build `source` (the emitted program, prelude and all, no main) for `target` into `folder`, as `name`
 task build-native
@@ -469,10 +492,11 @@ task build-native-typed
           save binary, binary-of(input/name)
           save source-dir, path-join(project, <src>)
           make-folder(source-dir)
-          save listed, join(crates, <\n>)
+          save listed, join(lean-crates(crates), <\n>)
           # panic = "unwind", as every Term rust build (item 1979): the job runtime carries a raise out of a job's
-          # work by unwinding (runtime/job.rs), and under "abort" the first raise inside a job ended the program
-          write-text(path-join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\n>)
+          # work by unwinding (runtime/job.rs), and under "abort" the first raise inside a job ended the program.
+          # strip = "symbols" trims debug/local symbol tables cleanly while keeping unwind info and determinism
+          write-text(path-join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\nstrip = "symbols"\n>)
           write-text(path-join(source-dir, <main.rs>), full)
           pin-cargo-project(project)
           save cargo-args, make list
