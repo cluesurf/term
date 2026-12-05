@@ -12,7 +12,8 @@
 //   F5 manifest   a foreign tool's own format: package.json, Cargo.toml and its lock, Package.swift, a Gradle script,
 //                 a pnpm lock, a Dockerfile, an RPM spec
 //   F6 oracle     code Term is held against: `test/oracle/**`, `mark/*/idiom.*`, `deck/mark/{demo,kernels}/**`,
-//                 `test/native/**`, and the fake npm package of `test/call/test-dock-fixture/vendor/`
+//                 `test/native/**`, the fake npm and tsconfig-paths fixtures of `test/call/test-dock-fixture/{vendor,shared}/`,
+//                 and the fake find subprocess driver `deck/base/test/find/fake-driver.js`
 //   F7 script     a script a foreign host runs before any `term` exists (HOST_SCRIPTS, each named by D104)
 //   port          anything else: TypeScript tooling, its config, its tests, all waiting to become .tree
 //
@@ -230,7 +231,8 @@ function isOracle(path: string): boolean {
     /^mark\/[^/]+\/idiom\.[^/]+$/.test(path) ||
     /^deck\/mark\/(demo|kernels)\//.test(path) ||
     /^test\/native\//.test(path) ||
-    /^test\/call\/test-dock-fixture\/vendor\//.test(path)
+    /^test\/call\/test-dock-fixture\/(vendor|shared)\//.test(path) ||
+    path === 'deck/base/test/find/fake-driver.js'
   )
 }
 

@@ -106,7 +106,6 @@ function clone(): void {
     'task/port-build.ts',
     'task/port-trace.ts',
     // what port-build.ts imports beside it since stage0 (decision 036) and the shelved list
-    'task/stage0.ts',
     'task/port-shelved.ts',
     'task/stage0.json',
     'package.json',

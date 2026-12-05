@@ -121,15 +121,14 @@
 // FIRST, before the compiler loads: the trace must see every read a compiler module makes, including while it loads
 import { adopt, beginModule, closeWindow, endModule, forgetOutside, observations, observe, openWindow, real, setRecording, sha, sightings, untraced, UNTRACKABLE } from './port-trace'
 import traced, { writeSync } from 'node:fs'
-import { fork, type ChildProcess } from 'node:child_process'
+import { fork, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { availableParallelism, totalmem } from 'node:os'
+import { availableParallelism, homedir, totalmem } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { ParseMemo, WalkMemo } from '@term/make/code/compile/load'
 import { buildValue, isLaunchOnly } from '@term/call/code/launch-only'
 import type { DockRoute, Program } from '@term/make/code/compile/node'
-import { readPin, stage0Path, STAGE0_SOURCES } from './stage0'
 import { shelvedText } from './port-shelved'
 
 // the compile closure port-build calls, from stage0 or (under --stage-check) the working tree
@@ -198,6 +197,20 @@ process.env.TERM_STDLIB ??= join(TERM, 'deck', 'base')
 
 // STAGE0: the pinned bundle, loaded here, at the top, so its reads while it loads are in the trace as the compiler's
 // always were. `--verify` compiles nothing and loads nothing
+function readPin(): { id: string } | undefined {
+  const pinFile = join(TERM, 'task', 'stage0.json')
+
+  if (!untraced(() => existsSync(pinFile))) {
+    return undefined
+  }
+
+  return JSON.parse(untraced(() => readFileSync(pinFile, 'utf8'))) as { id: string }
+}
+
+function stage0Path(id: string, ...parts: string[]): string {
+  return join(homedir(), '.base', '@term', 'code', 'stage0', id, ...parts)
+}
+
 async function loadStage0(): Promise<{ id: string; compiler: Compiler }> {
   const command = `pnpm --dir ${TERM} run stage0:pin`
   const pin = readPin()
@@ -2232,14 +2245,16 @@ async function stageTwoUnits(plan: { root: string; files: { file: string; text: 
     }
   }
 
+  const bundle = bundleWorkingCompiler()
+
   if (jobs === 1 || order.length < 2) {
-    const c = await workingCompiler()
+    const c = (await import(pathToFileURL(bundle).href)) as Compiler
 
     order.forEach(({ root, file }, at) => arrive(at, stageUnitsTurn(c, root, file, store)))
   } else {
     await fanOut<StageUnitsTurn>(
       jobs,
-      ['--stage-two'],
+      ['--stage-two', '--stage-bundle', bundle],
       order.map(({ root, file }, at) => ({ at, name: relative(TERM, file), job: { root, file, store, units: true } })),
       arrive,
     )
@@ -2881,15 +2896,27 @@ const STAGE_SCRATCH = join(TERM, 'tmp', 'self-host', 'stage-check')
 // one module's turn in step 2, in whichever process compiles it. `gone`: its source went since the run began
 type StageTurn = { tally: 'same' | 'differ' | 'failed' | 'gone'; lines: string[] }
 
-// the working tree's modules, by specifiers esbuild cannot follow, so the fingerprint never reaches them
-async function workingCompiler(): Promise<Compiler> {
-  const working: Record<string, unknown> = {}
+// the working tree's compile closure, bundled once through task/stage0.tree into the stage-check scratch folder
+function bundleWorkingCompiler(): string {
+  const out = join(STAGE_SCRATCH, 'working-compiler.mjs')
+  const ran = spawnSync(process.execPath, [join(TERM, 'task', 'launch.mjs'), 'stage0', 'bundle', out], {
+    cwd: TERM,
+    encoding: 'utf8',
+  })
 
-  for (const specifier of Object.keys(STAGE0_SOURCES)) {
-    Object.assign(working, (await import(specifier)) as Record<string, unknown>)
+  if (ran.status !== 0) {
+    throw new Error(`port-build --stage-check: stage0 bundle failed (${ran.status}): ${(ran.stderr || ran.stdout || '').trim()}`)
   }
 
-  return working as Compiler
+  return out
+}
+
+async function workingCompiler(): Promise<Compiler> {
+  const at = process.argv.indexOf('--stage-bundle')
+  const given = at >= 0 ? process.argv[at + 1] : undefined
+  const file = given ?? bundleWorkingCompiler()
+
+  return (await import(pathToFileURL(file).href)) as Compiler
 }
 
 // the first line where two texts differ, 1-based, with both lines
@@ -2996,14 +3023,16 @@ async function stageTwo(plan: { root: string; files: { file: string; text: strin
     }
   }
 
+  const bundle = bundleWorkingCompiler()
+
   if (jobs === 1 || order.length < 2) {
-    const c = await workingCompiler()
+    const c = (await import(pathToFileURL(bundle).href)) as Compiler
 
     order.forEach(({ root, file, one }, at) => arrive(at, stageTurn(c, root, file, one)))
   } else {
     await fanOut<StageTurn>(
       jobs,
-      ['--stage-two'],
+      ['--stage-two', '--stage-bundle', bundle],
       order.map(({ root, file, one }, at) => ({ at, name: relative(TERM, file), job: { root, file, one } })),
       arrive,
     )
