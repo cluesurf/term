@@ -19,20 +19,43 @@
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import { spanOfNode } from '@term/make/code/compile/mill-run'
-import type { GroupNode } from '@term/make/code/parser/narrow'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import type { CompileResult } from '@term/make/host/port/code/compile/program-entry'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
+import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
+import type { RoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectHands, projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/code/work/preprocess/test-rewriting'
-import type { Span } from '@term/make/code/parser/diagnostic'
+} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+import type { Span } from '@term/make/host/port/code/parser/diagnostic'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
+
+const spanOfNode = (node: Node | undefined): Span | undefined => {
+  if (!node) {
+    return undefined
+  }
+
+  const found = portSpanOfNode(node)
+
+  return found.form === 'some' ? found.value : undefined
+}
+
+const roleText = (reader: RoleReader, file: string): string => {
+  const found = portRoleOf(reader, file)
+
+  return found.form === 'some' ? found.value : ''
+}
 
 const TERM = TERM_ROOT
 const REPO = TERM_ROOT
@@ -102,7 +125,7 @@ let words = 0
 const unproven: string[] = []
 
 // one text: rewritten, and proven by building both to TypeScript where the old one builds
-function migrate(where: string, text: string, build: (text: string) => ReturnType<typeof compile>, write: (text: string) => void): void {
+function migrate(where: string, text: string, build: (text: string) => CompileResult, write: (text: string) => void): void {
   const next = rewrite(text)
 
   texts++
@@ -117,7 +140,7 @@ function migrate(where: string, text: string, build: (text: string) => ReturnTyp
   // refusal is in, a file that failed ONLY on it must build after: the two words were one type until then
   const onlyTheWord =
     !before.ok && before.diagnostics.length > 0 && before.diagnostics.every(d => /`like decimal` is the old name of `like float`/.test(d.message))
-  const proven = before.ok ? after.ok && after.typescript === before.typescript : onlyTheWord ? after.ok : !after.ok
+  const proven = before.ok ? after.ok && emitTypescript(after) === emitTypescript(before) : onlyTheWord ? after.ok : !after.ok
 
   changed++
   words += next.count
@@ -141,7 +164,7 @@ function migrate(where: string, text: string, build: (text: string) => ReturnTyp
 const tested = (text: string): string => (carriesTests(text) ? readable(text, noSnapshots()).text : text)
 
 if (process.argv.includes('--guides')) {
-  const resolve = projectResolver(TERM)
+  const resolver = makeProjectResolver(TERM, 'node')
   const file = path.join(TERM, 'tmp', 'decimal-guide.tree')
   const pages: string[] = []
   const walk = (dir: string): void => {
@@ -165,10 +188,15 @@ if (process.argv.includes('--guides')) {
       const body = fence[1]!
       const line = markdown.slice(0, fence.index).split('\n').length
 
-      migrate(`${path.relative(REPO, page)}:${line}`, body, text => compile({ file, text: tested(text) }, { resolve, env: 'node' }), text => {
-        const start = fence.index! + fence[0].indexOf(body)
-        markdown = `${markdown.slice(0, start)}${text}${markdown.slice(start + body.length)}`
-      })
+      migrate(
+        `${path.relative(REPO, page)}:${line}`,
+        body,
+        text => compileText({ ...textRequest(file, tested(text)), env: 'node', hands: { form: 'some', value: projectHands(resolver) } }),
+        text => {
+          const start = fence.index! + fence[0].indexOf(body)
+          markdown = `${markdown.slice(0, start)}${text}${markdown.slice(start + body.length)}`
+        },
+      )
     }
 
     if (commit && markdown !== readFileSync(page, 'utf8')) {
@@ -184,13 +212,12 @@ if (process.argv.includes('--guides')) {
   ]
 
   for (const root of roots) {
-    const resolve = projectResolver(root)
-    const deckOf = projectDeckOf()
-    const roleOf = projectRoleOf(root)
-    const leanOf = projectLeanOf(root)
+    const resolver = makeProjectResolver(root, 'node')
+    const finder = makeDeckFinder()
+    const reader = makeRoleReader(root)
 
     // every .tree file holding the word, each platform's native files too
-    for (const file of findTreeFiles(root)) {
+    for (const file of findTreeFiles(root, '', root)) {
       const source = readFileSync(file, 'utf8')
 
       // a cheap filter only: the parser decides which `decimal` is a type word (`like signal decimal` is one)
@@ -199,9 +226,9 @@ if (process.argv.includes('--guides')) {
       }
 
       const build = (text: string) => {
-        const unit = buildable(file, text, roleOf(file))
+        const unit = buildable(file, text, roleText(reader, file))
 
-        return compile({ file, text: tested('faults' in unit ? text : unit.text) }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
+        return compileText(projectRequestFor(file, tested(unit.form === 'refused' ? text : unit.text), resolver, reader, 'node', finder))
       }
 
       migrate(path.relative(REPO, file), source, build, text => writeFileSync(file, text))

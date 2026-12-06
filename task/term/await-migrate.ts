@@ -33,20 +33,26 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { emitRust } from '@term/make/code/compile/rust'
-import { projectResolver } from '@term/call/code/make'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import type { Resolver } from '@term/make/code/compile/load'
-import type { CompileCache } from '@term/make/code/compile/cache'
-import { projectCache } from '@term/call/code/cache-store'
-import { setAwaitOutsideTasks } from '@term/make/code/check/effects'
-import { waitTrueSites } from '@term/make/code/check/note-metadata'
-import { parse } from '@term/make/code/parser/tree'
-import type { Diagnostic, Span } from '@term/make/code/parser/diagnostic'
-import type { Program } from '@term/make/code/compile/node'
+import { compileText, emitTypescript, freshCompileState } from '@term/make/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import type { ProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { memoHands, projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
+import type { CompileCache } from '@term/make/host/port/code/compile/cache-store'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { compileCacheClean, compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { waitTrueSites } from '@term/make/host/port/code/check/note-metadata'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { Diagnostic, Span } from '@term/make/host/port/code/parser/diagnostic'
+import type { Program } from '@term/make/host/port/code/compile/node'
 import { TERM_ROOT, parentPaths } from './root'
+
+const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
+  emitRustPort(program, [], false, reason => {
+    throw new Error(reason)
+  })
 
 const TERM = TERM_ROOT
 const HOME = TERM_ROOT
@@ -115,16 +121,24 @@ function rootOf(file: string): string {
 
 // ---- compiling, under either rule, with rewritten files read in place of the disk ----
 
-const parsed = makeParseMemo()
-const caches = new Map<string, CompileCache>()
+const parsed = freshParseMemo(2048)
+const compileState = freshCompileState()
+const caches = new Map<string, { state: CompileCache; clean: (file: string) => boolean }>()
 // the files rewritten so far in this run, by real path: what an importer reads instead of the disk
 const overlay = new Map<string, string>()
 
-function cacheOf(root: string): CompileCache {
-  const known = caches.get(root) ?? projectCache(root)
-  caches.set(root, known)
+function cacheOf(root: string): { state: CompileCache; clean: (file: string) => boolean } {
+  const known = caches.get(root)
 
-  return known
+  if (known) {
+    return known
+  }
+
+  const box = projectCache(root)
+  const entry = { state: compileCacheState(box), clean: compileCacheClean(box) }
+  caches.set(root, entry)
+
+  return entry
 }
 
 function real(file: string): string {
@@ -135,18 +149,23 @@ function real(file: string): string {
   }
 }
 
-function overlaid(resolve: Resolver): Resolver {
-  return (path, from, how) => {
-    const found = resolve(path, from, how)
+function overlaidHands(resolver: ProjectResolver, clean: (file: string) => boolean) {
+  const hands = memoHands(resolver, parsed)
+  const baseResolve = hands.resolve
+  hands.resolve = (path, from, how) => {
+    const found = baseResolve(path, from, how)
 
-    if (!found) {
+    if (found.form !== 'some') {
       return found
     }
 
-    const text = overlay.get(real(found.file))
+    const text = overlay.get(real(found.value.file))
 
-    return text === undefined ? found : { ...found, text }
+    return text === undefined ? found : { form: 'some', value: { ...found.value, text } }
   }
+  hands.clean = clean
+
+  return hands
 }
 
 type Emit =
@@ -154,35 +173,42 @@ type Emit =
   | { ok: false; diagnostics: Diagnostic[] }
 
 function emit(file: string, text: string, root: string, rule: 'old' | 'new'): Emit {
-  setAwaitOutsideTasks(rule === 'new')
+  compileState.switches.awaitOutside = rule === 'new'
 
-  const options = {
-    resolve: overlaid(projectResolver(root)),
-    roleOf: projectRoleOf(root),
-    leanOf: projectLeanOf(root),
-    parsed,
-    cache: cacheOf(root),
-  }
+  const reader = makeRoleReader(root)
+  const cache = cacheOf(root)
 
   try {
-    const node = compile({ file, text }, options)
+    const nodeResolver = makeProjectResolver(root, 'node')
+    const nodeRequest = projectRequest(file, text, nodeResolver, reader)
+    nodeRequest.hands = { form: 'some', value: overlaidHands(nodeResolver, cache.clean) }
+    nodeRequest.cache = { form: 'some', value: cache.state }
+    nodeRequest.state = { form: 'some', value: compileState }
+    const node = compileText(nodeRequest)
 
     if (!node.ok) {
       return { ok: false, diagnostics: node.diagnostics }
     }
 
+    const ts = emitTypescript(node)
+
     if (!rust) {
-      return { ok: true, ts: node.typescript, program: node.program }
+      return { ok: true, ts, program: node.program }
     }
 
-    const native = compile({ file, text }, { ...options, resolve: overlaid(projectResolver(root, 'rust')), env: 'rust', cache: undefined })
+    const rustResolver = makeProjectResolver(root, 'rust')
+    const rustRequest = projectRequest(file, text, rustResolver, reader)
+    rustRequest.env = 'rust'
+    rustRequest.hands = { form: 'some', value: overlaidHands(rustResolver, () => true) }
+    rustRequest.state = { form: 'some', value: compileState }
+    const native = compileText(rustRequest)
 
     // a file that does not build for Rust is compared on TypeScript alone, and the same on both sides
-    return { ok: true, ts: node.typescript, rs: native.ok ? emitRust(native.program) : 'rust: does not build', program: node.program }
+    return { ok: true, ts, rs: native.ok ? emitRust(native.program) : 'rust: does not build', program: node.program }
   } catch (cause) {
     return { ok: false, diagnostics: [{ name: 'threw', message: String(cause).split('\n')[0] } as Diagnostic] }
   } finally {
-    setAwaitOutsideTasks(false)
+    compileState.switches.awaitOutside = false
   }
 }
 

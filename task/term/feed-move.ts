@@ -18,11 +18,14 @@
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import { headWord, spanOfNode, wordOf } from '@term/make/code/compile/mill-run'
-import { feedMineSubstrate, readFeedMineGrammar } from '@term/make/code/compile/feed-mill'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
+import { headWord, spanOfNode, wordOf } from '@term/make/host/port/code/compile/mill-running'
+import { feedMineSubstrate, readFeedMineGrammar } from '@term/make/host/port/code/compile/feed-compile'
 import { TERM_ROOT } from './root'
+
+const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
+  value.form === 'some' ? value.value : undefined
 
 const TERM = TERM_ROOT
 const FEED = join(TERM, 'deck/feed/code')
@@ -73,7 +76,8 @@ function substratesOf(folder: string): Set<string> {
     }
 
     const grammar = readFeedMineGrammar(parsed.tree)
-    const substrate = grammar.size > 0 ? feedMineSubstrate(grammar) : undefined
+    const raw = grammar.size > 0 ? feedMineSubstrate(grammar) : ''
+    const substrate = raw === '' ? undefined : raw
 
     if (substrate) {
       found.add(substrate)
@@ -161,13 +165,13 @@ function editsOf(file: string, text: string, homes: Map<string, 'text' | 'blob'>
   }
 
   for (const top of tree.tree.nodes as Node[]) {
-    if (top.kind !== 'group' || headWord(top) !== 'load') {
+    if (top.kind !== 'group' || unbox(headWord(top)) !== 'load') {
       continue
     }
 
     const target = top.nodes[1] as Node | undefined
-    const path = wordOf(target)
-    const at = spanOfNode(target)
+    const path = target ? unbox(wordOf(target)) : undefined
+    const at = target ? unbox(spanOfNode(target)) : undefined
 
     if (!path || !at) {
       continue

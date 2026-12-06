@@ -9,7 +9,7 @@
 // dispatch.tree lands beside the page unless --out says otherwise. Runs from the Term root, the way every other
 // term task does. The generator itself is deck/call/code/cask-generate.ts.
 import { relative, resolve as resolvePath } from 'node:path'
-import { generateBridge } from '@term/call/code/cask-generate'
+import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
 
 // a suite entry cannot pass arguments, so `pnpm term:test` hands them through the environment instead
 const argv = [...process.argv.slice(2), ...(process.env.CASK_GENERATE_ARGS ?? '').split(' ').filter(Boolean)]

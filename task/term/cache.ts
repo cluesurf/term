@@ -29,17 +29,21 @@ import { readdirSync, lstatSync, existsSync, rmSync } from 'node:fs'
 import { join, relative, basename } from 'node:path'
 import {
   cacheEntries,
-  cacheHome,
-  compilerVersion,
   versionSlug,
-  budgetFor,
   legacyCacheDirs,
   asideCacheDirs,
-  KEEP_VERSIONS,
-} from '@term/call/code/cache-store'
-import { legacyUserHome } from '@term/call/code/home'
-import { cacheScope } from '@term/make/code/compile/cache-scope'
+  keepVersions,
+} from '@term/call/host/port/code/work/cache/entry-layout'
+import {
+  cacheHome,
+  compilerVersion,
+} from '@term/call/host/port/code/work/cache/compile-store'
+import { budgetFor } from '@term/call/host/port/code/cache-plan'
+import { legacyUserHome } from '@term/call/host/port/code/work/small/home-folder'
+import { cacheScope } from '@term/make/host/port/code/compile/cache-scope'
 import { TERM_ROOT } from './root'
+
+const KEEP_VERSIONS = keepVersions()
 
 // run from the Term root, the way every other term task is (the `@term/*` path aliases resolve there)
 const TERM = TERM_ROOT
@@ -280,7 +284,7 @@ function main(): void {
   // ONLY `store`. `~/.base/term/` also holds `key` and `auth`, the signing key and the auth token, which are
   // exactly the things `keptAt` exists to protect: they cannot be rebuilt, and the rename deliberately reads the old
   // location when the new one is absent. Naming `store` by hand is what keeps a cache clean from taking them.
-  measure('(shared user store)', cacheHome(), [legacyUserHome('store')])
+  measure('(shared user store)', cacheHome(), [legacyUserHome(['store'])])
 
   const width = Math.max(12, ...rows.map(r => r.where.length))
   console.log(

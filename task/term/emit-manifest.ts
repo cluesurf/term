@@ -24,10 +24,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { nativePrelude } from '@term/make/code/compile/native'
-import { emitRust } from '@term/make/code/compile/rust'
-import { emitSwift } from '@term/make/code/compile/swift'
-import { emitKotlin, hoistKotlinImports } from '@term/make/code/compile/kotlin'
+import { nativePrelude as nativePreludePort } from '@term/make/host/port/code/compile/runtime-prelude'
+import { stdlibBaseFrom } from '@term/make/host/port/code/package-paths-disk'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { emitSwift as emitSwiftPort, swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
+import { emitKotlin as emitKotlinPort, hoistKotlinImports } from '@term/make/host/port/code/compile/kotlin-program'
 import type { Program } from '@term/make/code/compile/node'
 import { build, corpus } from './shared-nodes'
 import type { Unit } from './shared-nodes'
@@ -42,6 +43,42 @@ function usage(message: string): never {
 }
 
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex')
+
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
+
+const maybeOf = <T>(value: T | undefined): { form: 'some'; value: T } | { form: 'none' } =>
+  value === undefined ? { form: 'none' } : { form: 'some', value }
+
+const stdlibBase = () => {
+  const found = stdlibBaseFrom(import.meta.url)
+  return found.form === 'some' ? found : stdlibBaseFrom(join(process.cwd(), 'deck/base'))
+}
+
+const emitRust = (program: Program): string => emitRustPort(program, [], false, failEmit)
+const emitSwift = (program: Program): string => emitSwiftPort(program, [], false)
+const emitKotlin = (program: Program): string => emitKotlinPort(program, [], false, failEmit)
+
+function nativePrelude(
+  program: Program,
+  env: 'rust' | 'swift' | 'kotlin',
+  readRuntimeFn: (path: string) => string | undefined,
+  usedIn?: string,
+): string {
+  const answer = nativePreludePort(
+    program,
+    env,
+    path => maybeOf(readRuntimeFn(path)),
+    maybeOf(usedIn),
+    stdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+  if (answer.form === 'refused') throw new Error(answer.reason)
+  return answer.text
+}
 
 // ---- emitting ----
 

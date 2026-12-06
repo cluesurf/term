@@ -22,18 +22,26 @@
 
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { emitRust } from '@term/make/code/compile/rust'
-import { analyze } from '@term/make/code/analyze'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { analyze as analyzePort, applyLint } from '@term/make/host/port/code/analyzer'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { leanOf as portLeanOf, makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/code/work/preprocess/test-rewriting'
+} from '@term/call/host/port/code/work/preprocess/test-rewriting'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
+
+const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
+  emitRustPort(program, [], false, reason => {
+    throw new Error(reason)
+  })
 
 const TERM = TERM_ROOT
 const REPO = TERM_ROOT
@@ -41,12 +49,13 @@ const commit = process.argv.includes('--commit')
 const onlyAt = process.argv.indexOf('--only')
 const only = onlyAt >= 0 ? process.argv[onlyAt + 1] : undefined
 
-type Readers = { role: ReturnType<ReturnType<typeof projectRoleOf>>; lean: ReturnType<ReturnType<typeof projectLeanOf>> }
+type Readers = { role: string | undefined; lean: boolean }
 
 // the 0-based line and column of every L041 call in the file
 function flagged(file: string, text: string, readers: Readers): { line: number; column: number }[] {
-  return analyze({ file, text }, readers)
-    .lint()
+  const made = analyzePort({ file, text }, readers.role, readers.lean, undefined)
+
+  return applyLint(made.held, { lean: { form: 'none' } })
     .filter(finding => finding.code === 'L041')
     .map(finding => ({ line: finding.span.start.line, column: finding.span.start.column }))
 }
@@ -166,14 +175,15 @@ const roots = [
 ].filter(root => !only || path.basename(root) === only)
 
 for (const root of roots) {
-  const resolve = projectResolver(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
+  const resolver = makeProjectResolver(root, 'node')
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
 
-  for (const file of findTreeFiles(root)) {
+  for (const file of findTreeFiles(root, '', root)) {
     const source = readFileSync(file, 'utf8')
-    const readers = { role: roleOf(file), lean: leanOf(file) }
+    const foundRole = portRoleOf(reader, file)
+    const role = foundRole.form === 'some' ? foundRole.value : undefined
+    const readers: Readers = { role, lean: portLeanOf(reader, file) }
     const where = path.relative(REPO, file)
 
     read++
@@ -204,10 +214,12 @@ for (const root of roots) {
     }
 
     const build = (text: string) => {
-      const unit = buildable(file, text, roleOf(file))
-      const result = compile({ file, text: tested('faults' in unit ? text : unit.text) }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
+      const unit = buildable(file, text, role ?? '')
+      const result = compileText(projectRequestFor(file, tested(unit.form === 'refused' ? text : unit.text), resolver, reader, 'node', finder))
 
-      return result.ok ? { ok: true as const, typescript: untagged(text, result.typescript), rust: untagged(text, emitRust(result.program)) } : { ok: false as const, why: result.diagnostics[0]?.message ?? '' }
+      return result.ok
+        ? { ok: true as const, typescript: untagged(text, emitTypescript(result)), rust: untagged(text, emitRust(result.program)) }
+        : { ok: false as const, why: result.diagnostics[0]?.message ?? '' }
     }
 
     const before = build(source)

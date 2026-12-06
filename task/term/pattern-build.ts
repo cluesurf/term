@@ -15,18 +15,44 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { stdlibResolver } from '@term/make/code/resolve'
 import {
-  nativePrelude,
-  withNativeEnv,
-} from '@term/make/code/compile/native'
-import { emitRust } from '@term/make/code/compile/rust'
-import { emitSwift } from '@term/make/code/compile/swift'
+  compileText,
+  emitTypescript,
+  textRequest,
+  type CallerHands,
+} from '@term/make/host/port/code/compile/program-entry'
 import {
-  emitKotlin,
+  freshParseMemo,
+  parseRemembered,
+} from '@term/make/host/port/code/compile/loading-parses'
+import type {
+  LoadHow,
+  Maybe,
+  Source,
+  WalkedModule,
+} from '@term/make/host/port/code/compile/loading'
+import type { Program, Twin } from '@term/make/code/compile/node'
+import type { TokenSource } from '@term/make/host/port/code/parser/token'
+import {
+  applyPackageResolver,
+  codeRootOnDisk,
+  makeCodeRoots,
+  stdlibResolverFrom,
+} from '@term/make/host/port/code/package-paths-disk'
+import {
+  nativeCandidates,
+  nativePrelude as nativePreludePort,
+} from '@term/make/host/port/code/compile/runtime-prelude'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import {
+  emitSwift as emitSwiftPort,
+  swiftListText,
+  swiftMapText,
+} from '@term/make/host/port/code/compile/swift-program'
+import {
+  emitKotlin as emitKotlinPort,
   hoistKotlinImports,
-} from '@term/make/code/compile/kotlin'
+} from '@term/make/host/port/code/compile/kotlin-program'
 import { nativeFlags } from './cask/native-flags'
 import { TERM_ROOT } from './root'
 
@@ -35,6 +61,57 @@ export type Backend = 'node' | 'rust' | 'swift' | 'kotlin'
 const TERM = TERM_ROOT
 const BASE = join(TERM, 'deck', 'base')
 const PREFIX = /^@term\/base\//
+
+const NONE: Maybe<never> = { form: 'none' }
+
+const maybeOf = <T>(value: T | undefined): Maybe<T> =>
+  value === undefined ? { form: 'none' } : { form: 'some', value }
+
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
+
+const codeRoots = makeCodeRoots()
+const stdlibFound = stdlibResolverFrom(join(BASE, 'base.tree'), dir =>
+  codeRootOnDisk(codeRoots, dir),
+)
+if (stdlibFound.form !== 'some') {
+  throw new Error(`stdlib not found under ${BASE}`)
+}
+const stdlibPackages = stdlibFound.value
+
+const stdlibBase = (): Maybe<string> => ({ form: 'some', value: BASE })
+
+const emitRust = (program: Program): string =>
+  emitRustPort(program, [], false, failEmit)
+const emitSwift = (program: Program): string =>
+  emitSwiftPort(program, [], false)
+const emitKotlin = (program: Program): string =>
+  emitKotlinPort(program, [], false, failEmit)
+
+function nativePrelude(
+  program: Program,
+  env: Backend,
+  readRuntimeFn: (path: string) => string | undefined,
+  usedIn?: string,
+): string {
+  const answer = nativePreludePort(
+    program,
+    env,
+    path => maybeOf(readRuntimeFn(path)),
+    maybeOf(usedIn),
+    stdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+
+  if (answer.form === 'refused') {
+    throw new Error(answer.reason)
+  }
+
+  return answer.text
+}
 
 // A run's own directory in the system temp, removed when the process ends unless TERM_KEEP_RUNS=1.
 const madeRuns: string[] = []
@@ -79,13 +156,42 @@ export function runProgram(
   text: string,
   entry: string,
 ): string {
-  const compiled = compile(
-    { file: entry, text },
-    {
-      resolve: withNativeEnv(backend, stdlibResolver()!),
-      env: backend,
+  const memo = freshParseMemo(2048)
+  const hands: CallerHands = {
+    hasResolve: true,
+    resolve: (
+      importPath: string,
+      _from: string,
+      how: Maybe<LoadHow>,
+    ): Maybe<Source> => {
+      const base =
+        how.form === 'some' && how.value.base !== undefined
+          ? ({ form: 'some', value: how.value.base } as const)
+          : NONE
+
+      for (const candidate of nativeCandidates(backend, importPath)) {
+        const found = applyPackageResolver(stdlibPackages, candidate, base)
+
+        if (found.form === 'some') {
+          return found
+        }
+      }
+
+      return NONE
     },
-  )
+    parse: (unit: TokenSource) =>
+      parseRemembered(memo, { file: unit.file, text: unit.text }),
+    walked: new Map<string, WalkedModule>(),
+    keepsWalked: false,
+    adjusted: false,
+    adjust: (twins: Twin[]) => twins,
+    clean: () => true,
+    onLoad: () => true,
+  }
+  const request = textRequest(entry, text)
+  request.env = backend
+  request.hands = { form: 'some', value: hands }
+  const compiled = compileText(request)
 
   if (!compiled.ok) {
     throw new Error(
@@ -104,9 +210,10 @@ export function runProgram(
   try {
     if (backend === 'node') {
       const file = join(dir, 'program.ts')
+      const typescript = emitTypescript(compiled)
       writeFileSync(
         file,
-        `${nativePrelude(compiled.program, 'node', readRuntime)}\n${compiled.typescript}\nprocess.stdout.write(String(compute()))\n`,
+        `${nativePrelude(compiled.program, 'node', readRuntime)}\n${typescript}\nprocess.stdout.write(String(compute()))\n`,
       )
 
       return execFileSync('npx', ['tsx', file], {

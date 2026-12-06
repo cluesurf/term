@@ -9,7 +9,7 @@
 //   pnpm term:lean-port
 
 import { readFileSync } from 'node:fs'
-import { compile } from '@term/make/code/compile/compile'
+import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
 import { TERM_ROOT } from './root'
 
 const AT =
@@ -50,20 +50,20 @@ form range
 `
 
 function emit(text: string, lean: boolean): string {
-  const out = compile(
-    { file: '/gate/code/range.tree', text },
-    { leanOf: () => lean },
-  )
+  const out = compileText({
+    ...textRequest('/gate/code/range.tree', text),
+    leanOf: () => lean,
+  })
 
   return out.ok
-    ? out.typescript
+    ? emitTypescript(out)
     : `DIAGNOSTICS: ${out.diagnostics.map(d => d.message).join(' | ')}`
 }
 
 const before = emit(LONG, false)
 const after = emit(LEAN, true)
 
-const lines = text => text.trimEnd().split('\n').length
+const lines = (text: string): number => text.trimEnd().split('\n').length
 const code = (text: string): number =>
   text
     .split('\n')

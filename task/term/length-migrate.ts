@@ -24,20 +24,43 @@
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import type { CompileResult } from '@term/make/host/port/code/compile/program-entry'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
+import type { RoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectHands, projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/code/work/preprocess/test-rewriting'
-import type { Diagnostic, Span } from '@term/make/code/parser/diagnostic'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import { spanOfNode } from '@term/make/code/compile/mill-run'
-import type { GroupNode } from '@term/make/code/parser/narrow'
+} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+import type { Diagnostic, Span } from '@term/make/host/port/code/parser/diagnostic'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
+import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
+
+const spanOfNode = (node: Node | undefined): Span | undefined => {
+  if (!node) {
+    return undefined
+  }
+
+  const found = portSpanOfNode(node)
+
+  return found.form === 'some' ? found.value : undefined
+}
+
+const roleText = (reader: RoleReader, file: string): string => {
+  const found = portRoleOf(reader, file)
+
+  return found.form === 'some' ? found.value : ''
+}
 
 const TERM = TERM_ROOT
 const REPO = TERM_ROOT
@@ -92,7 +115,7 @@ const byTask = new Map(MOVES.map(move => [move.task, move]))
 const renamedTask = new Map(MOVES.map(move => [move.task, `${move.task.slice(0, move.task.lastIndexOf('_'))}_${move.now}`]))
 
 type Edit = { line: number; start: number; end: number; now: string }
-type Built = ReturnType<typeof compile>
+type Built = CompileResult
 type Build = (text: string) => { result: Built; place?: (d: Diagnostic) => { diagnostic: Diagnostic } }
 
 // every call node in a statement, its callee a variable, found by walking the node's own fields
@@ -351,12 +374,11 @@ if (process.argv.includes('--finds')) {
   ]
 
   for (const root of roots) {
-    const resolve = projectResolver(root)
-    const deckOf = projectDeckOf()
-    const roleOf = projectRoleOf(root)
-    const leanOf = projectLeanOf(root)
+    const resolver = makeProjectResolver(root, 'node')
+    const finder = makeDeckFinder()
+    const reader = makeRoleReader(root)
 
-    for (const file of findTreeFiles(root, [], 'node')) {
+    for (const file of findTreeFiles(root, 'node', root)) {
       const source = readFileSync(file, 'utf8')
 
       if (!/^\s+find (size|count)\s*$/m.test(source)) {
@@ -364,10 +386,12 @@ if (process.argv.includes('--finds')) {
       }
 
       const build = (text: string) => {
-        const built = buildable(file, text, roleOf(file))
-        const unit = 'faults' in built ? text : built.text
+        const built = buildable(file, text, roleText(reader, file))
+        const unit = built.form === 'refused' ? text : built.text
 
-        return compile({ file, text: carriesTests(unit) ? readable(unit, noSnapshots()).text : unit }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
+        return compileText(
+          projectRequestFor(file, carriesTests(unit) ? readable(unit, noSnapshots()).text : unit, resolver, reader, 'node', finder),
+        )
       }
       const before = build(source)
       const where = path.relative(REPO, file)
@@ -396,7 +420,7 @@ if (process.argv.includes('--finds')) {
       const after = build(next)
       changed++
 
-      if (!after.ok || after.typescript !== before.typescript) {
+      if (!after.ok || emitTypescript(after) !== emitTypescript(before)) {
         unproven.push(`${where} (${after.ok ? 'the TypeScript differs' : `does not build after: ${after.diagnostics[0]?.message ?? ''}`})`)
         continue
       }
@@ -412,7 +436,7 @@ if (process.argv.includes('--finds')) {
   // every `tree` fence of every guide, built as the guide-samples gate builds one: alone, against the standard library.
   // A fence that does not build alone (a part of a program, one meant to fail) is left as it is
   const guides = path.join(parentRoot(), 'note/project/term/guides/draft')
-  const resolve = projectResolver(TERM)
+  const resolver = makeProjectResolver(TERM, 'node')
   const pages: string[] = []
   const walk = (dir: string): void => {
     for (const name of readdirSync(dir)) {
@@ -443,7 +467,14 @@ if (process.argv.includes('--finds')) {
       const build: Build = text => {
         const compiled = carriesTests(text) ? readable(text, noSnapshots()) : undefined
 
-        return { result: compile({ file, text: compiled?.text ?? text }, { resolve, env: 'node' }), place: compiled?.place }
+        return {
+          result: compileText({
+            ...textRequest(file, compiled?.text ?? text),
+            env: 'node',
+            hands: { form: 'some', value: projectHands(resolver) },
+          }),
+          place: compiled?.place,
+        }
       }
       const line = markdown.slice(0, fence.index).split('\n').length
 
@@ -469,26 +500,29 @@ if (process.argv.includes('--finds')) {
   ].filter(dir => existsSync(path.join(dir, 'deck.tree')) && (!only || only.includes(path.basename(dir))))
 
   for (const root of roots) {
-    const resolve = projectResolver(root)
-    const deckOf = projectDeckOf()
-    const roleOf = projectRoleOf(root)
-    const leanOf = projectLeanOf(root)
+    const resolver = makeProjectResolver(root, 'node')
+    const finder = makeDeckFinder()
+    const reader = makeRoleReader(root)
 
-    for (const file of findTreeFiles(root, [], 'node')) {
+    for (const file of findTreeFiles(root, 'node', root)) {
       const source = readFileSync(file, 'utf8')
-      const unit = buildable(file, source, roleOf(file))
+      const role = roleText(reader, file)
+      const unit = buildable(file, source, role)
 
-      if ('faults' in unit || roleOf(file) === 'mill' || !WORDS.test(source)) {
+      if (unit.form === 'refused' || role === 'mill' || !WORDS.test(source)) {
         continue
       }
 
       // the text a file builds from, as `term make` reads it
       const build: Build = text => {
-        const built = buildable(file, text, roleOf(file))
-        const source = 'faults' in built ? text : built.text
+        const built = buildable(file, text, role)
+        const source = built.form === 'refused' ? text : built.text
         const compiled = carriesTests(source) ? readable(source, noSnapshots()) : undefined
 
-        return { result: compile({ file, text: compiled?.text ?? source }, { resolve, deckOf, roleOf, leanOf, env: 'node' }), place: compiled?.place }
+        return {
+          result: compileText(projectRequestFor(file, compiled?.text ?? source, resolver, reader, 'node', finder)),
+          place: compiled?.place,
+        }
       }
 
       record(path.relative(REPO, file), migrate(file, source, build), text => writeFileSync(file, text))

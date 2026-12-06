@@ -28,15 +28,30 @@
 
 import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import type { GroupNode } from '@term/make/code/parser/narrow'
-import { spanOfNode } from '@term/make/code/compile/mill-run'
-import { projectResolver } from '@term/call/code/make'
-import { NATIVE_ENVS } from '@term/make/code/compile/native'
-import type { NativeEnv } from '@term/make/code/compile/native'
-import type { Resolver } from '@term/make/code/compile/load'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
+import type { Span } from '@term/make/host/port/code/parser/diagnostic'
+import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
+import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
+import type { Source } from '@term/call/host/port/code/work/build/project-resolving'
+import { nativeEnvs } from '@term/make/host/port/code/compile/native-env'
+import type { NativeEnv } from '@term/make/host/port/code/compile/native-env'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
+type Resolver = (importPath: string, fromFile: string) => Source | undefined
+
+const NATIVE_ENVS: readonly NativeEnv[] = nativeEnvs()
+
+const spanOfNode = (node: Node | undefined): Span | undefined => {
+  if (!node) {
+    return undefined
+  }
+
+  const found = portSpanOfNode(node)
+
+  return found.form === 'some' ? found.value : undefined
+}
 
 const ROOT = TERM_ROOT
 const commit = process.argv.includes('--commit')
@@ -114,7 +129,12 @@ function resolverFor(root: string, env: NativeEnv): Resolver {
   let found = resolvers.get(key)
 
   if (!found) {
-    found = projectResolver(root, env)
+    const project = makeProjectResolver(root, env)
+    found = (importPath: string, fromFile: string): Source | undefined => {
+      const answer = resolveInProject(project, importPath, fromFile, { form: 'none' })
+
+      return answer.form === 'some' ? answer.value : undefined
+    }
     resolvers.set(key, found)
   }
 
@@ -183,7 +203,9 @@ function loadsOf(text: string, file: string): { path: string; line: number; colu
   }
 
   for (const group of parsed.tree.nodes) {
-    visit(group)
+    if (group.kind === 'group') {
+      visit(group)
+    }
   }
 
   return out

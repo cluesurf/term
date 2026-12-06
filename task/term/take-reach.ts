@@ -25,11 +25,12 @@
 import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { compile } from '@term/make/code/compile/compile'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
 import { reachStatements } from '@term/make/code/compile/node-reach'
 import { commandRoutes, programOf } from '@term/call/code/work/hook/parsing'
-import { projectResolver } from '@term/call/code/make'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
 import type { DockRoute, DockTake, Expression, Program, Statement } from '@term/make/code/compile/node'
 
 type Fn = Extract<Statement, { form: 'function' }>
@@ -56,10 +57,9 @@ export type Console = { program: Program; commands: Command[] }
 export function readConsole(file: string, root: string): Console {
   // `optimize: false` is the editor's path: the CHECKED program, before the simplifier inlines a verbatim forwarder
   // (ir/simplifying.tree forwarder-target) and folds a read away, so every call site a wrapper wrote is still there
-  const result = compile(
-    { file, text: readFileSync(file, 'utf8') },
-    { resolve: projectResolver(root), roleOf: projectRoleOf(root), leanOf: projectLeanOf(root), optimize: false },
-  )
+  const request = projectRequest(file, readFileSync(file, 'utf8'), makeProjectResolver(root), makeRoleReader(root))
+  request.optimize = false
+  const result = compileText(request)
 
   if (!result.ok) {
     const first = result.diagnostics.slice(0, 3).map(d => d.message).join('; ')

@@ -7,10 +7,11 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { projectResolver } from '@term/call/code/make'
-import { projectLeanOf } from '@term/call/code/role-of'
-import { declaresDraft } from '@term/call/code/draft'
+import { compileText, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { leanOf as roleLeanOf, makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
+import { declaresDraft } from '@term/call/host/port/code/draft-mark'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
@@ -53,8 +54,8 @@ for (const [deck, sub] of ROOTS) {
   const root = join(TERM, 'deck', deck)
   const list: string[] = []
   trees(join(root, sub), list)
-  const resolve = projectResolver(root)
-  const leanOf = projectLeanOf(root)
+  const resolver = makeProjectResolver(root)
+  const reader = makeRoleReader(root)
 
   for (const file of list) {
     const text = readFileSync(file, 'utf8')
@@ -64,7 +65,10 @@ for (const [deck, sub] of ROOTS) {
     }
 
     files++
-    const result = compile({ file, text }, { resolve, leanOf })
+    const request = textRequest(file, text)
+    request.hands = { form: 'some', value: projectHands(resolver) }
+    request.leanOf = path => roleLeanOf(reader, path)
+    const result = compileText(request)
 
     if (!result.ok) {
       refused++

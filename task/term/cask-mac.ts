@@ -11,7 +11,10 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleBundle, buildPage, buildProgram, makeCask, signBundle } from '@term/call/code/cask'
+import { assembleBundle, signBundle } from '@term/call/host/port/code/work/cask/apple'
+import { makeCask } from '@term/call/host/port/code/work/cask/command'
+import { buildPage } from '@term/call/host/port/code/work/cask/page'
+import { buildProgram } from '@term/call/host/port/code/work/cask/program'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
@@ -23,7 +26,18 @@ const shot = process.argv.includes('--shot')
 
 async function main(): Promise<void> {
   if (!shot) {
-    const { app } = await makeCask({ root: BLOG, target: 'macos' })
+    const { app } = await makeCask({
+      root: BLOG,
+      target: 'macos',
+      page: { form: 'none' },
+      entry: { form: 'none' },
+      url: { form: 'none' },
+      sign: { form: 'none' },
+      dmg: false,
+      version: { form: 'none' },
+      publish: { form: 'none' },
+      channel: { form: 'none' },
+    })
     console.log(`cask  launching ${app}. Close the window to end`)
     execFileSync(join(app, 'Contents/MacOS/Blog'), [], { stdio: 'inherit' })
 
@@ -46,14 +60,14 @@ async function main(): Promise<void> {
     title: 'Term blog',
     work: join(OUT, 'page'),
   })
-  buildProgram({
+  await buildProgram({
     root: CASK,
     entry: join(CASK, 'test/app/main.tree'),
     driver: `boot(${JSON.stringify(pageDir)}, true, ${JSON.stringify(shotFile)})`,
     exe: bundle.exe,
     work: join(OUT, 'work'),
   })
-  signBundle({ app: bundle.app })
+  await signBundle({ app: bundle.app, identity: { form: 'none' } })
   rmSync(shotFile, { force: true })
   execFileSync(bundle.exe, [], { stdio: 'inherit' })
 

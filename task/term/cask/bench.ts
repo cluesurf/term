@@ -20,8 +20,10 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleBundle, buildPage, buildProgram, signBundle } from '@term/call/code/cask'
-import { generateBridge } from '@term/call/code/cask-generate'
+import { assembleBundle, signBundle } from '@term/call/host/port/code/work/cask/apple'
+import { buildPage } from '@term/call/host/port/code/work/cask/page'
+import { buildProgram } from '@term/call/host/port/code/work/cask/program'
+import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
 import { TERM_ROOT, parentRoot } from '../root'
 
 const TERM = TERM_ROOT
@@ -121,8 +123,8 @@ async function main(): Promise<void> {
 
   generateBridge({ page: join(APP, 'page.tree'), out: APP, commit: false })
   await buildPage({ root: TERM, page: join(APP, 'page.tree'), entry: `import { boot } from './app'\nboot()\n`, into: pageDir, title: 'Term bench', work: join(work, 'page') })
-  buildProgram({ root: CASK, entry: join(APP, 'main.tree'), driver: `boot(${JSON.stringify(pageDir)})`, exe: bundle.exe, work })
-  signBundle({ app: bundle.app })
+  await buildProgram({ root: CASK, entry: join(APP, 'main.tree'), driver: `boot(${JSON.stringify(pageDir)})`, exe: bundle.exe, work })
+  await signBundle({ app: bundle.app, identity: { form: 'none' } })
   say(`assembled ${bundle.app}`)
 
   const binary = statSync(bundle.exe).size

@@ -12,17 +12,43 @@
 
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve as resolvePath, dirname } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { parse } from '@term/make/code/parser/tree'
-import { stdlibResolver } from '@term/make/code/resolve'
-import { mill } from '@term/make/code/compile/mill'
-import { bindModules, stampModule } from '@term/make/code/check/bind-modules'
-import { resolve as resolveNames } from '@term/make/code/check/resolve'
-import { check } from '@term/make/code/check/infer'
-import { collectModules } from '@term/make/code/compile/load'
-import type { Source } from '@term/make/code/compile/load'
-import { withNativeEnv } from '@term/make/code/compile/native'
-import { expandTemplates } from '@term/make/code/compile/template'
+import {
+  applyPackageResolver,
+  codeRootOnDisk,
+  makeCodeRoots,
+  stdlibResolverFrom,
+} from '@term/make/host/port/code/package-paths-disk'
+import { mill } from '@term/make/host/port/code/compile/minting'
+import {
+  bindModules,
+  stampModule,
+} from '@term/make/host/port/code/check/module-binding'
+import { bindFormsByImport } from '@term/make/host/port/code/check/scope'
+import { extendForms } from '@term/make/host/port/code/check/extend'
+import {
+  disambiguate,
+  freshOverloadBound,
+  keepOverloadBound,
+} from '@term/make/host/port/code/check/disambiguate'
+import { resolveProgram } from '@term/make/host/port/code/check/resolving'
+import { inferProgram } from '@term/make/host/port/code/check/inferring-main'
+import { switchesFromEnv } from '@term/make/host/port/code/check/checker-switches'
+import {
+  collectModules,
+  scanParsed,
+  scopeList,
+  type LoadHow,
+  type Maybe,
+  type Source,
+  type WalkedModule,
+} from '@term/make/host/port/code/compile/loading'
+import {
+  freshParseMemo,
+  parseRemembered,
+} from '@term/make/host/port/code/compile/loading-parses'
+import { nativeCandidates } from '@term/make/host/port/code/compile/runtime-prelude'
+import { expandTemplates } from '@term/make/host/port/code/compile/templates'
 import type { Statement } from '@term/make/code/compile/node'
 import { TERM_ROOT } from './root'
 
@@ -30,29 +56,62 @@ const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
 const SEED = join(TERM, 'deck/base')
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolver` in deck/make/code/resolve.ts)
-// and a relative path beside its importer
-const stdlibOf = stdlibResolver()
+const NONE: Maybe<never> = { form: 'none' }
+const switches = switchesFromEnv()
+const codeRoots = makeCodeRoots()
+const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
+  codeRootOnDisk(codeRoots, dir),
+)
+const stdlibPackages = stdlibFound.form === 'some' ? stdlibFound.value : undefined
 
-const resolver = (path: string, from?: string): Source | undefined => {
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
+// and a relative path beside its importer
+const resolver = (
+  path: string,
+  from: string,
+  how: Maybe<LoadHow>,
+): Maybe<Source> => {
   if (path.startsWith('@term/base')) {
-    return stdlibOf?.(path, from ?? '')
+    if (!stdlibPackages) {
+      return NONE
+    }
+
+    const base =
+      how.form === 'some' && how.value.base !== undefined
+        ? ({ form: 'some', value: how.value.base } as const)
+        : NONE
+
+    return applyPackageResolver(stdlibPackages, path, base)
   }
 
   if (!path.startsWith('.') || !from) {
-    return undefined
+    return NONE
   }
 
   const base = resolvePath(dirname(from), path)
 
   for (const file of [`${base}.tree`, join(base, 'base.tree')]) {
     if (existsSync(file)) {
-      return { file, text: readFileSync(file, 'utf8') }
+      return { form: 'some', value: { file, text: readFileSync(file, 'utf8') } }
     }
   }
 
-  return undefined
+  return NONE
 }
+
+const withNativeEnv =
+  (env: 'node' | 'rust' | 'swift' | 'kotlin') =>
+  (importPath: string, fromFile: string, how: Maybe<LoadHow>): Maybe<Source> => {
+    for (const candidate of nativeCandidates(env, importPath)) {
+      const found = resolver(candidate, fromFile, how)
+
+      if (found.form === 'some') {
+        return found
+      }
+    }
+
+    return NONE
+  }
 
 function walk(dir: string, into: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
@@ -112,11 +171,15 @@ for (const file of walk(join(SEED, 'code'))) {
   }
 
   try {
+    const memo = freshParseMemo(2048)
     const { sources, scope } = collectModules(
       { file, text },
-      withNativeEnv(envOf(rel), resolver),
+      withNativeEnv(envOf(rel)),
+      source => scanParsed(parseRemembered(memo, source)),
+      new Map<string, WalkedModule>(),
+      false,
     )
-    const program: Statement[] = []
+    let program: Statement[] = []
     let bad = ''
 
     for (const unit of sources) {
@@ -127,15 +190,15 @@ for (const file of walk(join(SEED, 'code'))) {
         break
       }
 
-      const built = mill(expandTemplates(parsed.tree), unit.file)
+      const expanded = expandTemplates(parsed.tree, new Map(), new Map(), [])
+      const built = mill(expanded, unit.file, NONE, false)
 
       if (!built.ok) {
         bad = `mill: ${built.diagnostics[0]?.message ?? ''}`
         break
       }
 
-      stampModule(built.program, unit.file)
-      program.push(...built.program)
+      program.push(...stampModule(built.program, unit.file))
     }
 
     if (bad) {
@@ -143,10 +206,33 @@ for (const file of walk(join(SEED, 'code'))) {
       continue
     }
 
-    // module scope and form extension, as `compileProgram` runs them (check/bind-modules.ts)
-    bindModules(program, scope, file)
-    resolveNames(program, file)
-    const warnings = check(program, file).filter(
+    // module scope and form extension, as `compileProgram` runs them (check/module-binding.tree)
+    const bound = freshOverloadBound()
+    const scopes = scopeList(scope)
+    const modulesBound = bindModules(
+      program,
+      current => bindFormsByImport(current, scopes, file, []),
+      current => extendForms(current, file, []),
+      current => {
+        const answer = disambiguate(current, scopes, [], '', file)
+        current.splice(0, current.length, ...answer.program)
+        keepOverloadBound(bound, answer.groups, answer.runtime)
+
+        return answer.diagnostics
+      },
+    )
+    program = modulesBound.program
+    resolveProgram(program, file, bound.groups, NONE, NONE)
+    const checked = inferProgram(
+      program,
+      file,
+      false,
+      NONE,
+      switches,
+      NONE,
+      bound.groups,
+    )
+    const warnings = checked.diagnostics.filter(
       d =>
         d.severity === 'warning' &&
         /is not a type this build knows/.test(d.message),

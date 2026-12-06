@@ -13,10 +13,29 @@
 import { join } from 'node:path'
 import { readFileSync, existsSync } from 'node:fs'
 import { execSync } from 'node:child_process'
-import { compile } from '@term/make/code/compile/compile'
-import { stdlibResolver } from '@term/make/code/resolve'
-import type { Source } from '@term/make/code/compile/load'
-import type { Statement } from '@term/make/code/compile/node'
+import {
+  compileText,
+  textRequest,
+  type CallerHands,
+} from '@term/make/host/port/code/compile/program-entry'
+import {
+  applyPackageResolver,
+  codeRootOnDisk,
+  makeCodeRoots,
+  stdlibResolverFrom,
+} from '@term/make/host/port/code/package-paths-disk'
+import {
+  freshParseMemo,
+  parseRemembered,
+} from '@term/make/host/port/code/compile/loading-parses'
+import type {
+  LoadHow,
+  Maybe,
+  Source,
+  WalkedModule,
+} from '@term/make/host/port/code/compile/loading'
+import type { Statement, Twin } from '@term/make/code/compile/node'
+import type { TokenSource } from '@term/make/host/port/code/parser/token'
 import { TERM_ROOT } from './root'
 
 const baseTree = join(TERM_ROOT, 'deck', 'base')
@@ -25,13 +44,32 @@ const baseTree = join(TERM_ROOT, 'deck', 'base')
 // `@term/base/...`. Both spell the same package, so the resolver accepts either prefix.
 const STDLIB_PREFIX = /^@term\/base\//
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolver` in deck/make/code/resolve.ts)
-const stdlib = stdlibResolver()!
+const NONE: Maybe<never> = { form: 'none' }
+
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
+const codeRoots = makeCodeRoots()
+const stdlibFound = stdlibResolverFrom(join(baseTree, 'base.tree'), dir =>
+  codeRootOnDisk(codeRoots, dir),
+)
+if (stdlibFound.form !== 'some') {
+  throw new Error(`stdlib not found under ${baseTree}`)
+}
+const stdlibPackages = stdlibFound.value
+const memo = freshParseMemo(2048)
 
 // relative loads within the stdlib tree resolve against the importing file
-const resolve = (path: string, from: string): Source | undefined => {
+const resolve = (
+  path: string,
+  from: string,
+  how: Maybe<LoadHow>,
+): Maybe<Source> => {
   if (STDLIB_PREFIX.test(path)) {
-    return stdlib(path)
+    const base =
+      how.form === 'some' && how.value.base !== undefined
+        ? ({ form: 'some', value: how.value.base } as const)
+        : NONE
+
+    return applyPackageResolver(stdlibPackages, path, base)
   }
 
   if (path.startsWith('./') || path.startsWith('../')) {
@@ -40,14 +78,30 @@ const resolve = (path: string, from: string): Source | undefined => {
     for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
       if (existsSync(candidate)) {
         return {
-          file: candidate,
-          text: readFileSync(candidate, 'utf8'),
+          form: 'some',
+          value: {
+            file: candidate,
+            text: readFileSync(candidate, 'utf8'),
+          },
         }
       }
     }
   }
 
-  return undefined
+  return NONE
+}
+
+const hands: CallerHands = {
+  hasResolve: true,
+  resolve,
+  parse: (unit: TokenSource) =>
+    parseRemembered(memo, { file: unit.file, text: unit.text }),
+  walked: new Map<string, WalkedModule>(),
+  keepsWalked: false,
+  adjusted: false,
+  adjust: (twins: Twin[]) => twins,
+  clean: () => true,
+  onLoad: () => true,
 }
 
 // a stable structural key for a statement: span-free, and with UNSOLVED inference-variable ids canonicalized in
@@ -99,8 +153,14 @@ const problems: string[] = []
 for (const file of files) {
   const text = readFileSync(file, 'utf8')
 
-  const plain = compile({ file, text }, { resolve })
-  const shaken = compile({ file, text }, { resolve, treeShake: true })
+  const plainReq = textRequest(file, text)
+  plainReq.hands = { form: 'some', value: hands }
+  const plain = compileText(plainReq)
+
+  const shakenReq = textRequest(file, text)
+  shakenReq.hands = { form: 'some', value: hands }
+  shakenReq.treeShake = { form: 'some', value: true }
+  const shaken = compileText(shakenReq)
 
   if (plain.ok !== shaken.ok) {
     divergent++
