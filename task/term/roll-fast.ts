@@ -16,12 +16,17 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import { CompileCache } from '@term/make/code/compile/cache'
-import { buildable, findTreeFiles, isWholeFile, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
+import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
+import { plainRoll } from '@term/make/host/port/code/compile/rolling-plain'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { buildRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileCacheClean, compileCacheState, newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
 import { COMPILE_PACKAGES } from './gate/compile-packages'
 import { TERM_ROOT } from './root'
 
@@ -40,26 +45,30 @@ let differ = 0
 
 for (const pkg of packages) {
   const root = path.resolve(REPO, pkg)
-  const resolve = projectResolver(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
-  const parsed = makeParseMemo()
+  const resolver = makeProjectResolver(root, 'node')
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
+  const parsed = freshParseMemo(2048)
   // one memory cache for the package: its mills are shared by both compiles, its outputs keyed apart
-  const cache = new CompileCache()
+  const cache = newCompileCache(null, undefined, null)
+  const cacheState = compileCacheState(cache)
+  const cacheClean = compileCacheClean(cache)
   let built = 0
   let agree = 0
 
-  for (const file of [...findTreeFiles(root, [], 'node')].sort().filter((_, i) => i % shardOf === shardAt)) {
-    const unit = buildable(file, readFileSync(file, 'utf8'), roleOf(file))
+  for (const file of [...findTreeFiles(root, 'node', root)].sort().filter((_, i) => i % shardOf === shardAt)) {
+    const r = roleOf(reader, file)
+    const role = r.form === 'some' ? r.value : ''
+    const unit = buildable(file, readFileSync(file, 'utf8'), role)
 
-    if ('faults' in unit || isWholeFile(file, unit.text, roleOf(file))) {
+    if (unit.form === 'refused' || isWholeFile(file, unit.text, role)) {
       continue
     }
 
-    const source = { file, text: unit.text }
-    const options = { resolve, cache, parsed, deckOf, roleOf, leanOf, roll: true, rollOnly: true }
-    const full = compile(source, options)
+    const fullReq = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
+    fullReq.roll = true
+    fullReq.rollOnly = true
+    const full = compileText(fullReq)
 
     // only an entry that builds is ever asked for its fast roll
     if (!full.ok) {
@@ -68,9 +77,15 @@ for (const pkg of packages) {
 
     built++
 
-    const fast = compile(source, { ...options, rollFast: true })
-    const a = JSON.stringify(full.roll, null, 1)
-    const b = fast.ok ? JSON.stringify(fast.roll, null, 1) : `failed: ${fast.diagnostics.map(d => d.message).join(' | ')}`
+    const fastReq = buildRequest(file, unit.text, resolver, reader, '', finder, cacheState, cacheClean, { form: 'some', value: parsed })
+    fastReq.roll = true
+    fastReq.rollOnly = true
+    fastReq.rollFast = true
+    const fast = compileText(fastReq)
+    const rollOf = (res: typeof full): unknown =>
+      res.roll.form === 'some' ? plainRoll(res.roll.value, undefined) : res.fastRoll.form === 'some' ? res.fastRoll.value : undefined
+    const a = JSON.stringify(rollOf(full), null, 1)
+    const b = fast.ok ? JSON.stringify(rollOf(fast), null, 1) : `failed: ${fast.diagnostics.map(d => d.message).join(' | ')}`
 
     if (a === b) {
       agree++

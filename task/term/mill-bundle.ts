@@ -11,9 +11,12 @@
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadRoleGrammar } from '@term/make/code/compile/mill-load'
-import { grammarReadText } from '@term/make/code/compile/mill-grammar-text'
+import { loadRoleGrammar } from '@term/make/host/port/code/compile/mill-files-disk'
+import { grammarReadText } from '@term/make/host/port/code/compile/mill-grammar-text'
+import { codeRootOnDisk, makeCodeRoots } from '@term/make/host/port/code/package-paths-disk'
 import { TERM_ROOT } from './root'
+
+const codeRoots = makeCodeRoots()
 
 const TERM = TERM_ROOT
 const MILL = join(TERM, 'deck/mill/code/tree')
@@ -87,7 +90,7 @@ export function bakedOf(input: { role: string; mineText: string; mintText: strin
 }
 
 function main(): void {
-  const grammar = loadRoleGrammar(MILL, ROLE)
+  const grammar = loadRoleGrammar(MILL, ROLE, dir => codeRootOnDisk(codeRoots, dir))
 
   for (const problem of grammar.problems) {
     console.log(`  problem: ${problem}`)

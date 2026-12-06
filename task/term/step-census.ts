@@ -22,20 +22,30 @@
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { provenArithmetic } from '@term/make/code/compile/proven'
-import { gatedTasks, listFacts } from '@term/make/code/compile/backend'
-import { raiseSetsOf } from '@term/make/code/check/effects'
-import * as tsNames from '@term/make/code/compile/ts-names'
-import type { Expression, Statement } from '@term/make/code/compile/node'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
+import { provenRows } from '@term/make/host/port/code/compile/ts-program'
+import { raiseSetsOf } from '@term/make/host/port/code/check/effects'
+import * as tsNames from '@term/make/host/port/code/compile/ts-names'
+import type { Expression, Statement } from '@term/make/host/port/code/compile/node'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/code/work/preprocess/test-rewriting'
+} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+
+function provenArithmetic(program: Statement[]): { program: Statement[]; has: (node: Expression) => boolean } {
+  const answer = provenRows(program)
+  return {
+    program: answer.program,
+    has: node => answer.rows.has((node as { placeRow?: number }).placeRow ?? 0),
+  }
+}
 import { TERM_ROOT, parentPaths } from './root'
 
 // the pnpm script runs this from the Term root
@@ -127,10 +137,9 @@ let allSteps = 0
 let unread = 0
 
 for (const root of roots) {
-  const resolve = projectResolver(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
+  const resolver = makeProjectResolver(root, 'node')
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
   let tasks = 0
   let stepping = 0
   let steps = 0
@@ -149,7 +158,7 @@ for (const root of roots) {
     continue
   }
 
-  const files = findTreeFiles(root)
+  const files = findTreeFiles(root, 'node', root)
 
   if (files.length === 0) {
     console.log(`${path.basename(root)}: no Term source (no .tree file), nothing to count`)
@@ -158,27 +167,28 @@ for (const root of roots) {
 
   for (const file of files) {
     const text = readFileSync(file, 'utf8')
-    const unit = buildable(file, text, roleOf(file))
-    const result = compile({ file, text: tested('faults' in unit ? text : unit.text) }, { resolve, deckOf, roleOf, leanOf, env: 'node' })
+    const r = roleOf(reader, file)
+    const role = r.form === 'some' ? r.value : ''
+    const unit = buildable(file, text, role)
+    const result = compileText(projectRequestFor(file, tested(unit.form === 'refused' ? text : unit.text), resolver, reader, 'node', finder))
 
     if (!result.ok) {
       unbuilt++
       continue
     }
 
-    const program = result.program as Statement[]
+    const program = result.program
 
     if (DIVISIONS) {
-      const masks = new Set(program.flatMap(n => (n.form === 'mask' ? n.methods : [])))
-      const { lend, fresh } = listFacts(program, gatedTasks(program, masks))
-      const provenFacts = provenArithmetic(program, lend, fresh)
-      const exceptions = program
+      const provenFacts = provenArithmetic(program)
+      const stamped = provenFacts.program
+      const exceptions = stamped
         .filter((n): n is Extract<Statement, { form: 'record-type' }> => n.form === 'record-type' && Boolean(n.chain?.includes('exception')))
         .map(n => n.name)
-      const before = raiseSetsOf(program, exceptions)
-      const after = raiseSetsOf(program, exceptions, node => tsNames.integerDivision(node as never) && !provenFacts.has(node))
+      const before = raiseSetsOf(stamped, exceptions)
+      const after = raiseSetsOf(stamped, exceptions, node => tsNames.integerDivision(node) && !provenFacts.has(node))
 
-      for (const s of program) {
+      for (const s of stamped) {
         if (s.form !== 'function' || s.span?.file !== file || s.body.length === 0) {
           continue
         }
@@ -207,9 +217,9 @@ for (const root of roots) {
       continue
     }
 
-    const proven = provenArithmetic(program, new Map(), new Set())
+    const proven = provenArithmetic(program)
 
-    for (const s of program) {
+    for (const s of proven.program) {
       if (s.form !== 'function' || s.span?.file !== file || s.body.length === 0) {
         continue
       }

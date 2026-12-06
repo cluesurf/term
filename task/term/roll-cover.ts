@@ -14,52 +14,78 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { buildable, buildResolver, findTreeFiles, isWholeFile, projectResolver } from '@term/call/code/make'
-import { entryRoll } from '@term/call/code/roll'
-import { projectCache } from '@term/call/code/cache-store'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import { collectModules, makeParseMemo } from '@term/make/code/compile/load'
-import { mergeRolls } from '@term/make/code/compile/roll'
-import type { Roll } from '@term/make/code/compile/roll'
-import { units as unitsOf } from '@term/make/code/compile/separate'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
+import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { entryRoll } from '@term/call/host/port/code/work/roll/roll-making'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { collectModules, scanParsed } from '@term/make/host/port/code/compile/loading'
+import type { WalkedModule } from '@term/make/host/port/code/compile/loading'
+import { freshParseMemo, parseRemembered } from '@term/make/host/port/code/compile/loading-parses'
+import { finishMerge, makeRollMerger, mergeRoll } from '@term/make/host/port/code/compile/rolling'
+import { plainRoll, rollKindsOf } from '@term/make/host/port/code/compile/rolling-plain'
+import { units as unitsOf } from '@term/make/host/port/code/compile/unit-graph'
+
+type RollEntry = { host: string; kind: string; name: string; site: string } & Record<string, unknown>
+type Roll = Record<string, RollEntry[]>
+
+function mergeRolls(list: Roll[]): Roll {
+  const merger = makeRollMerger()
+  for (const roll of list) {
+    mergeRoll(merger, rollKindsOf(roll))
+  }
+  return plainRoll(finishMerge(merger), undefined) as Roll
+}
 
 const at = process.argv.indexOf('--dir')
 // `--dir`, else ROLL_COVER_DIR (the gate's way to name it), else here
 const root = path.resolve(at === -1 ? (process.env.ROLL_COVER_DIR ?? process.cwd()) : process.argv[at + 1]!)
 const link = path.join(root, 'link') + path.sep
-const files = findTreeFiles(root, [], 'node').filter(f => !f.startsWith(link))
-const resolve = buildResolver(projectResolver(root))
-const parsed = makeParseMemo()
+const files = findTreeFiles(root, 'node', root).filter(f => !f.startsWith(link))
+const resolver = makeProjectResolver(root, 'node')
+const parsed = freshParseMemo(2048)
 const cache = projectCache(root)
-const deckOf = projectDeckOf()
-const roleOf = projectRoleOf(root)
-const leanOf = projectLeanOf(root)
+const finder = makeDeckFinder()
+const reader = makeRoleReader(root)
+const roleText = (file: string): string => {
+  const r = roleOf(reader, file)
+  return r.form === 'some' ? r.value : ''
+}
 
 const rolls = new Map<string, Roll>()
 const edges = new Map<string, string[]>()
-const walked = new Map()
+const walked = new Map<string, WalkedModule>()
 const entries: string[] = []
 
 for (const file of files) {
-  const unit = buildable(file, readFileSync(file, 'utf8'), roleOf(file))
+  const role = roleText(file)
+  const unit = buildable(file, readFileSync(file, 'utf8'), role)
 
-  if ('faults' in unit || isWholeFile(file, unit.text, roleOf(file))) {
+  if (unit.form === 'refused' || isWholeFile(file, unit.text, role)) {
     continue
   }
 
   entries.push(file)
 
-  const closure = collectModules({ file, text: unit.text }, resolve, parsed, undefined, walked)
+  const closure = collectModules(
+    { file, text: unit.text },
+    (p, from, how) => resolveInProject(resolver, p, from, how),
+    src => scanParsed(parseRemembered(parsed, src)),
+    walked,
+    true,
+  )
 
   for (const source of closure.sources) {
     edges.set(source.file, walked.get(source.file)?.edges ?? [])
   }
 
-  const one = entryRoll({ file, text: unit.text }, { resolve, cache, parsed, deckOf, roleOf, leanOf })
+  const one = entryRoll(file, unit.text, resolver, reader, finder, cache, parsed)
 
-  if (one.ok && one.roll) {
-    rolls.set(file, one.roll)
+  if (one.ok && one.roll.form === 'some') {
+    rolls.set(file, plainRoll(one.roll.value, undefined) as Roll)
   }
 }
 

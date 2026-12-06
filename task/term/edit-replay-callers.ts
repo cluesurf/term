@@ -74,6 +74,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { makeScratch, removeTree, scratchEnv, sweepStaleRuns } from './temp-run'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { declaresDraft } from '@term/call/host/port/code/draft-mark'
 import { TERM_ROOT, parentRoot } from './root'
 
 const TERM = TERM_ROOT
@@ -143,9 +145,10 @@ const problemsOf = (root: string, problems: { diagnostic: { severity?: string; n
   problems.map(({ diagnostic: d }) => `${d.severity}|${d.name}|${d.span?.file ? path.relative(root, d.span.file) : ''}:${d.span?.start?.line}:${d.span?.start?.column}|${d.message}`)
 
 async function cleanChild(root: string): Promise<void> {
-  const { buildSession, compileProjectSeparate } = await import('@term/call/code/make')
-  const { projectCache } = await import('@term/call/code/cache-store')
-  const built = compileProjectSeparate(root, projectCache(root), 'node', buildSession(root))
+  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
+  const built = compileProjectSeparate(root, makeBuildSession(root), projectCache(root), 'node')
   console.log(JSON.stringify({ child: problemsOf(root, built.problems as never) }))
 }
 
@@ -160,7 +163,7 @@ type GraphPort = {
 
 async function graphPort(): Promise<GraphPort> {
   // REPLAY_GRAPH_MODULE runs a draft's emitted TypeScript before it lands (tmp/self-host/0409/emit.sh)
-  const emitted = await import(process.env.REPLAY_GRAPH_MODULE || '@term/call/code/work/build/build-graph')
+  const emitted = await import(process.env.REPLAY_GRAPH_MODULE || '@term/call/host/port/code/work/build/build-graph')
 
   return ((emitted as { default?: unknown }).default ?? emitted) as GraphPort
 }
@@ -473,8 +476,8 @@ type Server = { look: (changes: Change[]) => Promise<{ rel: string; unsaved: Dia
 
 async function serving(root: string): Promise<Server> {
   const { pathToFileURL } = await import('node:url')
-  const emittedServer = await import('@term/flow/code/language-server')
-  const emittedLoop = await import('@term/flow/code/request-loop')
+  const emittedServer = await import('@term/flow/host/port/code/language-server')
+  const emittedLoop = await import('@term/flow/host/port/code/request-loop')
   const ls = ((emittedServer as { default?: unknown }).default ?? emittedServer) as { makeLanguageServer: (given: unknown) => unknown }
   const rl = ((emittedLoop as { default?: unknown }).default ?? emittedLoop) as { dispatch: (server: unknown, message: unknown) => Promise<{ result?: { items?: unknown[] } }[]> }
   const server = ls.makeLanguageServer({})
@@ -604,9 +607,7 @@ const sizesOf = (root: string, changes: Change[]): string =>
 
 // the document the rust adapter emits when an edit edited none: code/base.tree, else the first program under code/
 function projectEntry(truth: string): string {
-  const { findTreeFiles } = require('@term/call/code/make') as typeof import('@term/call/code/make')
-  const { declaresDraft } = require('@term/call/code/draft') as typeof import('@term/call/code/draft')
-  const programs = findTreeFiles(path.join(truth, 'code'), [], 'node')
+  const programs = findTreeFiles(path.join(truth, 'code'), 'node', truth)
     .filter(file => !declaresDraft(readFileSync(file, 'utf8')))
     .map(file => path.relative(truth, file))
     .sort()
@@ -619,9 +620,7 @@ function projectEntry(truth: string): string {
 // is item 0425's fail-first case, a file added and then shelved
 function makeEditor(truth: string, seed: number, script: string[] = []) {
   const { random, pick } = editsFor(seed)
-  const { findTreeFiles } = require('@term/call/code/make') as typeof import('@term/call/code/make')
-  const { declaresDraft } = require('@term/call/code/draft') as typeof import('@term/call/code/draft')
-  const originals = new Map(findTreeFiles(path.join(truth, 'code'), [], 'node').map(file => [file, readFileSync(file, 'utf8')]))
+  const originals = new Map(findTreeFiles(path.join(truth, 'code'), 'node', truth).map(file => [file, readFileSync(file, 'utf8')]))
   const programs = [...originals.keys()].filter(file => !declaresDraft(originals.get(file)!))
   const added: { file: string; name: string; text: string }[] = []
   const files: string[] = []
@@ -900,16 +899,15 @@ async function replay(): Promise<void> {
   const seeds = (flag('seeds') ?? '1,2,3').split(',').map(Number)
   const edits = Number(flag('edits') ?? 20)
   const adapters = (flag('adapters') ?? 'session,fresh,pool').split(',')
-  const { buildSession, compileProjectSeparate } = await import('@term/call/code/make')
-  const { projectCache } = await import('@term/call/code/cache-store')
+  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
   const pooled = adapters.includes('pool') ? poolLine() : ''
   const booter = adapters.includes('boot') ? await bootPort() : undefined
   const graphed = adapters.includes('graph') || adapters.includes('graph-cap')
   const port = graphed ? await graphPort() : undefined
   // the graph's store as the CLI's port makes it (work/cache/compile-store.tree), once for the sequence
-  const storeOf = graphed
-    ? (((m: { default?: unknown }) => (m.default ?? m) as { projectCache: (root: string) => unknown })(await import('@term/call/code/work/cache/compile-store'))).projectCache
-    : undefined
+  const storeOf = graphed ? projectCache : undefined
   const verdict = new Map<string, { edits: number; builds: number; differ: number; pools: number }>(adapters.map(a => [a, { edits: 0, builds: 0, differ: 0, pools: 0 }]))
   let failed = false
   // the seeds during which the compiler moved
@@ -935,7 +933,7 @@ async function replay(): Promise<void> {
     const edit = makeEditor(truth, seed, script)
     // the session's process state: its store is its own home
     process.env.TERM_CACHE_HOME = homes.get('session') ?? fresher('session-home')
-    const session = copies.has('session') ? buildSession(copies.get('session')!) : undefined
+    const session = copies.has('session') ? makeBuildSession(copies.get('session')!) : undefined
     const sessionCache = copies.has('session') ? projectCache(copies.get('session')!) : undefined
     const watch = copies.has('watch') ? watching(copies.get('watch')!, homes.get('watch')!) : undefined
     const server = copies.has('server') ? await serving(copies.get('server')!) : undefined
@@ -1001,7 +999,7 @@ async function replay(): Promise<void> {
         let reference = clean
 
         if (adapter === 'session') {
-          const built = compileProjectSeparate(root, sessionCache, 'node', session)
+          const built = compileProjectSeparate(root, session!, sessionCache, 'node')
           answer = { diags: problemsOf(root, built.problems as never), artifacts: artifacts(root) }
           reference = cleanTs!
           sessionCounts = `${built.built} built, ${built.reused} reused`

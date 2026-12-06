@@ -18,16 +18,21 @@
 
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile, isLookStylesheet } from '@term/make/code/compile/compile'
-import { compileSeparate } from '@term/make/code/compile/separate'
-import type { UnitMemo } from '@term/make/code/compile/separate'
-import { isDataFile } from '@term/make/code/compile/host'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import type { WalkMemo } from '@term/make/code/compile/load'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectCache } from '@term/call/code/cache-store'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
+import { isLookStylesheet } from '@term/make/host/port/code/compile/side-files'
+import { isDataFile } from '@term/make/host/port/code/compile/host-data'
+import { freshParseMemo, parseRemembered } from '@term/make/host/port/code/compile/loading-parses'
+import type { WalkedModule } from '@term/make/host/port/code/compile/loading'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { faceDeckFinder, faceLeanReader, faceProjectResolver, faceRoleReader } from '@term/call/host/port/code/work/build/host-faces'
+import { buildRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileSeparateEntry } from '@term/call/host/port/code/work/build/separate-compiling'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { compileCacheClean, compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
 import { COMPILE_PACKAGES } from './gate/compile-packages'
 import { TERM_ROOT } from './root'
 
@@ -70,24 +75,32 @@ let agreeing = 0
 
 for (const pkg of packages) {
   const root = path.resolve(REPO, pkg)
-  const resolve = projectResolver(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
+  const resolver = makeProjectResolver(root, 'node')
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
+  const resolveFace = faceProjectResolver(resolver)
+  const deckFace = faceDeckFinder(finder)
+  const roleFace = faceRoleReader(reader)
+  const leanFace = faceLeanReader(reader)
+  const roleText = (file: string): string => {
+    const r = roleOf(reader, file)
+    return r.form === 'some' ? r.value : ''
+  }
 
   const whole = (file: string, text: string): boolean => {
-    const role = roleOf(file)
+    const role = roleText(file)
 
     return role === 'mill' || role === 'host' || (!role && isDataFile({ file, text })) || isLookStylesheet({ file, text })
   }
 
-  const sources = [...findTreeFiles(root, [], 'node')]
+  const sources = [...findTreeFiles(root, 'node', root)]
     .sort()
     .filter((_, i) => i % shardOf === shardAt)
     .flatMap(file => {
-      const unit = buildable(file, readFileSync(file, 'utf8'), roleOf(file))
+      const role = roleText(file)
+      const unit = buildable(file, readFileSync(file, 'utf8'), role)
 
-      return 'faults' in unit || roleOf(file) === 'mill' ? [] : [{ file, text: unit.text }]
+      return unit.form === 'refused' || role === 'mill' ? [] : [{ file, text: unit.text }]
     })
 
   // cold, then warm with the disk cache full and nothing in memory, as a second `term make` sees it. Each leg holds one
@@ -107,19 +120,34 @@ for (const pkg of packages) {
   const mergedDir = mkdtempSync(path.join(scratch, 'merged-'))
   const separateDir = mkdtempSync(path.join(scratch, 'separate-'))
 
+  const compileMerged = (
+    s: { file: string; text: string },
+    cache: any,
+    parsed: ReturnType<typeof freshParseMemo>,
+    walked: Map<string, WalkedModule>,
+  ): Answer => {
+    const req = buildRequest(s.file, s.text, resolver, reader, '', finder, compileCacheState(cache), compileCacheClean(cache), { form: 'some', value: parsed })
+    if (req.hands.form === 'some') {
+      req.hands.value.walked = walked
+      req.hands.value.keepsWalked = true
+    }
+    return compileText(req)
+  }
+
   const merged = time(() => {
     const cache = projectCache(mergedDir)
-    const parsed = makeParseMemo()
-    const walked: WalkMemo = new Map()
+    const parsed = freshParseMemo(2048)
+    const walked = new Map<string, WalkedModule>()
 
-    return () => new Map(sources.map(s => [s.file, answerOf(s.file, () => compile(s, { resolve, cache, parsed, walked, deckOf, roleOf, leanOf }))]))
+    return () => new Map(sources.map(s => [s.file, answerOf(s.file, () => compileMerged(s, cache, parsed, walked))]))
   })
 
   const separate = time(() => {
     const cache = projectCache(separateDir)
-    const parsed = makeParseMemo()
-    const units: UnitMemo = new Map()
-    const walked: WalkMemo = new Map()
+    const parsed = freshParseMemo(2048)
+    const parsedFn = (unit: { file: string; text: string }) => parseRemembered(parsed, unit)
+    const units = new Map<string, unknown>()
+    const walked = new Map<string, WalkedModule>()
 
     return () =>
       new Map(
@@ -127,8 +155,18 @@ for (const pkg of packages) {
           s.file,
           answerOf(s.file, () =>
             whole(s.file, s.text)
-              ? compile(s, { resolve, cache, parsed, walked, deckOf, roleOf, leanOf })
-              : compileSeparate(s, { resolve, cache, parsed, units, walked, deckOf, modules: f => `./${path.basename(f)}`, roleOf, leanOf }),
+              ? compileMerged(s, cache, parsed, walked)
+              : compileSeparateEntry(s, {
+                  resolve: resolveFace,
+                  cache,
+                  parsed: parsedFn,
+                  units,
+                  walked,
+                  deckOf: deckFace,
+                  modules: (f: string) => `./${path.basename(f)}`,
+                  roleOf: roleFace,
+                  leanOf: leanFace,
+                }),
           ),
         ]),
       )

@@ -38,27 +38,81 @@ import { cpus, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { transformSync } from 'esbuild'
-import { parse } from '@term/make/code/parser/tree'
-import { resolvePackagePath, stdlibResolver } from '@term/make/code/resolve'
-import { mill } from '@term/make/code/compile/mill'
-import { compile } from '@term/make/code/compile/compile'
-import { collectModules } from '@term/make/code/compile/load'
-import type { Source } from '@term/make/code/compile/load'
-import { withNativeEnv, nativePrelude } from '@term/make/code/compile/native'
-import { entryOf, nativeMain } from '@term/make/code/compile/native-main'
-import { expandTemplates } from '@term/make/code/compile/template'
-import { emitRust } from '@term/make/code/compile/rust'
-import { emitSwift } from '@term/make/code/compile/swift'
-import { emitKotlin, hoistKotlinImports } from '@term/make/code/compile/kotlin'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { TokenSource } from '@term/make/host/port/code/parser/token'
+import { resolvePackagePath } from '@term/make/host/port/code/package-paths'
+import {
+  applyPackageResolver,
+  codeRootOnDisk,
+  makeCodeRoots,
+  pathExists,
+  stdlibBaseFrom,
+  stdlibResolverFrom,
+} from '@term/make/host/port/code/package-paths-disk'
+import { mill } from '@term/make/host/port/code/compile/minting'
+import {
+  compileText,
+  emitTypescript,
+  textRequest,
+  type CallerHands,
+} from '@term/make/host/port/code/compile/program-entry'
+import {
+  collectModules,
+  scanParsed,
+  type LoadHow,
+  type Maybe,
+  type Source,
+  type WalkedModule,
+} from '@term/make/host/port/code/compile/loading'
+import {
+  freshParseMemo,
+  parseRemembered,
+} from '@term/make/host/port/code/compile/loading-parses'
+import {
+  nativeCandidates,
+  nativePrelude as nativePreludePort,
+} from '@term/make/host/port/code/compile/runtime-prelude'
+import {
+  entryOf as entryOfPort,
+  nativeMain as nativeMainPort,
+} from '@term/make/host/port/code/compile/main-entry'
+import { expandTemplates } from '@term/make/host/port/code/compile/templates'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import {
+  emitSwift as emitSwiftPort,
+  swiftListText,
+  swiftMapText,
+} from '@term/make/host/port/code/compile/swift-program'
+import {
+  emitKotlin as emitKotlinPort,
+  hoistKotlinImports,
+} from '@term/make/host/port/code/compile/kotlin-program'
+import type { Program, Twin } from '@term/make/host/port/code/compile/node'
 import {
   noRewriteOptions,
   preprocessTests,
-} from '@term/call/code/work/preprocess/test-rewriting'
-import { projectLeanOf } from '@term/call/code/role-of'
+} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+import {
+  leanOf as readLeanOf,
+  makeRoleReader,
+} from '@term/call/host/port/code/work/build/role-reading'
 import { TERM_ROOT } from './root'
 
 type Native = 'rust' | 'swift' | 'kotlin'
 type Verdict = 'ok' | 'diff' | 'fail' | 'build' | 'front' | 'skip'
+
+const NONE: Maybe<never> = { form: 'none' }
+const maybeOf = <T>(value: T | undefined): Maybe<T> =>
+  value === undefined ? NONE : { form: 'some', value }
+const unbox = <T>(value: Maybe<T>): T | undefined =>
+  value.form === 'some' ? value.value : undefined
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
+const projectLeanOf = (root: string): ((file: string) => boolean) => {
+  const reader = makeRoleReader(root)
+  return file => readLeanOf(reader, file)
+}
 
 const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
@@ -234,13 +288,35 @@ process.on('exit', () => {
 
 // ---------------------------------------------------------------- sources
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolver` in deck/make/code/resolve.ts), the
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk), the
 // repository's other `@term/<name>` packages by the same rule, and a relative path beside its importer
-const stdlibOf = stdlibResolver()
+const codeRoots = makeCodeRoots()
+const stdlibFound = stdlibResolverFrom(join(BASE, 'base.tree'), dir =>
+  codeRootOnDisk(codeRoots, dir),
+)
+const stdlibPackages =
+  stdlibFound.form === 'some' ? stdlibFound.value : undefined
+const stdlibBase = () => {
+  const found = stdlibBaseFrom(import.meta.url)
+  return found.form === 'some' ? found : stdlibBaseFrom(join(BASE, 'base.tree'))
+}
 
-const resolver = (path: string, from?: string): Source | undefined => {
+const resolver = (
+  path: string,
+  from: string,
+  how: Maybe<LoadHow>,
+): Maybe<Source> => {
   if (path.startsWith('@term/base')) {
-    return stdlibOf?.(path, from ?? '')
+    if (!stdlibPackages) {
+      return NONE
+    }
+
+    const base =
+      how.form === 'some' && how.value.base !== undefined
+        ? ({ form: 'some', value: how.value.base } as const)
+        : NONE
+
+    return applyPackageResolver(stdlibPackages, path, base)
   }
 
   // another package of this repository, `deck/<name>`, by the same package path rule. A load the gate could not
@@ -250,24 +326,109 @@ const resolver = (path: string, from?: string): Source | undefined => {
 
   if (pack) {
     const dir = join(TERM, 'deck', pack[1]!)
-    const file = existsSync(dir) ? resolvePackagePath({ dir, rest: pack[2] ?? '' }).file : undefined
+    const hit = existsSync(dir)
+      ? resolvePackagePath(dir, pack[2] ?? '', NONE, pathExists, d =>
+          codeRootOnDisk(codeRoots, d),
+        )
+      : undefined
+    const file = hit?.file
 
-    return file ? { file, text: readFileSync(file, 'utf8') } : undefined
+    return file
+      ? { form: 'some', value: { file, text: readFileSync(file, 'utf8') } }
+      : NONE
   }
 
   if (!path.startsWith('.') || !from) {
-    return undefined
+    return NONE
   }
 
   const base = resolvePath(dirname(from), path)
 
-  for (const file of [`${base}.tree`, join(base, 'base.tree')]) {
-    if (existsSync(file)) {
-      return { file, text: readFileSync(file, 'utf8') }
+  for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+    if (existsSync(candidate)) {
+      return {
+        form: 'some',
+        value: { file: candidate, text: readFileSync(candidate, 'utf8') },
+      }
     }
   }
 
-  return undefined
+  return NONE
+}
+
+const withNativeEnv =
+  (env: Native | 'node' | 'browser') =>
+  (importPath: string, fromFile: string, how: Maybe<LoadHow>): Maybe<Source> => {
+    for (const candidate of nativeCandidates(env, importPath)) {
+      const found = resolver(candidate, fromFile, how)
+
+      if (found.form === 'some') {
+        return found
+      }
+    }
+
+    return NONE
+  }
+
+function nativePrelude(
+  program: Program,
+  env: Native | 'node' | 'browser',
+  readRuntimeFn: (path: string) => string | undefined,
+  usedIn?: string,
+): string {
+  const answer = nativePreludePort(
+    program,
+    env,
+    path => maybeOf(readRuntimeFn(path)),
+    maybeOf(usedIn),
+    stdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+
+  if (answer.form === 'refused') {
+    throw new Error(answer.reason)
+  }
+
+  return answer.text
+}
+
+function compileSource(
+  input: { file: string; text: string },
+  options: {
+    resolve: (path: string, from: string, how: Maybe<LoadHow>) => Maybe<Source>
+    env: string
+    leanOf: (file: string) => boolean
+    treeShake?: boolean
+    optimize?: boolean
+  },
+) {
+  const memo = freshParseMemo(2048)
+  const req = textRequest(input.file, input.text)
+  req.env = options.env
+  req.leanOf = options.leanOf
+  if (options.treeShake !== undefined) {
+    req.treeShake = { form: 'some', value: options.treeShake }
+  }
+  if (options.optimize !== undefined) {
+    req.optimize = options.optimize
+  }
+  const hands: CallerHands = {
+    hasResolve: true,
+    resolve: options.resolve,
+    parse: (unit: TokenSource) =>
+      parseRemembered(memo, { file: unit.file, text: unit.text }),
+    walked: new Map<string, WalkedModule>(),
+    keepsWalked: false,
+    adjusted: false,
+    adjust: (twins: Twin[]) => twins,
+    clean: () => true,
+    onLoad: () => true,
+  }
+  req.hands = { form: 'some', value: hands }
+
+  return compileText(req)
 }
 
 const readRuntime = (path: string): string | undefined =>
@@ -344,7 +505,12 @@ function prepare(file: string): Prepared | { skip: string } {
     return { skip: `parse: ${parsed.diagnostics[0]?.message ?? ''}` }
   }
 
-  const built = mill(expandTemplates(parsed.tree), file, undefined, leanOf(file))
+  const built = mill(
+    expandTemplates(parsed.tree, new Map(), new Map(), []),
+    file,
+    NONE,
+    leanOf(file),
+  )
 
   if (!built.ok) {
     return { skip: `mill: ${built.diagnostics[0]?.message ?? ''}` }
@@ -404,14 +570,14 @@ function prepare(file: string): Prepared | { skip: string } {
 // (performance, atob, TextEncoder, crypto.subtle, fetch). A capability the page has and node lacks (OPFS) is a
 // named skip, not a pass.
 async function runNode(file: string, prep: Prepared, env: 'node' | 'browser' = 'node'): Promise<string | { fail: string }> {
-  const result = compile({ file, text: prep.text }, { resolve: withNativeEnv(env, resolver), env, leanOf })
+  const result = compileSource({ file, text: prep.text }, { resolve: withNativeEnv(env), env, leanOf })
 
   if (!result.ok) {
     return { fail: `front: ${result.diagnostics[0]?.message ?? ''}` }
   }
 
   const prelude = nativePrelude(result.program, env, readRuntime)
-  const js = transformSync(`${prelude}\n${result.typescript}`, { loader: 'ts', format: 'esm' }).code
+  const js = transformSync(`${prelude}\n${emitTypescript(result)}`, { loader: 'ts', format: 'esm' }).code
   const out = join(work, `node-${Math.random().toString(36).slice(2)}.mjs`)
   writeFileSync(out, js)
 
@@ -506,9 +672,16 @@ function compilerDock(sources: Source[]): string | undefined {
 // (deck/call/code/work/testing/native-testing.tree `run-native-test-file`, deck/call/code/native-build.ts)
 function front(file: string, text: string, env: Native): { source: string; main: string } | { fail: string } | { skip: string } {
   try {
-    const resolve = withNativeEnv(env, resolver)
+    const resolve = withNativeEnv(env)
+    const memo = freshParseMemo(2048)
     // the closure's sources, read only for the shim check below: compile() walks the closure itself
-    const { sources } = collectModules({ file, text }, resolve)
+    const { sources } = collectModules(
+      { file, text },
+      resolve,
+      source => scanParsed(parseRemembered(memo, source)),
+      new Map<string, WalkedModule>(),
+      false,
+    )
     const unshimmed = missingShim(sources, env)
 
     if (unshimmed) {
@@ -523,7 +696,7 @@ function front(file: string, text: string, env: Native): { source: string; main:
 
     // the build of record: compile() with tree-shake on, as every built program is (decision item 1145). BG_NO_SIMPLIFY=1
     // emits the program unsimplified, to tell a simplifier defect from an emitter one
-    const result = compile(
+    const result = compileSource(
       { file, text },
       { resolve, env, leanOf, treeShake: true, ...(process.env.BG_NO_SIMPLIFY ? { optimize: false } : {}) },
     )
@@ -536,23 +709,23 @@ function front(file: string, text: string, env: Native): { source: string; main:
       return { fail: `compile: ${first?.message ?? ''}${at}` }
     }
 
-    const options = { wake: result.wake }
+    const wake = result.wake ?? []
     const emitted =
       env === 'rust'
-        ? emitRust(result.program, options)
+        ? emitRustPort(result.program, wake, false, failEmit)
         : env === 'swift'
-          ? emitSwift(result.program, options)
-          : emitKotlin(result.program, options)
+          ? emitSwiftPort(result.program, wake, false)
+          : emitKotlinPort(result.program, wake, false, failEmit)
     // the shims the emitted code names, as term test reads them
     const prelude = nativePrelude(result.program, env, readRuntime, emitted)
     const source = `${prelude}\n${emitted}`
-    const entry = entryOf(env, source, REPORT)
+    const entry = unbox(entryOfPort(env, source, { form: 'some', value: REPORT }))
 
     if (!entry) {
       return { fail: `emit: no ${REPORT} taking nothing in the emitted source` }
     }
 
-    return { source, main: nativeMain(env, source, entry) }
+    return { source, main: nativeMainPort(env, source, entry, true) }
   } catch (error) {
     return { fail: `front: ${String(error).slice(0, 200)}` }
   }
@@ -905,7 +1078,16 @@ async function main(): Promise<void> {
       let compiler: string | undefined
 
       try {
-        compiler = compilerDock(collectModules({ file: row.file, text: row.prep.text }, withNativeEnv('browser', resolver)).sources)
+        const memo = freshParseMemo(2048)
+        compiler = compilerDock(
+          collectModules(
+            { file: row.file, text: row.prep.text },
+            withNativeEnv('browser'),
+            source => scanParsed(parseRemembered(memo, source)),
+            new Map<string, WalkedModule>(),
+            false,
+          ).sources,
+        )
       } catch {
         compiler = undefined
       }

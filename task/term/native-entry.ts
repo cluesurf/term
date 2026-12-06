@@ -39,19 +39,55 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve as resolvePath } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { nativePrelude } from '@term/make/code/compile/native'
-import { emitRust } from '@term/make/code/compile/rust'
-import { cratesNamed } from '@term/make/code/compile/native-main'
-import { projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import { projectHome } from '@term/call/code/home'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { Node as TreeNode } from '@term/make/code/parser/tree'
-import type { GroupNode } from '@term/make/code/parser/narrow'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
+import { nativePrelude as nativePreludePort } from '@term/make/host/port/code/compile/runtime-prelude'
+import { stdlibBaseFrom } from '@term/make/host/port/code/package-paths-disk'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
+import { cratesNamed } from '@term/make/host/port/code/compile/main-entry'
+import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { projectHome } from '@term/call/host/port/code/work/small/home-folder'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node as TreeNode } from '@term/make/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
 import { commentUnlinkable, crateRoots, unlinkableUse } from './native-use'
+
+type GroupNode = Extract<TreeNode, { kind: 'group' }>
+
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
+
+const maybeOf = <T>(value: T | undefined): { form: 'some'; value: T } | { form: 'none' } =>
+  value === undefined ? { form: 'none' } : { form: 'some', value }
+
+const stdlibBase = () => {
+  const found = stdlibBaseFrom(import.meta.url)
+  return found.form === 'some' ? found : stdlibBaseFrom(join(TERM_ROOT, 'deck/base'))
+}
+
+function nativePrelude(
+  program: unknown,
+  env: 'rust' | 'swift' | 'kotlin',
+  readRuntimeFn: (path: string) => string | undefined,
+  usedIn?: string,
+): string {
+  const answer = nativePreludePort(
+    program as never,
+    env,
+    file => maybeOf(readRuntimeFn(file)),
+    maybeOf(usedIn),
+    stdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+  if (answer.form === 'refused') throw new Error(answer.reason)
+  return answer.text
+}
 
 const ENTRY = 'deck/call/code/line/base.tree'
 const argv = process.argv.slice(2)
@@ -76,24 +112,27 @@ function plain(name: string): string {
 // the entry for Rust: its source with prelude and main, and each top-level name's files
 function emitEntry(entry: string): { source: string; preludeLines: number; names: Record<string, string[]> } | string[] {
   const root = callRoot()
-  const result = compile(
-    { file: entry, text: readFileSync(entry, 'utf8') },
-    {
-      resolve: projectResolver(root, 'rust'),
-      roleOf: projectRoleOf(root),
-      leanOf: projectLeanOf(root),
-      deckOf: projectDeckOf(),
-      env: 'rust',
-      library: true,
-    } as never,
-  ) as { ok: boolean; program?: Statement[]; diagnostics?: { name?: string; code?: string; message?: string }[] }
+  const request = projectRequestFor(
+    entry,
+    readFileSync(entry, 'utf8'),
+    makeProjectResolver(root, 'rust'),
+    makeRoleReader(root),
+    'rust',
+    makeDeckFinder(),
+  )
+  request.library = true
+  const result = compileText(request) as unknown as {
+    ok: boolean
+    program?: Statement[]
+    diagnostics?: { name?: string; code?: string; message?: string }[]
+  }
 
   if (!result.ok || !result.program) {
     return (result.diagnostics ?? []).map(d => `${d.name ?? d.code ?? 'no name'}: ${(d.message ?? '').slice(0, 200)}`)
   }
 
-  const rust = emitRust(result.program as never)
-  const prelude = nativePrelude(result.program as never, 'rust', read, rust)
+  const rust = emitRustPort(result.program as never, [], false, failEmit)
+  const prelude = nativePrelude(result.program, 'rust', read, rust)
   const names: Record<string, string[]> = {}
   for (const statement of result.program) {
     const file = statement.span?.file
@@ -134,11 +173,11 @@ function itemsOf(source: string): Item[] {
   source.split('\n').forEach((line, index) => {
     const m = ITEM.exec(line)
     if (m) {
-      items.push({ start: index + 1, name: m[2] })
+      items.push({ start: index + 1, name: m[2]! })
       return
     }
     const impl = IMPL.exec(line)
-    if (impl) items.push({ start: index + 1, name: impl[1] })
+    if (impl) items.push({ start: index + 1, name: impl[1]! })
   })
   return items
 }
@@ -149,7 +188,7 @@ function itemAt(items: Item[], line: number): Item | undefined {
   let found: Item | undefined
   while (low <= high) {
     const mid = (low + high) >> 1
-    if (items[mid].start <= line) {
+    if (items[mid]!.start <= line) {
       found = items[mid]
       low = mid + 1
     } else high = mid - 1
@@ -159,7 +198,11 @@ function itemAt(items: Item[], line: number): Item | undefined {
 
 // each load of the entry, and the .tree files its closure reaches
 function groupsOf(entry: string): Map<string, Set<string>> {
-  const resolve = projectResolver(callRoot(), 'rust')
+  const resolver = makeProjectResolver(callRoot(), 'rust')
+  const resolve = (importPath: string, fromFile: string): { file: string } | undefined => {
+    const found = resolveInProject(resolver, importPath, fromFile, { form: 'none' })
+    return found.form === 'some' ? found.value : undefined
+  }
   const loadsOf = new Map<string, string[]>()
   const loads = (file: string): string[] => {
     const known = loadsOf.get(file)
@@ -239,7 +282,7 @@ function cargoCheck(project: string): { status: number | null; log: string; erro
   const errors: RustError[] = []
   for (const line of log.split('\n')) {
     const m = /^src\/main\.rs:(\d+):(\d+): error(\[E\d+\])?: (.*)$/.exec(line)
-    if (m) errors.push({ line: Number(m[1]), column: Number(m[2]), code: m[3]?.slice(1, -1) ?? 'no code', message: m[4] })
+    if (m) errors.push({ line: Number(m[1]), column: Number(m[2]), code: m[3]?.slice(1, -1) ?? 'no code', message: m[4]! })
     else if (/^error(\[E\d+\])?: /.test(line) && !/could not compile|aborting due to/.test(line)) {
       errors.push({ line: 0, column: 0, code: /\[(E\d+)\]/.exec(line)?.[1] ?? 'no code', message: line })
     }
@@ -264,13 +307,13 @@ function phaseOf(code: string): string {
 
 function classOf(error: RustError): { kind: string; key: string } {
   const bind = /`SEED_UNSUPPORTED_BIND_([A-Za-z0-9_]+)`/.exec(error.message)
-  if (bind) return { kind: 'javascript bind', key: bind[1] }
+  if (bind) return { kind: 'javascript bind', key: bind[1]! }
   if (error.code === 'E0463' || /no external crate/.test(error.message)) {
     return { kind: 'unresolved crate', key: /`([^`]+)`/.exec(error.message)?.[1] ?? error.message }
   }
   if (error.code === 'E0433' || error.code === 'E0432') {
     const named = /`([^`]+)`/.exec(error.message)
-    return { kind: 'unresolved module', key: named ? named[1] : error.message.slice(0, 80) }
+    return { kind: 'unresolved module', key: named ? named[1]! : error.message.slice(0, 80) }
   }
   // a value typed unknown or dynamic, the boxed `Rc<dyn Any>`, read as if its type were known: a field, a method, a
   // call, a format or a walk of it. The source's typing, not the emitter's (decision 012 of term/compiler)
@@ -295,7 +338,7 @@ function top(map: Map<string, number>, count: number): string[] {
 }
 
 function main(): void {
-  const out = resolvePath(valueOf('--out') ?? projectHome(TERM_ROOT, 'native-entry'))
+  const out = resolvePath(valueOf('--out') ?? projectHome(TERM_ROOT, ['native-entry']))
   const entry = join(TERM_ROOT, ENTRY)
   const started = Date.now()
   const report: Record<string, unknown> = { entry: ENTRY, at: new Date().toISOString() }
@@ -332,7 +375,7 @@ function main(): void {
   for (const line of source.split('\n')) {
     const use = unlinkableUse(line, roots)
     if (use !== undefined) increment(uses, use)
-    for (const m of line.matchAll(/\bSEED_UNSUPPORTED_BIND_([A-Za-z0-9_]+)/g)) increment(binds, m[1])
+    for (const m of line.matchAll(/\bSEED_UNSUPPORTED_BIND_([A-Za-z0-9_]+)/g)) increment(binds, m[1]!)
   }
   const bySource = new Map<string, { modules: number; lines: number }>()
   for (const [spec, lines] of uses) {

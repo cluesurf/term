@@ -54,8 +54,10 @@ const asWritten = (source: string) => async () => readFileSync(source, 'utf8').r
 // the load closure of a mill entry, refused when the walk reports a problem
 function closureOf(entry: string): () => Promise<string> {
   return async () => {
-    const { grammarTextOf } = await import('@term/make/code/compile/mill-load')
-    const { text, problems } = grammarTextOf(MILL_TREE, entry)
+    const { grammarTextOf } = await import('@term/make/host/port/code/compile/mill-files-disk')
+    const { codeRootOnDisk, makeCodeRoots } = await import('@term/make/host/port/code/package-paths-disk')
+    const codeRoots = makeCodeRoots()
+    const { text, problems } = grammarTextOf(MILL_TREE, entry, dir => codeRootOnDisk(codeRoots, dir))
 
     if (problems.length > 0) {
       for (const problem of problems) {

@@ -13,26 +13,74 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve as resolvePath, dirname } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import { stdlibResolver } from '@term/make/code/resolve'
-import { mill } from '@term/make/code/compile/mill'
-import { bindModules, stampModule } from '@term/make/code/check/bind-modules'
-import { resolve as resolveNames } from '@term/make/code/check/resolve'
-import { check } from '@term/make/code/check/infer'
-import { resolveAsync } from '@term/make/code/check/async-resolve'
-import { simplify } from '@term/make/code/ir/simplify'
-import { collectModules } from '@term/make/code/compile/load'
-import type { Source } from '@term/make/code/compile/load'
-import { withNativeEnv, nativePrelude } from '@term/make/code/compile/native'
-import { expandTemplates } from '@term/make/code/compile/template'
-import { emitTypeScript } from '@term/make/code/compile/typescript'
-import { emitRust } from '@term/make/code/compile/rust'
-import { emitSwift } from '@term/make/code/compile/swift'
-import { emitKotlin, hoistKotlinImports } from '@term/make/code/compile/kotlin'
-import type { Program, Statement } from '@term/make/code/compile/node'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import {
+  applyPackageResolver,
+  codeRootOnDisk,
+  makeCodeRoots,
+  stdlibBaseFrom,
+  stdlibResolverFrom,
+} from '@term/make/host/port/code/package-paths-disk'
+import { mill } from '@term/make/host/port/code/compile/minting'
+import {
+  bindModules,
+  stampModule,
+} from '@term/make/host/port/code/check/module-binding'
+import { bindFormsByImport } from '@term/make/host/port/code/check/scope'
+import { extendForms } from '@term/make/host/port/code/check/extend'
+import {
+  disambiguate,
+  freshOverloadBound,
+  keepOverloadBound,
+} from '@term/make/host/port/code/check/disambiguate'
+import { resolveProgram } from '@term/make/host/port/code/check/resolving'
+import { inferProgram } from '@term/make/host/port/code/check/inferring-main'
+import { switchesFromEnv } from '@term/make/host/port/code/check/checker-switches'
+import { resolveAsync } from '@term/make/host/port/code/check/async-resolve'
+import { simplifyProgram } from '@term/make/host/port/code/ir/simplifying-program'
+import {
+  collectModules,
+  scanParsed,
+  scopeList,
+  type LoadHow,
+  type Maybe,
+  type Source,
+  type WalkedModule,
+} from '@term/make/host/port/code/compile/loading'
+import {
+  freshParseMemo,
+  parseRemembered,
+} from '@term/make/host/port/code/compile/loading-parses'
+import {
+  nativeCandidates,
+  nativePrelude as nativePreludePort,
+} from '@term/make/host/port/code/compile/runtime-prelude'
+import { expandTemplates } from '@term/make/host/port/code/compile/templates'
+import {
+  emitTypeScript as emitTypeScriptPort,
+  newRaiseMemo,
+} from '@term/make/host/port/code/compile/ts-program'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import {
+  emitSwift as emitSwiftPort,
+  swiftListText,
+  swiftMapText,
+} from '@term/make/host/port/code/compile/swift-program'
+import {
+  emitKotlin as emitKotlinPort,
+  hoistKotlinImports,
+} from '@term/make/host/port/code/compile/kotlin-program'
+import type { Program, Statement } from '@term/make/host/port/code/compile/node'
 import { TERM_ROOT } from './root'
 
 type Env = 'rust' | 'swift' | 'kotlin' | 'node' | 'browser'
+
+const NONE: Maybe<never> = { form: 'none' }
+const maybeOf = <T>(value: T | undefined): Maybe<T> =>
+  value === undefined ? NONE : { form: 'some', value }
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
 
 const TERM = TERM_ROOT
 const SEED = join(TERM, 'deck/base')
@@ -49,39 +97,82 @@ if (!env || !target) {
 
 const file = resolvePath(target)
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolver` in deck/make/code/resolve.ts)
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
 // and a relative path beside its importer
-const stdlibOf = stdlibResolver()
+const codeRoots = makeCodeRoots()
+const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
+  codeRootOnDisk(codeRoots, dir),
+)
+const stdlibPackages =
+  stdlibFound.form === 'some' ? stdlibFound.value : undefined
+const stdlibBase = () => {
+  const found = stdlibBaseFrom(import.meta.url)
+  return found.form === 'some' ? found : stdlibBaseFrom(join(SEED, 'base.tree'))
+}
 
-const resolver = (path: string, from?: string): Source | undefined => {
+const resolver = (
+  path: string,
+  from: string,
+  how: Maybe<LoadHow>,
+): Maybe<Source> => {
   if (path.startsWith('@term/base')) {
-    return stdlibOf?.(path, from ?? '')
+    if (!stdlibPackages) {
+      return NONE
+    }
+
+    const base =
+      how.form === 'some' && how.value.base !== undefined
+        ? ({ form: 'some', value: how.value.base } as const)
+        : NONE
+
+    return applyPackageResolver(stdlibPackages, path, base)
   }
 
   if (!path.startsWith('.') || !from) {
-    return undefined
+    return NONE
   }
 
   const base = resolvePath(dirname(from), path)
 
-  for (const file of [`${base}.tree`, join(base, 'base.tree')]) {
-    if (existsSync(file)) {
-      return { file, text: readFileSync(file, 'utf8') }
+  for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+    if (existsSync(candidate)) {
+      return {
+        form: 'some',
+        value: { file: candidate, text: readFileSync(candidate, 'utf8') },
+      }
     }
   }
 
-  return undefined
+  return NONE
 }
+
+const withNativeEnv =
+  (targetEnv: Env) =>
+  (importPath: string, fromFile: string, how: Maybe<LoadHow>): Maybe<Source> => {
+    for (const candidate of nativeCandidates(targetEnv, importPath)) {
+      const found = resolver(candidate, fromFile, how)
+
+      if (found.form === 'some') {
+        return found
+      }
+    }
+
+    return NONE
+  }
 
 const readRuntime = (path: string): string | undefined =>
   existsSync(path) ? readFileSync(path, 'utf8') : undefined
 
 const text = readFileSync(file, 'utf8')
+const memo = freshParseMemo(2048)
 const { sources, scope } = collectModules(
   { file, text },
-  withNativeEnv(env, resolver),
+  withNativeEnv(env),
+  source => scanParsed(parseRemembered(memo, source)),
+  new Map<string, WalkedModule>(),
+  false,
 )
-const program: Program = []
+let program: Program = []
 const ownNames = new Set<string>()
 
 for (const unit of sources) {
@@ -92,7 +183,12 @@ for (const unit of sources) {
     process.exit(1)
   }
 
-  const built = mill(expandTemplates(parsed.tree), unit.file)
+  const built = mill(
+    expandTemplates(parsed.tree, new Map(), new Map(), []),
+    unit.file,
+    NONE,
+    false,
+  )
 
   if (!built.ok) {
     console.error(`mill  ${unit.file}  ${built.diagnostics[0]?.message}`)
@@ -107,51 +203,98 @@ for (const unit of sources) {
     }
   }
 
-  stampModule(built.program, unit.file)
-  program.push(...built.program)
+  program.push(...stampModule(built.program, unit.file))
 }
 
-// module scope and form extension, as `compileProgram` runs them (check/bind-modules.ts)
-for (const error of bindModules(program, scope, file)) {
-  console.error(`scope  ${error.span.file ?? file}:${error.span.start.line + 1}  ${error.message}`)
+// module scope and form extension, as `compileProgram` runs them (check/module-binding.tree)
+const bound = freshOverloadBound()
+const scopes = scopeList(scope)
+const modulesBound = bindModules(
+  program,
+  current => bindFormsByImport(current, scopes, file, []),
+  current => extendForms(current, file, []),
+  current => {
+    const answer = disambiguate(current, scopes, [], '', file)
+    current.splice(0, current.length, ...answer.program)
+    keepOverloadBound(bound, answer.groups, answer.runtime)
+
+    return answer.diagnostics
+  },
+)
+program = modulesBound.program
+
+for (const error of modulesBound.diagnostics) {
+  console.error(
+    `scope  ${error.span.file ?? file}:${error.span.start.line + 1}  ${error.message}`,
+  )
   process.exit(1)
 }
 
-resolveNames(program, file)
+resolveProgram(program, file, bound.groups, NONE, NONE)
 
-for (const error of check(program, file).filter(
-  d => d.severity !== 'warning',
-)) {
+for (const error of inferProgram(
+  program,
+  file,
+  false,
+  NONE,
+  switchesFromEnv(),
+  NONE,
+  bound.groups,
+).diagnostics.filter(d => d.severity !== 'warning')) {
   console.error(`check  ${error.message}`)
 }
 
-resolveAsync(program)
+program = resolveAsync(program)
 
-const simple = simplify(
-  program,
+const roots =
   ownNames.size > 0
-    ? ownNames
-    : new Set(
-        program
-          .filter(
-            (s): s is Extract<Statement, { form: 'function' }> =>
-              s.form === 'function',
-          )
-          .map(s => s.name),
-      ),
-)
+    ? [...ownNames]
+    : program
+        .filter(
+          (s): s is Extract<Statement, { form: 'function' }> =>
+            s.form === 'function',
+        )
+        .map(s => s.name)
+const simple = simplifyProgram(program, { form: 'some', value: roots })
 
 // node and browser are TypeScript. Falling through to the kotlin emitter for them printed kotlin syntax under a
 // node heading, which reads as a compiler bug for as long as it takes to notice the `suspend fun`.
 const emitted =
   env === 'rust'
-    ? emitRust(simple)
+    ? emitRustPort(simple, [], false, failEmit)
     : env === 'swift'
-      ? emitSwift(simple)
+      ? emitSwiftPort(simple, [], false)
       : env === 'kotlin'
-        ? emitKotlin(simple)
-        : emitTypeScript(simple)
-const prelude = nativePrelude(simple, env, readRuntime)
+        ? emitKotlinPort(simple, [], false, failEmit)
+        : emitTypeScriptPort(
+            simple,
+            NONE,
+            [],
+            false,
+            [],
+            false,
+            env,
+            false,
+            false,
+            [],
+            [],
+            newRaiseMemo(),
+            failEmit,
+          )
+const preludeAnswer = nativePreludePort(
+  simple,
+  env,
+  path => maybeOf(readRuntime(path)),
+  NONE,
+  stdlibBase,
+  swiftMapText,
+  swiftListText,
+  '',
+)
+if (preludeAnswer.form === 'refused') {
+  throw new Error(preludeAnswer.reason)
+}
+const prelude = preludeAnswer.text
 
 console.log(
   env === 'kotlin'

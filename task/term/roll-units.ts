@@ -21,13 +21,29 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { buildable, buildResolver, buildSession, compileProjectSeparate, findTreeFiles, isWholeFile, projectResolver } from '@term/call/code/make'
-import { entryRoll, projectRoll } from '@term/call/code/roll'
-import { projectCache } from '@term/call/code/cache-store'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import type { Roll, RollEntry } from '@term/make/code/compile/roll'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { makeBuildSession } from '@term/call/host/port/code/work/build/build-session'
+import { compileProjectSeparate } from '@term/call/host/port/code/work/build/separate-build'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { entryRoll, projectRoll } from '@term/call/host/port/code/work/roll/roll-making'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
+import { plainRoll } from '@term/make/host/port/code/compile/rolling-plain'
+
+type RollEntry = { host: string; kind: string; name: string; site: string } & Record<string, unknown>
+type Roll = {
+  deck: RollEntry[]
+  exception: RollEntry[]
+  task: RollEntry[]
+  dock: RollEntry[]
+  tell: RollEntry[]
+  kind: RollEntry[]
+  [declared: string]: RollEntry[]
+}
 import { TERM_ROOT, parentPaths } from './root'
 
 // run from the Term root, where the `@term/*` paths resolve (the pnpm alias and the gate both start there)
@@ -72,29 +88,30 @@ function generalizes(unit: unknown, entry: unknown): boolean {
 
 for (const pkg of packages) {
   const root = path.resolve(REPO, pkg)
-  const built = compileProjectSeparate(root, undefined, 'node', buildSession(root))
-  const units = projectRoll(root, built.rolls).roll
+  const built = compileProjectSeparate(root, makeBuildSession(root), undefined, 'node')
+  const units = projectRoll(root, built.rolls).roll as Roll
 
   // every entry's own roll, and each name's answers across them
   const link = path.join(root, 'link') + path.sep
-  const resolve = buildResolver(projectResolver(root))
-  const parsed = makeParseMemo()
+  const resolver = makeProjectResolver(root, 'node')
+  const parsed = freshParseMemo(2048)
   const cache = projectCache(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
   const answers = new Map<string, Set<string>>()
   const deckFiles = new Map<string, Set<string>>()
 
-  for (const file of findTreeFiles(root, [], 'node').filter(f => !f.startsWith(link))) {
-    const unit = buildable(file, readFileSync(file, 'utf8'), roleOf(file))
+  for (const file of findTreeFiles(root, 'node', root).filter(f => !f.startsWith(link))) {
+    const r = roleOf(reader, file)
+    const role = r.form === 'some' ? r.value : ''
+    const unit = buildable(file, readFileSync(file, 'utf8'), role)
 
-    if ('faults' in unit || isWholeFile(file, unit.text, roleOf(file)) || !built.closures.has(file)) {
+    if (unit.form === 'refused' || isWholeFile(file, unit.text, role) || !built.closures.has(file)) {
       continue
     }
 
-    const one = entryRoll({ file, text: unit.text }, { resolve, cache, parsed, deckOf, roleOf, leanOf })
-    const roll = (one.roll ?? {}) as Roll
+    const one = entryRoll(file, unit.text, resolver, reader, finder, cache, parsed)
+    const roll = (one.ok && one.roll.form === 'some' ? plainRoll(one.roll.value, undefined) : {}) as Roll
 
     for (const kind of Object.keys(roll)) {
       for (const entry of roll[kind] ?? []) {

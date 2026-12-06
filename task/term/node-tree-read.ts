@@ -3,8 +3,8 @@
 // decision 044). One reader, so the generated files agree on what node.tree declares.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import { mill } from '@term/make/code/compile/mill'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import { mill } from '@term/make/host/port/code/compile/minting'
 
 export type Ty =
   | { k: 'text' }
@@ -50,7 +50,7 @@ export function read(file: string): Map<string, Record> {
   const path = join(root, file)
   const parsed = parse({ file: path, text: readFileSync(path, 'utf8') })
   if (!parsed.ok) throw new Error(`${path} does not parse`)
-  const built = mill(parsed.tree, path)
+  const built = mill(parsed.tree, path, { form: 'none' }, false)
   if (!built.ok) throw new Error(`${path} does not mill`)
   const out = new Map<string, Record>()
   for (const statement of built.program as any[]) {
