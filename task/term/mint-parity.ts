@@ -19,26 +19,17 @@
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { parse } from '@term/make/code/parser/tree'
-import { expandTemplates } from '@term/make/code/compile/template'
-import { loadRoleGrammar } from '@term/make/code/compile/mill-load'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
-import { buildable } from '@term/call/code/make'
-import {
-  runMine,
-  runMint,
-  readLeanRules,
-} from '@term/make/code/compile/mill-run'
-import type {
-  MineRule,
-  MintGrammar,
-  MineGrammar,
-} from '@term/make/code/compile/mill-run'
-import { millByGrammar } from '@term/make/code/compile/mint-bridge'
-import {
-  canonical,
-  diffCanonical,
-  censusProgram,
-} from '@term/make/code/compile/program-json'
+import type { RootNode } from '@term/make/code/parser/tree'
+import { expandTemplates } from '@term/make/code/compile/templates'
+import { loadRoleGrammar as loadRoleGrammarDisk } from '@term/make/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/make/code/package-paths-disk'
+import { makeRoleReader } from '@term/call/code/work/build/role-reading'
+import { faceLeanReader, faceRoleReader } from '@term/call/code/work/build/host-faces'
+import { buildable } from '@term/call/code/work/build/build-input'
+import { readLeanRules as readLeanRulesPort } from '@term/make/code/compile/mill-running'
+import type { MineRule, MintRule } from '@term/make/code/compile/mill-running'
+import { millByGrammar as millByGrammarPort } from '@term/make/code/compile/minting'
+import * as canon from '@term/make/code/compile/program-canon'
 import {
   bakedMineText,
   bakedMintText,
@@ -46,6 +37,84 @@ import {
 } from '@term/make/code/compile/mill-grammar'
 import { grammarReadText } from '@term/make/code/compile/mill-grammar-text'
 import { TERM_ROOT } from './root'
+
+type MineGrammar = Map<string, MineRule[]>
+type MintGrammar = Map<string, MintRule>
+
+const CODE_ROOTS = makeCodeRoots()
+const loadRoleGrammar = (millRoot: string, role: string) =>
+  loadRoleGrammarDisk(millRoot, role, dir => codeRootOnDisk(CODE_ROOTS, dir))
+const projectRoleOf = (root: string) =>
+  faceRoleReader(makeRoleReader(root)) as (file: string) => string | undefined
+const projectLeanOf = (root: string) =>
+  faceLeanReader(makeRoleReader(root)) as (file: string) => boolean
+const readLeanRules = (tree: RootNode): Set<string> => new Set(readLeanRulesPort(tree))
+
+function rawOf(value: unknown, omit?: string): canon.RawValue {
+  if (value === undefined) return { form: 'raw-undefined' }
+  if (value === null) return { form: 'raw-null' }
+
+  switch (typeof value) {
+    case 'bigint':
+      return { form: 'raw-bigint', digits: value.toString() }
+    case 'boolean':
+      return { form: 'raw-flag', value }
+    case 'string':
+      return { form: 'raw-text', value }
+    case 'number':
+      return { form: 'raw-number', value }
+    case 'object':
+      break
+    default:
+      return { form: 'raw-other', kind: typeof value }
+  }
+
+  if (Array.isArray(value)) {
+    return { form: 'raw-items', items: value.map(item => rawOf(item, omit)) }
+  }
+
+  const pairs: canon.RawPair[] = []
+
+  for (const key of Object.keys(value)) {
+    if (key === omit) continue
+    pairs.push({ key, value: rawOf((value as Record<string, unknown>)[key], omit) })
+  }
+
+  return { form: 'raw-record', pairs }
+}
+
+const canonical = (value: unknown) => canon.canonicalOf(rawOf(value))
+const diffCanonical = (left: canon.CanonicalValue, right: canon.CanonicalValue, limit = 20) =>
+  canon.diffCanonical(left, right, limit, '', 0)
+const censusProgram = (program: unknown): Map<string, number> => {
+  const counts = new Map<string, number>()
+
+  for (const { form, count } of canon.censusRaw(rawOf(program, 'node'))) {
+    counts.set(form, count)
+  }
+
+  return counts
+}
+
+function millByGrammar(
+  tree: RootNode,
+  file: string,
+  role: string | undefined,
+  grammar: { mine: MineGrammar; mint: MintGrammar; lean: Set<string> },
+  lean: boolean,
+) {
+  return millByGrammarPort(
+    tree,
+    file,
+    role === undefined ? { form: 'none' } : { form: 'some', value: role },
+    {
+      mine: grammar.mine,
+      mint: grammar.mint,
+      lean: new Map([...grammar.lean].map(rule => [rule, true])),
+    },
+    lean,
+  )
+}
 
 // Every alternative that an earlier GREEDY one makes unreachable.
 //
@@ -276,16 +345,18 @@ const verbose = process.argv.includes('--verbose')
 // gate that compares a thing to itself proves nothing. Loaded on demand so the default run does not import it.
 const REFERENCE = process.argv.includes('--reference')
 
-async function handMill(): Promise<
-  typeof import('@term/make/code/compile/mill-legacy').millByHand | undefined
-> {
+type HandMill = (
+  tree: RootNode,
+  file: string,
+  role?: string,
+) => { ok: true; program: unknown } | { ok: false }
+
+async function handMill(): Promise<HandMill | undefined> {
   if (!REFERENCE) {
     return undefined
   }
 
-  const legacy = await import('@term/make/code/compile/mill-legacy')
-
-  return legacy.millByHand
+  throw new Error('compile/mill-legacy.ts has been retired; run without --reference')
 }
 
 // ---- the grammar half ----
@@ -608,9 +679,9 @@ async function main(): Promise<void> {
     // a format grammar's `mine.tree` (deck/mill/code/text, blob) is no program: the build generates the reader it
     // describes and mills THAT (call/code/make.ts `buildable`), so this compares what the build compiles. Milling the
     // grammar itself as code read the LaTeX grammar's `send` rename as a call to a task named `send` (2026-10-06)
-    const asBuilt = buildable(file, source, roles.get(file))
+    const asBuilt = buildable(file, source, roles.get(file) ?? '')
 
-    if ('faults' in asBuilt) {
+    if (asBuilt.form === 'refused') {
       skipped.push(`${relative(DECK, file)}: a grammar the build refuses (${asBuilt.faults.join(', ')})`)
       continue
     }
@@ -640,7 +711,7 @@ async function main(): Promise<void> {
     // the compiler expands `tree` / `fuse` templates BEFORE the mill (compile.ts), so both paths are handed the
     // expanded tree. Comparing on the raw parse would chase parity on input the compiler never produces: an
     // unexpanded `tree` reaches the mill's generic fallback and lowers to a nonsense call expression.
-    const expanded = expandTemplates(parsed.tree)
+    const expanded = expandTemplates(parsed.tree, new Map(), new Map(), [])
     const role = roles.get(file)
     const reference = millByHand?.(expanded, file, role)
 

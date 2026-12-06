@@ -56,19 +56,114 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realp
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { compile } from '@term/make/code/compile/compile'
-import { emitRust } from '@term/make/code/compile/rust'
-import { compileSeparate } from '@term/make/code/compile/separate'
-import type { UnitMemo } from '@term/make/code/compile/separate'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import { withNativeEnv } from '@term/make/code/compile/native'
-import type { Resolver } from '@term/make/code/compile/load'
-import { projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import type { Unimported } from '@term/make/code/check/scope-census'
+import { compileText, emitTypescript, textRequest } from '@term/make/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/make/code/compile/rust-program'
+import { freshParseMemo, parseRemembered } from '@term/make/code/compile/loading-parses'
+import type { LoadHow, Source } from '@term/make/code/compile/loading'
+import type { Diagnostic } from '@term/make/code/parser/diagnostic'
+import type { ParseResult } from '@term/make/code/parser/tree'
+import type { Statement } from '@term/make/code/compile/node'
+import type { Unimported } from '@term/make/code/check/census'
+import { compileSeparateEntry } from '@term/call/code/work/build/separate-compiling'
+import { makeProjectResolver } from '@term/call/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/call/code/work/build/role-reading'
+import {
+  faceDeckFinder,
+  faceLeanReader,
+  faceProjectResolver,
+  faceRoleReader,
+} from '@term/call/code/work/build/host-faces'
 import { DECKS, REPO, TERM, packageCensus } from './scope-census'
 import { PARENT_ROOT, parentRoot } from './root'
+
+type Resolver = (importPath: string, fromFile: string, how?: LoadHow) => Source | undefined
+type ParseMemo = (source: Source) => ParseResult
+type UnitMemo = Map<string, unknown>
+type DeckInfo = { name: string; root: string; mark?: string }
+type CompileOptions = {
+  resolve?: Resolver
+  roleOf?: (file: string) => string | undefined
+  leanOf?: (file: string) => boolean
+  deckOf?: (file: string) => DeckInfo | undefined
+  parsed?: ParseMemo
+  env?: string
+}
+
+const makeParseMemo = (cap: number): ParseMemo => {
+  const memo = freshParseMemo(cap)
+
+  return source => parseRemembered(memo, source)
+}
+const projectResolver = (root: string, env = 'node'): Resolver =>
+  faceProjectResolver(makeProjectResolver(root, env)) as Resolver
+const projectDeckOf = (): ((file: string) => DeckInfo | undefined) =>
+  faceDeckFinder(makeDeckFinder()) as (file: string) => DeckInfo | undefined
+const projectRoleOf = (root: string): ((file: string) => string | undefined) =>
+  faceRoleReader(makeRoleReader(root)) as (file: string) => string | undefined
+const projectLeanOf = (root: string): ((file: string) => boolean) =>
+  faceLeanReader(makeRoleReader(root)) as (file: string) => boolean
+
+const emitRust = (program: Statement[]): string =>
+  emitRustPort(program, [], false, reason => {
+    throw new Error(reason)
+  })
+
+function compile(
+  source: { file: string; text: string },
+  options?: CompileOptions,
+):
+  | { ok: true; program: Statement[]; typescript: string; warnings: Diagnostic[] }
+  | { ok: false; diagnostics: Diagnostic[] } {
+  const resolve = options?.resolve
+  const deckOf = options?.deckOf
+  const roleOf = options?.roleOf
+  const leanOf = options?.leanOf
+  const base = textRequest(source.file, source.text)
+  const answer = compileText({
+    ...base,
+    env: options?.env ?? '',
+    deckOf: deckOf
+      ? file => {
+          const found = deckOf(file)
+
+          return found ? { form: 'some', value: { name: found.name, root: found.root } } : { form: 'none' }
+        }
+      : base.deckOf,
+    markOf: deckOf ? file => deckOf(file)?.mark ?? '' : base.markOf,
+    roleOf: roleOf ? file => roleOf(file) ?? '' : base.roleOf,
+    leanOf: leanOf ?? base.leanOf,
+    hands: {
+      form: 'some',
+      value: {
+        hasResolve: resolve !== undefined,
+        resolve: (importPath, from, how) => {
+          const found = resolve?.(importPath, from, how.form === 'some' ? how.value : undefined)
+
+          return found ? { form: 'some', value: found } : { form: 'none' }
+        },
+        parse: options?.parsed ?? makeParseMemo(2048),
+        walked: new Map(),
+        keepsWalked: false,
+        adjusted: false,
+        adjust: twins => twins,
+        clean: () => true,
+        onLoad: () => true,
+      },
+    },
+  })
+
+  if (!answer.ok) {
+    return { ok: false, diagnostics: answer.diagnostics }
+  }
+
+  return {
+    ok: true,
+    program: answer.program,
+    typescript: answer.optimized ? emitTypescript(answer) : answer.written.form === 'some' ? answer.written.value : '',
+    warnings: answer.warnings,
+  }
+}
 
 const argv = process.argv.slice(2)
 const commit = argv.includes('--commit')
@@ -185,8 +280,6 @@ export type EmitContext = {
   options?: Parameters<typeof compile>[1]
 }
 
-type Diagnostic = Extract<ReturnType<typeof compile>, { ok: false }>['diagnostics'][number]
-
 function noteOf(d: Diagnostic): string {
   return positionless(`${d.name}|${d.message}`)
 }
@@ -217,11 +310,11 @@ export function emit(file: string, text: string, context: EmitContext = {}): Emi
     // host/.unit/ holds): a merged emit also carries every module the file loads, so a find of a module the file did
     // not load before adds that module's stubs to it, which is no change to the file
     if (context.host) {
-      const unit = compileSeparate(
+      const unit = compileSeparateEntry(
         { file, text },
         {
           resolve: options?.resolve ?? overlaid(projectResolver(root)),
-          modules: one => `./${path.relative(root, one).replace(/\.tree$/, '')}`,
+          modules: (one: string) => `./${path.relative(root, one).replace(/\.tree$/, '')}`,
           roleOf: options?.roleOf,
           leanOf: options?.leanOf,
           deckOf: options?.deckOf,
@@ -229,7 +322,9 @@ export function emit(file: string, text: string, context: EmitContext = {}): Emi
           // keyed by each unit's text and its dependencies' surfaces, so one memo serves every compile of the run
           units,
         },
-      )
+      ) as
+        | { ok: true; modules: Map<string, { code: string }>; warnings: Diagnostic[] }
+        | { ok: false; diagnostics: Diagnostic[] }
 
       if (!unit.ok) {
         return { ok: false, why: `${unit.diagnostics[0]?.name ?? '?'}: ${(unit.diagnostics[0]?.message ?? '').slice(0, 160)}` }
@@ -449,7 +544,7 @@ const ENVS = ['node', 'browser', 'macos', 'android', 'rust'] as const
 function reaches(importPath: string, file: string, target: string): boolean {
   const root = rootOf(file)
   const resolvers: Resolver[] = importPath.includes('{platform}')
-    ? ENVS.map(env => withNativeEnv(env, projectResolver(root, env)))
+    ? ENVS.map(env => projectResolver(root, env))
     : [projectResolver(root)]
 
   return resolvers.some(resolve => {

@@ -23,12 +23,16 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { httpTransport } from '@term/deck/code/oci/transport'
-import { loadManifest } from '@term/deck/code/package/manifest'
-import { topologicalSort } from '@term/deck/code/package/workspace'
-import { showCode } from '@term/deck/code/code'
-import type { DeckManifest } from '@term/deck/code/form'
+import { httpTransport } from '@term/deck/code/oci/registry-transport'
+import { makeGrammars } from '@term/deck/code/package/grammar-reading'
+import { loadManifest } from '@term/deck/code/package/manifest-reading'
+import { topologicalSort } from '@term/deck/code/package/workspace-finding'
+import { showCode } from '@term/deck/code/version'
+import type { DeckManifest } from '@term/deck/code/package/manifest-shape'
 import { TERM_ROOT, parentPaths, zoneCommand } from './root'
+
+const NONE = { form: 'none' as const }
+const GRAMMARS = makeGrammars()
 
 // the Term package root: the alias runs this from there, as it runs cli-drift
 const TERM = TERM_ROOT
@@ -50,7 +54,7 @@ const dirs = [
   ...parentPaths('deck/zone'),
 ]
 // what the registry holds, read anonymously: `@term/x` lives at ghcr.io/cluesurf/term/x
-const registry = httpTransport({ host: 'ghcr.io', retries: 0 })
+const registry = httpTransport('ghcr.io', async () => undefined, NONE, NONE, NONE, { form: 'some', value: 0 }, NONE)
 
 async function published(name: string): Promise<string[]> {
   try {
@@ -65,13 +69,13 @@ async function main(): Promise<void> {
   const decks = new Map<string, Deck>()
 
   for (const dir of dirs) {
-    const manifest = await loadManifest({ dir })
+    const manifest = await loadManifest(dir, GRAMMARS)
     const name = manifest.host ? `@${manifest.host}/${manifest.name}` : manifest.name
 
     decks.set(name, { name, dir, manifest })
   }
 
-  const order = topologicalSort({ workspaces: new Map([...decks].map(([name, deck]) => [name, deck.manifest])) }).filter(
+  const order = topologicalSort(new Map([...decks].map(([name, deck]) => [name, deck.manifest]))).filter(
     name => !only || only.has(name),
   )
 

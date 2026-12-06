@@ -8,15 +8,19 @@
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
 import { parse } from '@term/make/code/parser/tree'
-import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, sealed, seal } from '@term/call/code/knit-law'
-import { packageRoot } from '@term/call/code/knit'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
+import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, sealed, seal } from '@term/call/code/work/knit/law-library'
+import { packageRoot } from '@term/call/code/work/knit/project-frame'
+import { makeRoleReader } from '@term/call/code/work/build/role-reading'
+import { faceLeanReader, faceRoleReader } from '@term/call/code/work/build/host-faces'
 
 const args = process.argv.slice(2)
 const commit = args.includes('--commit')
 const project = path.resolve(args.find(arg => !arg.startsWith('--')) ?? '.')
 const root = packageRoot()
-const laws = libraryNames(root).flatMap(name => libraryLaw(root, name) ?? [])
+const laws = libraryNames(root).flatMap(name => {
+  const found = libraryLaw(root, name)
+  return found.form === 'some' ? [found.value] : []
+})
 const file = path.join(project, 'code/law.tree')
 const stale = sealed(readFileSync(file, 'utf8'), laws) !== readFileSync(file, 'utf8')
 
@@ -30,6 +34,7 @@ if (commit) {
 const parsed = parse({ file, text: ownText(readFileSync(file, 'utf8')) })
 const templates = new Set(parsed.ok ? fusesOf(parsed.tree).map(fuse => fuse.template) : [])
 const fused = laws.filter(law => templates.has(law.template)).map(law => law.name)
-for (const one of checkInstances({ project, required: fused, laws, roleOf: projectRoleOf(project), leanOf: projectLeanOf(project) })) {
+const reader = makeRoleReader(project)
+for (const one of checkInstances({ project, required: fused, laws, roleOf: faceRoleReader(reader), leanOf: faceLeanReader(reader) })) {
   console.log(`${one.ok ? 'instance' : 'REFUSED '}  ${one.law}${one.ok ? '' : `: ${one.problem}`}`)
 }

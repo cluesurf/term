@@ -169,14 +169,14 @@ const required =
 console.log(`view-conformance: ${required} pass, ${total * 7 - required} fail`)
 
 // ---- the layout model, property by property (swiftui-target-0002): which test holds each property on each target.
-// The web and the toolkits are held by ONE judge (test/compile/shared/layout-rows.ts, read back from Chromium by
-// layout-golden.ts and from AppKit, UIKit and Android by toolkit-view.ts, plus toolkit-words.ts for the frame bounds),
-// the cell grid by test/view/cells.ts. A property is held where a held test sets it; a blank is a gap, never hidden
+// The web and the toolkits are held by ONE judge (test/support/device/layout-rows.tree, read back from Chromium by
+// layout-golden.tree and from AppKit, UIKit and Android by toolkit-view.tree, plus toolkit-words.tree for the frame
+// bounds), the cell grid by test/view/cells.tree. A property is held where a held test sets it; a blank is a gap
 const TESTS = join(TERM_ROOT, 'test')
-const shared = ['compile/shared/layout-rows.ts', 'compile/toolkit-view.ts', 'compile/toolkit-words.ts']
+const shared = ['support/device/layout-rows.tree', 'compile/toolkit-view.tree', 'compile/toolkit-words.tree']
   .map(file => readFileSync(join(TESTS, file), 'utf8'))
   .join('\n')
-const grid = readFileSync(join(TESTS, 'view/cells.ts'), 'utf8')
+const grid = readFileSync(join(TESTS, 'view/cells.tree'), 'utf8').replace(/\\([<>])/g, '$1')
 
 // each property of note/project/term/view/11-vocabulary.md "The layout model", as the CSS a test sets and as a cells.ts tree
 // writes it (a stack's arguments are direction, gap, align, justify, padding)
