@@ -17,20 +17,24 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse } from '@term/make/code/parser/tree'
-import { mill } from '@term/make/code/compile/mill'
-import { isLookStylesheet } from '@term/make/code/compile/compile'
-import { collectModules, makeParseMemo } from '@term/make/code/compile/load'
-import { withNativeEnv } from '@term/make/code/compile/native'
-import { expandTemplates } from '@term/make/code/compile/template'
-import { scopeCensus } from '@term/make/code/check/scope-census'
-import type { Collision, Unimported } from '@term/make/code/check/scope-census'
-import type { Program } from '@term/make/code/compile/node'
-import type { Source } from '@term/make/code/compile/load'
+import { bakedGrammar, millByGrammar } from '@term/make/code/compile/minting'
+import { isLookStylesheet } from '@term/make/code/compile/side-files'
+import { collectModules, scanParsed, scopeList } from '@term/make/code/compile/loading'
+import type { Source } from '@term/make/code/compile/loading'
+import { freshParseMemo, parseRemembered } from '@term/make/code/compile/loading-parses'
+import { expandTemplates } from '@term/make/code/compile/templates'
+import { censusOf } from '@term/make/code/check/census'
+import type { Collision, Unimported } from '@term/make/code/check/census'
+import type { Statement } from '@term/make/code/compile/node'
 import { millFormReferences, millLoadTargets } from '@term/make/code/compile/mill-check'
-import { buildable, projectResolver } from '@term/call/code/make'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
+import type { MillLoad } from '@term/make/code/compile/mill-check'
+import { buildable } from '@term/call/code/work/build/build-input'
+import { makeProjectResolver, resolveInProject } from '@term/call/code/work/build/project-resolving'
+import { leanOf as roleLeanOf, makeRoleReader, roleOf as readerRoleOf } from '@term/call/code/work/build/role-reading'
 import { TERM_ROOT } from './root'
+
+type Program = Statement[]
+const GRAMMAR = bakedGrammar()
 
 export const REPO = TERM_ROOT
 export const TERM = TERM_ROOT
@@ -81,9 +85,15 @@ function treeFiles(dir: string, top: string, into: string[] = []): string[] {
 }
 
 const ENVS = ['node', 'browser', 'macos', 'android', 'rust'] as const
-const roleOf = projectRoleOf(TERM)
-const leanOf = projectLeanOf(TERM)
-const memo = makeParseMemo()
+const roles = makeRoleReader(TERM)
+const roleOf = (file: string): string | undefined => {
+  const found = readerRoleOf(roles, file)
+
+  return found.form === 'some' ? found.value : undefined
+}
+const leanOf = (file: string): boolean => roleLeanOf(roles, file)
+const parseMemo = freshParseMemo(2048)
+const memo = (unit: Source) => parseRemembered(parseMemo, unit)
 const short = (file: string) => relative(DECKS, file)
 
 const packages = readdirSync(DECKS)
@@ -122,12 +132,18 @@ function typeDefiners(program: Program): Map<string, Set<string>> {
 // read by compile/mill-check.ts (`grammar`), the one reader of grammar files. A feed grammar (a `mine.tree` the build
 // turns into a generated reader, call/code/make.ts `buildable`) is not a program as written either, and is left out
 function programFor(top: string, files: string[], env: (typeof ENVS)[number], broken: Set<string>) {
-  const resolver = withNativeEnv(env, projectResolver(TERM, env))
+  const project = makeProjectResolver(TERM, env)
   const entryFile = join(top, 'scope-census-entry.tree')
   const entryText = files.map(file => `load ./${relative(top, file).replace(/\.tree$/, '')}`).join('\n')
-  const { sources, scope } = collectModules({ file: entryFile, text: entryText }, resolver, memo)
+  const { sources, scope } = collectModules(
+    { file: entryFile, text: entryText },
+    (importPath, from, how) => resolveInProject(project, importPath, from, how),
+    unit => scanParsed(memo(unit)),
+    new Map(),
+    false,
+  )
   const program: Program = []
-  const grammar: { unit: Source; loads: { target: string; found?: Source }[] }[] = []
+  const grammar: { unit: Source; loads: MillLoad[] }[] = []
 
   for (const unit of sources) {
     if (unit.file === entryFile) {
@@ -137,11 +153,14 @@ function programFor(top: string, files: string[], env: (typeof ENVS)[number], br
     const role = roleOf(unit.file)
 
     if (role === 'mill') {
-      const loads = millLoadTargets(unit).map(target => {
+      const loads: MillLoad[] = millLoadTargets(unit).map(target => {
         let found: Source | undefined
 
         try {
-          found = target ? resolver(target, unit.file) ?? undefined : undefined
+          if (target) {
+            const hit = resolveInProject(project, target, unit.file, { form: 'none' })
+            found = hit.form === 'some' ? hit.value : undefined
+          }
         } catch {
           found = undefined
         }
@@ -153,9 +172,9 @@ function programFor(top: string, files: string[], env: (typeof ENVS)[number], br
       continue
     }
 
-    const read = buildable(unit.file, unit.text, role)
+    const read = buildable(unit.file, unit.text, role ?? '')
 
-    if (!('text' in read) || read.generated) {
+    if (read.form !== 'readable' || read.generated) {
       continue
     }
 
@@ -171,7 +190,13 @@ function programFor(top: string, files: string[], env: (typeof ENVS)[number], br
       continue
     }
 
-    const built = mill(expandTemplates(parsed.tree), unit.file, roleOf(unit.file) ?? undefined, leanOf(unit.file))
+    const built = millByGrammar(
+      expandTemplates(parsed.tree, new Map(), new Map(), []),
+      unit.file,
+      role ? { form: 'some', value: role } : { form: 'none' },
+      GRAMMAR,
+      leanOf(unit.file),
+    )
 
     if (!built.ok) {
       broken.add(`${short(unit.file)}: does not mill (${built.diagnostics[0]?.message ?? '?'})`)
@@ -219,7 +244,7 @@ export function packageCensus(name: string) {
     const { program, scope, sources, grammarUnimported } = programFor(top, portable, env, broken)
     sources.forEach(file => reached.add(file))
     const own = new Set(files)
-    const census = scopeCensus(program, scope, file => !own.has(file))
+    const census = censusOf(program, scopeList(scope), file => !own.has(file))
 
     for (const ref of grammarUnimported.filter(r => own.has(r.file))) {
       unimportedByKey.set(`${ref.file} ${ref.namespace} ${ref.name}`, ref)
