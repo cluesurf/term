@@ -23,13 +23,15 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { emitRust } from '@term/make/code/compile/rust'
-import { projectResolver } from '@term/call/code/make'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import type { CompileCache } from '@term/make/code/compile/cache'
-import { projectCache } from '@term/call/code/cache-store'
+import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { memoHands, projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
+import type { CompileCache } from '@term/make/host/port/code/compile/cache-store'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
 import { noteMetadataSites } from '@term/make/code/check/note-metadata'
 import { parse, printTree } from '@term/make/code/parser/tree'
 import { TERM_ROOT, parentPaths } from './root'
@@ -46,6 +48,10 @@ const onlyAt = argv.indexOf('--only')
 const only = onlyAt >= 0 ? argv[onlyAt + 1] : undefined
 
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build'])
+
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
 
 function trees(dir: string, out: string[]): void {
   if (!existsSync(dir)) {
@@ -89,11 +95,11 @@ function rootOf(file: string): string {
   return dirname(file)
 }
 
-const parsed = makeParseMemo()
+const parsed = freshParseMemo(2048)
 const caches = new Map<string, CompileCache>()
 
 function cacheOf(root: string): CompileCache {
-  const known = caches.get(root) ?? projectCache(root)
+  const known = caches.get(root) ?? compileCacheState(projectCache(root))
   caches.set(root, known)
 
   return known
@@ -102,22 +108,34 @@ function cacheOf(root: string): CompileCache {
 type Emit = { ok: true; ts: string; rs: string } | { ok: false }
 
 function emit(file: string, text: string, root: string): Emit {
-  const options = { resolve: projectResolver(root), roleOf: projectRoleOf(root), leanOf: projectLeanOf(root), parsed, cache: cacheOf(root) }
+  const reader = makeRoleReader(root)
+  const cache = cacheOf(root)
 
   try {
-    const node = compile({ file, text }, options)
+    const nodeResolver = makeProjectResolver(root)
+    const nodeReq = projectRequest(file, text, nodeResolver, reader)
+    nodeReq.hands = { form: 'some', value: memoHands(nodeResolver, parsed) }
+    nodeReq.cache = { form: 'some', value: cache }
+    const node = compileText(nodeReq)
 
     if (!node.ok) {
       return { ok: false }
     }
 
+    const ts = emitTypescript(node)
+
     if (!rust) {
-      return { ok: true, ts: node.typescript, rs: '' }
+      return { ok: true, ts, rs: '' }
     }
 
-    const native = compile({ file, text }, { ...options, resolve: projectResolver(root, 'rust'), env: 'rust' })
+    const rustResolver = makeProjectResolver(root, 'rust')
+    const nativeReq = projectRequest(file, text, rustResolver, reader)
+    nativeReq.env = 'rust'
+    nativeReq.hands = { form: 'some', value: memoHands(rustResolver, parsed) }
+    nativeReq.cache = { form: 'some', value: cache }
+    const native = compileText(nativeReq)
 
-    return { ok: true, ts: node.typescript, rs: native.ok ? emitRust(native.program) : 'rust: does not build' }
+    return { ok: true, ts, rs: native.ok ? emitRustPort(native.program, [], false, failEmit) : 'rust: does not build' }
   } catch {
     return { ok: false }
   }

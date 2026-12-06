@@ -28,11 +28,14 @@
 //   pnpm term:lean-convert <file.tree> --commit    rewrite the file in place
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { parse } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import type { GroupNode, NameNode, RootNode } from '@term/make/code/parser/narrow'
-import { formatTree } from '@term/make/code/format/format'
-import { isDataFile } from '@term/make/code/compile/host'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
+import { formatTree } from '@term/make/host/port/code/format/layout'
+import type { LayoutOptions } from '@term/make/host/port/code/format/layout'
+import { isDataFile } from '@term/make/host/port/code/compile/host-data'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
+type NameNode = Extract<Node, { kind: 'name' }>
 
 export type Rule = 'text' | 'read' | 'back' | 'call' | 'bind' | 'arm' | 'walk'
 
@@ -364,6 +367,15 @@ class Converter {
 // the stacked form and nobody would write it.
 const STACK = new Set(['hold', 'miss', 'halt'])
 
+const LAYOUT_OPTIONS: LayoutOptions = {
+  wrap: { form: 'some', value: false },
+  stack: [...STACK],
+  calls: { form: 'none' },
+  lean: { form: 'none' },
+  role: { form: 'none' },
+  dialect: { form: 'none' },
+}
+
 // the first source line (0-based) a top-level group occupies, its leading comments included
 function startLine(g: GroupNode): number | undefined {
   const comment = g.comments?.[0]?.span.start.line
@@ -414,13 +426,13 @@ function convert(source: { file: string; text: string }, keepText: boolean): Con
   }
 
   const lines = source.text.split('\n')
-  const groups = parsed.tree.nodes
+  const groups = parsed.tree.nodes.filter((n): n is GroupNode => n.kind === 'group')
   const starts = groups.map(startLine)
 
   // without a line for every group the source cannot be sliced, so the whole file goes through the formatter
   if (starts.some(line => line === undefined)) {
-    const tree = { ...parsed.tree, nodes: groups.map(g => converter.top(g).node) }
-    return { ok: true, text: formatTree(tree, { wrap: false, stack: STACK }), count: converter.count }
+    const tree: RootNode = { ...parsed.tree, nodes: groups.map(g => converter.top(g).node) }
+    return { ok: true, text: formatTree(tree, LAYOUT_OPTIONS), count: converter.count }
   }
 
   const parts: string[] = []
@@ -432,7 +444,7 @@ function convert(source: { file: string; text: string }, keepText: boolean): Con
     const to = i + 1 < groups.length ? starts[i + 1]! : lines.length
 
     if (changed) {
-      parts.push(formatTree({ kind: 'root', nodes: [node] }, { wrap: false, stack: STACK }).trimEnd())
+      parts.push(formatTree({ kind: 'root', nodes: [node] }, LAYOUT_OPTIONS).trimEnd())
     } else {
       parts.push(lines.slice(from, to).join('\n').trimEnd())
     }

@@ -75,15 +75,11 @@ type MillCapture = { kind: string; value?: unknown; match?: Map<string, MillCapt
 
 // boot.tree through its grammar: the one `boot` with its `code` and `site`
 async function readBoot(file: string): Promise<Pin> {
-  const { parse } = (await import('@term/make/code/parser/tree')) as unknown as {
-    parse: (input: { file: string; text: string }) => { ok: boolean; tree?: unknown }
-  }
-  const { readMineGrammar, runMine } = (await import('@term/make/code/compile/mill-run')) as unknown as {
-    readMineGrammar: (tree: unknown) => unknown
-    runMine: (grammar: unknown, start: string, tree: unknown) => { ok: true; match: Map<string, MillCapture[]> } | { ok: false }
-  }
+  const { parse } = await import('@term/make/host/port/code/parser/tree')
+  const { readMineGrammar, runMine } = await import('@term/make/host/port/code/compile/mill-running')
   const grammarFile = join(TERM_ROOT, 'deck', 'mill', 'code', 'tree', 'boot', 'mine.tree')
-  const grammar = readMineGrammar(parse({ file: 'boot-mine.tree', text: readFileSync(grammarFile, 'utf8') }).tree)
+  const grammarParsed = parse({ file: 'boot-mine.tree', text: readFileSync(grammarFile, 'utf8') })
+  const grammar = readMineGrammar(grammarParsed.tree)
 
   if (!existsSync(file)) {
     throw new Refusal(`${file}: there is no boot.tree`)
@@ -96,7 +92,7 @@ async function readBoot(file: string): Promise<Pin> {
     throw new Refusal(`${file}: not a boot pin (boot, then code <version> and site <oci://...>)`)
   }
 
-  const boots = mined.match.get('boot') ?? []
+  const boots = (mined.match.get('boot') ?? []) as MillCapture[]
   const one = boots.length === 1 && boots[0]!.kind === 'match' ? boots[0]!.match! : undefined
   const textAt = (match: Map<string, MillCapture[]> | undefined, site: string): string[] =>
     (match?.get(site) ?? []).flatMap(capture => {
@@ -123,8 +119,10 @@ async function readBoot(file: string): Promise<Pin> {
 
 // the release the pin names, fetched and verified, its term/host/compile.mjs in the user home. Answers the folder
 async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
-  const deck = (await import('@cluesurf/deck.tree')) as unknown as typeof import('@cluesurf/deck.tree')
-  const { userHome } = (await import('@term/call/code/home')) as { userHome: (...parts: string[]) => string }
+  const { currentPlatform, readRelease, releaseRoute } = await import('@term/deck/host/port/code/oci/toolchain-release')
+  const { transportFor, trustDir } = await import('@term/deck/host/port/code/oci/oci-routing')
+  const { trustedKeys } = await import('@term/deck/host/port/code/oci/key-trust')
+  const { userHome } = await import('@term/call/host/port/code/work/small/home-folder')
   const refuse = (reason: string): never => {
     throw new Refusal(`${pin.digest}: ${reason}`)
   }
@@ -135,29 +133,34 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
 
   // the route a release of that registry and namespace has, so the key set is read where `term self load` reads it
   const namespace = pin.repository.slice(0, -'/code'.length)
-  const route = deck.releaseRoute({ package: PACKAGE, env: { ...process.env, TERM_RELEASE_REGISTRY: `oci://${pin.host}/${namespace}` } })
+  const route = releaseRoute(PACKAGE, {
+    form: 'some',
+    value: { ...process.env, TERM_RELEASE_REGISTRY: `oci://${pin.host}/${namespace}` },
+  })
 
   if (route.repository.name !== pin.repository) {
     refuse(`${PACKAGE} routes to ${route.repository.name} on ${pin.host}, not the pinned ${pin.repository}`)
   }
 
-  const platform = deck.currentPlatform()
+  const platformFound = currentPlatform()
 
-  if (!platform) {
+  if (platformFound.form === 'none') {
     refuse(`no release is built for ${process.platform}-${process.arch}`)
   }
 
+  const platform = platformFound.form === 'some' ? platformFound.value : ''
+
   // every read of the version tag must answer the pinned index, or the registry moved the tag. The port lifts what a
   // transport throws into its own failure, so the reason is kept here and said as it is
-  const served = deck.transportFor({ host: pin.host })
+  const served = transportFor(pin.host, false)
   let moved: string | undefined
   const transport = {
     ...served,
     getManifest: async (asked: { repository: string; reference: string }) => {
       const got = await served.getManifest(asked)
 
-      if (got && asked.repository === pin.repository && asked.reference === pin.version && got.digest !== pin.digest) {
-        moved = `${pin.host}/${pin.repository}:${pin.version} serves the index ${got.digest}, not the pinned one`
+      if (got.form === 'some' && asked.repository === pin.repository && asked.reference === pin.version && got.value.digest !== pin.digest) {
+        moved = `${pin.host}/${pin.repository}:${pin.version} serves the index ${got.value.digest}, not the pinned one`
         throw new Error(moved)
       }
 
@@ -165,12 +168,13 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
     },
   }
 
-  let release: Awaited<ReturnType<typeof deck.readRelease>> | undefined
-  let trusted: Awaited<ReturnType<typeof deck.trustedKeys>> | undefined
+  let release: Awaited<ReturnType<typeof readRelease>> | undefined
+  let trusted: { keys: string[]; source: string } | undefined
 
   try {
-    release = await deck.readRelease({ transport, repository: pin.repository, package: PACKAGE, version: pin.version, platform: platform! })
-    trusted = await deck.trustedKeys({ transport, repository: route.keysRepository, scope: route.scope, host: pin.host, trustDir: deck.trustDir() })
+    release = await readRelease(transport, pin.repository, PACKAGE, pin.version, platform)
+    const trustedFound = await trustedKeys(transport, route.keysRepository, route.scope, pin.host, trustDir(), process.env)
+    trusted = trustedFound.form === 'some' ? trustedFound.value : undefined
   } catch (error) {
     refuse(moved ?? (error as Error).message)
   }
@@ -186,7 +190,9 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
   let bytes: Buffer = Buffer.alloc(0)
 
   try {
-    bytes = await transport.getBlob({ repository: pin.repository, digest: release!.layer, size: release!.size, limit: LAYER_LIMIT })
+    bytes = Buffer.from(
+      await transport.getBlob({ repository: pin.repository, digest: release!.layer, size: release!.size, limit: LAYER_LIMIT }),
+    )
   } catch (error) {
     refuse(`the ${platform} layer ${release!.layer} could not be read: ${(error as Error).message}`)
   }
@@ -198,7 +204,7 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
   console.log(`term:boot: ${PACKAGE} ${pin.version} ${platform}: index ${pin.digest} as pinned, layer ${release!.layer} (${bytes.length} bytes), signed by a key of ${route.scope} (${trusted!.source})`)
 
   // only stage0 comes out of the payload, into a staging folder beside its place, renamed in whole
-  const target = userHome('boot', pin.digest.slice('sha256:'.length), platform!)
+  const target = userHome(['boot', pin.digest.slice('sha256:'.length), platform])
   const staging = `${target}.${process.pid}`
   const archive = join(staging, 'layer.tar.gz')
   const inner = join('term', 'host', 'compile.mjs')
@@ -249,8 +255,8 @@ function pinnedId(): string {
 // where stage0 <id> is loaded from: the user home's stage0/<id>/compile.mjs, the one path task/launch.mjs and
 // port-build read (decision 140 section 1)
 async function stage0File(id: string): Promise<string> {
-  const { userHome } = (await import('@term/call/code/home')) as { userHome: (...parts: string[]) => string }
-  return userHome('stage0', id, 'compile.mjs')
+  const { userHome } = await import('@term/call/host/port/code/work/small/home-folder')
+  return userHome(['stage0', id, 'compile.mjs'])
 }
 
 // whether stage0 <id> is installed: true when the file holds those bytes, refused when it holds others

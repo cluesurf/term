@@ -26,11 +26,12 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import type { GroupNode, RootNode } from '@term/make/code/parser/narrow'
-import { tokenize } from '@term/make/code/parser/token'
-import { importPathsOf } from '@term/make/code/compile/load'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
+import { tokenize } from '@term/make/host/port/code/parser/token'
+import { scanParsed } from '@term/make/host/port/code/compile/loading'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
 
 const argv = process.argv.slice(2)
 const commit = argv.includes('--commit')
@@ -60,7 +61,7 @@ function parseUnder(rule: Rule, file: string, text: string): RootNode | undefine
 }
 
 // the tree as a string: every node's kind and text, in order, and nothing positional
-function show(node: Node): string {
+function show(node: Node | RootNode): string {
   switch (node.kind) {
     case 'root':
       return node.nodes.map(show).join('\n')
@@ -69,7 +70,7 @@ function show(node: Node): string {
     case 'name':
     case 'text':
       return `${node.kind === 'text' ? 't' : 'n'}[${node.parts
-        .map(p => (p.kind === 'chunk' ? JSON.stringify(p.text) : `{${p.depth}:${p.group ? show(p.group) : ''}}`))
+        .map(p => (p.kind === 'chunk' ? JSON.stringify(p.text) : p.kind === 'interpolation' ? `{${p.depth}:${p.group ? show(p.group) : ''}}` : ''))
         .join('')}]`
     case 'integer':
     case 'decimal':
@@ -82,7 +83,7 @@ function show(node: Node): string {
 
 function imports(rule: Rule, file: string, text: string): string {
   try {
-    return importPathsOf({ file, text }, source => parse(source, afterLeafOf(rule))).join('|')
+    return scanParsed(parse({ file, text }, afterLeafOf(rule))).paths.join('|')
   } catch {
     return '(unreadable)'
   }
@@ -107,7 +108,7 @@ function singleLeaf(node: Node): node is GroupNode {
 // multi-word part pops into it under either rule. The LAST argument may keep its space when it holds a single
 // word or literal, because the closing parenthesis ends it under both rules: `size(read list)`, `f(a, code 0)`
 function inParens(node: Node): string {
-  if (!hasParts(node)) {
+  if (node.kind !== 'group' || node.nodes.length <= 1) {
     return node.kind === 'group' ? head(node) : renderHead(node)
   }
 
@@ -127,7 +128,7 @@ function inParens(node: Node): string {
 function partsOf(nodes: Node[]): string {
   return nodes
     .map((node, at) => {
-      if (!hasParts(node)) {
+      if (node.kind !== 'group' || node.nodes.length <= 1) {
         return node.kind === 'group' ? head(node) : renderHead(node)
       }
 
@@ -367,7 +368,7 @@ function respell(file: string, text: string): Outcome {
     }
 
     // a `load` or `find` line is another session's to rewrite, read by its head word from the parse
-    const lead = old.nodes[0].nodes[0]
+    const lead = (old.nodes[0] as GroupNode).nodes[0]
 
     if (lead?.kind === 'name' && ['load', 'find'].includes(renderHead(lead))) {
       return line

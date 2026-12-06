@@ -20,14 +20,55 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { transformSync } from 'esbuild'
-import { compile } from '@term/make/code/compile/compile'
-import { nativePrelude } from '@term/make/code/compile/native'
-import { emitRust } from '@term/make/code/compile/rust'
-import { nativeMain } from '@term/make/code/compile/native-main'
-import { projectResolver } from '@term/call/code/make'
+import {
+  compileText,
+  emitTypescript,
+  textRequest,
+} from '@term/make/host/port/code/compile/program-entry'
+import { nativePrelude as nativePreludePort } from '@term/make/host/port/code/compile/runtime-prelude'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
+import { nativeMain as nativeMainPort } from '@term/make/host/port/code/compile/main-entry'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
+import type { Program } from '@term/make/code/compile/node'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
+
+const maybeOf = <T>(value: T | undefined): { form: 'some'; value: T } | { form: 'none' } =>
+  value === undefined ? { form: 'none' } : { form: 'some', value }
+
+const failEmit = (reason: string): boolean => {
+  throw new Error(reason)
+}
+
+const stdlibBase = () => ({ form: 'some' as const, value: join(TERM, 'deck/base') })
+
+function nativePrelude(
+  program: Program,
+  env: 'node' | 'rust',
+  readRuntimeFn: (file: string) => string | undefined,
+  usedIn?: string,
+): string {
+  const answer = nativePreludePort(
+    program,
+    env,
+    file => maybeOf(readRuntimeFn(file)),
+    maybeOf(usedIn),
+    stdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+
+  if (answer.form === 'refused') {
+    throw new Error(answer.reason)
+  }
+
+  return answer.text
+}
+
 const argument = (flag: string): string | undefined => {
   const at = process.argv.indexOf(flag)
 
@@ -140,23 +181,27 @@ function termBuild(degree: number, backend: 'rust' | 'typescript'): string[] {
   const file = join(folder, 'bench.tree')
   writeFileSync(file, PROGRAM)
   const env = backend === 'rust' ? 'rust' : 'node'
-  const result = compile({ file, text: PROGRAM }, { resolve: projectResolver(TERM, env), env })
+  const request = textRequest(file, PROGRAM)
+  request.env = env
+  request.hands = { form: 'some', value: projectHands(makeProjectResolver(TERM, env)) }
+  const result = compileText(request)
 
   if (!result.ok) {
     throw new Error(`degree ${degree} does not compile: ${result.diagnostics.map(d => d.message).slice(0, 4).join(' | ')}`)
   }
 
   if (backend === 'typescript') {
-    const source = `${nativePrelude(result.program, 'node', readRuntime, result.typescript)}\n${result.typescript}\nprocess.stdout.write(String(run()))\n`
+    const typescript = emitTypescript(result)
+    const source = `${nativePrelude(result.program, 'node', readRuntime, typescript)}\n${typescript}\nprocess.stdout.write(String(run()))\n`
     const script = join(folder, 'bench.mjs')
     writeFileSync(script, transformSync(source, { loader: 'ts', format: 'esm' }).code)
 
     return [process.execPath, script]
   }
 
-  const rust = emitRust(result.program)
+  const rust = emitRustPort(result.program, [], false, failEmit)
 
-  return [rustc([nativePrelude(result.program, 'rust', readRuntime, rust), rust, nativeMain('rust', rust), ''].join('\n'), join(folder, 'bench'))]
+  return [rustc([nativePrelude(result.program, 'rust', readRuntime, rust), rust, nativeMainPort('rust', rust, 'run', true), ''].join('\n'), join(folder, 'bench'))]
 }
 
 // the median of RUNS wall-clock runs, and what the program printed

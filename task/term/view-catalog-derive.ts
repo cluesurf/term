@@ -32,9 +32,9 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import {
   deriveSites,
-  writeCatalog,
+  writeCatalogSized,
   readRows,
-} from '@term/make/code/compile/view-catalog'
+} from '@term/make/host/port/code/compile/catalog-derive'
 
 function main(): void {
   const args = process.argv.slice(2)
@@ -50,7 +50,7 @@ function main(): void {
 
   const rows = readRows(readFileSync(from, 'utf8'))
   const sites = deriveSites(rows)
-  const text = writeCatalog(sites)
+  const text = writeCatalogSized(sites, 500)
 
   console.log(`${rows.length} index rows over ${sites.size} forms`)
 

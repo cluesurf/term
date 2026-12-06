@@ -282,22 +282,26 @@ function childRun(corpus: Corpus, row: Row, root: string, home: string): Run {
 }
 
 async function child(row: Row, root: string): Promise<void> {
-  const { buildSession, compileProjectSeparate } = await import('@term/call/code/make')
-  const { projectCache } = await import('@term/call/code/cache-store')
+  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
   const rss = (): number => Math.round(process.resourceUsage().maxRSS / 1024)
   const say = (run: Omit<Run, 'load' | 'rssMb' | 'exit'>): void => {
     console.log(JSON.stringify({ child: true, ...run, rssMb: rss(), exit: 0 }))
   }
 
   if (row === 'server') {
-    const { LanguageServer } = await import('@term/flow/code/server')
+    const emittedServer = await import('@term/flow/host/port/code/language-server')
+    const emittedLoop = await import('@term/flow/host/port/code/request-loop')
+    const ls = (emittedServer as { default?: typeof emittedServer }).default ?? emittedServer
+    const rl = (emittedLoop as { default?: typeof emittedLoop }).default ?? emittedLoop
     const { pathToFileURL } = await import('node:url')
     const file = path.join(root, FIXTURE, 'server.tree')
     const uri = pathToFileURL(file).href
     const textOf = (n: number): string => readFileSync(file, 'utf8').replace(/code \d+\n$/, `code ${n}\n`)
-    const server = new LanguageServer({})
+    const server = ls.makeLanguageServer({})
     let id = 1
-    const dispatch = (message: Record<string, unknown>): Promise<unknown[]> => server.dispatch({ jsonrpc: '2.0', ...message } as never)
+    const dispatch = (message: Record<string, unknown>): Promise<unknown[]> => rl.dispatch(server, { jsonrpc: '2.0', ...message })
     const settle = () => dispatch({ id: id++, method: 'textDocument/diagnostic', params: { textDocument: { uri } } })
 
     await dispatch({ id: id++, method: 'initialize', params: { capabilities: { textDocument: { diagnostic: {} } } } })
@@ -321,23 +325,24 @@ async function child(row: Row, root: string): Promise<void> {
     return
   }
 
-  const session = buildSession(root)
+  const session = makeBuildSession(root)
   const cache = projectCache(root)
   // the build the session keeps, untimed, then the one measured
-  compileProjectSeparate(root, cache, 'node', session)
+  compileProjectSeparate(root, session, cache, 'node')
 
   if (row === 'body-session') {
     EDITS.body!(root)
   }
 
   const started = performance.now()
-  const built = compileProjectSeparate(root, cache, 'node', session)
+  const built = compileProjectSeparate(root, session, cache, 'node')
   say({ ms: Math.round(performance.now() - started), built: built.built, reused: built.reused })
 }
 
 // the unit store namespace the TREE'S SOURCES key by, as the in-process rows run them under tsx (`--child version`)
 async function sourcesVersion(): Promise<void> {
-  const { compilerVersion, versionSlug } = await import('@term/call/code/cache-store')
+  const { compilerVersion } = await import('@term/call/host/port/code/work/cache/compile-store')
+  const { versionSlug } = await import('@term/call/host/port/code/work/cache/entry-layout')
   console.log(JSON.stringify({ child: true, slug: versionSlug(compilerVersion('unit')) }))
 }
 

@@ -21,9 +21,10 @@
 
 import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { projectResolver } from '@term/call/code/make'
-import { projectLeanOf, projectRoleOf } from '@term/call/code/role-of'
+import { compileText } from '@term/make/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
 import { TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is
@@ -119,7 +120,8 @@ function main(): void {
   let bad = 0
 
   for (const { file, root } of list) {
-    const resolve = projectResolver(root)
+    const resolver = makeProjectResolver(root)
+    const reader = makeRoleReader(root)
     const text = readFileSync(file, 'utf8')
     const marks: string[] = []
 
@@ -129,10 +131,9 @@ function main(): void {
 
       try {
         // the role and the lean surface: every toolchain port is written lean (@term/make's role.tree)
-        const result = compile(
-          { file, text },
-          { resolve, env, roleOf: projectRoleOf(root), leanOf: projectLeanOf(root) },
-        )
+        const request = projectRequest(file, text, resolver, reader)
+        request.env = env
+        const result = compileText(request)
 
         ok = result.ok
 

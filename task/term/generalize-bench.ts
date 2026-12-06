@@ -8,8 +8,8 @@
 // for the measurement before any levels are written.
 //
 // Compiles every file of each package the way `term make --merged` does, with inference profiled
-// (check/infer.ts `setInferProfile`), and prints per package: the time inside `check`, the generalizes, their time and
-// share of `check`, and the environment entries the average one walked.
+// (check/inferring-main.tree `infer-program`), and prints per package: the time inside `check`, the generalizes, their
+// time and share of `check`, and the environment entries the average one walked.
 //
 //   pnpm term:generalize-bench                    the packages below
 //   pnpm term:generalize-bench deck/zone          the packages named, relative to the repository root
@@ -18,13 +18,55 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import { setInferProfile } from '@term/make/code/check/infer'
-import type { InferProfile } from '@term/make/code/check/infer'
-import { buildable, findTreeFiles, projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import {
+  freshCompileState,
+  givenOf,
+  readingOf,
+} from '@term/make/host/port/code/compile/program-entry'
+import {
+  loadGraph,
+  startRun,
+  type ProgramInput,
+} from '@term/make/host/port/code/compile/program-driver'
+import {
+  graphTemplates,
+  millUnit,
+} from '@term/make/host/port/code/compile/unit-mill'
+import { deriveMarks } from '@term/make/host/port/code/compile/derive-marks'
+import { programGate, type GateGiven } from '@term/make/host/port/code/compile/program-gate'
+import { stampModule } from '@term/make/host/port/code/check/module-binding'
+import {
+  inferProgram,
+  type InferProfile,
+} from '@term/make/host/port/code/check/inferring-main'
+import {
+  freshParseMemo,
+  parseRemembered,
+  type ParseMemo,
+} from '@term/make/host/port/code/compile/loading-parses'
+import type { Maybe } from '@term/make/host/port/code/compile/loading'
+import type { Statement, Twin } from '@term/make/code/compile/node'
+import type { TokenSource } from '@term/make/host/port/code/parser/token'
+import { buildable } from '@term/call/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import {
+  makeProjectResolver,
+  type ProjectResolver,
+} from '@term/call/host/port/code/work/build/project-resolving'
+import {
+  makeDeckFinder,
+  type DeckFinder,
+} from '@term/call/host/port/code/work/build/deck-finding'
+import {
+  leanOf,
+  makeRoleReader,
+  roleOf,
+  type RoleReader,
+} from '@term/call/host/port/code/work/build/role-reading'
+import {
+  memoHands,
+  projectRequestFor,
+} from '@term/call/host/port/code/work/build/project-compiling'
 import { TERM_ROOT, parentPaths } from './root'
 
 // run from the Term root, where the `@term/*` paths resolve
@@ -36,35 +78,151 @@ const PACKAGES = [`${TERM}/base`, `${TERM}/make`, `${TERM}/call`, `${TERM}/site`
 const named = process.argv.slice(2)
 const packages = named.length ? named : PACKAGES
 
+const NONE: Maybe<never> = { form: 'none' }
+
+function profileFile(
+  source: TokenSource,
+  resolver: ProjectResolver,
+  reader: RoleReader,
+  finder: DeckFinder,
+  parsed: ParseMemo,
+  profile: InferProfile,
+): void {
+  const request = projectRequestFor(source.file, source.text, resolver, reader, '', finder)
+  request.hands = { form: 'some', value: memoHands(resolver, parsed) }
+  const state = freshCompileState()
+  const reading = readingOf(request, state)
+  const loaded = loadGraph(source, reading)
+
+  if (loaded.refused.form === 'some') {
+    return
+  }
+
+  const graph = loaded.graph
+  const parseFn = (unit: TokenSource) => parseRemembered(parsed, { file: unit.file, text: unit.text })
+  const templateSet = graphTemplates(graph.sources, parseFn)
+  let program: Statement[] = []
+  const twins: Twin[] = []
+  const roots: string[] = []
+
+  for (const unit of graph.sources) {
+    const foundRole = roleOf(reader, unit.file)
+    const unitRole = foundRole.form === 'some' ? foundRole.value : undefined
+    const milled = millUnit(unit, parseFn, templateSet.templates, unitRole, leanOf(reader, unit.file))
+
+    if (!milled.ok) {
+      return
+    }
+
+    const stamped = stampModule(milled.program ?? [], unit.file)
+
+    for (const stmt of stamped) {
+      program.push(stmt)
+
+      if (unit.file === source.file && (stmt.form === 'function' || stmt.form === 'record-type')) {
+        roots.push(stmt.name)
+      }
+    }
+
+    for (const twin of milled.twins ?? []) {
+      twins.push(twin)
+    }
+  }
+
+  program = deriveMarks(program, new Map<string, boolean>()).program
+  const given = givenOf(request, state)
+  const input: ProgramInput = {
+    program,
+    file: source.file,
+    hasRoots: true,
+    roots,
+    merged: true,
+    hasModules: false,
+    raw: false,
+    env: '',
+    hasEnv: false,
+    treeShake: graph.treeShake,
+    wantRoll: 'no_roll',
+    scopes: graph.scopes,
+    hasSelected: false,
+    expose: false,
+    twins,
+    choices: [],
+    library: false,
+    naming: source.file,
+    scoped: false,
+    emitOnly: [],
+    renderFile: '',
+    cover: graph.cover,
+    sources: graph.sources,
+  }
+  const run = startRun(input, given)
+  const gateIn: GateGiven = {
+    hasRoots: input.hasRoots,
+    treeShake: input.treeShake,
+    env: input.env,
+    hasEnv: input.hasEnv,
+    naming: input.naming,
+    renderFile: input.renderFile,
+    scopes: input.scopes,
+    deckOf: given.deckOf,
+    scoped: input.scoped,
+    emitOnly: input.emitOnly,
+    hasSelected: input.hasSelected,
+    expose: input.expose,
+    twins: input.twins,
+    choices: input.choices,
+    sources: input.sources,
+  }
+  const gated = programGate(run, gateIn)
+
+  if (gated.refused.form === 'some') {
+    return
+  }
+
+  const groups = new Map<string, string[]>()
+
+  for (const group of run.overloadGroups) {
+    groups.set(group.name, group.members)
+  }
+
+  const start = performance.now()
+
+  try {
+    inferProgram(run.program, source.file, true, NONE, given.switches, { form: 'some', value: profile }, groups)
+  } finally {
+    profile.checks += 1
+    profile.checkMs += performance.now() - start
+  }
+}
+
 const rows: string[][] = [['package', 'files', 'check ms', 'generalizes', 'generalize ms', 'share', 'walked each']]
 const total: InferProfile = { checks: 0, checkMs: 0, generalizes: 0, generalizeMs: 0, walked: 0 }
 
 for (const pkg of packages) {
   const root = path.resolve(REPO, pkg)
-  const resolve = projectResolver(root)
-  const deckOf = projectDeckOf()
-  const roleOf = projectRoleOf(root)
-  const leanOf = projectLeanOf(root)
-  const parsed = makeParseMemo()
+  const resolver = makeProjectResolver(root)
+  const finder = makeDeckFinder()
+  const reader = makeRoleReader(root)
+  const parsed = freshParseMemo(2048)
 
-  const sources = findTreeFiles(root, [], 'node').flatMap(file => {
-    const unit = buildable(file, readFileSync(file, 'utf8'), roleOf(file))
+  const sources = findTreeFiles(root, 'node', root).flatMap(file => {
+    const foundRole = roleOf(reader, file)
+    const role = foundRole.form === 'some' ? foundRole.value : ''
+    const unit = buildable(file, readFileSync(file, 'utf8'), role)
 
-    return 'faults' in unit || roleOf(file) === 'mill' ? [] : [{ file, text: unit.text }]
+    return unit.form === 'refused' || role === 'mill' ? [] : [{ file, text: unit.text }]
   })
 
   const profile: InferProfile = { checks: 0, checkMs: 0, generalizes: 0, generalizeMs: 0, walked: 0 }
-  setInferProfile(profile)
 
   for (const source of sources) {
     try {
-      compile(source, { resolve, parsed, deckOf, roleOf, leanOf })
+      profileFile(source, resolver, reader, finder, parsed, profile)
     } catch {
       // a file that crashes the compiler is the gate's to report, not this measurement's
     }
   }
-
-  setInferProfile(undefined)
 
   for (const key of Object.keys(total) as (keyof InferProfile)[]) {
     total[key] += profile[key]

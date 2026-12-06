@@ -19,10 +19,27 @@
 
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import type { GroupNode, RootNode } from '@term/make/code/parser/narrow'
-import { headWord, wordOf } from '@term/make/code/compile/mill-run'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
+import { headWord as portHeadWord, wordOf as portWordOf } from '@term/make/host/port/code/compile/mill-running'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
+
+const headWord = (group: GroupNode): string | undefined => {
+  const found = portHeadWord(group)
+
+  return found.form === 'some' ? found.value : undefined
+}
+
+const wordOf = (node: Node | undefined): string | undefined => {
+  if (!node) {
+    return undefined
+  }
+
+  const found = portWordOf(node)
+
+  return found.form === 'some' ? found.value : undefined
+}
 
 interface Decl {
   name: string

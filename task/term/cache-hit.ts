@@ -17,13 +17,13 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CompileCache } from '@term/make/code/compile/cache'
-import { compile } from '@term/make/code/compile/compile'
+import { compileText, textRequest } from '@term/make/host/port/code/compile/program-entry'
 import {
   compilerVersions,
   sharedCacheStore,
-} from '@term/call/code/cache-store'
-import { cacheScope } from '@term/make/code/compile/cache-scope'
+} from '@term/call/host/port/code/work/cache/compile-store'
+import { newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { cacheScope } from '@term/make/host/port/code/compile/cache-scope'
 
 let ran = 0
 let failed = 0
@@ -76,13 +76,17 @@ function main(): void {
   const versions = compilerVersions()
   const build = (
     forKind: (kind: string) => string,
-  ): { cache: CompileCache; ok: boolean } => {
+  ): { cache: { hits: number; misses: number; diskHits: number }; ok: boolean } => {
     // a NEW CompileCache each time, so the in-memory maps are cold and only the DISK store can answer
-    const cache = new CompileCache(
+    const cache = newCompileCache(
       sharedCacheStore(local, shared, forKind),
       forKind,
+      null,
     )
-    const result = compile(source, { cache })
+    const result = compileText({
+      ...textRequest(source.file, source.text),
+      cache: { form: 'some', value: cache.state },
+    })
 
     return { cache, ok: result.ok }
   }

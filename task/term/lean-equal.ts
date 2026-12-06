@@ -26,32 +26,40 @@
 
 import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { emitRust } from '@term/make/code/compile/rust'
-import { projectResolver } from '@term/call/code/make'
-import { projectRoleOf } from '@term/call/code/role-of'
-import { makeParseMemo } from '@term/make/code/compile/load'
-import type { CompileCache } from '@term/make/code/compile/cache'
-import { projectCache } from '@term/call/code/cache-store'
+import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { memoHands, projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
+import type { CompileCache } from '@term/make/host/port/code/compile/cache-store'
+import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
+import { compileCacheClean, compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
+
+const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
+  emitRustPort(program, [], false, reason => {
+    throw new Error(reason)
+  })
 
 // ONE PARSE MEMO FOR THE WHOLE RUN. Every file compiles its import closure twice, and without a shared memo the
 // stdlib closure was re-parsed for every file: ten files a minute over the stdlib's 872. Keyed by text, so the lean
 // entry file and its longhand twin never share an entry.
-const parsed = makeParseMemo()
+const parsed = freshParseMemo(2048)
 
 // and the project's build cache, one per package, exactly what `term make` uses, so each imported module is milled
 // once rather than twice per file. Its keys carry the text and the lean flag (`#lean`, compile/compile.ts), so a
 // lean entry can never be served its longhand twin's answer.
-const caches = new Map<string, CompileCache>()
+const caches = new Map<string, { state: CompileCache; clean: (file: string) => boolean }>()
 
-function cacheOf(root: string): CompileCache {
+function cacheOf(root: string): { state: CompileCache; clean: (file: string) => boolean } {
   const known = caches.get(root)
 
   if (known) {
     return known
   }
 
-  const made = projectCache(root)
+  const box = projectCache(root)
+  const made = { state: compileCacheState(box), clean: compileCacheClean(box) }
   caches.set(root, made)
 
   return made
@@ -136,30 +144,43 @@ function rootOf(file: string): string {
 type Emit = { ok: true; ts: string; rs?: string } | { ok: false; why: string }
 
 function emit(file: string, text: string, root: string, lean: boolean): Emit {
-  const resolve = projectResolver(root)
+  const resolver = makeProjectResolver(root, 'node')
   const leanOf = (unit: string) => lean && unit === file
   // the role a file is read in, exactly as `term make` passes it: without it the CONTENT rule decides, and a file
   // of `host` constants whose `text <...>` lean drops reads as a data file instead of the code its role says it is
-  const roleOf = projectRoleOf(root)
+  const reader = makeRoleReader(root)
 
   try {
-    const node = compile({ file, text }, { resolve, leanOf, roleOf, parsed, cache: cacheOf(root) })
+    const cache = cacheOf(root)
+    const nodeRequest = projectRequest(file, text, resolver, reader)
+    const hands = memoHands(resolver, parsed)
+    hands.clean = cache.clean
+    nodeRequest.hands = { form: 'some', value: hands }
+    nodeRequest.cache = { form: 'some', value: cache.state }
+    nodeRequest.leanOf = leanOf
+    const node = compileText(nodeRequest)
 
     if (!node.ok) {
       return { ok: false, why: node.diagnostics.slice(0, 2).map(d => `${d.name}: ${d.message}`).join(' | ') }
     }
 
+    const ts = positionless(emitTypescript(node))
+
     if (!rust) {
-      return { ok: true, ts: positionless(node.typescript) }
+      return { ok: true, ts }
     }
 
-    const native = compile({ file, text }, { resolve: projectResolver(root, 'rust'), leanOf, roleOf, env: 'rust' })
+    const rustResolver = makeProjectResolver(root, 'rust')
+    const rustRequest = projectRequest(file, text, rustResolver, reader)
+    rustRequest.env = 'rust'
+    rustRequest.leanOf = leanOf
+    const native = compileText(rustRequest)
 
     if (!native.ok) {
       return { ok: false, why: `rust: ${native.diagnostics.slice(0, 2).map(d => `${d.name}: ${d.message}`).join(' | ')}` }
     }
 
-    return { ok: true, ts: positionless(node.typescript), rs: positionless(emitRust(native.program)) }
+    return { ok: true, ts, rs: positionless(emitRust(native.program)) }
   } catch (cause) {
     return { ok: false, why: `threw ${String(cause).split('\n')[0]}` }
   }

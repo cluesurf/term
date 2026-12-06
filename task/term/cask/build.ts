@@ -7,10 +7,13 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { build, type Plugin } from 'esbuild'
-import { compile } from '@term/make/code/compile/compile'
-import { nativePrelude } from '@term/make/code/compile/native'
-import { emitSwift } from '@term/make/code/compile/swift'
-import { projectResolver } from '@term/call/code/make'
+import { nativeEnvOf } from '@term/make/host/port/code/compile/native-env'
+import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import { nativePrelude } from '@term/make/host/port/code/compile/runtime-prelude'
+import { emitSwift, swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
+import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { runningStdlibBase } from '@term/call/host/port/code/work/build/project-search'
 import { nativeFlags } from './native-flags'
 import { TERM_ROOT } from '../root'
 
@@ -18,8 +21,51 @@ export const TERM = TERM_ROOT
 export const CASK = join(TERM, 'deck/cask')
 export const OUT = join(TERM, 'tmp/cask')
 
-const readRuntime = (path: string): string | undefined =>
-  existsSync(path) ? readFileSync(path, 'utf8') : undefined
+const readRuntime = (
+  path: string,
+): { form: 'some'; value: string } | { form: 'none' } =>
+  existsSync(path)
+    ? { form: 'some', value: readFileSync(path, 'utf8') }
+    : { form: 'none' }
+
+function buildPrelude(
+  program: Parameters<typeof nativePrelude>[0],
+  envName: string,
+  usedIn: string,
+): string {
+  const envFound = nativeEnvOf(envName)
+
+  if (envFound.form === 'none') {
+    fail(`unknown native env ${envName}`)
+  }
+
+  const answer = nativePrelude(
+    program,
+    envFound.value,
+    readRuntime,
+    { form: 'some', value: usedIn },
+    runningStdlibBase,
+    swiftMapText,
+    swiftListText,
+    '',
+  )
+
+  if (answer.form === 'refused') {
+    fail(answer.reason)
+  }
+
+  return answer.text
+}
+
+function compileInEnv(root: string, file: string, envName: string) {
+  const resolver = makeProjectResolver(root, envName, '')
+
+  return compileText({
+    ...textRequest(file, readFileSync(file, 'utf8')),
+    env: envName,
+    hands: { form: 'some', value: projectHands(resolver) },
+  })
+}
 
 export function say(text: string): void {
   console.log(`cask  ${text}`)
@@ -82,10 +128,7 @@ export async function buildPage({
   into: string
   title: string
 }): Promise<void> {
-  const result = compile(
-    { file: page, text: readFileSync(page, 'utf8') },
-    { resolve: projectResolver(TERM, 'webview'), env: 'webview' },
-  )
+  const result = compileInEnv(TERM, page, 'webview')
 
   if (!result.ok) {
     fail(
@@ -96,16 +139,12 @@ export async function buildPage({
     )
   }
 
-  const prelude = nativePrelude(
-    result.program,
-    'webview',
-    readRuntime,
-    result.typescript,
-  )
+  const typescript = emitTypescript(result)
+  const prelude = buildPrelude(result.program, 'webview', typescript)
   const work = join(OUT, 'page')
   rmSync(work, { recursive: true, force: true })
   mkdirSync(work, { recursive: true })
-  writeFileSync(join(work, 'app.ts'), `${prelude}\n${result.typescript}`)
+  writeFileSync(join(work, 'app.ts'), `${prelude}\n${typescript}`)
   writeFileSync(join(work, 'entry.ts'), entry)
 
   const bundled = await build({
@@ -142,10 +181,7 @@ export function buildApp({
   driver: string
   exe: string
 }): void {
-  const result = compile(
-    { file: app, text: readFileSync(app, 'utf8') },
-    { resolve: projectResolver(CASK, 'swift'), env: 'swift' },
-  )
+  const result = compileInEnv(CASK, app, 'swift')
 
   if (!result.ok) {
     fail(
@@ -156,8 +192,8 @@ export function buildApp({
     )
   }
 
-  const swift = emitSwift(result.program)
-  const prelude = nativePrelude(result.program, 'swift', readRuntime, swift)
+  const swift = emitSwift(result.program, [], false)
+  const prelude = buildPrelude(result.program, 'swift', swift)
   const source = ['import Foundation', prelude, swift, driver, ''].join('\n')
 
   const file = join(OUT, 'app.swift')

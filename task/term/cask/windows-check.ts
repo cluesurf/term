@@ -11,8 +11,10 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleRustBundle, buildRustProgram, crateOf } from '@term/call/code/cask'
-import { generateBridge } from '@term/call/code/cask-generate'
+import { assembleRustBundle } from '@term/call/host/port/code/work/cask/bundle'
+import { crateOf } from '@term/call/host/port/code/work/cask/identity'
+import { buildRustProgram } from '@term/call/host/port/code/work/cask/program'
+import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
 import { TERM_ROOT } from '../root'
 
 const TERM = TERM_ROOT
@@ -27,29 +29,35 @@ function fail(text: string): never {
   process.exit(1)
 }
 
-const installed = spawnSync('rustup', ['target', 'list', '--installed'], { encoding: 'utf8' })
+async function main(): Promise<void> {
+  const installed = spawnSync('rustup', ['target', 'list', '--installed'], { encoding: 'utf8' })
 
-if (installed.status !== 0 || !installed.stdout.includes(TARGET)) {
-  fail(`the ${TARGET} target is not installed. Run: rustup target add ${TARGET}`)
+  if (installed.status !== 0 || !installed.stdout.includes(TARGET)) {
+    fail(`the ${TARGET} target is not installed. Run: rustup target add ${TARGET}`)
+  }
+
+  mkdirSync(OUT, { recursive: true })
+  generateBridge({ page: join(APP, 'page.tree'), out: APP, commit: false })
+  assembleRustBundle({ out: join(OUT, 'windows'), name: 'TermData', target: 'windows' })
+  const { project } = await buildRustProgram({
+    root: CASK,
+    entry: join(APP, 'main.tree'),
+    driver: 'boot(format!("{}/webview", cask::bundle_path()));',
+    work: join(OUT, 'work-data-windows'),
+    crate: crateOf('TermData'),
+    target: 'windows',
+  })
+
+  const checked = spawnSync('cargo', ['check', '--quiet', '--target', TARGET], { cwd: project, stdio: 'inherit' })
+
+  if (checked.status !== 0) {
+    fail(`cargo check --target ${TARGET} failed in ${project}`)
+  }
+
+  console.log(`cask  the Windows half typechecks for ${TARGET}: ${project}`)
+  console.log('cask/windows-check: 1 pass, 0 fail')
 }
 
-mkdirSync(OUT, { recursive: true })
-generateBridge({ page: join(APP, 'page.tree'), out: APP, commit: false })
-assembleRustBundle({ out: join(OUT, 'windows'), name: 'TermData', target: 'windows' })
-const { project } = buildRustProgram({
-  root: CASK,
-  entry: join(APP, 'main.tree'),
-  driver: 'boot(format!("{}/webview", cask::bundle_path()));',
-  work: join(OUT, 'work-data-windows'),
-  crate: crateOf('TermData'),
-  target: 'windows',
+main().catch(error => {
+  fail(error instanceof Error ? error.message : String(error))
 })
-
-const checked = spawnSync('cargo', ['check', '--quiet', '--target', TARGET], { cwd: project, stdio: 'inherit' })
-
-if (checked.status !== 0) {
-  fail(`cargo check --target ${TARGET} failed in ${project}`)
-}
-
-console.log(`cask  the Windows half typechecks for ${TARGET}: ${project}`)
-console.log('cask/windows-check: 1 pass, 0 fail')
