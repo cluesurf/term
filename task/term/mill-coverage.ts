@@ -3,11 +3,21 @@
 // The per-file first-failure tally names what broke. Run from the Term root (the pnpm alias does).
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import { readMineGrammar, runMine, spanOfNode } from '@term/make/code/compile/mill-run'
-import { resolveMillImport } from '@term/make/code/compile/mill-load'
-import { projectRoleOf } from '@term/call/code/role-of'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import { readMineGrammar, runMine, spanOfNode } from '@term/make/host/port/code/compile/mill-running'
+import { resolveMillImport } from '@term/make/host/port/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/make/host/port/code/package-paths-disk'
+import { makeRoleReader, roleOf as readRoleOf } from '@term/call/host/port/code/work/build/role-reading'
 import { PARENT_ROOT, TERM_ROOT, parentRoot } from './root'
+
+const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
+  value.form === 'some' ? value.value : undefined
+
+const codeRoots = makeCodeRoots()
+const projectRoleOf = (root: string): ((file: string) => string | null) => {
+  const reader = makeRoleReader(root)
+  return file => unbox(readRoleOf(reader, file)) ?? null
+}
 
 const TERM = TERM_ROOT
 const MILL = join(TERM, 'deck/mill/code/tree')
@@ -40,6 +50,10 @@ function collect(file: string): void {
     const drop = new Set<number>()
 
     for (const group of tree.nodes) {
+      if (group.kind !== 'group') {
+        continue
+      }
+
       const first = group.nodes[0]
       const name = first?.kind === 'name' ? renderHead(first) : undefined
 
@@ -48,8 +62,9 @@ function collect(file: string): void {
       }
 
       // every line this statement spans, so the import block is removed exactly rather than by pattern
-      const span = spanOfNode(group)
-      const end = spanOfNode(group.nodes[group.nodes.length - 1]!)
+      const span = unbox(spanOfNode(group))
+      const last = group.nodes[group.nodes.length - 1]
+      const end = last ? unbox(spanOfNode(last)) : undefined
 
       for (let i = span?.start.line ?? 0; i <= (end?.end.line ?? span?.start.line ?? 0); i++) {
         drop.add(i)
@@ -73,7 +88,7 @@ function collect(file: string): void {
 
   // the mill's own load rule (`resolveMillImport`, the package path rule), never a prefix table of its own
   for (const path of imports) {
-    const found = resolveMillImport(MILL, file, path)
+    const found = unbox(resolveMillImport(MILL, file, path, dir => codeRootOnDisk(codeRoots, dir)))
 
     if (found) { collect(found) }
   }
@@ -111,8 +126,8 @@ let match = 0, noMatch = 0, parseFail = 0, draft = 0, viewDialect = 0
 const misses: string[] = []
 const causes = new Map<string, { count: number; sample: string; file: string }>()
 function lineOf(text: string, node: any): string {
-  const span = spanOfNode(node)
-  const ln = span?.start?.line ?? span?.line
+  const span = node ? unbox(spanOfNode(node)) : undefined
+  const ln = span?.start?.line
   if (ln === undefined) return '?'
   const row = text.split('\n')[ln] ?? text.split('\n')[ln - 1] ?? '?'
   return row.trim()

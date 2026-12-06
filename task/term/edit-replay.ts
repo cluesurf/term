@@ -28,11 +28,12 @@
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { CompileCache } from '@term/make/code/compile/cache'
-import type { UnitMemo } from '@term/make/code/compile/separate'
-import { buildSession, compileProjectSeparate, findTreeFiles } from '@term/call/code/make'
-import { diskCacheStore } from '@term/call/code/cache-store'
-import { declaresDraft } from '@term/call/code/draft'
+import { makeBuildSession } from '@term/call/host/port/code/work/build/build-session'
+import { compileProjectSeparate } from '@term/call/host/port/code/work/build/separate-build'
+import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+import { diskCacheStore } from '@term/call/host/port/code/work/cache/compile-store'
+import { newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { declaresDraft } from '@term/call/host/port/code/draft-mark'
 import { makeScratch, removeTree, scratchEnv, sweepStaleRuns } from './temp-run'
 import { TERM_ROOT, parentPaths } from './root'
 
@@ -124,16 +125,20 @@ for (const pkg of packages) {
   }
 
   // the incremental side: one session, one cache on disk, for the whole replay
-  const session = buildSession(root)
-  const cache = new CompileCache(diskCacheStore(mkdtempSync(path.join(tmpdir(), 'edit-replay-cache-')), 'replay'), 'replay')
+  const session = makeBuildSession(root)
+  const cache = newCompileCache(diskCacheStore(mkdtempSync(path.join(tmpdir(), 'edit-replay-cache-')), 'replay'), 'replay', null)
 
   // the clean side's only memory: units by their whole-surface key, which the standard library's never change under
-  const kept: UnitMemo = new Map()
+  const kept = new Map<string, any>()
 
-  const clean = (): { errors: string[]; warnings: string[] } =>
-    compileProjectSeparate(root, new CompileCache(), 'node', buildSession(root, kept))
+  const clean = (): { errors: string[]; warnings: string[] } => {
+    const cleanSession = makeBuildSession(root)
+    cleanSession.units = kept
 
-  const originals = new Map(findTreeFiles(path.join(root, 'code'), [], 'node').map(file => [file, readFileSync(file, 'utf8')]))
+    return compileProjectSeparate(root, cleanSession, newCompileCache(null, undefined, null), 'node')
+  }
+
+  const originals = new Map(findTreeFiles(path.join(root, 'code'), 'node', root).map(file => [file, readFileSync(file, 'utf8')]))
   const programs = [...originals.keys()].filter(file => !declaresDraft(originals.get(file)!))
   // the tasks and files this replay added, so later edits can change and remove them
   const added: { file: string; name: string; text: string }[] = []
@@ -227,7 +232,7 @@ for (const pkg of packages) {
   }
 
   const compare = (what: string): boolean => {
-    const incremental = saidOf(compileProjectSeparate(root, cache, 'node', session))
+    const incremental = saidOf(compileProjectSeparate(root, session, cache, 'node'))
     const before = artifacts(root)
     const reference = saidOf(clean())
     const after = artifacts(root)

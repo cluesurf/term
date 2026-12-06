@@ -32,9 +32,11 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { GroupNode } from '@term/make/code/parser/narrow'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
 
 const DECK =
   `${TERM_ROOT}/deck`

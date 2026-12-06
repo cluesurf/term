@@ -15,11 +15,17 @@
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import { headWord, spanOfNode, wordOf } from '@term/make/code/compile/mill-run'
-import { resolveMillImport } from '@term/make/code/compile/mill-load'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
+import { headWord, spanOfNode, wordOf } from '@term/make/host/port/code/compile/mill-running'
+import { resolveMillImport } from '@term/make/host/port/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/make/host/port/code/package-paths-disk'
 import { TERM_ROOT, parentPaths } from './root'
+
+const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
+  value.form === 'some' ? value.value : undefined
+
+const codeRoots = makeCodeRoots()
 
 const TERM = TERM_ROOT
 const HOME = TERM_ROOT
@@ -83,19 +89,19 @@ function editsOf(file: string, text: string): { edits: Edit[]; unresolved: strin
   }
 
   for (const top of tree.tree.nodes as Node[]) {
-    if (top.kind !== 'group' || headWord(top) !== 'load') {
+    if (top.kind !== 'group' || unbox(headWord(top)) !== 'load') {
       continue
     }
 
     const target = top.nodes[1] as Node | undefined
-    const path = wordOf(target)
-    const at = spanOfNode(target)
+    const path = target ? unbox(wordOf(target)) : undefined
+    const at = target ? unbox(spanOfNode(target)) : undefined
 
     if (!path || !at || !path.startsWith('@term/mill/')) {
       continue
     }
 
-    const reached = resolveMillImport(MILL, file, path)
+    const reached = unbox(resolveMillImport(MILL, file, path, dir => codeRootOnDisk(codeRoots, dir)))
 
     if (!reached) {
       unresolved.push(path)

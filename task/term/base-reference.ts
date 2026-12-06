@@ -6,10 +6,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse } from '@term/make/code/parser/tree'
-import { mill } from '@term/make/code/compile/mill'
-import { expandTemplates } from '@term/make/code/compile/template'
-import type { Type } from '@term/make/code/compile/node'
+import { parse } from '@term/make/host/port/code/parser/tree'
+import { mill } from '@term/make/host/port/code/compile/minting'
+import { expandTemplates } from '@term/make/host/port/code/compile/templates'
+import type { Type } from '@term/make/host/port/code/compile/node'
 import { TERM_ROOT, parentRoot } from './root'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -120,7 +120,12 @@ function page(module: string, text: string): string | undefined {
     return undefined
   }
 
-  const built = mill(expandTemplates(parsed.tree), module)
+  const built = mill(
+    expandTemplates(parsed.tree, new Map(), new Map(), []),
+    module,
+    { form: 'none' },
+    false,
+  )
 
   if (!built.ok) {
     return undefined

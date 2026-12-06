@@ -26,12 +26,55 @@ import {
 } from 'node:fs'
 import { join, dirname, relative } from 'node:path'
 import {
+  grammarFileOnDisk,
   loadRoleGrammar,
-  readGrammarFile,
-} from '@term/make/code/compile/mill-load'
-import type { GrammarFile } from '@term/make/code/compile/mill-load'
-import type { MineRule } from '@term/make/code/compile/mill-run'
+} from '@term/make/host/port/code/compile/mill-files-disk'
+import {
+  codeRootOnDisk,
+  makeCodeRoots,
+} from '@term/make/host/port/code/package-paths-disk'
+import type { MineRule } from '@term/make/host/port/code/compile/mill-running'
 import { TERM_ROOT } from './root'
+
+type GrammarRule = {
+  half: 'mine' | 'mint'
+  name: string
+  like?: string
+  makeForm?: string
+  from: number
+  to: number
+}
+
+type GrammarFile = {
+  file: string
+  text: string
+  rules: GrammarRule[]
+  grammarLoadLines: Set<number>
+}
+
+const codeRoots = makeCodeRoots()
+
+function readGrammarFile(file: string): GrammarFile | undefined {
+  const read = grammarFileOnDisk(file)
+
+  if (read.form === 'none') {
+    return undefined
+  }
+
+  return {
+    file: read.value.file,
+    text: read.value.text,
+    rules: read.value.rules.map(rule => ({
+      half: rule.half as 'mine' | 'mint',
+      name: rule.name,
+      like: rule.like,
+      makeForm: rule.makeForm,
+      from: rule.from,
+      to: rule.to,
+    })),
+    grammarLoadLines: new Set(read.value.loadLines),
+  }
+}
 
 const TERM = TERM_ROOT
 const MILL = join(TERM, 'deck/mill/code/tree')
@@ -175,7 +218,7 @@ function render(
 }
 
 function main(): void {
-  const grammar = loadRoleGrammar(MILL, ROLE)
+  const grammar = loadRoleGrammar(MILL, ROLE, dir => codeRootOnDisk(codeRoots, dir))
   const files = walk(ROOT)
   const mintFiles = files.filter(f => f.endsWith('mint.tree'))
   const edits = new Map<string, string>()

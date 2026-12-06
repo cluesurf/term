@@ -440,8 +440,19 @@ function report(found: Compared, pair: Pair): string[] {
 
 async function emitRust(list: string, outDir: string): Promise<void> {
   const { build } = await import('./shared-nodes')
-  const { emitRust: emit } = await import('@term/make/code/compile/rust')
-  const { nativePrelude } = await import('@term/make/code/compile/native')
+  const { emitRust: emit } = await import('@term/make/host/port/code/compile/rust-program')
+  const { nativePrelude: nativePreludePort } = await import('@term/make/host/port/code/compile/runtime-prelude')
+  const { stdlibBaseFrom } = await import('@term/make/host/port/code/package-paths-disk')
+  const { swiftListText, swiftMapText } = await import('@term/make/host/port/code/compile/swift-program')
+  const failEmit = (reason: string): boolean => {
+    throw new Error(reason)
+  }
+  const maybeOf = <T>(value: T | undefined): { form: 'some'; value: T } | { form: 'none' } =>
+    value === undefined ? { form: 'none' } : { form: 'some', value }
+  const stdlibBase = () => {
+    const found = stdlibBaseFrom(import.meta.url)
+    return found.form === 'some' ? found : stdlibBaseFrom(join(TERM_ROOT, 'deck/base'))
+  }
   const readRuntime = (path: string): string | undefined => (existsSync(path) ? readFileSync(path, 'utf8') : undefined)
   const modules = readFileSync(list, 'utf8').split('\n').filter(Boolean)
   const started = Date.now()
@@ -459,8 +470,21 @@ async function emitRust(list: string, outDir: string): Promise<void> {
     if (built.program) {
       try {
         const program = built.program as Parameters<typeof emit>[0]
-        const body = emit(program)
-        text = `${nativePrelude(program, 'rust', readRuntime, body)}\n${body}`
+        const body = emit(program, [], false, failEmit)
+        const prelude = nativePreludePort(
+          program,
+          'rust',
+          path => maybeOf(readRuntime(path)),
+          maybeOf(body),
+          stdlibBase,
+          swiftMapText,
+          swiftListText,
+          '',
+        )
+        if (prelude.form === 'refused') {
+          throw new Error(prelude.reason)
+        }
+        text = `${prelude.text}\n${body}`
       } catch (error) {
         reason = `threw ${(error as Error).message.split('\n')[0]}`
       }

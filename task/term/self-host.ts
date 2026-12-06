@@ -24,10 +24,8 @@
 import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { installShims } from './pair/load'
-import { parse } from '@term/make/code/parser/tree'
-import type { Node } from '@term/make/code/parser/tree'
-import type { RootNode } from '@term/make/code/parser/narrow'
-import { renderHead } from '@term/make/code/parser/tree'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is
@@ -219,7 +217,7 @@ async function pairs(): Promise<Pair[]> {
   installShims(['regex'])
 
   const typescript = (await import(
-    join(TERM, 'deck/make/code/compile/typescript.ts')
+    join(TERM, 'deck/make/host/port/code/compile/ts-names.ts')
   )) as {
     toCamel: (name: string) => string
     toConstant: (name: string) => string

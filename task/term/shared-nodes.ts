@@ -28,10 +28,11 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
-import { compile } from '@term/make/code/compile/compile'
-import { projectResolver } from '@term/call/code/make'
-import { projectDeckOf } from '@term/call/code/deck-of'
-import { projectRoleOf, projectLeanOf } from '@term/call/code/role-of'
+import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
 
 type Node = Record<string, any>
 
@@ -119,7 +120,11 @@ export type Env = 'node' | 'rust' | 'swift' | 'kotlin'
 // What the CLI hands `compile` for a file of a deck (call/code/test-native.ts, task/term/step-census.ts): the deck's own
 // resolver for the target, its role and lean rules, and the deck of each file. The deck is the nearest folder holding a
 // `deck.tree`, else the package root the harness runs in.
-type Setup = { resolve: ReturnType<typeof projectResolver>; roleOf: (file: string) => any; leanOf: (file: string) => any; deckOf: any }
+type Setup = {
+  resolver: ReturnType<typeof makeProjectResolver>
+  reader: ReturnType<typeof makeRoleReader>
+  finder: ReturnType<typeof makeDeckFinder>
+}
 
 const setups = new Map<string, Setup>()
 
@@ -138,10 +143,9 @@ function setupOf(root: string, env: Env): Setup {
   let found = setups.get(key)
   if (!found) {
     found = {
-      resolve: projectResolver(root, env),
-      roleOf: projectRoleOf(root),
-      leanOf: projectLeanOf(root),
-      deckOf: projectDeckOf(),
+      resolver: makeProjectResolver(root, env),
+      reader: makeRoleReader(root),
+      finder: makeDeckFinder(),
     }
     setups.set(key, found)
   }
@@ -154,15 +158,19 @@ export function build(unit: Unit, optimize: boolean, env: Env = 'node'): Built {
   try {
     const file = resolvePath(unit.file)
     const setup = setupOf(rootOf(file), env)
-    const whole = compile({ file, text: unit.text }, { ...setup, library: true, env, ...(optimize ? {} : { optimize: false }) } as never) as {
-      ok: boolean
-      program?: Node[]
-      typescript?: string
-      diagnostics?: { message: string }[]
-    }
+    const request = projectRequestFor(file, unit.text, setup.resolver, setup.reader, env, setup.finder)
+    request.library = true
+    request.optimize = optimize
+    const whole = compileText(request)
     if (!whole.ok) return { reason: whole.diagnostics?.[0]?.message ?? 'not ok' }
     if (!whole.program?.length) return { reason: 'empty program' }
-    return { program: whole.program, typescript: whole.typescript }
+    let emitted: string | undefined
+    return {
+      program: whole.program as Node[],
+      get typescript() {
+        return (emitted ??= emitTypescript(whole))
+      },
+    }
   } catch (error) {
     return { reason: `threw ${(error as Error).message}` }
   }
@@ -543,8 +551,8 @@ async function stamper(): Promise<{ stamp?: (program: Node[]) => Node[]; reason?
   try {
     // SHARED_NODES_STAMP names another module (an absolute path) exporting `stampPlaces`: how this tool's own stamped
     // stage is tested before compile/place-stamp exists
-    const path = process.env.SHARED_NODES_STAMP ?? '@term/make/code/compile/place-stamp'
-    const loaded = (await (process.env.SHARED_NODES_STAMP ? import(path) : import('@term/make/code/compile/place-stamp'))) as { stampPlaces?: (program: Node[]) => Node[]; default?: { stampPlaces?: (program: Node[]) => Node[] } }
+    const path = process.env.SHARED_NODES_STAMP ?? '@term/make/host/port/code/compile/place-stamp'
+    const loaded = (await (process.env.SHARED_NODES_STAMP ? import(path) : import('@term/make/host/port/code/compile/place-stamp'))) as { stampPlaces?: (program: Node[]) => Node[]; default?: { stampPlaces?: (program: Node[]) => Node[] } }
     const stampPlaces = loaded.stampPlaces ?? loaded.default?.stampPlaces
     if (typeof stampPlaces !== 'function') return { reason: `${path} has no stampPlaces` }
     return { stamp: stampPlaces }

@@ -15,9 +15,11 @@
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { GroupNode } from '@term/make/code/parser/narrow'
+import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
+import type { Node } from '@term/make/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
+
+type GroupNode = Extract<Node, { kind: 'group' }>
 
 // anchored to THIS FILE, not the working directory: the pnpm alias runs it from the Term root so the
 // `@term/*` path aliases resolve, and a cwd-relative root then pointed four levels too deep.
@@ -82,7 +84,7 @@ function collect(role: string): { mints: Map<string, Mint>; order: string[] } {
     }
 
     for (const group of parsed.tree.nodes) {
-      if (head(group) !== 'mint') {
+      if (group.kind !== 'group' || head(group) !== 'mint') {
         continue
       }
 
@@ -205,7 +207,7 @@ for (const target of TARGETS) {
   // inside a `text <...>` literal. One parser: note/project/term/one-parser.md.
   const generated = parse({ file: target.out, text })
   const formCount = generated.ok
-    ? generated.tree.nodes.filter(g => head(g) === 'form').length
+    ? generated.tree.nodes.filter(g => g.kind === 'group' && head(g) === 'form').length
     : 0
 
   if (commit) {
