@@ -171,12 +171,17 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
   let release: Awaited<ReturnType<typeof readRelease>> | undefined
   let trusted: { keys: string[]; source: string } | undefined
 
+  const reasonOf = (error: unknown): string => {
+    const thing = (error as { link?: { thing?: unknown } } | null)?.link?.thing
+    return typeof thing === 'string' && thing !== '' ? thing : (error as Error).message
+  }
+
   try {
     release = await readRelease(transport, pin.repository, PACKAGE, pin.version, platform)
     const trustedFound = await trustedKeys(transport, route.keysRepository, route.scope, pin.host, trustDir(), process.env)
     trusted = trustedFound.form === 'some' ? trustedFound.value : undefined
   } catch (error) {
-    refuse(moved ?? (error as Error).message)
+    refuse(moved ?? reasonOf(error))
   }
 
   if (!trusted) {
@@ -194,7 +199,7 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
       await transport.getBlob({ repository: pin.repository, digest: release!.layer, size: release!.size, limit: LAYER_LIMIT }),
     )
   } catch (error) {
-    refuse(`the ${platform} layer ${release!.layer} could not be read: ${(error as Error).message}`)
+    refuse(`the ${platform} layer ${release!.layer} could not be read: ${reasonOf(error)}`)
   }
 
   if (`sha256:${sha(bytes)}` !== release!.layer) {

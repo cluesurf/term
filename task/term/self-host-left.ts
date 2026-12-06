@@ -165,7 +165,7 @@ type TreeDock = { tree: string; mark: 'subject' | 'other'; shelved: boolean }
 // the compiler's parser and the build's one reading of a file, the ones short-loads.ts imports: the Term tsconfig's
 // `@term/*` paths reach them. Imported by `main` before any `.tree` is read, so `--line` and `--hidden` never load them
 let parse: (source: { file: string; text: string }) => { ok: boolean; tree: { nodes: Array<unknown> } }
-let buildable: (file: string, source: string) => { text: string } | { faults: string[] }
+let buildable: (file: string, source: string, role: string) => { form: string; text?: string; faults?: string[] }
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
@@ -272,8 +272,8 @@ async function main(): Promise<void> {
   }
 
   // every `.tree` dock of a walked file (T-0118: the edges above read code files only)
-  parse = (await import('@term/make/code/parser/tree')).parse
-  buildable = (await import('@term/call/code/make')).buildable
+  parse = (await import('@term/make/host/port/code/parser/tree')).parse
+  buildable = (await import('@term/call/host/port/code/work/build/build-input')).buildable
   const treeRead = treeDocks(trees, byAbs)
 
   for (const [target, docks] of treeRead.docks) {
@@ -373,9 +373,9 @@ function treeDocks(trees: string[], byAbs: Map<string, File>): TreeRead {
     }
 
     const tree = relative(TERM, abs)
-    const built = buildable(abs, source)
+    const built = buildable(abs, source, '')
 
-    if (!('text' in built)) {
+    if (built.form !== 'readable' || typeof built.text !== 'string') {
       unread.push(tree)
       continue
     }

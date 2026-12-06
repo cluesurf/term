@@ -109,7 +109,7 @@ const swift = readFileSync(join(TOOLKIT, 'native-view.swift'), 'utf8')
 const kotlin = readFileSync(join(TOOLKIT, 'native-view.kt'), 'utf8')
 const compose = readFileSync(COMPOSE_RUNTIME, 'utf8')
 const placedInTests =
-  readFileSync(join(TERM_ROOT, 'test/view/vocabulary.ts'), 'utf8') +
+  readFileSync(join(TERM_ROOT, 'test/view/vocabulary.tree'), 'utf8') +
   readFileSync(join(TERM_ROOT, 'deck/site/test/site/face/blog.tree'), 'utf8')
 
 const builds = (runtime: string, tag: string): boolean =>

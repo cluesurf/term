@@ -3,7 +3,8 @@
 // rather than blocking the coroutine loop thread or pinning pool workers. Incoming frames and terminal close/error
 // events flow through `SeedWebSocketInbox`, which buffers frames arriving ahead of `receive` and wakes all pending
 // waiters with a close message on normal close OR abnormal `onError` disconnect. Reached only through the public
-// WebSocket API.
+// WebSocket API. The queues are java.util.ArrayDeque, read with `pollFirst`: `removeFirst` names the JDK 21 List
+// method on Android below API 35.
 class SeedWebSocketInbox {
     private val lock = Any()
     private val messages = java.util.ArrayDeque<Message>()
@@ -16,8 +17,9 @@ class SeedWebSocketInbox {
         synchronized(lock) {
             if (closed) return
             if (terminal) closed = true
-            if (waiters.isNotEmpty()) {
-                waiter = waiters.removeFirst()
+            val nextWaiter = waiters.pollFirst()
+            if (nextWaiter != null) {
+                waiter = nextWaiter
             } else {
                 messages.addLast(message)
             }
@@ -34,8 +36,9 @@ class SeedWebSocketInbox {
 
     fun next(): java.util.concurrent.CompletableFuture<Message> {
         synchronized(lock) {
-            if (messages.isNotEmpty()) {
-                return java.util.concurrent.CompletableFuture.completedFuture(messages.removeFirst())
+            val nextMessage = messages.pollFirst()
+            if (nextMessage != null) {
+                return java.util.concurrent.CompletableFuture.completedFuture(nextMessage)
             }
             if (closed) {
                 return java.util.concurrent.CompletableFuture.completedFuture(Message("close", ""))
