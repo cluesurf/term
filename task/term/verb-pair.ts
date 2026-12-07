@@ -764,7 +764,7 @@ function normalize(text: string, replace: [string, string][]): string {
   return out
     .replace(/\bstage[ab]\b/g, 'stage<side>')
     // A STAGE'S PATH THAT THE 80 COLUMNS BROKE reads as `<term>`, as it does whole (the stages above). Every side names
-    // its install root in `self list` / `self show` (decision cli-in-term/006): the baseline finds it by walking up from
+    // its install root in `show versions` / `show toolchain` (decision cli-in-term/006): the baseline finds it by walking up from
     // itself, so it is its stage, and the console takes TERM_STDLIB first, which environment() pins to the real
     // deck/base. Since term-cli-in-term-0227 the current side's TERM_STDLIB is its own stage's, so both print their
     // stage. Outside the harness both print the install root. Only the stage's own segments, each split at a slash with

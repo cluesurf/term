@@ -189,7 +189,7 @@ no secret store:
 | ------------------------------------------------------ | --------------------------------------------------------------------------------- |
 | `TERM_OCI_TOKEN`, `TERM_OCI_USERNAME`, `TERM_OCI_HOST` | registry push to the host `TERM_OCI_HOST` names (default `ghcr.io`)               |
 | `GHCR_TOKEN`, `GHCR_USERNAME`                          | registry push to `ghcr.io` when `TERM_OCI_TOKEN` is unset                         |
-| `TERM_RELEASE_REGISTRY`                                | alternate registry for both publishing and `term self`, as `oci://host/namespace` |
+| `TERM_RELEASE_REGISTRY`                                | alternate registry for both publishing and toolchain updates (`term fetch`, `term update`), as `oci://host/namespace` |
 | `TERM_MACHINE_MODULE`                                  | module that rents the Windows machine the `windows-x64` build runs on             |
 
 Without either token, pushing falls back to Docker credentials

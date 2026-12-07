@@ -258,9 +258,9 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term self pin 3.0.0     # pin the project's toolchain in deck.tree and lock.tree
-term self update        # install the newest verified release beside the current one
-term self rollback      # switch back to the previous release with no download
+term pin 3.0.0          # pin the project's toolchain in deck.tree and lock.tree
+term update             # install the newest verified release beside the current one
+term rollback           # switch back to the previous release with no download
 ```
 
 See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
@@ -276,7 +276,7 @@ term run                 # build and run (watches and restarts servers on save)
 term build               # compile the project
 term test                # run unit tests and property laws
 term prove               # verify bounds, divisors, termination, and rules
-term shell               # open the interactive REPL
+term interact            # open the interactive REPL
 term add @scope/name     # add and install a dependency
 term install             # install dependencies pinned in lock.tree
 term --help              # list every command

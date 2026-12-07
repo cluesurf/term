@@ -6,7 +6,7 @@
 //      --build builds it (task/release.tree --dry --platform <this> --out <temp>), payload gate and all
 //   2. installs it into a temporary HOME, under .base/@term/code/code/<version>/term, as the loader does
 //   3. checks the payload carries the native binary (term/bin/term or term/bin/term.exe on Windows), no node_modules,
-//      and no host/line.js, then runs `term --version`, `term self --help`, and `term build` with PATH=/usr/bin:/bin
+//      and no host/line.js, then runs `term --version`, `term pin --help`, and `term build` with PATH=/usr/bin:/bin
 //      (zero Node on PATH)
 //   4. in a project in the system temporary folder, outside any checkout, runs the installed `term`: build (its stdlib
 //      units must be named `_term_base_...`), test, run from the project, run from another folder, run --output and
@@ -376,11 +376,11 @@ function check(work: string, stage0Names: string[]): void {
   writeProject(project)
   mkdirSync(elsewhere, { recursive: true })
 
-  // 0b. zero-Node execution (PATH=/usr/bin:/bin on POSIX): --version and self --help run without Node
+  // 0b. zero-Node execution (PATH=/usr/bin:/bin on POSIX): --version and pin --help run without Node
   const ver = say('version (zero-Node)', ['--version'], elsewhere, noNodeEnv)
   ok('term --version runs with zero Node on PATH', ver.status === 0 && ver.text.includes(version), `exit ${ver.status}: ${tail(ver.text)}`)
-  const selfHelp = say('self --help (zero-Node)', ['self', '--help'], elsewhere, noNodeEnv)
-  ok('term self --help runs with zero Node on PATH', selfHelp.status === 0 && selfHelp.text.trim() !== '', `exit ${selfHelp.status}: ${tail(selfHelp.text)}`)
+  const pinHelp = say('pin --help (zero-Node)', ['pin', '--help'], elsewhere, noNodeEnv)
+  ok('term pin --help runs with zero Node on PATH', pinHelp.status === 0 && pinHelp.text.trim() !== '', `exit ${pinHelp.status}: ${tail(pinHelp.text)}`)
 
   // 1. term build with zero Node on PATH: exit 0, the stdlib's units named by their deck, never by a path from the project
   const made = say('build (zero-Node)', ['build'], project, noNodeEnv)

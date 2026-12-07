@@ -656,7 +656,7 @@ export function printData(value: string): void {
   }
 
   // section 15: after an item, on the terminal the run is on, data hangs under that item's elbow so the run keeps its left
-  // edge (`term self load` prints the `export PATH=...` line it names). A pipe, `--log json` and `--plain` get it as it is
+  // edge (`term fetch` prints the `export PATH=...` line it names). A pipe, `--log json` and `--plain` get it as it is
   if (
     runner &&
     runner.session.printed > 0 &&

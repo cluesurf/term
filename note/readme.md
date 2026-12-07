@@ -78,7 +78,7 @@ Read only the spec needed for the task at hand:
 | [parsers.md](./parsers.md)           | Custom dialects, `mine.tree` and `mint.tree` mills, text and binary format grammars                                       |
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
-| [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term self skill`                               |
+| [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
 - [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)
@@ -251,7 +251,7 @@ gained new native capability.
 
 ## Key boundaries and compiler switches
 
-- **Install coding-agent skill directly**: run `term self skill` in any
+- **Install coding-agent skill directly**: run `term teach` in any
   project to write `.claude/skills/term/SKILL.md` for the installed
   `term` version.
 - **No Node required for the CLI**: `term` runs as a standalone native

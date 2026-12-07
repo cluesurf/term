@@ -25,20 +25,20 @@ deck @alice/tools
 | Field | Purpose | Notes |
 | --- | --- | --- |
 | `deck <name>` | Package identity (`name` or `@scope/name`) | Publishing requires `@scope/name` unless `--registry` is passed |
-| `mark <semver>` | Package version | Read by `publish`, `version`, `install` |
+| `mark <semver>` | Package version | Read by `publish`, `bump`, `install` |
 | `boot <path>` | Default `term run` entry module | Defaults to `./code/boot` (`boot` task) |
 | `line <dir>` | CLI command folder (`<dir>/base.tree`) | Compiled on `term publish`, exposed via `term add -g` |
 | `code <dir>` | Source folder (default `./code`) | `@scope/name/x` checks `<code-root>/x.tree` before root |
 | `role <path>` | Dialect map file | Defaults to `base/role.tree`, then `role.tree` |
 | `link <pkg>, mark <range>` | Dependency + SemVer range | `@term/base` is built into the compiler and needs no `link` |
-| `need @term/code, mark <range>` | Pinned Term toolchain constraint | Written by `term self pin` |
+| `need @term/code, mark <range>` | Pinned Term toolchain constraint | Written by `term pin` |
 | `base <scope>, <oci-url>` | Route one scope to a custom OCI registry | `base` under `mind` is author email |
 | `host <oci-url>` | Group nested `link` entries under one OCI registry | Used for multi-dep custom registries |
 | `head`, `lock`, `site`, `make`, `mind` | Description, license, repo URL, keywords, author | OCI Artifact v2 omits `mind` from signed manifests |
 | `deck ./sub` | Workspace member directory | Discovered by `term test`, `term build`, `term install` |
 | `case work` | Dev-only dependency group | Currently installs `host` groups inside `case work` |
 
-Never declare `test ./test` in `deck.tree` (`term test` auto-discovers `test/`, and `term lint` warns `L055` on redundant manifest fields). `term add`, `remove`, `version`, and `self pin` rewrite `deck.tree` in canonical order and drop comments.
+Never declare `test ./test` in `deck.tree` (`term test` auto-discovers `test/`, and `term lint` warns `L055` on redundant manifest fields). `term add`, `remove`, `bump`, and `pin` rewrite `deck.tree` in canonical order and drop comments.
 
 ### `role.tree` (dialect mapping)
 
@@ -124,7 +124,7 @@ Accepted by every `term` command:
 | `term run [mode] [entry]` | | Compile and run (`moon`/`dev` default, `star`/`prod`, `--port`/`-p`, `--environment`, `--remote`, `--output`/`-o`) |
 | `term develop` | `dev` | Long-lived HTTP compiler worker or hot-reloading native app dev loop (`--target`, `--page`, `--entry`, `--port`) |
 | `term stop` | | Stop running `term run` / `term develop` processes (`--port`/`-p` comma list, else all) |
-| `term shell` | `repl` | Start interactive evaluation shell |
+| `term interact` | `repl` | Start interactive evaluation shell |
 | `term build [file]` | | Compile project (default separate compilation to `host/`). `--merged`, `--watch`/`-w`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|wgsl\|hvm\|llvm\|wasm>`, `--output`/`-o`, `--units`, `--environment`, `--compile`, `--run`, `--main`, `--target <macos\|ios\|android\|linux\|windows\|compose\|compose-android\|uikit>`, `--page`, `--entry`, `--url`, `--sign`, `--team`, `--link` |
 | `term bundle [entry]` | | Bundle SSR app into deployable target (`--target cloudflare`) |
 | `term package` | `pack` | Package native app (`--target` required, `--entry`, `--page`, `--team`, `--link`, `--sign`, `--dmg`, `--output`) |
@@ -159,7 +159,10 @@ Accepted by every `term` command:
 | `term audit` | | Advisory + integrity audit (`--code` static scan, `--sarif <path>`, `--format <human\|json\|sarif>`, `--fix`) |
 | `term publish` | | Build deterministic gzip ustar archive, sign Ed25519 OCI v2 manifest, push (`--dry-run`, `--registry`) |
 | `term login` / `term logout` | | Authenticate with `term.surf` (`--again`) or clear saved token |
-| `term version [level]` | | Bump `mark` in `deck.tree` (`major`, `minor`, `patch`, `rc`, `beta`, `1`/`2`/`3`) |
+| `term bump [level]` | | Bump `mark` in `deck.tree` (`major`, `minor`, `patch`, `rc`, `beta`, `1`/`2`/`3`) |
+| `term trust <key>` | | Add an Ed25519 public key to the scope key set (`--registry`) |
+| `term untrust <key>` | | Remove an Ed25519 public key from the scope key set (`--registry`) |
+| `term ping` | | Announce an already-published version to the package index (`--registry`) |
 
 ### Inspection and transformation
 
@@ -172,6 +175,8 @@ Accepted by every `term` command:
 | `term show tools` | | Check availability/versions of `cargo`, `rustc`, `swiftc`, `kotlinc`, `java` |
 | `term show diagnostic [id]` | | Explain diagnostic by name (`type-mismatch`), code (`0007`), JSON id (`7`), or lint (`L019`), omit for catalog |
 | `term show symbol <name>` | | Print symbol definition, docs, signature forms, uses, and callees (`--budget <tokens>`, default `4000`) |
+| `term show versions` | | Show installed Term versions, `front`, `default`, and `runs here` |
+| `term show toolchain` | | Print active Term version and priority rule matched |
 | `term inspect [target]` | | List module public exports (`--kind form\|task`, `--all`, `--json`, `--csv`) |
 | `term convert [file]` | | Convert data between `.tree`, compact `--pack` (`.line`), `--json` (`--keep` preserves kebab-case), `--tree` (from JSON), and binary `--code` (`--canonical` uncompressed), `--lines`, `--trees`, `--check` |
 
@@ -179,30 +184,29 @@ Accepted by every `term` command:
 
 | Command | Hidden Aliases | Purpose |
 | --- | --- | --- |
-| `term update` | | Shortcut for `term self update` |
-| `term self list` | `self ls` | Show installed versions, `front`, `default`, and `runs here` |
-| `term self search [range]` | | Query available releases (`--all` for every platform) |
-| `term self install <range>` | | Download, verify Ed25519 + SHA-256, hard-link install without switching front |
-| `term self default <range>` | | Set fallback version outside pinned projects |
-| `term self pin [range]` | | Write `need @term/code` in `deck.tree` + digest in `lock.tree` |
-| `term self unpin` | | Remove project toolchain pin |
-| `term self show` | | Print active version and priority rule matched |
-| `term self remove <ver>` | `self rm` | Remove an unused installed version |
-| `term self prune` | | Dry-run unused versions older than `--days` (default 90), `--apply` deletes |
-| `term self verify` / `update` / `rollback` | | Verify signed manifest, upgrade front, or roll back front locally |
-| `term self skill` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md` |
-| `term memory add <fact>` | | Save git-tracked project fact (`--name`, `--kind <decision\|convention\|constraint\|reference\|note>`) |
-| `term memory list\|search\|show\|remove` | | Query (`--kind`), search, read, or remove `.base/@term/code/memory/` facts |
-| `term environment [args...]` | `env` | Manage `zone.tree` secrets and inject into child env only |
-| `term registry trust\|untrust\|ping` | | Manage scope Ed25519 keys and ping index |
-| `term completions [shell]` | | Emit `bash`, `zsh`, or `fish` completion script |
-| `term doctor` | | Verify active install, version rules, native compilers, and project manifests |
+| `term update` | | Install the newest verified release and move the front to it |
+| `term rollback` | | Move the front back to the previous installed release locally |
+| `term use <range>` | | Set fallback Term version outside pinned projects |
+| `term fetch <range>` | | Download, verify Ed25519 + SHA-256, hard-link install without switching front |
+| `term pin [range]` | | Write `need @term/code` in `deck.tree` + digest in `lock.tree` |
+| `term unpin` | | Remove project toolchain pin |
+| `term uninstall <mark>` | | Remove an unused installed version |
+| `term prune` | | Dry-run unused versions older than `--days` (default 90), `--apply` deletes |
+| `term verify` | | Verify active install against the signed release manifest |
+| `term search [range]` | | Query available releases (`--all` for every platform) |
+| `term teach` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md` |
+| `term remember <fact>` | | Save git-tracked project fact (`--name`, `--kind <decision\|convention\|constraint\|reference\|note>`, `--format`) |
+| `term recall [query]` | | List (`--kind`), search, or show one (`--exact` / `-e`) `.base/@term/code/memory/` fact |
+| `term forget <name>` | | Remove a remembered `.base/@term/code/memory/` fact by name |
+| `term wrap [args...]` | `env` | Manage `zone.tree` secrets and inject into child env only |
+| `term complete [shell]` | | Emit `bash`, `zsh`, or `fish` completion script |
+| `term diagnose` | | Verify active install, version rules, native compilers, and project manifests |
 
-Version selection priority (highest first): `term +<ver> <cmd>`, `TERM_VERSION`, nearest `deck.tree` (`need`) + `lock.tree`, `term self default`, active front (`call/term`). Set `TERM_NEED=local` in CI to forbid on-demand downloads.
+Version selection priority (highest first): `term +<ver> <cmd>`, `TERM_VERSION`, nearest `deck.tree` (`need`) + `lock.tree`, `term use`, active front (`call/term`). Set `TERM_NEED=local` in CI to forbid on-demand downloads.
 
-## `term self skill` behavior
+## `term teach` behavior
 
-`term self skill` locates the nearest enclosing `deck.tree` and writes `.claude/skills/term/SKILL.md` matching the running front toolchain version:
+`term teach` locates the nearest enclosing `deck.tree` and writes `.claude/skills/term/SKILL.md` matching the running front toolchain version:
 
 - Embeds a generated HTML comment marker right after the frontmatter.
 - Re-running updates the file whenever the version output changes (`state`: `written`, `updated`, or `current`).
