@@ -23,14 +23,14 @@
 
 ## Introduction
 
-**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts in milliseconds.
+**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts fast.
 
 - **Four native targets from one source** compiling to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps with no virtual machine or custom rendering engine.
-- **Formal modeling built into the base** combining algebraic `form` types, refinements, linear `sole` ownership, explicit declared errors, and `rule` invariants checked ahead of time by `term hold` (list bounds, division by zero, loop termination, and custom rules) with optional Lean 4 export (`term hold --lean`).
-- **Custom DSLs and native embedded syntax** defined directly with `mill` rules inside `.tree` files, letting you design minimal domain languages and data models without external preprocessors.
-- **Custom text and binary grammars** written declaratively with `@term/grammar` and compiled straight into target-language parsers and printers.
-- **Reactive native views and device APIs** compiling declarative `view` components and fine-grained reactive state straight to DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, alongside typed OS and device bindings.
-- **All-in-one toolchain** with built-in testing (`test`), formatting (`term form`), linting, native-parity benchmarking (`term mark`), signed package management (`deck`), and an LSP language server.
+- **Formal modeling built into the base** combining algebraic data types, refinement types, linear ownership, explicit checked errors, and verified invariants checked ahead of time (list bounds, division by zero, loop termination, and custom theorems) with optional Lean 4 export (`term hold --lean`).
+- **Customizable embedded syntax and DSLs** defined directly with grammar rules inside `.tree` files, letting you design minimal domain languages and data models without external preprocessors.
+- **Custom text and binary grammars** written declaratively and compiled straight into optimized target-language parsers and printers.
+- **Reactive native UI and device APIs** compiling declarative components and fine-grained reactive state straight to DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, alongside typed OS and device bindings.
+- **All-in-one toolchain** with built-in testing, formatting, linting, native-parity benchmarking, signed package management, and an LSP language server.
 
 Documentation, the live compiler playground, and the signed package index live on the web.
 
@@ -222,11 +222,11 @@ Every piece of Term overlaps with existing tools, and the difference is what hap
 | comparison | what differs in Term |
 | --- | --- |
 | Flutter, Dart, and React Native | Flutter ships its own Skia/Impeller rendering engine and Dart VM, and React Native runs a JavaScript runtime over a bridge. Term compiles straight to readable TypeScript, Rust, Swift, and Kotlin and drives each platform's own compiler and native controls (DOM, UIKit, AppKit, Android Views, Jetpack Compose, terminal grids) with no VM or custom renderer. |
-| Kotlin Multiplatform and Haxe | Kotlin Multiplatform ties builds to the JVM/Gradle toolchain and leaves UI and proofs outside the language. Haxe focuses on cross-compilation without dependent refinements, termination checking, linear ownership, or native platform UI. Term pairs four native backends with built-in formal checking (`term hold`), single-use ownership (`mark sole`), reactive views, and custom dialects (`mill`). |
+| Kotlin Multiplatform and Haxe | Kotlin Multiplatform ties builds to the JVM/Gradle toolchain and leaves UI and proofs outside the language. Haxe focuses on cross-compilation without dependent refinements, termination checking, linear ownership, or native platform UI. Term pairs four native backends with built-in formal verification, linear ownership, reactive native UI, and custom dialects. |
 | Lean, Rocq, and Dafny | Interactive theorem provers excel at mathematics and standalone verification, not shipping web, server, iOS, and Android apps with native UI and device APIs. Term keeps a small proof kernel and Lean 4 cross-check (`term hold --lean`) inside the same language you compile to production targets, so you can add proofs incrementally beside ordinary code. |
 | Rails, Next.js, and web frameworks | Full-stack web frameworks lock your domain model, routing, and templates into one runtime (Ruby or JavaScript) and leave native mobile, desktop, CLI tools, and formal safety rules to separate codebases. Term compiles web SSR, reactive views, HTTP routes, native mobile and desktop shells, and standalone Rust CLI binaries from one typed model. |
 | Writing Rust, Swift, Kotlin, and TypeScript directly | If you ship on one platform and want full access to its native idioms, use that language directly. Term exists both to learn by building a full compiler stack from first principles and to give builders a smaller, customizable language for modeling domain data, defining custom DSLs, proving invariants, and targeting multiple platforms from one source without four drifting rewrites. |
-| Why `.tree` syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive views, text and binary grammars (`@term/grammar`), and custom dialects (`mill`) directly inside one parser, formatter, and compiler pipeline. |
+| Why `.tree` syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive UI, text and binary grammars, and custom dialects directly inside one parser, formatter, and compiler pipeline. |
 
 ## Install
 
@@ -379,10 +379,10 @@ Every `.tree` file moves through five stages:
     └─→ HVM          parallel reduction for pure functions (experimental)
 ```
 
-1. **Parse:** an error-recovering parser turns indented text into a generic concrete tree while keeping whitespace and comments intact for the formatter (`term form`).
-2. **Mill:** a syntax grammar (`mine.tree` and `mint.tree`) translates that tree into typed syntax nodes (AST), so code, UI views, data files, manifests, and binary/text formats all share one front end.
-3. **Resolve:** imports, per-file name disambiguation, argument-count and type overloads, and compile-time `tree`/`fuse` templates resolve across the module graph.
-4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.tree`), tracks single-use ownership (`mark sole`), checks which errors (`halt`) and async calls a function can trigger, and collects proof obligations for `term hold`.
+1. **Parse:** an error-recovering parser turns indented text into a generic concrete tree while keeping whitespace and comments intact for the formatter.
+2. **Lower syntax:** a declarative grammar (`mine.tree` and `mint.tree`) translates that tree into typed syntax nodes (AST), so code, UI views, data files, manifests, and binary/text formats all share one front end.
+3. **Resolve:** imports, per-file name disambiguation, argument-count and type overloads, and compile-time templates resolve across the module graph.
+4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.tree`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term hold`.
 5. **Emit:** shared intermediate representation (IR) optimization passes (folding constants, narrowing numeric ranges, hoisting list lengths, removing dead branches) feed target emitters that generate idiomatic source per platform. Incremental separate compilation caches per-unit results by content hash.
 
 `term make` emits TypeScript by default. Pass `--env <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.tree>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
@@ -450,10 +450,10 @@ See [Editor support](https://term.surf/guides/basics/editor).
 | area | current boundary |
 | --- | --- |
 | WebAssembly and LLVM | `--emit wasm` and `--emit llvm` route through Rust and refuse programs that depend on external crates. Direct emitters are planned |
-| Gradual narrowing | compile-time narrowing checks where untyped `unknown` values enter typed code (requiring `sift` or type guards) are opt-in via `TERM_UNKNOWN_SEAM=1` rather than enabled by default |
-| Single-use ownership | `mark sole` handles cannot yet be captured in closures or stored inside generic collections such as `list` |
+| Gradual narrowing | compile-time narrowing checks where untyped `unknown` values enter typed code (requiring pattern matching or type guards) are opt-in via `TERM_UNKNOWN_SEAM=1` rather than enabled by default |
+| Linear ownership | single-use linear handles cannot yet be captured in closures or stored inside generic collections such as lists |
 | Proof solvers | non-linear polynomial solvers (Sturm sequences and cylindrical algebraic decomposition) are assumed correct without replaying an external proof certificate, while linear refutation and sum-of-squares proofs are independently re-checked |
-| Language features | nested patterns and guards in `sift`, name-safe (hygienic) templates, and third-party package dialects are not yet built |
+| Language features | nested patterns and match guards, hygienic templates, and third-party package dialects are not yet built |
 | Mobile distribution | iOS device archives build with `--team` and simulator runs work end to end, while App Store upload awaits distribution signing |
 | Optimization | fixed compiler optimization passes run today, and profile-guided search over alternative code translations is planned |
 
