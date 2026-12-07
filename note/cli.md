@@ -1,0 +1,223 @@
+# Term CLI and Manifests Specification
+
+`term` is a single native binary (zero Node.js required) implementing the Term 3.0.0 CLI. Status items stream to standard error while requested outputs, lists, converted payloads, and `--json` results stream cleanly to standard output.
+
+## Manifests and project configuration
+
+### `deck.tree` (package manifest)
+
+```tree
+deck @alice/tools
+  head <Small tools for Alice>
+  mark <1.4.2>
+  lock mit
+  site <https://github.com/alice/tools>
+  mind <Alice Example>, base <alice@example.com>
+  make <text>
+  boot ./code/boot
+  need @term/code, mark <3.0.x>
+
+  base bob, <ghcr.io/bobs-place/term>
+  link @alice/format, mark <0.2.x>
+  link @bob/parse, mark <^1.2.0>
+```
+
+| Field | Purpose | Notes |
+| --- | --- | --- |
+| `deck <name>` | Package identity (`name` or `@scope/name`) | Publishing requires `@scope/name` unless `--registry` is passed |
+| `mark <semver>` | Package version | Read by `publish`, `version`, `install` |
+| `boot <path>` | Default `term run` entry module | Defaults to `./code/boot` (`boot` task) |
+| `line <dir>` | CLI command folder (`<dir>/base.tree`) | Compiled on `term publish`, exposed via `term add -g` |
+| `code <dir>` | Source folder (default `./code`) | `@scope/name/x` checks `<code-root>/x.tree` before root |
+| `role <path>` | Dialect map file | Defaults to `base/role.tree`, then `role.tree` |
+| `link <pkg>, mark <range>` | Dependency + SemVer range | `@term/base` is built into the compiler and needs no `link` |
+| `need @term/code, mark <range>` | Pinned Term toolchain constraint | Written by `term self pin` |
+| `base <scope>, <oci-url>` | Route one scope to a custom OCI registry | `base` under `mind` is author email |
+| `host <oci-url>` | Group nested `link` entries under one OCI registry | Used for multi-dep custom registries |
+| `head`, `lock`, `site`, `make`, `mind` | Description, license, repo URL, keywords, author | OCI Artifact v2 omits `mind` from signed manifests |
+| `deck ./sub` | Workspace member directory | Discovered by `term test`, `term build`, `term install` |
+| `case work` | Dev-only dependency group | Currently installs `host` groups inside `case work` |
+
+Never declare `test ./test` in `deck.tree` (`term test` auto-discovers `test/`, and `term lint` warns `L055` on redundant manifest fields). `term add`, `remove`, `version`, and `self pin` rewrite `deck.tree` in canonical order and drop comments.
+
+### `role.tree` (dialect mapping)
+
+```tree
+role host
+  mark concise
+  take @/code/data/**/*.tree
+
+role code
+  mark concise
+  take @/code/**/*.tree
+    miss @/code/data/**/*.tree
+```
+
+- Roles: `code` (default), `host` (data files), `view` (sandboxed UI documents), `site` (HTTP routes), `call` (CLI `hook` commands), `mill` (`mine`/`mint` grammars checked without emitting), `book` (docs, currently compiled as code).
+- Rules match top-to-bottom (`take <glob>` includes, `miss <glob>` excludes, `@` is package root). First match wins.
+- `mark concise` enables concise named labels and `list T` syntax on matched files.
+
+### `lock.tree` (pinned lockfile)
+
+```tree
+lock <1>
+
+need @term/code
+  code <3.0.2>
+  hash <sha256:15b82c51ab61513e6c19e370ff4a57dda24309b2f270443fa7ded431821b8318>
+
+deck @alice/tools
+  code <0.1.0>
+  hash <sha256:...>
+  site <oci://ghcr.io/alice/tools>
+  key <ed25519:...>
+```
+
+Note the field split: `deck.tree` uses `mark <version>` while `lock.tree` uses `code <version>` plus SHA-256 manifest digest and Ed25519 signing key. Commit `lock.tree` to git.
+
+### `boot.tree` (bootstrap release pin)
+
+Used at the Term toolchain root to pin the verified stage0 compiler OCI artifact:
+
+```tree
+boot
+  code <3.0.0>
+  site <oci://ghcr.io/cluesurf/term/code@sha256:...>
+```
+
+## Project and user layout on disk
+
+- **Committed**: `deck.tree`, `role.tree`, `lock.tree`, `hold.json`, `zone.tree`, `laws.tree`, `code/`, `test/`, `.base/@term/code/memory/`.
+- **Generated / ignored**: `host/` (`term build` output + `roll.json`), `build/` (web browser bundles), `link/` (installed dependencies), `.base/@term/code/cache/` and `boot/`.
+- **Global store (`~/.base/`)**: `@term/code/code/<ver>/` (hard-linked verified releases), `@term/code/call/term` (front symlink on `PATH`), `@term/code/base/` (shared cross-project parse/mill/OCI cache), `~/.base/deck.tree` and `lock.tree` (for `-g` installs).
+
+## Global flags
+
+Accepted by every `term` command:
+
+| Flag | Short / Alias | Values / Default | Purpose |
+| --- | --- | --- | --- |
+| `--help` | `-h` | boolean (`false`) | Print usage and flags |
+| `--version` | `-V` | boolean (`false`) | Print active Term version |
+| `--format` | `-F`, `--json` | `line \| json \| link` (`line`) | Structured response format (`--json` = `--format json`) |
+| `--quiet` | `-q` | boolean (`false`) | Print only failures and closing item |
+| `--verbose` | `-v` | boolean (`false`) | Print debug items |
+| `--trace` | | boolean (`false`) | Print internal compiler trace items |
+| `--log-format` | | `json` | Stream one JSON event object per line to stdout |
+| `--color` | | `auto \| always \| never` (`auto`) | Control ANSI color (honors `NO_COLOR`/`FORCE_COLOR`) |
+| `--timezone` | `--utc` *(hidden -> `utc`)* | `local` \| `utc` \| `pt` \| `est` \| IANA | Format displayed timestamps |
+| `--plain` | | boolean (`false`) | Plain single-sentence output for screen readers/logs |
+| `--strict` | | boolean (`false`) | Treat warnings as failures (exit 1) |
+| `--progress` / `--no-progress` | | boolean (`true`) | Toggle spinner animation |
+| `--answer` | `-y` / `--yes` *(hidden -> `yes`)* | `yes \| no` | Answer interactive prompts automatically |
+| `--child-output` | `--raw` *(hidden -> `raw`)* | `captured \| raw` (`captured`) | Frame child process stdout/stderr or pass raw |
+| `--service` | | text | Filter combined multi-service output to one service |
+| `--limit` | `-a` / `--all` *(unlimited)* | number or `all` | Cap shown diagnostics/list entries (`--all` shows all) |
+
+## Term 3.0.0 canonical commands
+
+### Project lifecycle
+
+| Command | Hidden Aliases | Key Flags & Purpose |
+| --- | --- | --- |
+| `term create [name]` | `init`, `new` | Scaffold project (`deck.tree`, `code/boot.tree`, `test/boot.tree`, `.gitignore`) without overwriting existing files |
+| `term run [mode] [entry]` | | Compile and run (`moon`/`dev` default, `star`/`prod`, `--port`/`-p`, `--environment`, `--remote`, `--output`/`-o`) |
+| `term develop` | `dev` | Long-lived HTTP compiler worker or hot-reloading native app dev loop (`--target`, `--page`, `--entry`, `--port`) |
+| `term stop` | | Stop running `term run` / `term develop` processes (`--port`/`-p` comma list, else all) |
+| `term shell` | `repl` | Start interactive evaluation shell |
+| `term build [file]` | | Compile project (default separate compilation to `host/`). `--merged`, `--watch`/`-w`, `--explain`, `--trees`, `--emit <node\|rust\|swift\|kotlin\|wgsl\|hvm\|llvm\|wasm>`, `--output`/`-o`, `--units`, `--environment`, `--compile`, `--run`, `--main`, `--target <macos\|ios\|android\|linux\|windows\|compose\|compose-android\|uikit>`, `--page`, `--entry`, `--url`, `--sign`, `--team`, `--link` |
+| `term bundle [entry]` | | Bundle SSR app into deployable target (`--target cloudflare`) |
+| `term package` | `pack` | Package native app (`--target` required, `--entry`, `--page`, `--team`, `--link`, `--sign`, `--dmg`, `--output`) |
+| `term release <directory>` | | Build and sign OTA updates for native cask apps (`--channel`, `--target`, `--page`, `--sign`) |
+| `term clean [target]` | | Remove generated artifacts: `deck` (default: `host/`, `make/`, `hold/`, cache), `boot` (`build/`, `work/`, boot runners), `tail` (logs), `base` (`~/.base/@term/code/base/`) |
+
+### Code quality and verification
+
+| Command | Hidden Aliases | Key Flags & Purpose |
+| --- | --- | --- |
+| `term check <file>` | | Type-check one file with project imports and roles. `--fix` applies `sure: true` fixes (up to 4 rounds), `--format json` outputs diagnostics + edits |
+| `term check view [path]` | | Validate sandboxed `view` documents (`--find` outputs extracted query manifest) |
+| `term format [paths...]` | `fmt` | Format `.tree` files in place (`--check` read-only exit 1 if unformatted, `--list` stdout) |
+| `term lint [paths...]` | | Style, unused bindings, and manifest lints (`--fix` applies safe edits) |
+| `term test [filter]` | | Run tests and proof laws (`--case <phrase>`, `--update` snapshots, `--environment <node\|rust\|swift\|kotlin>`, `--watch`/`-w`, `--merged`, `--timeout <s>`, `--jobs`/`-j <n>`) |
+| `term prove [paths...]` | | Proof gate (`--write` updates `hold.json`, `--lean`, `--cross`, `--report` via `laws.tree`, `--no-cache`, `--force`/`-f`, `--json`) |
+| `term fuzz [glob]` | | Differential compiler fuzzing and oracles (`--runs`, `--seeds`, `--timeout`, `--budget <ms>`, `--json`) |
+| `term synthesize [spec...]` | `synth` | Spec-driven verified synthesis until `term prove` passes (`--specification-file`/`--spec-file`, `--port`, `--law`, `--max-cost`, `--max-rounds`, `--max-turns`, `--minutes`, `--max-tokens`, `--no-lean`, `--no-example`) |
+| `term benchmark [filter]` | `bench` | Time `time-` tasks (`--file`, `--save`, `--compare`, `--fail-on-regression`, `--markdown`, `--history`, `--json`) |
+| `term benchmark compare` | `bench compare` | Cross-backend benchmarks vs hand-written baselines |
+| `term profile <file>` | | Profile CPU (`--cpu`, default) or memory (`--memory`, `--top`, `--json`) |
+
+### Package management
+
+| Command | Hidden Aliases | Key Flags & Purpose |
+| --- | --- | --- |
+| `term install` | `i` | Install deps into `link/` and `lock.tree` (`--clean`, `--offline`, `-g` global) |
+| `term add <pkg> [ver]` | | Add `link` to `deck.tree` and install (`-g` installs CLI command globally to `~/.base/@term/code/call/`) |
+| `term remove <pkg>` | `rm` | Remove dependency (`--dry-run`, `-g`) |
+| `term link [path]` | | Symlink local deck for development |
+| `term unlink [path]` | | Remove local symlink |
+| `term audit` | | Advisory + integrity audit (`--code` static scan, `--sarif <path>`, `--format <human\|json\|sarif>`, `--fix`) |
+| `term publish` | | Build deterministic gzip ustar archive, sign Ed25519 OCI v2 manifest, push (`--dry-run`, `--registry`) |
+| `term login` / `term logout` | | Authenticate with `term.surf` (`--again`) or clear saved token |
+| `term version [level]` | | Bump `mark` in `deck.tree` (`major`, `minor`, `patch`, `rc`, `beta`, `1`/`2`/`3`) |
+
+### Inspection and transformation
+
+| Command | Hidden Aliases | Key Flags & Purpose |
+| --- | --- | --- |
+| `term list [kind]` | `ls` | Inspect project entities (`deck`, `exception`, `task`, `dock`, `tell`, `kind`). `--private`, `--host <pkg>`, `--path` (raise call paths), `--diff <file\|git-ref>` |
+| `term show` | | Print active toolchain version and platform |
+| `term show package [deck]` | | Print `deck.tree` summary |
+| `term show version` | | Print current package version |
+| `term show tools` | | Check availability/versions of `cargo`, `rustc`, `swiftc`, `kotlinc`, `java` |
+| `term show diagnostic [id]` | | Explain diagnostic by name (`type-mismatch`), code (`0007`), JSON id (`7`), or lint (`L019`), omit for catalog |
+| `term show symbol <name>` | | Print symbol definition, docs, signature forms, uses, and callees (`--budget <tokens>`, default `4000`) |
+| `term inspect [target]` | | List module public exports (`--kind form\|task`, `--all`, `--json`, `--csv`) |
+| `term convert [file]` | | Convert data between `.tree`, compact `--pack` (`.line`), `--json` (`--keep` preserves kebab-case), `--tree` (from JSON), and binary `--code` (`--canonical` uncompressed), `--lines`, `--trees`, `--check` |
+
+### Toolchain management and supporting utilities
+
+| Command | Hidden Aliases | Purpose |
+| --- | --- | --- |
+| `term update` | | Shortcut for `term self update` |
+| `term self list` | `self ls` | Show installed versions, `front`, `default`, and `runs here` |
+| `term self search [range]` | | Query available releases (`--all` for every platform) |
+| `term self install <range>` | | Download, verify Ed25519 + SHA-256, hard-link install without switching front |
+| `term self default <range>` | | Set fallback version outside pinned projects |
+| `term self pin [range]` | | Write `need @term/code` in `deck.tree` + digest in `lock.tree` |
+| `term self unpin` | | Remove project toolchain pin |
+| `term self show` | | Print active version and priority rule matched |
+| `term self remove <ver>` | `self rm` | Remove an unused installed version |
+| `term self prune` | | Dry-run unused versions older than `--days` (default 90), `--apply` deletes |
+| `term self verify` / `update` / `rollback` | | Verify signed manifest, upgrade front, or roll back front locally |
+| `term self skill` | | Write coding-agent skill file to `.claude/skills/term/SKILL.md` |
+| `term memory add <fact>` | | Save git-tracked project fact (`--name`, `--kind <decision\|convention\|constraint\|reference\|note>`) |
+| `term memory list\|search\|show\|remove` | | Query (`--kind`), search, read, or remove `.base/@term/code/memory/` facts |
+| `term environment [args...]` | `env` | Manage `zone.tree` secrets and inject into child env only |
+| `term registry trust\|untrust\|ping` | | Manage scope Ed25519 keys and ping index |
+| `term completions [shell]` | | Emit `bash`, `zsh`, or `fish` completion script |
+| `term doctor` | | Verify active install, version rules, native compilers, and project manifests |
+
+Version selection priority (highest first): `term +<ver> <cmd>`, `TERM_VERSION`, nearest `deck.tree` (`need`) + `lock.tree`, `term self default`, active front (`call/term`). Set `TERM_NEED=local` in CI to forbid on-demand downloads.
+
+## `term self skill` behavior
+
+`term self skill` locates the nearest enclosing `deck.tree` and writes `.claude/skills/term/SKILL.md` matching the running front toolchain version:
+
+- Embeds a generated HTML comment marker right after the frontmatter.
+- Re-running updates the file whenever the version output changes (`state`: `written`, `updated`, or `current`).
+- If an existing `SKILL.md` lacks the generated marker, Term leaves manual edits untouched (`state: "kept"`) and exits `1`.
+- `--format json` emits `{"file":".claude/skills/term/SKILL.md","state":"written|updated|current|kept"}`.
+
+## Exit codes and key environment variables
+
+| Exit code | Closing glyph | Meaning |
+| --- | --- | --- |
+| `0` | `✓`, `▲`, `●` | Succeeded (warnings allowed unless `--strict` is passed) |
+| `1` | `✗` | Code, test, proof, lint, audit, or unowned-skill failure |
+| `2` | `✗` | Command-line usage error or invalid `--case` / explicit test filter |
+| `3` | `✗` | Missing required toolchain or environment resource |
+| `70` | `✗` | Internal compiler defect (writes crash log) |
+| `130` | `○` | Interrupted by Ctrl-C |
+
+Key environment variables: `TERM_VERSION`, `TERM_NEED=local`, `TERM_LEAN` (path to `lean`), `TERM_UNKNOWN_SEAM=1`, `TERM_INFER_STRICT=1`, `TERM_INFER_AMBIGUOUS=0`, `TERM_WIDTH_RANGES=1`, `TERM_PROOF_BUDGET`, `TERM_KERNEL_TRACE=1`, `TERM_ROOT`, `TERM_ZONE`.
