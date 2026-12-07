@@ -1,35 +1,37 @@
 # note
 
-A full-stack typed todo app written in Term across web REST JSON + SSR HTML, native Rust HTTP server, iOS UIKit, and Android Jetpack Compose.
+A full-stack typed todo app written in pure Term using declarative views, Look styles, trie routing, persistent storage, and build-time safety proofs.
 
 ## Features
 
-- Persistent JSON file store (`NOTE_DATA`, defaults to `./data.json`) with pretty formatting and safe directory creation.
-- Full REST JSON API (`/health`, `/api/todos`, `/api/todos/:id`, `/api/todos/:id/toggle`, `/api/todos/:id/archive`, `/api/todos/completed`, `/api/stats`) with strict input validation, CORS headers, and `400`/`404`/`405` error payloads.
-- Server-rendered responsive HTML interface at `/` with inline quick-add, status tabs, search bar, project/priority/tag/sort filters, XSS HTML escaping, and progressive form fallback.
-- Build-time checked bounds and domain laws verified by `term hold`.
-- Shared reactive domain model and native UI (`code/screen.tree` + `app.tree`) compiling to iOS UIKit, Android Compose, and Compose Desktop without a WebView.
+- Persistent JSON file store (`NOTE_DATA`, defaults to `./data.json`) with automatic parent folder creation and formatted output.
+- Declarative REST API over `@term/application/http/http` (`route-server`, `make route`, `find-node`) serving `/health`, `/api/todos`, `/api/todos/:id`, `/api/todos/:id/toggle`, `/api/todos/:id/archive`, `/api/todos/completed`, `/api/stats`, progressive `/todos` forms, CORS headers, and `400`/`404`/`405` JSON errors.
+- Declarative SSR and reactive UI (`view` components + `site/style/look.tree` Look CSS) with light and dark `tone` tokens, automatic HTML escaping, inline progressive forms, status tabs, search/project/priority/tag filtering, and zero raw HTML or CSS strings.
+- Compile-time `tree` and `fuse` templates eliminating repetitive status predicates and route registrations.
+- Build-time checked bounds (`next-up-title`) and algebraic `rule` invariants proven by `term hold`.
+- Shared domain model and reactive `view` (`code/screen.tree` and `code/app.tree`) targeting Web, Rust, iOS UIKit, Android Jetpack Compose, and Compose Desktop from one codebase.
 
 ## Compared with TodoMVC and standard todo apps
 
-Standard todo apps like TodoMVC or Todoist split the domain types, serialization, server validation, and mobile clients across separate languages and runtimes. `note` defines the `todo`, `priority`, `status`, `todo-filter`, and `todo-stats` forms once in `code/model.tree` along with build-time checked bounds (`next-up-title`) and algebraic `rule` invariants, then compiles the same source across Node SSR/API, native Rust HTTP server, iOS UIKit, and Android Compose.
+Standard todo apps like TodoMVC or Todoist split the domain types, CSS styles, server routing, and mobile UIs across separate languages and runtimes. `note` defines the `todo`, `priority`, `status`, `todo-filter`, and `todo-stats` forms once in `code/model.tree` alongside verified bounds and `rule` laws, declares styling once in `site/style/look.tree`, declares UI components once with `@term/application` views, and builds for Node SSR/REST, native Rust, iOS UIKit, and Android Compose from the same tree sources.
 
 ## What to read in the code
 
-- `code/model.tree`: Domain forms, sorting/filtering, bounds checks, and `rule` laws proven at build time.
+- `code/model.tree`: Domain forms, `tree`/`fuse` status predicates, sorting/filtering, bounds checks, and `rule` laws proven at build time.
 - `code/store.tree`: Persistent JSON storage, UTC timestamps, and CRUD tasks.
-- `code/view.tree`: XSS-safe HTML escaping and SSR UI template with progressive enhancement.
-- `code/api.tree`: HTTP router, URL/query decoder, JSON request validation, and REST responses.
-- `code/boot.tree`: Environment config (`PORT`, `NOTE_HOST`, `NOTE_DATA`) and HTTP server entrypoint.
-- `code/screen.tree` and `app.tree`: Shared reactive native screen for UIKit and Compose.
-- `test/todo.tree`: Unit tests, SSR XSS checks, disk persistence tests, and live HTTP REST integration suite.
+- `code/view.tree`: Declarative `@term/application` `view` components, reactive signals, and automatic XSS-safe SSR rendering.
+- `site/style/look.tree`: Declarative Look stylesheet with light/dark `tone` tokens, `base style`, `face` classes, `case` states, and responsive breakpoints.
+- `code/api.tree`: Declarative trie router (`route-server`), query/form parsing, JSON validation, and REST handlers.
+- `code/boot.tree`: `@term/application` server dispatcher (`route` + `host`) wiring the REST trie and declarative SSR views with `/base/style/look.css`.
+- `code/screen.tree` and `code/app.tree`: Shared reactive native screen for iOS UIKit and Android Compose.
+- `test/todo.tree`: Unit tests, declarative SSR XSS checks, Look CSS link checks, disk persistence tests, and live HTTP REST integration suite.
 
 ## Develop
 
-Run the web server on Node (defaults to `127.0.0.1:3456`):
+Boot the declarative SSR + Look CSS + REST web server (dev mode with live rebuild):
 
 ```
-term make --emit node --run code/boot.tree
+term boot dev --port 3456
 ```
 
 Run checks, proofs, tests, and multi-target builds:
@@ -40,10 +42,9 @@ term form --check
 term lint
 term hold
 term test
-term make --emit rust --build code/boot.tree
-term make --target uikit --entry app.tree
-term make --target compose --entry app.tree
-term make --target compose-android --entry app.tree
+term make --target uikit --entry code/app.tree
+term make --target compose --entry code/app.tree
+term make --target compose-android --entry code/app.tree
 ```
 
 ## REST API
