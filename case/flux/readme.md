@@ -32,7 +32,7 @@ Standard Game of Life scripts rely on ad-hoc index arithmetic (`y * width + x`) 
 ```
 term run
 term run -- --preset pulsar --steps 12
-term run -- --preset gosper --rule B3/S23 --steps 40 --html /tmp/flux.html
+term run -- --preset gosper --rule B3/S23 --steps 40 --html flux.html
 term run -- --preset r-pentomino --steps 60 --animate --delay 80
 term test
 term prove
