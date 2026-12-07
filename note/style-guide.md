@@ -1,0 +1,133 @@
+# Term Style Guide
+
+This guide defines the conventions for writing clean, readable Term code for both human engineers and AI coding agents. Follow these rules alongside [syntax.md](./syntax.md) and [applications.md](./applications.md).
+
+## Declarative DSLs first
+
+Term provides built-in declarative dialects for CLIs, HTTP routes, HTML and native UI, CSS, templates, and parsers. Always use the declarative form instead of writing imperative dispatch loops or string concatenation.
+
+| Need | Write in Term | Avoid |
+| --- | --- | --- |
+| CLI commands and `--help` | `hook`, `slot`, `take` with `#` doc comments | Manual `argv` loops or custom `print-usage` tasks |
+| HTTP and REST endpoints | `hook /path` with `task get`, `post`, `patch`, `delete` | Chains of `if path == ...` checks |
+| HTML and native UI | `view` blocks with reactive signals | Raw HTML string concatenation |
+| Component styling | `style` DSL (`code/style/look.tree`) with `tone` and `face` | Inline `<style>` strings or raw CSS templates |
+| Repeated declarations | Compile-time `tree` and `fuse` templates | Copy-pasted functions or route boilerplate |
+| Structured text or binary formats | `mine` and `mint` grammars | Ad-hoc regex splitting over nested formats |
+
+## Project layout
+
+Keep every package layout uniform so tools and readers find files in one place:
+
+- `deck.tree` is the only top-level `.tree` file in a project.
+- `base/role.tree` holds the default role configuration with `mark concise` (loaded automatically without a `role` entry in `deck.tree`).
+- `code/` holds application modules, with `code/boot.tree` as the entry point.
+- `code/style/` holds Look stylesheets such as `code/style/look.tree` (excluded from `role code` via `miss @/code/style/**/*.tree`).
+- `test/` holds `test <...>` suites mirroring the modules under `code/`.
+
+```tree
+my-app/
+  deck.tree
+  base/
+    role.tree
+  code/
+    boot.tree
+    model.tree
+    style/
+      look.tree
+  test/
+    model.tree
+```
+
+## Breathing room and blank lines
+
+Code is read far more often than it is written. Group statements into short logical paragraphs separated by blank lines:
+
+- Separate setup, action, and assertions inside tests.
+- Separate guard clauses and input validation from the main computation.
+- Separate distinct phases inside a task (loading state, mutating, persisting, returning).
+- Never write 30 or more unbroken dense lines without whitespace grouping.
+
+`term format` reinforces this rhythm automatically. Inside a `task`, `term format` inserts blank lines between signature sections (`take`, `like`, `mark`) and before compound statements (`fork`, `walk`, `sift`, multi-line calls), and keeps a blank line between every top-level declaration and `test` block. Keeping tasks and tests short ensures the formatted file stays airy and scannable.
+
+## Focused tasks and focused tests
+
+Keep every `task` and `test <...>` block short and single-purpose.
+
+- Give each task one clear responsibility. Extract field validation, payload construction, or formatting into small named helpers instead of nesting five layers deep.
+- Give each `test <...>` block one clear behavior. Split multi-scenario integration suites into focused tests (for example: health and validation, create and filter with SSR escaping, update and delete lifecycle, HTML form actions, and CORS or error status codes) backed by small shared fixture helpers.
+- Avoid 80-line monolithic tests that mix unrelated scenarios under one heading. When a single assertion fails, the test name should point directly to the broken behavior.
+
+## Clear human names
+
+Use full, readable kebab-case words for every binding, parameter, form, and task.
+
+| Prefer | Avoid |
+| --- | --- |
+| `health-response`, `created-todo`, `filtered-items` | `r-health`, `r-c1`, `j-filt` |
+| `store-path`, `priority-label`, `status-order` | `db-p`, `ptext`, `sr` |
+| `left-due`, `right-due`, `title-order` | `ld`, `rd`, `tr` |
+| `delete-response`, `options-response`, `query-params` | `r-del2`, `r-opt`, `q-map` |
+| `line`, `payload`, `project-name` | `ln`, `p1-mid`, `prj` |
+
+Reserve short names only for obvious loop indices (`at`, `index`) or math coordinates (`x`, `y`). Avoid prefixing every variable with type letters like `r-` or `j-` when a plain noun (`health-response`, `health-body`) reads like English.
+
+## Readable READMEs
+
+Write project READMEs for someone opening the repository for the first time:
+
+- Start with a one-sentence description of what the project does.
+- Write plain-English feature bullets without walls of inline code or parenthetical symbol dumps.
+- Include a short project layout section listing the key files and what each one owns.
+- Provide copyable, verified commands (`term develop`, `term check`, `term format --check`, `term lint`, `term prove`, `term test`).
+
+## Dense vs clean
+
+Avoid stacking cryptic names and unrelated checks into one dense block:
+
+```tree
+# Dense: cryptic names, no grouping, multiple scenarios crammed together
+test <api works>
+  host db, sample-store-file()
+  host st, load-store(db)
+  host srv, start-test-server(bridge-handler(st, build-web-server(st)))
+  host base, <http://127.0.0.1:{srv/port}>
+  host r1, http-send(<GET>, <{base}/health>, <>)
+  want hold, is-equal(r1/status, 200)
+  host j1, json-read-doc(r1/body)
+  want hold, json-bool(j1, <ok>)
+  host r2, http-send(<POST>, <{base}/api/todos>, <not-json>)
+  want hold, is-equal(r2/status, 400)
+  host r3, http-send(<POST>, <{base}/api/todos>, <{"title":"Ship"}>)
+  want hold, is-equal(r3/status, 201)
+  host r4, http-send(<DELETE>, <{base}/health>, <>)
+  want hold, is-equal(r4/status, 405)
+  stop-test-server(srv)
+```
+
+Split scenarios into focused tests backed by a small fixture helper, use plain human names, and separate setup, action, and assertions with blank lines:
+
+```tree
+# Clean: shared fixture, focused tests, readable names, logical spacing
+test <health check returns ok and rejects malformed create payloads>
+  host live, open-live-server()
+
+  host health-response, http-send(<GET>, <{live/base-url}/health>, <>)
+  host health-body, json-read-doc(health-response/body)
+
+  want hold, is-equal(health-response/status, 200)
+  want hold, json-bool(health-body, <ok>)
+
+  host bad-json-response, http-send(<POST>, <{live/base-url}/api/todos>, <not-json>)
+  want hold, is-equal(bad-json-response/status, 400)
+
+  want hold, is-equal(close-live-server(live), <>)
+
+test <unsupported HTTP methods return 405>
+  host live, open-live-server()
+
+  host method-response, http-send(<DELETE>, <{live/base-url}/health>, <>)
+  want hold, is-equal(method-response/status, 405)
+
+  want hold, is-equal(close-live-server(live), <>)
+```
