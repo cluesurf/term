@@ -87,8 +87,7 @@ Complete runnable reference apps in this repository ([case/](../case/readme.md))
 
 ## Minimal project skeleton
 
-Enable `mark concise` in `role.tree` so source files under `code/` and
-`test/` can use concise syntax and named-label shorthands.
+`deck.tree` is the ONLY top-level `.tree` file in a project. Role config goes in `base/role.tree` (Term's default location, read automatically without a `role` line in `deck.tree`), all code and UI files go in `code/`, and tests go in `test/`.
 
 `deck.tree`
 
@@ -98,7 +97,7 @@ deck hello
   boot ./code/boot
 ```
 
-`role.tree`
+`base/role.tree`
 
 ```tree
 role code
