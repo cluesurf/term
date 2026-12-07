@@ -23,14 +23,16 @@
 
 ## Introduction
 
-**Term** (Typed Expressions for Reliable Models) is a programming language built around two ideas: write application logic once in indented `.tree` files, and prove safety rules before the code runs. One source compiles to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps, with no virtual machine or custom rendering engine underneath.
+**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one uniform indentation-based `.tree` syntax for code, data, schemas, and custom dialects. One source compiles to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps, with no virtual machine or custom rendering engine underneath.
 
-The built-in proof checker (`term hold`) checks every list read, division by zero, loop termination, and user-written `rule` ahead of time, and `term hold --lean` exports checked claims to Lean 4 (an independent proof assistant) to verify them a second time. The compiler, command-line tool, package manager, language server, and test suites are written in Term itself and compile through its Rust backend into a standalone native binary that starts in milliseconds.
+Formal modeling lives directly in the base language. Algebraic `form` types, refinements, linear `sole` ownership, explicit declared errors, and user-written `rule` invariants sit alongside application logic in the same files. The built-in proof checker (`term hold`) checks list bounds, division by zero, loop termination, and declared rules before code runs, and `term hold --lean` exports checked claims to Lean 4 for independent verification.
 
-- **[term.surf](https://term.surf)**: official website and overview
-- **[term.surf/guides](https://term.surf/guides)**: complete guides, runnable examples, language reference, and compiler architecture
-- **[term.surf/explore!](https://term.surf/explore!)**: live browser playground compiling `.tree` to TypeScript, Rust, Swift, and Kotlin as you type
-- **[term.surf/packages](https://term.surf/packages)**: signed package index with versions, checksums, and signing keys
+Because `.tree` is a uniform tree notation, you can define custom domain-specific languages through `mill` rules, embed your own syntax natively without external preprocessors, and write declarative text or binary parsers with `@term/grammar`. Declarative reactive `view` components and fine-grained reactive state compile straight to each platform's own controls across DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, paired with typed OS and device bindings. Testing (`test`), formatting (`term form`), linting, benchmarking (`term mark`), package management (`deck`), and the language server are all built in. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts in milliseconds.
+
+- **[term.surf](https://term.surf)** for the overview and documentation
+- **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
+- **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.tree` to all four targets as you type
+- **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
 
 ## One source for four platforms
 
@@ -230,7 +232,7 @@ Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf
 | Debian or Ubuntu | signed `apt` repo at `https://term.surf/apt/term.list` |
 | Fedora or RHEL | signed `dnf` repo at `https://term.surf/rpm/term.repo` |
 
-The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing `term` on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. The current release installer and CLI require Node.js 22.3 or newer on `PATH`, and `pnpm run make:native` (after `pnpm run make:line`) builds the standalone native Rust binary (`host/native/term`) from source.
+The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing the standalone native `term` binary on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. Term installs and runs with zero Node.js required (Node.js 22.3+ is only needed if you choose to run emitted TypeScript/Node output).
 
 Manage multiple versions side by side per project:
 
@@ -379,7 +381,7 @@ pnpm term:fixpoint        # stage0 builds stage1, stage1 builds stage2, compare 
 pnpm term:floor           # verify non-.tree files stay within the self-hosting floor baseline (0 unported under test/)
 ```
 
-After running `pnpm run make:line` and `pnpm run make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm run make:line`) verifies reproducible native builds across independent directories.
+After running `pnpm make:line` and `pnpm make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm make:line`) verifies reproducible native builds across independent directories.
 
 ## Workspace layout
 
@@ -416,8 +418,8 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 Build and install the VS Code extension from a bootstrapped checkout (first installing dependencies and building `host/line.js` and the workspace packages at the repository root):
 
 ```sh
-pnpm run install:all
-pnpm run make:line
+pnpm install:all
+pnpm make:line
 pnpm --dir deck/language-server build
 pnpm --dir deck/language-server make
 pnpm --dir deck/language-server bind
@@ -439,18 +441,18 @@ See [Editor support](https://term.surf/guides/basics/editor).
 
 ## Building from a clone
 
-Working on Term itself requires Node.js 22.18 or newer, pnpm, and whichever native toolchains you plan to test (Rust, Swift/Xcode, JDK/Kotlin/Maven, Android SDK).
+Working on Term itself requires [Node.js](https://nodejs.org/en/download) 22.18 or newer, [pnpm](https://pnpm.io/installation), and [Rust](https://rustup.rs/) (`rustup` and `cargo`) for the native CLI, plus whichever target toolchains you plan to test: [Swift](https://www.swift.org/install/) and [Xcode](https://developer.apple.com/xcode/) (macOS/iOS), [JDK](https://adoptium.net/), [Kotlin](https://kotlinlang.org/docs/command-line.html), and [Maven](https://maven.apache.org/install.html), the [Android SDK](https://developer.android.com/studio), and optionally [Lean 4](https://lean-lang.org/install/) for `--lean` suites.
 
-Building the compiler from source (`pnpm run make:line`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm run stage0:pin` installs it directly).
+Building the compiler from source (`pnpm make:line`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm stage0:pin` installs it directly).
 
 Development commands from the repository root:
 
 | task | command |
 | --- | --- |
-| install workspace dependencies | `pnpm run install:all` |
-| rebuild CLI bundles (`host/line.js`) | `pnpm run make:line` |
+| install workspace dependencies | `pnpm install:all` |
+| rebuild CLI bundles (`host/line.js`) | `pnpm make:line` |
 | check native toolchains (after `make:line`) | `sh task/dev/bootstrap/start.sh check` |
-| build native Rust binary (`host/native/term`, after `make:line`) | `pnpm run make:native` |
+| build native Rust binary (`host/native/term`, after `make:line`) | `pnpm make:native` |
 | run the test suite | `pnpm term:test` (`--only <substr>` for a subset) |
 | check the self-hosting floor | `pnpm term:floor` |
 | verify TS and Rust fixpoint | `pnpm term:fixpoint` |
