@@ -90,10 +90,15 @@ dock load
   load <@term/cli/code/work/build/tree-finding>, name finding-module
   load <@term/cli/code/work/preprocess/test-rewriting>, name test-module
 
-# a file's top-level definitions, kept beside the text they were scanned from
+# a file's top-level definitions, keyed by disk `(mtime, size)` so closed files never retain raw source text in RAM
 form kept-defs
-  link text, like text
+  link mtime, like number
+  link size, like number
   link defs, like list, like module-export
+
+form file-stamp
+  link mtime, like number
+  link size, like number
 
 # what a workspace keeps between questions
 form workspace
@@ -215,6 +220,18 @@ bind item-at
   like dynamic
   case node
     text <$items[$at]>
+
+bind stat-mtime
+  take info, like dynamic
+  like number
+  case node
+    text <Math.trunc($info.mtimeMs)>
+
+bind stat-size
+  take info, like dynamic
+  like number
+  case node
+    text <$info.size>
 
 # ---- the text ----
 
@@ -504,6 +521,14 @@ task forget-file
         space/lists/remove(root)
   space/defs/remove(file)
 
+# invalidate only a modified file's cached declaration metadata (no directory list rescan needed)
+task forget-defs
+  take space, like workspace
+  take file, like text
+  like void
+
+  space/defs/remove(file)
+
 # the build's own list, which never enters scratch, caches or installed dependencies (findTreeFiles)
 task files-of
   take space, like workspace
@@ -520,22 +545,69 @@ task files-of
       back make list
   back kept
 
-task defs-of
+task file-stamp-of
+  take file, like text
+  like maybe, like file-stamp
+  mark private
+
+  save mtime, 0
+  save size, 0
+  save ok, false
+  fork
+    mark unsafe
+    save info, node-fs/statSync(file)
+    save mtime, stat-mtime(info)
+    save size, stat-size(info)
+    save ok, true
+  halt take
+    take problem
+    save ok, false
+  fork test, ok
+    hold
+      back make(some, make(file-stamp, bind(mtime, mtime), bind(size, size)))
+  back make none
+
+# Lightweight symbol declarations for a file: reads open buffers directly, otherwise checks `(mtime, size)` via
+# `statSync` and only reads/scans when the file changed on disk, never retaining raw file text in RAM.
+task defs-of-file
   take space, like workspace
   take file, like text
-  take body, like text
   like list, like module-export
   mark private
 
-  fork test, space/defs/has(file)
+  save open, host-text-of(space/host, file)
+  fork test, is-defined(open)
     hold
-      save kept, space/defs/get(file)
-      fork test, is-equal(kept/text, body)
+      back scan-defs(open)
+  sift file-stamp-of(file)
+    case some
+      link stamp
+      fork test, space/defs/has(file)
         hold
-          back kept/defs
-  save found, scan-defs(body)
-  save space/defs/{file}, make(kept-defs, bind(text, body), bind(defs, found))
-  back found
+          save kept, space/defs/get(file)
+          fork test, and(is-equal(kept/mtime, stamp/mtime), is-equal(kept/size, stamp/size))
+            hold
+              back kept/defs
+      save body, <>
+      save ok, false
+      fork
+        mark unsafe
+        save body, node-fs/readFileSync(file, <utf8>)
+        save ok, true
+      halt take
+        take problem
+        save ok, false
+      fork test, ok
+        miss
+          back make list
+      save found, scan-defs(body)
+      fork test, is-above(space/defs/size, 8192)
+        hold
+          space/defs/clear()
+      save space/defs/{file}, make(kept-defs, bind(mtime, stamp/mtime), bind(size, stamp/size), bind(defs, found))
+      back found
+    case none
+      back make list
 
 # the open document's text, else the file's on disk
 task read-text
@@ -612,35 +684,34 @@ task index-file
     save outcome, no-index()
   back outcome
 
-# every top-level definition of every file in the packages, matched against a query
+# every top-level definition of every file in the packages, matched against a query (bounded at 100 results, using
+# `(mtime, size)` metadata so unchanged closed files are never re-read from disk)
 task find-symbols
   take space, like workspace
   take roots, like list, like text
   take query, like text
-  take limit, like number, fall 500
+  take limit, like number, fall 100
   like list, like workspace-symbol
 
+  save cap, limit
+  fork test, is-above(cap, 100)
+    hold
+      save cap, 100
   save out, make list
   save wanted, to-lower-case(query)
   walk roots
     take root
     walk files-of(space, root)
       take file
-      save read-answer, read-text(space, file)
-      sift read-answer
-        case some
-          link body
-          walk defs-of(space, file, body)
-            take def
-            fork test, and(is-unequal(wanted, <>), is-equal(fuzzy(to-lower-case(def/name), wanted), false))
-              hold
-                turn next
-            push(out, make(workspace-symbol, bind(name, def/name), bind(kind, def/kind), bind(file, file), bind(line, def/line), bind(column, def/column)))
-            fork test, is-minimum(out/length, limit)
-              hold
-                back out
-        case none
-          save skipped, true
+      walk defs-of-file(space, file)
+        take def
+        fork test, and(is-unequal(wanted, <>), is-equal(fuzzy(to-lower-case(def/name), wanted), false))
+          hold
+            turn next
+        push(out, make(workspace-symbol, bind(name, def/name), bind(kind, def/kind), bind(file, file), bind(line, def/line), bind(column, def/column)))
+        fork test, is-minimum(out/length, cap)
+          hold
+            back out
   back out
 
 # The files that import `name` from `definer`, and where. `finds` are the `find <name>` tokens (a rename edits
@@ -655,8 +726,9 @@ task importers-of
 
   save target, canonical(definer)
   save out, make list
-  save parsed, fresh-parse-memo(2048)
+  save parsed, fresh-parse-memo(256)
   save seen, make hash
+  save scanned-count, 0
   save heads, make list
   push(heads, <find>)
   walk roots
@@ -664,6 +736,10 @@ task importers-of
     save resolve, host-resolver-of(space/host, root)
     walk files-of(space, root)
       take file
+      fork test, is-minimum(scanned-count, workspace-file-cap())
+        hold
+          back out
+      save scanned-count, add(scanned-count, 1)
       save real, canonical(file)
       fork test, or(is-equal(real, target), seen/has(real))
         hold

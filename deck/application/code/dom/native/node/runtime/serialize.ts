@@ -80,13 +80,14 @@ export function serializeNode(
 // with for SSR.
 export function documentShell(
   body: string,
-  title = 'ClueSurf',
+  title = '',
 ): string {
+  const titleTag = title !== '' ? `<title>${escapeText(title)}</title>` : ''
   return (
     '<!doctype html><html lang="en"><head>' +
     '<meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-    `<title>${escapeText(title)}</title>` +
+    titleTag +
     '<link rel="stylesheet" href="/base/look.css">' +
     '</head><body>' +
     body +
