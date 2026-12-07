@@ -30,7 +30,23 @@ Backend lowering of `dock load` specifiers across the four stable targets:
 
 To resolve a `<global:name>` runtime shim, the compiler walks up to four directories from the docking file for `runtime/<env>/<name>.<ext>` then `runtime/<name>.<ext>`, then walks `<package>/code/native/<rung>/runtime/<name>.<ext>` along `{platform}` fallback chains, then standard library shims. File extensions follow the backend (`ts`, `rs`, `swift`, `kt`). Shims compose fragments via `// runtime-include: <path>` and are tree-shaken transitively to a fixpoint so only actually referenced shims enter emitted code. Notice generated `.ts` shims receive statement separators before concatenation to prevent ASI hazards.
 
-A portable shim pattern mirrors `@term/base/path`, where `code/native/{platform}/path.tree` binds `load <global:path>, name path` against sibling `runtime/path.ts`, `runtime/path.rs`, `runtime/path.swift`, and `runtime/path.kt` files (`mod path` in Rust, `enum path` in Swift, `object path` in Kotlin).
+A portable shim pattern mirrors `@term/base/path`, where `code/native/{platform}/path.tree` binds `load <global:path>, name path` against sibling `runtime/path.ts`, `runtime/path.rs`, `runtime/path.swift`, and `runtime/path.kt` files (`mod path` in Rust, `enum path` in Swift, `object path` in Kotlin):
+
+```rust
+mod path {
+    use std::path::Path;
+    pub fn join(base: String, name: String) -> String {
+        Path::new(&base).join(&name).to_string_lossy().to_string()
+    }
+}
+```
+
+```ts
+import { join as joinPaths } from 'node:path'
+const path = {
+  join: (base: string, name: string): string => joinPaths(base, name),
+}
+```
 
 ### Async Host Calls (`mark async`, `wait`, `tick`)
 
@@ -159,7 +175,16 @@ Emit standalone library code (omitting host `main` drivers) via `term build --em
 | Swift | Single `.swift` module | `Term.swift` (runtime) plus `U_<mod>.swift` per unit sharing one Swift module namespace | Drop `.swift` unit files directly into an Xcode target or SwiftPM target directory |
 | Kotlin | Single `.kt` file (package/imports hoisted to top) | `Term.kt` (runtime) plus `U_<mod>.kt` per unit sharing one Kotlin package | Place `.kt` files under Gradle `src/main/kotlin/` alongside JVM dependencies |
 
-Identifier mangling when calling Term functions from host code:
+Run `term build --emit` commands when integrating emitted outputs into existing build pipelines:
+
+```sh
+term build --emit node code/lib.tree --output src/term/lib.ts
+term build --emit rust --units code/lib.tree --output crate/src/term
+term build --emit swift --units code/lib.tree --output Sources/TermLib
+term build --emit kotlin --units code/lib.tree --output app/src/main/kotlin/term
+```
+
+Host projects follow three mangling conventions when calling exported Term functions:
 - `kebab-case` becomes `camelCase` on TypeScript, Swift, and Kotlin (`toJSON` acronym preserved on JS member helpers), and `snake_case` on Rust (`self` local variable lowers to `slf` on Rust).
 - Clashes with host keywords gain a trailing `_` (for example `main_` on Rust and Kotlin, `kotlin_` on Kotlin, and `fetch_` on TypeScript because `fetch` collides with global `fetch`).
 - Same-named tasks or forms merged from separate modules receive module disambiguators (`__in<m>_<n>` suffixes), while runtime `TermException` `flow` frames strip `__in...` back to the author-written task name.
