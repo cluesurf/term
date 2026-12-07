@@ -1,42 +1,55 @@
 # seek
 
-Fast recursive text and file search written in pure Term.
+A fast, read-only recursive file and text search CLI written in pure Term, modeled after `grep` and `ripgrep`.
 
 ## Features
 
-- Regular expression search via `@term/base/regex` and literal search with `--fixed` (`-F`)
-- Declarative CLI schema using `hook`, `slot`, and `take` with `--help` and POSIX exit codes (`0` match, `1` no match, `2` error)
-- Case-insensitive (`-i`), inverted (`-v`), count-only (`-c`), file-list (`-l`), `--max`, and `--ext` filters
-- Surrounding context lines (`-C <n>` / `--context <n>`) with deduplicated windows and `--` block separators
-- Deterministic sorted directory traversal skipping `.git`, `node_modules`, `host`, `target`, and binary or non-UTF-8 files
-- Build-time proven `rule` laws and list-bounds checks verified by `term hold`, plus `tree`/`fuse` templates
-- Native Rust binary compilation with identical output across Node and Rust
+- Searches with regular expressions or literal strings
+- Supports case-insensitive search, inverted matches, per-file match counts, file-list output, match limits, extension filters, and surrounding context lines
+- Traverses directories deterministically while skipping version-control metadata, build folders, and binary files
+- Returns standard POSIX exit codes (0 for matches, 1 for no matches, 2 for errors)
+- Verifies slice bounds and matcher invariants at build time
+- Compiles to a standalone native Rust binary with output matching Node byte for byte
 
-## Compared with grep and ripgrep
+## Project layout
 
-Seek provides familiar `grep` and `ripgrep` flags and exit codes in pure Term with zero external dependencies, declarative `hook` CLI parsing, build-time verified bounds and invariants, and single-command native Rust binary compilation.
+- [`code/boot.tree`](./code/boot.tree) defines the CLI flags, exit codes, and output formatting.
+- [`code/matcher.tree`](./code/matcher.tree) implements regex and literal matching, context windows, and compile-time proofs.
+- [`code/walk.tree`](./code/walk.tree) handles recursive directory traversal, ignored folders, extension filtering, and binary detection.
+- [`test/seek.tree`](./test/seek.tree) tests matching modes, context lines, traversal, and exit codes.
 
-## What to read in the code
+## Sample commands
 
-- [`code/boot.tree`](./code/boot.tree) declares the `hook seek` CLI schema (`slot` positionals and `take` flags), exit codes (`0`/`1`/`2`), and output orchestration.
-- [`code/matcher.tree`](./code/matcher.tree) defines `search-options`, `match-line`, and `file-result`, regex and literal matching, context window clamping, and proven `rule` laws.
-- [`code/walk.tree`](./code/walk.tree) uses `tree`/`fuse` entry-kind templates, deterministic directory traversal, ignored directory filtering, extension filtering, and NUL/UTF-8 binary file detection.
-- [`test/seek.tree`](./test/seek.tree) tests literal, regex, case-insensitive, inverted, context, summary, filesystem traversal, and exit-code behavior.
+Inspect all available CLI flags:
 
-## Commands
-
+```sh
+term run -- seek --help
 ```
-term run code/boot.tree -- seek --help
+
+Search with regular expressions or literal text:
+
+```sh
+term run -- seek "task\s+\w+" code
+term run -- seek -F "(a+b)*[0-9]" code
+```
+
+Filter by case, extension, counts, matching file paths, context lines, or inverted matches:
+
+```sh
+term run -- seek -i -c "options" code
+term run -- seek -l "boot" .
+term run -- seek --ext tree "back " code
+term run -- seek -C 2 "search-file" code/matcher.tree
+term run -- seek --invert --max 5 "load " code/boot.tree
+```
+
+Check types, formatting, tests, proofs, and compile a native Rust binary:
+
+```sh
+term check code/matcher.tree
+term format --check
+term lint
 term test
-term hold
-term make code/boot.tree --emit rust --build
-```
-
-## Examples
-
-```
-term run code/boot.tree -- seek "task\s+\w+" code
-term run code/boot.tree -- seek -F -i "search-options" --ext tree .
-term run code/boot.tree -- seek -C 1 -c "context" code
-term run code/boot.tree -- seek -l --max 1 "boot" .
+term prove
+term build code/boot.tree --emit rust --compile
 ```

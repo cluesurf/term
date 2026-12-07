@@ -1,43 +1,74 @@
 # flux
 
-Interactive Cellular Automata and Conway's Game of Life in pure Term (`.tree`), with build-time proven grid bounds, population conservation laws, declarative CLI flags (`hook`/`take`), declarative `@term/application` reactive views and `look` styles, terminal rendering, and byte-identical simulation across Node, Rust, Swift, and Kotlin.
+Conway's Game of Life and configurable cellular automata written in pure Term, with build-time proven grid bounds, population conservation laws, terminal and web interfaces, and identical deterministic output across Node, Rust, Swift, and Kotlin.
 
 ## Features
 
-- Conway's Game of Life default (`B3/S23`) plus custom `B/S` rules including HighLife (`B36/S23`), Seeds (`B2/S`), and Day & Night (`B3678/S34678`)
-- Built-in classic presets via `tree`/`fuse` templates: `glider`, `blinker`, `toad`, `pulsar`, `r-pentomino`, and `gosper` (Gosper Glider Gun)
-- Switchable toroidal wrap-around grids and bounded dead-wall edges
-- Declarative `hook sim` CLI flags (`--preset`, `--rule`, `--steps`, `--width`, `--height`, `--bounded`, `--blocks`, `--animate`, `--delay`)
-- Live terminal animation (`--animate`) using Unicode half-blocks and `@term/base/clock` sleep
-- Declarative `@term/application` reactive UI (`code/view.tree`), `style` DSL (`code/style/look.tree`), and `hook /` web route (`code/web.tree`) with zero HTML or CSS string concatenation
-- Byte-identical deterministic simulation output across Node, Rust, Swift, and Kotlin
+- Runs Conway's Game of Life by default and parses custom birth/survival rules such as HighLife, Seeds, and Day & Night
+- Includes six classic presets: glider, blinker, toad, pulsar, r-pentomino, and the Gosper glider gun
+- Switches between toroidal wrap-around grids and bounded dead-wall edges
+- Renders ASCII grids, Unicode half-block frames, and live terminal animations
+- Serves an interactive reactive web UI using Term's declarative views and stylesheets
+- Proves grid indexing bounds and population conservation at build time with zero runtime bounds errors
+- Produces byte-identical simulation results across Node, Rust, Swift, and Kotlin
 
-## Compared with standard Game of Life implementations
+## Project layout
 
-Standard Game of Life scripts rely on ad-hoc index arithmetic (`y * width + x`), hand-rolled HTML/CSS template strings, imperative `argv` loops, and silent out-of-bounds or negative modulo bugs that only surface at runtime. `flux` models the simulation grid in typed `.tree` forms (`world`, `rule-set`, `world-stats`) whose bounds and invariants are checked at compile time by `term prove`, pairs them with Term's declarative UI (`view`), stylesheet (`look`), and CLI (`hook`) DSLs, and runs identically across four native backends:
+- [`code/grid.tree`](./code/grid.tree) defines the grid model, rule parser, neighbor step engine, presets, and compile-time proofs.
+- [`code/render.tree`](./code/render.tree) renders ASCII and Unicode half-block frames.
+- [`code/boot.tree`](./code/boot.tree) defines the CLI schema and simulation runner.
+- [`code/view.tree`](./code/view.tree) and [`code/style/look.tree`](./code/style/look.tree) define the interactive web UI and stylesheet.
+- [`code/web.tree`](./code/web.tree) serves the interactive web view.
+- [`test/flux.tree`](./test/flux.tree) tests oscillators, gliders, custom rules, presets, renderers, and reactive views.
 
-- `row-stride-index-in-bounds` and `toroidal-negative-wrap-in-bounds` prove `0 <= row-base + x < row-base + width` and positive wrap bounds `1 <= rem + limit < limit`
-- `wrap-coord` and `clamp-coord` prove `0 <= back < limit` for every positive dimension, eliminating negative modulo defects
-- `population-partition-conserved` and `step-advances-generation` prove `alive + dead == total` and monotonic generation advancement
-- Every `get(...)` cell lookup is statically verified in-bounds with zero runtime bounds failures
+## Sample commands
 
-## What to read in the code
+Inspect all available CLI flags:
 
-- [`code/grid.tree`](./code/grid.tree): 2D grid model (`world`, `rule-set`, `world-stats`), safe guarded indexing (`cell-index`, `cell-at`, `set-cell`, `toggle-cell`), `B/S` rule parser, Moore neighbor step engine, `tree`/`fuse` presets, and proven `rule` laws
-- [`code/view.tree`](./code/view.tree): declarative `@term/application` reactive UI (`flux-app`, `preset-button` template) driven by signals, reactive `bind` attributes, and event handlers, plus `render-view-html` over `@term/application/dom/page`
-- [`code/style/look.tree`](./code/style/look.tree): declarative `style` DSL (`tone`, `base`, `face`, `case`) compiling to static CSS and native style tables
-- [`code/render.tree`](./code/render.tree): crisp ASCII box renderer (`render-ascii`) and Unicode half-block frame renderer (`render-blocks`)
-- [`code/web.tree`](./code/web.tree): declarative `hook /` web entrypoint serving the interactive Flux view and stylesheet via `term run code/web.tree`
-- [`code/boot.tree`](./code/boot.tree): declarative `hook sim` CLI schema and 4-target simulation runner (`boot` / `bare-console` / `run-flux`)
-- [`test/flux.tree`](./test/flux.tree): Blinker/Toad period-2 and Pulsar period-3 oscillator proofs, Glider `(1, 1)` diagonal shift, toroidal vs bounded divergence, HighLife/Seeds rules, Gosper Gun emission, terminal renderers, and declarative view + signal tests
-
-## Develop
-
+```sh
+term run -- sim --help
 ```
-term run
+
+Run the default 20-generation glider simulation:
+
+```sh
+term run -- sim
+```
+
+Try classic presets and Unicode half-block rendering:
+
+```sh
 term run -- sim --preset pulsar --steps 12 --blocks
+term run -- sim --preset gosper --steps 30 --blocks
+term run -- sim --preset toad --steps 6
+```
+
+Run custom rules, custom dimensions, and bounded edges:
+
+```sh
+term run -- sim --preset r-pentomino --rule "B36/S23" --steps 20 --bounded
+term run -- sim --preset blinker --rule "B2/S" --width 16 --height 8 --steps 4
+term run -- sim --preset pulsar --rule "B3678/S34678" --steps 6 --blocks
+```
+
+Watch a live terminal animation:
+
+```sh
 term run -- sim --preset r-pentomino --steps 60 --animate --delay 80
+```
+
+Start the interactive web UI:
+
+```sh
 term run code/web.tree --port 4901
+```
+
+Check types, formatting, tests, proofs, and compile a native Rust binary:
+
+```sh
+term check code/grid.tree
+term format --check
+term lint
 term test
 term prove
 term build code/boot.tree --emit rust --compile
