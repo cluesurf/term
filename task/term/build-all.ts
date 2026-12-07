@@ -1,4 +1,4 @@
-// Every Term package, built with `term make`.
+// Every Term package, built with `term build`.
 //
 // WHY THIS EXISTS. `pnpm term:test` runs test SUITES. A package whose .tree files do not compile at all has no
 // suite to fail, so on 2026-08-30 the board read 222 pass / 0 fail while four packages did not build. That is
@@ -6,9 +6,9 @@
 //
 // A package is skipped only with a NAMED reason, never silently:
 //   - `mill` holds mill GRAMMAR files (mine.tree / mint.tree), which are dialect definitions rather than
-//     ordinary Term code. `term make` is not what checks them; `pnpm term:mill-forms`
+//     ordinary Term code. `term build` is not what checks them; `pnpm term:mill-forms`
 //     (test/compile/mill-grammar.ts) is, and it passes.
-//   - a package whose package.json carries a `make` script has `term make` run THAT SCRIPT instead of compiling
+//   - a package whose package.json carries a `make` script has `term build` run THAT SCRIPT instead of compiling
 //     .tree at all. That script's build is its own business, but its .tree files are not: they were a blind spot
 //     for four packages (base, deck, mill, seed) holding 1,138 .tree files between them. Such a package is checked
 //     by compiling its .tree files directly, alongside whatever its script does.
@@ -81,7 +81,7 @@ function builds(dir: string): { ok: boolean; note: string } {
   try {
     // the buffer is the warnings' room: @term/platform prints one per undeclared host type (45,677 on 2026-10-03), which
     // overran the default 1 MB, threw, and was reported as a broken build quoting the first warning
-    const out = execFileSync('node', [LINE, 'make'], {
+    const out = execFileSync('node', [LINE, 'build'], {
       cwd: dir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -101,12 +101,12 @@ function builds(dir: string): { ok: boolean; note: string } {
   }
 }
 
-// compile a package's .tree files directly, bypassing the package.json `make` script that `term make` defers to.
+// compile a package's .tree files directly, bypassing the package.json `make` script that `term build` defers to.
 // Imported rather than shelled out to: this script is already tsx, and a child process would pay the compiler's
 // startup for each package.
 function buildsTrees(dir: string): { ok: boolean; note: string } {
   try {
-    const out = execFileSync('node', [LINE, 'make', '--trees'], {
+    const out = execFileSync('node', [LINE, 'build', '--trees'], {
       cwd: dir,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -153,7 +153,7 @@ for (const { name, dir } of packages().filter(p => onlyArg === undefined || p.na
     continue
   }
 
-  // a package whose package.json owns `make` still has its .tree compiled here, directly, because `term make` would
+  // a package whose package.json owns `make` still has its .tree compiled here, directly, because `term build` would
   // run the script and compile none of it
   const result = hasMakeScript(dir) ? buildsTrees(dir) : builds(dir)
   const known = KNOWN[name]

@@ -6,13 +6,13 @@
 //      --build builds it (task/release.tree --dry --platform <this> --out <temp>), payload gate and all
 //   2. installs it into a temporary HOME, under .base/@term/code/code/<version>/term, as the loader does
 //   3. checks the payload carries the native binary (term/bin/term or term/bin/term.exe on Windows), no node_modules,
-//      and no host/line.js, then runs `term --version`, `term self --help`, and `term make` with PATH=/usr/bin:/bin
+//      and no host/line.js, then runs `term --version`, `term self --help`, and `term build` with PATH=/usr/bin:/bin
 //      (zero Node on PATH)
-//   4. in a project in the system temporary folder, outside any checkout, runs the installed `term`: make (its stdlib
-//      units must be named `_term_base_...`), test, boot from the project, boot from another folder, boot --out and
-//      the bundle run (its -v, --help, an unknown command, and a report through @term/cli/item), and the same project
+//   4. in a project in the system temporary folder, outside any checkout, runs the installed `term`: build (its stdlib
+//      units must be named `_term_base_...`), test, run from the project, run from another folder, run --output and
+//      the bundle run (its -V, --help, an unknown command, and a report through @term/cli/item), and the same project
 //      with link/@term/base linked into this checkout
-//   5. reads every file the runs wrote into the project (host/, the --out bundle, not the .base/ cache) for a machine
+//   5. reads every file the runs wrote into the project (host/, the --output bundle, not the .base/ cache) for a machine
 //      path: the temporary folder, the HOME, the install and this checkout, each also flattened the way a unit name
 //      flattens a path (`Users_x_.base__term_...`), and every command's output for this checkout's path
 //   6. checks the payload carries term/host/compile.mjs, stage0 of the fixpoint chain `pnpm term:boot` fetches
@@ -251,7 +251,7 @@ function payload(work: string): string | undefined {
   }
 
   const out = join(work, 'release')
-  const built = run(process.execPath, ['host/line.js', 'boot', 'task/release.tree', '--', 'release', '--dry', '--platform', platformName(), '--out', out], TERM, process.env, 1800)
+  const built = run(process.execPath, ['host/line.js', 'run', 'task/release.tree', '--', 'release', '--dry', '--platform', platformName(), '--out', out], TERM, process.env, 1800)
   const tarball = join(out, `term-${platformName()}.tar.gz`)
   // a refused build quotes the payload gate's own lines, which name the leak, else its last lines
   const said = built.text.split('\n').filter(line => /parent-name|machine|absolute|climb|refused|rror/.test(line))
@@ -382,33 +382,33 @@ function check(work: string, stage0Names: string[]): void {
   const selfHelp = say('self --help (zero-Node)', ['self', '--help'], elsewhere, noNodeEnv)
   ok('term self --help runs with zero Node on PATH', selfHelp.status === 0 && selfHelp.text.trim() !== '', `exit ${selfHelp.status}: ${tail(selfHelp.text)}`)
 
-  // 1. term make with zero Node on PATH: exit 0, the stdlib's units named by their deck, never by a path from the project
-  const made = say('make (zero-Node)', ['make'], project, noNodeEnv)
-  ok('term make builds the project with zero Node on PATH', made.status === 0, tail(made.text))
+  // 1. term build with zero Node on PATH: exit 0, the stdlib's units named by their deck, never by a path from the project
+  const made = say('build (zero-Node)', ['build'], project, noNodeEnv)
+  ok('term build builds the project with zero Node on PATH', made.status === 0, tail(made.text))
   const units = existsSync(join(project, 'host', '.unit')) ? readdirSync(join(project, 'host', '.unit')) : []
-  ok('term make writes the stdlib units it imports, named _term_base_...', units.includes('_term_base_code_text.ts'), units.slice(0, 6).join(' '))
+  ok('term build writes the stdlib units it imports, named _term_base_...', units.includes('_term_base_code_text.ts'), units.slice(0, 6).join(' '))
   ok('no unit is named by a path out of the project', !units.some(name => name.startsWith('.')), units.filter(name => name.startsWith('.')).slice(0, 2).join(' '))
 
   // 2. term test
   const tested = say('test', ['test'], project)
   ok('term test runs the project test', tested.status === 0 && /1 test\b.*1 passed/.test(tested.text), tail(tested.text))
 
-  // 3. term boot, from the project and from another folder
-  const here = say('boot here', ['boot', 'code/base.tree', '--', 'say', '--who', 'you'], project)
-  ok('term boot from the project runs the program', here.status === 3, `exit ${here.status}: ${tail(here.text)}`)
-  const away = say('boot elsewhere', ['boot', join(project, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere)
-  ok('term boot from another folder runs the program', away.status === 3, `exit ${away.status}: ${tail(away.text)}`)
+  // 3. term run, from the project and from another folder
+  const here = say('run here', ['run', 'code/base.tree', '--', 'say', '--who', 'you'], project)
+  ok('term run from the project runs the program', here.status === 3, `exit ${here.status}: ${tail(here.text)}`)
+  const away = say('run elsewhere', ['run', join(project, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere)
+  ok('term run from another folder runs the program', away.status === 3, `exit ${away.status}: ${tail(away.text)}`)
   const out = join(project, 'out')
-  const booted = say('boot --out', ['boot', join(project, 'code', 'base.tree'), '--out', out], elsewhere)
-  ok('term boot --out writes the bundle', booted.status === 0 && existsSync(join(out, 'run.mjs')), tail(booted.text))
+  const booted = say('run --output', ['run', join(project, 'code', 'base.tree'), '--output', out], elsewhere)
+  ok('term run --output writes the bundle', booted.status === 0 && existsSync(join(out, 'run.mjs')), tail(booted.text))
   const bundled = run(process.execPath, [join(out, 'run.mjs'), 'say', '--who', 'you'], elsewhere, env)
-  ok('the --out bundle runs', bundled.status === 3, `exit ${bundled.status}: ${tail(bundled.text)}`)
+  ok('the --output bundle runs', bundled.status === 3, `exit ${bundled.status}: ${tail(bundled.text)}`)
 
   // the booted program answers its command line as term does (zone decision 002): its version from its manifest's
   // mark, its help in term's layout, an unknown command refused in term's shape, and its own report through the
   // printer the payload ships (@term/cli/item)
-  const mark = run(process.execPath, [join(out, 'run.mjs'), '-v'], elsewhere, env)
-  ok('the booted program answers -v with its mark', mark.status === 0 && mark.text.trim() === '0.0.1', `exit ${mark.status}: ${tail(mark.text)}`)
+  const mark = run(process.execPath, [join(out, 'run.mjs'), '-V'], elsewhere, env)
+  ok('the booted program answers -V with its mark', mark.status === 0 && mark.text.trim() === '0.0.1', `exit ${mark.status}: ${tail(mark.text)}`)
   const help = run(process.execPath, [join(out, 'run.mjs'), '--help'], elsewhere, env)
   ok("the booted program's --help is term's layout", help.status === 0 && /^Commands:$/m.test(help.text) && /^ {2}user say\b/m.test(help.text), tail(help.text, 8))
   const refused = run(process.execPath, [join(out, 'run.mjs'), 'nope'], elsewhere, env)
@@ -429,10 +429,10 @@ function check(work: string, stage0Names: string[]): void {
   writeProject(linked)
   mkdirSync(join(linked, 'link', '@term'), { recursive: true })
   symlinkSync(join(TERM, 'deck', 'base'), join(linked, 'link', '@term', 'base'), process.platform === 'win32' ? 'junction' : undefined)
-  const linkMade = run(term, ['make'], linked, noNodeEnv)
-  ok('term make with link/@term/base (zero Node on PATH)', linkMade.status === 0, tail(linkMade.text))
-  const linkBoot = run(term, ['boot', join(linked, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere, env)
-  ok('term boot with link/@term/base, from another folder', linkBoot.status === 3, `exit ${linkBoot.status}: ${tail(linkBoot.text)}`)
+  const linkMade = run(term, ['build'], linked, noNodeEnv)
+  ok('term build with link/@term/base (zero Node on PATH)', linkMade.status === 0, tail(linkMade.text))
+  const linkBoot = run(term, ['run', join(linked, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere, env)
+  ok('term run with link/@term/base, from another folder', linkBoot.status === 3, `exit ${linkBoot.status}: ${tail(linkBoot.text)}`)
   const linkTest = run(term, ['test'], linked, env)
   ok('term test with link/@term/base', linkTest.status === 0 && /1 test\b.*1 passed/.test(linkTest.text), tail(linkTest.text))
 
@@ -440,7 +440,7 @@ function check(work: string, stage0Names: string[]): void {
   const raw = join(tmpdir())
   const needles = needlesOf([work, home, install, TERM, realpathSync(homedir()), raw])
   const hits = machinePaths([join(project, 'host'), out, join(linked, 'host')], needles, work)
-  ok('no machine path in the build output (host/, the --out bundle)', hits.length === 0, `${hits.length}: ${hits.slice(0, 4).join('; ')}`)
+  ok('no machine path in the build output (host/, the --output bundle)', hits.length === 0, `${hits.length}: ${hits.slice(0, 4).join('; ')}`)
   const told = outputs.filter(one => needlesOf([TERM]).some(needle => one.text.includes(needle)))
   ok("no command's output names this checkout", told.length === 0, told.map(one => one.name).join(', '))
 }

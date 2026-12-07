@@ -11,8 +11,8 @@
 // test: P (held), F (did not hold), E (raised). So the driver is written once, in Term, and each backend only has to
 // print one call. A file whose test tasks are async gets an async report and an async driver.
 //
-// THE PROGRAM IS THE ONE `term make --build` SHIPS (decision item 1145): each native leg builds the file through
-// compile(), tree-shake on, as `term test --env` builds it, emits it with the program's wake groups and its prelude
+// THE PROGRAM IS THE ONE `term build --compile` SHIPS (decision item 1145): each native leg builds the file through
+// compile(), tree-shake on, as `term test --environment` builds it, emits it with the program's wake groups and its prelude
 // read off the emitted code, and appends the main compile/native-main.ts writes for `gate-report` (Rust's
 // `__term_block_on` on a 1 GiB stack thread, Kotlin's `termLoop`, Swift's thread and loop entry). Until then the gate
 // milled, bound, checked and simplified by hand with no tree-shake and drove Rust with `#[tokio::main]`, so a form the
@@ -144,7 +144,7 @@ const SELF_ENTRY = join(TERM, 'host/line.js')
 process.env.TERM_TEST_SELF ??= process.execPath
 process.env.TERM_TEST_SELF_ENTRY ??= SELF_ENTRY
 
-// whether a file is read LEAN, asked of the role.tree of the package it sits in, as `term make` and `term test` ask it:
+// whether a file is read LEAN, asked of the role.tree of the package it sits in, as `term build` and `term test` ask it:
 // @term/test and @term/compiler read their code and tests lean, the stdlib reads nothing lean. A lean file read as
 // longhand mills wrong
 const leanOfPackage = new Map([BASE, TOOLS, MAKE].map(root => [root, projectLeanOf(root)]))
@@ -206,7 +206,7 @@ const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   },
   // network/server's swift runtime is Hummingbird over swift-nio: the flags here make those modules importable, and
   // their libraries are not linked, so a program that serves fails to link (HTTPTypes and NIOCore symbols not found,
-  // item term-self-host-001-1544). `term test --env swift` builds it as a package and runs it
+  // item term-self-host-001-1544). `term test --environment swift` builds it as a package and runs it
   // The same holds for every test that starts its own network/server. Under Swift 6.4 (the build Macs since 2026-12)
   // the flags were empty (toolchain/swift.sh read only the old build layout), so these two stopped earlier, at "no
   // such module 'HTTPTypes'"; with the flags whole they import and stop at the link, as http-exchange does (item
@@ -214,7 +214,7 @@ const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   ...['http-exchange', 'http-json-place', 'server-stream'].map(name => ({
     env: 'swift' as Native,
     file: `deck/base/test/network/${name}.tree`,
-    reason: 'network/server links Hummingbird and swift-nio, which the gate imports but does not link: term test --env swift runs it',
+    reason: 'network/server links Hummingbird and swift-nio, which the gate imports but does not link: term test --environment swift runs it',
   })),
 ]
 const REPORT = 'gate-report'
@@ -668,7 +668,7 @@ function compilerDock(sources: Source[]): string | undefined {
   return undefined
 }
 
-// the program, its prelude and its main, as `term test --env` and `term make --build` build one
+// the program, its prelude and its main, as `term test --environment` and `term build --compile` build one
 // (deck/cli/code/work/testing/native-testing.tree `run-native-test-file`, deck/cli/code/native-build.ts)
 function front(file: string, text: string, env: Native): { source: string; main: string } | { fail: string } | { skip: string } {
   try {
@@ -733,7 +733,7 @@ function front(file: string, text: string, env: Native): { source: string; main:
 
 // ---------------------------------------------------------------- toolchains
 
-// `main` is compile/native-main.ts's main for `gate-report`, the one `term make --build` appends
+// `main` is compile/native-main.ts's main for `gate-report`, the one `term build --compile` appends
 // `cwd` is the package root the program runs in, as the node leg runs (PACKAGE_OF)
 type Job = { key: string; source: string; main: string; cwd: string }
 type Outcome = { key: string; out?: string; fail?: string }

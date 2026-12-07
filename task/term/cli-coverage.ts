@@ -5,7 +5,7 @@
 // count nobody re-derives, so this is the check rather than a note.
 //
 // TAKES, NOT ONLY VERBS (decision cli-in-term/013 part 2). `38 of 38 verbs` was true on 2026-10-23 and said nothing
-// about the 18 flags `term make` dropped in silence. The surface is every take of every command, read from the
+// about the 18 flags `term build` dropped in silence. The surface is every take of every command, read from the
 // console's ROUTES (task/term/take-reach.ts --routes, the routes cli-drift and the dispatcher read), never from line.ts's
 // COMMANDS text. A (command, take) is covered by
 //   - a verb-pair row that passes it, hand (task/term/verb-pair.txt) or generated (the routes and
@@ -15,8 +15,8 @@
 // A take verb-pair-flags.txt skips (network, publishing, signing, a device) and nothing else covers is counted as
 // skipped, not covered. Exit 1 on any take neither covered nor skipped.
 //
-// A verb counts as covered when a file under test/call names it as a CLI argument (`['make', ...]`,
-// `seed(['scan', ...])`, `term look ...`). That is deliberately generous: the point is to find the verbs with NOTHING.
+// A verb counts as covered when a file under test/call names it as a CLI argument (`['build', ...]`,
+// `seed(['check', ...])`, `term inspect ...`). That is deliberately generous: the point is to find the verbs with NOTHING.
 //
 // Run: pnpm term:cli-coverage           (report; non-zero if a verb or a take has no test)
 //      pnpm term:cli-coverage --list    (just the tables)
@@ -63,15 +63,15 @@ function escaped(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-// the verb named as a CLI argument: `'make'` in an argv array, or after `term `/`seed ` in a command string
+// the verb named as a CLI argument: `'build'` in an argv array, or after `term `/`seed ` in a command string
 function namesVerb(text: string, verb: string): boolean {
   return new RegExp(`(['"\`])${escaped(verb)}\\1|\\b(?:term|seed)\\s+${escaped(verb)}\\b`).test(text)
 }
 
-// ONE COMMAND LINE of a test: the string literals directly inside one argument list or array (`term('make', '--emit',
-// target)`, `[LINE, 'self', 'find', '--range', r]`), or the words of one literal that runs the CLI (`'term make --emit
+// ONE COMMAND LINE of a test: the string literals directly inside one argument list or array (`term('build', '--emit',
+// target)`, `[LINE, 'self', 'search', '--range', r]`), or the words of one literal that runs the CLI (`'term build --emit
 // node'`). A take is covered by a test only when its flag stands in the same line as its whole command path, after it
-// (term-cli-in-term-0230: a line naming `make` anywhere and `--out` anywhere had covered every --out)
+// (term-cli-in-term-0230: a line naming `build` anywhere and `--output` anywhere had covered every --output)
 function commandLines(text: string): string[][] {
   const lines: string[][] = []
   const stack: string[][] = [[]]

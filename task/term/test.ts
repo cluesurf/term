@@ -323,7 +323,7 @@ async function oneParser(env: Record<string, string> = {}): Promise<Result> {
   }
 }
 
-// every Term package built with `term make`. The suites cannot catch a package that does not compile at all,
+// every Term package built with `term build`. The suites cannot catch a package that does not compile at all,
 // because a package with no working build has no suite to fail. task/term/build-all.ts carries the baseline of
 // which packages are known broken, and fails if one outside that list breaks or one on it starts working.
 // One package at a time (`--only`), so each is its own suite in the pool.
@@ -373,7 +373,7 @@ async function closure(env: Record<string, string> = {}): Promise<Result> {
     'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
-  const run = await child('node', [line, 'make'], probe, 900, env).finally(() => removeTree(probe))
+  const run = await child('node', [line, 'build'], probe, 900, env).finally(() => removeTree(probe))
   const output = `${run.stdout}\n${run.stderr}`
   const compiled = /Compiled (\d+) files/.exec(output)
   const failed = /(\d+) failed/.exec(output)
@@ -406,7 +406,7 @@ async function emitTypes(env: Record<string, string> = {}): Promise<Result> {
     'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
-  const built = await child('node', [line, 'make'], probe, 600, env)
+  const built = await child('node', [line, 'build'], probe, 600, env)
 
   if (built.status !== 0 || /failed/.test(`${built.stdout}${built.stderr}`)) {
     removeTree(probe)
@@ -444,7 +444,7 @@ function packageTests(pack: string, dir = join(TERM, 'deck', pack), timeout = 90
 function treeSuite(file: string, fixedTimeout?: number): (env: Record<string, string>, suiteTimeout?: number) => Promise<Result> {
   return async (env = {}, suiteTimeout?: number) => {
     const limit = fixedTimeout ?? suiteTimeout ?? 900
-    const run = await child('node', [LINE, 'test', file, '--env', 'node', '--color', 'never', '--no-motion', '--limit', String(limit)], TERM, limit, env)
+    const run = await child('node', [LINE, 'test', file, '--environment', 'node', '--color', 'never', '--no-progress', '--timeout', String(limit)], TERM, limit, env)
     return termTestResult(run.status, `${run.stdout}\n${run.stderr}`)
   }
 }
@@ -511,11 +511,11 @@ async function selfContained(env: Record<string, string> = {}): Promise<Result> 
 // TERM_ASSET_DECLARATIONS_SITE points the tool at another site folder (the proof that a changed copy fails)
 async function assetDeclarations(env: Record<string, string> = {}): Promise<Result> {
   const site = join(TERM, 'deck', 'application')
-  const made = await child('node', [LINE, 'make'], site, 1800, env)
+  const made = await child('node', [LINE, 'build'], site, 1800, env)
 
   if (made.status !== 0) {
     const tail = `${made.stdout}\n${made.stderr}`.split('\n').filter(l => l.trim() !== '').slice(-2).join(' | ')
-    return { ok: false, pass: 0, fail: 1, note: `term make in deck/application failed: ${tail}`.slice(0, 200) }
+    return { ok: false, pass: 0, fail: 1, note: `term build in deck/application failed: ${tail}`.slice(0, 200) }
   }
 
   const run = await child('node', ['--experimental-strip-types', '--no-warnings', 'task/term/asset-declarations.ts'], TERM, 300, env)
@@ -534,7 +534,7 @@ const RAW_SUITES: Suite[] = [
   { name: 'asset-declarations', run: assetDeclarations, cache: false, slow: 60, timeout: 1800 },
   { name: 'self-contained', run: selfContained, cache: false, slow: 10, timeout: 600 },
   // the release payload installed into a temporary HOME and run as a person runs it, from a project outside this
-  // checkout: make, test, boot from another folder, a local link, and no machine path in what it writes (zone-0144).
+  // checkout: build, test, run from another folder, a local link, and no machine path in what it writes (zone-0144).
   // It reads the payload, which no tracked input names, so it runs every time
   { name: 'release-user', file: 'task/term/release-user.ts', cache: false, slow: 180, timeout: 1800 },
   // the front of the compiler, cheapest first
@@ -557,7 +557,7 @@ const RAW_SUITES: Suite[] = [
   { name: 'format-sweep', file: 'test/format/sweep.ts', slow: 900, timeout: 2400 },
   { name: 'cli-coverage', run: cliCoverage, slow: 3, timeout: 300 },
   { name: 'one-parser', run: oneParser, slow: 3, timeout: 300 },
-  // every package built with `term make`. The suites below cannot catch a package that does not compile at all,
+  // every package built with `term build`. The suites below cannot catch a package that does not compile at all,
   // because a package with no working build has no suite to fail. ONE SUITE PER PACKAGE, so the packages build side
   // by side in the pool: as one suite they built one after another, 1,157 seconds on 2026-10-02, the gate's longest
   // bind is 3,091 files and took 1,060s alone and longer under load on 2026-10-02, so the limit is generous
@@ -651,11 +651,11 @@ const RAW_SUITES: Suite[] = [
   // compose-target-0004: the same program as Jetpack Compose on the Android emulator, an APK made with no Android Gradle
   // plugin (test/compile/shared/compose-android.ts), every judgment the same as the desktop's
   { name: 'compile/compose-view android', file: 'test/compile/compose-view.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 120, env: { COMPOSE_VIEW_ONLY: 'android' }, holds: 'emulator' },
-  // compose-target-0004: `term make --target compose` (a jpackage app image with its JVM, its launcher run) and
+  // compose-target-0004: `term build --target compose` (a jpackage app image with its JVM, its launcher run) and
   // `--target compose-android` (an APK, run on the emulator), through the CLI's own makeCompose
   { name: 'compile/compose-make', file: 'test/compile/compose-make.ts', needs: ['kotlinc', 'java', 'jpackage'], timeout: 1200, slow: 60, env: { COMPOSE_MAKE_ONLY: 'compose' } },
   { name: 'compile/compose-make android', file: 'test/compile/compose-make.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 120, env: { COMPOSE_MAKE_ONLY: 'compose-android' }, holds: 'emulator' },
-  // live-reload: `term work --target compose|compose-android`, real edits to a two-file app through the loop's own
+  // live-reload: `term develop --target compose|compose-android`, real edits to a two-file app through the loop's own
   // watcher, each relaunch starting where the last one was
   { name: 'compile/compose-work', file: 'test/compile/compose-work.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 90, env: { COMPOSE_WORK_ONLY: 'compose' } },
   { name: 'compile/compose-work android', file: 'test/compile/compose-work.ts', needs: ['kotlinc', 'java'], timeout: 1800, slow: 180, env: { COMPOSE_WORK_ONLY: 'compose-android' }, holds: 'emulator' },
@@ -667,7 +667,7 @@ const RAW_SUITES: Suite[] = [
   // emit-fragment.ts (WGSL and HVM through `--emit`) runs from the `each` above, and so does emit-llvm-wasm.ts (LLVM IR
   // and WASI through the Rust), which skips itself without rustc and checks the rustup refusals where llc or the
   // wasm32-wasip1 target is absent
-  // `term make --emit <target> <file> --build / --run` through the built CLI, one suite per target
+  // `term build --emit <target> <file> --compile / --run` through the built CLI, one suite per target
   { name: 'call/emit-build node', file: 'test/call/emit-build.ts', timeout: 300, env: { EMIT_BUILD_ONLY: 'node' } },
   { name: 'call/emit-build rust', file: 'test/call/emit-build.ts', needs: ['rustc', 'cargo'], timeout: 900, slow: 40, env: { EMIT_BUILD_ONLY: 'rust' } },
   { name: 'call/emit-build swift', file: 'test/call/emit-build.ts', needs: ['swiftc'], timeout: 900, slow: 40, env: { EMIT_BUILD_ONLY: 'swift' } },
@@ -682,7 +682,7 @@ const RAW_SUITES: Suite[] = [
   // took 23 min at load 13 to 22, about 95 min for the test, so the limit is 9,000 s until the test drops the full
   // rebuilds it can do without (term-self-host-001-0917)
   { name: 'call/port-build-skip', run: treeSuite('test/call/port-build-skip.tree', 9000), timeout: 9000, slow: 3600 },
-  // `term make --env`: every program of a project for one backend (call/code/make-native.ts)
+  // `term build --environment`: every program of a project for one backend (call/code/make-native.ts)
   { name: 'call/make-env node', file: 'test/call/make-env.ts', timeout: 300, env: { MAKE_ENV_ONLY: 'node' } },
   { name: 'call/make-env rust', file: 'test/call/make-env.ts', needs: ['rustc'], timeout: 900, slow: 40, env: { MAKE_ENV_ONLY: 'rust' } },
   { name: 'call/make-env swift', file: 'test/call/make-env.ts', needs: ['swiftc'], timeout: 900, slow: 40, env: { MAKE_ENV_ONLY: 'swift' } },
@@ -777,7 +777,7 @@ const RAW_SUITES: Suite[] = [
   // name defined twice, no alternative made unreachable by an earlier greedy one, and every file in every
   // package still builds a Program. All seven counts are held at zero (mint-bridge)
   { name: 'mint parity', file: 'task/term/mint-parity.ts', slow: 90, timeout: 900 },
-  // the separate build (`term make`) against the merged one (`--merged`), every file of every package: a stub that
+  // the separate build (`term build`) against the merged one (`--merged`), every file of every package: a stub that
   // leaves out what an analysis reads of a body makes the two disagree, and nothing else notices
   // ONE LEG PER PACKAGE, @term/platform in eight (task/term/gate/compile-packages.ts): as one suite it was killed at 3600s
   // on 2026-10-20 and 21 with no verdict. Timings: note/project/term/term-gates/readme.md, "separate-diff and roll-fast"
@@ -795,7 +795,7 @@ const RAW_SUITES: Suite[] = [
   // and how fast it is: each scenario's units built exactly as predicted, its p50 within 1.5 times the baseline
   // (decision 077 section 11 of term/self-host/change/001-finish-self-host). @term/platform only with --full
   { name: 'incremental-bench', file: 'task/term/incremental-bench.ts', slow: 900, timeout: 3600 },
-  // and the roll `term make` reads off a typed program, against the roll of the whole compile, every file that builds
+  // and the roll `term build` reads off a typed program, against the roll of the whole compile, every file that builds
   // one leg per package, @term/platform in eight, as separate-diff
   ...compileLegs().map(({ pkg, shard }) => ({
     name: `roll-fast/${pkg.split('/').at(-1)}${shard ? ` ${shard}` : ''}`,
@@ -807,7 +807,7 @@ const RAW_SUITES: Suite[] = [
   // and one definition's roll entry the same whichever entry computes it, every entry of @term/feed: a raise read off
   // what the closure happens to hold, or a merge key two definitions share, changes the project's roll with file order
   { name: 'roll-cover', file: 'task/term/roll-cover.ts', env: { ROLL_COVER_DIR: 'deck/grammar' }, slow: 120, timeout: 900 },
-  // and the roll assembled from units the same as every entry's own, entry for entry: what makes `term make` roll a
+  // and the roll assembled from units the same as every entry's own, entry for entry: what makes `term build` roll a
   // package without typing each entry's closure again
   { name: 'roll-units', file: 'task/term/roll-units.ts', slow: 300, timeout: 1800 },
   // no cache over its byte budget. 101 GB accumulated across the tree in two days of ordinary work with every gate

@@ -268,7 +268,7 @@ See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, an
 The commands a project uses from day one:
 
 ```sh
-term initialize hello    # scaffold a new project in ./hello
+term create hello        # scaffold a new project in ./hello
 cd hello
 term run                 # build and run (watches and restarts servers on save)
 term build               # compile the project

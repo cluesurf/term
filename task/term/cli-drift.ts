@@ -42,14 +42,28 @@ const verbose = argv.includes('--verbose')
 const binAt = argv.indexOf('--bin')
 const binArg = binAt >= 0 ? resolve(CALLER_CWD, argv[binAt + 1]!) : undefined
 
-// the four yargs adds to every command. They are the framework's, not the CLI's surface, so neither side owes them.
-const UNIVERSAL = new Set(['help', 'hint', 'back', 'version'])
+// the universal flags on every command. They are the framework's, not the CLI's surface, so neither side owes them.
+const UNIVERSAL = new Set(['help', 'hint', 'format', 'back', 'version'])
 
 // the GLOBAL output flags of the terminal output standard (note/project/term/output/readme.md), on every command and read
-// once by line.ts's middleware into code/output.ts. They are no command's own surface: the Term tree declares
+// once into code/output.ts. They are no command's own surface: the Term tree declares
 // parameters per hook, in the order its task takes them, and has no way yet to declare one flag for every command
 // (note/project/term/research/cli-hook-dsl-gaps.md, "global flags"). Until it does, neither side owes them per command
-const GLOBAL_OUTPUT = new Set(['quiet', 'verbose', 'trace', 'log', 'color', 'utc', 'plain', 'strict', 'motion', 'yes', 'raw', 'source'])
+const GLOBAL_OUTPUT = new Set([
+  'quiet',
+  'verbose',
+  'trace',
+  'log-format',
+  'color',
+  'timezone',
+  'plain',
+  'strict',
+  'progress',
+  'answer',
+  'child-output',
+  'service',
+  'limit',
+])
 
 // the global flags a command may also declare for itself, each with a phrase from the global's own description
 const GLOBAL_SHARED: Record<string, string> = { all: 'Show every problem and list entry past the cap' }
@@ -58,8 +72,8 @@ const GLOBAL_SHARED: Record<string, string> = { all: 'Show every problem and lis
 // the list is short, it is checked, and a command that stops needing its exception shows up as one that is in the
 // tree and not in the CLI.
 const OPAQUE: Record<string, string> = {
-  zone: 'it forwards its whole argv to the zone console and turns its own `--help` off (`.help(false)`), so yargs prints no parameters to compare against',
-  mark: 'it forwards its whole argv to the benchmark runner (deck/benchmark/code/line.tree) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
+  environment: 'it forwards its whole argv to the zone console and turns its own `--help` off (`.help(false)`), so help prints no parameters to compare against',
+  'benchmark compare': 'it forwards its whole argv to the benchmark runner (deck/benchmark/code/line.tree) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
 }
 
 type Flag = { name: string; short?: string; type?: string }
@@ -154,7 +168,7 @@ function shippedFlags(target: Target, command: string[]): Map<string, Flag> {
       continue
     }
 
-    // a global a command may declare again with its own meaning (`look --all`): skipped only where the help line is
+    // a global a command may declare again with its own meaning (`inspect --all`): skipped only where the help line is
     // the global's own, so the command's version is still compared
     if (GLOBAL_SHARED[name] !== undefined && line.includes(GLOBAL_SHARED[name])) {
       continue
@@ -170,7 +184,7 @@ function shippedFlags(target: Target, command: string[]): Map<string, Flag> {
 }
 
 // the command tree as the DISPATCHER reads it: through the mill, never a regex. The role and the lean surface, as
-// `term make` reads them: the tree's import closure reaches the verbs under deck/cli/code/work, which are written
+// `term build` reads them: the tree's import closure reaches the verbs under deck/cli/code/work, which are written
 // lean (self-hosting-0015), and read as longhand they do not compile. SUBCOMMANDS TOO (`base` alone has fourteen),
 // and the console is one program hook (decision term/003 part 3): its commands are its nested hooks, and its takes
 // the global options, which neither side owes per command (take-reach.ts readConsole)

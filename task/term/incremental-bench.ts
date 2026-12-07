@@ -3,13 +3,13 @@
 //
 // How fast the unit build is where a person feels it, on real packages, each scenario three times:
 //
-//   cold           `term make` in a fresh process on a fresh copy with an empty TERM_CACHE_HOME
-//   noop-fresh     `term make` in a fresh process, nothing changed since the last build
+//   cold           `term build` in a fresh process on a fresh copy with an empty TERM_CACHE_HOME
+//   noop-fresh     `term build` in a fresh process, nothing changed since the last build
 //   noop-session   one BuildSession built twice in one process (what a watch keeps), the second build timed
-//   body-fresh     a one-line edit inside a body that is neither one statement nor read by anyone, then `term make`
+//   body-fresh     a one-line edit inside a body that is neither one statement nor read by anyone, then `term build`
 //   body-session   the same edit, built by the session that built the package just before it
-//   pure-fresh     a body edit to a pure task three other modules call, then `term make`
-//   shape-fresh    a parameter added to a task three other modules call (an interface edit), then `term make`
+//   pure-fresh     a body edit to a pure task three other modules call, then `term build`
+//   shape-fresh    a parameter added to a task three other modules call (an interface edit), then `term build`
 //   server         the language server opening a document that loads the standard library, then 200 keystrokes
 //
 // Each records its p50 wall time, the units built and the peak resident memory of the process that ran it (each run is
@@ -238,10 +238,10 @@ const numberIn = (text: string, pattern: RegExp): number | null => {
   return found ? Number(found[1]!.replace(/,/g, '')) : null
 }
 
-// `term make` in a fresh process, timed from outside, its peak memory from /usr/bin/time
+// `term build` in a fresh process, timed from outside, its peak memory from /usr/bin/time
 function cliRun(corpus: Corpus, root: string, home: string): Run {
   const started = process.hrtime.bigint()
-  const made = spawnSync('/usr/bin/time', ['-l', process.execPath, LINE, 'make', '--no-motion', '--color', 'never', '--plain', ...(corpus.trees ? ['--trees'] : [])], {
+  const made = spawnSync('/usr/bin/time', ['-l', process.execPath, LINE, 'build', '--no-progress', '--color', 'never', '--plain', ...(corpus.trees ? ['--trees'] : [])], {
     cwd: root,
     env: { ...process.env, TERM_CACHE_HOME: home, ...stdlibOf(corpus, root) },
     encoding: 'utf8',

@@ -1,6 +1,6 @@
 // THE NATIVE TERM (item term-self-host-001-0161 requirement 1, 07-the-binary.md "Forwarding, during the transition"):
 // the console, deck/cli/code/line/base.tree, emitted for Rust by this checkout's CLI and built by cargo in release
-// mode (`term make --emit rust --build`), the binary put at host/native/term, beside host/line.js, which is where its
+// mode (`term build --emit rust --compile`), the binary put at host/native/term, beside host/line.js, which is where its
 // forward finds the node build (work/hook/console.tree `console-forward`). The lowering (item 0800) decides which
 // verbs are native from the build's own closure, and writes the command line of every forwarded route as the program's
 // `console-forwarded`. This reads that record back from the emitted Rust, and the task of each arm of the match, and
@@ -333,10 +333,10 @@ function emitCrateOnly(options: { out: string; toolchain?: string }): void {
   console.log(`make:native: emitting pinned Rust crate (${ENTRY}) into ${outDir}`)
   const emitted = spawnSync(
     'node',
-    [LINE, 'make', ENTRY, '--emit', 'rust', '--build', '--out', EMIT_STAGE, '--color', 'never', '--no-motion'],
+    [LINE, 'build', ENTRY, '--emit', 'rust', '--compile', '--output', EMIT_STAGE, '--color', 'never', '--no-progress'],
     { cwd: CALL, env, stdio: 'inherit' },
   )
-  if (emitted.status !== 0) fail(`term make --emit rust exited ${emitted.status ?? emitted.signal}`)
+  if (emitted.status !== 0) fail(`term build --emit rust exited ${emitted.status ?? emitted.signal}`)
 
   const stagedCrates = readdirSync(EMIT_STAGE)
     .filter(name => name.endsWith('-cargo'))
@@ -478,9 +478,9 @@ function buildLocalDefault(): void {
   // the whole CLI's closure is read in one process: the default heap is too small for it
   if (!/max-old-space-size/.test(env.NODE_OPTIONS ?? '')) env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --max-old-space-size=16384`.trim()
   const started = Date.now()
-  console.log(`make:native: term make ${ENTRY} --emit rust --build (deck/cli)`)
-  const built = spawnSync('node', [LINE, 'make', ENTRY, '--emit', 'rust', '--build', '--out', BUILD, '--color', 'never', '--no-motion'], { cwd: CALL, env, stdio: 'inherit' })
-  if (built.status !== 0) fail(`term make exited ${built.status ?? built.signal}`)
+  console.log(`make:native: term build ${ENTRY} --emit rust --compile (deck/cli)`)
+  const built = spawnSync('node', [LINE, 'build', ENTRY, '--emit', 'rust', '--compile', '--output', BUILD, '--color', 'never', '--no-progress'], { cwd: CALL, env, stdio: 'inherit' })
+  if (built.status !== 0) fail(`term build exited ${built.status ?? built.signal}`)
 
   const files = filesUnder(BUILD)
   const exeSuffix = process.platform === 'win32' ? '.exe' : ''
