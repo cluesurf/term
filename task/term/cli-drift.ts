@@ -1,7 +1,7 @@
 // The CLI conversion gate: does the command tree written in Term describe the CLI that actually ships?
 //
-// `cli-in-term` replaces `deck/call/code/line.ts`, 1,251 lines of yargs, with a `hook` command tree in Term
-// (`deck/call/code/line/base.tree`), the way `deck/zone/code/line/base.tree` already does for the zone console. The
+// `cli-in-term` replaces `deck/cli/code/line.ts`, 1,251 lines of yargs, with a `hook` command tree in Term
+// (`deck/cli/code/line/base.tree`), the way `deck/zone/code/line/base.tree` already does for the zone console. The
 // only safe way to rewrite 33 commands by hand is to hold the rewrite against what ships, command by command and
 // flag by flag, for as long as the conversion takes.
 //
@@ -35,7 +35,7 @@ import { CALLER_CWD, TERM_ROOT } from './root'
 const TERM = TERM_ROOT
 const CLI = join(TERM, 'host/line.js')
 const NATIVE = join(TERM, 'host/native/term')
-const TREE = join(TERM, 'deck/call/code/line/base.tree')
+const TREE = join(TERM, 'deck/cli/code/line/base.tree')
 
 const argv = process.argv.slice(2)
 const verbose = argv.includes('--verbose')
@@ -59,7 +59,7 @@ const GLOBAL_SHARED: Record<string, string> = { all: 'Show every problem and lis
 // tree and not in the CLI.
 const OPAQUE: Record<string, string> = {
   zone: 'it forwards its whole argv to the zone console and turns its own `--help` off (`.help(false)`), so yargs prints no parameters to compare against',
-  mark: 'it forwards its whole argv to the benchmark runner (deck/mark/code/line.tree) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
+  mark: 'it forwards its whole argv to the benchmark runner (deck/benchmark/code/line.tree) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
 }
 
 type Flag = { name: string; short?: string; type?: string }
@@ -170,7 +170,7 @@ function shippedFlags(target: Target, command: string[]): Map<string, Flag> {
 }
 
 // the command tree as the DISPATCHER reads it: through the mill, never a regex. The role and the lean surface, as
-// `term make` reads them: the tree's import closure reaches the verbs under deck/call/code/work, which are written
+// `term make` reads them: the tree's import closure reaches the verbs under deck/cli/code/work, which are written
 // lean (self-hosting-0015), and read as longhand they do not compile. SUBCOMMANDS TOO (`base` alone has fourteen),
 // and the console is one program hook (decision term/003 part 3): its commands are its nested hooks, and its takes
 // the global options, which neither side owes per command (take-reach.ts readConsole)
@@ -208,7 +208,7 @@ function checkTarget(target: Target, tree: Command[] | undefined, read: Console 
 
   if (tree === undefined) {
     console.log('')
-    console.log(`  write deck/call/code/line/base.tree (cli-in-term-0002).`)
+    console.log(`  write deck/cli/code/line/base.tree (cli-in-term-0002).`)
     console.log(
       `  ${shipped.length} commands to write: ${shipped.join(', ')}`,
     )

@@ -2,7 +2,7 @@
 // publish and install ports, over loopback HTTP to a minimal in-process OCI Distribution registry.
 // The numbers the guide quotes (note/project/term/guides/draft/packages/install.md, "How it is built") come from here.
 //
-// For each package (the standard library, deck/base/code, and the largest, deck/bind/code), a copy is published as
+// For each package (the standard library, deck/base/code, and the largest, deck/platform/code), a copy is published as
 // 1.0.0, then:
 //
 //   cold      a project installs it into an empty machine store
@@ -223,16 +223,16 @@ async function startOciServer(): Promise<{ host: string; close(): Promise<void> 
 }
 
 async function main(): Promise<void> {
-  const { generateKeypair } = await import('@term/deck/host/port/code/object/id-signing')
-  const { installOciVersion, readOciVersion } = await import('@term/deck/host/port/code/oci/version-installing')
-  const { layoutTransport } = await import('@term/deck/host/port/code/oci/image-layout')
-  const { publishToOci } = await import('@term/deck/host/port/code/oci/oci-publishing')
-  const { parseOciRegistry, repositoryOf } = await import('@term/deck/host/port/code/oci/oci-address')
-  const { httpTransport } = await import('@term/deck/host/port/code/oci/registry-transport')
+  const { generateKeypair } = await import('@term/package/host/port/code/object/id-signing')
+  const { installOciVersion, readOciVersion } = await import('@term/package/host/port/code/oci/version-installing')
+  const { layoutTransport } = await import('@term/package/host/port/code/oci/image-layout')
+  const { publishToOci } = await import('@term/package/host/port/code/oci/oci-publishing')
+  const { parseOciRegistry, repositoryOf } = await import('@term/package/host/port/code/oci/oci-address')
+  const { httpTransport } = await import('@term/package/host/port/code/oci/registry-transport')
 
   const PACKAGES = [
     { name: '@term/base', from: path.join(TERM, 'deck/base/code') },
-    { name: '@term/bind', from: path.join(TERM, 'deck/bind/code') },
+    { name: '@term/platform', from: path.join(TERM, 'deck/platform/code') },
   ]
 
   function folderBytes(dir: string): { files: number; bytes: number } {

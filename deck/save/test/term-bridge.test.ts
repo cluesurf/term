@@ -1,4 +1,4 @@
-// The bridge from milled term-lang (@term/make) to base forms and records. Fixtures are hand-built
+// The bridge from milled term-lang (@term/compiler) to base forms and records. Fixtures are hand-built
 // AST nodes (the make AST is a type-only import), so this suite needs no compiler at runtime. The
 // real parse -> mill -> lift path is exercised separately; here the concern is the translation.
 

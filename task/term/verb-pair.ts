@@ -7,7 +7,7 @@
 //
 // THE BASELINE is a create-only copy of host/ taken on 2026-10-23, before the switch, in
 // tmp/retired/line/2026-10-23/. It cannot run from there: line.js finds its package by paths
-// relative to itself (`../package.json` is its version, `<up 4>/zone/...` the zone console, `../deck/mark` the
+// relative to itself (`../package.json` is its version, `<up 4>/zone/...` the zone console, `../deck/benchmark` the
 // benchmark suite), and from tmp/retired/line/<date>/ every one of those is wrong (it said `term 0.0.0` and "There is
 // no zone console here"). So it runs from a STAGE, tmp/verb-pair/pair/at/stagea/, at the depth host/ sits at: a real
 // copy of the baseline as stagea/host/, and every other top-level entry of the package (deck, node_modules,
@@ -227,7 +227,7 @@ export type RouteTake = {
 export type RouteCommand = { path: string; task?: string; passes: boolean; takes: RouteTake[] }
 
 // the console's commands and their takes, as the dispatcher reads them: task/term/take-reach.ts compiles
-// deck/call/code/line/base.tree through the compiler and prints its routes. It runs from the term package under the
+// deck/cli/code/line/base.tree through the compiler and prints its routes. It runs from the term package under the
 // loader this process runs under (tsx), so its @term imports resolve as cli-drift's do
 export function readRoutes(): RouteCommand[] {
   const run = spawnSync(process.execPath, [...process.execArgv, TAKE_REACH, '--routes'], {

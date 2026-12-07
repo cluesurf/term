@@ -1,7 +1,7 @@
 // The forms a runtime shim expects from the emitted program. This file stands in for the emitted module: a shim
 // is a source fragment the compiler prepends to emitted code and reads these out of that scope.
 //
-// They match what deck/make/code/compile/kotlin.ts emits for the matching `form` declarations. If the emitter
+// They match what deck/compiler/code/compile/kotlin.ts emits for the matching `form` declarations. If the emitter
 // changes shape, this is where the suite stops compiling, which is the point.
 data class FileMetadata(
   var size: Long,

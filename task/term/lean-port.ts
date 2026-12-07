@@ -9,7 +9,7 @@
 //   pnpm term:lean-port
 
 import { readFileSync } from 'node:fs'
-import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import { compileText, emitTypescript, textRequest } from '@term/compiler/host/port/code/compile/program-entry'
 import { TERM_ROOT } from './root'
 
 const AT =

@@ -22,22 +22,22 @@
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
-import { compileText } from '@term/make/host/port/code/compile/program-entry'
-import { provenRows } from '@term/make/host/port/code/compile/ts-program'
-import { raiseSetsOf } from '@term/make/host/port/code/check/effects'
-import * as tsNames from '@term/make/host/port/code/compile/ts-names'
-import type { Expression, Statement } from '@term/make/host/port/code/compile/node'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
+import { provenRows } from '@term/compiler/host/port/code/compile/ts-program'
+import { raiseSetsOf } from '@term/compiler/host/port/code/check/effects'
+import * as tsNames from '@term/compiler/host/port/code/compile/ts-names'
+import type { Expression, Statement } from '@term/compiler/host/port/code/compile/node'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+} from '@term/cli/host/port/code/work/preprocess/test-rewriting'
 
 function provenArithmetic(program: Statement[]): { program: Statement[]; has: (node: Expression) => boolean } {
   const answer = provenRows(program)
@@ -56,7 +56,7 @@ const DIVISIONS = process.argv.includes('--divisions')
 const listAt = process.argv.indexOf('--list')
 const LIST = listAt >= 0 ? process.argv[listAt + 1] : undefined
 const STEPS = new Set(['+', '-', '*'])
-const OMITTED = DIVISIONS ? new Set(['bind']) : new Set<string>()
+const OMITTED = DIVISIONS ? new Set(['platform']) : new Set<string>()
 
 const roots = [
   ...readdirSync(path.join(TERM, 'deck'))

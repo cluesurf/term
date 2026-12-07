@@ -2,7 +2,7 @@
 //
 // `pnpm term:cache` asks how BIG the cache is, which is how 101 GB was found. It cannot ask whether the cache is
 // worth having, and the two questions have opposite answers: the same day the size was measured, a warm build of
-// `@term/bind` took 423 s against a cold 411 s. Warm was SLOWER. A hundred gigabytes bought nothing, and every
+// `@term/platform` took 423 s against a cold 411 s. Warm was SLOWER. A hundred gigabytes bought nothing, and every
 // gate was green the whole time.
 //
 // This is the other gate. It compiles a small project twice and asserts the second build reads what the first
@@ -17,13 +17,13 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { compileText, textRequest } from '@term/make/host/port/code/compile/program-entry'
+import { compileText, textRequest } from '@term/compiler/host/port/code/compile/program-entry'
 import {
   compilerVersions,
   sharedCacheStore,
-} from '@term/call/host/port/code/work/cache/compile-store'
-import { newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
-import { cacheScope } from '@term/make/host/port/code/compile/cache-scope'
+} from '@term/cli/host/port/code/work/cache/compile-store'
+import { newCompileCache } from '@term/cli/host/port/code/work/cache/node-compile-cache'
+import { cacheScope } from '@term/compiler/host/port/code/compile/cache-scope'
 
 let ran = 0
 let failed = 0

@@ -11,7 +11,7 @@
 //                 opens with GENERATED or says @generated. The word anywhere else is prose about generating (D104)
 //   F5 manifest   a foreign tool's own format: package.json, Cargo.toml and its lock, Package.swift, a Gradle script,
 //                 a pnpm lock, a Dockerfile, an RPM spec
-//   F6 oracle     code Term is held against: `test/oracle/**`, `mark/*/idiom.*`, `deck/mark/{demo,kernels}/**`,
+//   F6 oracle     code Term is held against: `test/oracle/**`, `mark/*/idiom.*`, `deck/benchmark/{demo,kernels}/**`,
 //                 `test/native/**`, the fake npm and tsconfig-paths fixtures of `test/call/test-dock-fixture/{vendor,shared}/`,
 //                 and the fake find subprocess driver `deck/base/test/find/fake-driver.js`
 //   F7 script     a script a foreign host runs before any `term` exists (HOST_SCRIPTS, each named by D104)
@@ -19,7 +19,7 @@
 //
 // (F4, an external tool, is a program and not a file in the tree, so nothing here can be one.)
 //
-// EVERY RULE READS THE TERM-RELATIVE PATH, so `deck/flow/...` and `test/native/...` mean what they say (they were matched
+// EVERY RULE READS THE TERM-RELATIVE PATH, so `deck/language-server/...` and `test/native/...` mean what they say (they were matched
 // against a path relative to the deck, and the F2 rule never fired). Build output no git tracks is not counted at all: it
 // is `git check-ignore` that says so. A file that is not source (data, media, docs) is listed apart and is no port.
 //
@@ -69,28 +69,28 @@ import { PARENT_ROOT, TERM_ROOT, parentRoot } from './root'
 // (the Term root). Each holds its reason. self-host-left.ts reads this list
 export const FLOOR_F1_FILES: ReadonlyArray<{ path: string; reason: string }> = [
   {
-    path: 'deck/make/code/engine/backend/runtime.ts',
+    path: 'deck/compiler/code/engine/backend/runtime.ts',
     reason:
       'the RT value library the text of the engine TypeScript backend runs against, handed in by test/engine/backend/compiled.ts (compile-for-run in engine/backend/typescript-text.tree)',
   },
   {
-    path: 'deck/make/code/view/reactive.ts',
+    path: 'deck/compiler/code/view/reactive.ts',
     reason:
       'the signal runtime test/zone/run.ts and test/zone/run.tree load by path; its export shape is a contract with them',
   },
   // decision 141: a module the browser compile's bundle aliases a Node builtin to, holding only Node's shape over Term
   {
-    path: 'deck/call/code/browser/crypto.ts',
+    path: 'deck/cli/code/browser/crypto.ts',
     reason:
       "Node's createHash shape for the browser compile over browser/digest.tree. Emitted ports import node:crypto by name and the bundle aliases it here, so the export shape is a contract with emitted code (D141)",
   },
   {
-    path: 'deck/call/code/browser/path.ts',
+    path: 'deck/cli/code/browser/path.ts',
     reason:
       "Node's posix path module shape for the browser compile over browser/posix.tree. Emitted ports import node:path by name and the bundle aliases it here, so the export shape is a contract with emitted code (D141)",
   },
   {
-    path: 'deck/call/code/browser/absent.ts',
+    path: 'deck/cli/code/browser/absent.ts',
     reason:
       'the Node names the browser compile imports and never calls, each throwing. The bundle aliases them here by path (D141)',
   },
@@ -116,7 +116,7 @@ const UNDERCOUNTED: { asOf: string; decision: number; files: ReadonlyArray<strin
 const MOVED_IN: { item: string; files: ReadonlyArray<{ path: string; port: string }> } = {
   item: 'term-self-host-001-0934',
   files: [
-    { path: 'deck/call/code/knit-stream.ts', port: 'term-self-host-001-1127' },
+    { path: 'deck/cli/code/knit-stream.ts', port: 'term-self-host-001-1127' },
     { path: 'test/borrow.ts', port: 'term-self-host-001-1128' },
     { path: 'test/distro-redirect.ts', port: 'term-self-host-001-1128' },
   ],
@@ -125,9 +125,9 @@ const MOVED_IN: { item: string; files: ReadonlyArray<{ path: string; port: strin
 // D108 section 3: files outside `port`, each owed by a named item of change 001
 const OWED: ReadonlyArray<{ path: string; item: string }> = [
   // stays until port-build.ts retires (0721's deviation, decision 166), so the item that retires it owes it (1424)
-  { path: 'deck/call/code/launch-only.ts', item: 'term-self-host-001-1426' },
-  { path: 'deck/call/code/census-keep.ts', item: 'term-self-host-001-0142' },
-  { path: 'deck/make/code/check/hold-key-memo.ts', item: 'term-self-host-001-0748' },
+  { path: 'deck/cli/code/launch-only.ts', item: 'term-self-host-001-1426' },
+  { path: 'deck/cli/code/census-keep.ts', item: 'term-self-host-001-0142' },
+  { path: 'deck/compiler/code/check/hold-key-memo.ts', item: 'term-self-host-001-0748' },
   // the 32 rows whose files the person removed on 2026-11-13 (item 1376, tmp/self-host/0934/rm-list.txt) are gone
   // with them: items 1129 to 1131, 1133 to 1135, 0557, 0560, 0567, 0570, 0573, 0575, 0677 and 0685
   // decision 141 section 4: test .ts added after 1132's ruling, each owed by its port to .tree, never admitted
@@ -196,7 +196,7 @@ export type Class = 'F1 shim' | 'F2 glue' | 'F3 generated' | 'F5 manifest' | 'F6
 // REMOVE batch 3, `port` by porting)
 export type Stay = 'shim' | 'manifest' | 'script' | 'oracle' | 'data' | 'docs' | 'config' | 'stray' | 'port'
 
-const GLUE = [/^deck\/flow\/editor\/vscode\//, /^deck\/test\/code\/vscode\//]
+const GLUE = [/^deck\/language-server\/editor\/vscode\//, /^deck\/test\/code\/vscode\//]
 
 // run before any `term` exists, or inside a distro image, a test desktop or osascript (D104)
 const HOST_SCRIPTS = new Set([
@@ -214,10 +214,10 @@ const HOST_SCRIPTS = new Set([
 ])
 
 const STRAY = new Set([
-  'deck/host/probe.ts',
-  'deck/make/code/compile/minting-values.tree.rename.py',
+  'deck/data/probe.ts',
+  'deck/compiler/code/compile/minting-values.tree.rename.py',
   'deck/test/code/runtime/smt-text.ts.part',
-  'deck/bind/code/browser/scripthost/.!85945!.DS_Store',
+  'deck/platform/code/browser/scripthost/.!85945!.DS_Store',
 ])
 
 const CONFIG =
@@ -229,7 +229,7 @@ function isOracle(path: string): boolean {
   return (
     /(^|\/)test\/oracle\//.test(path) ||
     /^mark\/[^/]+\/idiom\.[^/]+$/.test(path) ||
-    /^deck\/mark\/(demo|kernels)\//.test(path) ||
+    /^deck\/benchmark\/(demo|kernels)\//.test(path) ||
     /^test\/native\//.test(path) ||
     /^test\/call\/test-dock-fixture\/(vendor|shared)\//.test(path) ||
     path === 'deck/base/test/find/fake-driver.js'
@@ -304,8 +304,8 @@ export function stayOf(path: string): Stay {
     return 'oracle'
   }
 
-  // deck/mark's own programs are .ts waiting to port. What it holds beside them (expected output) belongs to the oracles
-  if (/^deck\/mark\//.test(path) && !SOURCE.test(path) && !/\.md$/.test(path)) {
+  // deck/benchmark's own programs are .ts waiting to port. What it holds beside them (expected output) belongs to the oracles
+  if (/^deck\/benchmark\//.test(path) && !SOURCE.test(path) && !/\.md$/.test(path)) {
     return 'oracle'
   }
 
@@ -528,7 +528,7 @@ function main(): void {
     }
   }
 
-  // build output no git tracks is no file of the toolchain (`deck/flow/make/server.js`, every `host/`). deck/zone is its
+  // build output no git tracks is no file of the toolchain (`deck/language-server/make/server.js`, every `host/`). deck/zone is its
   // own repository, so each root asks its own
   const notTracked = new Set<string>()
 

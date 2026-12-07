@@ -17,25 +17,25 @@ import {
   compileText,
   textRequest,
   type CallerHands,
-} from '@term/make/host/port/code/compile/program-entry'
+} from '@term/compiler/host/port/code/compile/program-entry'
 import {
   applyPackageResolver,
   codeRootOnDisk,
   makeCodeRoots,
   stdlibResolverFrom,
-} from '@term/make/host/port/code/package-paths-disk'
+} from '@term/compiler/host/port/code/package-paths-disk'
 import {
   freshParseMemo,
   parseRemembered,
-} from '@term/make/host/port/code/compile/loading-parses'
+} from '@term/compiler/host/port/code/compile/loading-parses'
 import type {
   LoadHow,
   Maybe,
   Source,
   WalkedModule,
-} from '@term/make/host/port/code/compile/loading'
-import type { Statement, Twin } from '@term/make/code/compile/node'
-import type { TokenSource } from '@term/make/host/port/code/parser/token'
+} from '@term/compiler/host/port/code/compile/loading'
+import type { Statement, Twin } from '@term/compiler/code/compile/node'
+import type { TokenSource } from '@term/compiler/host/port/code/parser/token'
 import { TERM_ROOT } from './root'
 
 const baseTree = join(TERM_ROOT, 'deck', 'base')
@@ -46,7 +46,7 @@ const STDLIB_PREFIX = /^@term\/base\//
 
 const NONE: Maybe<never> = { form: 'none' }
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 const codeRoots = makeCodeRoots()
 const stdlibFound = stdlibResolverFrom(join(baseTree, 'base.tree'), dir =>
   codeRootOnDisk(codeRoots, dir),

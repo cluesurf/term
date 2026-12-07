@@ -15,7 +15,7 @@
 
 // ---- the forms the shims expect from the emitted program ----
 
-// the Term `hash`: the emitted program always carries this (deck/make/code/compile/rust.ts, `termMap`). Only the part
+// the Term `hash`: the emitted program always carries this (deck/compiler/code/compile/rust.ts, `termMap`). Only the part
 // the shims call is repeated here.
 #[derive(Clone)]
 pub struct TermMap<K, V> { slot: std::collections::HashMap<K, usize>, entry: Vec<Option<(K, V)>> }

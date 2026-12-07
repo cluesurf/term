@@ -1,6 +1,6 @@
 // The Windows half of the Rust cask, typechecked on this machine: the data app's cargo project written for the
 // windows target and `cargo check --target x86_64-pc-windows-msvc` run on it, which holds the Win32 and WebView2 code
-// in deck/cask/code/native/rust/runtime/cask.rs to the `windows` and `webview2-com` crate APIs without a Windows
+// in deck/native/code/native/rust/runtime/cask.rs to the `windows` and `webview2-com` crate APIs without a Windows
 // box. A run still needs one. Item cask-0009.
 //
 //   pnpm term:cask-windows-check
@@ -11,14 +11,14 @@
 import { spawnSync } from 'node:child_process'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleRustBundle } from '@term/call/host/port/code/work/cask/bundle'
-import { crateOf } from '@term/call/host/port/code/work/cask/identity'
-import { buildRustProgram } from '@term/call/host/port/code/work/cask/program'
-import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
+import { assembleRustBundle } from '@term/cli/host/port/code/work/cask/bundle'
+import { crateOf } from '@term/cli/host/port/code/work/cask/identity'
+import { buildRustProgram } from '@term/cli/host/port/code/work/cask/program'
+import { generateBridge } from '@term/cli/host/port/code/work/cask-generate/bridge'
 import { TERM_ROOT } from '../root'
 
 const TERM = TERM_ROOT
-const CASK = join(TERM, 'deck/cask')
+const CASK = join(TERM, 'deck/native')
 const APP = join(CASK, 'test/data')
 const OUT = join(TERM, 'tmp/cask')
 const TARGET = 'x86_64-pc-windows-msvc'

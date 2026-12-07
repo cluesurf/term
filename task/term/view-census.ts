@@ -1,6 +1,6 @@
 // The view census (view-vocabulary-0001): every element tag, attribute, event and layout pattern the two real view
 // programs use today, counted off the compiler's own parse. The programs are the blog
-// (deck/site/test/site/face/blog.tree) and form.surf (mesh/site/form.surf/home/site/**/*.tree).
+// (deck/application/test/site/face/blog.tree) and form.surf (mesh/site/form.surf/home/site/**/*.tree).
 //
 // It is the census and NOT the vocabulary: it says what is written, so the vocabulary (view-vocabulary-0002) can be
 // argued against a count rather than a guess.
@@ -23,12 +23,12 @@
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readTree } from '@term/deck/code/package/tree-reading'
-import type { TreeForm as Form } from '@term/deck/code/package/tree-reading'
+import { readTree } from '@term/package/code/package/tree-reading'
+import type { TreeForm as Form } from '@term/package/code/package/tree-reading'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
-const BLOG = join(TERM_ROOT, 'deck/site/test/site/face/blog.tree')
+const BLOG = join(TERM_ROOT, 'deck/application/test/site/face/blog.tree')
 const FORM_SURF = (): string => join(parentRoot(), 'mesh/site/form.surf/home/site')
 const NOTE = (): string => join(parentRoot(), 'note/project/term/view/11-vocabulary.md')
 const START = '<!-- census:start -->'

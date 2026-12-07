@@ -22,8 +22,8 @@
 // (decision 077 section 11, memory). The in-process rows (noop-session, body-session, server) run the tree's sources
 // under tsx and the rest the CLI bundle, so a corpus whose two disagree on the unit store's namespace (a bundle older
 // than its sources) has those rows NOT MEASURED and not run, item term-self-host-001-0493. The baseline is incremental-bench.baseline.json beside this file, written by
-// `--commit` (and only then). The corpora are @cluesurf/zone, @term/host, @term/base (`--trees`), and @term/test and
-// @term/scan on the two rows their bars name (no-op and one-line body edit, fresh process); `--full` adds @term/bind,
+// `--commit` (and only then). The corpora are @cluesurf/zone, @term/data, @term/base (`--trees`), and @term/test and
+// @term/audit on the two rows their bars name (no-op and one-line body edit, fresh process); `--full` adds @term/platform,
 // which takes minutes a run. The copies and their caches live under the system temporary directory (the gate's own
 // scratch folder under `pnpm term:test`, removed when the suite ends); nothing under deck/ is written.
 //
@@ -66,16 +66,16 @@ const FIXTURE = path.join('code', 'bench-fixture')
 const ROWS = ['cold', 'noop-fresh', 'noop-session', 'body-fresh', 'body-session', 'pure-fresh', 'shape-fresh', 'server'] as const
 type Row = (typeof ROWS)[number]
 
-// `rows`, when given, the only rows a corpus runs: @term/test and @term/scan are measured where their bars are
+// `rows`, when given, the only rows a corpus runs: @term/test and @term/audit are measured where their bars are
 type Corpus = { name: string; from: string; trees: boolean; full?: boolean; stdlib?: boolean; rows?: Row[] }
 
 const CORPORA: Corpus[] = [
   ...(PARENT_ROOT ? [{ name: 'zone', from: parentPaths('deck/zone')[0]!, trees: false }] : []),
-  { name: 'host', from: 'deck/host', trees: false },
+  { name: 'data', from: 'deck/data', trees: false },
   { name: 'base', from: 'deck/base', trees: true, stdlib: true },
   { name: 'test', from: 'deck/test', trees: false, rows: ['noop-fresh', 'body-fresh'] },
-  { name: 'scan', from: 'deck/scan', trees: false, rows: ['noop-fresh', 'body-fresh'] },
-  { name: 'bind', from: 'deck/bind', trees: false, full: true },
+  { name: 'audit', from: 'deck/audit', trees: false, rows: ['noop-fresh', 'body-fresh'] },
+  { name: 'platform', from: 'deck/platform', trees: false, full: true },
 ]
 
 // what each row's units built must be, when a rule says so; the rest must equal the baseline's
@@ -96,9 +96,9 @@ const TARGETS: Record<string, Target> = {
   'zone/noop-fresh': { ms: 300, snapshotKb: 240, from: 'D077 s11 no-op zone; D083 s7 snapshot' },
   'test/noop-fresh': { ms: 1500, from: 'D077 s11 no-op, D079 rule 2' },
   'test/body-fresh': { ms: 1500, from: 'D077 s11 body edit, D079 rule 2, D084 s3' },
-  'scan/noop-fresh': { ms: 1500, from: 'D077 s11 no-op, D079 rule 2' },
-  'scan/body-fresh': { ms: 1500, from: 'D079 rule 2, D084 s3 (the brief of 0467)' },
-  'bind/noop-fresh': { ms: 3000, from: 'D077 s7 and s11 no-op bind' },
+  'audit/noop-fresh': { ms: 1500, from: 'D077 s11 no-op, D079 rule 2' },
+  'audit/body-fresh': { ms: 1500, from: 'D079 rule 2, D084 s3 (the brief of 0467)' },
+  'platform/noop-fresh': { ms: 3000, from: 'D077 s7 and s11 no-op platform' },
   '*/cold': { times: 1.05, from: 'D077 s11 cold build' },
   '*/server': { ms: 150, keyP50: 20, keyP95: 60, from: 'D077 s9 and s11 language server' },
 }
@@ -282,17 +282,17 @@ function childRun(corpus: Corpus, row: Row, root: string, home: string): Run {
 }
 
 async function child(row: Row, root: string): Promise<void> {
-  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
-  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
-  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
+  const { makeBuildSession } = await import('@term/cli/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/cli/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/cli/host/port/code/work/cache/compile-store')
   const rss = (): number => Math.round(process.resourceUsage().maxRSS / 1024)
   const say = (run: Omit<Run, 'load' | 'rssMb' | 'exit'>): void => {
     console.log(JSON.stringify({ child: true, ...run, rssMb: rss(), exit: 0 }))
   }
 
   if (row === 'server') {
-    const emittedServer = await import('@term/flow/host/port/code/language-server')
-    const emittedLoop = await import('@term/flow/host/port/code/request-loop')
+    const emittedServer = await import('@term/language-server/host/port/code/language-server')
+    const emittedLoop = await import('@term/language-server/host/port/code/request-loop')
     const ls = (emittedServer as { default?: typeof emittedServer }).default ?? emittedServer
     const rl = (emittedLoop as { default?: typeof emittedLoop }).default ?? emittedLoop
     const { pathToFileURL } = await import('node:url')
@@ -341,8 +341,8 @@ async function child(row: Row, root: string): Promise<void> {
 
 // the unit store namespace the TREE'S SOURCES key by, as the in-process rows run them under tsx (`--child version`)
 async function sourcesVersion(): Promise<void> {
-  const { compilerVersion } = await import('@term/call/host/port/code/work/cache/compile-store')
-  const { versionSlug } = await import('@term/call/host/port/code/work/cache/entry-layout')
+  const { compilerVersion } = await import('@term/cli/host/port/code/work/cache/compile-store')
+  const { versionSlug } = await import('@term/cli/host/port/code/work/cache/entry-layout')
   console.log(JSON.stringify({ child: true, slug: versionSlug(compilerVersion('unit')) }))
 }
 

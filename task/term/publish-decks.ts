@@ -23,12 +23,12 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { httpTransport } from '@term/deck/code/oci/registry-transport'
-import { makeGrammars } from '@term/deck/code/package/grammar-reading'
-import { loadManifest } from '@term/deck/code/package/manifest-reading'
-import { topologicalSort } from '@term/deck/code/package/workspace-finding'
-import { showCode } from '@term/deck/code/version'
-import type { DeckManifest } from '@term/deck/code/package/manifest-shape'
+import { httpTransport } from '@term/package/code/oci/registry-transport'
+import { makeGrammars } from '@term/package/code/package/grammar-reading'
+import { loadManifest } from '@term/package/code/package/manifest-reading'
+import { topologicalSort } from '@term/package/code/package/workspace-finding'
+import { showCode } from '@term/package/code/version'
+import type { DeckManifest } from '@term/package/code/package/manifest-shape'
 import { TERM_ROOT, parentPaths, zoneCommand } from './root'
 
 const NONE = { form: 'none' as const }

@@ -4,21 +4,21 @@
 // function' (traps.md of note/project/term/cli-in-term, term-cli-in-term-0066: make.tree's make-native dock and the
 // boot and bundle ports' compile/native were both `native-module`, and `term make --env` died exit 70).
 //
-// Every `.tree` under deck/call/code is a port. Its closure is the file and every `.tree` its `load` lines reach,
+// Every `.tree` under deck/cli/code is a port. Its closure is the file and every `.tree` its `load` lines reach,
 // transitively (a relative path, or `@term/<package>/<path>` in the package's code root then its root, each by the
 // candidates `<p>.tree`, `<p>/base.tree`, `<p>/note.tree`). A `{platform}` load and a bare package name are not
 // followed. A shelved port (`mark draft`) is skipped, as the build skips it.
 //
 // ONE PARSER (note/project/term/one-parser.md): the loads and docks come from the compiler's parse tree, and the
-// draft marker from `declaresDraft` (deck/call/code/draft.ts), never a regex over the text. This runs from the
+// draft marker from `declaresDraft` (deck/cli/code/draft.ts), never a regex over the text. This runs from the
 // repository root, whose tsconfig has no `@term/*` paths, so both are imported through tsx's `tsImport` against
 // tsconfig.json (term-cli-in-term-0239).
 //
 // Kept from tmp/cli-in-term-0065/aliases.mjs (term-cli-in-term-0213), which listed every alias naming two modules
-// anywhere under deck/call/code; most of those never share a closure, so `--all` keeps that list as a report only.
+// anywhere under deck/cli/code; most of those never share a closure, so `--all` keeps that list as a report only.
 //
 //   pnpm term:dock-aliases          each collision in some port's closure, the files docking each module; exit 1 if any
-//   pnpm term:dock-aliases --all    also every alias naming two modules anywhere under deck/call/code (never fails)
+//   pnpm term:dock-aliases --all    also every alias naming two modules anywhere under deck/cli/code (never fails)
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
@@ -29,7 +29,7 @@ import { TERM_ROOT } from './root'
 const REPO = TERM_ROOT
 const TERM = TERM_ROOT
 const DECK = join(TERM, 'deck')
-const BASE = join(DECK, 'call', 'code')
+const BASE = join(DECK, 'cli', 'code')
 
 const termImport = (specifier: string) =>
   tsImport(specifier, { parentURL: pathToFileURL(join(TERM, '/')).href, tsconfig: join(TERM, 'tsconfig.json') })
@@ -198,8 +198,8 @@ function closureOf(port: string): Set<string> {
 const shown = (file: string) => file.slice(DECK.length + 1)
 
 async function main(): Promise<void> {
-parse = (await termImport('@term/make/code/parser/tree')).parse
-declaresDraft = (await termImport('@term/call/code/draft')).declaresDraft
+parse = (await termImport('@term/compiler/code/parser/tree')).parse
+declaresDraft = (await termImport('@term/cli/code/draft')).declaresDraft
 
 const ports =[...treeFiles(BASE)].filter(file => !declaresDraft(readFileSync(file, 'utf8')))
 
@@ -260,7 +260,7 @@ if (process.argv.includes('--all')) {
   const docks = ports.reduce((sum, port) => sum + docksOf.get(port)!.length, 0)
 
   console.log(`docks read in ${ports.length} ports: ${docks}, over ${anywhere.size} aliases`)
-  console.log(`aliases naming two modules anywhere under deck/call/code: ${reused.length}`)
+  console.log(`aliases naming two modules anywhere under deck/cli/code: ${reused.length}`)
 }
 
 console.log(`dock aliases naming two modules in one port's closure: ${collisions.size}`)

@@ -1,14 +1,14 @@
-// Fold @term/feed into @term/mill (note/project/term/mill-merge-and-role-scopes.md, phase 2): the cursor library to
-// deck/mill/code/feed.tree, each format folder to deck/mill/code/text/<format> or deck/mill/code/blob/<format>, the
-// feed's tests to deck/mill/test/feed/.
+// Fold @term/feed into @term/grammar (note/project/term/mill-merge-and-role-scopes.md, phase 2): the cursor library to
+// deck/grammar/code/feed.tree, each format folder to deck/grammar/code/text/<format> or deck/grammar/code/blob/<format>, the
+// feed's tests to deck/grammar/test/feed/.
 //
 // TEXT OR BLOB is read off each format's own grammars, by the build's own question: `feedMineSubstrate` says whether
 // a grammar's leaves read a text cursor or a byte cursor. A format whose grammars give no answer (shelved, or no leaf
 // rules yet) is placed by what the format is, from the table below, and the report says which were.
 //
 // A relative load that stays inside its format folder is kept (the folder moves whole). One that leaves it, to the
-// cursor library or to another format, is rewritten to a package path, `@term/mill/feed` or
-// `@term/mill/<text|blob>/<path>`, because two formats that load each other may now live under different folders.
+// cursor library or to another format, is rewritten to a package path, `@term/grammar/feed` or
+// `@term/grammar/<text|blob>/<path>`, because two formats that load each other may now live under different folders.
 // Loads are found with the compiler's parser, never a pattern.
 //
 // Reports by default. `--commit` rewrites the loads, then moves.
@@ -18,10 +18,10 @@
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import { headWord, spanOfNode, wordOf } from '@term/make/host/port/code/compile/mill-running'
-import { feedMineSubstrate, readFeedMineGrammar } from '@term/make/host/port/code/compile/feed-compile'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import { headWord, spanOfNode, wordOf } from '@term/compiler/host/port/code/compile/mill-running'
+import { feedMineSubstrate, readFeedMineGrammar } from '@term/compiler/host/port/code/compile/feed-compile'
 import { TERM_ROOT } from './root'
 
 const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
@@ -30,8 +30,8 @@ const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | und
 const TERM = TERM_ROOT
 const FEED = join(TERM, 'deck/feed/code')
 const FEED_TEST = join(TERM, 'deck/feed/test')
-const MILL = join(TERM, 'deck/mill/code')
-const MILL_TEST = join(TERM, 'deck/mill/test/feed')
+const MILL = join(TERM, 'deck/grammar/code')
+const MILL_TEST = join(TERM, 'deck/grammar/test/feed')
 
 const commit = process.argv.includes('--commit')
 
@@ -133,9 +133,9 @@ function movedPath(file: string, homes: Map<string, 'text' | 'blob'>): string {
   return join(MILL, homes.get(folder) as string, inside)
 }
 
-// the package path that reaches a moved file: `@term/mill/<path>`, a folder's base.tree named by the folder
+// the package path that reaches a moved file: `@term/grammar/<path>`, a folder's base.tree named by the folder
 function packagePathOf(moved: string): string {
-  return `@term/mill/${relative(MILL, moved).replace(/\.tree$/, '').replace(/\/base$/, '')}`
+  return `@term/grammar/${relative(MILL, moved).replace(/\.tree$/, '').replace(/\/base$/, '')}`
 }
 
 function resolveRelative(from: string, path: string): string | undefined {

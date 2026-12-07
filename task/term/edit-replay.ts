@@ -28,19 +28,19 @@
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { makeBuildSession } from '@term/call/host/port/code/work/build/build-session'
-import { compileProjectSeparate } from '@term/call/host/port/code/work/build/separate-build'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { diskCacheStore } from '@term/call/host/port/code/work/cache/compile-store'
-import { newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
-import { declaresDraft } from '@term/call/host/port/code/draft-mark'
+import { makeBuildSession } from '@term/cli/host/port/code/work/build/build-session'
+import { compileProjectSeparate } from '@term/cli/host/port/code/work/build/separate-build'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { diskCacheStore } from '@term/cli/host/port/code/work/cache/compile-store'
+import { newCompileCache } from '@term/cli/host/port/code/work/cache/node-compile-cache'
+import { declaresDraft } from '@term/cli/host/port/code/draft-mark'
 import { makeScratch, removeTree, scratchEnv, sweepStaleRuns } from './temp-run'
 import { TERM_ROOT, parentPaths } from './root'
 
 // run from the Term root, where the `@term/*` paths resolve (the pnpm alias and the gate both start there)
 const REPO = TERM_ROOT
 
-const PACKAGES = ['deck/host', ...parentPaths('deck/zone')]
+const PACKAGES = ['deck/data', ...parentPaths('deck/zone')]
 
 const args = process.argv.slice(2)
 const flag = (name: string): string | undefined => {

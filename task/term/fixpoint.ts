@@ -82,7 +82,7 @@ function usage(message: string): never {
 const sha = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex')
 const clock = (): string => `${new Date().toISOString().slice(11, 19)}Z`
 // the deck folders port-build's plan covers (task/port-build.tree `decks`)
-const PORT_DECKS = ['make', 'deck', 'flow', 'scan', 'test', 'call']
+const PORT_DECKS = ['compiler', 'package', 'language-server', 'audit', 'test', 'cli']
 // the exports `port-build --units` calls on stage0 (task/port-build.tree). A stage0 pinned before --units (such as
 // published 2.10.0) lacks them and boots the working tree's compiler closure whole-program first (Step 0)
 const UNITS_EXPORTS = [
@@ -96,18 +96,18 @@ const UNITS_EXPORTS = [
   'toPascal',
 ] as const
 // the compiler closure Step 0 compiles whole-program without --units to bundle a stage1 compiler carrying --units:
-// deck/make, the two deck/deck role/grammar ports role-of.ts reaches, and the 7 deck/call ports STAGE0_SOURCES reaches
+// deck/compiler, the two deck/package role/grammar ports role-of.ts reaches, and the 7 deck/cli ports STAGE0_SOURCES reaches
 const BOOT_CLOSURE_FILTERS = [
-  'deck/make/',
-  'deck/deck/code/package/role-reading.tree',
-  'deck/deck/code/package/grammar-reading.tree',
-  'deck/call/code/make-plan.tree',
-  'deck/call/code/role-check.tree',
-  'deck/call/code/work/build/host-faces.tree',
-  'deck/call/code/work/build/project-resolving.tree',
-  'deck/call/code/work/cache/compile-store.tree',
-  'deck/call/code/work/cache/entry-layout.tree',
-  'deck/call/code/work/small/manifest-mark.tree',
+  'deck/compiler/',
+  'deck/package/code/package/role-reading.tree',
+  'deck/package/code/package/grammar-reading.tree',
+  'deck/cli/code/make-plan.tree',
+  'deck/cli/code/role-check.tree',
+  'deck/cli/code/work/build/host-faces.tree',
+  'deck/cli/code/work/build/project-resolving.tree',
+  'deck/cli/code/work/cache/compile-store.tree',
+  'deck/cli/code/work/cache/entry-layout.tree',
+  'deck/cli/code/work/small/manifest-mark.tree',
 ] as const
 
 async function missingUnitsExports(id: string): Promise<string[]> {
@@ -440,10 +440,10 @@ function report(found: Compared, pair: Pair): string[] {
 
 async function emitRust(list: string, outDir: string): Promise<void> {
   const { build } = await import('./shared-nodes')
-  const { emitRust: emit } = await import('@term/make/host/port/code/compile/rust-program')
-  const { nativePrelude: nativePreludePort } = await import('@term/make/host/port/code/compile/runtime-prelude')
-  const { stdlibBaseFrom } = await import('@term/make/host/port/code/package-paths-disk')
-  const { swiftListText, swiftMapText } = await import('@term/make/host/port/code/compile/swift-program')
+  const { emitRust: emit } = await import('@term/compiler/host/port/code/compile/rust-program')
+  const { nativePrelude: nativePreludePort } = await import('@term/compiler/host/port/code/compile/runtime-prelude')
+  const { stdlibBaseFrom } = await import('@term/compiler/host/port/code/package-paths-disk')
+  const { swiftListText, swiftMapText } = await import('@term/compiler/host/port/code/compile/swift-program')
   const failEmit = (reason: string): boolean => {
     throw new Error(reason)
   }
@@ -642,7 +642,7 @@ async function run(): Promise<void> {
     for (const [at, filter] of BOOT_CLOSURE_FILTERS.entries()) {
       const tag = filter.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '')
       const logBoot = join(logs, `0-port-build-${String(at + 1).padStart(2, '0')}-${tag}.log`)
-      const bootArgs = filter === 'deck/make/' ? ['port-build', '--only', filter] : ['port-build', '--jobs', '1', '--only', filter]
+      const bootArgs = filter === 'deck/compiler/' ? ['port-build', '--only', filter] : ['port-build', '--jobs', '1', '--only', filter]
       const ran = launchStep(bootTree, logBoot, bootArgs)
       const summary = lastLine(logBoot, /^term port-build: /)
 

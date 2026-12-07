@@ -51,7 +51,7 @@ const TERM = TERM_ROOT
 if (process.env.TERM_LINE) process.env.TERM_LINE = resolve(process.env.TERM_LINE)
 const LINE = process.env.TERM_LINE ?? join(TERM, 'host/line.js')
 
-if (!existsSync(join(TERM, 'deck/make/deck.tree'))) {
+if (!existsSync(join(TERM, 'deck/compiler/deck.tree'))) {
   console.log(`run this from the repository root: ${TERM} is not the Term package`)
   process.exit(1)
 }
@@ -353,7 +353,7 @@ function buildAllPackages(): string[] {
     .sort()
 }
 
-// the stdlib closure: a probe package linking @term/base and @term/host, compiled whole with the built CLI
+// the stdlib closure: a probe package linking @term/base and @term/data, compiled whole with the built CLI
 async function closure(env: Record<string, string> = {}): Promise<Result> {
   const line = LINE
 
@@ -366,11 +366,11 @@ async function closure(env: Record<string, string> = {}): Promise<Result> {
   mkdirSync(join(probe, 'link/@term'), { recursive: true })
   mkdirSync(join(probe, 'code'), { recursive: true })
   symlinkSync(join(TERM, 'deck/base'), join(probe, 'link/@term/base'))
-  symlinkSync(join(TERM, 'deck/host'), join(probe, 'link/@term/host'))
+  symlinkSync(join(TERM, 'deck/data'), join(probe, 'link/@term/data'))
   writeFileSync(join(probe, 'deck.tree'), 'deck @probe/closure\n  code <0.0.0>\n')
   writeFileSync(
     join(probe, 'code/base.tree'),
-    'load @term/base/code/hive\n  find hive-wake\n\nload @term/host/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
+    'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
   const run = await child('node', [line, 'make'], probe, 900, env).finally(() => removeTree(probe))
@@ -399,11 +399,11 @@ async function emitTypes(env: Record<string, string> = {}): Promise<Result> {
   mkdirSync(join(probe, 'link/@term'), { recursive: true })
   mkdirSync(join(probe, 'code'), { recursive: true })
   symlinkSync(join(TERM, 'deck/base'), join(probe, 'link/@term/base'))
-  symlinkSync(join(TERM, 'deck/host'), join(probe, 'link/@term/host'))
+  symlinkSync(join(TERM, 'deck/data'), join(probe, 'link/@term/data'))
   writeFileSync(join(probe, 'deck.tree'), 'deck @probe/emit\n  code <0.0.0>\n')
   writeFileSync(
     join(probe, 'code/base.tree'),
-    'load @term/base/code/hive\n  find hive-wake\n\nload @term/host/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
+    'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
   const built = await child('node', [line, 'make'], probe, 600, env)
@@ -506,16 +506,16 @@ async function selfContained(env: Record<string, string> = {}): Promise<Result> 
   }
 }
 
-// deck/site/code/base/asset/declarations.json is generated from declarations.tree (task/term/asset-declarations.ts). The
+// deck/application/code/base/asset/declarations.json is generated from declarations.tree (task/term/asset-declarations.ts). The
 // tool reads the compiled unit, so the suite builds the site first, then fails when the committed JSON is stale.
 // TERM_ASSET_DECLARATIONS_SITE points the tool at another site folder (the proof that a changed copy fails)
 async function assetDeclarations(env: Record<string, string> = {}): Promise<Result> {
-  const site = join(TERM, 'deck', 'site')
+  const site = join(TERM, 'deck', 'application')
   const made = await child('node', [LINE, 'make'], site, 1800, env)
 
   if (made.status !== 0) {
     const tail = `${made.stdout}\n${made.stderr}`.split('\n').filter(l => l.trim() !== '').slice(-2).join(' | ')
-    return { ok: false, pass: 0, fail: 1, note: `term make in deck/site failed: ${tail}`.slice(0, 200) }
+    return { ok: false, pass: 0, fail: 1, note: `term make in deck/application failed: ${tail}`.slice(0, 200) }
   }
 
   const run = await child('node', ['--experimental-strip-types', '--no-warnings', 'task/term/asset-declarations.ts'], TERM, 300, env)
@@ -696,7 +696,7 @@ const RAW_SUITES: Suite[] = [
   // an APK installed on the emulator and updated over the air: it reaches the emulator through adb, so it holds it
   // (beat-term-0035; the sweep above missed it, and it used to run with no hold)
   { name: 'call/update-app-android', file: 'test/call/update-app-android.ts', needs: ['kotlinc'], timeout: 1200, slow: 120, holds: 'emulator' },
-  // the terminal output library (deck/call/code/work/item/): every card of note/project/term/output/mockups.html drawn and
+  // the terminal output library (deck/cli/code/work/item/): every card of note/project/term/output/mockups.html drawn and
   // compared character by character and role by role, then the unit cases the cards cannot reach. The other files in
   // test/item/ are the cards and their helpers, not suites
   { name: 'item/golden', file: 'test/item/golden.ts', slow: 3 },
@@ -766,7 +766,7 @@ const RAW_SUITES: Suite[] = [
   // second, unlike `native-gate` which is minutes and stays out of this suite.
   { name: 'native surface', file: 'task/term/native-surface.ts', slow: 2 },
   // Does the cache HIT? `term cache` asks how big it is, which is how 101 GB was found, and cannot ask whether it
-  // is worth having. The two had opposite answers: the day the size was measured, a warm build of @term/bind took
+  // is worth having. The two had opposite answers: the day the size was measured, a warm build of @term/platform took
   // 423s against a cold 411s. This compiles twice and counts hits, and holds the per-kind version scoping that
   // stops a change to one level stranding the other (build-cache-size).
   { name: 'cache hit', file: 'task/term/cache-hit.ts', slow: 3 },
@@ -780,7 +780,7 @@ const RAW_SUITES: Suite[] = [
   { name: 'mint parity', file: 'task/term/mint-parity.ts', slow: 90, timeout: 900 },
   // the separate build (`term make`) against the merged one (`--merged`), every file of every package: a stub that
   // leaves out what an analysis reads of a body makes the two disagree, and nothing else notices
-  // ONE LEG PER PACKAGE, @term/bind in eight (task/term/gate/compile-packages.ts): as one suite it was killed at 3600s
+  // ONE LEG PER PACKAGE, @term/platform in eight (task/term/gate/compile-packages.ts): as one suite it was killed at 3600s
   // on 2026-10-20 and 21 with no verdict. Timings: note/project/term/term-gates/readme.md, "separate-diff and roll-fast"
   ...compileLegs().map(({ pkg, shard }) => ({
     name: `separate-diff/${pkg.split('/').at(-1)}${shard ? ` ${shard}` : ''}`,
@@ -794,10 +794,10 @@ const RAW_SUITES: Suite[] = [
   // 689s under a full concurrent run, and killed at 1800s on 2026-10-06 at a load average near 55 with nothing failed
   { name: 'edit-replay', file: 'task/term/edit-replay.ts', slow: 700, timeout: 3600 },
   // and how fast it is: each scenario's units built exactly as predicted, its p50 within 1.5 times the baseline
-  // (decision 077 section 11 of term/self-host/change/001-finish-self-host). @term/bind only with --full
+  // (decision 077 section 11 of term/self-host/change/001-finish-self-host). @term/platform only with --full
   { name: 'incremental-bench', file: 'task/term/incremental-bench.ts', slow: 900, timeout: 3600 },
   // and the roll `term make` reads off a typed program, against the roll of the whole compile, every file that builds
-  // one leg per package, @term/bind in eight, as separate-diff
+  // one leg per package, @term/platform in eight, as separate-diff
   ...compileLegs().map(({ pkg, shard }) => ({
     name: `roll-fast/${pkg.split('/').at(-1)}${shard ? ` ${shard}` : ''}`,
     file: 'task/term/roll-fast.ts',
@@ -807,7 +807,7 @@ const RAW_SUITES: Suite[] = [
   })),
   // and one definition's roll entry the same whichever entry computes it, every entry of @term/feed: a raise read off
   // what the closure happens to hold, or a merge key two definitions share, changes the project's roll with file order
-  { name: 'roll-cover', file: 'task/term/roll-cover.ts', env: { ROLL_COVER_DIR: 'deck/mill' }, slow: 120, timeout: 900 },
+  { name: 'roll-cover', file: 'task/term/roll-cover.ts', env: { ROLL_COVER_DIR: 'deck/grammar' }, slow: 120, timeout: 900 },
   // and the roll assembled from units the same as every entry's own, entry for entry: what makes `term make` roll a
   // package without typing each entry's closure again
   { name: 'roll-units', file: 'task/term/roll-units.ts', slow: 300, timeout: 1800 },
@@ -833,20 +833,20 @@ const RAW_SUITES: Suite[] = [
   // output standard says, and it reads real events' plain text back in the roles the terminal's layout drew them in
   { name: 'log standard', file: join(PARENT_ROOT ?? '', 'task/term/log-standard.ts'), slow: 10, timeout: 300, needsEnv: ['TERM_PARENT_ROOT'] },
   { name: 'stdlib emit-types', run: emitTypes, slow: 90, timeout: 900 },
-  { name: 'host package tests', run: packageTests('host') },
+  { name: 'data package tests', run: packageTests('data') },
   // the self-hosting ports' own Term tests (note/project/term/self-host/archive/port-log.md): the compiler modules ported to Term, and
-  // @term/test's. Natively they run on the base gate (BG_MATCH=deck/make/test/, deck/test/test/)
-  { name: 'make package tests', run: packageTests('make') },
+  // @term/test's. Natively they run on the base gate (BG_MATCH=deck/compiler/test/, deck/test/test/)
+  { name: 'compiler package tests', run: packageTests('compiler') },
   { name: 'test package tests', run: packageTests('test') },
   // the CLI's own Term tests: the item card (test/item, also run by item/unit) and the build engine's (test/build,
   // item term-self-host-001-0495)
-  { name: 'call package tests', run: packageTests('call') },
-  // the package manager's own Term tests (deck/deck/test): the archive refusals, the OCI transport and install, the
+  { name: 'cli package tests', run: packageTests('cli') },
+  // the package manager's own Term tests (deck/package/test): the archive refusals, the OCI transport and install, the
   // credential rules (a credential never crosses plain http off loopback), save and toss. And the mill engine's
-  // grammars (deck/mill/test). Neither ran in any leg before (audit 0145 round 2, item 1670). MEASURED on an M3 warm
+  // grammars (deck/grammar/test). Neither ran in any leg before (audit 0145 round 2, item 1670). MEASURED on an M3 warm
   // clone, 2026-11-18, a first run with nothing built: deck 309 tests in 81 s, mill 162 in 492 s, so mill gets 1800 s
-  { name: 'deck package tests', run: packageTests('deck'), slow: 90 },
-  { name: 'mill package tests', run: packageTests('mill', join(TERM, 'deck', 'mill'), 1800), slow: 500 },
+  { name: 'package package tests', run: packageTests('package'), slow: 90 },
+  { name: 'grammar package tests', run: packageTests('grammar', join(TERM, 'deck', 'grammar'), 1800), slow: 500 },
   { name: 'zone package tests', run: packageTests('zone', join(PARENT_ROOT ?? '', 'deck/zone')), needsEnv: ['TERM_PARENT_ROOT'] },
   // the native toolchains, one leg per toolchain so they run side by side (HN_ONLY and RT_ONLY are the suites' own
   // filters; `other` is the roundtrip's node and emitted-text checks)
@@ -857,31 +857,31 @@ const RAW_SUITES: Suite[] = [
   // no window. task/term/app-smoke.ts, the proof of cask-0004 in note/project/term/cask/checklist.json
   { name: 'cask/smoke', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
   // the generated bridge is what is on disk: the webview shims and the smoke app's dispatcher regenerate byte for byte
-  { name: 'cask/generate', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/cask/test/smoke/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/smoke/page.tree --check' }, timeout: 300 },
   // the data app: SQLite in the cask reached through the generated bridge, rows as opaque handles, text and number
   // parameters, and its negative control. The proof of cask-0012
   { name: 'cask/data', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
   // the generated shim and dispatcher of the data app and of the blog held to their pages
   // the route app: the app's router registered in the cask answers the page in process. The proof of cask-0018
   { name: 'cask/route', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
-  { name: 'cask/generate-route', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/cask/test/route/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-route', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/route/page.tree --check' }, timeout: 300 },
   // the same two apps on the two Rust cask platforms, each on its own box: the Windows guest WINDOWS_VM names, and
   // the work droplet through Docker when CASK_DROPLET is set (task/term/cask/windows.ts, task/term/cask/droplet.ts)
   { name: 'cask/data-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
   { name: 'cask/route-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
   { name: 'cask/data-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
   { name: 'cask/route-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
-  { name: 'cask/generate-data', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/cask/test/data/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-data', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/data/page.tree --check' }, timeout: 300 },
   // device-layer-0013: the device contracts from a WebView page, answered by the platform's own API in the cask, each
   // answer judged against pmset and pbpaste
   { name: 'cask/device', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device' }, needs: ['swiftc'], timeout: 900, slow: 60, holds: 'pasteboard', needsEnv: ['TERM_PARENT_ROOT'] },
   { name: 'cask/device-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
   { name: 'cask/device-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
-  { name: 'cask/generate-device', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/cask/test/device/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-device', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/device/page.tree --check' }, timeout: 300 },
   // native-dom-0030: two windows, each owning its handles, and a window's handles let go when it closes
   { name: 'cask/windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app windows' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
-  { name: 'cask/generate-windows', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/cask/test/windows/page.tree --check' }, timeout: 300 },
-  { name: 'cask/generate-blog', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/site/test/site/face/base.tree --out deck/site/test/site --check' }, timeout: 300 },
+  { name: 'cask/generate-windows', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/windows/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-blog', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/application/test/site/face/base.tree --out deck/application/test/site --check' }, timeout: 300 },
   { name: 'compile/roundtrip rust', file: 'test/compile/roundtrip.ts', needs: ['cargo'], timeout: 2400, slow: 60, env: { RT_ONLY: 'rust' } },
   { name: 'compile/roundtrip swift', file: 'test/compile/roundtrip.ts', needs: ['swiftc'], timeout: 2400, slow: 20, env: { RT_ONLY: 'swift' } },
   { name: 'compile/roundtrip kotlin', file: 'test/compile/roundtrip.ts', needs: ['kotlinc'], timeout: 2400, slow: 40, env: { RT_ONLY: 'kotlin' } },
@@ -948,7 +948,7 @@ const RAW_SUITES: Suite[] = [
   // compose-target-0011: the same, through each Compose field's own text input session
   { name: 'compile/toolkit-compose compose', file: 'test/compile/toolkit-compose.ts', needs: ['kotlinc', 'java'], timeout: 900, slow: 30, env: { COMPOSE_ONLY: 'compose' } },
   { name: 'compile/toolkit-compose compose-android', file: 'test/compile/toolkit-compose.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 120, env: { COMPOSE_ONLY: 'compose-android' }, holds: 'emulator' },
-  // decision 096 of term/self-host/change/001-finish-self-host: a raise in a callback @term/site keeps for a host loop
+  // decision 096 of term/self-host/change/001-finish-self-host: a raise in a callback @term/application keeps for a host loop
   // is reported and the loop goes on (Rust and Swift legs wait for item 0464)
   { name: 'compile/slot-report typescript', file: 'test/compile/slot-report.ts', timeout: 300, env: { REPORT_ONLY: 'typescript' } },
   { name: 'compile/slot-report kotlin', file: 'test/compile/slot-report.ts', needs: ['kotlinc'], timeout: 900, slow: 60, env: { REPORT_ONLY: 'kotlin' } },

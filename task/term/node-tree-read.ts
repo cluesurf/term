@@ -3,8 +3,8 @@
 // decision 044). One reader, so the generated files agree on what node.tree declares.
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import { mill } from '@term/make/host/port/code/compile/minting'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import { mill } from '@term/compiler/host/port/code/compile/minting'
 
 export type Ty =
   | { k: 'text' }
@@ -20,7 +20,7 @@ export type Variant = { name: string; fields: Field[]; text?: string }
 export type Record = { name: string; tag: string; text: boolean; fields: Field[]; variants: Variant[]; alias: boolean; file: string }
 
 // the compiler's source root, relative to the Term package root the generators run in
-export const root = 'deck/make/code'
+export const root = 'deck/compiler/code'
 
 function typeOf(raw: any): Ty {
   switch (raw.kind) {

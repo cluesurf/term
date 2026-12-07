@@ -16,7 +16,7 @@
 //   pnpm term:latex-katex --fuzz N --seed S     N mutated sources from another start of the sequence
 //   --katex <dir>                               a KaTeX checkout (default: land/code/github.com/KaTeX/KaTeX beside this repo)
 //
-// The reader is the one `term make --trees` builds in deck/mill, from its host/ output.
+// The reader is the one `term make --trees` builds in deck/grammar, from its host/ output.
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -26,7 +26,7 @@ import yaml from 'js-yaml'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
-const MILL = join(TERM_ROOT, 'deck/mill')
+const MILL = join(TERM_ROOT, 'deck/grammar')
 
 function option(name: string): string | undefined {
   const at = process.argv.indexOf(name)
@@ -531,7 +531,7 @@ async function main(): Promise<void> {
 
   const engineModule = await import(pathToFileURL(join(built, 'engine.ts')).href)
   const compiledModule = await import(pathToFileURL(join(built, 'compiled.ts')).href)
-  const mineText = await import(pathToFileURL(join(MILL, 'host/.unit/_term_make_code_compile_mine-text.ts')).href)
+  const mineText = await import(pathToFileURL(join(MILL, 'host/.unit/_term_compiler_code_compile_mine-text.ts')).href)
   const engine = engineModule.latexEngine()
 
   // the interpreter's tree with the rules the compiled grammar does not build taken out, their matches spliced into

@@ -29,10 +29,10 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import ts from 'typescript'
-import { parse, printTree } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import type { Span } from '@term/make/host/port/code/parser/diagnostic'
-import { headWord as portHeadWord, spanOfNode as portSpanOfNode, wordOf as portWordOf } from '@term/make/host/port/code/compile/mill-running'
+import { parse, printTree } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import type { Span } from '@term/compiler/host/port/code/parser/diagnostic'
+import { headWord as portHeadWord, spanOfNode as portSpanOfNode, wordOf as portWordOf } from '@term/compiler/host/port/code/compile/mill-running'
 import { TERM_ROOT, parentPaths } from './root'
 
 const headWord = (node: Node): string | undefined => {

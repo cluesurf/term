@@ -11,16 +11,16 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleBundle, signBundle } from '@term/call/host/port/code/work/cask/apple'
-import { makeCask } from '@term/call/host/port/code/work/cask/command'
-import { buildPage } from '@term/call/host/port/code/work/cask/page'
-import { buildProgram } from '@term/call/host/port/code/work/cask/program'
+import { assembleBundle, signBundle } from '@term/cli/host/port/code/work/cask/apple'
+import { makeCask } from '@term/cli/host/port/code/work/cask/command'
+import { buildPage } from '@term/cli/host/port/code/work/cask/page'
+import { buildProgram } from '@term/cli/host/port/code/work/cask/program'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
-const CASK = join(TERM, 'deck/cask')
+const CASK = join(TERM, 'deck/native')
 const OUT = join(TERM, 'tmp/cask')
-const BLOG = join(TERM, 'deck/site/test/site')
+const BLOG = join(TERM, 'deck/application/test/site')
 
 const shot = process.argv.includes('--shot')
 
@@ -44,7 +44,7 @@ async function main(): Promise<void> {
     return
   }
 
-  // the proof: the spike app (deck/cask/test/app/main.tree) shows the blog page behind every other window, writes
+  // the proof: the spike app (deck/native/test/app/main.tree) shows the blog page behind every other window, writes
   // a PNG of it through `snapshot` once `on-ready` fires, and quits. Taken by the WebView itself, so it does not
   // matter which display the window landed on or what was in front of it
   mkdirSync(OUT, { recursive: true })

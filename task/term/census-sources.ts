@@ -25,7 +25,7 @@ import {
   carriesTests,
   noRewriteOptions,
   preprocessTests,
-} from '@term/call/code/work/preprocess/test-rewriting'
+} from '@term/cli/code/work/preprocess/test-rewriting'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT

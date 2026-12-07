@@ -8,7 +8,7 @@
 //
 // A baseline taken while a compiler builder is half way through an edit is worthless, so the run starts with
 // `make:line` (which takes the line lock itself, decision note/project/term/decision/002-make-line-lock.md) and
-// records the STATE it measured: the git commit, a sha256 over the working tree's deck/make (code and test, every
+// records the STATE it measured: the git commit, a sha256 over the working tree's deck/compiler (code and test, every
 // file, sorted by path) and over host/line.js. Each gate's state is fingerprinted again before and after it runs. A
 // gate whose fingerprint differs from the make:line state is marked `moved`: another session rebuilt or edited the
 // compiler while it ran, so its number belongs to no one state, and `--only <gate>` re-takes it.
@@ -37,7 +37,7 @@ const { dirname, join, relative, resolve } = require('node:path')
 
 const REPO = (process.env.TERM_ROOT || require('node:path').resolve(__dirname, '../..'))
 const TERM = (process.env.TERM_ROOT || require('node:path').resolve(__dirname, '../..'))
-const MAKE = join(TERM, 'deck', 'make')
+const MAKE = join(TERM, 'deck', 'compiler')
 const LINE = join(TERM, 'host', 'line.js')
 const TSX = join(REPO, 'node_modules', 'tsx', 'dist', 'cli.mjs')
 const VITEST = join(TERM, 'node_modules', 'vitest', 'vitest.mjs')
@@ -109,7 +109,7 @@ const GATES: Gate[] = [
   },
   {
     name: 'term-tests',
-    label: 'Term tests in `deck/test/test` and `deck/make/test`',
+    label: 'Term tests in `deck/test/test` and `deck/compiler/test`',
     cwd: REPO,
     command: ['sh', join(require('./root').parentRoot(), 'tmp/self-host-term-tests.sh')],
     minutes: 40,
@@ -369,7 +369,7 @@ async function main(): Promise<void> {
 
   const state = readState()
   const taken = new Date().toISOString()
-  process.stderr.write(`baselines: state ${state.commit}, ${state.dirty} uncommitted under deck/make, deck/make ${state.make}, line.js ${state.line}\n`)
+  process.stderr.write(`baselines: state ${state.commit}, ${state.dirty} uncommitted under deck/compiler, deck/compiler ${state.make}, line.js ${state.line}\n`)
 
   const runs: Run[] = []
   const gates = GATES.filter(gate => only === null || only.includes(gate.name))
@@ -409,7 +409,7 @@ async function main(): Promise<void> {
 
   const day = taken.slice(0, 10)
   const table = [
-    `State: commit ${state.commit}, ${state.dirty} uncommitted file(s) under deck/make, deck/make sha256 ${state.make}, host/line.js ${state.line}, taken ${taken}${summary.held ? ', under the line lock' : ''}.`,
+    `State: commit ${state.commit}, ${state.dirty} uncommitted file(s) under deck/compiler, deck/compiler sha256 ${state.make}, host/line.js ${state.line}, taken ${taken}${summary.held ? ', under the line lock' : ''}.`,
     '',
     '| gate | baseline | as of |',
     '| --- | --- | --- |',

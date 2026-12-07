@@ -2,14 +2,14 @@
 // does this before every build; this is the same generator run alone, and with --check it holds what is on disk to
 // what it would write, which is the cask/generate suite in `pnpm term:test`.
 //
-//   pnpm term:cask-generate --page deck/cask/test/smoke/page.tree            report
-//   pnpm term:cask-generate --page deck/cask/test/smoke/page.tree --commit   write
-//   pnpm term:cask-generate --page deck/cask/test/smoke/page.tree --check    exit 1 on drift
+//   pnpm term:cask-generate --page deck/native/test/smoke/page.tree            report
+//   pnpm term:cask-generate --page deck/native/test/smoke/page.tree --commit   write
+//   pnpm term:cask-generate --page deck/native/test/smoke/page.tree --check    exit 1 on drift
 //
 // dispatch.tree lands beside the page unless --out says otherwise. Runs from the Term root, the way every other
-// term task does. The generator itself is deck/call/code/cask-generate.ts.
+// term task does. The generator itself is deck/cli/code/cask-generate.ts.
 import { relative, resolve as resolvePath } from 'node:path'
-import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
+import { generateBridge } from '@term/cli/host/port/code/work/cask-generate/bridge'
 
 // a suite entry cannot pass arguments, so `pnpm term:test` hands them through the environment instead
 const argv = [...process.argv.slice(2), ...(process.env.CASK_GENERATE_ARGS ?? '').split(' ').filter(Boolean)]

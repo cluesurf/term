@@ -5,14 +5,14 @@
 // list cannot drift from the spec. For each word:
 //
 //   specified   its section has a props table (or `Props: none`), a target table, and a `Left out` line
-//   dom         the face component exists (deck/face/code/component/<word>.tree), or the word is an element every host
+//   dom         the face component exists (deck/interface/code/component/<word>.tree), or the word is an element every host
 //               draws, and test/view/vocabulary.ts or the blog places it
 //   toolkits    every tag the word draws is one the AppKit/UIKit runtime (native-view.swift) and the Android runtime
 //               (native-view.kt) build: named in a `tag == "<tag>"` branch, or drawn by their default container/label
-//   cell grid   the terminal painter (deck/site/code/dom/native/terminal/paint.tree) reads the shape the word's face
+//   cell grid   the terminal painter (deck/application/code/dom/native/terminal/paint.tree) reads the shape the word's face
 //               component builds: a branch for its tag, its style word, or its node builder. Held by
 //               test/view/terminal-host.ts and test/view/terminal-words.ts on four backends
-//   compose     every tag the word draws is one the Compose runtime (deck/site/code/dom/native/compose/runtime/
+//   compose     every tag the word draws is one the Compose runtime (deck/application/code/dom/native/compose/runtime/
 //               native-view.kt) builds, the same reading as the Android column. Held by test/compile/compose-view.ts and
 //               the compose leg of test/compile/toolkit-words.ts, both read back from Compose's semantics (compose-target)
 //   swiftui     no lowering exists, so 0: counted, never hidden. The retained tree over UIKit, AppKit and Android views
@@ -27,9 +27,9 @@ import { TERM_ROOT, parentRoot } from './root'
 
 const REPO = TERM_ROOT
 const NOTE = (): string => join(parentRoot(), 'note/project/term/view/11-vocabulary.md')
-const FACE = join(TERM_ROOT, 'deck/face/code/component')
-const TOOLKIT = join(TERM_ROOT, 'deck/site/code/dom/native/toolkit/runtime')
-const COMPOSE_RUNTIME = join(TERM_ROOT, 'deck/site/code/dom/native/compose/runtime/native-view.kt')
+const FACE = join(TERM_ROOT, 'deck/interface/code/component')
+const TOOLKIT = join(TERM_ROOT, 'deck/application/code/dom/native/toolkit/runtime')
+const COMPOSE_RUNTIME = join(TERM_ROOT, 'deck/application/code/dom/native/compose/runtime/native-view.kt')
 
 // the tags each word draws on every host, from "Where each word lives". A component word draws what its face file
 // draws; an element word is that element; the list is the DSL's walk, which draws its items' own tags
@@ -87,7 +87,7 @@ const accessibility = new Map(
 )
 
 // what in the terminal painter draws each word: the face shape it reads (a tag, a style word, a node builder)
-const PAINTER = readFileSync(join(TERM_ROOT, 'deck/site/code/dom/native/terminal/paint.tree'), 'utf8')
+const PAINTER = readFileSync(join(TERM_ROOT, 'deck/application/code/dom/native/terminal/paint.tree'), 'utf8')
 const CELLS: Record<string, string> = {
   text: 'task is-inline-tag',
   stack: 'text <display>',
@@ -110,7 +110,7 @@ const kotlin = readFileSync(join(TOOLKIT, 'native-view.kt'), 'utf8')
 const compose = readFileSync(COMPOSE_RUNTIME, 'utf8')
 const placedInTests =
   readFileSync(join(TERM_ROOT, 'test/view/vocabulary.tree'), 'utf8') +
-  readFileSync(join(TERM_ROOT, 'deck/site/test/site/face/blog.tree'), 'utf8')
+  readFileSync(join(TERM_ROOT, 'deck/application/test/site/face/blog.tree'), 'utf8')
 
 const builds = (runtime: string, tag: string): boolean =>
   DEFAULT_DRAWN.has(tag) || runtime.includes(`tag == "${tag}"`)

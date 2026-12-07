@@ -78,7 +78,7 @@ for (const path of files) {
     if (nb && ts.isNamedImports(nb)) for (const e of nb.elements) if (!e.isTypeOnly) names.push((e.propertyName ?? e.name).text)
     if (nb && ts.isNamespaceImport(nb)) names.push('*')
     if (st.importClause?.name) names.push('default')
-    if (from === '@term/make/code/compile/compile' && names.includes('compile')) importsCompile = true
+    if (from === '@term/compiler/code/compile/compile' && names.includes('compile')) importsCompile = true
     const pack = /^@term\/|^@cluesurf\//.test(from) ? 'term' : /^node:/.test(from) ? 'node' : /^\./.test(from) ? 'rel' : 'pkg'
     ask(`import-module ${pack} ${from}`, rel)
     for (const name of names) if (pack === 'term' || pack === 'rel') ask(`import ${from} ${name}`, rel)
@@ -268,4 +268,4 @@ for (const g of groups) {
   for (const key of Object.keys(out).filter(k => k.startsWith(g + ' ')).sort((a, b) => out[b].files - out[a].files)) console.log(short(key))
 }
 console.log('--- imports of the compiler and the CLI, three files or more')
-for (const key of Object.keys(out).filter(k => /^import @term\/(make|call)/.test(k) && out[k].files >= 3).sort((a, b) => out[b].files - out[a].files)) console.log(short(key))
+for (const key of Object.keys(out).filter(k => /^import @term\/(compiler|cli)/.test(k) && out[k].files >= 3).sort((a, b) => out[b].files - out[a].files)) console.log(short(key))

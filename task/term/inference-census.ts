@@ -1,6 +1,6 @@
 // What the two strict inference refusals would refuse (`pnpm term:inference-census`), decisions-2026-10.md, D10.
 //
-// Builds every package with TERM_INFER_STRICT=1 (deck/make/code/check/strict.ts), through the CLI as `term make --all`
+// Builds every package with TERM_INFER_STRICT=1 (deck/compiler/code/check/strict.ts), through the CLI as `term make --all`
 // builds it, and counts each refusal: a parameter no call and no use gives a type, and a call several same-arity
 // definitions fit equally. Each package's full list, file and line, goes to tmp/inference-census/<package>.txt, and a
 // table of the counts is printed. A package's count includes its dependencies' files it builds, as the seam census's
@@ -19,7 +19,7 @@ const TERM = TERM_ROOT
 const LINE = path.join(TERM, 'host/line.js')
 const OUT = path.join(TERM, 'tmp/inference-census')
 
-const PACKAGES = ['base', 'call', 'deck', 'face', 'flow', 'make', 'mark', 'mill', 'scan', 'site', 'test'].map(name => ({
+const PACKAGES = ['application', 'audit', 'base', 'benchmark', 'cli', 'compiler', 'grammar', 'interface', 'language-server', 'package', 'test'].map(name => ({
   name,
   dir: path.join(TERM, 'deck', name),
 }))

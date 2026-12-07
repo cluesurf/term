@@ -2,7 +2,7 @@
 // note/project/term/incremental-best-in-class.md, step 5).
 //
 // `term make` writes host/roll.json. It was the merge of every entry's own roll, each a typing of the entry's whole
-// closure: 481 to 641 s of the pool's workers on a cold @term/bind. Now each unit's build lists its own definitions
+// closure: 481 to 641 s of the pool's workers on a cold @term/platform. Now each unit's build lists its own definitions
 // once (compile/roll.ts `own`), and the roll is every unit's of the build (call/code/roll.ts `projectRoll`): every
 // definition of every module the entries load, where the entries' rolls held what each entry's shake happened to keep.
 //
@@ -15,24 +15,24 @@
 // anything else.
 //
 //   pnpm term:roll-units                          the packages below
-//   pnpm term:roll-units deck/mill
+//   pnpm term:roll-units deck/grammar
 //
 // Writes what `term make` writes (each package's host/), and nothing else.
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { makeBuildSession } from '@term/call/host/port/code/work/build/build-session'
-import { compileProjectSeparate } from '@term/call/host/port/code/work/build/separate-build'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { entryRoll, projectRoll } from '@term/call/host/port/code/work/roll/roll-making'
-import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
-import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
-import { plainRoll } from '@term/make/host/port/code/compile/rolling-plain'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { makeBuildSession } from '@term/cli/host/port/code/work/build/build-session'
+import { compileProjectSeparate } from '@term/cli/host/port/code/work/build/separate-build'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/cli/host/port/code/work/build/unit-naming'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { entryRoll, projectRoll } from '@term/cli/host/port/code/work/roll/roll-making'
+import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
+import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
+import { plainRoll } from '@term/compiler/host/port/code/compile/rolling-plain'
 
 type RollEntry = { host: string; kind: string; name: string; site: string } & Record<string, unknown>
 type Roll = {
@@ -50,7 +50,7 @@ import { TERM_ROOT, parentPaths } from './root'
 const REPO = TERM_ROOT
 const TERM = 'deck'
 
-const PACKAGES = [`${TERM}/feed`, `${TERM}/host`, ...parentPaths('deck/zone'), `${TERM}/deck`]
+const PACKAGES = [`${TERM}/feed`, `${TERM}/data`, ...parentPaths('deck/zone'), `${TERM}/package`]
 
 const named = process.argv.slice(2)
 const packages = named.length ? named : PACKAGES

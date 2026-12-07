@@ -24,14 +24,14 @@ import {
   compileText,
   emitTypescript,
   textRequest,
-} from '@term/make/host/port/code/compile/program-entry'
-import { nativePrelude as nativePreludePort } from '@term/make/host/port/code/compile/runtime-prelude'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
-import { swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
-import { nativeMain as nativeMainPort } from '@term/make/host/port/code/compile/main-entry'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
-import type { Program } from '@term/make/code/compile/node'
+} from '@term/compiler/host/port/code/compile/program-entry'
+import { nativePrelude as nativePreludePort } from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { swiftListText, swiftMapText } from '@term/compiler/host/port/code/compile/swift-program'
+import { nativeMain as nativeMainPort } from '@term/compiler/host/port/code/compile/main-entry'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { projectHands } from '@term/cli/host/port/code/work/build/project-compiling'
+import type { Program } from '@term/compiler/code/compile/node'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT

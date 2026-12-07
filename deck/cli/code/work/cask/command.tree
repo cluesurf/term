@@ -1,0 +1,1236 @@
+# `term make --target <platform>`: a Term app into a native app cask, and `term work --target <platform>`, the same app
+# loading the dev server's page with hot swaps. Four steps, each its own module here:
+#
+#   1. generate    the bridge from the page's docks (cask-generate)
+#   2. page        the page compiled in the `webview` env, bundled by esbuild (page.tree)
+#   3. program     the cask program compiled for the target's backend and built by its compiler (program.tree)
+#   4. bundle      the app's layout, signed, and a `.dmg` when asked (bundle.tree, apple.tree, android.tree)
+#
+# An app is a directory with a `deck.tree` naming it, a page entry (`face/base.tree`, a module exporting a `boot` task
+# that mounts the page) and a cask entry (`cask.tree`, exporting `boot(bundle)`). Output goes under `host/<target>/`.
+# Design: note/project/term/cask/readme.md. Part of the port of deck/cli/code/cask.ts (cli-in-term-0033): its
+# `makeCask`, `makeRustCask`, `makeAndroidCask`, `workCask`, `checkCaskScope` and the items the build prints.
+
+load @term/base/list
+  find list
+  find contains
+  find join
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+
+load @term/base/path
+  find join, name base-join
+  find directory, name base-directory
+  find resolve-path
+  find relative-path
+
+load @term/base/environment
+  find directory, name current-directory
+
+load @term/base/machine
+  find read-platform
+  find read-architecture
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find list, name base-list
+  find path-entry
+
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+load @term/base/file/remove
+  find remove-all, name base-remove-all
+
+load @term/base/file/copy
+  find copy-path, name base-copy
+
+load @term/base/file/watch
+  find watch, name watch-path
+  find next, name next-event
+  find close, name close-watch
+  find watcher
+
+load @term/base/process
+  find child, name base-child
+
+load @term/base/process/child
+  find start, name start-child
+  find read-any-line
+  find close, name close-child-input
+  find wait, name wait-child
+
+load @term/base/process/current
+  find exit, name exit-process
+  find listen, name listen-signal
+  find stop-listening
+
+load @term/base/exception
+  find exception
+
+load @term/base/channel
+  find channel
+  find make-channel
+
+load @term/cli/cask-plan
+  find cask-tools
+  find missing-tools-message
+
+load ./host-value
+  find is-truthy
+  find json-text
+  find has-key
+  find is-absent
+  find now-ms
+  find refuse
+
+load ./identity
+  find cask-targets
+  find app-identity
+  find crate-of
+
+load ./page
+  find build-page
+  find page-ask
+
+load ./program
+  find build-program
+  find build-rust-program
+  find build-android-program
+  find cask-android-driver
+  find swift-ask
+  find rust-ask
+  find android-ask
+
+load ./bundle
+  find assemble-rust-bundle
+  find rust-bundle-ask
+  find app-bundle
+
+load ./apple
+  find assemble-ios-bundle
+  find assemble-bundle
+  find declare-usage
+  find simulator
+  find launch-on-simulator
+  find sign-bundle
+  find make-dmg
+  find ios-bundle-ask
+  find mac-bundle-ask
+  find usage-ask
+  find simulator-ask
+  find sign-ask
+  find dmg-ask
+
+load ./android
+  find assemble-apk
+  find android-device
+  find launch-on-android
+  find apk-ask
+  find android-launch-ask
+
+load ./release
+  find stamp-runtime-version
+  find publish-built
+  find stamp-ask
+  find publish-ask
+
+load ../cask-generate/bridge
+  find generate-bridge
+  find bridge-ask
+  find bridge-report
+
+# the self lane's port of update.ts, since term-cli-in-term-0068. Its ask is found under a name of its own: ./release's
+# `stamp-ask` is the runtime version's
+load ../self/page-update
+  find stamp-update-key
+  find stamp-ask, name key-stamp-ask
+
+# the build's resolver, the app's scope and a tool's version: the build, context and tool lanes' ports, where make.ts,
+# scope.ts and show.ts were docked (term-cli-in-term-0069). Module loading uses compile/loading directly (item
+# term-self-host-001-1625)
+load ../build/project-resolving
+  find make-project-resolver
+
+load ../build/project-compiling
+  find project-hands
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/compile/loading
+  find source, name module-source
+  find import-scan
+  find walked-module
+  find scan-parsed
+  find collect-modules
+
+load ../context/app-scope
+  find check-scope
+  find scope-ask
+
+load ../tool/show-command
+  find tool-version
+
+# the page's dev server: lane serve's port of dev/server.ts, where it was imported at run time
+load ../serve/dev-serving
+  find dev-server
+  find start-dev-server
+
+load @term/cli/work/output/printer
+  find count
+  find field
+  find is-run-open
+  find location
+  find show-path
+
+load @term/cli/work/output/printer-input
+  find close-run
+  find follow-child
+  find open-run
+  find report
+
+load @term/cli/work/item/event
+  find item-field
+  find tally
+
+# whether makeCask opened the run it prints into, so it closes only its own: the original's module variable `owned`,
+# kept for the life of the process
+host cask-run, make hash
+
+# what `term make --target` is asked. Every field but the root, the target and the dmg is a maybe, none when the line
+# did not name it (make.tree hands the options' maybes, item term-self-host-001-2099): the page entry
+# (face/base.tree), the cask entry (cask.tree), the dev URL to load instead of the bundled page, a Developer ID
+# identity for codesign (ad hoc), whether to make a `.dmg`, the version (0.0.2), and the directory and channel (`main`)
+# to publish the page just built into, as an over-the-air update for the runtime version just stamped
+form cask-ask
+  link root, like text
+  link target, like text
+  link page, like maybe, like text
+  link entry, like maybe, like text
+  link url, like maybe, like text
+  link sign, like maybe, like text
+  link dmg, like boolean
+  link version, like maybe, like text
+  link publish, like maybe, like text
+  link channel, like maybe, like text
+
+form cask-made
+  link app, like text
+
+# what the Linux, Windows and Android builds share once makeCask has resolved it
+form target-ask
+  link root, like text
+  link page, like text
+  link entry, like text
+  link name, like text
+  link identifier, like text
+  link out, like text
+  link work, like text
+  link version, like text
+  link target, like text
+  link url, like maybe, like text
+  link publish, like maybe, like text
+  link channel, like maybe, like text
+
+# what `term work --target` is asked: the page, the cask entry and the dev server's port, each none when the line did
+# not name it (serve-verbs.tree hands the options' maybes, item term-self-host-001-2100)
+form work-ask
+  link root, like text
+  link target, like text
+  link page, like maybe, like text
+  link entry, like maybe, like text
+  link port, like maybe, like number
+
+form run-open
+  link verb, like text
+  link root, like text
+  link facts, like list, like text
+
+form run-close
+  link verdict, like text
+
+form run-stopped
+  link verdict, like text
+  link uptime, like boolean
+
+form run-interrupted
+  link verdict, like text
+  link failure, like text
+  link uptime, like boolean
+
+form source-ask
+  link file, like text
+  link text, like text
+
+form counted-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link counts, like list, like tally
+
+form timed-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+  link facts, like list, like text
+
+form sized-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+  link bytes, like number
+
+form fielded-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link fields, like list, like item-field
+
+form skipped-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+  link facts, like list, like text
+  link fields, like list, like item-field
+
+form launched-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+
+form signed-item
+  link glyph, like text
+  link verb, like text
+  link subject, like text
+  link facts, like list, like text
+
+form lifecycle-item
+  link glyph, like text
+  link kind, like text
+  link verb, like text
+  link subject, like text
+  link duration, like number
+  link fields, like list, like item-field
+
+form said-item
+  link glyph, like text
+  link kind, like text
+  link verb, like text
+  link subject, like text
+  link message, like list, like text
+
+form dev-ask
+  link root, like text
+  link entry, like text
+  link port, like dynamic
+  link env, like text
+  link boot, like boolean
+
+form cask-watch
+  mark shared
+  link eye, like maybe, like watcher
+  link closed, like boolean
+
+form signal-holder
+  mark shared
+  link id, like number
+
+# one buffered stream of a bridged child process, so `follow-child` receives lines over `@term/base/process/child`
+form bridge-stream-state
+  mark shared
+  link data-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link end-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link buffered, like list, like text
+  link ended, like boolean
+
+form bridge-stream
+  link on
+    like task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+form bridge-child-state
+  mark shared
+  link out, like bridge-stream-state
+  link err, like bridge-stream-state
+  link close-listeners
+    like list
+      like task
+        take value, like dynamic
+        like void
+  link closed, like boolean
+
+form bridge-child
+  link stdout, like bridge-stream
+  link stderr, like bridge-stream
+  link on
+    like task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+
+task make-stream-state
+  like bridge-stream-state
+  mark private
+
+  back make(bridge-stream-state, bind(data-listeners, make list), bind(end-listeners, make list), bind(buffered, make list), bind(ended, false))
+
+task make-bridge-state
+  like bridge-child-state
+  mark private
+
+  back make(bridge-child-state, bind(out, make-stream-state()), bind(err, make-stream-state()), bind(close-listeners, make list), bind(closed, false))
+
+task stream-face
+  take state, like bridge-stream-state
+  like bridge-stream
+  mark private
+
+  save subscribe
+    task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+      fork test, is-equal(name, <data>)
+        hold
+          save pending, state/buffered
+          save state/buffered, make list
+          walk pending
+            take chunk, like text
+            handler(chunk)
+          state/data-listeners/push(handler)
+          back
+      fork test, is-equal(name, <end>)
+        hold
+          fork test, state/ended
+            hold
+              handler(0)
+            miss
+              state/end-listeners/push(handler)
+  back make(bridge-stream, bind(on, subscribe))
+
+task emit-stream-line
+  take state, like bridge-stream-state
+  take chunk, like text
+  like void
+  mark private
+
+  fork test, is-equal(state/data-listeners/length, 0)
+    hold
+      state/buffered/push(chunk)
+      back
+  walk state/data-listeners
+    take handler
+    handler(chunk)
+
+task finish-stream
+  take state, like bridge-stream-state
+  like void
+  mark private
+
+  save state/ended, true
+  walk state/end-listeners
+    take handler
+    handler(0)
+  save state/end-listeners, make list
+
+task make-bridge-child
+  take state, like bridge-child-state
+  like bridge-child
+  mark private
+
+  save subscribe
+    task
+      take name, like text
+      take handler
+        like task
+          take value, like dynamic
+          like void
+      like void
+      fork test, or(is-equal(name, <close>), is-equal(name, <exit>))
+        hold
+          fork test, state/closed
+            hold
+              handler(0)
+            miss
+              state/close-listeners/push(handler)
+  back make(bridge-child, bind(stdout, stream-face(state/out)), bind(stderr, stream-face(state/err)), bind(on, subscribe))
+
+task finish-bridge-child
+  take state, like bridge-child-state
+  like void
+  mark private
+
+  save state/closed, true
+  walk state/close-listeners
+    take handler
+    handler(0)
+  save state/close-listeners, make list
+
+task pump-bridge-child
+  take child, like base-child
+  take state, like bridge-child-state
+  take done, like channel, like boolean
+  like void
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save reading, true
+    walk test
+      hook test, reading
+      hook hold
+        save got, read-any-line(child)
+        fork test, got/ended
+          hold
+            save reading, false
+          miss
+            fork test, is-equal(got/kind, <error>)
+              hold
+                emit-stream-line(state/err, <{got/line}\n>)
+              miss
+                emit-stream-line(state/out, <{got/line}\n>)
+    finish-stream(state/out)
+    finish-stream(state/err)
+    save waited, wait-child(child)
+    finish-bridge-child(state)
+    done/send(true)
+  halt take
+    take problem
+    finish-stream(state/out)
+    finish-stream(state/err)
+    finish-bridge-child(state)
+    done/send(true)
+
+task watch-cask-files
+  take root, like text
+  take server, like dev-server
+  take state, like cask-watch
+  like void
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save opened, watch-path(root, true)
+    save state/eye, make(some, opened)
+    fork test, state/closed
+      hold
+        close-watch(opened)
+        back
+    save going, true
+    walk test
+      hook test, going
+      hook hold
+        save event, next-event(opened)
+        fork test, is-equal(event/kind, <>)
+          hold
+            save going, false
+          miss
+            save file, relative-path(root, event/path)
+            save rooted, </{file}>
+            fork test, and(ends-with(file, <.tree>), not(text-contains(rooted, </host/>)))
+              hold
+                save update-fn, server/update
+                save ignored-update, update-fn(base-join(root, file))
+  halt take
+    take problem
+    save dropped, problem
+
+task stop-cask-watch
+  take state, like cask-watch
+  like void
+  mark private
+
+  save state/closed, true
+  sift state/eye
+    case some
+      link opened
+      tick close-watch(opened)
+    case none
+      save dropped, 0
+
+# the default page and cask entries of an app, when the command is not told otherwise
+task default-page
+  like text
+
+  back <face/base.tree>
+
+task default-entry
+  like text
+
+  back <cask.tree>
+
+# the option the line named, or `fallback` when it named none (`value ?? fallback`: an empty one stays empty). The some
+# arm first (trap T-1085)
+task cask-given-or
+  take given, like maybe, like text
+  take fallback, like text
+  like text
+  mark private
+
+  sift given
+    case some
+      link value
+      back value
+    case none
+      back fallback
+
+# the dev server's port the line named, else 5179 (`port ?? 5179`: a port 0 stays 0, the system's pick). The some arm
+# first (trap T-1085)
+task cask-port-or
+  take given, like maybe, like number
+  like number
+  mark private
+
+  sift given
+    case some
+      link port
+      back port
+    case none
+      back 5179
+
+task owns-run
+  like boolean
+  mark private
+
+  fork test, cask-run/has(<owned>)
+    hold
+      back cask-run/get(<owned>)
+  back false
+
+task set-owned
+  take value, like boolean
+  like void
+  mark private
+
+  save key, <owned>
+  save cask-run/{key}, value
+
+# the env each target's cask program is compiled for, which decides how its `{platform}` loads resolve
+task cask-program-env
+  take target, like text
+  like text
+
+  fork test, or(is-equal(target, <windows>), is-equal(target, <linux>))
+    hold
+      back <rust>
+  back target
+
+# every file the module at `file` reaches in `env`
+task closure-of
+  take root, like text
+  take file, like text
+  take env, like text
+  take files, like list, like text
+  like void
+  mark private
+
+  save resolver, make-project-resolver(root, env)
+  save hands, project-hands(resolver)
+  save scan
+    task
+      take given, like module-source
+      like import-scan
+      back scan-parsed(hands/parse(make(token-source, bind(file, given/file), bind(text, given/text))))
+  save walked, like hash, like text, like walked-module
+    make hash
+  save source, make(module-source, bind(file, file), bind(text, base-read(file)))
+  save collected, collect-modules(source, hands/resolve, scan, walked, false)
+  walk collected/sources
+    take one, like module-source
+    files/push(one/file)
+
+# the app's scope (deck/cli/code/scope.ts): what its page reaches (and so what crosses the bridge) and what its cask
+# program reaches natively, each capability of it named in the app's scope.tree, or the build is refused
+task check-cask-scope
+  take root, like text
+  take page, like text
+  take entry, like text
+  take target, like text
+  like void
+
+  save files, make list
+  closure-of(root, page, <webview>, files)
+  closure-of(root, entry, cask-program-env(target), files)
+  check-scope(make(scope-ask, bind(root, root), bind(files, files)))
+
+# the bridge generated for the page, its dispatcher beside the cask entry, and its item
+task generate-and-report
+  take root, like text
+  take page, like text
+  take entry, like text
+  like void
+  mark private
+
+  save asked
+    make bridge-ask
+      bind page, page
+      bind out, base-directory(entry)
+      bind commit, true
+      bind root, root
+  report-bridge(generate-bridge(asked))
+
+task report-bridge
+  take generated, like bridge-report
+  like void
+
+  save refused, generated/refused/length
+  save glyph, <done>
+  fork test, is-above(refused, 0)
+    hold
+      save glyph, <warning>
+  save counts, make list
+  counts/push(count(generated/carried, <commands>, <command>))
+  fork test, is-above(refused, 0)
+    hold
+      counts/push(count(refused, <refused>))
+  counts/push(count(generated/written, <written>))
+  report(make(counted-item, bind(glyph, glyph), bind(verb, <build>), bind(subject, <bridge>), bind(counts, counts)))
+
+task report-page
+  take bytes, like number
+  take started, like number
+  like void
+
+  report(make(sized-item, bind(glyph, <done>), bind(verb, <build>), bind(subject, <page>), bind(duration, subtract(now-ms(), started)), bind(bytes, bytes)))
+
+task report-program
+  take started, like number
+  take target, like text
+  like void
+  mark private
+
+  save facts, make list
+  facts/push(target)
+  report(make(timed-item, bind(glyph, <done>), bind(verb, <build>), bind(subject, <program>), bind(duration, subtract(now-ms(), started)), bind(facts, facts)))
+
+# a launch on a device or simulator when one is there, or a skipped `launch` item saying why not
+task launch-on
+  take missing, like text
+  take launch
+    like task
+      mark async
+      like void
+      halt exception
+  take where, like text
+  like void
+  mark async
+
+  fork test, is-unequal(missing, <>)
+    hold
+      save fields, make list
+      fields/push(field(<reason>, missing))
+      report(make(fielded-item, bind(glyph, <skipped>), bind(verb, <launch>), bind(subject, where), bind(fields, fields)))
+      send back
+  save started, now-ms()
+  launch()
+  report(make(launched-item, bind(glyph, <done>), bind(verb, <launch>), bind(subject, where), bind(duration, subtract(now-ms(), started))))
+
+# the app's place as the build's last item, and the run closed when makeCask opened it
+task finish-cask
+  take root, like text
+  take app, like text
+  take verdict, like text
+  like void
+
+  save fields, make list
+  fields/push(location(show-path(app, root)))
+  report(make(fielded-item, bind(glyph, <done>), bind(verb, <write>), bind(subject, <app>), bind(fields, fields)))
+  fork test, owns-run()
+    hold
+      set-owned(false)
+      close-run(make(run-close, bind(verdict, verdict)))
+
+task make-cask
+  take input, like cask-ask
+  like cask-made
+  mark async
+
+  save target, input/target
+  # a run of its own, unless one is open: `term work --target` holds the run and builds the cask inside it
+  set-owned(not(is-run-open()))
+  fork test, owns-run()
+    hold
+      save facts, make list
+      facts/push(<--target {target}>)
+      open-run(make(run-open, bind(verb, <make>), bind(root, input/root), bind(facts, facts)))
+
+  save targets, cask-targets()
+  fork test, not(contains(targets, target))
+    hold
+      refuse(<target {target} is not built yet. Today: {join(targets, <, >)}>, <usage>)
+  save platform, read-platform()
+  fork test, and(or(is-equal(target, <macos>), is-equal(target, <ios>)), is-unequal(platform, <darwin>))
+    hold
+      refuse(<an Apple cask builds on macOS, where swiftc, codesign and the simulator are>, <environment>)
+
+  # the toolchain, before anything is built: a missing `cargo` or `swiftc` was found where the build first called it,
+  # after the bridge and the program had been made (guides: basics/install, 2026-10-04)
+  save missing, make list
+  walk cask-tools(target, platform)
+    take tool, like text
+    fork test, is-absent(tool-version(tool))
+      hold
+        missing/push(tool)
+  fork test, is-above(missing/length, 0)
+    hold
+      refuse(missing-tools-message(target, missing), <environment>)
+
+  save root, resolve-path(current-directory(), input/root)
+  save page, resolve-path(root, cask-given-or(input/page, default-page()))
+  save entry, resolve-path(root, cask-given-or(input/entry, default-entry()))
+  fork test, not(base-exists(page))
+    hold
+      refuse(<no page at {page}>, <usage>)
+  fork test, not(base-exists(entry))
+    hold
+      refuse(<no cask entry at {entry}>, <usage>)
+
+  save identity, app-identity(root)
+  save name, identity/name
+  save identifier, identity/identifier
+  save out, base-join(base-join(root, <host>), target)
+  save work, base-join(out, <work>)
+  save version, cask-given-or(input/version, <0.0.2>)
+
+  # 0. the app's scope (app-scope): every capability its page or its cask program reaches is one its scope.tree names
+  check-cask-scope(root, page, entry, target)
+
+  # 1. the bridge, from the page's docks, its gate from the app's scope
+  generate-and-report(root, page, entry)
+
+  save shared
+    make target-ask
+      bind root, root
+      bind page, page
+      bind entry, entry
+      bind name, name
+      bind identifier, identifier
+      bind out, out
+      bind work, work
+      bind version, version
+      bind target, target
+      bind url, input/url
+      bind publish, input/publish
+      bind channel, input/channel
+  fork test, is-equal(target, <android>)
+    hold
+      back make-android-cask(shared)
+  fork test, or(is-equal(target, <linux>), is-equal(target, <windows>))
+    hold
+      back make-rust-cask(shared)
+
+  # 4 first, because the page and the program land inside the bundle
+  save bundle, assemble-apple(target, out, name, identifier, version)
+  save plist, base-join(base-join(bundle/app, <Contents>), <Info.plist>)
+  fork test, is-equal(target, <ios>)
+    hold
+      save plist, base-join(bundle/app, <Info.plist>)
+  save page-dir, base-join(bundle/resources, <webview>)
+
+  # 2. the page
+  save page-started, now-ms()
+  save built
+    build-page
+      make page-ask
+        bind root, root
+        bind page, page
+        bind entry, <import \{ boot \} from './app'\nboot()\n>
+        bind into, page-dir
+        bind title, name
+        bind work, base-join(work, <page>)
+  report-page(built/bytes, page-started)
+
+  # 3. the program. `boot` gets the page directory, or the dev URL when asked. On iOS the page directory is found at
+  # run time from the bundle, since the app is installed elsewhere. A URL named empty loads the empty URL, unwatched,
+  # as `url ?? pageDir` and the truth test read it
+  save program-started, now-ms()
+  save url, cask-given-or(input/url, <>)
+  save loaded, cask-given-or(input/url, page-dir)
+  save driver, <boot({json-text(<{loaded}>)}, false)>
+  fork test, is-truthy(url)
+    hold
+      save driver, <boot({json-text(<{loaded}>)}, true)>
+  fork test, and(is-equal(target, <ios>), not(is-truthy(url)))
+    hold
+      save driver, <boot(cask.bundlePath() + "/webview", false)>
+  save program
+    build-program
+      make swift-ask
+        bind root, root
+        bind entry, entry
+        bind driver, driver
+        bind exe, bundle/exe
+        bind work, work
+        bind target, target
+        bind identifier, identifier
+  report-program(program-started, target)
+  # the usage strings its device capabilities need, now that the program is known, before the bundle is signed
+  declare-usage(make(usage-ask, bind(plist, plist), bind(native, program/native)))
+  save stamped, stamp-runtime-version(make(stamp-ask, bind(target, target), bind(native, program/native), bind(into, bundle/resources)))
+  stamp-update-key(make(key-stamp-ask, bind(identifier, identifier), bind(into, bundle/resources)))
+  publish-built
+    make publish-ask
+      bind publish, input/publish
+      bind channel, input/channel
+      bind page, page-dir
+      bind identifier, identifier
+      bind platform, target
+      bind runtime-version, stamped/hex
+
+  fork test, is-equal(target, <ios>)
+    hold
+      # a simulator build runs unsigned. A device build is signed with the identity and profile the next item brings
+      save app, bundle/app
+      save found, simulator()
+      launch-on
+        found/missing
+        task
+          mark async
+          like void
+          launch-on-simulator(make(simulator-ask, bind(udid, found/udid), bind(app, app), bind(identifier, identifier)))
+        <simulator>
+      finish-cask(root, bundle/app, <{name} built for the iOS simulator, unsigned>)
+      back make(cask-made, bind(app, bundle/app))
+
+  sign-bundle(make(sign-ask, bind(app, bundle/app), bind(identity, input/sign)))
+  save signed-facts, make list
+  signed-facts/push(cask-given-or(input/sign, <ad hoc>))
+  report(make(signed-item, bind(glyph, <done>), bind(verb, <sign>), bind(subject, name), bind(facts, signed-facts)))
+
+  fork test, input/dmg
+    hold
+      save dmg, make-dmg(make(dmg-ask, bind(app, bundle/app), bind(name, name), bind(out, out)))
+      save dmg-fields, make list
+      dmg-fields/push(location(show-path(dmg, root)))
+      report(make(fielded-item, bind(glyph, <done>), bind(verb, <build>), bind(subject, <disk image>), bind(fields, dmg-fields)))
+
+  finish-cask(root, bundle/app, <{name} built for {target}>)
+  back make(cask-made, bind(app, bundle/app))
+
+# the flat iOS `.app`, or the macOS one
+task assemble-apple
+  take target, like text
+  take out, like text
+  take name, like text
+  take identifier, like text
+  take version, like text
+  like app-bundle
+  mark private
+
+  fork test, is-equal(target, <ios>)
+    hold
+      back assemble-ios-bundle(make(ios-bundle-ask, bind(out, out), bind(name, name), bind(identifier, identifier), bind(version, version)))
+  back assemble-bundle(make(mac-bundle-ask, bind(out, out), bind(name, name), bind(identifier, identifier), bind(version, version)))
+
+# linux and windows: the page and the Rust cask program in the app's directory, the executable built when this machine
+# is the target's own platform
+task make-rust-cask
+  take ask, like target-ask
+  like cask-made
+  mark async
+
+  save root, ask/root
+  save name, ask/name
+  save target, ask/target
+  save bundle, assemble-rust-bundle(make(rust-bundle-ask, bind(out, ask/out), bind(name, name), bind(target, target)))
+  save page-dir, base-join(bundle/resources, <webview>)
+
+  save page-started, now-ms()
+  save built
+    build-page
+      make page-ask
+        bind root, root
+        bind page, ask/page
+        bind entry, <import \{ boot \} from './app'\nboot()\n>
+        bind into, page-dir
+        bind title, name
+        bind work, base-join(ask/work, <page>)
+  report-page(built/bytes, page-started)
+  save program-started, now-ms()
+
+  # the page directory is found at run time from the executable, so the same binary runs wherever the app lands
+  save url, cask-given-or(ask/url, <>)
+  save driver, <boot(format!("\{\}/webview", cask::bundle_path()), false);>
+  fork test, is-truthy(url)
+    hold
+      save driver, <boot(String::from({json-text(<{url}>)}), true);>
+  save program
+    build-rust-program
+      make rust-ask
+        bind root, root
+        bind entry, ask/entry
+        bind driver, driver
+        bind work, ask/work
+        bind crate, crate-of(name)
+        bind target, target
+  save stamped, stamp-runtime-version(make(stamp-ask, bind(target, target), bind(native, program/native), bind(into, bundle/resources)))
+  stamp-update-key(make(key-stamp-ask, bind(identifier, app-identity(root)/identifier), bind(into, bundle/resources)))
+  publish-built
+    make publish-ask
+      bind publish, ask/publish
+      bind channel, ask/channel
+      bind page, base-join(bundle/resources, <webview>)
+      bind identifier, app-identity(root)/identifier
+      bind platform, target
+      bind runtime-version, stamped/hex
+
+  save exe, program/exe
+  fork test, is-truthy(exe)
+    hold
+      base-copy(exe, bundle/exe)
+      fork test, is-equal(target, <windows>)
+        hold
+          # the WebView2 loader is a DLL the executable links dynamically; cargo leaves it in the build directory and
+          # Windows refuses to start the app without it beside the executable, silently
+          save arch, <x64>
+          fork test, is-equal(read-architecture(), <arm64>)
+            hold
+              save arch, <arm64>
+          save build, base-join(program/project, <target/release/build>)
+          save loader, <>
+          fork test, base-exists(build)
+            hold
+              walk base-list(build)
+                take entry-item, like path-entry
+                save entry-name, entry-item/name
+                fork test, starts-with(entry-name, <webview2-com-sys->)
+                  hold
+                    save candidate, base-join(base-join(base-join(base-join(build, entry-name), <out>), arch), <WebView2Loader.dll>)
+                    fork test, base-exists(candidate)
+                      hold
+                        save loader, candidate
+                        halt
+          fork test, is-unequal(loader, <>)
+            hold
+              base-copy(loader, base-join(bundle/app, <WebView2Loader.dll>))
+      report-program(program-started, target)
+    miss
+      # the page and the cargo project are written; the executable is built on the target's own box
+      save facts, make list
+      facts/push(target)
+      save fields, make list
+      fields/push(field(<reason>, <This is not a {target} box, so the executable is built there.>))
+      fields/push(location(show-path(program/project, root)))
+      report
+        make skipped-item
+          bind glyph, <skipped>
+          bind verb, <build>
+          bind subject, <program>
+          bind duration, subtract(now-ms(), program-started)
+          bind facts, facts
+          bind fields, fields
+
+  finish-cask(root, bundle/app, <{name} built for {target}>)
+  back make(cask-made, bind(app, bundle/app))
+
+# the Android build: the page and the app's files as assets, the program as a dex, one signed APK, installed and
+# launched when a device is online
+task make-android-cask
+  take ask, like target-ask
+  like cask-made
+  mark async
+
+  save root, ask/root
+  save name, ask/name
+  save identifier, ask/identifier
+  save work, ask/work
+  generate-and-report(root, ask/page, ask/entry)
+
+  save assets, base-join(work, <assets>)
+  base-remove-all(assets)
+  base-make-folder(assets)
+  save page-started, now-ms()
+  save built
+    build-page
+      make page-ask
+        bind root, root
+        bind page, ask/page
+        bind entry, <import \{ boot \} from './app'\nboot()\n>
+        bind into, base-join(assets, <webview>)
+        bind title, name
+        bind work, base-join(work, <page>)
+  report-page(built/bytes, page-started)
+
+  save program-started, now-ms()
+  # the Activity the system starts: it runs the program's `boot`, which opens the window the Activity then shows
+  save url, cask-given-or(ask/url, <>)
+  save loaded, cask-given-or(ask/url, <webview>)
+  save start, <boot({json-text(<{loaded}>)}, false)>
+  fork test, is-truthy(url)
+    hold
+      save start, <boot({json-text(<{loaded}>)}, true)>
+  save program
+    build-android-program
+      make android-ask
+        bind root, root
+        bind entry, ask/entry
+        bind identifier, identifier
+        bind driver, cask-android-driver(start)
+        bind work, work
+  report-program(program-started, <android>)
+
+  # into the assets before they are packaged, so the app reads it from its own APK
+  save stamped, stamp-runtime-version(make(stamp-ask, bind(target, <android>), bind(native, program/native), bind(into, assets)))
+  stamp-update-key(make(key-stamp-ask, bind(identifier, identifier), bind(into, assets)))
+  publish-built
+    make publish-ask
+      bind publish, ask/publish
+      bind channel, ask/channel
+      bind page, base-join(assets, <webview>)
+      bind identifier, identifier
+      bind platform, <android>
+      bind runtime-version, stamped/hex
+  save apk
+    assemble-apk
+      make apk-ask
+        bind out, ask/out
+        bind name, name
+        bind identifier, identifier
+        bind version, ask/version
+        bind dex, program/dex
+        bind assets, assets
+        bind work, work
+        bind native, program/native
+  save found, android-device()
+  launch-on
+    found/missing
+    task
+      mark async
+      like void
+      launch-on-android(make(android-launch-ask, bind(serial, found/serial), bind(apk, apk), bind(identifier, identifier)))
+    <device>
+  finish-cask(root, apk, <{name} built for android, debug signed>)
+  back make(cask-made, bind(app, apk))
+
+# `term work --target <platform>`: the page served by the dev server with hot swaps, the cask built once with
+# `load-url` at it and launched, so a view edit lands inside the WebView with its signals kept. Returns when the app is
+# closed; the server lives as long as this process
+task work-cask
+  take input, like work-ask
+  like void
+  mark async
+
+  save root, resolve-path(current-directory(), input/root)
+  save target, input/target
+  save page, resolve-path(root, cask-given-or(input/page, default-page()))
+  save port, cask-port-or(input/port)
+  save started, now-ms()
+  save server, start-dev-server(make(dev-ask, bind(root, root), bind(entry, page), bind(port, port), bind(env, <webview>), bind(boot, true)))
+  save url, <http://localhost:{server/port}/>
+  # a service (section 11): the dev server's `start` item, the cask built inside this run, `Stopped` at the end
+  save open-facts, make list
+  open-facts/push(<--target {target}>)
+  open-run(make(run-open, bind(verb, <work>), bind(root, root), bind(facts, open-facts)))
+  save start-fields, make list
+  start-fields/push(field(<page>, show-path(page, root)))
+  report
+    make lifecycle-item
+      bind glyph, <done>
+      bind kind, <lifecycle>
+      bind verb, <start>
+      bind subject, url
+      bind duration, subtract(now-ms(), started)
+      bind fields, start-fields
+
+  save watch-state, make(cask-watch, bind(eye, make none), bind(closed, false))
+  tick watch-cask-files(root, server, watch-state)
+
+  fork
+    mark unsafe
+    save made
+      make-cask
+        make cask-ask
+          bind root, root
+          bind target, target
+          bind page, input/page
+          bind entry, input/entry
+          bind url, make(some, url)
+          bind sign, make none
+          bind dmg, false
+          bind version, make none
+          bind publish, make none
+          bind channel, make none
+    fork test, is-equal(target, <macos>)
+      hold
+        save name, app-identity(root)/name
+        save said, make list
+        said/push(<Edit a .tree file and the page swaps in place. Close the window to stop.>)
+        report(make(said-item, bind(glyph, <info>), bind(kind, <lifecycle>), bind(verb, <start>), bind(subject, name), bind(message, said)))
+        # spawned, not run synchronously: the dev server lives in this process and a blocking wait would starve it.
+        # The app's lines are ADAPTED (section 15), each an item tagged with the app's name, or passed through under --raw
+        save child, start-child(base-join(base-join(made/app, <Contents/MacOS>), name), make list)
+        close-child-input(child)
+        save bridge-state, make-bridge-state()
+        save bridge, make-bridge-child(bridge-state)
+        save pump-done, like channel, like boolean
+          make-channel()
+        tick pump-bridge-child(child, bridge-state, pump-done)
+        follow-child(bridge, name)
+        save pump-finished, pump-done/receive()
+        close-run(make(run-stopped, bind(verdict, <Stopped>), bind(uptime, true)))
+      miss
+        save said, make list
+        said/push(<The app is loading the dev server. Ctrl-C stops the server.>)
+        report(make(said-item, bind(glyph, <info>), bind(kind, <lifecycle>), bind(verb, <start>), bind(subject, <device>), bind(message, said)))
+        save stop-gate, like channel, like boolean
+          make-channel()
+        save holder, make(signal-holder, bind(id, 0))
+        save sig-id
+          listen-signal
+            <interrupt>
+            task
+              like void
+              fork
+                mark unsafe
+                stop-listening(holder/id)
+                tick stop-gate/send(true)
+                exit-process(close-run(make(run-interrupted, bind(verdict, <Stopped>), bind(failure, <interrupted>), bind(uptime, true))))
+              halt take
+                take problem
+                save dropped, problem
+        save holder/id, sig-id
+        save done-signal, stop-gate/receive()
+  halt take
+    take problem
+    stop-cask-watch(watch-state)
+    save close-err, server/close
+    close-err()
+    halt kink, problem
+  stop-cask-watch(watch-state)
+  save close-ok, server/close
+  close-ok()

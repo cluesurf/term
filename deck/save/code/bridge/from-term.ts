@@ -1,6 +1,6 @@
-// Lift compiled term-lang (@term/make) declarations into base schemas and records.
+// Lift compiled term-lang (@term/compiler) declarations into base schemas and records.
 //
-// A repository's .tree files are term-lang source. `@term/make` parses and mills them into a typed
+// A repository's .tree files are term-lang source. `@term/compiler` parses and mills them into a typed
 // program. This module translates the DATA-ONLY (function-free) part of that program into base: a
 // `form` becomes a Form, a `make` becomes a RecordNode, and a `host` path binding becomes an asset
 // record referencing bytes by hash. Behaviour (functions, tasks) is not data and is not lifted.

@@ -22,7 +22,7 @@
 // file did (a file that does not build for Rust compares its failure, on both sides), byte for byte apart from the
 // names the compiler derives from a source line (`walkHead<n>`), which the added lines move.
 //
-// A HOST DESCRIPTION (@term/bind, decision 002 of note/project/term/module-scope) is proven differently, because there
+// A HOST DESCRIPTION (@term/platform, decision 002 of note/project/term/module-scope) is proven differently, because there
 // the build binds an unimported type to NOTHING (an unknown type is a warning and is erased), so a right find MUST change
 // the emitted type. Whether a package is one is asked of the compiler (`describesHost`: a probe file with an unknown
 // type builds with a warning only under that deck), never copied from compile.ts. Each file is compiled as `term make`
@@ -56,24 +56,24 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realp
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { compileText, emitTypescript, textRequest } from '@term/make/code/compile/program-entry'
-import { emitRust as emitRustPort } from '@term/make/code/compile/rust-program'
-import { freshParseMemo, parseRemembered } from '@term/make/code/compile/loading-parses'
-import type { LoadHow, Source } from '@term/make/code/compile/loading'
-import type { Diagnostic } from '@term/make/code/parser/diagnostic'
-import type { ParseResult } from '@term/make/code/parser/tree'
-import type { Statement } from '@term/make/code/compile/node'
-import type { Unimported } from '@term/make/code/check/census'
-import { compileSeparateEntry } from '@term/call/code/work/build/separate-compiling'
-import { makeProjectResolver } from '@term/call/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/code/work/build/deck-finding'
-import { makeRoleReader } from '@term/call/code/work/build/role-reading'
+import { compileText, emitTypescript, textRequest } from '@term/compiler/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/compiler/code/compile/rust-program'
+import { freshParseMemo, parseRemembered } from '@term/compiler/code/compile/loading-parses'
+import type { LoadHow, Source } from '@term/compiler/code/compile/loading'
+import type { Diagnostic } from '@term/compiler/code/parser/diagnostic'
+import type { ParseResult } from '@term/compiler/code/parser/tree'
+import type { Statement } from '@term/compiler/code/compile/node'
+import type { Unimported } from '@term/compiler/code/check/census'
+import { compileSeparateEntry } from '@term/cli/code/work/build/separate-compiling'
+import { makeProjectResolver } from '@term/cli/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/cli/code/work/build/role-reading'
 import {
   faceDeckFinder,
   faceLeanReader,
   faceProjectResolver,
   faceRoleReader,
-} from '@term/call/code/work/build/host-faces'
+} from '@term/cli/code/work/build/host-faces'
 import { DECKS, REPO, TERM, packageCensus } from './scope-census'
 import { PARENT_ROOT, parentRoot } from './root'
 

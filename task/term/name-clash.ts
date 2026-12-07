@@ -8,7 +8,7 @@
  * fields it does not have.
  *
  * The failure surfaces in a THIRD file and names neither of the two. That is
- * what happened in `@term/call` on 2026-09-13: `roll.tree` and
+ * what happened in `@term/cli` on 2026-09-13: `roll.tree` and
  * `base-verbs.tree` each declared `show-ask`, and the error arrived as
  * `"show-ask" has no field "root"` pointing at `line/base.tree`, which declares
  * nothing. Five names in that one package had collided the same way and none of
@@ -32,8 +32,8 @@
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
 
 type GroupNode = Extract<Node, { kind: 'group' }>

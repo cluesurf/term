@@ -1,4 +1,4 @@
-// `pnpm term:builder-closure [--inside]`: which deck/make/code modules the port builder loads.
+// `pnpm term:builder-closure [--inside]`: which deck/compiler/code modules the port builder loads.
 //
 // The port builder runs `task/port-build.tree` on stage0 through `task/launch.mjs`. This tool computes the real
 // closure of both `task/launch.mjs` and the stage0-compiled `task/port-build.tree` program (its `.tree` load closure,
@@ -47,7 +47,7 @@ type UnitsManifest = {
 
 const ROOT = process.cwd()
 const inside = process.argv.includes('--inside')
-const code = 'deck/make/code'
+const code = 'deck/compiler/code'
 
 const sha = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex')
 
@@ -90,7 +90,7 @@ function recordPath(raw: string, unitSources: Map<string, string[]>, loaded: Set
     return
   }
 
-  const candidate = normalized.replace(/^deck\/make\/host\/port\/code\//, `${code}/`)
+  const candidate = normalized.replace(/^deck\/compiler\/host\/port\/code\//, `${code}/`)
 
   if (candidate.startsWith(`${code}/`)) {
     loaded.add(candidate.slice(code.length + 1).replace(/\.tree$|\.ts$/, ''))

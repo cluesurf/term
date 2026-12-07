@@ -24,8 +24,8 @@
 import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { installShims } from './pair/load'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/compiler/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is
@@ -176,12 +176,12 @@ function globCalls(): Call[] {
     '?ode/**',
     'deck/????/code/**',
     '**/draft.tree',
-    'deck/make/code/parser/tree.ts',
+    'deck/compiler/code/parser/tree.ts',
     // regular-expression punctuation a glob must NOT interpret
-    'deck/make+code/**',
-    'deck/(make)/**',
-    'deck/make$/**',
-    'deck/[make]/**',
+    'deck/compiler+code/**',
+    'deck/(compiler)/**',
+    'deck/compiler$/**',
+    'deck/[compiler]/**',
     'a.b/**',
     // the empty-segment case `**/` exists for
     '**/tree.ts',
@@ -217,7 +217,7 @@ async function pairs(): Promise<Pair[]> {
   installShims(['regex'])
 
   const typescript = (await import(
-    join(TERM, 'deck/make/host/port/code/compile/ts-names.ts')
+    join(TERM, 'deck/compiler/host/port/code/compile/ts-names.ts')
   )) as {
     toCamel: (name: string) => string
     toConstant: (name: string) => string
@@ -226,7 +226,7 @@ async function pairs(): Promise<Pair[]> {
   // the module the port build writes (task/port-build.ts), the one the compiler itself imports through the
   // `host/port/*` fallback, never `term make`'s copy under `host/code/`, which nothing rebuilds in step with this
   const term = (await import(
-    join(TERM, 'deck/make/host/port/code/term/name.ts')
+    join(TERM, 'deck/compiler/host/port/code/term/name.ts')
   )) as {
     toCamel: (name: string) => string
     toConstant: (name: string) => string

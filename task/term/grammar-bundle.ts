@@ -21,7 +21,7 @@ import { TERM_ROOT } from './root'
 const ROOT = TERM_ROOT
 const TERM_CONFIG = join(TERM_ROOT, 'tsconfig.json')
 
-// The closure walker is compiler code, reached by the Term package's `@term/make` paths, which the repository's own
+// The closure walker is compiler code, reached by the Term package's `@term/compiler` paths, which the repository's own
 // tsconfig does not map: run from the root (`pnpm term:grammar-bundle`), the script runs itself again under the Term
 // package's tsconfig
 if (process.env['TSX_TSCONFIG_PATH'] !== TERM_CONFIG) {
@@ -33,10 +33,10 @@ if (process.env['TSX_TSCONFIG_PATH'] !== TERM_CONFIG) {
   process.exit(again.status ?? 1)
 }
 
-const NOTE = join(TERM_ROOT, 'deck/mill/code/text/note')
-const LATEX = join(TERM_ROOT, 'deck/mill/code/text/latex')
-const MILL_TREE = join(TERM_ROOT, 'deck/mill/code/tree')
-const PACKAGE = join(TERM_ROOT, 'deck/deck/code/package')
+const NOTE = join(TERM_ROOT, 'deck/grammar/code/text/note')
+const LATEX = join(TERM_ROOT, 'deck/grammar/code/text/latex')
+const MILL_TREE = join(TERM_ROOT, 'deck/grammar/code/tree')
+const PACKAGE = join(TERM_ROOT, 'deck/package/code/package')
 
 type Grammar = {
   // where the baked module goes, and the task that gives the text
@@ -54,8 +54,8 @@ const asWritten = (source: string) => async () => readFileSync(source, 'utf8').r
 // the load closure of a mill entry, refused when the walk reports a problem
 function closureOf(entry: string): () => Promise<string> {
   return async () => {
-    const { grammarTextOf } = await import('@term/make/host/port/code/compile/mill-files-disk')
-    const { codeRootOnDisk, makeCodeRoots } = await import('@term/make/host/port/code/package-paths-disk')
+    const { grammarTextOf } = await import('@term/compiler/host/port/code/compile/mill-files-disk')
+    const { codeRootOnDisk, makeCodeRoots } = await import('@term/compiler/host/port/code/package-paths-disk')
     const codeRoots = makeCodeRoots()
     const { text, problems } = grammarTextOf(MILL_TREE, entry, dir => codeRootOnDisk(codeRoots, dir))
 
@@ -90,13 +90,13 @@ const GRAMMARS: Grammar[] = [
   {
     baked: join(PACKAGE, 'deck-grammar-text.tree'),
     task: 'deck-grammar-text',
-    header: closureHeader('deck/mill/code/tree/deck/mine.tree'),
+    header: closureHeader('deck/grammar/code/tree/deck/mine.tree'),
     text: closureOf(join(MILL_TREE, 'deck', 'mine.tree')),
   },
   {
     baked: join(PACKAGE, 'lock-grammar-text.tree'),
     task: 'lock-grammar-text',
-    header: closureHeader('deck/mill/code/tree/deck/lock/mine.tree'),
+    header: closureHeader('deck/grammar/code/tree/deck/lock/mine.tree'),
     text: closureOf(join(MILL_TREE, 'deck', 'lock', 'mine.tree')),
   },
 ]

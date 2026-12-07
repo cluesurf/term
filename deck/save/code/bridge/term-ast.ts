@@ -1,7 +1,7 @@
-// The slice of the milled term-lang AST (from @term/make) that the bridge reads.
+// The slice of the milled term-lang AST (from @term/compiler) that the bridge reads.
 //
 // Base defines this contract locally rather than depending on the compiler, so it stays
-// self-contained. A real `@term/make` `Program` is structurally assignable to `TermProgram`: each
+// self-contained. A real `@term/compiler` `Program` is structurally assignable to `TermProgram`: each
 // type here is a supertype of its compiler counterpart (extra fields on the real nodes, like `span`
 // and `type`, are permitted on assignment), so the mesh backend passes the milled program with no
 // cast. The bridge reads only what is declared here.

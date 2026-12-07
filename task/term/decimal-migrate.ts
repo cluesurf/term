@@ -19,24 +19,24 @@
 
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
-import type { CompileResult } from '@term/make/host/port/code/compile/program-entry'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
-import type { RoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectHands, projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText, emitTypescript, textRequest } from '@term/compiler/host/port/code/compile/program-entry'
+import type { CompileResult } from '@term/compiler/host/port/code/compile/program-entry'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import { spanOfNode as portSpanOfNode } from '@term/compiler/host/port/code/compile/mill-running'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf as portRoleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import type { RoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectHands, projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/host/port/code/work/preprocess/test-rewriting'
-import type { Span } from '@term/make/host/port/code/parser/diagnostic'
+} from '@term/cli/host/port/code/work/preprocess/test-rewriting'
+import type { Span } from '@term/compiler/host/port/code/parser/diagnostic'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
 type GroupNode = Extract<Node, { kind: 'group' }>

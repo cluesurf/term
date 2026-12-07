@@ -21,10 +21,10 @@
 
 import { readdirSync, readFileSync, existsSync, lstatSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { compileText } from '@term/make/host/port/code/compile/program-entry'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
 import { TERM_ROOT } from './root'
 
 // run from the Term root, the way every other term task is
@@ -54,7 +54,7 @@ const BACKENDS = onlyBackend === undefined ? ALL_BACKENDS : [onlyBackend]
 // (`check/arm.tree` replaced `check/arm.ts`, note/project/term/self-host/04-the-port-switch.md), the same set
 // task/port-build.ts compiles. Every other package counts only what sits under `code/term/`, the convention
 // self-hosting-0003 set before ports moved to their real paths.
-const LIBRARIES = new Set(['make', 'deck', 'flow', 'scan', 'test'])
+const LIBRARIES = new Set(['compiler', 'package', 'language-server', 'audit', 'test'])
 
 function treesUnder(dir: string, out: string[]): void {
   if (!existsSync(dir) || existsSync(join(dir, 'draft.tree'))) {
@@ -130,7 +130,7 @@ function main(): void {
       let why = ''
 
       try {
-        // the role and the lean surface: every toolchain port is written lean (@term/make's role.tree)
+        // the role and the lean surface: every toolchain port is written lean (@term/compiler's role.tree)
         const request = projectRequest(file, text, resolver, reader)
         request.env = env
         const result = compileText(request)

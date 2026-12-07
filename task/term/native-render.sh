@@ -1,6 +1,6 @@
 #!/bin/sh
 #
-# Does the Solid-style render runtime compile natively? Emits @term/site's `view/reactive`, `view/render` and the
+# Does the Solid-style render runtime compile natively? Emits @term/application's `view/reactive`, `view/render` and the
 # typed in-memory host `dom/native/memory/dom` for swift and kotlin through `pnpm term:native-emit`, then typechecks
 # the swift with swiftc. Exits non-zero while any swift file fails, so it can become a gate once it passes.
 #
@@ -22,7 +22,7 @@ for env in swift kotlin; do
   # the memory host is what swift and kotlin resolve the dom to (compile/native.ts, NATIVE_ENV_FALLBACK)
   for mod in view/reactive view/render dom/native/memory/dom; do
     name="$env-$(echo "$mod" | tr '/' '-')"
-    pnpm --silent --dir "$ROOT" term:native-emit "$env" "deck/site/code/$mod.tree" > "$OUT/$name.src" 2> "$OUT/$name.check"
+    pnpm --silent --dir "$ROOT" term:native-emit "$env" "deck/application/code/$mod.tree" > "$OUT/$name.src" 2> "$OUT/$name.check"
     echo "$env $mod: emitted $(wc -l < "$OUT/$name.src" | tr -d ' ') lines, $(grep -c . "$OUT/$name.check") check lines"
     [ "$env" = swift ] && written="$written $OUT/$name.src"
     [ "$env" = kotlin ] && kotlin_written="$kotlin_written $OUT/$name.src"

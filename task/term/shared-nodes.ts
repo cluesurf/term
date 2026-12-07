@@ -8,7 +8,7 @@
 // path reaching it, indices dropped), grouped by form and path set, largest first, 15 lines at most.
 //
 // A PLACE is an expression or a statement of the program, met once per standing in the pre-order of
-// deck/make/code/compile/place-walk.tree (fields as node.tree declares them, a node's `type` and `span` never entered; a
+// deck/compiler/code/compile/place-walk.tree (fields as node.tree declares them, a node's `type` and `span` never entered; a
 // type is entered only where place-walk.tree enters one, for the value arguments of a named type). The walk below is
 // that file written in TypeScript, in its declared order, and never a walk of `Object.keys`. An object standing at two
 // places is SHARED. The stages:
@@ -22,17 +22,17 @@
 // and exports nothing, so its file picks are written out here (the same dirs, the same step, the same generator), and
 // `emit-manifest.ts` imports `corpus` and `build` from this module. Two differences, both on purpose: a file is built
 // with its DECK's resolver, role and lean rules (what the CLI hands `compile`, task/term/step-census.ts), not the bare
-// stdlib resolver, which refused half of deck/make and deck/call; and its generated loop programs are not copied.
+// stdlib resolver, which refused half of deck/compiler and deck/call; and its generated loop programs are not copied.
 //
 // Exit 0 unless a stage asked for with --expect-zero holds sharing or a misstamped place (then 1), or usage (2).
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
-import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
 
 type Node = Record<string, any>
 
@@ -69,7 +69,7 @@ function treeFiles(dir: string, out: string[]): void {
   }
 }
 
-const DIRS = ['deck/base/code', 'deck/make/code', 'deck/test/code', 'deck/call/code', 'deck/site/code', 'deck/mark', 'test']
+const DIRS = ['deck/base/code', 'deck/compiler/code', 'deck/test/code', 'deck/cli/code', 'deck/application/code', 'deck/benchmark', 'test']
 
 // With `sample`: every mark benchmark, then files drawn without repeats by the seeded generator, `sample` in all. Without
 // it, pair-intervals' own picks: every 1/800th file, the marks, and 80 random files (a file may stand twice there, and
@@ -78,7 +78,7 @@ export function corpus(options: { sample?: number; seed: number }): Unit[] {
   const files: string[] = []
   for (const dir of DIRS) treeFiles(dir, files)
   const marks: string[] = []
-  treeFiles('deck/mark', marks)
+  treeFiles('deck/benchmark', marks)
   const random = lcg(options.seed)
   const wanted: string[] = []
   const seen = new Set<string>()
@@ -551,8 +551,8 @@ async function stamper(): Promise<{ stamp?: (program: Node[]) => Node[]; reason?
   try {
     // SHARED_NODES_STAMP names another module (an absolute path) exporting `stampPlaces`: how this tool's own stamped
     // stage is tested before compile/place-stamp exists
-    const path = process.env.SHARED_NODES_STAMP ?? '@term/make/host/port/code/compile/place-stamp'
-    const loaded = (await (process.env.SHARED_NODES_STAMP ? import(path) : import('@term/make/host/port/code/compile/place-stamp'))) as { stampPlaces?: (program: Node[]) => Node[]; default?: { stampPlaces?: (program: Node[]) => Node[] } }
+    const path = process.env.SHARED_NODES_STAMP ?? '@term/compiler/host/port/code/compile/place-stamp'
+    const loaded = (await (process.env.SHARED_NODES_STAMP ? import(path) : import('@term/compiler/host/port/code/compile/place-stamp'))) as { stampPlaces?: (program: Node[]) => Node[]; default?: { stampPlaces?: (program: Node[]) => Node[] } }
     const stampPlaces = loaded.stampPlaces ?? loaded.default?.stampPlaces
     if (typeof stampPlaces !== 'function') return { reason: `${path} has no stampPlaces` }
     return { stamp: stampPlaces }

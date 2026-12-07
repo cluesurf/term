@@ -1,0 +1,588 @@
+# The cask program: the app's cask entry compiled for the target's native backend with the cask runtime prepended, and
+# built by that platform's compiler. Swift for macOS and iOS (swiftc), Rust for Linux and Windows (cargo), Kotlin for
+# Android (kotlinc, then d8). Part of the port of deck/cli/code/cask.ts (cli-in-term-0032): its `buildProgram`,
+# `cargoManifest`, `buildRustProgram`, `caskAndroidDriver` and `buildAndroidProgram`.
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find trim, name text-trim
+  find ends-with, name text-ends-with
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/machine
+  find read-platform
+
+load @term/base/path
+  find join, name base-join
+  find directory, name base-directory
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find stat, name base-stat
+  find list, name base-list
+  find write-path, name base-write
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+load @term/base/file/remove
+  find remove-all, name base-remove-all
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/cli/cask-plan
+  find minimum-of
+  find driver-line
+  find simulator-entitlements
+  find rust-platform
+  find cargo-manifest, name plan-cargo-manifest
+
+load @term/compiler/compile/node
+  find statement
+
+load @term/compiler/compile/program-entry
+  find compile-request
+  find compile-result
+  find compile-text
+  find no-deck
+  find no-role
+  find no-lean
+  find no-mark
+
+load @term/compiler/compile/native-env
+  find native-env-of
+
+load @term/compiler/compile/runtime-prelude
+  find native-prelude
+
+load @term/compiler/package-paths-disk
+  find read-file-on-disk
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+
+load @term/cli/work/build/project-compiling
+  find project-hands
+
+load @term/cli/work/build/project-search
+  find running-stdlib-base
+
+load ./host-value
+  find is-truthy
+  find refuse
+  find raise-error
+
+load ./toolchain
+  find swift-flags
+  find android-tools
+
+load ./identity
+  find swift-module
+
+# the build's resolver: the build lane's port, where make.ts was docked (term-cli-in-term-0069)
+load ../build/project-resolving
+  find make-project-resolver
+
+load @term/cli/work/output/printer-input
+  find run-tool
+
+# the Swift, Rust and Kotlin emitters, where compile/swift.ts, rust.ts and kotlin.ts were docked until
+# term-self-host-001-0957: handed no wake and one program, as the faces handed them. The Rust and Kotlin emitters take
+# a `fail` slot that declares `halt failure`, and are handed one that halts, as the faces' fail throws (decision 086
+# rule 3, ruling 0979)
+load @term/compiler/compile/swift-program
+  find emit-swift
+  find swift-map-text
+  find swift-list-text
+
+load @term/compiler/compile/rust-program
+  find emit-rust
+
+load @term/compiler/compile/kotlin-program
+  find emit-kotlin
+  find hoist-kotlin-imports
+
+load @term/compiler/compile/program-warnings
+  find wake-group
+
+# what `buildProgram` is asked: the app's root, its cask entry, the top-level Swift line calling the program's `boot`,
+# the executable to write, where the intermediate Swift goes, the target (macos when not given) and the app's bundle
+# identifier, which an iOS simulator build carries in its entitlements
+form swift-ask
+  link root, like text
+  link entry, like text
+  link driver, like text
+  link exe, like text
+  link work, like text
+  link target
+    like text
+    need false
+  link identifier
+    like text
+    need false
+
+# the Swift written, and the native half as compiled, without the driver line: what the runtime version hashes
+form swift-built
+  link source, like text
+  link native, like text
+
+form rust-ask
+  link root, like text
+  link entry, like text
+  link driver, like text
+  link work, like text
+  link crate, like text
+  link target, like text
+
+# the cargo project, the executable when this machine is the target's own platform, and the native half
+form rust-built
+  link project, like text
+  link exe
+    like text
+    need false
+  link native, like text
+
+form android-ask
+  link root, like text
+  link entry, like text
+  link identifier, like text
+  link driver, like text
+  link work, like text
+  # `android`, whose chain reaches the toolkit hosts (native-dom-0006, device-layer-0013), or `kotlin`. Under bare
+  # `kotlin` a cask answered every device call with its `unavailable` fallback
+  link env
+    like text
+    need false
+
+form android-built
+  link dex, like text
+  link native, like text
+
+task write-program-file
+  take path, like text
+  take body, like text
+  like void
+  mark private
+
+  fork test, not(base-write(path, body))
+    hold
+      halt <the build could not write {path}>
+
+# the wake an emitter is handed here: none, as the faces handed one when no `wake` was given
+task no-wake
+  like list, like wake-group
+  mark private
+
+  back make list
+
+# the fail an emitter is handed here: a refused emit stops the build, as the faces' fail threw
+task emit-refused
+  take reason, like text
+  like boolean
+  mark private
+
+  halt <{reason}>
+
+# the first three diagnostics' messages, as the refusal names them
+task program-said
+  take diagnostics, like list, like diagnostic
+  like text
+  mark private
+
+  save said, make list
+  walk diagnostics
+    take one
+    fork test, is-below(said/length, 3)
+      hold
+        said/push(one/message)
+  back join(said, <; >)
+
+# the cask entry compiled in `env`, or the refusal naming the first three problems, through compile/program-entry.tree
+# `compile-text` over the project resolver's `caller-hands`, where compile/compile.ts was docked (item 2011)
+task compile-entry
+  take root, like text
+  take entry, like text
+  take env, like text
+  like compile-result
+  mark private
+
+  save text, base-read(entry)
+  save resolver, make-project-resolver(root, env)
+  save hands, project-hands(resolver)
+  save request
+    make compile-request
+      bind file, entry
+      bind source, make(some, text)
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, no-lean
+      bind mark-of, no-mark
+      bind env, env
+      bind hands, make(some, hands)
+  save result, compile-text(request)
+  fork test, not(result/ok)
+    hold
+      refuse(<the cask program failed to compile: {program-said(result/diagnostics)}>, <>)
+  back result
+
+# the native runtime prelude for a cask program (`macos`, `ios`, `rust`, `android`, `kotlin`), where compile/native.ts
+# was docked (item term-self-host-001-2011), with the Swift map and list runtimes handed in for Swift targets
+task program-prelude
+  take program, like list, like statement
+  take env-name, like text
+  take used-in, like text
+  like text
+  mark private
+
+  sift native-env-of(env-name)
+    case some
+      link env
+      sift native-prelude(program, env, read-file-on-disk, make(some, used-in), running-stdlib-base, swift-map-text, swift-list-text)
+        case built
+          link prelude
+          back prelude
+        case refused
+          link reason
+          raise-error(reason)
+          back <>
+    case none
+      raise-error(<unknown native env {env-name}>)
+      back <>
+
+# the release flags. `-wmo` lets generics specialize across the one module. `-enforce-exclusivity=unchecked` drops the
+# dynamic exclusivity check on every access to a class's stored property, which was about 3x of fannkuch-redux. It is
+# sound for emitted Term code because the emitter never creates an overlapping access
+# (note/project/term/compiler/codegen/ios.md, Build)
+task release-flags
+  like list, like text
+  mark private
+
+  save flags, make list
+  flags/push(<-O>)
+  flags/push(<-wmo>)
+  flags/push(<-enforce-exclusivity=unchecked>)
+  back flags
+
+# the cask program compiled to Swift, the cask runtime prepended, and `driver`, the top-level Swift line that calls
+# the program's `boot`
+task build-program
+  take ask, like swift-ask
+  like swift-built
+
+  save target, ask/target
+  fork test, not(is-truthy(target))
+    hold
+      save target, <macos>
+  # the platform's own env, not bare `swift`: its chain reaches the toolkit host a device module answers through
+  # (device-layer-0013)
+  save env, <macos>
+  fork test, is-equal(target, <ios>)
+    hold
+      save env, <ios>
+  save result, compile-entry(ask/root, ask/entry, env)
+
+  save swift, emit-swift(result/program, no-wake(), false)
+  save prelude, program-prelude(result/program, env, swift)
+  # a `boot` that can raise is `throws` in Swift, and the top-level line calling it says `try` (2026-10-04)
+  save line, driver-line(ask/driver, swift)
+  save parts, make list
+  parts/push(<import Foundation>)
+  parts/push(prelude)
+  parts/push(swift)
+  parts/push(line)
+  parts/push(<>)
+  save source, join(parts, <\n>)
+  save work, ask/work
+  save file, base-join(work, <app.swift>)
+  base-make-folder(work)
+  write-program-file(file, source)
+  base-make-folder(base-directory(ask/exe))
+
+  save release, release-flags()
+  fork test, is-equal(target, <ios>)
+    hold
+      # the iOS simulator SDK through xcrun. The stdlib's macOS package flags are not iOS modules and are not passed
+      save sdk-args, make list
+      sdk-args/push(<-sdk>)
+      sdk-args/push(<iphonesimulator>)
+      sdk-args/push(<--show-sdk-path>)
+      save sdk-said, run-wait(<xcrun>, sdk-args)
+      fork test, is-unequal(sdk-said/code, 0)
+        hold
+          halt <xcrun exited with code {sdk-said/code}: {bytes-to-text(sdk-said/error)}>
+      save sdk, text-trim(bytes-to-text(sdk-said/output))
+      # The app's entitlements in the binary's __entitlements section, where the simulator reads them: its identifier
+      # and its own keychain group (device-layer-0020). In the signature instead, the simulator refuses to launch it
+      save section, make list
+      fork test, is-truthy(ask/identifier)
+        hold
+          save entitlements, base-join(work, <entitlements.plist>)
+          write-program-file(entitlements, simulator-entitlements(ask/identifier))
+          section/push(<-Xlinker>)
+          section/push(<-sectcreate>)
+          section/push(<-Xlinker>)
+          section/push(<__TEXT>)
+          section/push(<-Xlinker>)
+          section/push(<__entitlements>)
+          section/push(<-Xlinker>)
+          section/push(entitlements)
+      save args, make list
+      args/push(<-sdk>)
+      args/push(<iphonesimulator>)
+      args/push(<swiftc>)
+      args/push(<-target>)
+      args/push(<arm64-apple-ios{minimum-of(<ios>)}-simulator>)
+      args/push(<-sdk>)
+      args/push(sdk)
+      walk release
+        take flag, like text
+        args/push(flag)
+      walk section
+        take flag, like text
+        args/push(flag)
+      args/push(<-module-name>)
+      args/push(swift-module())
+      args/push(<-o>)
+      args/push(ask/exe)
+      args/push(file)
+      run-tool(<xcrun>, args)
+    miss
+      save args, make list
+      walk swift-flags()
+        take flag, like text
+        args/push(flag)
+      walk release
+        take flag, like text
+        args/push(flag)
+      args/push(<-module-name>)
+      args/push(swift-module())
+      args/push(<-o>)
+      args/push(ask/exe)
+      args/push(file)
+      run-tool(<swiftc>, args)
+
+  save native-parts, make list
+  native-parts/push(prelude)
+  native-parts/push(swift)
+  back
+    make swift-built
+      bind source, file
+      bind native, join(native-parts, <\n>)
+
+# the manifest of the app's cargo project: the stdlib's own crate list (deck/base/code/native/rust/Cargo.toml) read at
+# build time so the two cannot drift, plus SQLite, plus each platform's toolkit under its own `cfg`
+task cargo-manifest
+  take crate, like text
+  take source, like text
+  like text
+
+  save own-text, <>
+  sift running-stdlib-base()
+    case some
+      link stdlib
+      fork test, is-unequal(stdlib, <>)
+        hold
+          save own, base-join(stdlib, <code/native/rust/Cargo.toml>)
+          fork test, base-exists(own)
+            hold
+              save own-text, base-read(own)
+    case none
+      save own-text, <>
+  back plan-cargo-manifest(crate, own-text, source)
+
+# compile the cask entry for rust into a cargo project at `<work>/cargo`, and build it when this machine is the
+# target's own platform. Elsewhere the project is checked with the runtime's stub half when cargo is here, and the
+# build happens on a box of that platform
+task build-rust-program
+  take ask, like rust-ask
+  like rust-built
+
+  save result, compile-entry(ask/root, ask/entry, <rust>)
+  save rust, emit-rust(result/program, no-wake(), false, emit-refused)
+  save prelude, program-prelude(result/program, <rust>, rust)
+  save parts, make list
+  parts/push(prelude)
+  parts/push(rust)
+  parts/push(<fn main() \{\n  {ask/driver}\n\}>)
+  parts/push(<>)
+  save source, join(parts, <\n>)
+  save project, base-join(ask/work, <cargo>)
+  base-make-folder(base-join(project, <src>))
+  write-program-file(base-join(project, <src/main.rs>), source)
+  write-program-file(base-join(project, <Cargo.toml>), cargo-manifest(ask/crate, source))
+
+  save version-args, make list
+  version-args/push(<--version>)
+  save cargo, false
+  fork
+    mark unsafe
+    save cargo-said, run-wait(<cargo>, version-args)
+    save cargo, is-equal(cargo-said/code, 0)
+  halt take
+    take problem
+    save cargo, false
+  save native-parts, make list
+  native-parts/push(prelude)
+  native-parts/push(rust)
+  save native, join(native-parts, <\n>)
+
+  fork test, is-equal(rust-platform(ask/target), read-platform())
+    hold
+      save build-args, make list
+      build-args/push(<build>)
+      build-args/push(<--release>)
+      build-args/push(<--quiet>)
+      run-tool(<cargo>, build-args, project)
+      save crate, ask/crate
+      save exe-name, crate
+      fork test, is-equal(ask/target, <windows>)
+        hold
+          save exe-name, <{crate}.exe>
+      back
+        make rust-built
+          bind project, project
+          bind exe, base-join(base-join(project, <target/release>), exe-name)
+          bind native, native
+
+  fork test, cargo
+    hold
+      # the emitted program against the runtime's signatures, on this platform's stub half
+      save check-args, make list
+      check-args/push(<check>)
+      check-args/push(<--quiet>)
+      run-tool(<cargo>, check-args, project)
+  back
+    make rust-built
+      bind project, project
+      bind native, native
+
+# The Activity a cask app starts at, its `program()` running `start` (the Kotlin of the program's first call), and the
+# two names the device runtimes ask of the app's host: `hostActivity()` and `hostPermissionAnswers`. They are written
+# HERE because this is what makes the cask the app's host; a program drawn in Android's own views or in Compose defines
+# them in its own host, so the cask runtime cannot (device-layer-0013)
+task cask-android-driver
+  take start, like text
+  like text
+
+  save lines, make list
+  lines/push(<class TermActivity : CaskActivity() \{>)
+  lines/push(<  override fun program() \{ {start} \}>)
+  lines/push(<\}>)
+  lines/push(<>)
+  lines/push(<fun hostActivity(): android.app.Activity? = cask.activity>)
+  lines/push(<>)
+  lines/push(<val hostPermissionAnswers = mutableListOf\<(Int) -\> Unit\>()>)
+  back join(lines, <\n>)
+
+# every `.class` file under `dir`, in the order the walk meets them
+task class-files
+  take dir, like text
+  take found, like list, like text
+  like void
+  mark private
+
+  walk base-list(dir)
+    take entry
+    save name, entry/name
+    save full, base-join(dir, name)
+    save stat, base-stat(full)
+    save deep, false
+    sift stat/kind
+      case directory
+        save deep, true
+      case file
+        save deep, false
+      case link
+        save deep, false
+      case other
+        save deep, false
+    fork test, deep
+      hold
+        class-files(full, found)
+      miss
+        fork test, text-ends-with(name, <.class>)
+          hold
+            found/push(full)
+
+# the cask program compiled to Kotlin with the cask runtime prepended, an Activity the build writes calling the
+# program's `boot`, compiled against android.jar and dexed
+task build-android-program
+  take ask, like android-ask
+  like android-built
+
+  save tools, android-tools()
+  save env, ask/env
+  fork test, not(is-truthy(env))
+    hold
+      save env, <android>
+  save result, compile-entry(ask/root, ask/entry, env)
+
+  save kotlin, emit-kotlin(result/program, no-wake(), false, emit-refused)
+  save prelude, program-prelude(result/program, env, kotlin)
+  # one package, the app's identifier, so the manifest's `.TermActivity` resolves; imports hoisted above everything
+  save parts, make list
+  parts/push(prelude)
+  parts/push(kotlin)
+  parts/push(ask/driver)
+  save hoisted, hoist-kotlin-imports(join(parts, <\n>))
+  save source, <package {ask/identifier}\n\n{hoisted}\n>
+  save work, ask/work
+  save file, base-join(work, <app.kt>)
+  save classes, base-join(work, <classes>)
+  save dex-dir, base-join(work, <dex>)
+  base-remove-all(classes)
+  base-remove-all(dex-dir)
+  base-make-folder(classes)
+  base-make-folder(dex-dir)
+  write-program-file(file, source)
+
+  # Term's types already rule out a null where a non-null is declared, so kotlinc's own null checks are dead weight:
+  # the three flags drop them (note/project/term/compiler/codegen/android.md, Build)
+  save kotlin-args, make list
+  kotlin-args/push(<-cp>)
+  kotlin-args/push(tools/platform)
+  kotlin-args/push(<-d>)
+  kotlin-args/push(classes)
+  kotlin-args/push(<-nowarn>)
+  kotlin-args/push(<-Xno-param-assertions>)
+  kotlin-args/push(<-Xno-call-assertions>)
+  kotlin-args/push(<-Xno-receiver-assertions>)
+  kotlin-args/push(file)
+  run-tool(<kotlinc>, kotlin-args)
+
+  save found, make list
+  class-files(classes, found)
+
+  # `--release`: d8's default is a debug dex, with debug information kept and no optimization of the bytecode
+  save dex-args, make list
+  dex-args/push(<--release>)
+  dex-args/push(<--lib>)
+  dex-args/push(tools/platform)
+  dex-args/push(<--min-api>)
+  dex-args/push(minimum-of(<android>))
+  dex-args/push(<--output>)
+  dex-args/push(dex-dir)
+  walk found
+    take one, like text
+    dex-args/push(one)
+  dex-args/push(tools/stdlib)
+  run-tool(base-join(tools/build-tools, <d8>), dex-args)
+
+  save native-parts, make list
+  native-parts/push(prelude)
+  native-parts/push(kotlin)
+  back
+    make android-built
+      bind dex, base-join(dex-dir, <classes.dex>)
+      bind native, join(native-parts, <\n>)

@@ -20,14 +20,14 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { assembleBundle, signBundle } from '@term/call/host/port/code/work/cask/apple'
-import { buildPage } from '@term/call/host/port/code/work/cask/page'
-import { buildProgram } from '@term/call/host/port/code/work/cask/program'
-import { generateBridge } from '@term/call/host/port/code/work/cask-generate/bridge'
+import { assembleBundle, signBundle } from '@term/cli/host/port/code/work/cask/apple'
+import { buildPage } from '@term/cli/host/port/code/work/cask/page'
+import { buildProgram } from '@term/cli/host/port/code/work/cask/program'
+import { generateBridge } from '@term/cli/host/port/code/work/cask-generate/bridge'
 import { TERM_ROOT, parentRoot } from '../root'
 
 const TERM = TERM_ROOT
-const CASK = join(TERM, 'deck/cask')
+const CASK = join(TERM, 'deck/native')
 const OUT = join(TERM, 'tmp/cask')
 const APP = join(CASK, 'test/bench')
 const NOTE = (): string => join(parentRoot(), 'note/project/term/cask/bench.md')
@@ -175,7 +175,7 @@ async function main(): Promise<void> {
     ...table,
     '',
     ...(stats ? ['hyperfine:', '', stats, ''] : []),
-    'The bench app is deck/cask/test/bench: a page that exits through the bridge the moment it runs, so cold start',
+    'The bench app is deck/native/test/bench: a page that exits through the bridge the moment it runs, so cold start',
     'to exit spans the executable, the window, the WebView, the page, one bridge message and the native exit. Time',
     'to first paint is process start to the `ready` line the cask prints from `on-ready`.',
     '',

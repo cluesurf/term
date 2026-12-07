@@ -1,4 +1,4 @@
-// Writes deck/make/code/compile/node-rebuild.tree: ONE rebuild step every walk shares (decision 044). Given a node and its
+// Writes deck/compiler/code/compile/node-rebuild.tree: ONE rebuild step every walk shares (decision 044). Given a node and its
 // new children, in the order compile/node-children.tree hands them out, it answers a FRESH parent: a new node, every
 // record between the node and a child made new too (a branch, a field value, a map entry, a parameter, a dock's parts),
 // and each child put where the old one stood. It never writes its input. Generated from compile/node.tree, as

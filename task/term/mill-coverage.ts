@@ -3,11 +3,11 @@
 // The per-file first-failure tally names what broke. Run from the Term root (the pnpm alias does).
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import { readMineGrammar, runMine, spanOfNode } from '@term/make/host/port/code/compile/mill-running'
-import { resolveMillImport } from '@term/make/host/port/code/compile/mill-files-disk'
-import { codeRootOnDisk, makeCodeRoots } from '@term/make/host/port/code/package-paths-disk'
-import { makeRoleReader, roleOf as readRoleOf } from '@term/call/host/port/code/work/build/role-reading'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import { readMineGrammar, runMine, spanOfNode } from '@term/compiler/host/port/code/compile/mill-running'
+import { resolveMillImport } from '@term/compiler/host/port/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/compiler/host/port/code/package-paths-disk'
+import { makeRoleReader, roleOf as readRoleOf } from '@term/cli/host/port/code/work/build/role-reading'
 import { PARENT_ROOT, TERM_ROOT, parentRoot } from './root'
 
 const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
@@ -20,13 +20,13 @@ const projectRoleOf = (root: string): ((file: string) => string | null) => {
 }
 
 const TERM = TERM_ROOT
-const MILL = join(TERM, 'deck/mill/code/tree')
+const MILL = join(TERM, 'deck/grammar/code/tree')
 const DECK = join(TERM, 'deck')
 
 // Every package's `.tree` code, not just the stdlib. Reading the stdlib is not reading the language: `site`
 // writes routes, `face` writes views, `zone` writes its own dialect, and a grammar proven on the stdlib alone was
 // proven on one package (found by pnpm term:mint-parity, 2026-08-31). `base` is the stdlib since 2026-10-02.
-const PACKAGES = ['base', 'site', 'face', ...(PARENT_ROOT ? ['zone'] : []), 'call', 'make', 'deck', 'flow', 'host', 'test', 'scan']
+const PACKAGES = ['base', 'application', 'interface', ...(PARENT_ROOT ? ['zone'] : []), 'cli', 'compiler', 'package', 'language-server', 'data', 'test', 'audit']
 
 // where a package lives: inside the Term tree, except zone, which moved to the repository's deck/zone on 2026-10-02
 // and still writes its own dialect, so it stays in the measure

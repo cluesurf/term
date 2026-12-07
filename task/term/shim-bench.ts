@@ -41,8 +41,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse, renderHead } from '@term/make/code/parser/tree'
-import type { Node as TreeNode } from '@term/make/code/parser/tree'
+import { parse, renderHead } from '@term/compiler/code/parser/tree'
+import type { Node as TreeNode } from '@term/compiler/code/parser/tree'
 import { TERM_ROOT } from './root'
 
 // the first `load ./x` or `load ../x` a file holds at any depth, through the one parser
@@ -1174,7 +1174,7 @@ type Env = {
 const sha = (file: string): string => createHash('sha256').update(readFileSync(file)).digest('hex')
 const LINE = join(TERM_ROOT, 'host', 'line.js')
 
-// what each target's build leaves in the out folder, named for bench.tree (deck/call/code/native-build.ts)
+// what each target's build leaves in the out folder, named for bench.tree (deck/cli/code/native-build.ts)
 const ARTIFACT: Record<string, string> = { node: 'bench.mjs', rust: 'bench', swift: 'bench', kotlin: 'bench.jar' }
 
 function buildFor(target: 'node' | NativeName): (file: string, work: string) => string {

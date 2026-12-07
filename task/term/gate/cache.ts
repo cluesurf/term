@@ -211,7 +211,7 @@ export function makeCache(root: string, term: string) {
         platform: 'node',
         format: 'esm',
         packages: 'external',
-        // the root's paths for EVERY file: one under a package with a tsconfig of its own (deck/flow) otherwise leaves
+        // the root's paths for EVERY file: one under a package with a tsconfig of its own (deck/language-server) otherwise leaves
         // its `@term/*` imports external, and what they reach drops out of the key
         tsconfig: 'tsconfig.json',
         logLevel: 'silent',

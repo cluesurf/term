@@ -22,20 +22,20 @@
 
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
-import { analyze as analyzePort, applyLint } from '@term/make/host/port/code/analyzer'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { leanOf as portLeanOf, makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { analyze as analyzePort, applyLint } from '@term/compiler/host/port/code/analyzer'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { leanOf as portLeanOf, makeRoleReader, roleOf as portRoleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+} from '@term/cli/host/port/code/work/preprocess/test-rewriting'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
 const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>

@@ -34,7 +34,7 @@ import {
   deriveSites,
   writeCatalogSized,
   readRows,
-} from '@term/make/host/port/code/compile/catalog-derive'
+} from '@term/compiler/host/port/code/compile/catalog-derive'
 
 function main(): void {
   const args = process.argv.slice(2)

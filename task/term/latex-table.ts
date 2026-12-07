@@ -1,5 +1,5 @@
 // THE LATEX COMMAND TABLE, generated from KaTeX's own registries: every symbol, function, environment and builtin
-// macro KaTeX knows, with the signature the reader needs to parse it, into deck/mill/code/text/latex/table.tree. The
+// macro KaTeX knows, with the signature the reader needs to parse it, into deck/grammar/code/text/latex/table.tree. The
 // reader (./read.tree beside it) is the parser and this table is its registry, the way @term/base/unit is the `note`
 // grammar's: what `\frac` takes is the table's to say, never the reader's to guess.
 //
@@ -21,8 +21,8 @@ import { pathToFileURL } from 'node:url'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
-const TABLE = join(TERM_ROOT, 'deck/mill/code/text/latex/table.tree')
-const GRAMMAR = join(TERM_ROOT, 'deck/mill/code/text/latex/mine.tree')
+const TABLE = join(TERM_ROOT, 'deck/grammar/code/text/latex/table.tree')
+const GRAMMAR = join(TERM_ROOT, 'deck/grammar/code/text/latex/mine.tree')
 
 // ---- the `\verb` rules at the end of the grammar ----
 //

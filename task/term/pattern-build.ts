@@ -20,39 +20,39 @@ import {
   emitTypescript,
   textRequest,
   type CallerHands,
-} from '@term/make/host/port/code/compile/program-entry'
+} from '@term/compiler/host/port/code/compile/program-entry'
 import {
   freshParseMemo,
   parseRemembered,
-} from '@term/make/host/port/code/compile/loading-parses'
+} from '@term/compiler/host/port/code/compile/loading-parses'
 import type {
   LoadHow,
   Maybe,
   Source,
   WalkedModule,
-} from '@term/make/host/port/code/compile/loading'
-import type { Program, Twin } from '@term/make/code/compile/node'
-import type { TokenSource } from '@term/make/host/port/code/parser/token'
+} from '@term/compiler/host/port/code/compile/loading'
+import type { Program, Twin } from '@term/compiler/code/compile/node'
+import type { TokenSource } from '@term/compiler/host/port/code/parser/token'
 import {
   applyPackageResolver,
   codeRootOnDisk,
   makeCodeRoots,
   stdlibResolverFrom,
-} from '@term/make/host/port/code/package-paths-disk'
+} from '@term/compiler/host/port/code/package-paths-disk'
 import {
   nativeCandidates,
   nativePrelude as nativePreludePort,
-} from '@term/make/host/port/code/compile/runtime-prelude'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+} from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
 import {
   emitSwift as emitSwiftPort,
   swiftListText,
   swiftMapText,
-} from '@term/make/host/port/code/compile/swift-program'
+} from '@term/compiler/host/port/code/compile/swift-program'
 import {
   emitKotlin as emitKotlinPort,
   hoistKotlinImports,
-} from '@term/make/host/port/code/compile/kotlin-program'
+} from '@term/compiler/host/port/code/compile/kotlin-program'
 import { nativeFlags } from './cask/native-flags'
 import { TERM_ROOT } from './root'
 

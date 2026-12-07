@@ -28,11 +28,11 @@
 //   pnpm term:lean-convert <file.tree> --commit    rewrite the file in place
 
 import { readFileSync, writeFileSync } from 'node:fs'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
-import { formatTree } from '@term/make/host/port/code/format/layout'
-import type { LayoutOptions } from '@term/make/host/port/code/format/layout'
-import { isDataFile } from '@term/make/host/port/code/compile/host-data'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/compiler/host/port/code/parser/tree'
+import { formatTree } from '@term/compiler/host/port/code/format/layout'
+import type { LayoutOptions } from '@term/compiler/host/port/code/format/layout'
+import { isDataFile } from '@term/compiler/host/port/code/compile/host-data'
 
 type GroupNode = Extract<Node, { kind: 'group' }>
 type NameNode = Extract<Node, { kind: 'name' }>

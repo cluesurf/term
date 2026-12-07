@@ -2,7 +2,7 @@
 //
 // Every `__term*` helper a prelude, a runtime shim or an inline runtime text defines lands in ONE namespace: the
 // emitted module, beside every other prelude spliced into it. A second `__termAt` (an inline text in
-// deck/call/code/work/item/emit.tree) broke every port on 2026-10-23. This lists every `__term*` name defined under
+// deck/cli/code/work/item/emit.tree) broke every port on 2026-10-23. This lists every `__term*` name defined under
 // the Term packages and fails when one name is defined with two different bodies. The same prelude written twice
 // (a `.tree` and the `.ts` it was ported from) has one body, and passes.
 //
@@ -29,7 +29,7 @@ const DECKS = rootAt >= 0 ? resolve(CALLER_CWD, process.argv[rootAt + 1]!) : joi
 
 // build output and caches, never a source of a prelude
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build', 'dist'])
-// a bundle (deck/flow/make/server.js is the language server, built from the very modules read here) repeats every
+// a bundle (deck/language-server/make/server.js is the language server, built from the very modules read here) repeats every
 // prelude it bundled, minified: a file this large is output, and is left out
 const BUNDLE_BYTES = 512 * 1024
 const EXTENSIONS = /\.(tree|ts|mts|cts|js|mjs|cjs)$/
