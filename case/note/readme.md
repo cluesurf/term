@@ -1,59 +1,71 @@
 # note
 
-A full-stack typed todo app written in pure Term using declarative views, Look styles, trie routing, persistent storage, and build-time safety proofs.
+A full-stack todo application and REST API written in pure Term, sharing one typed domain model across Web, Rust, iOS UIKit, and Android Jetpack Compose.
 
 ## Features
 
-- Persistent JSON file store (`NOTE_DATA`, defaults to `./data.json`) with automatic parent folder creation and formatted output.
-- Declarative REST API over `@term/application/http/http` (`route-server`, `make route`, `find-node`) serving `/health`, `/api/todos`, `/api/todos/:id`, `/api/todos/:id/toggle`, `/api/todos/:id/archive`, `/api/todos/completed`, `/api/stats`, progressive `/todos` forms, CORS headers, and `400`/`404`/`405` JSON errors.
-- Declarative SSR and reactive UI (`view` components + `code/style/look.tree` Look CSS) with light and dark `tone` tokens, automatic HTML escaping, inline progressive forms, status tabs, search/project/priority/tag filtering, and zero raw HTML or CSS strings.
-- Compile-time `tree` and `fuse` templates eliminating repetitive status predicates and route registrations.
-- Build-time checked bounds (`next-up-title`) and algebraic `rule` invariants proven by `term hold`.
-- Shared domain model and reactive `view` (`code/screen.tree` and `code/app.tree`) targeting Web, Rust, iOS UIKit, Android Jetpack Compose, and Compose Desktop from one codebase.
+- Saves tasks to a JSON file configured by `NOTE_DATA` (defaults to `./data.json`)
+- Serves a JSON REST API for creating, listing, filtering, updating, toggling, archiving, and deleting tasks, plus health and summary stats endpoints
+- Renders a server-side HTML interface with light and dark theme tokens, automatic HTML escaping, status tabs, search, and progressive forms
+- Proves domain invariants and list bounds at build time
+- Compiles the shared reactive screen to Web, Rust, iOS UIKit, Android Jetpack Compose, and Compose Desktop
 
-## Compared with TodoMVC and standard todo apps
+## Project layout
 
-Standard todo apps like TodoMVC or Todoist split the domain types, CSS styles, server routing, and mobile UIs across separate languages and runtimes. `note` defines the `todo`, `priority`, `status`, `todo-filter`, and `todo-stats` forms once in `code/model.tree` alongside verified bounds and `rule` laws, declares styling once in `code/style/look.tree`, declares UI components once with `@term/application` views, and builds for Node SSR/REST, native Rust, iOS UIKit, and Android Compose from the same tree sources.
+- [`code/model.tree`](./code/model.tree) defines the task domain types, filters, sorting, bounds checks, and compile-time proofs.
+- [`code/store.tree`](./code/store.tree) handles JSON persistence, timestamps, and CRUD operations.
+- [`code/view.tree`](./code/view.tree) and [`code/style/look.tree`](./code/style/look.tree) define the reactive web UI and light/dark stylesheet.
+- [`code/api.tree`](./code/api.tree) handles REST routing, query parsing, JSON validation, and error responses.
+- [`code/boot.tree`](./code/boot.tree) wires the HTTP server, REST API, and server-rendered pages together.
+- [`code/screen.tree`](./code/screen.tree) and [`code/app.tree`](./code/app.tree) define the shared native screen for iOS and Android.
+- [`test/todo.tree`](./test/todo.tree) runs unit tests, HTML escaping checks, persistence tests, and live HTTP integration tests.
 
-## What to read in the code
+## Sample commands
 
-- `code/model.tree`: Domain forms, `tree`/`fuse` status predicates, sorting/filtering, bounds checks, and `rule` laws proven at build time.
-- `code/store.tree`: Persistent JSON storage, UTC timestamps, and CRUD tasks.
-- `code/view.tree`: Declarative `@term/application` `view` components, reactive signals, and automatic XSS-safe SSR rendering.
-- `code/style/look.tree`: Declarative Look stylesheet with light/dark `tone` tokens, `base style`, `face` classes, `case` states, and responsive breakpoints.
-- `code/api.tree`: Declarative trie router (`route-server`), query/form parsing, JSON validation, and REST handlers.
-- `code/boot.tree`: `@term/application` server dispatcher (`route` + `host`) wiring the REST trie and declarative SSR views with `/base/style/look.css`.
-- `code/screen.tree` and `code/app.tree`: Shared reactive native screen for iOS UIKit and Android Compose.
-- `test/todo.tree`: Unit tests, declarative SSR XSS checks, Look CSS link checks, disk persistence tests, and live HTTP REST integration suite.
+Start the development server with live rebuilds:
 
-## Develop
-
-Boot the declarative SSR + Look CSS + REST web server (dev mode with live rebuild):
-
-```
-term boot dev --port 3456
+```sh
+term develop --port 3456
 ```
 
-Run checks, proofs, tests, and multi-target builds:
+Run with an isolated data file:
 
+```sh
+NOTE_DATA=/tmp/note-demo.json term run --port 3456
 ```
-term scan code/model.tree
-term form --check
+
+Check types, formatting, linting, proofs, and tests:
+
+```sh
+term check code/model.tree
+term format --check
 term lint
-term hold
+term prove
 term test
-term make --target uikit --entry code/app.tree
-term make --target compose --entry code/app.tree
-term make --target compose-android --entry code/app.tree
 ```
 
-## REST API
+Build native mobile and desktop targets from the shared screen:
 
+```sh
+term build --target uikit --entry code/app.tree
+term build --target compose --entry code/app.tree
+term build --target compose-android --entry code/app.tree
 ```
+
+## REST API examples
+
+Check server health and create a task:
+
+```sh
 curl http://127.0.0.1:3456/health
 curl -X POST http://127.0.0.1:3456/api/todos \
   -H 'content-type: application/json' \
   -d '{"title":"Ship release","project":"Core","priority":"urgent","tags":["api","release"]}'
+```
+
+Filter, inspect, update, toggle, archive, check stats, and clean up:
+
+```sh
 curl 'http://127.0.0.1:3456/api/todos?status=open&priority=urgent&sort=priority'
 curl http://127.0.0.1:3456/api/todos/1
 curl -X PATCH http://127.0.0.1:3456/api/todos/1 \
