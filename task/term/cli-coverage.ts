@@ -69,7 +69,7 @@ function namesVerb(text: string, verb: string): boolean {
 }
 
 // ONE COMMAND LINE of a test: the string literals directly inside one argument list or array (`term('build', '--emit',
-// target)`, `[LINE, 'self', 'search', '--range', r]`), or the words of one literal that runs the CLI (`'term build --emit
+// target)`, `[LINE, 'search', '--all']`), or the words of one literal that runs the CLI (`'term build --emit
 // node'`). A take is covered by a test only when its flag stands in the same line as its whole command path, after it
 // (term-cli-in-term-0230: a line naming `build` anywhere and `--output` anywhere had covered every --output)
 function commandLines(text: string): string[][] {

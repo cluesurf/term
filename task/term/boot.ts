@@ -131,7 +131,7 @@ async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
     refuse(`the site ${pin.site} is not a ${PACKAGE} repository (<namespace>/code)`)
   }
 
-  // the route a release of that registry and namespace has, so the key set is read where `term self install` reads it
+  // the route a release of that registry and namespace has, so the key set is read where `term fetch` reads it
   const namespace = pin.repository.slice(0, -'/code'.length)
   const route = releaseRoute(PACKAGE, {
     form: 'some',

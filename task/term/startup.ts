@@ -69,17 +69,17 @@ const CASES: Case[] = [
   { name: 'build --help', args: ['build', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   { name: 'unknown verb', args: ['nonesuch'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   // compiler-free: prints the shell completion script and touches no project
-  { name: 'completions', args: ['completions'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'complete', args: ['complete'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // the verbs the native term runs itself (item term-self-host-001-1409), each a compiler-free verb on a small input
   // that leaves the disk as it found it: stop on a port nothing serves, memory listing, create refused its folder
   { name: 'stop -p 59997', args: ['stop', '-p', '59997'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'memory list', args: ['memory', 'list'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'recall', args: ['recall'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   { name: 'create /dev/null/demo', args: ['create', '/dev/null/demo'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // show package, native since item term-self-host-001-1523 (its line item 1504): the Term root's own deck.tree, read only
   { name: 'show package', args: ['show', 'package'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // version, native since item term-self-host-001-1523 (its line item 1410): a target that names nothing is refused,
+  // bump, native since item term-self-host-001-1523 (its line item 1410): a target that names nothing is refused,
   // deck.tree left as it was
-  { name: 'version nope', args: ['version', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'bump nope', args: ['bump', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // clean, native since item term-self-host-001-1505: a target that names nothing is refused, nothing removed
   { name: 'clean nope', args: ['clean', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // unlink and check, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
@@ -140,7 +140,7 @@ function probeForwards(c: Case, standIn: string): boolean {
   return ran.status === FORWARD_CODE
 }
 
-// the build record's forwarded command lines ("term build", "term self list"), when the record sits beside the binary
+// the build record's forwarded command lines ("term build", "term show versions"), when the record sits beside the binary
 function recordForwarded(): string[] | undefined {
   if (bin === undefined) return undefined
   const record = join(dirname(bin), 'build.json')

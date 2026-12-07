@@ -183,11 +183,11 @@ term show symbol shout-post --budget 2000
 
 Symbol output orders the definition and doc comment first, then signature forms (`forms its signature names`), callers (`used by`), called task signatures (`calls`), and undefined call names (`calls that nothing it loads defines`), concluding with `<used> of <budget> tokens` (~4 chars per token, default `4000`). If the target definition exceeds half the budget, its signature header stays preserved.
 
-### Capability Roll Gating and Persistent Repo Memory (`term list`, `term memory`)
+### Capability Roll Gating and Persistent Repo Memory (`term list`, `term remember`, `term recall`, `term forget`)
 
 ```sh
 term list --diff main --strict
-term memory add "Ratios truncate toward zero" --name integer-ratio --kind decision
+term remember "Ratios truncate toward zero" --name integer-ratio --kind decision
 ```
 
-`term list [kind]` (`packages`/`deck`, `exceptions`/`exception` with `--private` and `--path`, `tasks`/`task`, `forms`, `dock`, `tell`, `kind`, `supervision`, `base`) accepts `--host <deck>`, `--json`, and `--diff <roll.json|git-ref>` (using `git archive` safely for refs). Any task gaining a native module emits a warning, so `--diff <ref> --strict` gates capability creep. Store durable facts in git-tracked `.base/@term/code/memory/<name>.md` + `index.md` (`term clean` preserves memory) using `term memory {add,list,search,show,remove}` with `--kind <decision|convention|constraint|reference|note>`, `--name <slug>`, and `--format json`.
+`term list [kind]` (`packages`/`deck`, `exceptions`/`exception` with `--private` and `--path`, `tasks`/`task`, `forms`, `dock`, `tell`, `kind`, `supervision`, `base`) accepts `--host <deck>`, `--json`, and `--diff <roll.json|git-ref>` (using `git archive` safely for refs). Any task gaining a native module emits a warning, so `--diff <ref> --strict` gates capability creep. Store durable facts in git-tracked `.base/@term/code/memory/<name>.md` + `index.md` (`term clean` preserves memory) using `term remember`, `term recall` (`--exact` or `-e` to show one fact by name), and `term forget` with `--kind <decision|convention|constraint|reference|note>`, `--name <slug>`, and `--format json`.
