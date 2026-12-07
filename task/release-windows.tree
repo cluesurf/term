@@ -1,44 +1,31 @@
-# The Windows step of `pnpm term:release` (D8, decided 2026-10-02: windows-x64 is built natively on an on-demand EC2
-# Windows machine and smoke-run in the same session). release.tree stages windows-x64 as it stages every platform, all
-# but its native part, and runs this (its `windows` command, a child of the release) with the environment it was
-# given, which holds the EC2 key (the publisher's alias runs the release under its secret store). This:
+# The Windows step of `pnpm term:release` (D8: windows-x64 is built natively on an on-demand EC2 Windows machine and
+# smoke-run in the same session). release.tree emits the Rust crate once and stages windows-x64 as it stages every
+# platform, all but its native binary, then runs this (its `windows` command, a child of the release) with the
+# environment it was given, which holds the EC2 key. This:
 #
-#   1  rents a machine (the library TERM_MACHINE_MODULE names, windows-x64, use release) with Node, Go, the MSVC build
-#      tools and Rust, ending itself after --hours whatever happens here
-#   2  says the toolchain's versions, and builds and runs a one-file Rust crate there: MSVC links on this machine
-#   3  BUILDS THE PAYLOAD'S NATIVE PART THERE: bin\term.exe (task/launcher/term.go) by Windows' own Go, brought back
-#      into the stage. The same source cross-built on this Mac is compared with it, digest for digest
+#   1  rents a machine (the library TERM_MACHINE_MODULE names, windows-x64, use release) with MSVC build tools and Rust
+#      (`needs: ["build"]`, zero Node, zero Go), ending itself after --hours whatever happens here
+#   2  ships the emitted Rust crate (`--crate <dir>`) to the machine and checks `rustc --version` & `cargo --version`
+#   3  BUILDS THE NATIVE BINARY THERE: `cargo build --release --locked --quiet`, and brings `target\release\term.exe`
+#      back into `<stage>\term\bin\term.exe`
 #   4  packs the stage here (task/release-pack.tree, as every platform is packed), and ships the tarball back
-#   5  SMOKE-RUNS THE TARBALL THERE: its sha256 read on the machine, unpacked by Windows' tar.exe into a fresh folder
-#      under a fresh profile, `term.exe --version`, `term.cmd --version`, and `term make` on a one-file project
+#   5  SMOKE-RUNS THE TARBALL THERE WITH ZERO NODE ON PATH: its sha256 read on the machine, unpacked by Windows'
+#      tar.exe into a fresh folder under a fresh profile, `$env:Path` stripped to System32 + SystemRoot, then
+#      `term\bin\term.exe --version` and `term\bin\term.exe make --plain --color never` on a one-file project
 #   6  destroys the machine, in a `finally`, after a failure or a signal too
 #
-# The payload is still the Node build (task/release.tree, "THE PAYLOAD IS THE NODE BUILD"), so term.exe is its one
-# native part today. When the native term lands (self-host item 0161) its cargo build joins step 3, on the toolchain
-# step 2 proves.
+# It speaks to release.tree in JSON lines on stdout, as the push and linux children do:
+# { form: 'tools' | 'native' | 'waiting' | 'smoke' | 'built' | 'failed', platform: 'windows-x64', ... }.
+# Every other line (the machine's own progress) is a note.
 #
-# It speaks to release.tree in JSON lines on stdout, as the push child does: { form: 'tools' | 'native' | 'smoke' |
-# 'built' | 'failed', ... }. Every other line (the machine's own progress) is a note.
+#   TERM_MACHINE_MODULE=<machine.ts> node host/line.js boot task/release.tree -- windows --crate <dir> --stage <dir>
+#     --out <tar.gz> [--hours 2] [--fail-at tools|native|packed|smoke] [--early]
 #
-#   TERM_MACHINE_MODULE=<machine.ts> node host/line.js boot task/release.tree -- windows --stage <dir> --out <tar.gz>
-#     [--hours 2] [--fail-at tools|native|packed|smoke]   throw at that step, to prove the machine still ends (never
-#     in a release) [--early]   started before the stage exists (THE EARLY START)
-#
-# THE EARLY START (term-self-host-001-1263). Renting and booting the machine took 3.3 minutes of the release of
-# 2026-11-11, and the toolchain check and the Windows build of term.exe most of the rest of its 6.6, all after the
-# other platforms were packed. With --early the release starts this child at its first step, before its port build, so
-# steps 1 to 3 run while the release builds and packs: the machine is rented, its toolchain checked and term.exe built
-# there, and then the child says `waiting` and reads its stdin. The release writes `go` once windows-x64 is staged, and
-# only then is term.exe brought into the stage, packed and smoke-run. Its stdin ending without `go` (the release failed
-# or ended first) is a failure here like any other, so the machine is destroyed as after one.
-#
-# Ported from task/release-windows.ts (item term-self-host-001-0717).
-#
-# THE MACHINE IS THE CALLER'S. Renting an EC2 Windows machine is the publisher's own library, not Term's, so the
-# module that does it is named by TERM_MACHINE_MODULE (the publisher's term:release alias names its own, run under the
-# zone that holds the EC2 key). Its calls: session({ platform, use, needs, hours, work }), shipIn(machine, from, to),
-# shipOut(machine, from, to), run(machine, command, { timeout }), runPowerShell(machine, script, { timeout }) and
-# redact(text).
+# THE EARLY START. With --early the release starts this child right after the Rust crate is emitted, before bundling
+# and macOS builds, so steps 1 to 3 run in parallel: the machine is rented, its Rust toolchain checked and term.exe
+# built there, and then the child says `waiting` and reads its stdin. The release writes `go` once windows-x64 is
+# staged, and only then is term.exe brought into the stage, packed and smoke-run. Its stdin ending without `go`
+# (the release failed or ended first) is a failure here like any other, so the machine is destroyed as after one.
 
 load ./release-pack
   find pack-payload
@@ -50,7 +37,6 @@ load @term/base/environment
 dock load
   load <node:fs>, name node-fs
   load <node:path>, name node-path
-  load <node:child_process>, name node-child
 
 # where the step keeps what it sends, under the profile of the machine's Administrator
 task remote-folder
@@ -60,8 +46,8 @@ task remote-folder
 form windows-context
   link stage, like text
   link out, like text
-  link cross, like text
-  link sent, like text
+  link crate, like text
+  link bin-name, like text
   link fail-at, like text
   link early, like boolean
   link machines, like dynamic
@@ -104,17 +90,16 @@ bind let-closed-stdout-go
 
 bind tools-said
   take text, like text
-  take crate, like text
   like dynamic
   case node
-    text <<({ form: "tools", text: $text, crate: $crate })>>
+    text <<({ form: "tools", platform: "windows-x64", text: $text })>>
 
 bind native-said
   take digest, like text
-  take cross, like text
+  take bytes, like number
   like dynamic
   case node
-    text <<({ form: "native", file: "bin/term.exe", digest: $digest, cross: $cross, same: $digest === $cross })>>
+    text <<({ form: "native", platform: "windows-x64", file: "bin/term.exe", digest: $digest, bytes: $bytes })>>
 
 bind smoke-said
   take digest, like text
@@ -122,7 +107,7 @@ bind smoke-said
   take made, like text
   like dynamic
   case node
-    text <<({ form: "smoke", digest: $digest, version: $version, made: $made })>>
+    text <<({ form: "smoke", platform: "windows-x64", digest: $digest, version: $version, made: $made })>>
 
 bind built-said
   take out, like text
@@ -135,12 +120,12 @@ bind failed-said
   take message, like text
   like dynamic
   case node
-    text <<({ form: "failed", message: $message })>>
+    text <<({ form: "failed", platform: "windows-x64", message: $message })>>
 
 bind waiting-said
   like dynamic
   case node
-    text <<({ form: "waiting" })>>
+    text <<({ form: "waiting", platform: "windows-x64" })>>
 
 # THE EARLY START's go: true once a line `go` arrives on stdin, false when stdin ends without one. stdin is let go
 # after, so it holds the process open no longer
@@ -167,6 +152,12 @@ bind digest-of
   case node
     text <<`sha256:${require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync($file)).digest("hex")}`>>
 
+bind file-bytes
+  take file, like text
+  like number
+  case node
+    text <require("node:fs").statSync($file).size>
+
 bind recursive-options
   like dynamic
   case node
@@ -182,11 +173,27 @@ bind force-options
   case node
     text <<({ force: true })>>
 
-# the cross build of the launcher here: Go for Windows on amd64, no C toolchain, its error captured
-bind cross-options
-  like dynamic
+# resolve the crate root containing Cargo.toml (either `<crate>` itself or its single `*-cargo` child), or empty text
+bind resolve-crate-root
+  take dir, like text
+  like text
   case node
-    text <<({ env: { ...process.env, GOOS: "windows", GOARCH: "amd64", CGO_ENABLED: "0" }, stdio: ["ignore", "ignore", "pipe"] })>>
+    text <<((fs_, path_) => { if (!$dir || !fs_.existsSync($dir)) return ""; if (fs_.existsSync(path_.join($dir, "Cargo.toml"))) return $dir; const subs_ = fs_.readdirSync($dir).filter((name_) => name_.endsWith("-cargo") && fs_.existsSync(path_.join($dir, name_, "Cargo.toml"))); return subs_.length === 1 ? path_.join($dir, subs_[0]) : "" })(require("node:fs"), require("node:path"))>>
+
+# read the release binary name from Cargo.toml ([[bin]] name, else [package] name, else "term")
+bind crate-bin-name
+  take crate-root, like text
+  like text
+  case node
+    text <<((toml_) => { const bin_ = /\[\[bin\]\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); if (bin_) return bin_[1]; const pkg_ = /\[package\][\s\S]*?\bname\s*=\s*"([^"]+)"/.exec(toml_); return pkg_ ? pkg_[1] : "term" })(require("node:fs").readFileSync(require("node:path").join($crate-root, "Cargo.toml"), "utf8"))>>
+
+# copy the crate into a clean upload directory (leaving out any local target/ or .cargo/config.toml)
+bind prepare-crate-upload
+  take from, like text
+  take into, like text
+  like void
+  case node
+    text <<((fs_, path_) => { fs_.rmSync($into, { recursive: true, force: true }); fs_.cpSync($from, $into, { recursive: true, filter: (source_) => { const rel_ = path_.relative($from, source_).split(path_.sep).join("/"); if (rel_ === "") return true; if (rel_ === "target" || rel_.startsWith("target/")) return false; if (rel_ === ".cargo/config.toml") return false; return true } }) })(require("node:fs"), require("node:path"))>>
 
 # the library TERM_MACHINE_MODULE names, from the folder the person typed the command in (INIT_CWD, which pnpm sets).
 # A CommonJS module's exports arrive on `default`
@@ -195,12 +202,6 @@ bind load-machines
   like dynamic
   case node
     text <<import(require("node:url").pathToFileURL(require("node:path").resolve(process.env.INIT_CWD ?? process.cwd(), $named)).href).then((loaded_) => loaded_.default ?? loaded_)>>
-
-bind timeout-of
-  take timeout, like number
-  like dynamic
-  case node
-    text <<({ timeout: $timeout })>>
 
 bind machine-run
   take machines, like dynamic
@@ -251,7 +252,7 @@ bind machine-instance
   case node
     text <$machine.instance>
 
-# the session the library rents: the work is called with the machine and the stop test, and the context
+# the session the library rents: MSVC build tools and Rust only (`needs: ["build"]`)
 bind open-session
   take machines, like dynamic
   take hours, like number
@@ -259,19 +260,13 @@ bind open-session
   take context, like dynamic
   like dynamic
   case node
-    text <<$machines.session({ platform: "windows-x64", use: "release", needs: ["node", "go", "build"], hours: $hours, work: (machine_, stopped_) => $work(machine_, stopped_, $context) })>>
+    text <<$machines.session({ platform: "windows-x64", use: "release", needs: ["build"], hours: $hours, work: (machine_, stopped_) => $work(machine_, stopped_, $context) })>>
 
 bind is-stopped
   take stopped, like dynamic
   like boolean
   case node
     text <Boolean($stopped())>
-
-bind ran-status
-  take ran, like dynamic
-  like dynamic
-  case node
-    text <$ran.status>
 
 bind ran-stdout
   take ran, like dynamic
@@ -298,7 +293,7 @@ bind holds-text
   case node
     text <$text.includes($part)>
 
-# what the smoke run printed, read as the original reads it: the digest there, the version, and the make's output
+# what the smoke run printed: the digest there, the version, and the make's output
 bind smoke-digest
   take text, like text
   like text
@@ -359,7 +354,7 @@ task halt-when-stopped
     hook hold
       call raise-error, text <stopped>
 
-# the stage holds a staged term/ (bin\term.cmd in it), and both paths are given
+# the stage holds a staged term/ (package.json in it), and both paths are given
 task check-staged
   take stage, like text
   take out, like text
@@ -379,10 +374,9 @@ task check-staged
               call node-path/join
                 read stage
                 text <term>
-                text <bin>
-                text <term.cmd>
+                text <package.json>
     hook hold
-      call raise-error, text <--stage \<dir\> holding a staged term/ (bin\\term.cmd in it) and --out \<tar.gz\> are needed>
+      call raise-error, text <--stage \<dir\> holding a staged term/ (package.json in it) and --out \<tar.gz\> are needed>
 
 # THE EARLY START: wait for the release's `go`, then for a staged term/. Without --early the stage was checked at the
 # start, so nothing waits
@@ -409,7 +403,7 @@ task wait-staged
         read context/stage
         read context/out
 
-# the smoke run's script, one PowerShell line each
+# the smoke run's script, one PowerShell line each: strips Node from $env:Path so term.exe runs purely natively
 task smoke-script
   like text
   save remote
@@ -424,19 +418,17 @@ task smoke-script
   call lines/push, text <if ($LASTEXITCODE -ne 0) \{ Write-Output "unpack failed $LASTEXITCODE"; exit 1 \}>
   call lines/push, text <$env:USERPROFILE = "$root\\home">
   call lines/push, text <$env:TERM_NEED = 'local'>
+  call lines/push, text <$env:Path = "$env:SystemRoot\\System32;$env:SystemRoot">
   call lines/push, text <$exe = & "$root\\run\\term\\bin\\term.exe" --version 2\>&1 | Out-String>
   call lines/push, text <$exeCode = $LASTEXITCODE>
-  call lines/push, text <$cmd = & "$root\\run\\term\\bin\\term.cmd" --version 2\>&1 | Out-String>
-  call lines/push, text <$cmdCode = $LASTEXITCODE>
   call lines/push, text <Set-Location "$root\\smoke\\sample">
-  call lines/push, text <$made = & "$root\\run\\term\\bin\\term.cmd" make --plain --color never 2\>&1 | Out-String>
+  call lines/push, text <$made = & "$root\\run\\term\\bin\\term.exe" make --plain --color never 2\>&1 | Out-String>
   call lines/push, text <$madeCode = $LASTEXITCODE>
   call lines/push, text <$hosted = (Get-ChildItem -Recurse -Name host) -join " ">
   call lines/push, text <Write-Output "exe $exeCode $($exe.Trim())">
-  call lines/push, text <Write-Output "cmd $cmdCode $($cmd.Trim())">
   call lines/push, text <Write-Output "make $madeCode $($made.Trim())">
   call lines/push, text <Write-Output "host $hosted">
-  call lines/push, text <if ($exeCode -ne 0 -or $cmdCode -ne 0 -or $madeCode -ne 0) \{ exit 1 \}>
+  call lines/push, text <if ($exeCode -ne 0 -or $madeCode -ne 0) \{ exit 1 \}>
   call lines/push, text <exit 0>
   send back
     call lines/join, text <\n>
@@ -451,58 +443,55 @@ task work-on-windows
   save machines, read context/machines
   save remote
     call remote-folder
-  # 2  the toolchain, and MSVC linking a crate
+  # 2  ship the emitted Rust crate and check rustc + cargo
   call machine-ship-in
     read machines
     read machine
-    read context/sent
-    read remote
+    read context/crate
+    text <{remote}\\crate>
   save tools
     call machine-run
       read machines
       read machine
-      text <node --version & go version & rustc --version & cargo --version>
+      text <rustc --version & cargo --version>
       code 120000
-  save crate
-    call machine-run
-      read machines
-      read machine
-      text <cd /d %USERPROFILE%\\{remote}\\crate && cargo build --release --quiet && target\\release\\term-release-crate.exe>
-      code 900000
   fork test
     hook test
       call or
         call not
           call is-exit-zero
-            read crate
-        call not
-          call holds-text
-            call ran-stdout
-              read crate
-            text <crate linked for x86_64>
+            read tools
+        call or
+          call not
+            call holds-text
+              call ran-stdout
+                read tools
+              text <rustc>
+          call not
+            call holds-text
+              call ran-stdout
+                read tools
+              text <cargo>
     hook hold
-      call raise-error, text <the Rust crate did not build and run with MSVC there:\n{ran-stdout(tools)}{ran-stdout(crate)}{ran-stderr(crate)}>
+      call raise-error, text <rustc and cargo are not ready on the Windows machine:\n{ran-stdout(tools)}{ran-stderr(tools)}>
   call say-line
     call tools-said
       call trimmed
         call ran-stdout
           read tools
-      call trimmed
-        call ran-stdout
-          read crate
   call fail-at
     read context/fail-at
     text <tools>
   call halt-when-stopped
     read stopped
 
-  # 3  the native part, by Windows' own Go
+  # 3  build the native binary with MSVC + cargo in release mode
   save built
     call machine-run
       read machines
       read machine
-      text <cd /d %USERPROFILE%\\{remote}\\launcher && set CGO_ENABLED=0&& set GOOS=windows&& set GOARCH=amd64&& go build -trimpath -ldflags "-s -w" -o term.exe term.go>
-      code 600000
+      text <cd /d %USERPROFILE%\\{remote}\\crate && set RUSTFLAGS=--remap-path-prefix=%USERPROFILE%=/term-build --remap-path-prefix=C:\\cargo=/cargo --remap-path-prefix=C:\\rustup=/rustup&& cargo build --release --locked --quiet>
+      code 2400000
   fork test
     hook test
       call not
@@ -515,35 +504,58 @@ task work-on-windows
     read context
   call halt-when-stopped
     read stopped
-  save exe
+  save bin-dir
     call node-path/join
       read context/stage
       text <term>
       text <bin>
+  call node-fs/mkdir-sync
+    read bin-dir
+    call recursive-options
+  save exe
+    call node-path/join
+      read bin-dir
       text <term.exe>
   call node-fs/rm-sync
     read exe
     call force-options
+  save pulled
+    call machine-ship-out
+      read machines
+      read machine
+      text <{remote}/crate/target/release/{context/bin-name}.exe>
+      read exe
   fork test
     hook test
-      call not
+      call and
+        call not
+          read pulled
+        call is-unequal
+          read context/bin-name
+          text <term>
+    hook hold
+      save pulled
         call machine-ship-out
           read machines
           read machine
-          text <{remote}/launcher/term.exe>
+          text <{remote}/crate/target/release/term.exe>
           read exe
+  fork test
+    hook test
+      call not
+        read pulled
     hook hold
-      call raise-error, text <term.exe was not built there:\n{ran-stdout(built)}{ran-stderr(built)}>
+      call raise-error, text <target\\release\\{context/bin-name}.exe was not built there:\n{ran-stdout(built)}{ran-stderr(built)}>
   save native
     call digest-of
       read exe
-  save cross-digest
-    call digest-of
-      read context/cross
+  save native-bytes
+    call file-bytes
+      read exe
   call say-line
     call native-said
       read native
-      read cross-digest
+      read native-bytes
   call fail-at
     read context/fail-at
     text <native>
@@ -559,7 +571,7 @@ task work-on-windows
     read context/fail-at
     text <packed>
 
-  # 5  the tarball there, read back, unpacked fresh and run
+  # 5  the tarball there, read back, unpacked fresh and run with zero Node on PATH
   save smoke
     call node-path/join
       call node-path/dirname
@@ -662,6 +674,7 @@ task work-on-windows
 task release-on-windows
   mark async
   take root, like text
+  take crate, like text
   take stage, like text
   take out, like text
   take hours, like number
@@ -673,7 +686,7 @@ task release-on-windows
   call let-closed-stdout-go
   fork
     mark unsafe
-    # with --early the stage is staged later (wait-staged), so only the two paths are asked for here
+    # with --early the stage is staged later (wait-staged), so only the paths are checked here
     fork test
       hook test
         read early
@@ -693,76 +706,27 @@ task release-on-windows
         call check-staged
           read stage
           read out
-    save launcher
-      call node-path/join
-        read root
-        text <task>
-        text <launcher>
-    # what is sent, beside the stage and never inside it: the launcher's source, a one-file crate, and later the
-    # tarball with a project to build
-    save sent
-      call node-path/join
-        call node-path/dirname
-          read stage
-        text <windows-sent>
-    call node-fs/rm-sync
-      read sent
-      call forced-options
-    call node-fs/mkdir-sync
-      call node-path/join
-        read sent
-        text <launcher>
-      call recursive-options
-    call node-fs/copy-file-sync
-      call node-path/join
-        read launcher
-        text <term.go>
-      call node-path/join
-        read sent
-        text <launcher>
-        text <term.go>
-    call node-fs/mkdir-sync
-      call node-path/join
-        read sent
-        text <crate>
-        text <src>
-      call recursive-options
-    call node-fs/write-file-sync
-      call node-path/join
-        read sent
-        text <crate>
-        text <Cargo.toml>
-      text <[package]\nname = "term-release-crate"\nversion = "0.0.0"\nedition = "2021"\n>
-    call node-fs/write-file-sync
-      call node-path/join
-        read sent
-        text <crate>
-        text <src>
-        text <main.rs>
-      text <fn main() \{\n    println!("crate linked for \{\}", std::env::consts::ARCH);\n\}\n>
-
-    # the same source cross-built here, for the comparison: reproducible Go builds are the same bytes on any host
-    save cross
+    save crate-root
+      call resolve-crate-root
+        read crate
+    fork test
+      hook test
+        call is-equal
+          read crate-root
+          text <>
+      hook hold
+        call raise-error, text <--crate \<dir\> holding Cargo.toml is needed>
+    save bin-name
+      call crate-bin-name
+        read crate-root
+    save upload
       call node-path/join
         call node-path/dirname
           read stage
-        text <term-cross.exe>
-    save go-arguments
-      make list
-    call go-arguments/push, text <build>
-    call go-arguments/push, text <-trimpath>
-    call go-arguments/push, text <-ldflags>
-    call go-arguments/push, text <-s -w>
-    call go-arguments/push, text <-o>
-    call go-arguments/push, read cross
-    call go-arguments/push
-      call node-path/join
-        read launcher
-        text <term.go>
-    call node-child/exec-file-sync
-      text <go>
-      read go-arguments
-      call cross-options
+        text <windows-crate>
+    call prepare-crate-upload
+      read crate-root
+      read upload
 
     save named
       call trimmed
@@ -773,7 +737,7 @@ task release-on-windows
           read named
           text <>
       hook hold
-        call raise-error, text <the Windows step rents a machine through the module TERM_MACHINE_MODULE names, and it is not set. A dry run can pack windows-x64 here instead: --windows-cross>
+        call raise-error, text <the Windows step rents a machine through the module TERM_MACHINE_MODULE names, and it is not set. A dry run on macOS can skip EC2 builds with --local-only>
     save machines
       call load-machines
         read named
@@ -783,8 +747,8 @@ task release-on-windows
       make windows-context
         bind stage, read stage
         bind out, read out
-        bind cross, read cross
-        bind sent, read sent
+        bind crate, read upload
+        bind bin-name, read bin-name
         bind fail-at, read fail-at
         bind early, read early
         bind machines, read machines

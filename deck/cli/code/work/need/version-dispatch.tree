@@ -45,6 +45,7 @@ load @term/base/text/number
 load @term/base/path
   find join, name dispatch-join
   find directory, name dispatch-directory
+  find file-name, name dispatch-file-name
 
 load @term/base/file/blocking
   find exists, name dispatch-exists
@@ -57,6 +58,10 @@ load @term/base/json
 load @term/base/environment
   find variable, name dispatch-variable
   find has-variable
+  find remove-variable
+
+load @term/base/machine
+  find read-platform, name dispatch-platform
 
 load @term/base/process
   find child
@@ -74,6 +79,8 @@ load @term/base/process/current
   find exit, name exit-process
   find listen, name listen-signal
   find stop-listening
+  find program-file, name dispatch-program-file
+  find is-single-executable
 
 load @term/base/process/signal
   find send-signal
@@ -87,6 +94,9 @@ load @term/cli/work/need/version-choice
   find split-flag
   find version-ask
 
+load @term/cli/work/need/version-install
+  find read-install
+
 load @term/cli/work/need/running-install
   find find-install-root
 
@@ -99,30 +109,45 @@ load @term/cli/work/need/choice-report
 
 # ---- the shapes ----
 
-# a signal heard before the child had started (<> for none), forwarded to it once it has
+# a signal heard before the child had started (<> for none), forwarded to it once it has, and the started child
 form forwarding
   mark shared
   link heard, like text
+  link children, like list, like child
 
 # ---- the halves of dispatch ----
 
-# this payload's version: package.json beside host/, `0.0.0` when it names none or cannot be read
+# this payload's version: package.json beside host/, else ../install.tree for a native release without package.json,
+# `0.0.0` when neither names one or can be read
 task read-running
   take host, like text
   like text
   mark private
 
-  fork
-    mark unsafe
-    save parsed, dispatch-parse(dispatch-read(dispatch-join(dispatch-directory(host), <package.json>)))
-    save version, field-text(parsed, <version>)
-    fork test, is-equal(version, <>)
-      hold
-        back <0.0.0>
-    back version
-  halt take
-    take problem
-    back <0.0.0>
+  save root, dispatch-directory(host)
+  save pkg, dispatch-join(root, <package.json>)
+  fork test, dispatch-exists(pkg)
+    hold
+      fork
+        mark unsafe
+        save parsed, dispatch-parse(dispatch-read(pkg))
+        save version, field-text(parsed, <version>)
+        fork test, is-unequal(version, <>)
+          hold
+            back version
+      halt take
+        take problem
+        save nothing-here, 0
+  save inst, dispatch-join(dispatch-directory(root), <install.tree>)
+  sift read-install(inst)
+    case some
+      link found
+      fork test, is-unequal(found/version, <>)
+        hold
+          back found/version
+    case none
+      save nothing-here, 0
+  back <0.0.0>
 
 # `Number(env.TERM_NEED_DEPTH ?? '0') || 0`: the handoffs counted so far, 0 when the variable is unset or no whole number
 task need-depth
@@ -165,7 +190,7 @@ task handoff-variables
   variables/set(<TERM_NEED_TRAIL>, trail)
   back variables
 
-# say why nothing ran: the closing item sets the exit code by the kind of failure, as every command's does
+# say why nothing ran and exit with the closing item's non-zero code
 task say-refused
   take host, like text
   take running, like text
@@ -175,7 +200,11 @@ task say-refused
   like void
   mark private
 
-  refuse-need(make(refuse-ask, bind(reason, reason), bind(running, running), bind(usage, usage), bind(argv, argv)))
+  save code, refuse-need(make(refuse-ask, bind(reason, reason), bind(running, running), bind(usage, usage), bind(argv, argv)))
+  fork test, is-equal(code, 0)
+    hold
+      save code, 1
+  exit-process(code)
 
 # the name base sends a signal by, for the number a child's end answers, the empty text for one it does not name
 task signal-name
@@ -211,15 +240,15 @@ task refusal-message
 
 # a signal heard while the child runs: passed on to it, or kept in `state` until it has started
 task forward-heard
-  take holder, like list, like child
   take state, like forwarding
   take signal, like text
   mark private
 
-  fork test, is-equal(holder/length, 0)
+  save children, state/children
+  fork test, is-equal(children/length, 0)
     hold
       save state/heard, signal
-  walk holder
+  walk children
     take one, like child
     send-child(one, signal)
 
@@ -240,8 +269,9 @@ task run-child
   mark async
   mark private
 
-  save state, make(forwarding, bind(heard, <>))
-  save holder, make list
+  save empty-children, like list, like child
+    make list
+  save state, make(forwarding, bind(heard, <>), bind(children, empty-children))
   save on-interrupt
     task
       like void
@@ -249,11 +279,11 @@ task run-child
   save on-terminate
     task
       like void
-      forward-heard(holder, state, <terminate>)
+      forward-heard(state, <terminate>)
   save on-hangup
     task
       like void
-      forward-heard(holder, state, <hangup>)
+      forward-heard(state, <hangup>)
   save interrupt-listening, listen-signal(<interrupt>, on-interrupt)
   save terminate-listening, listen-signal(<terminate>, on-terminate)
   save hangup-listening, listen-signal(<hangup>, on-hangup)
@@ -261,7 +291,10 @@ task run-child
   save failed, <>
   fork
     mark unsafe
-    holder/push(start-child(program, arguments, bind(environment, variables), bind(attached, true), bind(without, without)))
+    save spawned, start-child(program, arguments, bind(environment, variables), bind(attached, true), bind(without, without))
+    save next-children, state/children
+    next-children/push(spawned)
+    save state/children, next-children
   halt take
     take problem
     sift problem
@@ -277,7 +310,8 @@ task run-child
       say-refused(host, running, <term {version} could not start: {failed}>, argv, false)
       back
 
-  save started, get(holder, 0)
+  save current-children, state/children
+  save started, get(current-children, 0)
   fork test, is-unequal(state/heard, <>)
     hold
       send-child(started, state/heard)
@@ -294,7 +328,7 @@ task run-child
           save sent, send-signal(read-process()/id, name)
   exit-process(ended/code)
 
-# this version runs the command: its own line.js as a child, with the arguments as the command should see them
+# this version runs the command on Node: its own line.js as a child, with the arguments as the command should see them
 task run-here
   take host, like text
   take running, like text
@@ -314,7 +348,7 @@ task run-here
     arguments/push(one)
   run-child(host, running, running, read-process()/executable, arguments, variables, without, argv)
 
-# another version runs it: its own first module, or line.js for a version older than dispatch
+# another version's Node entry: its own first module, or line.js for a version older than dispatch
 task entry-of
   take dir, like text
   like text
@@ -326,12 +360,36 @@ task entry-of
       back need
   back dispatch-join(dir, <line.js>)
 
-# another version, the handshake's variables set for it
+# another version's native binary: `term/bin/term`, or `term/bin/term.exe` on Windows
+task native-binary-of
+  take other-term, like text
+  like text
+  mark private
+
+  save name, <term>
+  fork test, is-equal(dispatch-platform(), <win32>)
+    hold
+      save name, <term.exe>
+  back dispatch-join(dispatch-join(other-term, <bin>), name)
+
+# the node executable to run a legacy 2.x Node payload with: `node` when this process is a native binary, else this
+# process's own node executable
+task node-executable
+  like text
+  mark private
+
+  fork test, is-single-executable()
+    hold
+      back <node>
+  back read-process()/executable
+
+# another version, the handshake's variables set for it: a native 3.0+ payload runs `term/bin/term(.exe)` directly
+# with zero Node; a legacy 2.x Node payload (holding host/need.mjs or host/line.js) runs through `node <entry>`
 task hand-off
   take host, like text
   take running, like text
   take version, like text
-  take entry, like text
+  take other-term, like text
   take argv, like list, like text
   take depth, like number
   take trail, like text
@@ -339,11 +397,6 @@ task hand-off
   mark async
   mark private
 
-  save args, make list
-  args/push(entry)
-  walk argv
-    take one
-    args/push(one)
   save trail-parts, make list
   fork test, is-unequal(trail, <>)
     hold
@@ -352,7 +405,136 @@ task hand-off
     hold
       trail-parts/push(running)
   save variables, handoff-variables(version, <{add(depth, 1)}>, join(trail-parts, < >))
-  run-child(host, running, version, read-process()/executable, args, variables, no-names(), argv)
+
+  save native-bin, native-binary-of(other-term)
+  save other-host, dispatch-join(other-term, <host>)
+  save has-need, dispatch-exists(dispatch-join(other-host, <need.mjs>))
+  save has-line, dispatch-exists(dispatch-join(other-host, <line.js>))
+  fork test, and(dispatch-exists(native-bin), and(not(has-need), not(has-line)))
+    hold
+      run-child(host, running, version, native-bin, argv, variables, no-names(), argv)
+      back
+
+  save entry, entry-of(other-host)
+  save args, make list
+  args/push(entry)
+  walk argv
+    take one
+    args/push(one)
+  run-child(host, running, version, node-executable(), args, variables, no-names(), argv)
+
+# Native pre-console version dispatch (called from line/base.tree `before-console`).
+# Returns `false` when this running binary should continue in-process (the 2 ms fast path: 0 child spawns),
+# or exits / returns `true` when it handled the run (self re-exec to strip `+range`, handoff to another version,
+# or refusal).
+task dispatch-before-console
+  like boolean
+  mark async
+
+  save host, dispatch-join(find-install-root(), <host>)
+  save running, read-running(host)
+  save switch-to, dispatch-variable(<TERM_NEED_SWITCH>)
+  save depth, need-depth()
+  save trail, dispatch-variable(<TERM_NEED_TRAIL>)
+  save args, read-process()/arguments
+
+  # a child of a handoff (or of a self re-exec that stripped `+range`): be the version asked for, or refuse
+  fork test, is-unequal(switch-to, <>)
+    hold
+      fork test, is-unequal(switch-to, running)
+        hold
+          say-refused(host, running, <asked to run as term {switch-to}, and this is {running}>, args, false)
+          back true
+      remove-variable(<TERM_NEED_SWITCH>)
+      save switched-world, current-world(make(world-ask, bind(argv, args), bind(running, running)))
+      mark-used(make(version-ask, bind(home, switched-world/home), bind(version, running)))
+      back false
+
+  # `term self` and `term update` always run on the started binary. Without `+range`, continue in-process (0 spawns);
+  # with `+range` (e.g. `term +3.0.0 self show`), re-exec self with stripped argv and TERM_NEED_FLAG
+  save own, split-flag(args)
+  save verb, <>
+  fork test, is-above(own/argv/length, 0)
+    hold
+      save verb, get(own/argv, 0)
+  fork test, or(is-equal(verb, <self>), is-equal(verb, <update>))
+    hold
+      sift own/text
+        case some
+          link flag-text
+          save own-world, current-world(make(world-ask, bind(argv, own/argv), bind(running, running)))
+          mark-used(make(version-ask, bind(home, own-world/home), bind(version, running)))
+          save flagged, no-variables()
+          flagged/set(<TERM_NEED_FLAG>, flag-text)
+          flagged/set(<TERM_NEED_SWITCH>, running)
+          run-child(host, running, running, read-process()/executable, own/argv, flagged, no-names(), own/argv)
+          back true
+        case none
+          save own-world, current-world(make(world-ask, bind(argv, own/argv), bind(running, running)))
+          mark-used(make(version-ask, bind(home, own-world/home), bind(version, running)))
+          back false
+
+  save mode, <auto>
+  fork test, has-variable(<TERM_NEED>)
+    hold
+      save mode, dispatch-variable(<TERM_NEED>)
+  fork test, and(is-unequal(mode, <auto>), is-unequal(mode, <local>))
+    hold
+      say-refused(host, running, <TERM_NEED={mode} is neither auto nor local>, args, true)
+      back true
+
+  save world, current-world(make(world-ask, bind(argv, args), bind(running, running)))
+  save chosen, choose-version(world)
+  save argv, chosen/argv
+  save version, <>
+  sift chosen/choice
+    case refuse
+      link reason
+      say-refused(host, running, reason, argv, true)
+      back true
+    case load
+      link load-version
+      save loaded, load-needed(make(load-ask, bind(choice, chosen/choice), bind(running, running), bind(local, is-equal(mode, <local>)), bind(argv, argv)))
+      fork test, is-equal(loaded, <>)
+        hold
+          exit-process(3)
+          back true
+      save version, loaded
+    case run
+      link run-version
+      save version, run-version
+
+  fork test, is-equal(version, running)
+    hold
+      mark-used(make(version-ask, bind(home, world/home), bind(version, running)))
+      # fast path: same version and no `+range` argument stripped -> continue in-process with 0 child spawns
+      fork test, is-equal(argv/length, args/length)
+        hold
+          back false
+      # `+range` was stripped (e.g. `term +3.0.0 make`): re-exec self with stripped argv and TERM_NEED_SWITCH
+      save self-vars, no-variables()
+      self-vars/set(<TERM_NEED_SWITCH>, running)
+      run-child(host, running, running, read-process()/executable, argv, self-vars, no-names(), argv)
+      back true
+
+  fork test, is-minimum(depth, 3)
+    hold
+      save seen, make list
+      walk split(trail, < >)
+        take part
+        fork test, is-unequal(part, <>)
+          hold
+            seen/push(part)
+      seen/push(running)
+      seen/push(version)
+      save shown, join(seen, <, >)
+      say-refused(host, running, <term handed over {add(depth, 1)} times without settling ({shown})>, argv, false)
+      back true
+
+  mark-used(make(version-ask, bind(home, world/home), bind(version, version)))
+  save other-term, dispatch-join(dispatch-join(dispatch-join(world/home, <code>), version), <term>)
+  hand-off(host, running, version, other-term, argv, depth, trail)
+  back true
 
 task dispatch
   take host, like text
@@ -419,6 +601,7 @@ task dispatch
       save loaded, load-needed(make(load-ask, bind(choice, chosen/choice), bind(running, running), bind(local, is-equal(mode, <local>)), bind(argv, argv)))
       fork test, is-equal(loaded, <>)
         hold
+          exit-process(3)
           back
       save version, loaded
     case run
@@ -445,11 +628,19 @@ task dispatch
       back
 
   mark-used(make(version-ask, bind(home, world/home), bind(version, version)))
-  save entry, entry-of(dispatch-join(dispatch-join(dispatch-join(world/home, <code>), version), <term/host>))
-  hand-off(host, running, version, entry, argv, depth, trail)
+  save other-term, dispatch-join(dispatch-join(dispatch-join(world/home, <code>), version), <term>)
+  hand-off(host, running, version, other-term, argv, depth, trail)
 
-# the payload's host/, where the bundle `host/need.mjs` is: the running install's (work/need/running-install.tree,
-# decision 006 of term-cli-in-term), never this module's own address
-host here, dispatch-join(find-install-root(), <host>)
+# When bundled and invoked directly as `host/need.mjs` (legacy Node entry), run `dispatch` on load.
+# When loaded by `line/base.tree`, this is pruned on Rust and a no-op on Node so `line.js` never runs dispatch on import.
+task boot-dispatch
+  like boolean
 
-tick dispatch(here)
+  save entry, dispatch-file-name(dispatch-program-file())
+  fork test, is-equal(entry, <need.mjs>)
+    hold
+      tick dispatch(dispatch-join(find-install-root(), <host>))
+      back true
+  back false
+
+host dispatch-booted, boot-dispatch()

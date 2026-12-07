@@ -5,14 +5,17 @@
 //   1. takes this platform's release payload as `pnpm run release --dry` wrote it, or one given with --from, or with
 //      --build builds it (task/release.tree --dry --platform <this> --out <temp>), payload gate and all
 //   2. installs it into a temporary HOME, under .base/@term/code/code/<version>/term, as the loader does
-//   3. in a project in the system temporary folder, outside any checkout, runs the installed `term`: make (its stdlib
+//   3. checks the payload carries the native binary (term/bin/term or term/bin/term.exe on Windows), no node_modules,
+//      and no host/line.js, then runs `term --version`, `term self --help`, and `term make` with PATH=/usr/bin:/bin
+//      (zero Node on PATH)
+//   4. in a project in the system temporary folder, outside any checkout, runs the installed `term`: make (its stdlib
 //      units must be named `_term_base_...`), test, boot from the project, boot from another folder, boot --out and
 //      the bundle run (its -v, --help, an unknown command, and a report through @term/cli/item), and the same project
 //      with link/@term/base linked into this checkout
-//   4. reads every file the runs wrote into the project (host/, the --out bundle, not the .base/ cache) for a machine
+//   5. reads every file the runs wrote into the project (host/, the --out bundle, not the .base/ cache) for a machine
 //      path: the temporary folder, the HOME, the install and this checkout, each also flattened the way a unit name
 //      flattens a path (`Users_x_.base__term_...`), and every command's output for this checkout's path
-//   5. checks the payload carries term/host/compile.mjs, stage0 of the fixpoint chain `pnpm term:boot` fetches
+//   6. checks the payload carries term/host/compile.mjs, stage0 of the fixpoint chain `pnpm term:boot` fetches
 //      (decision 126 of change 001-finish-self-host), and that it exports the seven names port-build loads from stage0
 //      (task/stage0/closure.tree stage0-sources)
 //
@@ -24,7 +27,7 @@
 //                                                        term/, such as an install's code/<version>)
 //   npx tsx task/term/release-user.ts --keep             keep the temporary folder and print its path
 //
-// Prints `release-user: N pass, M fail`, exits 1 on a failure. Skipped on Windows (the launcher is bin\term.cmd).
+// Prints `release-user: N pass, M fail`, exits 1 on a failure.
 
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -57,8 +60,17 @@ function flagValue(flag: string): string | undefined {
 // the payload name of this machine, as task/release.tree `platforms` names it
 function platformName(): string {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x64'
+  const os = process.platform === 'darwin' ? 'darwin' : process.platform === 'win32' ? 'windows' : 'linux'
 
-  return `${process.platform === 'darwin' ? 'darwin' : 'linux'}-${arch}`
+  return `${os}-${arch}`
+}
+
+function binaryName(): string {
+  return process.platform === 'win32' ? 'term.exe' : 'term'
+}
+
+function binaryPath(root: string): string {
+  return join(root, 'term', 'bin', binaryName())
 }
 
 // the last lines of a run's output, for a failure's note
@@ -168,6 +180,24 @@ function personEnv(home: string): NodeJS.ProcessEnv {
   return env
 }
 
+// a person's shell with zero Node on PATH: proves the released binary runs natively without Node.js
+function zeroNodeEnv(home: string): NodeJS.ProcessEnv {
+  const env = personEnv(home)
+
+  if (process.platform === 'win32') {
+    const sysRoot = process.env.SystemRoot ?? 'C:\\Windows'
+    const minimal = `${sysRoot}\\System32;${sysRoot}`
+    env.PATH = minimal
+    env.Path = minimal
+  } else {
+    env.PATH = '/usr/bin:/bin'
+  }
+
+  env.TERM_NEED = 'local'
+
+  return env
+}
+
 const PROJECT_FILES: Record<string, string> = {
   'deck.tree': 'deck @probe/user\n  mark <0.0.1>\n  test ./test\n',
   'code/helper.tree': 'load @term/base/text\n  find trim\n\ntask answer\n  take who, like text\n  like number\n  save said, trim(who)\n  back 3\n',
@@ -209,7 +239,7 @@ function payload(work: string): string | undefined {
       cpSync(join(given, 'term'), join(unpacked, 'term'), { recursive: true, verbatimSymlinks: true })
     }
 
-    return existsSync(join(unpacked, 'term', 'host', 'line.js')) ? unpacked : undefined
+    return existsSync(binaryPath(unpacked)) ? unpacked : undefined
   }
 
   if (!process.argv.includes('--build')) {
@@ -217,7 +247,7 @@ function payload(work: string): string | undefined {
     const untar = run('tar', ['-xzf', tarball, '-C', unpacked], work, process.env)
     ok('the release payload unpacks', untar.status === 0, tail(untar.text))
 
-    return existsSync(join(unpacked, 'term', 'host', 'line.js')) ? unpacked : undefined
+    return existsSync(binaryPath(unpacked)) ? unpacked : undefined
   }
 
   const out = join(work, 'release')
@@ -238,12 +268,6 @@ function payload(work: string): string | undefined {
 }
 
 async function main(): Promise<void> {
-  if (process.platform === 'win32') {
-    console.log('release-user: 0 pass, 0 fail (skipped on Windows)')
-
-    return
-  }
-
   // the payload is built by `pnpm run release --dry`, never here by default: building it takes as long as the board
   // gives this whole suite, and the board has no step that writes it (a fresh clone has none). So a missing one is a
   // skip, said in one line at once, as a suite missing its device or toolchain is (task/term/test.ts reads a clean
@@ -305,6 +329,10 @@ function check(work: string, stage0Names: string[]): void {
   }
 
   ok('the payload carries LICENSE and NOTICE', existsSync(join(unpacked, 'term', 'LICENSE')) && existsSync(join(unpacked, 'term', 'NOTICE')))
+  const nativeBin = binaryPath(unpacked)
+  const nativeHead = existsSync(nativeBin) ? readFileSync(nativeBin).subarray(0, 2) : Buffer.alloc(0)
+  ok(`the payload carries the native binary term/bin/${binaryName()}`, existsSync(nativeBin) && nativeHead.toString('ascii') !== '#!')
+  ok('the payload carries no node_modules and no host/line.js', !existsSync(join(unpacked, 'term', 'node_modules')) && !existsSync(join(unpacked, 'term', 'host', 'line.js')))
 
   // 0. stage0 of the fixpoint chain (decision 126): term/host/compile.mjs, loaded by a plain node outside any checkout,
   // exporting every name port-build calls on a stage0
@@ -330,15 +358,16 @@ function check(work: string, stage0Names: string[]): void {
   mkdirSync(install, { recursive: true })
   cpSync(join(unpacked, 'term'), join(install, 'term'), { recursive: true, verbatimSymlinks: true })
 
-  const term = join(install, 'term', 'bin', 'term')
+  const term = join(install, 'term', 'bin', binaryName())
   const env = personEnv(home)
+  const noNodeEnv = zeroNodeEnv(home)
   const project = join(work, 'project')
   // another folder at ANOTHER DEPTH than the project: a unit named by a path from its build's root is right at one
   // depth and unresolvable at any other (2.9.0 stored them under one name for every root)
   const elsewhere = join(work, 'else', 'where', 'deeper')
   const outputs: { name: string; text: string }[] = []
-  const say = (name: string, args: string[], cwd: string): Ran => {
-    const ran = run(term, args, cwd, env)
+  const say = (name: string, args: string[], cwd: string, runEnv: NodeJS.ProcessEnv = env): Ran => {
+    const ran = run(term, args, cwd, runEnv)
     outputs.push({ name, text: ran.text })
 
     return ran
@@ -347,9 +376,15 @@ function check(work: string, stage0Names: string[]): void {
   writeProject(project)
   mkdirSync(elsewhere, { recursive: true })
 
-  // 1. term make: exit 0, the stdlib's units named by their deck, never by a path from the project
-  const made = say('make', ['make'], project)
-  ok('term make builds the project', made.status === 0, tail(made.text))
+  // 0b. zero-Node execution (PATH=/usr/bin:/bin on POSIX): --version and self --help run without Node
+  const ver = say('version (zero-Node)', ['--version'], elsewhere, noNodeEnv)
+  ok('term --version runs with zero Node on PATH', ver.status === 0 && ver.text.includes(version), `exit ${ver.status}: ${tail(ver.text)}`)
+  const selfHelp = say('self --help (zero-Node)', ['self', '--help'], elsewhere, noNodeEnv)
+  ok('term self --help runs with zero Node on PATH', selfHelp.status === 0 && selfHelp.text.trim() !== '', `exit ${selfHelp.status}: ${tail(selfHelp.text)}`)
+
+  // 1. term make with zero Node on PATH: exit 0, the stdlib's units named by their deck, never by a path from the project
+  const made = say('make (zero-Node)', ['make'], project, noNodeEnv)
+  ok('term make builds the project with zero Node on PATH', made.status === 0, tail(made.text))
   const units = existsSync(join(project, 'host', '.unit')) ? readdirSync(join(project, 'host', '.unit')) : []
   ok('term make writes the stdlib units it imports, named _term_base_...', units.includes('_term_base_code_text.ts'), units.slice(0, 6).join(' '))
   ok('no unit is named by a path out of the project', !units.some(name => name.startsWith('.')), units.filter(name => name.startsWith('.')).slice(0, 2).join(' '))
@@ -366,23 +401,23 @@ function check(work: string, stage0Names: string[]): void {
   const out = join(project, 'out')
   const booted = say('boot --out', ['boot', join(project, 'code', 'base.tree'), '--out', out], elsewhere)
   ok('term boot --out writes the bundle', booted.status === 0 && existsSync(join(out, 'run.mjs')), tail(booted.text))
-  const bundled = run('node', [join(out, 'run.mjs'), 'say', '--who', 'you'], elsewhere, env)
+  const bundled = run(process.execPath, [join(out, 'run.mjs'), 'say', '--who', 'you'], elsewhere, env)
   ok('the --out bundle runs', bundled.status === 3, `exit ${bundled.status}: ${tail(bundled.text)}`)
 
   // the booted program answers its command line as term does (zone decision 002): its version from its manifest's
   // mark, its help in term's layout, an unknown command refused in term's shape, and its own report through the
   // printer the payload ships (@term/cli/item)
-  const mark = run('node', [join(out, 'run.mjs'), '-v'], elsewhere, env)
+  const mark = run(process.execPath, [join(out, 'run.mjs'), '-v'], elsewhere, env)
   ok('the booted program answers -v with its mark', mark.status === 0 && mark.text.trim() === '0.0.1', `exit ${mark.status}: ${tail(mark.text)}`)
-  const help = run('node', [join(out, 'run.mjs'), '--help'], elsewhere, env)
+  const help = run(process.execPath, [join(out, 'run.mjs'), '--help'], elsewhere, env)
   ok("the booted program's --help is term's layout", help.status === 0 && /^Commands:$/m.test(help.text) && /^ {2}user say\b/m.test(help.text), tail(help.text, 8))
-  const refused = run('node', [join(out, 'run.mjs'), 'nope'], elsewhere, env)
+  const refused = run(process.execPath, [join(out, 'run.mjs'), 'nope'], elsewhere, env)
   ok(
     'the booted program refuses an unknown command in term\'s shape, exit 2',
     refused.status === 2 && /✗ user There is no command named nope/.test(refused.text) && /The command line was not understood/.test(refused.text) && /next user, for the list of commands/.test(refused.text),
     `exit ${refused.status}: ${tail(refused.text, 6)}`,
   )
-  const hello = run('node', [join(out, 'run.mjs'), 'hello'], elsewhere, env)
+  const hello = run(process.execPath, [join(out, 'run.mjs'), 'hello'], elsewhere, env)
   ok(
     'the booted program reports through @term/cli/item',
     hello.status === 0 && /✓ hello said hello/.test(hello.text) && /next user say/.test(hello.text) && /Said hello/.test(hello.text),
@@ -393,9 +428,9 @@ function check(work: string, stage0Names: string[]): void {
   const linked = join(work, 'linked')
   writeProject(linked)
   mkdirSync(join(linked, 'link', '@term'), { recursive: true })
-  symlinkSync(join(TERM, 'deck', 'base'), join(linked, 'link', '@term', 'base'))
-  const linkMade = run(term, ['make'], linked, env)
-  ok('term make with link/@term/base', linkMade.status === 0, tail(linkMade.text))
+  symlinkSync(join(TERM, 'deck', 'base'), join(linked, 'link', '@term', 'base'), process.platform === 'win32' ? 'junction' : undefined)
+  const linkMade = run(term, ['make'], linked, noNodeEnv)
+  ok('term make with link/@term/base (zero Node on PATH)', linkMade.status === 0, tail(linkMade.text))
   const linkBoot = run(term, ['boot', join(linked, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere, env)
   ok('term boot with link/@term/base, from another folder', linkBoot.status === 3, `exit ${linkBoot.status}: ${tail(linkBoot.text)}`)
   const linkTest = run(term, ['test'], linked, env)

@@ -35,6 +35,7 @@ load @term/base/text
   find char-count
   find char-code-at
   find starts-with
+  find replace-all
 
 load @term/base/bytes
   find to-text, name bytes-to-text
@@ -331,6 +332,47 @@ task variable-or
       back variable(name)
   back fallback
 
+# escape a text for a TOML basic string (`"..."`)
+task toml-basic
+  take value, like text
+  like text
+  mark private
+
+  save escaped, replace-all(value, <\\>, <\\\\>)
+  back replace-all(escaped, <">, <\\">)
+
+# normalize a path for TOML `--remap-path-prefix`: strip Windows verbatim prefix, normalize `\` to `/`, escape `"`
+task toml-path
+  take value, like text
+  like text
+  mark private
+
+  save clean, value
+  fork test, starts-with(clean, <\\\\?\\>)
+    hold
+      save clean, substring(clean, 4)
+  save slashed, replace-all(clean, <\\>, </>)
+  back replace-all(slashed, <">, <\\">)
+
+# whether an environment flag is set to a truthy value (non-empty and not `0` or `false`)
+task cargo-flag-enabled
+  take name, like text
+  like boolean
+  mark private
+
+  save raw, trim(variable-or(name, <>))
+  fork test, or(is-equal(raw, <>), or(is-equal(raw, <0>), is-equal(raw, <false>)))
+    hold
+      back false
+  back true
+
+# optional Rust target triple from TERM_CARGO_TARGET (empty when unset)
+task cargo-target-triple
+  like text
+  mark private
+
+  back trim(variable-or(<TERM_CARGO_TARGET>, <>))
+
 # REPRODUCIBLE (item term-self-host-001-0173, 08-bootstrap.md "Reproducible binaries"): a cargo project's bytes hang
 # on its sources and the pins written here, never on the folder or the day it was built in.
 #   Cargo.lock           the stdlib's own (deck/base/code/native/rust/Cargo.lock), so every build takes the crate
@@ -362,16 +404,22 @@ task pin-cargo-project
   save channel, variable-or(<TERM_RUST_TOOLCHAIN>, <>)
   fork test, not(is-equal(channel, <>))
     hold
-      write-text(path-join(project, <rust-toolchain.toml>), <[toolchain]\nchannel = "{channel}"\n>)
+      save channel-toml, toml-basic(channel)
+      write-text(path-join(project, <rust-toolchain.toml>), <[toolchain]\nchannel = "{channel-toml}"\n>)
   save real, resolve-real(project)
   save home, known-directory(<home>)
   save cargo-home, variable-or(<CARGO_HOME>, path-join(home, <.cargo>))
   save epoch, variable-or(<SOURCE_DATE_EPOCH>, <315532800>)
+  save real-toml, toml-path(real)
+  save home-toml, toml-path(home)
+  save cargo-home-toml, toml-path(cargo-home)
+  save epoch-toml, toml-basic(epoch)
   save config, path-join(project, <.cargo>)
   make-folder(config)
   # macOS ld64 hashes N_OSO object paths into LC_UUID for C/asm crates (ring/aws-lc-sys) unless -oso_prefix strips
-  # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps (Linux/Windows use [build].rustflags only)
-  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build']\n\n[target.'cfg(target_os = "macos")']\nrustflags = ['--remap-path-prefix={home}=/home', '--remap-path-prefix={cargo-home}=/cargo', '--remap-path-prefix={real}=/build', '-C', 'link-arg=-Wl,-oso_prefix,{real}/']\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = '{epoch}', force = false \}\nZERO_AR_DATE = \{ value = '1', force = false \}\n>)
+  # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps (Linux/Windows use [build].rustflags only).
+  # Paths are normalized to forward slashes in TOML basic strings so Windows backslashes and POSIX apostrophes both parse cleanly.
+  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ["--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build"]\n\n[target.'cfg(target_os = "macos")']\nrustflags = ["--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build", "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"]\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n>)
 
 # avoid linking macOS Security/SystemConfiguration/CoreServices/CoreFoundation frameworks at startup (07-the-binary.md):
 # reqwest uses pure-Rust rustls with bundled webpki roots, and notify uses BSD kqueue on macOS (Linux/Windows unaffected)
@@ -414,20 +462,23 @@ task build-native-typed
 
   save target, input/target
   save source, input/source
-  save missing, make list
-  walk tools-of(target)
-    take one, like text
-    fork test, not(have(one))
-      hold
-        missing/push(one)
-  fork test, is-above(missing/length, 0)
+  save emit-only, and(is-equal(target, <rust>), cargo-flag-enabled(<TERM_CARGO_EMIT_ONLY>))
+  fork test, not(emit-only)
     hold
-      save names, join(missing, < and >)
-      save verb, <is>
-      fork test, is-above(missing/length, 1)
+      save missing, make list
+      walk tools-of(target)
+        take one, like text
+        fork test, not(have(one))
+          hold
+            missing/push(one)
+      fork test, is-above(missing/length, 0)
         hold
-          save verb, <are>
-      back refused-build(<{names} {verb} not installed, which a {target} build needs>)
+          save names, join(missing, < and >)
+          save verb, <is>
+          fork test, is-above(missing/length, 1)
+            hold
+              save verb, <are>
+          back refused-build(<{names} {verb} not installed, which a {target} build needs>)
 
   save entry, <>
   sift entry-of(target, source, named-entry(input/entry))
@@ -481,10 +532,10 @@ task build-native-typed
       save full, <{source}\n{main}\n>
       save crates, crates-named(full, cargo-toml-text())
 
-      # a program that names a crate is a cargo project with those crates alone
-      fork test, is-above(crates/length, 0)
+      # a program that names a crate (or emit-only mode) is a cargo project with those crates alone
+      fork test, or(is-above(crates/length, 0), emit-only)
         hold
-          fork test, not(have(<cargo>))
+          fork test, and(not(emit-only), not(have(<cargo>)))
             hold
               save names, crate-names(crates)
               back refused-build(<cargo is not installed, and the program names {names}>)
@@ -499,27 +550,55 @@ task build-native-typed
           write-text(path-join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\nstrip = "symbols"\n>)
           write-text(path-join(source-dir, <main.rs>), full)
           pin-cargo-project(project)
+          fork test, emit-only
+            hold
+              save none-to-run, make list
+              back built-ok(none-to-run, project)
+          save triple, cargo-target-triple()
           save cargo-args, make list
           cargo-args/push(<build>)
           cargo-args/push(<--release>)
+          fork test, cargo-flag-enabled(<TERM_CARGO_LOCKED>)
+            hold
+              cargo-args/push(<--locked>)
+          fork test, is-unequal(triple, <>)
+            hold
+              cargo-args/push(<--target>)
+              cargo-args/push(triple)
           cargo-args/push(<--quiet>)
           save failed, run-tool(<cargo>, cargo-args, project)
           fork test, is-unequal(failed, <>)
             hold
               back refused-build(failed)
-          save artifact, path-join(path-join(path-join(project, <target>), <release>), binary)
+          save target-dir, path-join(project, <target>)
+          fork test, is-unequal(triple, <>)
+            hold
+              save target-dir, path-join(target-dir, triple)
+          save artifact-name, binary
+          fork test, text-holds(triple, <-windows->)
+            hold
+              save artifact-name, <{binary}.exe>
+          save artifact, path-join(path-join(target-dir, <release>), artifact-name)
+          fork test, and(not(path-exists(artifact)), path-exists(<{artifact}.exe>))
+            hold
+              save artifact, <{artifact}.exe>
           save command, make list
           command/push(artifact)
           back built-ok(command, artifact)
 
       save file, <{stem}.rs>
       write-text(file, full)
+      save triple, cargo-target-triple()
       save args, make list
       args/push(<--edition>)
       args/push(<2021>)
       args/push(<-O>)
       args/push(<-A>)
       args/push(<warnings>)
+      fork test, is-unequal(triple, <>)
+        hold
+          args/push(<--target>)
+          args/push(triple)
       args/push(<-o>)
       args/push(stem)
       args/push(file)
