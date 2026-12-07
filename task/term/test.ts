@@ -755,8 +755,7 @@ const RAW_SUITES: Suite[] = [
   { name: 'stdlib/ordered-collections rust', file: 'test/stdlib/ordered-collections.ts', needs: ['rustc'], timeout: 600, slow: 10, env: { COLLECTION_ONLY: 'rust' } },
   { name: 'stdlib/ordered-collections swift', file: 'test/stdlib/ordered-collections.ts', needs: ['swiftc'], timeout: 600, slow: 10, env: { COLLECTION_ONLY: 'swift' } },
   { name: 'stdlib/ordered-collections kotlin', file: 'test/stdlib/ordered-collections.ts', needs: ['kotlinc', 'java'], timeout: 900, slow: 20, env: { COLLECTION_ONLY: 'kotlin' } },
-  // the whole tree
-  { name: 'vitest', run: vitest, slow: 3, cache: false },
+  // the whole tree (vitest retired after deck/save moved out and 0 .test.ts suites remain)
   { name: 'stdlib closure', run: closure },
   // the code role's grammar must match the whole stdlib through the executor (mill-self-hosting)
   // What a program can DO on each backend, as opposed to what compiles. A build gate cannot see a module that

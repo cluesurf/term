@@ -439,13 +439,9 @@ See [Editor support](https://term.surf/guides/basics/editor).
 
 ## Building from a clone
 
-Working on Term itself requires Node.js 22.18 or newer, pnpm, and whichever native toolchains you plan to test (Rust, Swift/Xcode, JDK/Kotlin/Maven, Android SDK). Check which native toolchains are present with:
+Working on Term itself requires Node.js 22.18 or newer, pnpm, and whichever native toolchains you plan to test (Rust, Swift/Xcode, JDK/Kotlin/Maven, Android SDK).
 
-```sh
-sh task/dev/bootstrap/start.sh check
-```
-
-Building the compiler from source (`pnpm run make:line`) requires the pinned stage0 compiler under `~/.base/@term/code/stage0/` matching `task/stage0.json` (installed by `pnpm term:boot --install` once `boot.tree` and `task/stage0.json` pin the same signed release, or pinned locally via `pnpm run stage0:pin` in an already-built tree).
+Building the compiler from source (`pnpm run make:line`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm run stage0:pin` installs it directly).
 
 Development commands from the repository root:
 
@@ -453,6 +449,7 @@ Development commands from the repository root:
 | --- | --- |
 | install workspace dependencies | `pnpm run install:all` |
 | rebuild CLI bundles (`host/line.js`) | `pnpm run make:line` |
+| check native toolchains (after `make:line`) | `sh task/dev/bootstrap/start.sh check` |
 | build native Rust binary (`host/native/term`, after `make:line`) | `pnpm run make:native` |
 | run the test suite | `pnpm term:test` (`--only <substr>` for a subset) |
 | check the self-hosting floor | `pnpm term:floor` |

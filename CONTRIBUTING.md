@@ -20,7 +20,7 @@ pnpm run install:all
 
 ## Build the CLI
 
-Building the compiler from source requires the pinned stage0 compiler under `~/.base/@term/code/stage0/` matching `task/stage0.json` (installed via `pnpm term:boot --install` once `boot.tree` and `task/stage0.json` pin the same signed release, or pinned locally via `pnpm run stage0:pin` in an already-built tree).
+Building the compiler from source (`pnpm run make:line`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm run stage0:pin` installs it directly).
 
 ```sh
 pnpm run make:line      # compile workspace ports and bundle host/line.js and workers
@@ -63,7 +63,7 @@ pnpm term:test --quick           # only suites that last took under 30 seconds
 pnpm term:test --fresh           # every suite, ignoring the result cache
 ```
 
-One line prints per suite with its pass count, exiting non-zero if any suite fails. Suites run in parallel, longest first (`--jobs N`, defaulting to CPU count minus one).
+One line prints per suite with its pass count, exiting non-zero if any suite fails. Suites run in parallel, longest first (`--jobs N`, defaulting to CPU count minus one, capped at 8).
 
 The gate keeps a result cache: a suite whose inputs have not changed since its last pass answers from cache and prints `cached`. Run `--fresh` before a release or whenever you doubt a cached result. Changing the gate itself reruns every suite automatically.
 
@@ -88,7 +88,7 @@ A full gate builds and runs emitted code on every backend, so it looks for:
 - `swiftc` (Swift), and on macOS the iOS simulator (`xcrun simctl`)
 - `kotlinc`, a JDK, and Maven (Kotlin), plus the Android SDK and an emulator for mobile suites
 
-A suite whose native toolchain is missing is skipped with the reason printed and does not fail. Check which toolchains are installed on macOS, Linux, or Windows with:
+A suite whose native toolchain is missing is skipped with the reason printed and does not fail. After `pnpm run install:all` and `pnpm run make:line`, check which toolchains are installed on macOS, Linux, or Windows with:
 
 ```sh
 sh task/dev/bootstrap/start.sh check
@@ -127,4 +127,4 @@ Credentials come from environment variables, and this repository holds no secret
 
 Without either token, pushing falls back to Docker credentials (`$DOCKER_CONFIG/config.json`). Without `TERM_MACHINE_MODULE`, a dry run can pack `windows-x64` locally with `--windows-cross`.
 
-`pnpm term:distro` builds packages for Linux and Windows package managers and writes public installer files to `--site <folder>`, else `TERM_SITE_DIR`, else `host/site/`.
+`pnpm term:distro` packs Linux and Windows packages under `tmp/release/<version>/distro/` without publishing, and `pnpm term:distro --commit` writes the signed indexes and public installer files to `--site <folder>`, else `TERM_SITE_DIR`, else `host/site/`.
