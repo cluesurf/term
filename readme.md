@@ -38,7 +38,7 @@ Documentation, the live compiler playground, and the signed package index live o
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
 - **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.tree` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
-- **[case/note](./case/note)** for a complete runnable todo app example with unit tests, proofs, and multi-target output
+- **[case/](./case/readme.md)** for three complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), and [`flux`](./case/flux) (Game of Life cellular automata)
 - **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/term/blob/make/note/readme.md` or `https://term.surf/llms.txt`)
 
 ## One source for four platforms
