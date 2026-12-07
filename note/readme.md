@@ -51,25 +51,39 @@ Canonical URL:
 | Generics & traits     | `head t, need <mask>`, `mask`, `wear`, `suit`  | Nominal masks, dict-passed on TS           |
 | Contracts & proofs    | `have`, `must`, `down`, `rule`, `seat`, `show` | Proved ahead of time and erased            |
 
+## Declarative first (never fall back to imperative boilerplate)
+
+Term ships built-in declarative DSLs for CLIs, web/native UI, CSS styling, macros, and parsers. Always use them instead of falling back to Python/JS/Go string-concat or manual loops:
+
+| Task | Always use in Term | Never write |
+| --- | --- | --- |
+| CLI commands, flags, and `--help` | Declarative `hook` / `slot` / `take` with `#` doc comments ([applications.md](./applications.md)) | Hand-rolled `argv` loops or manual `print-usage` functions |
+| Web pages, REST routes, and native UI | Declarative `view` and `@term/application` `hook /path` routes (`task get`/`post`/`patch`/`delete`) ([applications.md](./applications.md)) | Manual `if path == ...` dispatch or raw HTML string concatenation |
+| CSS and component styling | Term's declarative `style` DSL ([applications.md](./applications.md)) | Raw `<style>` CSS strings |
+| Repeated declarations or helpers | Compile-time `tree` and `fuse` templates ([syntax.md](./syntax.md)) | Copy-pasted boilerplate blocks |
+| Structured text or binary formats | Declarative `mine` / `mint` grammars ([parsers.md](./parsers.md)) | Ad-hoc regex splitting over nested formats |
+
 ## Complete specification index
 
 Read only the spec needed for the task at hand:
 
 | File                                 | Covers                                                                                                                    |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| [readme.md](./readme.md)             | 30-second mental model, starter skeleton, 6-step agent loop                                                               |
-| [syntax.md](./syntax.md)             | `.tree` layout rules, `mark concise` vs base, all constructs, top 15 gotchas                                              |
+| [readme.md](./readme.md)             | 30-second mental model, declarative-first rules, starter skeleton, 6-step agent loop                                      |
+| [syntax.md](./syntax.md)             | `.tree` layout rules, `mark concise` vs base, all constructs, `tree`/`fuse` templates, top 15 gotchas                     |
 | [types.md](./types.md)               | Inference, generics, `form`, `mask`/`suit`, `maybe`/`result`, `unknown`, `mark sole`/`hide`, numeric bounds, kernel       |
 | [proofs.md](./proofs.md)             | `term prove`, tier-0 obligations, accessor lifting, contracts, `rule`, `hold.json`, `mark roam`, `--lean`, trust boundary |
 | [stdlib.md](./stdlib.md)             | Standard library (`@term/base`) modules, collections, math, text, files, time, concurrency                                |
-| [applications.md](./applications.md) | CLI apps, HTTP/REST servers, SSR web, reactive UI, native desktop/mobile targets                                          |
+| [applications.md](./applications.md) | Declarative `hook` CLIs, HTTP/REST servers, SSR web `view` + `style` DSL, reactive UI, native desktop/mobile targets      |
 | [parsers.md](./parsers.md)           | Custom dialects, `mine.tree` and `mint.tree` mills, text and binary format grammars                                       |
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
 | [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term self skill`                               |
 
-Runnable full-featured app in this repository:
-[case/note](../case/note).
+Complete runnable reference apps in this repository ([case/](../case/readme.md)):
+- [case/note](../case/note) (like TodoMVC / Todoist plus a full REST API, declarative views and `style` DSL, proofs, multi-target)
+- [case/seek](../case/seek) (simplified `grep` / `ripgrep` CLI built with declarative `hook`/`slot`/`take`)
+- [case/flux](../case/flux) (Conway's Game of Life cellular automata with proven 2D grid bounds, declarative views/styles, 4-target parity)
 
 ## Minimal project skeleton
 
