@@ -26,35 +26,35 @@ Conway's Game of Life and configurable cellular automata written in pure Term, w
 Inspect all available CLI flags:
 
 ```sh
-term run -- sim --help
+term run -- flux --help
 ```
 
 Run the default 20-generation glider simulation:
 
 ```sh
-term run -- sim
+term run -- flux
 ```
 
 Try classic presets and Unicode half-block rendering:
 
 ```sh
-term run -- sim --preset pulsar --steps 12 --blocks
-term run -- sim --preset gosper --steps 30 --blocks
-term run -- sim --preset toad --steps 6
+term run -- flux --preset pulsar --steps 12 --blocks
+term run -- flux --preset gosper --steps 30 --blocks
+term run -- flux --preset toad --steps 6
 ```
 
 Run custom rules, custom dimensions, and bounded edges:
 
 ```sh
-term run -- sim --preset r-pentomino --rule "B36/S23" --steps 20 --bounded
-term run -- sim --preset blinker --rule "B2/S" --width 16 --height 8 --steps 4
-term run -- sim --preset pulsar --rule "B3678/S34678" --steps 6 --blocks
+term run -- flux --preset r-pentomino --rule "B36/S23" --steps 20 --bounded
+term run -- flux --preset blinker --rule "B2/S" --width 16 --height 8 --steps 4
+term run -- flux --preset pulsar --rule "B3678/S34678" --steps 6 --blocks
 ```
 
 Watch a live terminal animation:
 
 ```sh
-term run -- sim --preset r-pentomino --steps 60 --animate --delay 80
+term run -- flux --preset r-pentomino --steps 60 --animate --delay 80
 ```
 
 Start the interactive web UI:
