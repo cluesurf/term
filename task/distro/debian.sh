@@ -7,9 +7,8 @@
 #           pool is not published: term.surf redirects each pool/<version>/ path to the GitHub release
 #           (mesh/site/term.surf/home/site/tool/release-redirect.ts)
 #
-# The package is the payload as released, unpacked at /usr/lib/term, and /usr/bin/term a link to its sh launcher,
-# which follows the link back. Node is RECOMMENDED, not depended on: the launcher runs whatever `node` is on PATH, so
-# a Node from nvm, fnm or a tarball, which dpkg cannot see, works, and one too old is named by the launcher itself.
+# The package is the payload as released, unpacked at /usr/lib/term, with /usr/bin/term linked to its native binary
+# at /usr/lib/term/bin/term. Zero runtime Node.js dependency.
 set -eu
 
 mode="$1"
@@ -33,13 +32,12 @@ Version: $VERSION
 Architecture: $arch
 Maintainer: ClueSurf <base@clue.surf>
 Installed-Size: $size
-Recommends: nodejs (>= $NODE_FLOOR)
 Section: devel
 Priority: optional
 Homepage: https://term.surf
 Description: $SUMMARY
  The term command: the compiler, the package manager, the test runner and the
- language server of the Term language, run on Node.js $NODE_FLOOR or newer.
+ language server of the Term language, compiled to a standalone native binary.
 EOF
 
     dpkg-deb --root-owner-group -Zxz -b "$root" "/out/term_${VERSION}_$arch.deb" >/dev/null

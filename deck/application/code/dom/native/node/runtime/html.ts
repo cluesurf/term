@@ -13,72 +13,112 @@ function htmlMode(): string | undefined {
   return process.env.TERM_HTML ?? process.env.SEED_HTML
 }
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 // ONE FUNCTION SCOPE FOR THE WHOLE SHIM. The prelude is prepended as text in front of the module that docks it, so a
 // top-level helper here would collide with a same-named task of that module (`setTitle` against the dom's
 // `set-title`, which the emitter also spells `setTitle`) whenever the build keeps both, as the per-module dev build
-// does. Scoping the helpers leaves only `html` at the top level.
+// does. Scoping the helpers leaves only `html` and `withRenderScope` at the top level.
 function htmlNamespace() {
-  // per-render SEO metadata, set by the matched route (via the dom `set-title` / `set-meta` tasks) and drained by
-  // `documentShell` into the <head>. SSR render is synchronous per request (route -> serialize -> shell, no await
-  // between), so a single module slot is safe: each request fills it, the shell reads + clears it. This is how a route's
-  // `seed title <...>` / `seed description <...>` directives reach the server-rendered <head>, declared separately from
-  // the component (Remix-style).
-  let pendingTitle: string | undefined
-  const pendingMeta: { name: string; content: string }[] = []
+  // per-request SEO metadata, proxy target, and HTTP status, set by the matched route (via the dom `set-title` /
+  // `set-meta` / `set-proxy` / `set-status` tasks) and drained by `documentShell` and the host. Stored in an
+  // `AsyncLocalStorage` per request via `withRenderScope` so concurrent async SSR renders never overwrite each other
+  // across awaits, with a graceful fallback to `fallbackStash` when called outside a scope (e.g. synchronous unit
+  // tests). This is how a route's `seed title <...>` / `seed description <...>` directives reach the server-rendered
+  // <head>, declared separately from the component (Remix-style).
+  type RenderStash = {
+    title: string | undefined
+    meta: { name: string; content: string }[]
+    proxy: string | undefined
+    status: number | undefined
+  }
+
+  function createStash(): RenderStash {
+    return {
+      title: undefined,
+      meta: [],
+      proxy: undefined,
+      status: undefined,
+    }
+  }
+
+  const fallbackStash: RenderStash = createStash()
+
+  type HtmlRenderGlobals = {
+    __term_html_runtime_render_scope?: AsyncLocalStorage<RenderStash>
+  }
+
+  const renderGlobals = globalThis as HtmlRenderGlobals
+  const renderStorage: AsyncLocalStorage<RenderStash> | null =
+    typeof AsyncLocalStorage === 'function'
+      ? (renderGlobals.__term_html_runtime_render_scope ??=
+          new AsyncLocalStorage<RenderStash>())
+      : null
+
+  function activeStash(): RenderStash {
+    return renderStorage?.getStore() ?? fallbackStash
+  }
+
+  function withRenderScope<T>(fn: () => T): T {
+    if (!renderStorage) {
+      return fn()
+    }
+
+    return renderStorage.run(createStash(), fn)
+  }
 
   function resetMeta(): void {
-    pendingTitle = undefined
-    pendingMeta.length = 0
+    const store = activeStash()
+    store.title = undefined
+    store.meta.length = 0
   }
 
   // named `stash*` (not `setTitle` / `setMeta`) so these top-level helpers do not collide with the node dom's own
   // `set-title` / `set-meta` task emissions when concatenated into the bundle; the `html` namespace re-exposes them under
   // the `setTitle` / `setMeta` keys the dom calls (`doc.setTitle` / `doc.setMeta`).
   function stashTitle(title: string): void {
-    pendingTitle = title
+    activeStash().title = title
   }
 
   // a per-request proxy source set by a resource route (e.g. /vibe.pdf). The host reads it after dispatch and, if set,
   // fetches + streams that URL's bytes instead of rendering. Read-and-clear so it never leaks to the next request.
-  let pendingProxy: string | undefined
-
   function stashProxy(url: string): void {
-    pendingProxy = url
+    activeStash().proxy = url
   }
 
   function takeProxy(): string {
-    const url = pendingProxy ?? ''
-    pendingProxy = undefined
+    const store = activeStash()
+    const url = store.proxy ?? ''
+    store.proxy = undefined
 
     return url
   }
 
   // the status the matched route set (`set-status 404` for a page that is not there), read and cleared by the host
   // after dispatch, as the proxy is. 200 when the route set none
-  let pendingStatus: number | undefined
-
   function stashStatus(code: number): void {
-    pendingStatus = code
+    activeStash().status = code
   }
 
   function takeStatus(): number {
-    const code = pendingStatus ?? 200
-    pendingStatus = undefined
+    const store = activeStash()
+    const code = store.status ?? 200
+    store.status = undefined
 
     return code
   }
 
   function stashMeta(name: string, content: string): void {
+    const store = activeStash()
     // last write wins for a given name, so a route can override a default
-    const existing = pendingMeta.find(m => m.name === name)
+    const existing = store.meta.find(m => m.name === name)
 
     if (existing) {
       existing.content = content
     } else {
-      pendingMeta.push({ name, content })
+      store.meta.push({ name, content })
     }
   }
 
@@ -373,22 +413,39 @@ function htmlNamespace() {
   // is drained into the <head> here, then the slot is cleared for the next request.
   function documentShell(
     body: string,
-    fallbackTitle = 'ClueSurf',
+    fallbackTitle = '',
+    icon = '',
   ): string {
     const styleHref = assetUrl('style/look.css')
     const scriptSrc = assetUrl('boot.js')
     const importMap = importMapScript()
-    const title = pendingTitle ?? fallbackTitle
-    const tags = pendingMeta.map(m => metaTag(m.name, m.content))
+    const store = activeStash()
+    const title = store.title ?? fallbackTitle
+    let iconHref = icon
+    const tags: string[] = []
+
+    for (const m of store.meta) {
+      if (m.name === 'icon') {
+        iconHref = m.content
+      } else {
+        tags.push(metaTag(m.name, m.content))
+      }
+    }
+
     resetMeta()
+
+    const iconTag = iconHref
+      ? `<link rel="icon" href="${escapeAttr(iconHref)}">`
+      : ''
+    const titleTag = title ? `<title>${escapeText(title)}</title>` : ''
 
     if (!PRETTY) {
       return (
         '<!doctype html><html lang="en"><head>' +
         '<meta charset="utf-8">' +
         '<meta name="viewport" content="width=device-width, initial-scale=1">' +
-        '<link rel="icon" href="/base/logo.svg">' +
-        `<title>${escapeText(title)}</title>` +
+        iconTag +
+        titleTag +
         tags.join('') +
         `<link rel="stylesheet" href="${styleHref}">` +
         importMap +
@@ -412,8 +469,8 @@ function htmlNamespace() {
       '  <head>',
       '    <meta charset="utf-8">',
       '    <meta name="viewport" content="width=device-width, initial-scale=1">',
-      '    <link rel="icon" href="/base/logo.svg">',
-      `    <title>${escapeText(title)}</title>`,
+      ...(iconTag ? [`    ${iconTag}`] : []),
+      ...(titleTag ? [`    ${titleTag}`] : []),
       ...tags.map(tag => `    ${tag}`),
       `    <link rel="stylesheet" href="${styleHref}">`,
       ...(importMap ? [`    ${importMap}`] : []),
@@ -430,6 +487,7 @@ function htmlNamespace() {
   return {
     serializeNode,
     documentShell,
+    withRenderScope,
     setTitle: stashTitle,
     setMeta: stashMeta,
     resetMeta,
@@ -442,3 +500,4 @@ function htmlNamespace() {
 
 // the namespace the dom docks as `<global:html>`
 export const html = htmlNamespace()
+export const withRenderScope = html.withRenderScope

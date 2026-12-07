@@ -1,16 +1,13 @@
 
 # The server dom's HTML: the in-memory tree (./view's `page-element`) written as HTML text, the document shell around a
 # rendered body, and the per-request stash a route fills (its title, meta tags, proxy source and status), which the
-# shell and the host drain. ./dom serializes through it and ./page stashes and shells through it, so both reach the ONE
-# stash this module holds. ../cloudflare/dom bears ./dom whole, so every bind here carries a `case cloudflare` beside
-# `case node`.
-#
-# SSR render is synchronous per request (route, then serialize, then shell, no wait between), so one module slot is
-# safe: each request fills the stash, the shell reads and clears its title and tags, the host takes the proxy and the
-# status. Ported from runtime/html.ts (item term-self-host-001-0716 of the finish-self-host change),
-# its output byte for byte.
+# shell and the host drain. ./dom serializes through it and ./page stashes and shells through it, so both reach the same
+# per-request stash via `AsyncLocalStorage` (scoped by `with-render-scope`), falling back to a single module slot when
+# called outside a render scope (e.g. synchronous unit tests). ../cloudflare/dom bears ./dom whole, so every bind here
+# carries a `case cloudflare` beside `case node`.
 
 dock load
+  load <node:async_hooks>, name node-async-hooks
   load <node:fs>, name node-fs
   load <node:path>, name node-path
 
@@ -37,7 +34,8 @@ form page-pair
   link name, like text
   link value, like text
 
-# what the matched route set for this request, drained by the shell and the host. One per process, so shared
+# what the matched route set for this request, drained by the shell and the host. One per request inside
+# `with-render-scope`, falling back to `fallback-stash` when called outside a scope
 form html-stash
   mark shared
   link title
@@ -48,15 +46,76 @@ form html-stash
   link status
     like maybe, like number
 
-host stash
-  make html-stash
-    bind title
-      make none
-    bind meta
-      make list
-    bind proxy, text <>
-    bind status
-      make none
+task make-stash
+  like html-stash
+  send back
+    make html-stash
+      bind title
+        make none
+      bind meta
+        make list
+      bind proxy, text <>
+      bind status
+        make none
+
+host fallback-stash
+  call make-stash
+
+# one AsyncLocalStorage per process (shared on globalThis in case a bundle holds multiple copies), or null if absent
+bind make-render-storage
+  take async-hooks, like dynamic
+  like dynamic
+  case node
+    text <((hooks: \{ AsyncLocalStorage?: new \<T\>() =\> \{ getStore(): T | undefined; run\<R\>(store: T, fn: () =\> R): R \} \}) =\> \{ const g = globalThis as Record\<string, unknown\>; if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') \{ g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() \} return g.__term_html_tree_render_scope ?? null \})($async-hooks)>
+  case cloudflare
+    text <((hooks: \{ AsyncLocalStorage?: new \<T\>() =\> \{ getStore(): T | undefined; run\<R\>(store: T, fn: () =\> R): R \} \}) =\> \{ const g = globalThis as Record\<string, unknown\>; if (!g.__term_html_tree_render_scope && hooks && typeof hooks.AsyncLocalStorage === 'function') \{ g.__term_html_tree_render_scope = new hooks.AsyncLocalStorage() \} return g.__term_html_tree_render_scope ?? null \})($async-hooks)>
+
+bind storage-stash
+  take storage, like dynamic
+  take fallback, like html-stash
+  like html-stash
+  case node
+    text <(($storage && typeof $storage.getStore === 'function' ? $storage.getStore() : undefined) ?? $fallback)>
+  case cloudflare
+    text <(($storage && typeof $storage.getStore === 'function' ? $storage.getStore() : undefined) ?? $fallback)>
+
+bind run-in-render-scope
+  mark async
+  take storage, like dynamic
+  take scope, like html-stash
+  take work, like dynamic
+  like dynamic
+  case node
+    text <($storage && typeof $storage.run === 'function' ? $storage.run($scope, $work) : $work())>
+  case cloudflare
+    text <($storage && typeof $storage.run === 'function' ? $storage.run($scope, $work) : $work())>
+
+host render-storage
+  call make-render-storage
+    read node-async-hooks
+
+task current-stash
+  like html-stash
+  send back
+    call storage-stash
+      read render-storage
+      read fallback-stash
+
+# run `work` inside a fresh per-request render stash via AsyncLocalStorage so overlapping async SSR requests never race
+task with-render-scope
+  mark async
+  head r
+  take work
+    like task
+      mark async
+      like r
+  like r
+  send back
+    call run-in-render-scope
+      read render-storage
+      call make-stash
+      read work
+      wait true
 
 # what is read once per process: the asset manifest (the parsed `build/asset-manifest.json`, or null with none) and the
 # import map's script tag
@@ -206,7 +265,9 @@ host development
 
 task stash-title
   take title, like text
-  save stash/title
+  save active
+    call current-stash
+  save active/title
     make some
       bind value, read title
 
@@ -214,10 +275,12 @@ task stash-title
 task stash-meta
   take name, like text
   take content, like text
+  save active
+    call current-stash
   save kept
     make list
   save found, false
-  walk list, read stash/meta
+  walk list, read active/meta
     hook next
       take site, name entry
       fork test
@@ -251,43 +314,53 @@ task stash-meta
           make page-pair
             bind name, read name
             bind value, read content
-  save stash/meta, read kept
+  save active/meta, read kept
 
 task reset-meta
-  save stash/title
+  save active
+    call current-stash
+  save active/title
     make none
-  save stash/meta
+  save active/meta
     make list
 
 # the proxy source a resource route set (/vibe.pdf): the host fetches and streams that URL's bytes instead of
 # rendering. Read and cleared, so it never leaks to the next request
 task stash-proxy
   take url, like text
-  save stash/proxy, read url
+  save active
+    call current-stash
+  save active/proxy, read url
 
 task take-proxy
   like text
-  save url, read stash/proxy
-  save stash/proxy, text <>
+  save active
+    call current-stash
+  save url, read active/proxy
+  save active/proxy, text <>
   send back, read url
 
 # the status the matched route set (`set-status 404`), read and cleared by the host as the proxy is. 200 when none
 task stash-status
   take code, like number
-  save stash/status
+  save active
+    call current-stash
+  save active/status
     make some
       bind value, read code
 
 task take-status
   like number
+  save active
+    call current-stash
   save code, code 200
-  save status, read stash/status
+  save status, read active/status
   fork case, read status
     case some
       save code, read status/value
     case none
       save skip, code 0
-  save stash/status
+  save active/status
     make none
   send back, read code
 
@@ -652,7 +725,8 @@ task meta-tag
 # next request
 task document-shell
   take body, like text
-  take fallback-title, like(text), fall <ClueSurf>
+  take fallback-title, like(text), fall <>
+  take icon, like(text), fall <>
   like text
   save style-href
     call asset-url
@@ -662,31 +736,58 @@ task document-shell
       text <boot.js>
   save import-map
     call import-map-script
+  save active
+    call current-stash
   save title, read fallback-title
-  save pending, read stash/title
+  save pending, read active/title
   fork case, read pending
     case some
       save title, read pending/value
     case none
       save skip, code 0
+  save icon-href, read icon
   save tags
     make list
-  walk list, read stash/meta
+  walk list, read active/meta
     hook next
       take site, name entry
-      call push
-        bind list, read tags
-        bind item
-          call meta-tag
+      fork test
+        hook test
+          call is-equal
             read entry/name
-            read entry/value
+            text <icon>
+        hook hold
+          save icon-href, read entry/value
+        hook miss
+          call push
+            bind list, read tags
+            bind item
+              call meta-tag
+                read entry/name
+                read entry/value
   call reset-meta
+  save icon-tag, text <>
+  fork test
+    hook test
+      call is-unequal
+        read icon-href
+        text <>
+    hook hold
+      save icon-tag, text <\<link rel="icon" href="{escape-attribute(icon-href)}"\>>
+  save title-tag, text <>
+  fork test
+    hook test
+      call is-unequal
+        read title
+        text <>
+    hook hold
+      save title-tag, text <\<title\>{escape-text(title)}\</title\>>
   fork test
     hook test
       call not
         read pretty
     hook hold
-      send back, text <\<!doctype html\>\<html lang="en"\>\<head\>\<meta charset="utf-8"\>\<meta name="viewport" content="width=device-width, initial-scale=1"\>\<link rel="icon" href="/base/logo.svg"\>\<title\>{escape-text(title)}\</title\>{join(tags, <>)}\<link rel="stylesheet" href="{style-href}"\>{import-map}\<script type="module" src="{script-src}"\>\</script\>{dev-reload-script()}\</head\>\<body\>{body}\</body\>\</html\>>
+      send back, text <\<!doctype html\>\<html lang="en"\>\<head\>\<meta charset="utf-8"\>\<meta name="viewport" content="width=device-width, initial-scale=1"\>{icon-tag}{title-tag}{join(tags, <>)}\<link rel="stylesheet" href="{style-href}"\>{import-map}\<script type="module" src="{script-src}"\>\</script\>{dev-reload-script()}\</head\>\<body\>{body}\</body\>\</html\>>
   # the body indented two more levels, so it nests under <body>
   save body-lines
     make list
@@ -717,12 +818,24 @@ task document-shell
   call push
     bind list, read lines
     bind item, text <    \<meta name="viewport" content="width=device-width, initial-scale=1"\>>
-  call push
-    bind list, read lines
-    bind item, text <    \<link rel="icon" href="/base/logo.svg"\>>
-  call push
-    bind list, read lines
-    bind item, text <    \<title\>{escape-text(title)}\</title\>>
+  fork test
+    hook test
+      call is-unequal
+        read icon-tag
+        text <>
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text <    {icon-tag}>
+  fork test
+    hook test
+      call is-unequal
+        read title-tag
+        text <>
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text <    {title-tag}>
   walk list, read tags
     hook next
       take site, name tag

@@ -27,7 +27,6 @@ if [ "$mode" = build ]; then
       --define "_sourcedir $source" \
       --define "version $VERSION" \
       --define "summary $SUMMARY" \
-      --define "node_floor $NODE_FLOOR" \
       /task/term.spec >/dev/null
 
     cp /tmp/rpm/RPMS/"$arch"/term-"$VERSION"-1."$arch".rpm /out/

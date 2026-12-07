@@ -1,36 +1,25 @@
 # THE PROOF VIEW in VS Code: a panel beside the editor that shows where each rule of the active `.tree` file stands,
-# as the language server answers `proof/state` (decision 139 of term/self-host/change/001-finish-self-host, rules 5 to
-# 7). The server does all of the work (code/proof-state.tree) and renders the whole panel, so this client only asks and
-# shows the answer's html. extension.tree's `activate` starts it on the one language client it starts.
-#
-# Ported from deck/test/code/vscode/infoview.ts (term-self-host-001-0714). The decisions:
-#   - the open panel is `held-panel`, a list holding it while it is open and empty once it is closed
-#   - the latest request wins: each refresh pushes onto `held-turn`, its number is the length after the push, and an
-#     answer whose number is no longer the length is dropped, so a slow answer for an old cursor never overwrites a newer
-#     one. A failed request leaves the panel as it is and raises nothing into VS Code's event loop
-#   - every vscode touch is a bind, one per call, as in extension.tree
-#   - Diverges (decision 139 rule 6): no hammer button, no `proof/hammer`, no script in the panel
-#   - Diverges (decision 139 rule 5): no keybinding, no second language client, no second language
-
-load @term/base/list
-  find push
-  find pop
-  find get
+# as the language server answers `proof/state` (code/proof-state.tree). The server computes the goals and script-free
+# panel HTML, and this client wraps it with a per-render CSP nonce, custom `term.proofView.style` CSS, and interactive
+# Pin / Pause / Refresh / Jump / Copy controls without ever stealing editor focus.
 
 dock load
+  load <node:crypto>, name node-crypto
   load <vscode>, name vscode
 
-# the open panel, while it is open
-host held-panel
-  like list
-    like dynamic
-  make list
-
-# one entry per refresh, so a refresh's number is the length right after its push
-host held-turn
-  like list
-    like number
-  make list
+form proof-view-state
+  mark shared
+  link panel, like dynamic
+  link client, like dynamic
+  link turn, like number
+  link last-editor, like dynamic
+  link timer, like dynamic
+  link pinned, like boolean
+  link paused, like boolean
+  link pinned-uri, like text
+  link pinned-line, like number
+  link pinned-character, like number
+  link last-html, like text
 
 # `proof/state` asks with LSP's TextDocumentPositionParams, as every position request the server answers
 form document-ref
@@ -44,7 +33,31 @@ form proof-params
   link text-document, like document-ref
   link position, like cursor-place
 
-# `vscode.commands.registerCommand(name, run)`
+bind no-value
+  like dynamic
+  case node
+    text <<undefined>>
+
+bind is-given
+  take value, like dynamic
+  like boolean
+  case node
+    text <<($value !== undefined && $value !== null)>>
+
+host view
+  make proof-view-state
+    bind panel, no-value()
+    bind client, no-value()
+    bind turn, 0
+    bind last-editor, no-value()
+    bind timer, no-value()
+    bind pinned, false
+    bind paused, false
+    bind pinned-uri, <>
+    bind pinned-line, 0
+    bind pinned-character, 0
+    bind last-html, <>
+
 bind register-command
   take module, like dynamic
   take name, like text
@@ -55,7 +68,6 @@ bind register-command
   case node
     text <<$module.commands.registerCommand($name, $run)>>
 
-# `vscode.window.onDidChangeTextEditorSelection(run)`
 bind on-selection-change
   take module, like dynamic
   take run
@@ -65,7 +77,16 @@ bind on-selection-change
   case node
     text <<$module.window.onDidChangeTextEditorSelection($run)>>
 
-# `vscode.workspace.onDidSaveTextDocument(run)`
+bind on-active-editor-change
+  take module, like dynamic
+  take run
+    like task
+      take editor, like dynamic
+      like void
+  like dynamic
+  case node
+    text <<$module.window.onDidChangeActiveTextEditor($run)>>
+
 bind on-document-save
   take module, like dynamic
   take run
@@ -75,24 +96,42 @@ bind on-document-save
   case node
     text <<$module.workspace.onDidSaveTextDocument($run)>>
 
-# `context.subscriptions.push(command, moved, saved)`, the three the original pushed in one call
-bind keep-subscriptions
+bind on-config-change
+  take module, like dynamic
+  take run
+    like task
+      take event, like dynamic
+      like void
+  like dynamic
+  case node
+    text <<$module.workspace.onDidChangeConfiguration($run)>>
+
+bind affects-proof-style
+  take event, like dynamic
+  like boolean
+  case node
+    text <<Boolean($event && typeof $event.affectsConfiguration === "function" && $event.affectsConfiguration("term.proofView.style"))>>
+
+bind keep-subscription
   take context, like dynamic
-  take command, like dynamic
-  take moved, like dynamic
-  take saved, like dynamic
+  take item, like dynamic
   like void
   case node
-    text <<void $context.subscriptions.push($command, $moved, $saved)>>
+    text <<void $context.subscriptions.push($item)>>
 
-# `vscode.window.createWebviewPanel(...)` beside the editor, scripts off: the panel holds no script
+# create the panel beside the editor without stealing focus, with find widget, retained context, and scripts enabled
 bind create-proof-panel
   take module, like dynamic
   like dynamic
   case node
-    text <<$module.window.createWebviewPanel("termProof", "Term Proof", $module.ViewColumn.Beside, { enableScripts: false })>>
+    text <<$module.window.createWebviewPanel("termProof", "Term Proof", { viewColumn: $module.ViewColumn.Beside, preserveFocus: true }, { enableScripts: true, enableFindWidget: true, retainContextWhenHidden: true })>>
 
-# `panel.onDidDispose(run)`
+bind dispose-panel
+  take panel, like dynamic
+  like void
+  case node
+    text <<void $panel.dispose()>>
+
 bind on-panel-dispose
   take panel, like dynamic
   take run
@@ -102,14 +141,23 @@ bind on-panel-dispose
   case node
     text <<void $panel.onDidDispose($run)>>
 
-# `panel.reveal()`, in the column it is already in
+bind on-panel-message
+  take panel, like dynamic
+  take run
+    like task
+      take message, like dynamic
+      like void
+  like void
+  case node
+    text <<void $panel.webview.onDidReceiveMessage($run)>>
+
+# reveal in its current column without stealing editor focus
 bind reveal-panel
   take panel, like dynamic
   like void
   case node
-    text <<void $panel.reveal()>>
+    text <<void $panel.reveal(undefined, true)>>
 
-# `vscode.window.activeTextEditor`, undefined when no editor is active
 bind active-editor
   take module, like dynamic
   like dynamic
@@ -120,9 +168,8 @@ bind is-tree-editor
   take editor, like dynamic
   like boolean
   case node
-    text <<($editor !== undefined && $editor !== null && $editor.document.languageId === "tree")>>
+    text <<($editor !== undefined && $editor !== null && $editor.document && !$editor.document.isClosed && $editor.document.languageId === "tree")>>
 
-# `editor.document.uri.toString()`
 bind document-uri
   take editor, like dynamic
   like text
@@ -141,8 +188,39 @@ bind cursor-character
   case node
     text <<$editor.selection.active.character>>
 
-# `client.sendRequest("proof/state", params)`, its answer handed to `answered`. A failed request, or a raise in
-# `answered`, ends here: nothing reaches VS Code's event loop
+bind config-debounce-ms
+  take module, like dynamic
+  like number
+  case node
+    text <<Math.max(0, Number($module.workspace.getConfiguration("term").get("proofView.debounceMs", 50)) || 0)>>
+
+bind config-auto-open
+  take module, like dynamic
+  like boolean
+  case node
+    text <<Boolean($module.workspace.getConfiguration("term").get("proofView.autoOpen", false))>>
+
+bind config-custom-style
+  take module, like dynamic
+  like text
+  case node
+    text <<String($module.workspace.getConfiguration("term").get("proofView.style", "") || "")>>
+
+bind clear-pending-timer
+  take handle, like dynamic
+  like void
+  case node
+    text <<void ($handle !== undefined && $handle !== null ? clearTimeout($handle) : undefined)>>
+
+bind schedule-timer
+  take ms, like number
+  take run
+    like task
+      like void
+  like dynamic
+  case node
+    text <<setTimeout($run, $ms)>>
+
 bind send-proof-state
   take client, like dynamic
   take params, like proof-params
@@ -152,7 +230,7 @@ bind send-proof-state
       like void
   like void
   case node
-    text <<void Promise.resolve().then(() => $client.sendRequest("proof/state", $params)).then($answered).catch(() => undefined)>>
+    text <<void Promise.resolve().then(() => $client ? $client.sendRequest("proof/state", $params) : undefined).then($answered).catch(() => undefined)>>
 
 bind has-html
   take answer, like dynamic
@@ -166,7 +244,6 @@ bind answer-html
   case node
     text <<String($answer.html)>>
 
-# `panel.webview.html = html`
 bind set-panel-html
   take panel, like dynamic
   take html, like text
@@ -174,38 +251,149 @@ bind set-panel-html
   case node
     text <<void ($panel.webview.html = $html)>>
 
+bind message-type
+  take message, like dynamic
+  like text
+  case node
+    text <<String($message?.type || "")>>
+
+bind message-text
+  take message, like dynamic
+  like text
+  case node
+    text <<String($message?.text || "")>>
+
+bind message-line
+  take message, like dynamic
+  like number
+  case node
+    text <<(Number($message?.line) || 0)>>
+
+bind copy-to-clipboard
+  take module, like dynamic
+  take content, like text
+  like void
+  case node
+    text <<void $module.env.clipboard.writeText($content)>>
+
+# jump the matching .tree editor to `line` (0-based), opening it if needed
+bind reveal-editor-line
+  take module, like dynamic
+  take uri-text, like text
+  take fallback-editor, like dynamic
+  take line, like number
+  like void
+  case node
+    text <<void (async (vscode_, uriText_, fallback_, line_) => { try { const safeLine_ = Math.max(0, Math.floor(line_)); let editor_ = vscode_.window.visibleTextEditors.find((e) => e.document && e.document.uri.toString() === uriText_); if (!editor_ && fallback_ && fallback_.document && !fallback_.document.isClosed && (!uriText_ || fallback_.document.uri.toString() === uriText_)) { editor_ = fallback_; } if (!editor_ && uriText_) { const doc_ = await vscode_.workspace.openTextDocument(vscode_.Uri.parse(uriText_)); editor_ = await vscode_.window.showTextDocument(doc_, { viewColumn: vscode_.ViewColumn.One, preserveFocus: false }); } if (!editor_) return; const maxLine_ = Math.max(0, editor_.document.lineCount - 1); const clamped_ = Math.min(safeLine_, maxLine_); const pos_ = new vscode_.Position(clamped_, 0); const range_ = new vscode_.Range(pos_, pos_); editor_.selection = new vscode_.Selection(pos_, pos_); editor_.revealRange(range_, vscode_.TextEditorRevealType.InCenterIfOutsideViewport); } catch {} })($module, $uri-text, $fallback-editor, $line)>>
+
+# inject per-render CSP nonce, optional custom style, Pin / Pause / Refresh bar, and interactive message bridge
+bind decorate-html
+  take crypto-mod, like dynamic
+  take raw-html, like text
+  take pinned, like boolean
+  take paused, like boolean
+  take custom-style, like text
+  like text
+  case node
+    text <<((crypto_, html_, pinned_, paused_, style_) => { const nonce_ = crypto_.randomBytes(16).toString("hex"); const csp_ = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" + nonce_ + "';\">"; const safeStyle_ = style_.replace(/<\/style/gi, "<\\/style"); const extraStyle_ = safeStyle_.trim() ? "\n<style>\n" + safeStyle_ + "\n</style>" : ""; const pinClass_ = pinned_ ? "tool active" : "tool"; const pauseClass_ = paused_ ? "tool active" : "tool"; const pinLabel_ = pinned_ ? "Unpin" : "Pin"; const pauseLabel_ = paused_ ? "Resume" : "Pause"; const note_ = pinned_ && paused_ ? "Pinned, paused" : (pinned_ ? "Pinned" : (paused_ ? "Paused" : "")); const noteHtml_ = note_ ? "<span class=\"toolbar-note\">" + note_ + "</span>" : ""; const toolbar_ = "<div class=\"toolbar\"><button class=\"" + pinClass_ + "\" type=\"button\" data-action=\"pin\">" + pinLabel_ + "</button><button class=\"" + pauseClass_ + "\" type=\"button\" data-action=\"pause\">" + pauseLabel_ + "</button><button class=\"tool\" type=\"button\" data-action=\"refresh\">Refresh</button>" + noteHtml_ + "</div>"; const script_ = "<script nonce=\"" + nonce_ + "\">(function(){const api=acquireVsCodeApi();document.addEventListener('click',function(ev){const btn=ev.target&&ev.target.closest?ev.target.closest('button'):null;if(!btn)return;const act=btn.getAttribute('data-action');if(act==='pin'||act==='pause'||act==='refresh'){api.postMessage({type:act});return;}if(btn.classList.contains('jump')){const ln=Number(btn.getAttribute('data-line'));if(!Number.isNaN(ln)){api.postMessage({type:'reveal',line:ln});}return;}if(btn.classList.contains('copy')){const item=btn.closest('li');if(!item)return;const nameEl=item.querySelector('b');const badgeEl=item.querySelector('.badge');const detailEl=item.querySelector('.detail');const head=(nameEl?nameEl.textContent:'')+(badgeEl?' ('+badgeEl.textContent+')':'');const body=detailEl?detailEl.textContent:'';const out=body?head+'\\n'+body:head;api.postMessage({type:'copy',text:out});const prev=btn.textContent;btn.textContent='Copied';setTimeout(function(){btn.textContent=prev;},1200);}});})();</script>"; let out_ = html_; if (out_.includes("<head>")) { out_ = out_.replace("<head>", "<head>\n" + csp_); } if (extraStyle_ && out_.includes("</head>")) { out_ = out_.replace("</head>", extraStyle_ + "\n</head>"); } if (out_.includes("<body>")) { out_ = out_.replace("<body>", "<body>\n  " + toolbar_); } if (out_.includes("</body>")) { out_ = out_.replace("</body>", "  " + script_ + "\n</body>"); } return out_; })($crypto-mod, $raw-html, $pinned, $paused, $custom-style)>>
+
+task loading-html
+  like text
+  mark private
+
+  save html, <\<!doctype html\>\n\<html\>\n\<head\>\n\<style\>\n>
+  save html, <{html}  body \{ color: var(--vscode-editor-foreground); background: var(--vscode-editor-background); font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 13px); line-height: 1.5; margin: 0; padding: 12px 14px; \}\n>
+  save html, <{html}  .toolbar \{ display: flex; align-items: center; gap: 6px; margin-bottom: 10px; \}\n>
+  save html, <{html}  .toolbar-note \{ margin-left: auto; font-size: 0.8em; color: var(--vscode-descriptionForeground); \}\n>
+  save html, <{html}  button.tool \{ background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-panel-border); border-radius: 4px; padding: 1px 7px; font-family: inherit; font-size: 0.8em; cursor: pointer; \}\n>
+  save html, <{html}  button.tool.active \{ border-color: var(--vscode-focusBorder); color: var(--vscode-editor-foreground); background: var(--vscode-list-hoverBackground); \}\n>
+  save html, <{html}  .empty \{ color: var(--vscode-descriptionForeground); margin: 12px 0; \}\n>
+  save html, <{html}\</style\>\n\</head\>\n\<body\>\n>
+  save html, <{html}  \<p class="empty"\>Starting Term language server...\</p\>\n>
+  back <{html}\</body\>\n\</html\>>
+
 task is-panel-open
   like boolean
   mark private
 
-  back is-above(held-panel/length, 0)
+  back is-given(view/panel)
 
-# ask the server for the active tree editor's proof state and show its answer, when a panel is open
-task refresh-proof
-  take client, like dynamic
+task target-editor
+  like dynamic
+  mark private
+
+  save active, active-editor(vscode)
+  fork test, is-tree-editor(active)
+    hold
+      save view/last-editor, active
+      back active
+  fork test, is-tree-editor(view/last-editor)
+    hold
+      back view/last-editor
+  back no-value()
+
+task render-current
   like void
   mark private
 
   fork test, is-panel-open()
     miss
       send back
-  save editor, active-editor(vscode)
-  fork test, is-tree-editor(editor)
+  save raw, view/last-html
+  fork test, is-equal(raw, <>)
+    hold
+      save raw, loading-html()
+  save style, config-custom-style(vscode)
+  set-panel-html(view/panel, decorate-html(node-crypto, raw, view/pinned, view/paused, style))
+
+task cancel-timer
+  like void
+  mark private
+
+  clear-pending-timer(view/timer)
+  save view/timer, no-value()
+
+# ask the server for the target `.tree` document's proof state; scalar `view/turn` ensures only the latest reply paints
+task refresh-proof
+  take force, like boolean
+  like void
+  mark private
+
+  fork test, is-panel-open()
     miss
       send back
-  push(held-turn, held-turn/length)
-  save turn, held-turn/length
+  fork test, and(view/paused, is-equal(force, false))
+    hold
+      send back
+  save uri, <>
+  save line, 0
+  save character, 0
+  fork test, and(view/pinned, is-unequal(view/pinned-uri, <>))
+    hold
+      save uri, view/pinned-uri
+      save line, view/pinned-line
+      save character, view/pinned-character
+    miss
+      save editor, target-editor()
+      fork test, is-tree-editor(editor)
+        miss
+          send back
+      save uri, document-uri(editor)
+      save line, cursor-line(editor)
+      save character, cursor-character(editor)
+  save view/turn, add(view/turn, 1)
+  save turn, view/turn
   save asked
     make proof-params
-      bind text-document, make(document-ref, bind(uri, document-uri(editor)))
-      bind position, make(cursor-place, bind(line, cursor-line(editor)), bind(character, cursor-character(editor)))
+      bind text-document, make(document-ref, bind(uri, uri))
+      bind position, make(cursor-place, bind(line, line), bind(character, character))
   send-proof-state
-    client
+    view/client
     asked
     task
       take answer, like dynamic
       like void
-      fork test, is-equal(turn, held-turn/length)
+      fork test, is-equal(turn, view/turn)
         miss
           send back
       fork test, is-panel-open()
@@ -214,50 +402,207 @@ task refresh-proof
       fork test, has-html(answer)
         miss
           send back
-      set-panel-html(get(held-panel, 0), answer-html(answer))
+      save view/last-html, answer-html(answer)
+      render-current()
 
-# `term.showProof`: open the panel, or reveal the open one, then refresh it
+task schedule-refresh
+  like void
+  mark private
+
+  fork test, is-panel-open()
+    miss
+      send back
+  fork test, or(view/paused, view/pinned)
+    hold
+      send back
+  cancel-timer()
+  save delay, config-debounce-ms(vscode)
+  fork test, is-equal(delay, 0)
+    hold
+      refresh-proof(false)
+      send back
+  save view/timer
+    schedule-timer
+      delay
+      task
+        like void
+        save view/timer, no-value()
+        refresh-proof(false)
+
+task handle-message
+  take message, like dynamic
+  like void
+  mark private
+
+  save kind, message-type(message)
+  fork test, is-equal(kind, <pin>)
+    hold
+      fork test, view/pinned
+        hold
+          save view/pinned, false
+          save view/pinned-uri, <>
+          render-current()
+          refresh-proof(true)
+        miss
+          save editor, target-editor()
+          fork test, is-tree-editor(editor)
+            hold
+              save view/pinned-uri, document-uri(editor)
+              save view/pinned-line, cursor-line(editor)
+              save view/pinned-character, cursor-character(editor)
+          save view/pinned, true
+          render-current()
+      send back
+  fork test, is-equal(kind, <pause>)
+    hold
+      fork test, view/paused
+        hold
+          save view/paused, false
+          render-current()
+          refresh-proof(true)
+        miss
+          save view/paused, true
+          render-current()
+      send back
+  fork test, is-equal(kind, <refresh>)
+    hold
+      refresh-proof(true)
+      send back
+  fork test, is-equal(kind, <copy>)
+    hold
+      copy-to-clipboard(vscode, message-text(message))
+      send back
+  fork test, is-equal(kind, <reveal>)
+    hold
+      save jump-uri, <>
+      fork test, and(view/pinned, is-unequal(view/pinned-uri, <>))
+        hold
+          save jump-uri, view/pinned-uri
+        miss
+          save editor, target-editor()
+          fork test, is-tree-editor(editor)
+            hold
+              save jump-uri, document-uri(editor)
+      reveal-editor-line(vscode, jump-uri, view/last-editor, message-line(message))
+
+# open the panel (preserving focus), or reveal the open one, then refresh it
 task show-proof
-  take client, like dynamic
   like void
   mark private
 
   fork test, is-panel-open()
     hold
-      reveal-panel(get(held-panel, 0))
+      reveal-panel(view/panel)
     miss
       save made, create-proof-panel(vscode)
-      push(held-panel, made)
+      save view/panel, made
+      render-current()
+      on-panel-message
+        made
+        task
+          take message, like dynamic
+          like void
+          handle-message(message)
       on-panel-dispose
         made
         task
           like void
-          pop(held-panel)
-  refresh-proof(client)
+          cancel-timer()
+          save view/panel, no-value()
+  refresh-proof(true)
 
-# register the command and the two refresh events on the extension's context, as the original's `activate` did
+# `term.toggleProof`: close the panel if open, otherwise open it beside the editor without stealing focus
+task toggle-proof
+  like void
+  mark private
+
+  fork test, is-panel-open()
+    hold
+      dispose-panel(view/panel)
+    miss
+      show-proof()
+
+# swap the client reference when the language server restarts
+task set-proof-client
+  take client, like dynamic
+  like void
+
+  save view/client, client
+
+# refresh an open Proof View as soon as the language server reaches Running
+task notify-server-ready
+  like void
+
+  fork test, is-panel-open()
+    hold
+      refresh-proof(false)
+
+# register Proof View commands and editor listeners on the extension context
 task start-proof-view
   take context, like dynamic
   take client, like dynamic
   like void
 
-  save command
+  save view/client, client
+  save initial, active-editor(vscode)
+  fork test, is-tree-editor(initial)
+    hold
+      save view/last-editor, initial
+      fork test, config-auto-open(vscode)
+        hold
+          show-proof()
+  keep-subscription
+    context
     register-command
       vscode
       <term.showProof>
       task
         like void
-        show-proof(client)
-  save moved
+        show-proof()
+  keep-subscription
+    context
+    register-command
+      vscode
+      <term.toggleProof>
+      task
+        like void
+        toggle-proof()
+  keep-subscription
+    context
     on-selection-change
       vscode
       task
         like void
-        refresh-proof(client)
-  save saved
+        schedule-refresh()
+  keep-subscription
+    context
+    on-active-editor-change
+      vscode
+      task
+        take editor, like dynamic
+        like void
+        fork test, is-tree-editor(editor)
+          hold
+            save view/last-editor, editor
+            fork test, and(config-auto-open(vscode), is-equal(is-panel-open(), false))
+              hold
+                show-proof()
+              miss
+                schedule-refresh()
+  keep-subscription
+    context
     on-document-save
       vscode
       task
         like void
-        refresh-proof(client)
-  keep-subscriptions(context, command, moved, saved)
+        refresh-proof(false)
+  keep-subscription
+    context
+    on-config-change
+      vscode
+      task
+        take event, like dynamic
+        like void
+        fork test, affects-proof-style(event)
+          hold
+            render-current()

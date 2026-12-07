@@ -43,6 +43,7 @@ load @term/base/json
 load @term/base/text
   find split
   find starts-with
+  find contains, name text-contains
 
 load @term/compiler/fixing
   find units-of
@@ -60,6 +61,9 @@ load @term/compiler/parser/token
 
 load @term/compiler/parser/tree
   find parse-result
+  find root-node
+  find parse-tolerant
+  find render-head
 
 load @term/compiler/compile/node
   find statement
@@ -73,7 +77,15 @@ load @term/compiler/compile/type-text
 load @term/compiler/analyzer
   find analyze, name analyze-source
   find apply-lint
+  find apply-format
   find lint-asked
+  find suppressions
+
+load @term/compiler/lint/lint-lines
+  find lint-setting
+
+load @term/compiler/lint/rule-check-dispatch
+  find lint-program
 
 load @term/compiler/compile/loading
   find source, name module-source
@@ -117,6 +129,7 @@ load ./package-index
 
 load ./language-server
   find language-server
+  find server-config
   find document
   find document-view
   find summary
@@ -135,6 +148,7 @@ load ./language-server
   find clear-timer
 
 load ./server-reply
+  find respond
   find notify
   find log-message
   find uri-of
@@ -461,13 +475,14 @@ bind fault-diagnostic
   case node
     text <(\{ range: \{ start: \{ line: 0, character: 0 \}, end: \{ line: 0, character: 0 \} \}, severity: 1, code: "compiler-fault", source: "term", message: $message \})>
 
-# a lint finding on the wire, with `data: { fix: true }` only when it carries a fix
+# a lint finding on the wire, with `data: { fix: true }` only when it carries a fix; L008 emits Hint + Unnecessary
+# tag (faded unused import), and stylistic rules (L018, L023, L025, L026, L033, L034) emit Hint
 bind lint-diagnostic
   take finding, like dynamic
   take range, like lsp-range
   like dynamic
   case node
-    text <(\{ range: $range, severity: $finding.severity === "error" ? 1 : $finding.severity === "warning" ? 2 : 3, code: $finding.code, source: "term lint", message: $finding.message, ...($finding.fix ? \{ data: \{ fix: true \} \} : \{\}) \})>
+    text <(\{ range: $range, severity: ($finding.code === "L008" || $finding.code === "L018" || $finding.code === "L023" || $finding.code === "L025" || $finding.code === "L026" || $finding.code === "L033" || $finding.code === "L034") ? 4 : $finding.severity === "error" ? 1 : $finding.severity === "warning" ? 2 : 3, code: $finding.code, source: "term lint", message: $finding.message, ...($finding.code === "L008" ? \{ tags: [1] \} : \{\}), ...($finding.fix ? \{ data: \{ fix: true \} \} : \{\}) \})>
 
 # `d.span.file || d.file`
 bind diagnostic-file
@@ -870,6 +885,87 @@ task no-exports
 
   back make list
 
+# ---- non-code manifest classification & lint overrides ----
+
+# Top-level heads that mark a Term code module (checked before manifest heads so `hash.tree`, `boot.tree`,
+# `zone.tree` code modules are never misclassified as manifests).
+task is-code-head
+  take head, like text
+  like boolean
+  mark private
+
+  walk
+    make list, <load>, <bear>, <task>, <form>, <mask>, <bind>, <test>, <rule>, <dock>, <view>, <host>, <wear>, <suit>, <tree>, <mine>, <mint>, <mill>, <tell>, <roll>, <twin>
+    take one
+    fork test, is-equal(one, head)
+      hold
+        back true
+  back false
+
+# Top-level heads of parse-only manifest/config `.tree` files (deck, role, lock, boot, install, hash, zone).
+task is-manifest-head
+  take head, like text
+  like boolean
+  mark private
+
+  walk
+    make list, <deck>, <role>, <lock>, <boot>, <install>, <file>, <zone>, <self>, <base>, <need>, <want>
+    take one
+    fork test, is-equal(one, head)
+      hold
+        back true
+  back false
+
+# Classify a `.tree` file by its top-level group heads: any code head means code; otherwise any manifest/config
+# head means parse-only manifest (no compiler or code-lint squiggles).
+task is-manifest-tree
+  take tree, like root-node
+  like boolean
+  mark private
+
+  save has-manifest, false
+  sift tree
+    case root
+      walk nodes
+        take one
+        sift one
+          case group
+            fork test, is-above(nodes/length, 0)
+              hold
+                save first, get(nodes, 0)
+                sift first
+                  case name
+                    save head, render-head(first)
+                    fork test, is-code-head(head)
+                      hold
+                        back false
+                    fork test, is-manifest-head(head)
+                      hold
+                        save has-manifest, true
+                  miss
+                    save skipped, true
+          miss
+            save skipped, true
+  back has-manifest
+
+# Per-rule lint severity overrides from the server's config: quiet noisy line/layout/whitespace rules by default.
+task lint-severities
+  take config, like server-config
+  like hash, like text, like text
+  mark private
+
+  save table, make hash
+  fork test, config/lint-line-length
+    miss
+      table/set(<L019>, <off>)
+  fork test, config/lint-layout
+    miss
+      table/set(<L044>, <off>)
+  table/set(<L004>, <off>)
+  table/set(<L029>, <off>)
+  table/set(<L030>, <off>)
+  back table
+
 # ---- analysis ----
 
 # compile one document as the build would and keep what the editor needs from it
@@ -881,6 +977,48 @@ task analyze-now
   save readers, readers-for(server, doc/file)
   save role, role-answer(readers/role-of, doc/file)
   save lean, lean-answer(readers/lean-of, doc/file)
+  save role-text, role-or-empty(role)
+
+  # Classify manifest/config `.tree` files by content when no explicit `role.tree` override applies: emit only
+  # parse syntax diagnostics and skip compiler/code-lint passes, keeping document links and textual definitions live.
+  save early-tree, like maybe, like root-node
+    make none
+  fork test, is-equal(role-text, <>)
+    hold
+      save parsed, parse-tolerant(make(token-source, bind(file, doc/file), bind(text, doc/text)))
+      save early-tree, make(some, parsed/tree)
+      fork test, is-manifest-tree(parsed/tree)
+        hold
+          save manifest-diags, make list
+          walk parsed/diagnostics
+            take one
+            sift place(one, doc, identity-mapping(), doc/text)
+              case some
+                link placed
+                push(manifest-diags, placed)
+              case none
+                save skipped, true
+          save empty-program, like list, like statement
+            make list
+          save empty-findings, like list, like dynamic
+            make list
+          save doc/view
+            make some
+              make document-view
+                bind inner, doc/text
+                bind map, identity-mapping()
+                bind program, empty-program
+                bind typed, false
+                bind index, build-index(empty-program, doc/text)
+                bind summary, empty-summary()
+                bind diagnostics, manifest-diags
+                bind findings, empty-findings
+                bind lean, lean
+                bind role, role-text
+                bind manifest, true
+          save doc/analyzed, doc/revision
+          save doc/stale, false
+          send back
 
   # a file of `test` blocks is compiled the way `term make` and `term test` compile it, rewritten into tasks; only a
   # file read as code is rewritten
@@ -916,7 +1054,7 @@ task analyze-now
   fork
     mark unsafe
     # a file that is not a program, and an empty buffer, are compiled whole below, as `term make` compiles them
-    fork test, and(and(resolving, is-equal(whole-module/isWholeFile(doc/file, inner, role-or-empty(role)), false)), is-unequal(inner, <>))
+    fork test, and(and(resolving, is-equal(whole-module/isWholeFile(doc/file, inner, role-text), false)), is-unequal(inner, <>))
       hold
         save answer, graph-module/buildRequest(entry/graph, document-ask(doc/file, inner, resolve), entry/store)
         graph-asked(entry)
@@ -961,28 +1099,70 @@ task analyze-now
               case none
                 save skipped, true
 
-  # this file alone, milled with its role and lean flag: the lint engine's input, and the navigation program when the
-  # compile did not produce one. The author's text, since lint findings carry fixes against it
-  # the host lint engine's findings, none until it answers (seam decision 004)
+  save compiled-ok, and(is-truthy(result), is-truthy(result/ok))
+  save own-prog, like list, like statement
+    make list
+  fork test, compiled-ok
+    hold
+      save own-prog, own-statements(result/program, doc/file)
+
+  # Lint the document using the already-compiled own statements when safe (clean compile, identity mapping, code role,
+  # non-empty program) to avoid redundant re-milling on every keystroke; fall back to `analyze-source` otherwise.
   save findings, like list, like dynamic
     make list
   save milled, no-value()
-  fork
-    mark unsafe
-    save local, analyze-source(make(token-source, bind(file, doc/file), bind(text, doc/text)), role, lean, no-value())
-    sift local/program
-      case some
-        link prog
-        save milled, prog
-      case none
-        save milled, no-value()
-    save asked-lint, make(lint-asked, bind(lean, make none))
-    walk apply-lint(local/held, asked-lint)
-      take one
-      push(findings, one)
-  halt take
-    take problem
-    save findings, make list
+  save reuse-compiled, and(and(compiled-ok, map/identity), and(is-equal(is-own-reader-role(role), false), is-above(own-prog/length, 0)))
+  fork test, reuse-compiled
+    hold
+      fork test, server/config/lint-enable
+        hold
+          fork
+            mark unsafe
+            save suppress, like hash, like number, like hash, like text, like boolean
+              make hash
+            fork test, text-contains(doc/text, <lint>)
+              hold
+                sift early-tree
+                  case some
+                    link seen-tree
+                    save suppress, suppressions(seen-tree)
+                  case none
+                    save reparsed, parse-tolerant(make(token-source, bind(file, doc/file), bind(text, doc/text)))
+                    save suppress, suppressions(reparsed/tree)
+            save sevs, lint-severities(server/config)
+            save setting
+              make lint-setting
+                bind severity, make(some, sevs)
+                bind suppress, make(some, suppress)
+                bind lean, make(some, lean)
+            walk lint-program(own-prog, doc/file, doc/text, setting)
+              take one
+              push(findings, one)
+          halt take
+            take problem
+            save findings, make list
+    miss
+      fork test, or(is-equal(compiled-ok, false), server/config/lint-enable)
+        hold
+          fork
+            mark unsafe
+            save local, analyze-source(make(token-source, bind(file, doc/file), bind(text, doc/text)), role, lean, no-value())
+            sift local/program
+              case some
+                link prog
+                save milled, prog
+              case none
+                save milled, no-value()
+            fork test, server/config/lint-enable
+              hold
+                save sevs, lint-severities(server/config)
+                save asked-lint, make(lint-asked, bind(severity, make(some, sevs)), bind(lean, make none))
+                walk apply-lint(local/held, asked-lint)
+                  take one
+                  push(findings, one)
+          halt take
+            take problem
+            save findings, make list
 
   walk findings
     take finding
@@ -998,9 +1178,9 @@ task analyze-now
     case none
       save skipped, true
 
-  fork test, and(is-truthy(result), is-truthy(result/ok))
+  fork test, compiled-ok
     hold
-      save program, own-statements(result/program, doc/file)
+      save program, own-prog
       save typed, true
       fork test, is-truthy(surface)
         hold
@@ -1040,10 +1220,6 @@ task analyze-now
       miss
         index/signatures/set(name, summary/signatures/get(name))
 
-  save role-text, <>
-  fork test, is-text-value(role)
-    hold
-      save role-text, role
   save doc/view
     make some
       make document-view
@@ -1057,6 +1233,7 @@ task analyze-now
         bind findings, findings
         bind lean, lean
         bind role, role-text
+        bind manifest, false
   save doc/analyzed, doc/revision
   save doc/stale, false
 
@@ -1272,3 +1449,51 @@ task settled
         take note
         push(outbox, note)
   back make(some, doc)
+
+# `textDocument/formatting`: format the whole document with the compiler's canonical layout and return a single
+# full-document TextEdit when the formatted text differs.
+task format-document
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  save out, like list, like text-edit
+    make list
+  save found, settled(server, params, outbox)
+  fork test, server/config/format-enable
+    miss
+      back respond(message, out)
+  sift found
+    case some
+      link doc
+      sift doc/view
+        case some
+          link view
+          fork test, view/manifest
+            hold
+              back respond(message, out)
+          save role-arg, no-value()
+          fork test, is-unequal(view/role, <>)
+            hold
+              save role-arg, view/role
+          save formatted, doc/text
+          fork
+            mark unsafe
+            save local, analyze-source(make(token-source, bind(file, doc/file), bind(text, doc/text)), role-arg, view/lean, no-value())
+            save formatted, apply-format(local/held)
+          halt take
+            take problem
+            save formatted, doc/text
+          fork test, is-unequal(formatted, doc/text)
+            hold
+              save line-count, split(doc/text, <\n>)/length
+              save start, make(lsp-position, bind(line, 0), bind(character, 0))
+              save end, make(lsp-position, bind(line, line-count), bind(character, 0))
+              push(out, make(text-edit, bind(range, make(lsp-range, bind(start, start), bind(end, end))), bind(new-text, formatted)))
+        case none
+          save skipped, true
+    case none
+      save skipped, true
+  back respond(message, out)
