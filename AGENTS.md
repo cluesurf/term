@@ -38,8 +38,8 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 | task | command |
 | --- | --- |
 | install workspace dependencies | `pnpm install:all` |
-| rebuild CLI bundles after compiler or CLI edits | `pnpm make:line` (takes the line lock, runs `make:port` first) |
-| build native Rust CLI (`host/native/term`) | `pnpm make:native` (after `pnpm make:line`) |
+| rebuild CLI bundles after compiler or CLI edits | `pnpm make:cli` (takes the line lock, runs `make:port` first) |
+| build native Rust CLI (`host/native/term`) | `pnpm make:native` (after `pnpm make:cli`) |
 | hold the line lock while editing a live compiler `.tree` | `node task/term/line-lock.ts take --by <item>`, then `free --by <item>` |
 | build one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" make` |
 | build the stdlib | `pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees` |
@@ -105,7 +105,7 @@ Everything Term keeps lives under `.base/@term/code/`, built in one place: `deck
 
 ## Always
 
-- Rebuild with `pnpm make:line` (and `pnpm make:native` when testing the native binary) after editing compiler or CLI code, or you measure a stale binary.
+- Rebuild with `pnpm make:cli` (and `pnpm make:native` when testing the native binary) after editing compiler or CLI code, or you measure a stale binary.
 - Run `pnpm term:test` before finishing compiler work.
 - Treat a rise in error count after a fix as revelation: read the new errors first.
 - Hold the line lock while editing a live compiler `.tree`.

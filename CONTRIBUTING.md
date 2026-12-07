@@ -49,7 +49,7 @@ their own lockfile (`deck/package`, `deck/grammar`, `deck/base`, and
 
 ## Build the CLI
 
-Building the compiler from source (`pnpm make:line`) requires the pinned
+Building the compiler from source (`pnpm make:cli`) requires the pinned
 stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching
 `task/stage0.json`. On a cold fresh clone without stage0 cached yet,
 place `term/host/compile.mjs` from the matching signed `@term/code`
@@ -58,27 +58,27 @@ compiled workspace ports, `pnpm term:boot --install` or
 `pnpm stage0:pin` installs it directly).
 
 ```sh
-pnpm make:line      # compile workspace ports and bundle host/line.js and workers
-pnpm make:native    # build the standalone native Rust binary at host/native/term (after make:line)
+pnpm make:cli      # compile workspace ports and bundle host/line.js and workers
+pnpm make:native    # build the standalone native Rust binary at host/native/term (after make:cli)
 ```
 
-`make:line` first runs `make:port`, which compiles every toolchain
+`make:cli` first runs `make:port`, which compiles every toolchain
 module from `.tree` into `deck/<package>/host/port/`, then bundles
-`host/line.js` and its worker scripts. Re-run `make:line` after editing
+`host/line.js` and its worker scripts. Re-run `make:cli` after editing
 any compiler, CLI, or toolchain `.tree` file so you never measure a
 stale binary.
 
-`make:line` runs under the line lock (`task/term/line-lock.ts`). Only
+`make:cli` runs under the line lock (`task/term/line-lock.ts`). Only
 one build of the CLI and its ports runs at a time in a checkout, because
 ports compile with the working tree's compiler and a half-made edit
-breaks it. A second `make:line` started while one is running waits for
+breaks it. A second `make:cli` started while one is running waits for
 the first (up to an hour), so parallel work queues instead of colliding.
 
 ```sh
 node task/term/line-lock.ts show                  # who holds it, or free
 node task/term/line-lock.ts take --by <name>      # hold it while you edit a live compiler .tree by hand
 node task/term/line-lock.ts free --by <name>      # release it
-pnpm make:line --by <name>                    # build while you hold it, without waiting on yourself
+pnpm make:cli --by <name>                    # build while you hold it, without waiting on yourself
 ```
 
 A lock whose process died is broken by the next taker. A lock taken by
@@ -126,8 +126,8 @@ Self-hosting and repository verification checks:
 ```sh
 pnpm term:floor                                # verify non-.tree files stay within the floor baseline
 pnpm term:fixpoint                             # verify stage1 == stage2 byte-for-byte on TS and Rust
-pnpm term:two-substrate                        # verify Node bundle and native binary agree (after make:line and make:native)
-pnpm term:repro                                # verify reproducible native builds (after make:line)
+pnpm term:two-substrate                        # verify Node bundle and native binary agree (after make:cli and make:native)
+pnpm term:repro                                # verify reproducible native builds (after make:cli)
 pnpm term:self-contained                       # verify no path leaks outside the repository
 pnpm term:self-contained --payload <folder>    # verify a staged release payload
 ```
@@ -150,7 +150,7 @@ for:
 
 A suite whose native toolchain is missing is skipped with the reason
 printed and does not fail. After `pnpm install:all` and
-`pnpm make:line`, check which toolchains are installed on macOS, Linux,
+`pnpm make:cli`, check which toolchains are installed on macOS, Linux,
 or Windows with:
 
 ```sh

@@ -30,6 +30,8 @@ load @term/base/text
   find split
   find substring
   find trim
+  find starts-with
+  find ends-with
 
 load @term/base/json
   find get-field
@@ -61,6 +63,7 @@ load @term/compiler/package-paths-disk
 
 load @term/compiler/fixing
   find units-of
+  find units-text
 
 load @term/compiler/compile/main-entry
   find whitespace-code
@@ -69,15 +72,14 @@ load @term/compiler/parser/diagnostic
   find span
   find position
 
-load @term/compiler/parser/token
-  find token-source
+load @term/compiler/compile/node
+  find statement
+  find type
+  find expression-type
+  find expression-span
 
-load @term/compiler/parser/tree
-  find parse-tolerant
-  find node
-
-load @term/compiler/compile/mill-running
-  find span-of-node
+load @term/cli/reach-graph
+  find statements-in
 
 load @term/cli/context-slice
   find written-name
@@ -91,6 +93,7 @@ load ./geometry
 load ./analysis
   find to-range
   find hover-at
+  find within
 
 load ./symbol-index
   find named-symbol
@@ -468,9 +471,22 @@ task comment-prose
   # `from` counts the `#` and one white space unit, both one code point, so the substring cuts where `.slice` cut
   back trim(substring(body, from))
 
-# The doc comment of the top-level definition on a located line: the `#` lines the parser keeps on its group, each
-# without its `#` and one space, joined as `term look` joins them. The open document's text when the file is open,
-# else the file on disk
+# leading whitespace unit count of a line
+task line-indent
+  take row, like text
+  like number
+  mark private
+
+  save units, units-of(row)
+  save at, 0
+  walk test
+    hook test, and(is-below(at, units/length), whitespace-code(get(units, at)))
+    hook hold
+      save at, add(at, 1)
+  back at
+
+# The doc comment of the top-level definition on a located line: `#` comment lines directly above it (read upward
+# without re-parsing the file) plus an optional `note <...>` child inside the definition.
 task doc-comment-at
   take server, like language-server
   take located, like location
@@ -495,39 +511,62 @@ task doc-comment-at
   fork test, known
     miss
       back make none
-  save named-file, file
-  fork test, is-equal(file, <>)
+  save lines, split(body, <\n>)
+  save def-line, located/range/start/line
+  fork test, or(is-below(def-line, 0), is-minimum(def-line, lines/length))
     hold
-      save named-file, located/uri
-  save parsed, parse-tolerant(make(token-source, bind(file, named-file), bind(text, body)))
+      back make none
+
+  # collect contiguous `#` lines immediately above `def-line`
+  save above, make list
+  save up, subtract(def-line, 1)
+  walk test
+    hook test, is-minimum(up, 0)
+    hook hold
+      save trimmed, trim(get(lines, up))
+      fork test, starts-with(trimmed, <#>)
+        hold
+          push(above, comment-prose(trimmed))
+          save up, subtract(up, 1)
+        miss
+          halt
+
   save parts, make list
-  sift parsed/tree
-    case root
-      walk nodes
-        take one
-        sift one
-          case group
-            sift span-of-node(one)
-              case some
-                link where
-                fork test, is-equal(where/start/line, located/range/start/line)
-                  hold
-                    sift comments
-                      case some
-                        link written
-                        walk written
-                          take comment
-                          save prose, comment-prose(comment/text)
-                          fork test, is-unequal(prose, <>)
-                            hold
-                              push(parts, prose)
-                      case none
-                        save skipped, true
-                    halt
-              case none
-                save skipped, true
-          miss
-            save skipped, true
+  save k, subtract(above/length, 1)
+  walk test
+    hook test, is-minimum(k, 0)
+    hook hold
+      save prose, get(above, k)
+      fork test, is-unequal(prose, <>)
+        hold
+          push(parts, prose)
+      save k, subtract(k, 1)
+
+  # also check for a `note <...>` child directly inside the definition
+  save def-indent, line-indent(get(lines, def-line))
+  save down, add(def-line, 1)
+  walk test
+    hook test, is-below(down, lines/length)
+    hook hold
+      save row, get(lines, down)
+      save trimmed, trim(row)
+      fork test, is-equal(trimmed, <>)
+        miss
+          fork test, is-maximum(line-indent(row), def-indent)
+            hold
+              halt
+          fork test, and(starts-with(trimmed, <note \<>), ends-with(trimmed, <\>>))
+            hold
+              save units, units-of(trimmed)
+              fork test, is-above(units/length, 7)
+                hold
+                  save note-prose, trim(units-text(units, 6, subtract(units/length, 1)))
+                  fork test, is-unequal(note-prose, <>)
+                    hold
+                      push(parts, note-prose)
+              halt
+      save down, add(down, 1)
+
   save note, <>
   save at, 0
   walk parts
@@ -1021,3 +1060,217 @@ task references
           back respond(message, locations)
     case none
       back respond(message, locations)
+
+# ---- type definition ----
+
+task nav-span-size
+  take where, like span
+  like number
+  mark private
+
+  back add(multiply(subtract(where/end/line, where/start/line), 100000), subtract(where/end/column, where/start/column))
+
+# narrowest typed expression at `position`, returning its inferred `type`
+task type-at
+  take program, like list, like statement
+  take position, like lsp-position
+  like maybe, like type
+  mark private
+
+  save nodes, make list
+  statements-in(program, nodes)
+  save found, false
+  save best-size, 0
+  save best, like maybe, like type
+    make none
+  walk nodes
+    take one
+    sift expression-type(one)
+      case some
+        link given
+        save where, expression-span(one)
+        fork test, within(where, position)
+          hold
+            save size, nav-span-size(where)
+            fork test, or(is-equal(found, false), is-below(size, best-size))
+              hold
+                save found, true
+                save best-size, size
+                save best, make(some, given)
+      case none
+        save skipped, true
+  back best
+
+task collect-type-names
+  take given, like type
+  take out, like list, like text
+  like void
+  mark private
+
+  sift given
+    case named
+      push(out, name)
+      walk args
+        take arg
+        collect-type-names(arg, out)
+    case array
+      collect-type-names(element, out)
+    case map
+      collect-type-names(value, out)
+      collect-type-names(key, out)
+    case function
+      collect-type-names(result, out)
+    miss
+      save skipped, true
+
+task is-type-word-char
+  take unit, like number
+  like boolean
+  mark private
+
+  fork test, or(and(is-minimum(unit, 65), is-maximum(unit, 90)), and(is-minimum(unit, 97), is-maximum(unit, 122)))
+    hold
+      back true
+  back or(and(is-minimum(unit, 48), is-maximum(unit, 57)), is-equal(unit, 45))
+
+task collect-words
+  take source, like text
+  take out, like list, like text
+  like void
+  mark private
+
+  save units, units-of(source)
+  save at, 0
+  walk test
+    hook test, is-below(at, units/length)
+    hook hold
+      save unit, get(units, at)
+      fork test, or(and(is-minimum(unit, 65), is-maximum(unit, 90)), and(is-minimum(unit, 97), is-maximum(unit, 122)))
+        hold
+          save start, at
+          save at, add(at, 1)
+          walk test
+            hook test, and(is-below(at, units/length), is-type-word-char(get(units, at)))
+            hook hold
+              save at, add(at, 1)
+          push(out, units-text(units, start, at))
+        miss
+          save at, add(at, 1)
+
+task is-primitive-type-name
+  take name, like text
+  like boolean
+  mark private
+
+  walk
+    make list, <number>, <integer>, <float>, <text>, <string>, <boolean>, <void>, <unit>, <unknown>, <dynamic>, <bytes>, <list>, <hash>, <like>, <task>, <an>, <unsolved>, <type>
+    take one
+    fork test, is-equal(one, name)
+      hold
+        back true
+  back false
+
+task locate-type-name
+  take server, like language-server
+  take doc, like document
+  take view, like document-view
+  take name, like text
+  like maybe, like location
+  mark private
+
+  fork test, or(is-equal(name, <>), is-primitive-type-name(name))
+    hold
+      back make none
+  fork test, view/index/definitions/has(name)
+    hold
+      save own, view/index/definitions/get(name)
+      fork test, or(is-equal(own/kind, <type>), is-equal(own/kind, <trait>))
+        hold
+          save where, own/span
+          sift own/at
+            case some
+              link written
+              save where, written
+            case none
+              save skipped, true
+          back make(some, make(location, bind(uri, doc/uri), bind(range, outer-range(view/map, to-range(where)))))
+  sift definer(server, doc, name)
+    case some
+      link place
+      fork test, is-file-path(place/file)
+        hold
+          save width, units-of(written-name(name))/length
+          save start, make(lsp-position, bind(line, place/line), bind(character, place/column))
+          save end, make(lsp-position, bind(line, place/line), bind(character, add(place/column, width)))
+          back make(some, make(location, bind(uri, uri-for(place/file)), bind(range, make(lsp-range, bind(start, start), bind(end, end)))))
+    case none
+      save skipped, true
+  save written, written-name(name)
+  walk declarations-of(doc/file, doc/text)
+    take declared
+    fork test, and(is-equal(declared/name, written), or(is-equal(declared/head, <form>), is-equal(declared/head, <mask>)))
+      hold
+        back make(some, make(location, bind(uri, doc/uri), bind(range, to-range(declared/span))))
+  back make none
+
+# `textDocument/typeDefinition`: jump from an expression or symbol to the `form`/`mask` declaring its inferred type.
+task type-definition
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  save found, settled(server, params, outbox)
+  save position, position-of(params)
+  sift found
+    case some
+      link doc
+      sift doc/view
+        case some
+          link view
+          save at, inner-position(view/map, position)
+          save candidates, make list
+          fork test, view/typed
+            hold
+              sift type-at(view/program, at)
+                case some
+                  link given
+                  collect-type-names(given, candidates)
+                case none
+                  save skipped, true
+          sift symbol-at(view/index, at)
+            case some
+              link symbol
+              sift definition-of(view, symbol)
+                case some
+                  link shown
+                  fork test, or(is-equal(shown/kind, <local>), is-equal(shown/kind, <parameter>))
+                    hold
+                      collect-words(shown/detail, candidates)
+                  fork test, or(is-equal(shown/kind, <type>), is-equal(shown/kind, <trait>))
+                    hold
+                      push(candidates, shown/name)
+                  fork test, is-equal(shown/kind, <function>)
+                    hold
+                      save parts, split(shown/detail, <-\> >)
+                      fork test, is-above(parts/length, 1)
+                        hold
+                          collect-words(get(parts, subtract(parts/length, 1)), candidates)
+                case none
+                  save skipped, true
+            case none
+              save skipped, true
+          walk candidates
+            take candidate
+            sift locate-type-name(server, doc, view, candidate)
+              case some
+                link located
+                back respond(message, located)
+              case none
+                save skipped, true
+          back respond(message, null-value())
+        case none
+          back respond(message, null-value())
+    case none
+      back respond(message, null-value())

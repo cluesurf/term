@@ -439,7 +439,8 @@ function buildFromCrate(options: { crateDir: string; target: string; outBin: str
 
   let version = ''
   if (canRunTargetOnHost(triple)) {
-    const asked = spawnSync(outBin, ['--version'], { encoding: 'utf8', env })
+    const probeEnv = { ...env, TERM_BASE: join(WORK, 'probe-empty-home') }
+    const asked = spawnSync(outBin, ['--version'], { encoding: 'utf8', env: probeEnv })
     if (asked.error) fail(`could not run ${outBin} --version: ${asked.error.message}`)
     if (asked.status !== 0) fail(`${outBin} --version exited ${asked.status ?? asked.signal}`)
     version = (asked.stdout ?? '').trim()
@@ -505,7 +506,8 @@ function buildLocalDefault(): void {
   mkdirSync(HOST, { recursive: true })
   copyFileSync(binaries[0]!, BINARY)
   if (process.platform !== 'win32') chmodSync(BINARY, 0o755)
-  const asked = spawnSync(BINARY, ['--version'], { encoding: 'utf8', env })
+  const probeEnv = { ...env, TERM_BASE: join(WORK, 'probe-empty-home') }
+  const asked = spawnSync(BINARY, ['--version'], { encoding: 'utf8', env: probeEnv })
   const record: NativeRecord = {
     entry: `deck/cli/${ENTRY}`,
     bytes: statSync(BINARY).size,

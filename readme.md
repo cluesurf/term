@@ -23,11 +23,16 @@
 
 ## Introduction
 
-**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one uniform indentation-based `.tree` syntax for code, data, schemas, and custom dialects. One source compiles to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps, with no virtual machine or custom rendering engine underneath.
+**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts in milliseconds.
 
-Formal modeling lives directly in the base language. Algebraic `form` types, refinements, linear `sole` ownership, explicit declared errors, and user-written `rule` invariants sit alongside application logic in the same files. The built-in proof checker (`term hold`) checks list bounds, division by zero, loop termination, and declared rules before code runs, and `term hold --lean` exports checked claims to Lean 4 for independent verification.
+- **Four native targets from one source** compiling to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps with no virtual machine or custom rendering engine.
+- **Formal modeling built into the base** combining algebraic `form` types, refinements, linear `sole` ownership, explicit declared errors, and `rule` invariants checked ahead of time by `term hold` (list bounds, division by zero, loop termination, and custom rules) with optional Lean 4 export (`term hold --lean`).
+- **Custom DSLs and native embedded syntax** defined directly with `mill` rules inside `.tree` files, letting you design minimal domain languages and data models without external preprocessors.
+- **Custom text and binary grammars** written declaratively with `@term/grammar` and compiled straight into target-language parsers and printers.
+- **Reactive native views and device APIs** compiling declarative `view` components and fine-grained reactive state straight to DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, alongside typed OS and device bindings.
+- **All-in-one toolchain** with built-in testing (`test`), formatting (`term form`), linting, native-parity benchmarking (`term mark`), signed package management (`deck`), and an LSP language server.
 
-Because `.tree` is a uniform tree notation, you can define custom domain-specific languages through `mill` rules, embed your own syntax natively without external preprocessors, and write declarative text or binary parsers with `@term/grammar`. Declarative reactive `view` components and fine-grained reactive state compile straight to each platform's own controls across DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, paired with typed OS and device bindings. Testing (`test`), formatting (`term form`), linting, benchmarking (`term mark`), package management (`deck`), and the language server are all built in. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts in milliseconds.
+Documentation, the live compiler playground, and the signed package index live on the web.
 
 - **[term.surf](https://term.surf)** for the overview and documentation
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
@@ -210,6 +215,19 @@ What the checker proves versus what runs at run time:
 - **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` / `__termIntStop` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term hold`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
 - **Assumed without proof:** native host bindings (`dock load`), non-linear polynomial solvers (Sturm sequences and cylindrical algebraic decomposition, which do not yet emit independently re-checked certificates, unlike the linear refutation and sum-of-squares solvers), and each platform's own compiler (`tsc`, `rustc`, `swiftc`, `kotlinc`).
 
+## How Term differs
+
+Every piece of Term overlaps with existing tools, and the difference is what happens when those pieces live in one language instead of five disconnected stacks.
+
+| comparison | what differs in Term |
+| --- | --- |
+| Flutter, Dart, and React Native | Flutter ships its own Skia/Impeller rendering engine and Dart VM, and React Native runs a JavaScript runtime over a bridge. Term compiles straight to readable TypeScript, Rust, Swift, and Kotlin and drives each platform's own compiler and native controls (DOM, UIKit, AppKit, Android Views, Jetpack Compose, terminal grids) with no VM or custom renderer. |
+| Kotlin Multiplatform and Haxe | Kotlin Multiplatform ties builds to the JVM/Gradle toolchain and leaves UI and proofs outside the language. Haxe focuses on cross-compilation without dependent refinements, termination checking, linear ownership, or native platform UI. Term pairs four native backends with built-in formal checking (`term hold`), single-use ownership (`mark sole`), reactive views, and custom dialects (`mill`). |
+| Lean, Rocq, and Dafny | Interactive theorem provers excel at mathematics and standalone verification, not shipping web, server, iOS, and Android apps with native UI and device APIs. Term keeps a small proof kernel and Lean 4 cross-check (`term hold --lean`) inside the same language you compile to production targets, so you can add proofs incrementally beside ordinary code. |
+| Rails, Next.js, and web frameworks | Full-stack web frameworks lock your domain model, routing, and templates into one runtime (Ruby or JavaScript) and leave native mobile, desktop, CLI tools, and formal safety rules to separate codebases. Term compiles web SSR, reactive views, HTTP routes, native mobile and desktop shells, and standalone Rust CLI binaries from one typed model. |
+| Writing Rust, Swift, Kotlin, and TypeScript directly | If you ship on one platform and want full access to its native idioms, use that language directly. Term exists both to learn by building a full compiler stack from first principles and to give builders a smaller, customizable language for modeling domain data, defining custom DSLs, proving invariants, and targeting multiple platforms from one source without four drifting rewrites. |
+| Why `.tree` syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive views, text and binary grammars (`@term/grammar`), and custom dialects (`mill`) directly inside one parser, formatter, and compiler pipeline. |
+
 ## Install
 
 Install `term` on macOS or Linux with one shell command:
@@ -224,7 +242,7 @@ Or with Homebrew:
 brew install cluesurf/tool/term
 ```
 
-Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and `windows-arm64`):
+Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `windows-x64`):
 
 | platform | install |
 | --- | --- |
@@ -381,7 +399,7 @@ pnpm term:fixpoint        # stage0 builds stage1, stage1 builds stage2, compare 
 pnpm term:floor           # verify non-.tree files stay within the self-hosting floor baseline (0 unported under test/)
 ```
 
-After running `pnpm make:line` and `pnpm make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm make:line`) verifies reproducible native builds across independent directories.
+After running `pnpm make:cli` and `pnpm make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm make:cli`) verifies reproducible native builds across independent directories.
 
 ## Workspace layout
 
@@ -419,7 +437,7 @@ Build and install the VS Code extension from a bootstrapped checkout (first inst
 
 ```sh
 pnpm install:all
-pnpm make:line
+pnpm make:cli
 pnpm --dir deck/language-server build
 pnpm --dir deck/language-server make
 pnpm --dir deck/language-server bind
@@ -443,16 +461,16 @@ See [Editor support](https://term.surf/guides/basics/editor).
 
 Working on Term itself requires [Node.js](https://nodejs.org/en/download) 22.18 or newer, [pnpm](https://pnpm.io/installation), and [Rust](https://rustup.rs/) (`rustup` and `cargo`) for the native CLI, plus whichever target toolchains you plan to test: [Swift](https://www.swift.org/install/) and [Xcode](https://developer.apple.com/xcode/) (macOS/iOS), [JDK](https://adoptium.net/), [Kotlin](https://kotlinlang.org/docs/command-line.html), and [Maven](https://maven.apache.org/install.html), the [Android SDK](https://developer.android.com/studio), and optionally [Lean 4](https://lean-lang.org/install/) for `--lean` suites.
 
-Building the compiler from source (`pnpm make:line`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm stage0:pin` installs it directly).
+Building the compiler from source (`pnpm make:cli`) requires the pinned stage0 compiler at `~/.base/@term/code/stage0/<id>/compile.mjs` matching `task/stage0.json`. On a cold fresh clone without stage0 cached yet, place `term/host/compile.mjs` from the matching signed `@term/code` release tarball at that path (in an already-bootstrapped checkout with compiled workspace ports, `pnpm term:boot --install` or `pnpm stage0:pin` installs it directly).
 
 Development commands from the repository root:
 
 | task | command |
 | --- | --- |
 | install workspace dependencies | `pnpm install:all` |
-| rebuild CLI bundles (`host/line.js`) | `pnpm make:line` |
-| check native toolchains (after `make:line`) | `sh task/dev/bootstrap/start.sh check` |
-| build native Rust binary (`host/native/term`, after `make:line`) | `pnpm make:native` |
+| rebuild CLI bundles (`host/line.js`) | `pnpm make:cli` |
+| check native toolchains (after `make:cli`) | `sh task/dev/bootstrap/start.sh check` |
+| build native Rust binary (`host/native/term`, after `make:cli`) | `pnpm make:native` |
 | run the test suite | `pnpm term:test` (`--only <substr>` for a subset) |
 | check the self-hosting floor | `pnpm term:floor` |
 | verify TS and Rust fixpoint | `pnpm term:fixpoint` |

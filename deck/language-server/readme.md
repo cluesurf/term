@@ -1,25 +1,41 @@
 # Term for VS Code
 
-The one VS Code extension for Term. It carries the `.tree` syntax highlighting, the Term language server (diagnostics, hover, completion, go-to-definition, references, rename, document symbols, code actions, code lens, inlay hints, semantic tokens), and a `.tree` file icon.
+The VS Code extension for Term. It provides `.tree` syntax highlighting, lean-syntax snippets, the Term language server (diagnostics, hover, completion, go-to-definition, references, rename, document symbols, code actions, code lens, inlay hints, semantic tokens), the interactive Proof View, terminal runners for `term boot` and `term test`, a status bar indicator, a `$term` problem matcher, and a `.tree` file icon.
 
-It replaced `deck/tree-code` (`cluesurf.tree-code`, "TreeCode") on 2026-10-02. That extension shipped the same grammars and nothing else. Its icon and its icon theme now live here under `view/`.
-
-The extension's identifier is `cluesurf.term-code`, and its client id is `term`, so its settings sit under `term.*`. It was `cluesurf.seed-language` with settings under `seed.*` until 2026-10-02. The new name is a new Marketplace listing, so an installed `seed-language` does not update into it: uninstall that one too.
+The extension identifier is `cluesurf.term-code`, and its client id is `term`, so all settings live under `term.*`.
 
 ## What it contributes
 
 | piece | file |
 | --- | --- |
-| the `tree` language, `.tree` files | `package.json` `contributes.languages` |
-| comments, brackets, auto-closing, off-side folding, word pattern | `text/bind.json` |
+| the `tree` language, commands, menus, keybindings, settings, colors, `$term` problem matcher | `package.json` |
+| comments, brackets, auto-closing, off-side folding, word pattern, auto-indent rules | `text/bind.json` |
 | the TextMate grammar, scope `source.tree` | `text/tree.json` |
 | highlighting inside fenced `tree` blocks in markdown | `text/mark.json` |
-| the marketplace icon | `view/tree.png`, drawn from `view/tree.svg` by `pnpm view` |
+| Term 3.0.0 lean-syntax snippets (`task`, `atask`, `form`, `formc`, `sift`, `fork`, `walk`, `test`, `rule`, `view`, `load`, `dock`, `deck`) | `snippets/term.json` |
+| the marketplace icon | `view/term.png`, drawn from `view/term.svg` by `pnpm view` |
 | the `Tree` file icon theme, opt-in | `view/view.json` |
-| the client | `code/extension.tree`, its port (`host/port/code/extension.ts`, written by `pnpm make:port` at the Term root) bundled to `make/extension.js` by `build.tree` |
-| the server | `code/main.ts`, bundled to `make/server.js` |
+| the client and Proof View panel | `code/extension.tree` and `code/info-view.tree`, ported to `host/port/code/` and bundled to `make/extension.js` by `build.tree` |
+| the language server and proof state renderer | `code/pump.tree` and `code/proof-state.tree`, bundled to `make/server.js` |
 
-The grammar names no keywords. Every head is colored by position, so a retired word (`wave`, `bust`, `send kink`, `mark async`) is not singled out. The coloring by meaning comes from the server's semantic tokens.
+The grammar names no keywords. Every head is colored by position, and semantic coloring comes from the server's semantic tokens.
+
+## Shortcuts and commands
+
+- `Cmd+Shift+Enter` (`Ctrl+Shift+Enter` on Linux and Windows): `Term: Toggle Proof View` (`term.toggleProof`), also available from the editor title bar and the status bar indicator.
+- `Term: Show Proof` (`term.showProof`): open or reveal the Proof View beside the editor without stealing focus, with Pin, Pause, Refresh, line jump, and copy controls.
+- `Term: Restart Language Server` (`term.restartServer`): restart the bundled server cleanly (also available from the editor title bar and crash toast).
+- `Term: Show Language Server Output` (`term.showOutput`): open the `Term Language Server` output channel.
+- `Term: Run File` (`term.runBoot`): run `term boot <file>` in the integrated `Term` terminal.
+- `Term: Run Test` (`term.runTest`): run `term test <file>` in the integrated `Term` terminal.
+
+## Settings
+
+- `term.inlayHints.types` / `term.inlayHints.parameters`: toggle inferred type and parameter name inlay hints.
+- `term.lint.enable` / `term.lint.lineLength` / `term.lint.layout`: control lint checks (line length `L019` and layout `L044` are off by default).
+- `term.codeLens.enable` / `term.format.enable`: toggle CodeLens annotations and server formatting.
+- `term.proofView.autoOpen` / `term.proofView.debounceMs` / `term.proofView.style`: control automatic opening, cursor refresh debounce, and custom Proof View CSS.
+- `term.server.path` / `term.trace.server`: point at a custom language server script or binary and control LSP message tracing.
 
 ## Develop
 
@@ -28,13 +44,11 @@ The grammar names no keywords. Every head is colored by position, so a retired w
 # pnpm-workspace.yaml, and without the flag pnpm installs that workspace instead
 # of this extension's own dependencies.
 pnpm install --ignore-workspace   # vscode-languageclient, esbuild, @vscode/vsce, types
-pnpm build                        # build.tree: bundles make/extension.js + make/server.js
+pnpm build                        # build.tree: bundles minified make/extension.js + make/server.js
                                   # (node ../../host/line.js boot build.tree -- build --watch to rebuild on change)
 ```
 
-Then open this folder in VS Code and press `F5` (Run Term Extension). A second "Extension Development Host" window opens with the extension loaded. Open any `.tree` file to see highlighting and live diagnostics.
-
-`pnpm build` and re-launch (or run the `build` watch) after editing the client or the server.
+Open this folder in VS Code and press `F5` (Run Term Extension). An Extension Development Host window opens with the extension loaded. Open any `.tree` file to see highlighting, snippets, live diagnostics, and the Proof View.
 
 ## Package and publish
 
@@ -48,7 +62,7 @@ pnpm host         # vsce publish
 
 ## Install locally
 
-After a change to the client, the server or the grammar:
+After a change to the client, the server, snippets, or the grammar:
 
 ```bash
 pnpm make
@@ -57,13 +71,13 @@ pnpm bind
 
 Then run "Developer: Reload Window".
 
-After a change to an icon or to `package.json`, uninstall first. VS Code keeps the extension it scanned, icon paths and all, until it restarts, so a reinstall at the same version is not reread by a reload:
+After a change to an icon or to `package.json`, uninstall first so VS Code reloads all contributions cleanly:
 
 ```bash
 pnpm toss
 ```
 
-Then run "Developer: Reload Window", then:
+Reload the window, then run:
 
 ```bash
 pnpm make
@@ -72,4 +86,4 @@ pnpm bind
 
 And reload again.
 
-Anyone with `cluesurf.tree-code` installed should uninstall it. Both register the `tree` language and the same grammar scope, so keeping both loads the grammar twice.
+Anyone with `cluesurf.tree-code` or `cluesurf.seed-language` installed should uninstall those extensions to avoid duplicate grammar registration.

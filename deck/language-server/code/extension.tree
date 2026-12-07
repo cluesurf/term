@@ -1,63 +1,83 @@
-# THE VS CODE CLIENT for the Term language server. It launches the bundled server (code/main.ts, built to
-# make/server.js beside this extension) as a child `node` process and speaks LSP to it over stdio. Syntax highlighting
-# is the TextMate grammar in text/tree.json; this client adds the semantic features the server implements (the list is
-# the server's `initialize` capabilities, request-loop.tree).
-#
-# Ported from extension.ts (term-self-host-001-0713). build.tree bundles this module's port
-# (host/port/code/extension.ts) to make/extension.js, CommonJS, with `vscode` left external since VS Code provides it.
-# VS Code reads `activate` and `deactivate` off its exports. The decisions:
-#   - `let client` is `held-client`, a list the started client is pushed onto, and `deactivate` stops the last one
-#     pushed, which is the client the original's variable held
-#   - the server and client options, the client's construction, `start` and `stop` are host expressions (binds), one
-#     per call the original made, so VS Code reads the same records
-#   - the proof view (info-view.tree, term-self-host-001-0714) starts on the same client, so one extension holds one
-#     client and one server (decision 139 rule 5)
-
-load @term/base/list
-  find push
+# THE VS CODE CLIENT for the Term language server. It launches the bundled server (code/pump.tree, built to
+# make/server.js beside this extension) on VS Code's bundled Electron Node runtime (`{ module, transport: stdio }`),
+# or a custom executable/script configured via `term.server.path`, and speaks LSP over stdio. Syntax highlighting
+# is the TextMate grammar in text/tree.json; this client adds semantic features, the Proof View (code/info-view.tree),
+# a status bar indicator, crash recovery, and terminal runners for `term boot` and `term test`.
 
 load ./info-view
   find start-proof-view
+  find set-proof-client
+  find notify-server-ready
 
 dock load
   load <node:path>, name node-path
   load <vscode>, name vscode
   load <vscode-languageclient/node>, name language-client
 
-# the clients `activate` started, the last of them the one running
-host held-client
-  like list
-    like dynamic
-  make list
+form extension-state
+  mark shared
+  link client, like dynamic
+  link state-sub, like dynamic
+  link status-bar, like dynamic
+  link output, like dynamic
+  link watcher, like dynamic
+  link default-server, like text
+  link restarting, like boolean
+  link no-prompt, like boolean
 
-# `TransportKind.stdio`
+bind no-value
+  like dynamic
+  case node
+    text <<undefined>>
+
+bind is-given
+  take value, like dynamic
+  like boolean
+  case node
+    text <<($value !== undefined && $value !== null)>>
+
+host ext
+  make extension-state
+    bind client, no-value()
+    bind state-sub, no-value()
+    bind status-bar, no-value()
+    bind output, no-value()
+    bind watcher, no-value()
+    bind default-server, <>
+    bind restarting, false
+    bind no-prompt, false
+
+# `TransportKind.stdio`: matches pump.tree's `serveStdio()` while launching via `{ module }` on Electron's bundled Node
 bind stdio-transport
   take module, like dynamic
   like dynamic
   case node
     text <$module.TransportKind.stdio>
 
-# the server is bundled next to this extension (see build.tree), so it is fully self-contained: no tsx, no node_modules
-# at run time, the same binary whether run from source or a published .vsix
+bind configured-server-path
+  take module, like dynamic
+  like text
+  case node
+    text <<String($module.workspace.getConfiguration("term").get("server.path", "") || "").trim()>>
+
+# launch bundled make/server.js via VS Code's Electron Node (`module`) to avoid nvm/PATH ENOENT failures;
+# honor `term.server.path` as a Node module for .js/.cjs/.mjs scripts or as an executable command otherwise
 bind server-options
-  take server, like text
+  take default-server, like text
+  take custom-path, like text
   take transport, like dynamic
   like dynamic
   case node
-    text <<((server_, transport_) => ({ run: { command: "node", args: [server_], transport: transport_ }, debug: { command: "node", args: [server_], transport: transport_ } }))($server, $transport)>>
+    text <<((default_, custom_, transport_) => { if (custom_) { if (/\.(c|m)?js$/i.test(custom_)) { return { run: { module: custom_, transport: transport_ }, debug: { module: custom_, transport: transport_ } }; } return { run: { command: custom_, transport: transport_ }, debug: { command: custom_, transport: transport_ } }; } return { run: { module: default_, transport: transport_ }, debug: { module: default_, transport: transport_ } }; })($default-server, $custom-path, $transport)>>
 
-# an unsaved buffer is analyzed as well as a file: it compiles against the stdlib alone. A `.tree` file created,
-# changed or deleted outside the editor: the server re-reads the packages and re-analyzes every open file that imported
-# it. `role.tree` and `deck.tree` are `.tree` files too.
+# `revealOutputChannelOn: 4` (`RevealOutputChannelOn.Never`) prevents unsolicited Output panel popups
 bind client-options
   take watcher, like dynamic
+  take output, like dynamic
   like dynamic
   case node
-    text <<({ documentSelector: [{ scheme: "file", language: "tree" }, { scheme: "untitled", language: "tree" }], synchronize: { fileEvents: $watcher } })>>
+    text <<({ documentSelector: [{ scheme: "file", language: "tree" }, { scheme: "untitled", language: "tree" }], synchronize: { fileEvents: $watcher, configurationSection: "term" }, outputChannel: $output, revealOutputChannelOn: 4 })>>
 
-# the id is the prefix of the client's settings (`term.trace.server`). It was `seed` until the extension was renamed
-# `term-code` on 2026-10-02, which is a new Marketplace listing, so there was no installed configuration left to keep
-# by holding the old prefix.
 bind new-language-client
   take module, like dynamic
   take serving, like dynamic
@@ -66,36 +86,287 @@ bind new-language-client
   case node
     text <<new $module.LanguageClient("term", "Term Language Server", $serving, $options)>>
 
-# `void client.start()`
-bind start-client
-  take made, like dynamic
-  like void
-  case node
-    text <<void $made.start()>>
-
-# `client?.stop()`, the last client started, or nothing when none was
-bind stop-held
-  take held, like list, like dynamic
+bind create-output-channel
+  take module, like dynamic
   like dynamic
   case node
-    text <<((held_) => held_[held_.length - 1]?.stop())($held)>>
+    text <<$module.window.createOutputChannel("Term Language Server")>>
+
+bind show-output-channel
+  take output, like dynamic
+  like void
+  case node
+    text <<void ($output ? $output.show(true) : undefined)>>
+
+bind create-status-bar
+  take module, like dynamic
+  like dynamic
+  case node
+    text <<$module.window.createStatusBarItem($module.StatusBarAlignment.Right, 100)>>
+
+bind update-status-item
+  take item, like dynamic
+  take label, like text
+  take tip, like text
+  take command, like text
+  like void
+  case node
+    text <<void ($item ? ($item.text = $label, $item.tooltip = $tip, $item.command = $command) : undefined)>>
+
+bind sync-status-visibility
+  take module, like dynamic
+  take item, like dynamic
+  like void
+  case node
+    text <<void ((vscode_, item_) => { if (!item_) return; const ed_ = vscode_.window.activeTextEditor; if (ed_ && ed_.document && ed_.document.languageId === "tree") { item_.show(); } else { item_.hide(); } })($module, $item)>>
+
+bind on-active-editor-change
+  take module, like dynamic
+  take run
+    like task
+      like void
+  like dynamic
+  case node
+    text <<$module.window.onDidChangeActiveTextEditor($run)>>
+
+bind on-client-state-change
+  take client, like dynamic
+  take run
+    like task
+      take state-code, like number
+      like void
+  like dynamic
+  case node
+    text <<$client.onDidChangeState((ev_) => $run(Number(ev_.newState) || 0))>>
+
+bind dispose-one
+  take item, like dynamic
+  like void
+  case node
+    text <<void ($item && typeof $item.dispose === "function" ? $item.dispose() : undefined)>>
+
+bind register-command
+  take module, like dynamic
+  take name, like text
+  take run
+    like task
+      like void
+  like dynamic
+  case node
+    text <<$module.commands.registerCommand($name, $run)>>
+
+bind register-command-with-arg
+  take module, like dynamic
+  take name, like text
+  take run
+    like task
+      take arg, like dynamic
+      like void
+  like dynamic
+  case node
+    text <<$module.commands.registerCommand($name, $run)>>
+
+bind keep-subscription
+  take context, like dynamic
+  take item, like dynamic
+  like void
+  case node
+    text <<void $context.subscriptions.push($item)>>
+
+bind show-crash-toast
+  take module, like dynamic
+  like void
+  case node
+    text <<void $module.window.showErrorMessage("Term language server stopped unexpectedly.", "Restart Server", "Show Output").then((choice_) => { if (choice_ === "Restart Server") { void $module.commands.executeCommand("term.restartServer"); } else if (choice_ === "Show Output") { void $module.commands.executeCommand("term.showOutput"); } })>>
+
+bind start-client-async
+  take client, like dynamic
+  take finished
+    like task
+      like void
+  like void
+  case node
+    text <<void Promise.resolve().then(() => $client.start()).catch(() => undefined).finally($finished)>>
+
+bind stop-then
+  take client, like dynamic
+  take after
+    like task
+      like void
+  like void
+  case node
+    text <<void Promise.resolve().then(() => ($client ? $client.stop() : undefined)).catch(() => undefined).finally($after)>>
+
+bind stop-client-promise
+  take client, like dynamic
+  like dynamic
+  case node
+    text <<($client ? $client.stop() : undefined)>>
+
+# run `term <verb> <file>` in a reusable "Term" integrated terminal; accepts CodeLens URI/path args or active editor
+bind run-in-term-terminal
+  take module, like dynamic
+  take verb, like text
+  take arg, like dynamic
+  like void
+  case node
+    text <<void ((vscode_, verb_, arg_) => { const resolvePath_ = (input_) => { if (typeof input_ === "string" && input_.trim()) { return input_.startsWith("file:") ? vscode_.Uri.parse(input_).fsPath : input_; } if (input_ && typeof input_ === "object") { if (typeof input_.fsPath === "string" && input_.fsPath) return input_.fsPath; if (input_.uri !== undefined) return resolvePath_(input_.uri); } const ed_ = vscode_.window.activeTextEditor; if (ed_ && ed_.document && ed_.document.languageId === "tree" && ed_.document.uri.scheme === "file") { return ed_.document.uri.fsPath; } return ""; }; const filePath_ = resolvePath_(arg_); if (!filePath_) { void vscode_.window.showInformationMessage("Open a saved .tree file to run Term."); return; } const quoted_ = process.platform === "win32" ? "\"" + filePath_.replace(/"/g, "\\\"") + "\"" : "'" + filePath_.replace(/'/g, "'\\''") + "'"; let term_ = vscode_.window.terminals.find((t) => t.name === "Term"); if (!term_) { term_ = vscode_.window.createTerminal("Term"); } term_.show(true); term_.sendText("term " + verb_ + " " + quoted_, true); })($module, $verb, $arg)>>
+
+task set-status
+  take mode, like text
+  like void
+  mark private
+
+  fork test, is-equal(mode, <running>)
+    hold
+      update-status-item(ext/status-bar, <$(check) Term>, <Term language server running (click to toggle Proof View)>, <term.toggleProof>)
+      send back
+  fork test, is-equal(mode, <stopped>)
+    hold
+      update-status-item(ext/status-bar, <$(error) Term>, <Term language server stopped (click to restart)>, <term.restartServer>)
+      send back
+  update-status-item(ext/status-bar, <$(sync~spin) Term>, <Term language server starting>, <term.toggleProof>)
+
+task make-client
+  like dynamic
+  mark private
+
+  save custom, configured-server-path(vscode)
+  save serving, server-options(ext/default-server, custom, stdio-transport(language-client))
+  save options, client-options(ext/watcher, ext/output)
+  back new-language-client(language-client, serving, options)
+
+task attach-client
+  take made, like dynamic
+  like void
+  mark private
+
+  dispose-one(ext/state-sub)
+  save ext/state-sub
+    on-client-state-change
+      made
+      task
+        take state-code, like number
+        like void
+        # vscode-languageclient State: 1 = Stopped, 2 = Running, 3 = Starting
+        fork test, is-equal(state-code, 2)
+          hold
+            set-status(<running>)
+            notify-server-ready()
+            send back
+        fork test, is-equal(state-code, 3)
+          hold
+            set-status(<starting>)
+            send back
+        fork test, is-equal(state-code, 1)
+          hold
+            set-status(<stopped>)
+            fork test, is-equal(ext/no-prompt, false)
+              hold
+                show-crash-toast(vscode)
+
+task restart-server
+  like void
+  mark private
+
+  fork test, ext/restarting
+    hold
+      send back
+  save ext/restarting, true
+  save ext/no-prompt, true
+  set-status(<starting>)
+  dispose-one(ext/state-sub)
+  save ext/state-sub, no-value()
+  save old-client, ext/client
+  save ext/client, no-value()
+  stop-then
+    old-client
+    task
+      like void
+      save made, make-client()
+      save ext/client, made
+      set-proof-client(made)
+      attach-client(made)
+      start-client-async
+        made
+        task
+          like void
+          save ext/no-prompt, false
+          save ext/restarting, false
 
 task activate
   take context, like dynamic
   like void
 
-  save server, context/as-absolute-path(node-path/join(<make>, <server.js>))
-  save watcher, vscode/workspace/create-file-system-watcher(<**/*.tree>)
-  save made
-    new-language-client
-      language-client
-      server-options(server, stdio-transport(language-client))
-      client-options(watcher)
-  push(held-client, made)
-  start-client(made)
+  save ext/default-server, context/as-absolute-path(node-path/join(<make>, <server.js>))
+  save ext/watcher, vscode/workspace/create-file-system-watcher(<**/*.tree>)
+  save ext/output, create-output-channel(vscode)
+  save ext/status-bar, create-status-bar(vscode)
+  save ext/no-prompt, false
+  save ext/restarting, false
+  set-status(<starting>)
+  sync-status-visibility(vscode, ext/status-bar)
+
+  save made, make-client()
+  save ext/client, made
+  attach-client(made)
+  start-client-async
+    made
+    task
+      like void
+      save ext/restarting, false
+
   start-proof-view(context, made)
+
+  keep-subscription(context, ext/watcher)
+  keep-subscription(context, ext/output)
+  keep-subscription(context, ext/status-bar)
+  keep-subscription
+    context
+    on-active-editor-change
+      vscode
+      task
+        like void
+        sync-status-visibility(vscode, ext/status-bar)
+  keep-subscription
+    context
+    register-command
+      vscode
+      <term.restartServer>
+      task
+        like void
+        restart-server()
+  keep-subscription
+    context
+    register-command
+      vscode
+      <term.showOutput>
+      task
+        like void
+        show-output-channel(ext/output)
+  keep-subscription
+    context
+    register-command-with-arg
+      vscode
+      <term.runBoot>
+      task
+        take arg, like dynamic
+        like void
+        run-in-term-terminal(vscode, <boot>, arg)
+  keep-subscription
+    context
+    register-command-with-arg
+      vscode
+      <term.runTest>
+      task
+        take arg, like dynamic
+        like void
+        run-in-term-terminal(vscode, <test>, arg)
 
 task deactivate
   like dynamic
 
-  back stop-held(held-client)
+  save ext/no-prompt, true
+  dispose-one(ext/state-sub)
+  save ext/state-sub, no-value()
+  back stop-client-promise(ext/client)
