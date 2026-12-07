@@ -1,7 +1,7 @@
 // Publish every deck of the Term workspace, each on its own, in the order its links need.
 //
 // THE WORKSPACE IS A DEVELOPMENT FACT, NOT A PUBLISHING ONE. Each deck under deck/, and zone beside
-// it, is a package with its own name, version and `link` lines, published to its own repository by `term host` from
+// it, is a package with its own name, version and `link` lines, published to its own repository by `term publish` from
 // its own folder, exactly as if it lived alone (note/project/term/registry/19-package-index.md). This only does it for all of
 // them, in an order where a deck goes after every deck it links, so a deck is never on the registry before what it
 // needs to install.
@@ -12,7 +12,7 @@
 //                                                 first failure so nothing after it goes out on a missing dependency
 //   pnpm term:publish-decks --only base,bind      the same, for these decks
 //
-// A VERSION IS WRITE-ONCE. A deck whose version is already on the registry is skipped, and `term host` itself refuses
+// A VERSION IS WRITE-ONCE. A deck whose version is already on the registry is skipped, and `term publish` itself refuses
 // the same version with other bytes, so a deck whose code changed since its last publish needs its `mark` raised (to
 // the next even patch) before it goes out again. `pnpm term:deck-links` first: a deck that uses another without
 // linking it installs broken.
@@ -96,9 +96,9 @@ async function main(): Promise<void> {
       continue
     }
 
-    // `term host` from the deck's own folder, under zone for the registry credential, printing its own run
+    // `term publish` from the deck's own folder, under zone for the registry credential, printing its own run
     const code = await new Promise<number | null>(resolve =>
-      spawn(ZONE(), ['load', 'cluesurf', '--', process.execPath, LINE, 'host'], { cwd: deck.dir, stdio: 'inherit' }).on('close', resolve),
+      spawn(ZONE(), ['load', 'cluesurf', '--', process.execPath, LINE, 'publish'], { cwd: deck.dir, stdio: 'inherit' }).on('close', resolve),
     )
 
     if (code !== 0) {

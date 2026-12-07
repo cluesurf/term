@@ -306,7 +306,7 @@ function front(
     // A TICKED CALL USED AS A VALUE IS THE PENDING JOB (check/pending.tree): `save started, tick f(x)` becomes a `spawn`
     // of the call, a `handle` of what it answers, before names are bound, as compile/program-gate.tree runs it. Without
     // this pass the front checked the tick as the call itself, so clock/timer.tree's `bind job, read started` met a
-    // boolean where its `handle` field stands and failed on every backend, while `term make --emit` built it
+    // boolean where its `handle` field stands and failed on every backend, while `term build --emit` built it
     const pending = pendingValues(program, file)
 
     if (pending.diagnostics.length) {
@@ -515,7 +515,7 @@ signal-hook = "0.3"
 libc = "0.2"
 # "blocking": the http shim's request is reqwest's blocking client handed back to the loop (decision 001)
 reqwest = { version = "0.12", features = ["rustls-tls", "blocking"] }
-# the features of deck/base/code/native/rust/Cargo.toml, which term test --env rust builds with: keys in the order they
+# the features of deck/base/code/native/rust/Cargo.toml, which term test --environment rust builds with: keys in the order they
 # were set (preserve_order) and the nearest float (float_roundtrip). With a bare "1" the gates wrote keys sorted and
 # read a 21-digit whole number one float off where term test did not (item 1696)
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

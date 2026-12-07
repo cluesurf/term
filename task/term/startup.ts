@@ -20,7 +20,7 @@
 // (host/native/build.json beside the binary, `pnpm term:native-verbs`) is read beside it, and a row where the two
 // disagree is named.
 //
-// `--make` adds a no-op `term make --trees` on the stdlib, five runs. It is off by default because the first run of it
+// `--make` adds a no-op `term build --trees` on the stdlib, five runs. It is off by default because the first run of it
 // may be a real build. `--commit` writes the result to note/project/term/self-host/startup.json, under `node` or
 // `native` by what was timed, the other kept as it was. `--note <text>` writes the conditions of the run beside it
 // (quiet machine, on battery, under load), and the load average at the start is written with it.
@@ -66,46 +66,44 @@ type Case = {
 const CASES: Case[] = [
   { name: '--version', args: ['--version'], cwd: TERM, runs: RUNS, budget: [3, 5] },
   { name: '--help', args: ['--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
-  { name: 'make --help', args: ['make', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
+  { name: 'build --help', args: ['build', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   { name: 'unknown verb', args: ['nonesuch'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   // compiler-free: prints the shell completion script and touches no project
-  { name: 'fill', args: ['fill'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'completions', args: ['completions'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // the verbs the native term runs itself (item term-self-host-001-1409), each a compiler-free verb on a small input
-  // that leaves the disk as it found it: halt on a port nothing serves, mind listing, wake refused its folder
-  { name: 'halt -p 59997', args: ['halt', '-p', '59997'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'mind', args: ['mind'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'wake /dev/null/demo', args: ['wake', '/dev/null/demo'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // feed, native since item term-self-host-001-1381: it refuses and names `term boot` (exit 2), serving nothing
-  { name: 'feed', args: ['feed'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // note, native since item term-self-host-001-1523 (its line item 1504): the Term root's own deck.tree, read only
-  { name: 'note', args: ['note'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // move, native since item term-self-host-001-1523 (its line item 1410): a target that names nothing is refused,
+  // that leaves the disk as it found it: stop on a port nothing serves, memory listing, create refused its folder
+  { name: 'stop -p 59997', args: ['stop', '-p', '59997'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'memory list', args: ['memory', 'list'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'create /dev/null/demo', args: ['create', '/dev/null/demo'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // show package, native since item term-self-host-001-1523 (its line item 1504): the Term root's own deck.tree, read only
+  { name: 'show package', args: ['show', 'package'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // version, native since item term-self-host-001-1523 (its line item 1410): a target that names nothing is refused,
   // deck.tree left as it was
-  { name: 'move nope', args: ['move', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // wash, native since item term-self-host-001-1505: a target that names nothing is refused, nothing removed
-  { name: 'wash nope', args: ['wash', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // link and scan, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
-  { name: 'link --toss', args: ['link', '--toss'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'scan missing', args: ['scan', 'missing.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  // make and work, native since items term-self-host-001-1414 and 1415: fast non-mutating refusals
-  { name: 'make demo.tree', args: ['make', 'demo.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'work --help', args: ['work', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
+  { name: 'version nope', args: ['version', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // clean, native since item term-self-host-001-1505: a target that names nothing is refused, nothing removed
+  { name: 'clean nope', args: ['clean', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // unlink and check, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
+  { name: 'unlink', args: ['unlink'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'check missing', args: ['check', 'missing.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  // build and develop, native since items term-self-host-001-1414 and 1415: fast non-mutating refusals
+  { name: 'build demo.tree', args: ['build', 'demo.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'develop --help', args: ['develop', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   // final 9 native verbs, items term-self-host-001-1413 and 1416: fast non-mutating refusals in empty/root dirs
-  { name: 'load --offline', args: ['load', '--offline'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'save', args: ['save'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'toss', args: ['toss'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'seek', args: ['seek'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'host', args: ['host'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'install --offline', args: ['install', '--offline'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'add', args: ['add'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'remove', args: ['remove'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'audit', args: ['audit'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'publish', args: ['publish'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
   { name: 'test missing', args: ['test', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'boot missing', args: ['boot', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'hold missing', args: ['hold', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'knit', args: ['knit'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'run missing', args: ['run', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'prove missing', args: ['prove', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'synthesize', args: ['synthesize'], cwd: TERM, runs: RUNS, budget: [10, 15] },
 ]
 
 if (withMake) {
   CASES.push({
-    name: 'make, stdlib, no change',
-    args: ['make', '--trees'],
+    name: 'build, stdlib, no change',
+    args: ['build', '--trees'],
     cwd: BASE,
     runs: 5,
     budget: [50, 80],
@@ -142,7 +140,7 @@ function probeForwards(c: Case, standIn: string): boolean {
   return ran.status === FORWARD_CODE
 }
 
-// the build record's forwarded command lines ("term make", "term self list"), when the record sits beside the binary
+// the build record's forwarded command lines ("term build", "term self list"), when the record sits beside the binary
 function recordForwarded(): string[] | undefined {
   if (bin === undefined) return undefined
   const record = join(dirname(bin), 'build.json')
