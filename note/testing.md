@@ -21,7 +21,18 @@ test <split preserves empty fields>
 Assertions and test flow helpers inside `test` blocks:
 - `want hold, <bool>` requires `true`, while `want miss, <bool>` requires `false`. Failures on `is-equal`, `is-unequal`, `is-above`, `is-below`, `is-minimum`, and `is-maximum` print `left ..., right ...` on Node (native `--environment` runs report the failing line only).
 - `want hold, and(...)` evaluates clauses short-circuit in order and identifies the first failing part (`part i of n`).
-- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool(<cargo>)` (`@term/base/process/tool`) or `has-variable`.
+- `skip <text>` halts a single test cleanly without failing the suite (`○` glyph when all tests in a file skip, and `Every test was skipped` if the entire suite skips). Check optional binaries first with `find-tool(<cargo>)` (`@term/base/process/tool`) or `has-variable`:
+
+```tree
+load @term/base/process/tool
+  find find-tool
+
+test <native cargo build>
+  fork test, is-equal(find-tool(<cargo>), <>)
+    hold
+      skip <cargo is not installed>
+  want hold, is-equal(build-with(<cargo>), 0)
+```
 - Walked corpora bind a single `take <item>, like <type>` with `walk <list>` underneath (`walk tree-files(<dir>)` from `@term/test/corpus`), running one isolated test case per item (filterable via `--case <phrase>`).
 - Self-test the exact `term` CLI binary under test via `@term/test/self`, which reads runner-injected `TERM_TEST_SELF`, `TERM_TEST_SELF_ENTRY`, and `TERM_TEST_REPORT`:
 
@@ -163,7 +174,14 @@ The JSON payload uses 0-based lines and columns (`{ok, diagnostics: [{code, name
 
 ### Diagnostic and Bounded Symbol Lookup (`term show`)
 
-Look up any compiler error or lint rule via `term show diagnostic [id] [--format json]` using name (`type-mismatch`), 4-digit hex (`0007`, `0036`), decimal (`7`), `0x7`, or `L019` (omitting `[id]` dumps the full catalog). Inspect definitions cleanly within a token cap via `term show symbol <name> [--budget <tokens>] [--format json]`, which prints definition, doc comment, signature forms, callers, called task headers, and undefined calls within `--budget` (default `4000` tokens at ~4 chars/token) even if the project has compile errors.
+Look up any compiler error or lint rule via `term show diagnostic [id] [--format json]` using name (`type-mismatch`), 4-digit hex (`0007`, `0036`), decimal (`7`), `0x7`, or `L019` (omitting `[id]` dumps the full catalog). Inspect definitions cleanly within a token cap via `term show symbol <name> [--budget <tokens>] [--format json]` even when files fail to compile:
+
+```sh
+term show diagnostic 0036
+term show symbol shout-post --budget 2000
+```
+
+Symbol output orders the definition and doc comment first, then signature forms (`forms its signature names`), callers (`used by`), called task signatures (`calls`), and undefined call names (`calls that nothing it loads defines`), concluding with `<used> of <budget> tokens` (~4 chars per token, default `4000`). If the target definition exceeds half the budget, its signature header stays preserved.
 
 ### Capability Roll Gating and Persistent Repo Memory (`term list`, `term memory`)
 
