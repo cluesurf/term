@@ -78,6 +78,7 @@ Read only the spec needed for the task at hand:
 | [parsers.md](./parsers.md)           | Custom dialects, `mine.tree` and `mint.tree` mills, text and binary format grammars                                       |
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
+| [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
 | [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
