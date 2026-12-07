@@ -1,0 +1,807 @@
+# One Messages API request, streamed and accumulated whole: `term knit`'s raw-HTTP client, ported from the book
+# agent's deck/compiler/code/code/api-client.ts lines 506 to 734 (`applyStreamEvent`, `streamOnce`, `readStream`,
+# `streamMessage`), term-cli-in-term-0198, decision 014 part 4. Ported, not docked: the Term CLI never reaches into
+# another project's source by a path climbing out of its package (a lone Term checkout cannot build it), and that file
+# pulls TerminalDisplay and chalk into host/line.js.
+#
+# It is the shape of the SDK's `stream(...).finalMessage()`: the request is sent with `stream: true`, every server-sent
+# event is applied to one message, and the message comes back as the non-streaming API would return it: every content
+# block whole and in order (thinking blocks with their signatures, so they can be passed back unchanged),
+# `stop_reason`, `stop_details`, and `usage` with the cache fields. Lines are buffered across chunks. A 429, a 408, a
+# 409, a 5xx, an overload or a dropped connection is retried with backoff, honoring `retry-after`; any other refusal is
+# raised with the API's own message.
+#
+# The request and the message are the API's own records, snake_case on the wire with fields this module never names,
+# built and read through @term/base/json, transported over @term/base/network/http (`open-exchange`, `read-exchange`),
+# and paused through @term/base/clock (`sleep`), with zero docks and 5-backend binds only for the test clock hook and
+# the host error fields expected by JS callers.
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find trim
+  find substring
+  find split
+
+load @term/base/list
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/clock
+  find sleep
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+
+load @term/base/text/number
+  find read-number
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/json
+  find parse, name parse-json
+  find stringify
+  find get-field
+  find set-field
+  find make-object
+  find make-array
+  find push-item
+  find object-keys
+  find is-text, name json-is-text
+  find as-text, name json-as-text
+  find is-boolean, name json-is-boolean
+  find as-boolean, name json-as-boolean
+  find is-null, name json-is-null
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find array-size
+  find array-item
+  find as-number, name json-as-number
+  find from-text, name json-from-text
+  find from-boolean, name json-from-boolean
+  find make-null, name json-make-null
+
+load @term/base/network/http
+  find open-exchange
+  find read-exchange
+  find http-exchange
+
+load @term/base/exception
+  find exception
+  find outage
+  find timeout
+
+# ---- the failure ----
+
+# the request failure carried across retry attempts and raised natively on non-JS backends
+form stream-failure
+  like exception
+    bind note, <The request failed>
+    link reason, like text
+    link status, like number
+    link retryable, like boolean
+    link after, like number
+    link usage, like dynamic
+    link broken, like list, like dynamic
+
+# on JS hosts, throw an Error carrying status, retryable, usage and brokenUsage for callers and tests; on native
+# backends this is a no-op and the caller immediately raises `stream-failure`
+bind stream-throw-host
+  take reason, like text
+  take status, like number
+  take retryable, like boolean
+  take usage, like dynamic
+  take broken, like list, like dynamic
+  like void
+  case node
+    text <<(() => { const err_ = Object.assign(new Error($reason), { name: "MessageRequestError", status: $status, retryable: $retryable, brokenUsage: $broken }); if ($usage !== null && $usage !== undefined) err_.usage = $usage; throw err_; })()>>
+  case browser
+    text <<(() => { const err_ = Object.assign(new Error($reason), { name: "MessageRequestError", status: $status, retryable: $retryable, brokenUsage: $broken }); if ($usage !== null && $usage !== undefined) err_.usage = $usage; throw err_; })()>>
+  case rust
+    text <<{ let _ = (&$reason, $status, $retryable, &$usage, &$broken); }>>
+  case swift
+    text <<{ () -> Void in _ = $reason; _ = $status; _ = $retryable; _ = $usage; _ = $broken }()>>
+  case kotlin
+    text <<kotlin.run { val _r = $reason; val _s = $status; val _t = $retryable; val _u = $usage; val _b = $broken }>>
+
+# whether a caller supplied an async `wait(ms)` clock callback on the input record (used by tests)
+bind stream-has-wait
+  take input, like dynamic
+  like boolean
+  case node
+    text <(typeof ($input)?.wait === "function")>
+  case browser
+    text <(typeof ($input)?.wait === "function")>
+  case rust
+    text <<{ let _ = &$input; false }>>
+  case swift
+    text <<{ () -> Bool in _ = $input; return false }()>>
+  case kotlin
+    text <<kotlin.run { val _i = $input; false }>>
+
+bind stream-run-wait
+  take input, like dynamic
+  take ms, like number
+  like void
+  case node
+    text <(await ($input).wait($ms))>
+  case browser
+    text <(await ($input).wait($ms))>
+  case rust
+    text <<{ let _ = (&$input, $ms); }>>
+  case swift
+    text <<{ () -> Void in _ = $input; _ = $ms }()>>
+  case kotlin
+    text <<kotlin.run { val _i = $input; val _m = $ms }>>
+
+task no-usages
+  like list, like dynamic
+  mark private
+
+  back make list
+
+task raise-stream-failure
+  take reason, like text
+  take status, like number
+  take retryable, like boolean
+  take after, like number
+  like void
+  mark private
+
+  halt stream-failure
+    bind reason, reason
+    bind status, status
+    bind retryable, retryable
+    bind after, after
+    bind usage, json-make-null()
+    bind broken, no-usages()
+
+task raise-final-failure
+  take reason, like text
+  take status, like number
+  take retryable, like boolean
+  take usage, like dynamic
+  take broken, like list, like dynamic
+  like void
+  mark private
+
+  stream-throw-host(reason, status, retryable, usage, broken)
+  halt stream-failure
+    bind reason, reason
+    bind status, status
+    bind retryable, retryable
+    bind after, -1
+    bind usage, usage
+    bind broken, broken
+
+# ---- JSON helpers ----
+
+# a value's `type` when it is a text, else the empty text
+task stream-type-of
+  take value, like dynamic
+  like text
+  mark private
+
+  save kind, get-field(value, <type>)
+  fork test, json-is-text(kind)
+    hold
+      back json-as-text(kind)
+  back <>
+
+# `String(value ?? fallback)`: a text as itself, null as the fallback, any other value as its JSON text
+task stream-shown-or
+  take value, like dynamic
+  take fallback, like text
+  like text
+  mark private
+
+  fork test, json-is-null(value)
+    hold
+      back fallback
+  fork test, json-is-text(value)
+    hold
+      back json-as-text(value)
+  back stringify(value)
+
+# `value && name in value` over a JSON object
+task stream-holds-key
+  take value, like dynamic
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, not(json-is-object(value))
+    hold
+      back false
+  back contains(object-keys(value), name)
+
+# a copy of an object's fields, `{}` for anything else
+task stream-copy-object
+  take value, like dynamic
+  like dynamic
+  mark private
+
+  save out, make-object()
+  fork test, json-is-object(value)
+    hold
+      walk object-keys(value)
+        take key
+        save out, set-field(out, key, get-field(value, key))
+  back out
+
+# the key the partial input of the block at `event.index` is kept under
+task stream-index-key
+  take event, like dynamic
+  like text
+  mark private
+
+  back stringify(get-field(event, <index>))
+
+task stream-index-number
+  take event, like dynamic
+  like number
+  mark private
+
+  save raw, get-field(event, <index>)
+  fork test, json-is-null(raw)
+    hold
+      back -1
+  back to-number(json-as-number(raw))
+
+# `block[name] = String(block[name] ?? "") + added`, the text and thinking deltas
+task stream-append-field
+  take block, like dynamic
+  take name, like text
+  take added, like dynamic
+  like dynamic
+  mark private
+
+  save before, stream-shown-or(get-field(block, name), <>)
+  save more, stream-shown-or(added, <>)
+  back set-field(block, name, json-from-text(<{before}{more}>))
+
+# `message.content[index]`, or JSON null when absent
+task stream-block-at
+  take message, like dynamic
+  take index, like number
+  like dynamic
+  mark private
+
+  save content, get-field(message, <content>)
+  fork test, or(not(json-is-array(content)), or(is-below(index, 0), not(is-below(index, array-size(content)))))
+    hold
+      back json-make-null()
+  back array-item(content, index)
+
+# set `message.content[index] = block`, padding holes with null, and return the updated message
+task stream-place-block
+  take message, like dynamic
+  take index, like number
+  take block, like dynamic
+  like dynamic
+  mark private
+
+  save content, get-field(message, <content>)
+  save old-size, 0
+  fork test, json-is-array(content)
+    hold
+      save old-size, array-size(content)
+  save new-size, old-size
+  fork test, not(is-below(index, new-size))
+    hold
+      save new-size, add(index, 1)
+  save out, make-array()
+  save at, 0
+  walk test
+    hook test, is-below(at, new-size)
+    hook hold
+      fork test, is-equal(at, index)
+        hold
+          save out, push-item(out, block)
+        miss
+          fork test, is-below(at, old-size)
+            hold
+              save out, push-item(out, array-item(content, at))
+            miss
+              save out, push-item(out, json-make-null())
+      save at, add(at, 1)
+  back set-field(message, <content>, out)
+
+# filter out null holes from `message.content`
+task stream-drop-holes
+  take message, like dynamic
+  like dynamic
+  mark private
+
+  save content, get-field(message, <content>)
+  fork test, not(json-is-array(content))
+    hold
+      back message
+  save out, make-array()
+  save count, array-size(content)
+  save at, 0
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save item, array-item(content, at)
+      fork test, not(json-is-null(item))
+        hold
+          save out, push-item(out, item)
+      save at, add(at, 1)
+  back set-field(message, <content>, out)
+
+# holder so internal streaming updates stay intact across immutable JSON backends as well as JS
+form message-holder
+  mark shared
+  link message, like dynamic
+
+# ---- one event ----
+
+task apply-stream-event-to
+  take holder, like message-holder
+  take event, like dynamic
+  take partial, like hash, like text, like text
+  like hash, like text, like text
+  mark private
+
+  save kind, stream-type-of(event)
+  fork test, is-equal(kind, <message_start>)
+    hold
+      save started, get-field(event, <message>)
+      fork test, json-is-object(started)
+        hold
+          walk object-keys(started)
+            take key
+            fork test, is-unequal(key, <content>)
+              hold
+                save holder/message, set-field(holder/message, key, get-field(started, key))
+      save holder/message, set-field(holder/message, <usage>, stream-copy-object(get-field(started, <usage>)))
+      back partial
+  fork test, is-equal(kind, <content_block_start>)
+    hold
+      save block, stream-copy-object(get-field(event, <content_block>))
+      save block-kind, stream-type-of(block)
+      # a tool's input arrives as JSON text in deltas: it starts empty, never as the `{}` placeholder
+      fork test, or(is-equal(block-kind, <tool_use>), is-equal(block-kind, <server_tool_use>))
+        hold
+          save started, stream-index-key(event)
+          save partial/{started}, <>
+      save holder/message, stream-place-block(holder/message, stream-index-number(event), block)
+      back partial
+  fork test, is-equal(kind, <content_block_delta>)
+    hold
+      save index, stream-index-number(event)
+      save open, stream-block-at(holder/message, index)
+      fork test, json-is-null(open)
+        hold
+          back partial
+      save delta, get-field(event, <delta>)
+      save delta-kind, stream-type-of(delta)
+      fork test, is-equal(delta-kind, <text_delta>)
+        hold
+          save added, get-field(delta, <text>)
+          save grown, stream-append-field(open, <text>, added)
+          save holder/message, stream-place-block(holder/message, index, grown)
+          back partial
+      fork test, is-equal(delta-kind, <thinking_delta>)
+        hold
+          save added, get-field(delta, <thinking>)
+          save grown, stream-append-field(open, <thinking>, added)
+          save holder/message, stream-place-block(holder/message, index, grown)
+          back partial
+      fork test, is-equal(delta-kind, <signature_delta>)
+        hold
+          save signed, get-field(delta, <signature>)
+          save grown, set-field(open, <signature>, signed)
+          save holder/message, stream-place-block(holder/message, index, grown)
+          back partial
+      fork test, is-equal(delta-kind, <input_json_delta>)
+        hold
+          save growing, stream-index-key(event)
+          save before, <>
+          fork test, partial/has(growing)
+            hold
+              save before, partial/get(growing)
+          save added, stream-shown-or(get-field(delta, <partial_json>), <>)
+          save partial/{growing}, <{before}{added}>
+          back partial
+      fork test, is-equal(delta-kind, <citations_delta>)
+        hold
+          save cited, get-field(open, <citations>)
+          fork test, not(json-is-array(cited))
+            hold
+              save cited, make-array()
+          save cited, push-item(cited, get-field(delta, <citation>))
+          save grown, set-field(open, <citations>, cited)
+          save holder/message, stream-place-block(holder/message, index, grown)
+      back partial
+  fork test, is-equal(kind, <content_block_stop>)
+    hold
+      save index, stream-index-number(event)
+      save closed, stream-block-at(holder/message, index)
+      save stopped, stream-index-key(event)
+      fork test, and(not(json-is-null(closed)), partial/has(stopped))
+        hold
+          save typed, partial/get(stopped)
+          save parsed-input, make-object()
+          fork test, is-unequal(typed, <>)
+            hold
+              save parsed-input, parse-json(typed)
+          save grown, set-field(closed, <input>, parsed-input)
+          save holder/message, stream-place-block(holder/message, index, grown)
+          partial/delete(stopped)
+      back partial
+  fork test, is-equal(kind, <message_delta>)
+    hold
+      save given, get-field(event, <delta>)
+      walk make(list, <stop_reason>, <stop_details>, <stop_sequence>)
+        take name
+        fork test, stream-holds-key(given, name)
+          hold
+            save holder/message, set-field(holder/message, name, get-field(given, name))
+      # the final usage: output tokens, and any field the start did not carry
+      save usage, stream-copy-object(get-field(holder/message, <usage>))
+      save added, get-field(event, <usage>)
+      fork test, json-is-object(added)
+        hold
+          walk object-keys(added)
+            take key
+            save usage, set-field(usage, key, get-field(added, key))
+      save holder/message, set-field(holder/message, <usage>, usage)
+      back partial
+  fork test, is-equal(kind, <error>)
+    hold
+      save fault, get-field(event, <error>)
+      save error-kind, stream-type-of(fault)
+      save named, stream-shown-or(get-field(fault, <type>), <error>)
+      save said, stream-shown-or(get-field(fault, <message>), <the stream reported an error>)
+      save retryable, or(is-equal(error-kind, <overloaded_error>), is-equal(error-kind, <api_error>))
+      raise-stream-failure(<{named}: {said}>, 0, retryable, -1)
+  # ping, message_stop and anything newer
+  back partial
+
+# apply one server-sent event to the message being built, and answer the partial tool inputs as they stand after it
+task apply-stream-event
+  take message, like dynamic
+  take event, like dynamic
+  take partial, like hash, like text, like text
+  like hash, like text, like text
+
+  save holder, make(message-holder, bind(message, message))
+  back apply-stream-event-to(holder, event, partial)
+
+# ---- the stream ----
+
+task no-partials
+  like hash, like text, like text
+  mark private
+
+  back make hash
+
+task take-event-line
+  take line, like text
+  take holder, like message-holder
+  take partial, like hash, like text, like text
+  like hash, like text, like text
+  mark private
+
+  fork test, not(starts-with(line, <data:>))
+    hold
+      back partial
+  save data, trim(substring(line, 5))
+  fork test, or(is-equal(data, <>), is-equal(data, <[DONE]>))
+    hold
+      back partial
+  back apply-stream-event-to(holder, parse-json(data), partial)
+
+task read-event-text
+  take holder, like message-holder
+  take body-text, like text
+  like void
+  mark private
+
+  save partial, no-partials()
+  save lines, split(body-text, <\n>)
+  walk lines
+    take raw-line
+    save line, raw-line
+    fork test, ends-with(line, <\r>)
+      hold
+        save line, substring(line, 0, subtract(line/length, 1))
+    save partial, take-event-line(line, holder, partial)
+  fork test, json-is-null(get-field(holder/message, <stop_reason>))
+    hold
+      raise-stream-failure(<The stream ended before the message did>, 0, true, -1)
+  save holder/message, stream-drop-holes(holder/message)
+
+# ---- one request ----
+
+# the milliseconds `retry-after` asks, `Number(retry-after) * 1000` rounded, or -1 when it is no number: an absent
+# header reads as `Number(null)`, 0, as the original read it
+task retry-after-of
+  take exchange, like http-exchange
+  like number
+  mark private
+
+  fork test, not(exchange/headers/has(<retry-after>))
+    hold
+      back 0
+  save given, trim(exchange/headers/get(<retry-after>))
+  fork test, is-equal(given, <>)
+    hold
+      back 0
+  sift read-number(given)
+    case some
+      fork test, is-below(value, 0.0)
+        hold
+          back -1
+      back to-number(round(multiply(value, 1000.0)))
+    case none
+      back -1
+
+task request-headers
+  take key, like text
+  take betas, like list, like text
+  like hash, like text, like text
+  mark private
+
+  save headers, make hash
+  save name, <content-type>
+  save headers/{name}, <application/json>
+  save name, <anthropic-version>
+  save headers/{name}, <2023-06-01>
+  save name, <x-api-key>
+  save headers/{name}, key
+  fork test, is-above(betas/length, 0)
+    hold
+      save name, <anthropic-beta>
+      save headers/{name}, betas/join(<,>)
+  back headers
+
+task streamed-body
+  take body, like dynamic
+  like text
+  mark private
+
+  back stringify(set-field(stream-copy-object(body), <stream>, json-from-boolean(true)))
+
+# the stream may run long: one hour from the request to its last byte
+host stream-deadline, 3600000
+
+task stream-once
+  take key, like text
+  take body, like dynamic
+  take betas, like list, like text
+  take base, like text
+  like dynamic
+  mark async
+  mark private
+
+  save holder, make(message-holder, bind(message, parse-json(<<{"content": [], "usage": {}}>>)))
+  fork
+    mark unsafe
+    save exchange, open-exchange(<POST>, <{base}/messages>, bytes-from-text(streamed-body(body)), request-headers(key, betas), stream-deadline)
+    fork test, or(is-below(exchange/status, 200), is-above(exchange/status, 299))
+      hold
+        save said, bytes-to-text(read-exchange(exchange, 16777216))
+        save status, exchange/status
+        save retryable, or(or(is-equal(status, 429), is-equal(status, 408)), or(is-equal(status, 409), is-minimum(status, 500)))
+        save cut, substring(said, 0, 2000)
+        raise-stream-failure(<API request failed ({status}): {cut}>, status, retryable, retry-after-of(exchange))
+    save body-text, bytes-to-text(read-exchange(exchange, 67108864))
+    read-event-text(holder, body-text)
+  halt take
+    take problem
+    # a stream that broke after it started was billed for what it read and wrote: say how much, so a caller that
+    # counts spend counts it
+    save billed, json-make-null()
+    save spent, get-field(holder/message, <usage>)
+    fork test, and(json-is-object(spent), is-above(object-keys(spent)/length, 0))
+      hold
+        save billed, spent
+    sift problem
+      case stream-failure
+        halt stream-failure
+          bind reason, reason
+          bind status, status
+          bind retryable, retryable
+          bind after, after
+          bind usage, billed
+          bind broken, broken
+      case outage
+        halt stream-failure
+          bind reason, <the connection failed: {problem/note}>
+          bind status, 0
+          bind retryable, true
+          bind after, -1
+          bind usage, billed
+          bind broken, no-usages()
+      case timeout
+        halt stream-failure
+          bind reason, <the request timed out: {problem/note}>
+          bind status, 0
+          bind retryable, true
+          bind after, -1
+          bind usage, billed
+          bind broken, no-usages()
+      miss
+        halt stream-failure
+          bind reason, problem/note
+          bind status, 0
+          bind retryable, false
+          bind after, -1
+          bind usage, billed
+          bind broken, no-usages()
+  back holder/message
+
+# ---- the retries ----
+
+task input-retries
+  take input, like dynamic
+  like number
+  mark private
+
+  save raw, get-field(input, <retries>)
+  fork test, json-is-null(raw)
+    hold
+      back 4
+  back to-number(json-as-number(raw))
+
+task input-betas
+  take input, like dynamic
+  like list, like text
+  mark private
+
+  save out, make list
+  save raw, get-field(input, <betas>)
+  fork test, json-is-array(raw)
+    hold
+      save count, array-size(raw)
+      save at, 0
+      walk test
+        hook test, is-below(at, count)
+        hook hold
+          save item, array-item(raw, at)
+          fork test, json-is-text(item)
+            hold
+              out/push json-as-text(item)
+          save at, add(at, 1)
+  back out
+
+task input-base
+  take input, like dynamic
+  like text
+  mark private
+
+  save raw, get-field(input, <baseUrl>)
+  fork test, json-is-text(raw)
+    hold
+      back json-as-text(raw)
+  back <https://api.anthropic.com/v1>
+
+task input-refuses-broken
+  take input, like dynamic
+  like boolean
+  mark private
+
+  save raw, get-field(input, <retryBroken>)
+  fork test, json-is-boolean(raw)
+    hold
+      back not(json-as-boolean(raw))
+  back false
+
+# 2, 4, 8 ... seconds, at most a minute
+task stream-backoff
+  take attempt, like number
+  like number
+  mark private
+
+  save ms, 2000
+  save at, 0
+  walk test
+    hook test, and(is-below(at, attempt), is-below(ms, 60000))
+    hook hold
+      save ms, multiply(ms, 2)
+      save at, add(at, 1)
+  fork test, is-above(ms, 60000)
+    hold
+      back 60000
+  back ms
+
+task stream-pause
+  take input, like dynamic
+  take ms, like number
+  like void
+  mark async
+  mark private
+
+  fork test, stream-has-wait(input)
+    hold
+      stream-run-wait(input, ms)
+    miss
+      sleep(ms)
+
+# one attempt: the message, or what was raised
+form message-try
+  link failed, like boolean
+  link answer, like dynamic
+  link reason, like text
+  link status, like number
+  link retryable, like boolean
+  link after, like number
+  link usage, like dynamic
+
+task try-message-stream
+  take input, like dynamic
+  like message-try
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save key, stream-shown-or(get-field(input, <apiKey>), <>)
+    save body, get-field(input, <body>)
+    save message, stream-once(key, body, input-betas(input), input-base(input))
+    back make(message-try, bind(failed, false), bind(answer, message), bind(reason, <>), bind(status, 0), bind(retryable, false), bind(after, -1), bind(usage, json-make-null()))
+  halt take
+    take problem
+    sift problem
+      case stream-failure
+        back make(message-try, bind(failed, true), bind(answer, json-make-null()), bind(reason, reason), bind(status, status), bind(retryable, retryable), bind(after, after), bind(usage, usage))
+      miss
+        back make(message-try, bind(failed, true), bind(answer, json-make-null()), bind(reason, problem/note), bind(status, 0), bind(retryable, false), bind(after, -1), bind(usage, json-make-null()))
+
+# one request, retried on what the API says may be retried, up to `retries` times, waiting 2, 4, 8 ... seconds (at
+# most a minute) or what `retry-after` asks. `input` is the original's record: `apiKey`, `body`, and optionally `betas`,
+# `retries` (4), `baseUrl`, `wait` (a task of milliseconds, a test's clock) and `retryBroken` (false: a stream that
+# broke after it started, and was billed, is raised with its usage rather than retried, so a caller that caps spend can
+# price the retry before it is sent)
+task stream-message
+  take input, like dynamic
+  like dynamic
+  mark async
+
+  save retries, input-retries(input)
+  # the usage of attempts that broke partway, billed and not part of the message returned
+  save broken, no-usages()
+  save attempt, 0
+  save answer, json-make-null()
+  save going, true
+  walk test
+    hook test, going
+    hook hold
+      save tried, try-message-stream(input)
+      fork test, not(tried/failed)
+        hold
+          save answer, tried/answer
+          fork test, is-above(broken/length, 0)
+            hold
+              save usages, make-array()
+              walk broken
+                take one
+                save usages, push-item(usages, one)
+              save answer, set-field(answer, <broken_usage>, usages)
+          save going, false
+        miss
+          save billed, not(json-is-null(tried/usage))
+          fork test, billed
+            hold
+              broken/push tried/usage
+          fork test, or(or(not(tried/retryable), is-minimum(attempt, retries)), and(billed, input-refuses-broken(input)))
+            hold
+              raise-final-failure(tried/reason, tried/status, tried/retryable, tried/usage, broken)
+          save ms, stream-backoff(attempt)
+          fork test, is-minimum(tried/after, 0)
+            hold
+              save ms, tried/after
+          stream-pause(input, ms)
+          save attempt, add(attempt, 1)
+  back answer

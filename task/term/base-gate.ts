@@ -38,9 +38,9 @@ import { cpus, tmpdir } from 'node:os'
 import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { transformSync } from 'esbuild'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import type { TokenSource } from '@term/make/host/port/code/parser/token'
-import { resolvePackagePath } from '@term/make/host/port/code/package-paths'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import type { TokenSource } from '@term/compiler/host/port/code/parser/token'
+import { resolvePackagePath } from '@term/compiler/host/port/code/package-paths'
 import {
   applyPackageResolver,
   codeRootOnDisk,
@@ -48,14 +48,14 @@ import {
   pathExists,
   stdlibBaseFrom,
   stdlibResolverFrom,
-} from '@term/make/host/port/code/package-paths-disk'
-import { mill } from '@term/make/host/port/code/compile/minting'
+} from '@term/compiler/host/port/code/package-paths-disk'
+import { mill } from '@term/compiler/host/port/code/compile/minting'
 import {
   compileText,
   emitTypescript,
   textRequest,
   type CallerHands,
-} from '@term/make/host/port/code/compile/program-entry'
+} from '@term/compiler/host/port/code/compile/program-entry'
 import {
   collectModules,
   scanParsed,
@@ -63,39 +63,39 @@ import {
   type Maybe,
   type Source,
   type WalkedModule,
-} from '@term/make/host/port/code/compile/loading'
+} from '@term/compiler/host/port/code/compile/loading'
 import {
   freshParseMemo,
   parseRemembered,
-} from '@term/make/host/port/code/compile/loading-parses'
+} from '@term/compiler/host/port/code/compile/loading-parses'
 import {
   nativeCandidates,
   nativePrelude as nativePreludePort,
-} from '@term/make/host/port/code/compile/runtime-prelude'
+} from '@term/compiler/host/port/code/compile/runtime-prelude'
 import {
   entryOf as entryOfPort,
   nativeMain as nativeMainPort,
-} from '@term/make/host/port/code/compile/main-entry'
-import { expandTemplates } from '@term/make/host/port/code/compile/templates'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+} from '@term/compiler/host/port/code/compile/main-entry'
+import { expandTemplates } from '@term/compiler/host/port/code/compile/templates'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
 import {
   emitSwift as emitSwiftPort,
   swiftListText,
   swiftMapText,
-} from '@term/make/host/port/code/compile/swift-program'
+} from '@term/compiler/host/port/code/compile/swift-program'
 import {
   emitKotlin as emitKotlinPort,
   hoistKotlinImports,
-} from '@term/make/host/port/code/compile/kotlin-program'
-import type { Program, Twin } from '@term/make/host/port/code/compile/node'
+} from '@term/compiler/host/port/code/compile/kotlin-program'
+import type { Program, Twin } from '@term/compiler/host/port/code/compile/node'
 import {
   noRewriteOptions,
   preprocessTests,
-} from '@term/call/host/port/code/work/preprocess/test-rewriting'
+} from '@term/cli/host/port/code/work/preprocess/test-rewriting'
 import {
   leanOf as readLeanOf,
   makeRoleReader,
-} from '@term/call/host/port/code/work/build/role-reading'
+} from '@term/cli/host/port/code/work/build/role-reading'
 import { TERM_ROOT } from './root'
 
 type Native = 'rust' | 'swift' | 'kotlin'
@@ -119,13 +119,13 @@ const TERM = TERM_ROOT
 const BASE = join(TERM, 'deck/base')
 // @term/test's own Term tests, the tests of the self-hosting ports written as `.tree` (note/project/term/self-host/archive/port-log.md)
 const TOOLS = join(TERM, 'deck/test')
-// @term/make's Term tests, of the compiler modules ported to Term
-const MAKE = join(TERM, 'deck/make')
+// @term/compiler's Term tests, of the compiler modules ported to Term
+const MAKE = join(TERM, 'deck/compiler')
 const TEST_DIRS = [join(BASE, 'test'), join(TERM, 'test/tree'), join(TOOLS, 'test'), join(MAKE, 'test')]
 
 // THE RUN IS THE ONE `term test` GIVES A FILE (item 1240). `term test` runs a package's tests with the package root as
 // the working folder (report-running.tree spawns its child with `cwd: root`), so a suite names its fixtures from there
-// (deck/test/test/corpus.tree reads `test/corpus-fixture`, deck/make/test/kotlin-bare-error.tree `./code`). The gate ran
+// (deck/test/test/corpus.tree reads `test/corpus-fixture`, deck/compiler/test/kotlin-bare-error.tree `./code`). The gate ran
 // every leg from the Term root, and each such read found nothing: corpus.tree failed 3 of 4 on all five legs. Each file
 // now runs in the root of the package that owns its test folder, on every leg
 const PACKAGE_OF: [string, string][] = [
@@ -145,7 +145,7 @@ process.env.TERM_TEST_SELF ??= process.execPath
 process.env.TERM_TEST_SELF_ENTRY ??= SELF_ENTRY
 
 // whether a file is read LEAN, asked of the role.tree of the package it sits in, as `term make` and `term test` ask it:
-// @term/test and @term/make read their code and tests lean, the stdlib reads nothing lean. A lean file read as
+// @term/test and @term/compiler read their code and tests lean, the stdlib reads nothing lean. A lean file read as
 // longhand mills wrong
 const leanOfPackage = new Map([BASE, TOOLS, MAKE].map(root => [root, projectLeanOf(root)]))
 
@@ -167,15 +167,15 @@ const NATIVES: Native[] = ['rust', 'swift', 'kotlin']
 // deck/test/test/self.tree starts `term` as a child process (item 1240). test/network/ serves its own requests through
 // network/server and a raw TCP listener, which a page has neither of (item term-self-host-001-1544), and so does
 // deck/base/test/http-header.tree, whose requests go to a raw TCP listener of its own (item term-self-host-001-1897).
-// Two compiler tests read the repository's files: deck/make/test/stream-blocks.tree streams a .tree from disk through
-// file/stream/reader, and deck/make/test/kotlin-bare-error.tree walks the runtimes' folders through file/blocking and
+// Two compiler tests read the repository's files: deck/compiler/test/stream-blocks.tree streams a .tree from disk through
+// file/stream/reader, and deck/compiler/test/kotlin-bare-error.tree walks the runtimes' folders through file/blocking and
 // file/directory, which a page has none of (item term-self-host-001-1899)
 const BROWSER_GAP = [
   'test/worker.tree',
   'test/network/',
   'deck/base/test/http-header.tree',
-  'deck/make/test/stream-blocks.tree',
-  'deck/make/test/kotlin-bare-error.tree',
+  'deck/compiler/test/stream-blocks.tree',
+  'deck/compiler/test/kotlin-bare-error.tree',
   'test/file/',
   'test/tree/file.tree',
   'tcp.tree',
@@ -288,7 +288,7 @@ process.on('exit', () => {
 
 // ---------------------------------------------------------------- sources
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk), the
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk), the
 // repository's other `@term/<name>` packages by the same rule, and a relative path beside its importer
 const codeRoots = makeCodeRoots()
 const stdlibFound = stdlibResolverFrom(join(BASE, 'base.tree'), dir =>
@@ -451,7 +451,7 @@ function walk(dir: string, into: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
     const path = join(dir, name)
 
-    // the folders `term test` never enters (walk-folder in deck/call/code/work/testing/test-command.tree): `.base` and
+    // the folders `term test` never enters (walk-folder in deck/cli/code/work/testing/test-command.tree): `.base` and
     // `node_modules` whole, and a folder with its own deck.tree, a fixture project a suite runs or reads, not tests of
     // this package (decisions 104 and 107). The gate walked into them: self-fixture/test/probe.tree ran as a suite of
     // its own and failed (its tests read what self.tree's child is started with), and a dangling pnpm link under
@@ -651,14 +651,14 @@ function missingShim(sources: Source[], env: Native): string | undefined {
 }
 
 // a module of the closure that docks a compiler file by its TypeScript source path (`dock load` / `load
-// <@term/make/code/compile/compile>`): deck/test's compiler-fuzzing, compiler-type-shape, cross-emission and
+// <@term/compiler/code/compile/compile>`): deck/test's compiler-fuzzing, compiler-type-shape, cross-emission and
 // diagnostic-gap test the TypeScript compiler as a node module. No emitted program imports a compiler file (decision
 // 135), so a native or page build has nothing to bind: the native emitters wrote the specifier as an import (rust
 // `use @term`, swift `import @term`, kotlin `import @term`) and the toolchain refused it. A named skip, never a pass,
 // until the compiler is a Term library the program loads (item 1242)
 function compilerDock(sources: Source[]): string | undefined {
   for (const unit of sources) {
-    const docked = /^\s*load <(@term\/make\/[^>]+)>/m.exec(unit.text)
+    const docked = /^\s*load <(@term\/compiler\/[^>]+)>/m.exec(unit.text)
 
     if (docked) {
       return `${relative(TERM, unit.file)} docks the TypeScript compiler file ${docked[1]}, which only node runs (decision 135)`
@@ -669,7 +669,7 @@ function compilerDock(sources: Source[]): string | undefined {
 }
 
 // the program, its prelude and its main, as `term test --env` and `term make --build` build one
-// (deck/call/code/work/testing/native-testing.tree `run-native-test-file`, deck/call/code/native-build.ts)
+// (deck/cli/code/work/testing/native-testing.tree `run-native-test-file`, deck/cli/code/native-build.ts)
 function front(file: string, text: string, env: Native): { source: string; main: string } | { fail: string } | { skip: string } {
   try {
     const resolve = withNativeEnv(env)
@@ -858,7 +858,7 @@ async function runSwift(batch: Job[]): Promise<Outcome[]> {
     const base = job.key.replace(/[^a-z0-9]+/gi, '_')
     const file = join(dir, `${base}.swift`)
     const exe = join(dir, base)
-    // as deck/call/code/native-build.ts writes a Swift program: Foundation, the source, the program's own main
+    // as deck/cli/code/native-build.ts writes a Swift program: Foundation, the source, the program's own main
     writeFileSync(file, `import Foundation\n${job.source}\n${job.main}\n`)
 
     await new Promise<void>(done => {
@@ -951,7 +951,7 @@ async function runKotlin(batch: Job[]): Promise<Outcome[]> {
     }
 
     const classpath = [jarOf.get(file)!, ...(flags[1] ? [flags[1]] : [])].join(':')
-    // native access, as deck/call's native-build.ts grants it: the process runner spawns through java.lang.foreign
+    // native access, as deck/cli's native-build.ts grants it: the process runner spawns through java.lang.foreign
     const ran = spawnSync('java', ['--enable-native-access=ALL-UNNAMED', '-cp', classpath, facade.get(file)!], {
       encoding: 'utf8',
       timeout: RUN_MS,

@@ -63,7 +63,7 @@
 // diagnostics (an in-order compare must see it wherever a document has two).
 //
 //   pnpm term:edit-replay-callers                              deck/zone, 20 edits, seeds 1 2 3, every adapter
-//   pnpm term:edit-replay-callers --seeds 7 --edits 40 --adapters fresh,pool deck/host
+//   pnpm term:edit-replay-callers --seeds 7 --edits 40 --adapters fresh,pool deck/data
 //   --verify <modes>   TERM_CACHE_VERIFY for every build (default ledger,hits,twice,trace; `off` for none), items 0407, 0415
 //   --break <name>     a deliberate break of one gate (above), which must read as a difference
 //
@@ -74,8 +74,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { makeScratch, removeTree, scratchEnv, sweepStaleRuns } from './temp-run'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { declaresDraft } from '@term/call/host/port/code/draft-mark'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { declaresDraft } from '@term/cli/host/port/code/draft-mark'
 import { TERM_ROOT, parentRoot } from './root'
 
 const TERM = TERM_ROOT
@@ -145,9 +145,9 @@ const problemsOf = (root: string, problems: { diagnostic: { severity?: string; n
   problems.map(({ diagnostic: d }) => `${d.severity}|${d.name}|${d.span?.file ? path.relative(root, d.span.file) : ''}:${d.span?.start?.line}:${d.span?.start?.column}|${d.message}`)
 
 async function cleanChild(root: string): Promise<void> {
-  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
-  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
-  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
+  const { makeBuildSession } = await import('@term/cli/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/cli/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/cli/host/port/code/work/cache/compile-store')
   const built = compileProjectSeparate(root, makeBuildSession(root), projectCache(root), 'node')
   console.log(JSON.stringify({ child: problemsOf(root, built.problems as never) }))
 }
@@ -163,7 +163,7 @@ type GraphPort = {
 
 async function graphPort(): Promise<GraphPort> {
   // REPLAY_GRAPH_MODULE runs a draft's emitted TypeScript before it lands (tmp/self-host/0409/emit.sh)
-  const emitted = await import(process.env.REPLAY_GRAPH_MODULE || '@term/call/host/port/code/work/build/build-graph')
+  const emitted = await import(process.env.REPLAY_GRAPH_MODULE || '@term/cli/host/port/code/work/build/build-graph')
 
   return ((emitted as { default?: unknown }).default ?? emitted) as GraphPort
 }
@@ -300,7 +300,7 @@ type BootPort = { callBoot: (input: Record<string, unknown>) => Promise<void>; r
 
 async function bootPort(): Promise<BootPort> {
   // REPLAY_BOOT_MODULE runs a draft's emitted TypeScript before it lands
-  const emitted = await import(process.env.REPLAY_BOOT_MODULE || '@term/call/host/port/code/work/boot/boot-running')
+  const emitted = await import(process.env.REPLAY_BOOT_MODULE || '@term/cli/host/port/code/work/boot/boot-running')
 
   return ((emitted as { default?: unknown }).default ?? emitted) as BootPort
 }
@@ -476,15 +476,15 @@ type Server = { look: (changes: Change[]) => Promise<{ rel: string; unsaved: Dia
 
 async function serving(root: string): Promise<Server> {
   const { pathToFileURL } = await import('node:url')
-  const emittedServer = await import('@term/flow/host/port/code/language-server')
-  const emittedLoop = await import('@term/flow/host/port/code/request-loop')
+  const emittedServer = await import('@term/language-server/host/port/code/language-server')
+  const emittedLoop = await import('@term/language-server/host/port/code/request-loop')
   const ls = ((emittedServer as { default?: unknown }).default ?? emittedServer) as { makeLanguageServer: (given: unknown) => unknown }
   const rl = ((emittedLoop as { default?: unknown }).default ?? emittedLoop) as { dispatch: (server: unknown, message: unknown) => Promise<{ result?: { items?: unknown[] } }[]> }
   const server = ls.makeLanguageServer({})
   let id = 1
   const send = (message: Record<string, unknown>) => rl.dispatch(server, { jsonrpc: '2.0', ...message })
   const open = new Map<string, number>()
-  // a client with file watchers (VS Code's, deck/flow/code/extension.ts), so the server turns on its events alone
+  // a client with file watchers (VS Code's, deck/language-server/code/extension.ts), so the server turns on its events alone
   await send({ id: id++, method: 'initialize', params: { capabilities: { textDocument: { diagnostic: {} }, workspace: { didChangeWatchedFiles: { dynamicRegistration: true } } } } })
 
   // the compiler's diagnostics of a document (the lint's are the editor's own, and no build prints them)
@@ -899,9 +899,9 @@ async function replay(): Promise<void> {
   const seeds = (flag('seeds') ?? '1,2,3').split(',').map(Number)
   const edits = Number(flag('edits') ?? 20)
   const adapters = (flag('adapters') ?? 'session,fresh,pool').split(',')
-  const { makeBuildSession } = await import('@term/call/host/port/code/work/build/build-session')
-  const { compileProjectSeparate } = await import('@term/call/host/port/code/work/build/separate-build')
-  const { projectCache } = await import('@term/call/host/port/code/work/cache/compile-store')
+  const { makeBuildSession } = await import('@term/cli/host/port/code/work/build/build-session')
+  const { compileProjectSeparate } = await import('@term/cli/host/port/code/work/build/separate-build')
+  const { projectCache } = await import('@term/cli/host/port/code/work/cache/compile-store')
   const pooled = adapters.includes('pool') ? poolLine() : ''
   const booter = adapters.includes('boot') ? await bootPort() : undefined
   const graphed = adapters.includes('graph') || adapters.includes('graph-cap')

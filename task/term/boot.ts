@@ -1,7 +1,7 @@
 // `pnpm term:boot`: fetch the stage0 boot.tree pins, verify it, and run the fixpoint chain with it (08-bootstrap.md
 // "Stage0, after the port", decisions 123, 124 and 126 of change 001-finish-self-host, item 0171).
 //
-// boot.tree, at the Term root, read through its mill (deck/mill/code/tree/boot/mine.tree), never by hand:
+// boot.tree, at the Term root, read through its mill (deck/grammar/code/tree/boot/mine.tree), never by hand:
 //
 //   boot
 //     code <2.10.0>
@@ -75,9 +75,9 @@ type MillCapture = { kind: string; value?: unknown; match?: Map<string, MillCapt
 
 // boot.tree through its grammar: the one `boot` with its `code` and `site`
 async function readBoot(file: string): Promise<Pin> {
-  const { parse } = await import('@term/make/host/port/code/parser/tree')
-  const { readMineGrammar, runMine } = await import('@term/make/host/port/code/compile/mill-running')
-  const grammarFile = join(TERM_ROOT, 'deck', 'mill', 'code', 'tree', 'boot', 'mine.tree')
+  const { parse } = await import('@term/compiler/host/port/code/parser/tree')
+  const { readMineGrammar, runMine } = await import('@term/compiler/host/port/code/compile/mill-running')
+  const grammarFile = join(TERM_ROOT, 'deck', 'grammar', 'code', 'tree', 'boot', 'mine.tree')
   const grammarParsed = parse({ file: 'boot-mine.tree', text: readFileSync(grammarFile, 'utf8') })
   const grammar = readMineGrammar(grammarParsed.tree)
 
@@ -119,10 +119,10 @@ async function readBoot(file: string): Promise<Pin> {
 
 // the release the pin names, fetched and verified, its term/host/compile.mjs in the user home. Answers the folder
 async function fetchPinned(pin: Pin & { digest: string }): Promise<string> {
-  const { currentPlatform, readRelease, releaseRoute } = await import('@term/deck/host/port/code/oci/toolchain-release')
-  const { transportFor, trustDir } = await import('@term/deck/host/port/code/oci/oci-routing')
-  const { trustedKeys } = await import('@term/deck/host/port/code/oci/key-trust')
-  const { userHome } = await import('@term/call/host/port/code/work/small/home-folder')
+  const { currentPlatform, readRelease, releaseRoute } = await import('@term/package/host/port/code/oci/toolchain-release')
+  const { transportFor, trustDir } = await import('@term/package/host/port/code/oci/oci-routing')
+  const { trustedKeys } = await import('@term/package/host/port/code/oci/key-trust')
+  const { userHome } = await import('@term/cli/host/port/code/work/small/home-folder')
   const refuse = (reason: string): never => {
     throw new Refusal(`${pin.digest}: ${reason}`)
   }
@@ -260,7 +260,7 @@ function pinnedId(): string {
 // where stage0 <id> is loaded from: the user home's stage0/<id>/compile.mjs, the one path task/launch.mjs and
 // port-build read (decision 140 section 1)
 async function stage0File(id: string): Promise<string> {
-  const { userHome } = await import('@term/call/host/port/code/work/small/home-folder')
+  const { userHome } = await import('@term/cli/host/port/code/work/small/home-folder')
   return userHome(['stage0', id, 'compile.mjs'])
 }
 

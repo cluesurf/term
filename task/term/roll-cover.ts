@@ -1,12 +1,12 @@
 // Is a project's roll the roll of its ROOT entries alone? `projectRoll` merges every entry's roll, keeping the first
-// entry of each name, and every entry's roll covers its whole closure, so on @term/bind 3,091 rolls are computed to
+// entry of each name, and every entry's roll covers its whole closure, so on @term/platform 3,091 rolls are computed to
 // keep one copy of each name (note/project/term/incremental-best-in-class.md, step 5). If an entry of one name is the same
 // whichever entry computed it, the entries nothing else in the project imports cover every file, and the roll needs
 // those alone. This computes every entry's roll, reports each name two entries disagree on, and compares the roll
 // merged from every entry with the one merged from the roots. A deck's `file` count is the computing entry's closure
 // and is compared apart: the merged roll's is whichever entry sorted first, and the right one is the build's.
 //
-// Run: pnpm term:roll-cover --dir deck/mill      exit 1 when two entries give one name two entries
+// Run: pnpm term:roll-cover --dir deck/grammar      exit 1 when two entries give one name two entries
 //
 // What it found, 2026-10-05, and what was fixed: a native shim raised `failure` only when its closure held the
 // `failure` form (check/effects.ts), and the merge keyed by name without the site (compile/roll.ts), 51 names on
@@ -14,20 +14,20 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
-import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { entryRoll } from '@term/call/host/port/code/work/roll/roll-making'
-import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
-import { collectModules, scanParsed } from '@term/make/host/port/code/compile/loading'
-import type { WalkedModule } from '@term/make/host/port/code/compile/loading'
-import { freshParseMemo, parseRemembered } from '@term/make/host/port/code/compile/loading-parses'
-import { finishMerge, makeRollMerger, mergeRoll } from '@term/make/host/port/code/compile/rolling'
-import { plainRoll, rollKindsOf } from '@term/make/host/port/code/compile/rolling-plain'
-import { units as unitsOf } from '@term/make/host/port/code/compile/unit-graph'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/cli/host/port/code/work/build/unit-naming'
+import { makeProjectResolver, resolveInProject } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { entryRoll } from '@term/cli/host/port/code/work/roll/roll-making'
+import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
+import { collectModules, scanParsed } from '@term/compiler/host/port/code/compile/loading'
+import type { WalkedModule } from '@term/compiler/host/port/code/compile/loading'
+import { freshParseMemo, parseRemembered } from '@term/compiler/host/port/code/compile/loading-parses'
+import { finishMerge, makeRollMerger, mergeRoll } from '@term/compiler/host/port/code/compile/rolling'
+import { plainRoll, rollKindsOf } from '@term/compiler/host/port/code/compile/rolling-plain'
+import { units as unitsOf } from '@term/compiler/host/port/code/compile/unit-graph'
 
 type RollEntry = { host: string; kind: string; name: string; site: string } & Record<string, unknown>
 type Roll = Record<string, RollEntry[]>

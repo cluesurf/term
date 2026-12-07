@@ -1,4 +1,4 @@
-// Writes deck/make/code/compile/node-json.tree: the AST as JSON text in node.tree's declared order (item
+// Writes deck/compiler/code/compile/node-json.tree: the AST as JSON text in node.tree's declared order (item
 // term-self-host-001-0031, spec 4.7). The writer is a walk over every record node.tree declares, so it is generated from
 // node.tree (and parser/diagnostic.tree's span and position) rather than written by hand a hundred times. Edit THIS file,
 // never the .tree.

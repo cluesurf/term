@@ -1,6 +1,6 @@
 // What `generalize` costs inside inference (`pnpm term:generalize-bench`).
 //
-// `generalize` (deck/make/code/check/scheme.tree) quantifies the variables free in a binding's type and not free in the
+// `generalize` (deck/compiler/code/check/scheme.tree) quantifies the variables free in a binding's type and not free in the
 // environment, and finds the second set by walking EVERY scheme in the environment, at every generalized `save` or
 // `host`. OCaml avoids the walk with levels (Remy): each variable carries the `let` depth it was made at, and a variable
 // deeper than the current one is generalizable without looking at the environment at all. The inference guide named
@@ -22,58 +22,58 @@ import {
   freshCompileState,
   givenOf,
   readingOf,
-} from '@term/make/host/port/code/compile/program-entry'
+} from '@term/compiler/host/port/code/compile/program-entry'
 import {
   loadGraph,
   startRun,
   type ProgramInput,
-} from '@term/make/host/port/code/compile/program-driver'
+} from '@term/compiler/host/port/code/compile/program-driver'
 import {
   graphTemplates,
   millUnit,
-} from '@term/make/host/port/code/compile/unit-mill'
-import { deriveMarks } from '@term/make/host/port/code/compile/derive-marks'
-import { programGate, type GateGiven } from '@term/make/host/port/code/compile/program-gate'
-import { stampModule } from '@term/make/host/port/code/check/module-binding'
+} from '@term/compiler/host/port/code/compile/unit-mill'
+import { deriveMarks } from '@term/compiler/host/port/code/compile/derive-marks'
+import { programGate, type GateGiven } from '@term/compiler/host/port/code/compile/program-gate'
+import { stampModule } from '@term/compiler/host/port/code/check/module-binding'
 import {
   inferProgram,
   type InferProfile,
-} from '@term/make/host/port/code/check/inferring-main'
+} from '@term/compiler/host/port/code/check/inferring-main'
 import {
   freshParseMemo,
   parseRemembered,
   type ParseMemo,
-} from '@term/make/host/port/code/compile/loading-parses'
-import type { Maybe } from '@term/make/host/port/code/compile/loading'
-import type { Statement, Twin } from '@term/make/code/compile/node'
-import type { TokenSource } from '@term/make/host/port/code/parser/token'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
+} from '@term/compiler/host/port/code/compile/loading-parses'
+import type { Maybe } from '@term/compiler/host/port/code/compile/loading'
+import type { Statement, Twin } from '@term/compiler/code/compile/node'
+import type { TokenSource } from '@term/compiler/host/port/code/parser/token'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
 import {
   makeProjectResolver,
   type ProjectResolver,
-} from '@term/call/host/port/code/work/build/project-resolving'
+} from '@term/cli/host/port/code/work/build/project-resolving'
 import {
   makeDeckFinder,
   type DeckFinder,
-} from '@term/call/host/port/code/work/build/deck-finding'
+} from '@term/cli/host/port/code/work/build/deck-finding'
 import {
   leanOf,
   makeRoleReader,
   roleOf,
   type RoleReader,
-} from '@term/call/host/port/code/work/build/role-reading'
+} from '@term/cli/host/port/code/work/build/role-reading'
 import {
   memoHands,
   projectRequestFor,
-} from '@term/call/host/port/code/work/build/project-compiling'
+} from '@term/cli/host/port/code/work/build/project-compiling'
 import { TERM_ROOT, parentPaths } from './root'
 
 // run from the Term root, where the `@term/*` paths resolve
 const REPO = TERM_ROOT
 const TERM = 'deck'
 
-const PACKAGES = [`${TERM}/base`, `${TERM}/make`, `${TERM}/call`, `${TERM}/site`, ...parentPaths('deck/zone')]
+const PACKAGES = [`${TERM}/base`, `${TERM}/compiler`, `${TERM}/cli`, `${TERM}/application`, ...parentPaths('deck/zone')]
 
 const named = process.argv.slice(2)
 const packages = named.length ? named : PACKAGES

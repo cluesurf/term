@@ -1,19 +1,19 @@
-// Seal a Term project with the law library, as `term knit` does before every round (deck/call/code/work/knit/law-library.tree):
+// Seal a Term project with the law library, as `term knit` does before every round (deck/cli/code/work/knit/law-library.tree):
 // each file that fuses a library law gets the law's template text below the marker at its end, and every named law is
 // checked to be the library's statement with the project's fill. Reports by default, writes only with --commit.
 //
-// It runs the Term ports, emitted under deck/call/host/port/ (pnpm run make:port), the same code the CLI runs.
+// It runs the Term ports, emitted under deck/cli/host/port/ (pnpm run make:port), the same code the CLI runs.
 //
 // Run: node node_modules/tsx/dist/cli.mjs task/term/knit-seal.ts <project> [--commit], from the Term root
 //   (the library fixture: test/assurance/library, resealed whenever a library law's text changes)
 
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
-import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, parse, sealed, seal } from '@term/call/code/work/knit/law-library'
-import type { LibraryLaw } from '@term/call/code/work/knit/law-library'
-import { packageRoot } from '@term/call/code/work/knit/project-frame'
-import { makeRoleReader } from '@term/call/code/work/build/role-reading'
-import { faceLeanReader, faceRoleReader } from '@term/call/code/work/build/host-faces'
+import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, parse, sealed, seal } from '@term/cli/code/work/knit/law-library'
+import type { LibraryLaw } from '@term/cli/code/work/knit/law-library'
+import { packageRoot } from '@term/cli/code/work/knit/project-frame'
+import { makeRoleReader } from '@term/cli/code/work/build/role-reading'
+import { faceLeanReader, faceRoleReader } from '@term/cli/code/work/build/host-faces'
 
 const args = process.argv.slice(2)
 const commit = args.includes('--commit')

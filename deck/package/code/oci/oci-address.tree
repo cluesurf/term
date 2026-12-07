@@ -1,0 +1,601 @@
+# Where a Term package lives on an OCI registry, and the grammar every name, tag and digest has to fit. Ported from
+# deck/package/code/oci/reference.ts (term-cli-in-term-0087): OCI_SCHEME, isOciRegistry, parseOciRegistry, repositoryOf,
+# tagOfVersion, versionOfTag, assertTag, assertDigest, isDigest, pinnedReference, parsePinnedReference.
+#
+# A registry is written `oci://<host>[:port]/<namespace>`, the way a scope maps to one in name.ts:
+#
+#   oci://ghcr.io/cluesurf/term          @term/platform   -> ghcr.io  cluesurf/term/bind
+#   oci://localhost:5000/term            @term/platform   -> localhost:5000  term/bind
+#
+# Every identifier is checked against the OCI distribution spec's own grammar before it is put into a URL. A
+# repository or tag that does not fit is refused with a message, never rewritten in silence, because a name that is
+# quietly changed is a name somebody else can claim.
+#
+# The decisions:
+#   - OCI_SCHEME is oci-scheme(); every task takes positional parameters, repository-of's scope need false, the empty
+#     text where the original left it out (decision 176 rule 1: both meant the registry's leading space)
+#   - each grammar is the original's regular expression read a code point at a time in Term (item
+#     term-self-host-001-1538), so it answers the same on every backend: every class it admits is ASCII, so a name
+#     holding any other text is refused exactly where the original refused it, and the host's `i` flag folds only
+#     A to Z, as JavaScript's does without the `u` flag. Texts are cut by split and join, never by an index (T-1401)
+#   - a refusal is a failure carrying the original's message (the original an Error)
+#   - a registry, a repository and a pinned reference are the forms oci-registry, oci-repository and
+#     pinned-oci-reference; on TypeScript each is the original's record, a repository the registry's fields and `name`
+#   - version-of-tag answers a maybe (decision 176 rule 2): none for a tag that is not a version. The face reference.ts
+#     unboxes it to the original's undefined
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find char-count
+  find replace-all
+  find to-lower-case
+
+load @term/base/text/unicode
+  find to-runes
+
+# `oci://host[:port]/namespace` read: the host lower-cased, the namespace as written
+form oci-registry
+  link host, like text
+  link namespace, like text
+
+# a repository on a registry: the registry's host and namespace, and its full name below the host
+form oci-repository
+  link host, like text
+  link namespace, like text
+  link name, like text
+
+# what pinned-reference writes, read back
+form pinned-oci-reference
+  link repository, like oci-repository
+  link digest, like text
+
+# ---- the character classes, each a code point's ----
+
+task is-digit-code
+  take code, like number
+  like boolean
+  mark private
+
+  back and(not(is-below(code, 48)), not(is-above(code, 57)))
+
+task is-lower-code
+  take code, like number
+  like boolean
+  mark private
+
+  back and(not(is-below(code, 97)), not(is-above(code, 122)))
+
+task is-upper-code
+  take code, like number
+  like boolean
+  mark private
+
+  back and(not(is-below(code, 65)), not(is-above(code, 90)))
+
+# [a-z0-9]
+task is-lower-alnum
+  take code, like number
+  like boolean
+  mark private
+
+  back or(is-lower-code(code), is-digit-code(code))
+
+# [a-zA-Z0-9_]
+task is-word-code
+  take code, like number
+  like boolean
+  mark private
+
+  back or(or(is-lower-alnum(code), is-upper-code(code)), is-equal(code, 95))
+
+# [a-z0-9] under the `i` flag: A to Z fold to a to z, nothing else does
+task is-folded-alnum
+  take code, like number
+  like boolean
+  mark private
+
+  back or(is-lower-alnum(code), is-upper-code(code))
+
+# [0-9a-f:] under the `i` flag
+task is-folded-hex-or-colon
+  take code, like number
+  like boolean
+  mark private
+
+  back or(or(is-digit-code(code), is-equal(code, 58)), or(and(not(is-below(code, 97)), not(is-above(code, 102))), and(not(is-below(code, 65)), not(is-above(code, 70)))))
+
+# ---- the grammars ----
+
+# a separator between two runs of letters and digits in a repository component: one ., one _, two _ or any run of -
+task is-name-separator
+  take run, like text
+  like boolean
+  mark private
+
+  back or(or(is-equal(run, <.>), is-equal(run, <_>)), or(is-equal(run, <__>), is-equal(replace-all(run, <->, <>), <>)))
+
+# the spec's repository path, `^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(\/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$`: lowercase
+# components joined by `/`, each separated internally by `.`, `_`, `__` or runs of `-`
+task address-is-repository
+  take value, like text
+  like boolean
+  mark private
+
+  # wanted: a letter or digit must come next (at the start, and after a /). run: the separators since the last one
+  save wanted, true
+  save run, <>
+  walk to-runes(value)
+    take code, like number
+    fork test, is-lower-alnum(code)
+      hold
+        fork test, and(not(is-equal(run, <>)), not(is-name-separator(run)))
+          hold
+            back false
+        save run, <>
+        save wanted, false
+      miss
+        fork test, wanted
+          hold
+            back false
+        fork test, is-equal(code, 47)
+          hold
+            fork test, not(is-equal(run, <>))
+              hold
+                back false
+            save wanted, true
+          miss
+            fork test, is-equal(code, 46)
+              hold
+                save run, <{run}.>
+              miss
+                fork test, is-equal(code, 95)
+                  hold
+                    save run, <{run}_>
+                  miss
+                    fork test, is-equal(code, 45)
+                      hold
+                        save run, <{run}->
+                      miss
+                        back false
+  back and(not(wanted), is-equal(run, <>))
+
+# the spec's tag, `^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$`: at most 128 characters, a word character first
+task address-is-tag
+  take value, like text
+  like boolean
+  mark private
+
+  save codes, to-runes(value)
+  fork test, or(is-below(codes/length, 1), is-above(codes/length, 128))
+    hold
+      back false
+  save first, true
+  walk codes
+    take code, like number
+    fork test, first
+      hold
+        fork test, not(is-word-code(code))
+          hold
+            back false
+        save first, false
+      miss
+        fork test, not(or(is-word-code(code), or(is-equal(code, 46), is-equal(code, 45))))
+          hold
+            back false
+  back true
+
+# only sha256 digests, `^sha256:[a-f0-9]{64}$`, which is what every object id in Term is
+task address-is-digest
+  take value, like text
+  like boolean
+  mark private
+
+  fork test, not(starts-with(value, <sha256:>))
+    hold
+      back false
+  save codes, to-runes(substring(value, 7, char-count(value)))
+  fork test, not(is-equal(codes/length, 64))
+    hold
+      back false
+  walk codes
+    take code, like number
+    fork test, not(or(is-digit-code(code), and(not(is-below(code, 97)), not(is-above(code, 102)))))
+      hold
+        back false
+  back true
+
+# one label of a DNS name, `[a-z0-9]([a-z0-9-]*[a-z0-9])?` under the `i` flag
+task is-host-label
+  take label, like text
+  like boolean
+  mark private
+
+  save codes, to-runes(label)
+  save count, codes/length
+  fork test, is-below(count, 1)
+    hold
+      back false
+  save at, 0
+  walk codes
+    take code, like number
+    fork test, not(or(is-folded-alnum(code), is-equal(code, 45)))
+      hold
+        back false
+    fork test, and(is-equal(code, 45), or(is-equal(at, 0), is-equal(at, subtract(count, 1))))
+      hold
+        back false
+    save at, add(at, 1)
+  back true
+
+# a run of ASCII digits, between `least` and `most` of them (`\d{least,most}`, ASCII as JavaScript's `\d`)
+task is-digit-run
+  take value, like text
+  take least, like number
+  take most, like number
+  like boolean
+  mark private
+
+  save codes, to-runes(value)
+  fork test, or(is-below(codes/length, least), is-above(codes/length, most))
+    hold
+      back false
+  walk codes
+    take code, like number
+    fork test, not(is-digit-code(code))
+      hold
+        back false
+  back true
+
+# a host without its port: `localhost`, a DNS name of two labels or more, `[` hex digits and colons `]`, or four
+# dotted runs of 1 to 3 digits, all under the `i` flag
+task is-host-name
+  take value, like text
+  like boolean
+  mark private
+
+  save codes, to-runes(value)
+  save count, codes/length
+  # every class below is ASCII: a code point past it is refused before any case is folded
+  walk codes
+    take code, like number
+    fork test, is-above(code, 127)
+      hold
+        back false
+  save folded, to-lower-case(value)
+  fork test, is-equal(folded, <localhost>)
+    hold
+      back true
+
+  fork test, and(not(is-below(count, 3)), and(starts-with(value, <[>), ends-with(value, <]>)))
+    hold
+      save inner, to-runes(substring(value, 1, subtract(char-count(value), 1)))
+      save inside, true
+      walk inner
+        take code, like number
+        fork test, not(is-folded-hex-or-colon(code))
+          hold
+            save inside, false
+      fork test, inside
+        hold
+          back true
+
+  save labels, split(value, <.>)
+  fork test, not(is-below(labels/length, 2))
+    hold
+      save named, true
+      walk labels
+        take label, like text
+        fork test, not(is-host-label(label))
+          hold
+            save named, false
+      fork test, named
+        hold
+          back true
+
+  fork test, is-equal(labels/length, 4)
+    hold
+      save dotted, true
+      walk labels
+        take label, like text
+        fork test, not(is-digit-run(label, 1, 3))
+          hold
+            save dotted, false
+      fork test, dotted
+        hold
+          back true
+  back false
+
+# a registry host, `^(<host name>)(:\d{1,5})?$` under the `i` flag. No userinfo, no path, no query
+task address-is-host
+  take value, like text
+  like boolean
+  mark private
+
+  fork test, is-host-name(value)
+    hold
+      back true
+  save parts, split(value, <:>)
+  save count, parts/length
+  fork test, is-below(count, 2)
+    hold
+      back false
+  save port, parts/get(subtract(count, 1))
+  fork test, not(is-digit-run(port, 1, 5))
+    hold
+      back false
+  save kept, parts/slice(0, subtract(count, 1))
+  back is-host-name(kept/join(<:>))
+
+# a version tag starts with an ASCII digit (`^\d`)
+task starts-with-digit
+  take value, like text
+  like boolean
+  mark private
+
+  walk to-runes(value)
+    take code, like number
+    back is-digit-code(code)
+  back false
+
+# `value` with every `/` at its end taken off (`.replace(/\/+$/, "")`)
+task without-trailing-slashes
+  take value, like text
+  like text
+  mark private
+
+  save rest, value
+  walk test
+    hook test, ends-with(rest, </>)
+    hook hold
+      save rest, substring(rest, 0, subtract(char-count(rest), 1))
+  back rest
+
+# the parts after the first `count` of them, joined by `/` again
+task joined-from
+  take parts, like list, like text
+  take count, like number
+  like text
+  mark private
+
+  save after, parts/slice(count, parts/length)
+  back after/join(</>)
+
+# ---- the tasks ----
+
+# the scheme an OCI registry reference starts with
+task oci-scheme
+  like text
+
+  back <oci://>
+
+# whether `value` names an OCI registry: false for none
+task is-oci-registry
+  take value
+    like text
+    need false
+  like boolean
+
+  back starts-with(value, oci-scheme())
+
+# `oci://host[:port]/namespace` read into its host (lower-cased) and namespace; refused when it is not exactly that
+task parse-oci-registry
+  take value, like text
+  like oci-registry
+
+  fork test, not(starts-with(value, oci-scheme()))
+    hold
+      halt <not an OCI registry reference: {value} (expected oci://\<host\>/\<namespace\>)>
+
+  # what follows the scheme, its trailing `/`s gone: the host up to the first `/`, the namespace after it
+  save rest, without-trailing-slashes(substring(value, 6, char-count(value)))
+  save parts, split(rest, </>)
+  save host, parts/get(0)
+  save namespace, joined-from(parts, 1)
+
+  fork test, not(address-is-host(host))
+    hold
+      halt <OCI registry host is not a host: {host}>
+  fork test, and(not(is-equal(namespace, <>)), not(address-is-repository(namespace)))
+    hold
+      halt <OCI namespace does not fit the repository grammar: {namespace}>
+
+  back make(oci-registry, bind(host, to-lower-case(host)), bind(namespace, namespace))
+
+# the scope's own segments: the scope-map key that chose the registry, or where none was given, a package's leading
+# `@` space alone (none for a bare name)
+task scope-parts
+  take parts, like list, like text
+  take scope, like text
+  like list, like text
+  mark private
+
+  fork test, not(is-equal(scope, <>))
+    hold
+      back split(scope, </>)
+  save scoped, make list
+  fork test, starts-with(parts/get(0), <@>)
+    hold
+      scoped/push(parts/get(0))
+  back scoped
+
+# the repository a package lives in. `@term/platform` under `cluesurf/term` is `cluesurf/term/bind`. The scope the registry
+# was chosen by is the namespace, so it is not repeated: a nested scope routed by its leading space
+# (`@cluesurf/@wordsurf/x` under `@cluesurf`) keeps its inner spaces as path components below the namespace. `scope`
+# is the scope-map key that chose the registry; the empty text, or left out, takes the leading space
+task repository-of
+  take package-name, like text
+  take registry, like oci-registry
+  take scope
+    like text
+    need false
+  like oci-repository
+
+  save parts, split(package-name, </>)
+  save scoped, scope-parts(parts, scope)
+  save at, 0
+  save inside, true
+  walk scoped
+    take part, like text
+    # a scope longer than the name is outside it, read before any segment past the name's end is
+    fork test, is-below(at, parts/length)
+      hold
+        fork test, not(is-equal(parts/get(at), part))
+          hold
+            save inside, false
+      miss
+        save inside, false
+    save at, add(at, 1)
+  fork test, not(inside)
+    hold
+      halt <package {package-name} is not in the scope {scope}>
+
+  # below the scope: any inner spaces, then exactly one bare name. Dropping an inner space's `@` is one to one only
+  # because a bare segment can never sit before another, so `@a/@b/x` and `@a/b/x` cannot both claim `a/b/x`
+  save rest, parts/slice(scoped/length, parts/length)
+  save count, rest/length
+  save misshapen, is-equal(count, 0)
+  save below, make list
+  save at, 0
+  walk rest
+    take part, like text
+    save last, is-equal(at, subtract(count, 1))
+    fork test, starts-with(part, <@>)
+      hold
+        fork test, last
+          hold
+            save misshapen, true
+        below/push(substring(part, 1, char-count(part)))
+      miss
+        fork test, not(last)
+          hold
+            save misshapen, true
+        below/push(part)
+    save at, add(at, 1)
+  fork test, misshapen
+    hold
+      halt <package {package-name} is not \<scope\>/[\<@space\>/...]\<name\>, so it has no OCI repository>
+
+  save fitting, true
+  walk below
+    take part, like text
+    fork test, or(is-equal(part, <>), not(address-is-repository(part)))
+      hold
+        save fitting, false
+  fork test, not(fitting)
+    hold
+      halt <package {package-name} cannot be an OCI repository: every segment must be lowercase letters, digits and . _ ->
+
+  # the namespace, then the segments below the scope, the empty ones left out
+  save segments, make list
+  fork test, not(is-equal(registry/namespace, <>))
+    hold
+      segments/push(registry/namespace)
+  walk below
+    take part, like text
+    segments/push(part)
+  save name, segments/join(</>)
+  fork test, not(address-is-repository(name))
+    hold
+      halt <repository {name} does not fit the OCI repository grammar>
+
+  back make(oci-repository, bind(host, registry/host), bind(namespace, registry/namespace), bind(name, name))
+
+# the tag a version is published under. A tag may not hold `+`, so build metadata is written with `_`, which is Helm's
+# rule for the same problem. Anything else that does not fit is refused
+task tag-of-version
+  take version, like text
+  like text
+
+  save tag, replace-all(version, <+>, <_>)
+  fork test, not(address-is-tag(tag))
+    hold
+      halt <version {version} cannot be an OCI tag>
+  back tag
+
+# the version a tag carries, the inverse of tag-of-version, or none for a tag that is not a version: a version tag
+# starts with a digit, and `branch.main`, `sha256-...` (a referrers fallback tag) and `latest` do not
+task version-of-tag
+  take tag, like text
+  like maybe, like text
+
+  fork test, not(starts-with-digit(tag))
+    hold
+      back make none
+  save version, replace-all(tag, <_>, <+>)
+  back make(some, version)
+
+task assert-tag
+  take tag, like text
+  like void
+
+  fork test, not(address-is-tag(tag))
+    hold
+      halt <not an OCI tag: {tag}>
+
+task assert-digest
+  take digest, like text
+  like void
+
+  fork test, not(address-is-digest(digest))
+    hold
+      halt <not a sha256 digest: {digest}>
+
+task is-digest
+  take value, like text
+  like boolean
+
+  back address-is-digest(value)
+
+# `oci://ghcr.io/cluesurf/term/bind@sha256:...`: how a lockfile names one exact version
+task pinned-reference
+  take repository, like oci-repository
+  take digest, like text
+  like text
+
+  assert-digest(digest)
+  back <oci://{repository/host}/{repository/name}@{digest}>
+
+# what pinned-reference wrote, read back
+task parse-pinned-reference
+  take value, like text
+  like pinned-oci-reference
+
+  fork test, not(starts-with(value, oci-scheme()))
+    hold
+      halt <not a pinned OCI reference: {value}>
+
+  # the digest after the LAST `@`, the repository between the scheme and it
+  save pieces, split(value, <@>)
+  save count, pieces/length
+  fork test, is-below(count, 2)
+    hold
+      halt <OCI reference is not pinned to a digest: {value}>
+
+  save digest, pieces/get(subtract(count, 1))
+  assert-digest(digest)
+
+  save kept, pieces/slice(0, subtract(count, 1))
+  save before, kept/join(<@>)
+  save rest, substring(before, 6, char-count(before))
+  save parts, split(rest, </>)
+  fork test, is-below(parts/length, 2)
+    hold
+      halt <pinned OCI reference names no repository: {value}>
+
+  save host, parts/get(0)
+  save name, joined-from(parts, 1)
+  fork test, or(not(address-is-host(host)), not(address-is-repository(name)))
+    hold
+      halt <pinned OCI reference is malformed: {value}>
+
+  save repository, make(oci-repository, bind(host, to-lower-case(host)), bind(namespace, <>), bind(name, name))
+  back make(pinned-oci-reference, bind(repository, repository), bind(digest, digest))

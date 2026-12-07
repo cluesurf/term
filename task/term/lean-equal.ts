@@ -19,22 +19,22 @@
 //
 //   pnpm term:lean-equal                       every corpus, TypeScript only
 //   pnpm term:lean-equal --rust                 also the Rust
-//   pnpm term:lean-equal --only deck/call       one corpus, or any path substring
+//   pnpm term:lean-equal --only deck/cli       one corpus, or any path substring
 //   pnpm term:lean-equal --show 5               print the first five differences in full
 //
 // Reports and writes nothing. Exits 1 on any differ or lean-fail.
 
 import { existsSync, readFileSync, readdirSync, lstatSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { memoHands, projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
-import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
-import type { CompileCache } from '@term/make/host/port/code/compile/cache-store'
-import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
-import { compileCacheClean, compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { memoHands, projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
+import type { CompileCache } from '@term/compiler/host/port/code/compile/cache-store'
+import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
+import { compileCacheClean, compileCacheState } from '@term/cli/host/port/code/work/cache/node-compile-cache'
 
 const emitRust = (program: Parameters<typeof emitRustPort>[0]): string =>
   emitRustPort(program, [], false, reason => {
@@ -79,12 +79,12 @@ const TERM = TERM_ROOT
 const HOME = TERM_ROOT
 
 const CORPORA = [
-  join(TERM, 'deck/call/code/work'),
+  join(TERM, 'deck/cli/code/work'),
   ...parentPaths('deck/zone/code'),
   join(TERM, 'deck/base/code'),
-  join(TERM, 'deck/face/code'),
-  join(TERM, 'deck/site/code'),
-  join(TERM, 'deck/make/code/term'),
+  join(TERM, 'deck/interface/code'),
+  join(TERM, 'deck/application/code'),
+  join(TERM, 'deck/compiler/code/term'),
 ]
 
 const argv = process.argv.slice(2)

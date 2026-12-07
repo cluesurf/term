@@ -2,7 +2,7 @@
 //
 // THE RULE CHANGE. Until 2026-10-02 a comma after a literal or after a call closed by its own parenthesis popped the
 // level ABOVE that part, so in `want hold, is-equal get(found, 1), 14` the `14` landed beside `is-equal`. Under the
-// new rule (`CommaAfterLeaf` in deck/make/code/parser/event.ts, `stays`) a part that opened no level leaves the comma at
+// new rule (`CommaAfterLeaf` in deck/compiler/code/parser/event.ts, `stays`) a part that opened no level leaves the comma at
 // its own level, so `14` is the second argument of `is-equal`. note/project/term/lean/lean-surface-second-pass.md, section 3.
 //
 // WHAT THIS DOES. For each file, every line outside a multi-line text literal (the tokens say where one opens and
@@ -26,10 +26,10 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { basename, dirname } from 'node:path'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
-import { tokenize } from '@term/make/host/port/code/parser/token'
-import { scanParsed } from '@term/make/host/port/code/compile/loading'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/compiler/host/port/code/parser/tree'
+import { tokenize } from '@term/compiler/host/port/code/parser/token'
+import { scanParsed } from '@term/compiler/host/port/code/compile/loading'
 
 type GroupNode = Extract<Node, { kind: 'group' }>
 

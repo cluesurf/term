@@ -1,5 +1,5 @@
 // THE NATIVE TERM (item term-self-host-001-0161 requirement 1, 07-the-binary.md "Forwarding, during the transition"):
-// the console, deck/call/code/line/base.tree, emitted for Rust by this checkout's CLI and built by cargo in release
+// the console, deck/cli/code/line/base.tree, emitted for Rust by this checkout's CLI and built by cargo in release
 // mode (`term make --emit rust --build`), the binary put at host/native/term, beside host/line.js, which is where its
 // forward finds the node build (work/hook/console.tree `console-forward`). The lowering (item 0800) decides which
 // verbs are native from the build's own closure, and writes the command line of every forwarded route as the program's
@@ -17,7 +17,7 @@ import { TERM_ROOT } from './root'
 
 const LINE = join(TERM_ROOT, 'host', 'line.js')
 const ENTRY = 'code/line/base.tree'
-const CALL = join(TERM_ROOT, 'deck', 'call')
+const CALL = join(TERM_ROOT, 'deck', 'cli')
 const WORK = join(TERM_ROOT, '.base', '@term', 'code', 'native')
 const BUILD = join(WORK, 'build')
 const HOST = join(TERM_ROOT, 'host', 'native')
@@ -120,7 +120,7 @@ function main(): void {
   if (!/max-old-space-size/.test(env.NODE_OPTIONS ?? '')) env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --max-old-space-size=16384`.trim()
   for (const name of ['TERM_LINE_NAME', 'TERM_DEPTH']) delete env[name]
   const started = Date.now()
-  console.log(`make:native: term make ${ENTRY} --emit rust --build (deck/call)`)
+  console.log(`make:native: term make ${ENTRY} --emit rust --build (deck/cli)`)
   const built = spawnSync('node', [LINE, 'make', ENTRY, '--emit', 'rust', '--build', '--out', BUILD, '--color', 'never', '--no-motion'], { cwd: CALL, env, stdio: 'inherit' })
   if (built.status !== 0) fail(`term make exited ${built.status ?? built.signal}`)
 
@@ -149,7 +149,7 @@ function main(): void {
   chmodSync(BINARY, 0o755)
   const asked = spawnSync(BINARY, ['--version'], { encoding: 'utf8', env })
   const record: NativeRecord = {
-    entry: `deck/call/${ENTRY}`,
+    entry: `deck/cli/${ENTRY}`,
     bytes: statSync(BINARY).size,
     forwarded,
     nativeTasks: arms.native,

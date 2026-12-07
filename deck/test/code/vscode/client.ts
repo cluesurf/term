@@ -1,6 +1,6 @@
 /**
  * The LSP client bootstrap for the Seed proof extension: start the Seed
- * flow language server (deck/flow) over stdio and connect VSCode to it.
+ * flow language server (deck/language-server) over stdio and connect VSCode to it.
  * This is the standard vscode-languageclient setup; it completes the
  * extension so the InfoView (infoview.ts) has a live client to make
  * `proof/state` and `proof/hammer` requests on.
@@ -29,7 +29,7 @@ export function startSeedLanguageClient(
   context: vscode.ExtensionContext,
 ): LanguageClient {
   // The Seed flow server entry. In a packaged extension this points at
-  // the bundled server; in development at deck/flow's compiled main.
+  // the bundled server; in development at deck/language-server's compiled main.
   const serverModule =
     env('FLOW_SERVER') ??
     context.asAbsolutePath(path.join('server', 'flow', 'main.js'))

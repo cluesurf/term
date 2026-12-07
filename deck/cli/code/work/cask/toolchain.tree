@@ -1,0 +1,233 @@
+# Where the cask build's toolchains are on this machine: the swift flags the stdlib's standard stack needs, the
+# Android SDK and the Kotlin standard library, and the reader the native prelude gets its runtime shims through. Part
+# of the port of deck/cli/code/cask.ts (cli-in-term-0032): its `swiftFlags`, `androidTools` and `readRuntime`.
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find split, name text-split
+  find trim, name text-trim
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/json
+  find from-text, name json-from-text
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name base-join
+  find directory, name base-directory
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+  find list, name base-list
+  find resolve-real, name base-resolve-real
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/cli/work/build/project-search
+  find running-stdlib-base
+
+load ./host-value
+  find nothing
+  find unit-above
+  find refuse
+
+# the Android SDK's tools a cask build runs, by path
+form android-tool-set
+  link sdk, like text
+  link platform, like text
+  link build-tools, like text
+  link stdlib, like text
+  link adb, like text
+
+# the Android platform the cask is built against (cask-plan.tree `android-manifest` holds the same number)
+task android-platform
+  like number
+
+  back 36
+
+# `process.env[name] ?? fallback`: the variable when it is set, the empty text included
+task variable-or
+  take name, like text
+  take fallback, like text
+  like text
+  mark private
+
+  fork test, has-variable(name)
+    hold
+      back variable(name)
+  back fallback
+
+# a file's text, or absent when there is no file: what the native prelude reads a runtime shim through
+task read-runtime
+  take file, like text
+  like dynamic
+
+  fork test, base-exists(file)
+    hold
+      back json-from-text(base-read(file))
+  back nothing()
+
+# The swift flags the stdlib's standard stack needs (swift-nio, Hummingbird), written by the stdlib's
+# code/native/toolchain/swift.sh into the native cache. Absent, there are none; an app whose closure never reaches the
+# asynchronous file or server modules builds without them. The path is the script's own convention, so the two cannot
+# disagree.
+task swift-flags
+  like list, like text
+
+  save cache, variable-or(<TERM_NATIVE_CACHE>, base-join(variable-or(<TMPDIR>, known-directory(<temporary>)), <term-native>))
+  save file, base-join(cache, <swift/flags.txt>)
+  save flags, make list
+  fork test, not(base-exists(file))
+    hold
+      back flags
+  save text, checked-flags(file)
+  walk text-split(text, <\n>)
+    take line, like text
+    fork test, is-unequal(line, <>)
+      hold
+        flags/push(line)
+  back flags
+
+# The flags file as native/toolchain/swift.sh `flags` answers it whenever the stdlib carries the script: it trusts the
+# cache only whole (every module map and folder the flags name, and a stamp written last) and rebuilds it otherwise. A
+# purge of TMPDIR left a flags file naming 111 module maps that were gone, and 7 swift suites failed
+# (term-cli-in-term-0217). A script that fails answers no flags; with no script the file is read as it is
+task checked-flags
+  take file, like text
+  like text
+  mark private
+
+  save script, <>
+  sift running-stdlib-base()
+    case some
+      link stdlib
+      fork test, is-unequal(stdlib, <>)
+        hold
+          save script, base-join(stdlib, <code/native/toolchain/swift.sh>)
+    case none
+      save script, <>
+  fork test, or(is-equal(script, <>), not(base-exists(script)))
+    hold
+      back base-read(file)
+  save args, make list
+  args/push(script)
+  args/push(<flags>)
+  fork
+    mark unsafe
+    save said, run-wait(<bash>, args)
+    fork test, is-equal(said/code, 0)
+      hold
+        back bytes-to-text(said/output)
+  halt take
+    take problem
+    back <>
+  back <>
+
+# What native/toolchain/<script-name> `flags` answers, cold cache or not (item term-self-host-001-1218): the script
+# builds swift-nio and Hummingbird (swift.sh), or resolves coroutines and ktor (kotlin.sh), when the cache is cold or
+# broken, then prints the flags or the classpath. `swift-flags` and the native build's `kotlin-classpath` read the cache
+# only when it is there, so a program importing the stack built in a fresh TMPDIR without it (`no such module
+# 'HTTPTypes'`, `unresolved reference 'io'`). The empty text with no script, or when the script fails
+task stack-flags
+  take script-name, like text
+  like text
+
+  save stdlib, <>
+  sift running-stdlib-base()
+    case some
+      link found
+      save stdlib, found
+    case none
+      save stdlib, <>
+  fork test, is-equal(stdlib, <>)
+    hold
+      back <>
+  save script, base-join(stdlib, <code/native/toolchain/{script-name}>)
+  fork test, not(base-exists(script))
+    hold
+      back <>
+  save args, make list
+  args/push(script)
+  args/push(<flags>)
+  fork
+    mark unsafe
+    save said, run-wait(<bash>, args)
+    fork test, is-equal(said/code, 0)
+      hold
+        back bytes-to-text(said/output)
+  halt take
+    take problem
+    back <>
+  back <>
+
+# where the Android SDK and the Kotlin standard library are on this machine, or why the build cannot go on
+task android-tools
+  like android-tool-set
+
+  save home, variable-or(<HOME>, <>)
+  save sdk, variable-or(<ANDROID_HOME>, variable-or(<ANDROID_SDK_ROOT>, base-join(home, <Library/Android/sdk>)))
+  save platform, base-join(sdk, <platforms/android-{android-platform()}/android.jar>)
+  fork test, not(base-exists(platform))
+    hold
+      refuse(<no Android platform {android-platform()} at {platform}. Run task/android/install-android-cli.sh>, <environment>)
+
+  # the newest build tools that carry aapt2: the last of them sorted, which is the greatest by code point
+  save tools-root, base-join(sdk, <build-tools>)
+  save newest, <>
+  save found, false
+  fork test, base-exists(tools-root)
+    hold
+      walk base-list(tools-root)
+        take entry
+        save name, entry/name
+        fork test, base-exists(base-join(base-join(tools-root, name), <aapt2>))
+          hold
+            fork test, or(not(found), unit-above(name, newest))
+              hold
+                save newest, name
+                save found, true
+  fork test, not(found)
+    hold
+      refuse(<no Android build tools with aapt2 under {tools-root}. The SDK install may still be running>, <environment>)
+
+  save which-args, make list
+  which-args/push(<kotlinc>)
+  save which-said, run-wait(<which>, which-args)
+  fork test, is-unequal(which-said/code, 0)
+    hold
+      halt <which kotlinc exited with code {which-said/code}>
+  save kotlinc, text-trim(bytes-to-text(which-said/output))
+  save kotlin-home, base-directory(base-resolve-real(kotlinc))
+  save stdlib, <>
+  save candidates, make list
+  candidates/push(base-join(kotlin-home, <../lib/kotlin-stdlib.jar>))
+  candidates/push(base-join(kotlin-home, <../libexec/lib/kotlin-stdlib.jar>))
+  walk candidates
+    take candidate, like text
+    fork test, base-exists(candidate)
+      hold
+        save stdlib, candidate
+        halt
+  fork test, is-equal(stdlib, <>)
+    hold
+      refuse(<kotlin-stdlib.jar was not found beside kotlinc>, <environment>)
+
+  back
+    make android-tool-set
+      bind sdk, sdk
+      bind platform, platform
+      bind build-tools, base-join(tools-root, newest)
+      bind stdlib, stdlib
+      bind adb, base-join(sdk, <platform-tools/adb>)

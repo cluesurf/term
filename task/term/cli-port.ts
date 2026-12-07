@@ -1,6 +1,6 @@
 // The CLI port gate: does each module converted to Term answer exactly what the TypeScript it replaces answers?
 //
-// `cli-in-term` rewrites `deck/call/code/*.ts` as Term. A rewrite is only safe if it can be held against the
+// `cli-in-term` rewrites `deck/cli/code/*.ts` as Term. A rewrite is only safe if it can be held against the
 // original, so every converted module gets a case here comparing the two IMPLEMENTATIONS on real input, not their
 // shapes. `pnpm term:cli-drift` does the same for the command surface; this does it for the code behind it.
 //
@@ -22,7 +22,7 @@ import { PARENT_ROOT, TERM_ROOT, parentRoot } from './root'
 
 // run from the Term root, the way every other term task is
 const TERM = TERM_ROOT
-const CALL = join(TERM, 'deck/call')
+const CALL = join(TERM, 'deck/cli')
 
 // where a package lives: inside the Term tree, except zone, which moved to the repository's deck/zone on 2026-10-02
 // and is still the best real tree for the walk and the manifest reader to be held against
@@ -129,7 +129,7 @@ async function main(): Promise<void> {
 
   // real packages, not a fixture: the walk's whole job is the shelving rules, and only a real tree has drafts,
   // `draft.tree` directories, linked dependencies and build output in it
-  for (const pkg of ['call', 'base', ...(PARENT_ROOT ? ['zone'] : []), 'site', 'mill']) {
+  for (const pkg of ['cli', 'base', ...(PARENT_ROOT ? ['zone'] : []), 'application', 'grammar']) {
     const dir = join(packageDir(pkg), 'code')
     const want = await filesTs.collectTreeFiles([], dir)
     const got = (await files.walkTrees(dir)).slice().sort()
@@ -172,7 +172,7 @@ async function main(): Promise<void> {
   const wash = (await import(join(CALL, 'host/code/work/wash.ts'))) as {
     wash: (target: string) => Promise<void>
   }
-  // the original's reference copy, byte equal to the retired deck/call/code/wash.ts (term-cli-in-term-0226)
+  // the original's reference copy, byte equal to the retired deck/cli/code/wash.ts (term-cli-in-term-0226)
   const washTs = (await import(join(TERM, 'tmp/retired/call/wash-small.ts'))) as {
     callWash: (input: { root: string; target?: string }) => Promise<void>
   }
@@ -233,7 +233,7 @@ async function main(): Promise<void> {
 
   // real manifests, including this package's own, which declares `role ./role` as a CHILD of `deck` -- the case a
   // top-level-only reader silently missed
-  for (const pkg of ['call', 'base', 'site', ...(PARENT_ROOT ? ['zone'] : [])]) {
+  for (const pkg of ['cli', 'base', 'application', ...(PARENT_ROOT ? ['zone'] : [])]) {
     const file = join(packageDir(pkg), 'deck.tree')
 
     let text: string
@@ -270,7 +270,7 @@ async function main(): Promise<void> {
     programOf: (routes: unknown[]) => { commands: unknown[] }
   }
   const compile = (
-    await import(join(TERM, 'deck/make/code/compile/compile.ts'))
+    await import(join(TERM, 'deck/compiler/code/compile/compile.ts'))
   ).compile as (
     source: { file: string; text: string },
     options?: unknown,

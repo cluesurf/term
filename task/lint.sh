@@ -49,8 +49,8 @@ else
   cyan "== prettier: formatting TypeScript =="
   pretty_flag=--write
 fi
-for d in deck/make/code deck/call/code deck/flow/code deck/deck/code \
-  deck/base/code deck/face/code deck/site/code test; do
+for d in deck/compiler/code deck/cli/code deck/language-server/code deck/package/code \
+  deck/base/code deck/interface/code deck/application/code test; do
   [ -d "$d" ] || continue
   c=$(count_ts "$d")
   [ "$c" = 0 ] && continue
@@ -118,7 +118,7 @@ eslint_chunk() {
   fi
 }
 
-for root in deck/make/code deck/call/code deck/flow/code deck/deck/code test; do
+for root in deck/compiler/code deck/cli/code deck/language-server/code deck/package/code test; do
   [ -d "$root" ] || continue
   for sub in "$root"/*/; do
     [ -d "$sub" ] && eslint_chunk "${sub%/}"

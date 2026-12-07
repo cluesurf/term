@@ -1,7 +1,7 @@
 // WHICH COMPILER SOURCES CAN AFFECT WHICH CACHE KIND, derived from the real import graph.
 //
 // The build cache is versioned by a fingerprint of the compiler, so a compiler change never serves a stale hit.
-// That fingerprint used to be ONE hash over all 220 `.ts` files in `deck/make/code` and `deck/call/code`, which is
+// That fingerprint used to be ONE hash over all 220 `.ts` files in `deck/compiler/code` and `deck/cli/code`, which is
 // correct and far too coarse: a one-line change to the Swift emitter opened a new namespace for every kind, every
 // env and every project, and stranded the lot.
 //
@@ -9,7 +9,7 @@
 //
 //   total 143 MB: 396 B live, 143 MB stale
 //
-// Every cache in the tree, dead. The comment in cache-store.ts already priced what that costs: `@term/bind` is
+// Every cache in the tree, dead. The comment in cache-store.ts already priced what that costs: `@term/platform` is
 // 3,091 files at 165 ms each to compile and 2.1 ms each to serve from cache, so a build that cannot read its own
 // cache pays 78x per file.
 //
@@ -40,8 +40,8 @@ import { TERM_ROOT } from './root'
 const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
 // a Term data module (decision 028 point 4: a generated file is generated Term, never TypeScript). Its port is
-// deck/make/host/port/code/compile/cache-scope.ts, which the walk below reaches like any port's
-const GENERATED = join(TERM, 'deck/make/code/compile/cache-scope.tree')
+// deck/compiler/host/port/code/compile/cache-scope.ts, which the walk below reaches like any port's
+const GENERATED = join(TERM, 'deck/compiler/code/compile/cache-scope.tree')
 
 // The entry module of each cache kind: the Term port whose result the entry holds.
 //
@@ -58,25 +58,25 @@ const GENERATED = join(TERM, 'deck/make/code/compile/cache-scope.tree')
 // contains. Nothing else can.
 const KIND_ENTRIES: Record<string, string[]> = {
   mill: [
-    'deck/make/code/compile/unit-mill.tree',
-    'deck/make/code/compile/minting.tree',
-    'deck/make/code/compile/templates.tree',
-    'deck/make/code/compile/loading.tree',
-    'deck/make/code/compile/loading-parses.tree',
+    'deck/compiler/code/compile/unit-mill.tree',
+    'deck/compiler/code/compile/minting.tree',
+    'deck/compiler/code/compile/templates.tree',
+    'deck/compiler/code/compile/loading.tree',
+    'deck/compiler/code/compile/loading-parses.tree',
   ],
-  output: ['deck/make/code/compile/program-entry.tree'],
-  unit: ['deck/call/code/work/build/separate-compiling.tree'],
+  output: ['deck/compiler/code/compile/program-entry.tree'],
+  unit: ['deck/cli/code/work/build/separate-compiling.tree'],
 }
 
 // The entry ENCODING, which is not reachable from either entry point and can still change what a stored entry
 // means: the shard layout, the version directory, the JSON shape. Belongs to every kind.
 const ALWAYS = [
-  'deck/call/code/work/cache/compile-store.tree',
-  'deck/call/code/work/cache/entry-layout.tree',
-  'deck/make/code/compile/cache-store.tree',
+  'deck/cli/code/work/cache/compile-store.tree',
+  'deck/cli/code/work/cache/entry-layout.tree',
+  'deck/compiler/code/compile/cache-store.tree',
 ]
 
-const COMPILER_PACKAGES = ['make', 'call', 'deck', 'mill', 'base'] as const
+const COMPILER_PACKAGES = ['compiler', 'cli', 'package', 'grammar', 'base'] as const
 
 function resolveImport(spec: string, from: string): string | undefined {
   let base: string | undefined
@@ -165,7 +165,7 @@ function portOf(spec: string, from: string): string[] {
 
   if (!pkg && spec.startsWith('.')) {
     const at = relative(TERM, resolve(dirname(from), spec))
-    const match = /^deck\/(make|call|deck|mill|base)\/(.+)$/.exec(at)
+    const match = /^deck\/(compiler|cli|package|grammar|base)\/(.+)$/.exec(at)
     pkg = match?.[1]
     rest = match?.[2]
   }
@@ -188,7 +188,7 @@ function portOf(spec: string, from: string): string[] {
 // the emitted port TypeScript module for a `.tree` source, when port-build emits one
 function emittedPortOf(treeFile: string): string | undefined {
   const at = relative(TERM, treeFile)
-  const match = /^deck\/(make|call|deck|mill|base)\/(.+)\.tree$/.exec(at)
+  const match = /^deck\/(compiler|cli|package|grammar|base)\/(.+)\.tree$/.exec(at)
 
   if (!match) {
     return undefined

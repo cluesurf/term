@@ -12,28 +12,28 @@
 
 import { readFileSync, existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve as resolvePath, dirname } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
+import { parse } from '@term/compiler/code/parser/tree'
 import {
   applyPackageResolver,
   codeRootOnDisk,
   makeCodeRoots,
   stdlibResolverFrom,
-} from '@term/make/host/port/code/package-paths-disk'
-import { mill } from '@term/make/host/port/code/compile/minting'
+} from '@term/compiler/host/port/code/package-paths-disk'
+import { mill } from '@term/compiler/host/port/code/compile/minting'
 import {
   bindModules,
   stampModule,
-} from '@term/make/host/port/code/check/module-binding'
-import { bindFormsByImport } from '@term/make/host/port/code/check/scope'
-import { extendForms } from '@term/make/host/port/code/check/extend'
+} from '@term/compiler/host/port/code/check/module-binding'
+import { bindFormsByImport } from '@term/compiler/host/port/code/check/scope'
+import { extendForms } from '@term/compiler/host/port/code/check/extend'
 import {
   disambiguate,
   freshOverloadBound,
   keepOverloadBound,
-} from '@term/make/host/port/code/check/disambiguate'
-import { resolveProgram } from '@term/make/host/port/code/check/resolving'
-import { inferProgram } from '@term/make/host/port/code/check/inferring-main'
-import { switchesFromEnv } from '@term/make/host/port/code/check/checker-switches'
+} from '@term/compiler/host/port/code/check/disambiguate'
+import { resolveProgram } from '@term/compiler/host/port/code/check/resolving'
+import { inferProgram } from '@term/compiler/host/port/code/check/inferring-main'
+import { switchesFromEnv } from '@term/compiler/host/port/code/check/checker-switches'
 import {
   collectModules,
   scanParsed,
@@ -42,14 +42,14 @@ import {
   type Maybe,
   type Source,
   type WalkedModule,
-} from '@term/make/host/port/code/compile/loading'
+} from '@term/compiler/host/port/code/compile/loading'
 import {
   freshParseMemo,
   parseRemembered,
-} from '@term/make/host/port/code/compile/loading-parses'
-import { nativeCandidates } from '@term/make/host/port/code/compile/runtime-prelude'
-import { expandTemplates } from '@term/make/host/port/code/compile/templates'
-import type { Statement } from '@term/make/code/compile/node'
+} from '@term/compiler/host/port/code/compile/loading-parses'
+import { nativeCandidates } from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { expandTemplates } from '@term/compiler/host/port/code/compile/templates'
+import type { Statement } from '@term/compiler/code/compile/node'
 import { TERM_ROOT } from './root'
 
 const ROOT = TERM_ROOT
@@ -64,7 +64,7 @@ const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
 )
 const stdlibPackages = stdlibFound.form === 'some' ? stdlibFound.value : undefined
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 // and a relative path beside its importer
 const resolver = (
   path: string,

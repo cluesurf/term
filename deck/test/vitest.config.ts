@@ -22,7 +22,7 @@ export default defineConfig({
       name: 'term-paths',
       enforce: 'pre',
       resolveId(id) {
-        const m = /^@term\/(make|call|scan|test|flow)\/(.+)$/.exec(id)
+        const m = /^@term\/(compiler|cli|audit|test|language-server)\/(.+)$/.exec(id)
         if (!m) return null
         const [, name, rest] = m
         for (const base of [path.join(DECK, name!, rest!), path.join(DECK, name!, 'host/port', rest!)]) {

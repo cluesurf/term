@@ -3,7 +3,7 @@
 // WHY THIS EXISTS. Term's comma returns to the head of the line, so `bind style, call container-style, read vp`
 // makes `read vp` a third child of `bind` rather than an argument of `container-style` — the call silently gets
 // ZERO arguments. That compiles, and the mistake surfaces far from where it was written. This check found three
-// of exactly that in deck/face/code/component/layout.tree, which is why it is here.
+// of exactly that in deck/interface/code/component/layout.tree, which is why it is here.
 //
 // It also settles the recurring question about the paren form. `call f(a, b)` and `call f, a, b` build DIFFERENT
 // trees — the first gives `call` one child with three of its own, the second gives `call` four children — but
@@ -19,9 +19,9 @@
 
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import type { Node, RootNode } from '@term/make/host/port/code/parser/tree'
-import { headWord as portHeadWord, wordOf as portWordOf } from '@term/make/host/port/code/compile/mill-running'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import type { Node, RootNode } from '@term/compiler/host/port/code/parser/tree'
+import { headWord as portHeadWord, wordOf as portWordOf } from '@term/compiler/host/port/code/compile/mill-running'
 
 type GroupNode = Extract<Node, { kind: 'group' }>
 
@@ -65,8 +65,8 @@ function treeFiles(dir: string, out: string[] = []): string[] {
 
     const path = join(dir, entry)
 
-    // `host` is normally BUILD OUTPUT and must be skipped, but `deck/host` is a real package. A package carries
-    // a deck.tree; build output does not. Skipping by name alone silently excluded the whole @term/host package
+    // `host` is normally BUILD OUTPUT and must be skipped, but `deck/data` is a real package. A package carries
+    // a deck.tree; build output does not. Skipping by name alone silently excluded the whole @term/data package
     // from this walk, which is how ten of its files were missed by the comma migration.
     if (entry === 'host' && !existsSync(join(path, 'deck.tree'))) {
       continue

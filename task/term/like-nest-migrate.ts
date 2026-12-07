@@ -17,7 +17,7 @@
 
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { parse, renderHead } from '@term/make/code/parser/tree'
+import { parse, renderHead } from '@term/compiler/code/parser/tree'
 import { TERM_ROOT, parentPaths } from './root'
 
 // the pnpm script runs this from the Term root

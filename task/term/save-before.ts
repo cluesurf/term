@@ -1,13 +1,13 @@
 // Save the original of a module before a port replaces it, and never overwrite a reference copy
 // (term-self-host-001-0012, traps.md T035: the old tmp/save-before.sh wrote with `>` and destroyed resolve-before.ts).
 //
-//   tsx task/term/save-before.ts <deck/make/code/path.ts> <name> [--at <rev>] [--deck <d>] [--working]
+//   tsx task/term/save-before.ts <deck/compiler/code/path.ts> <name> [--at <rev>] [--deck <d>] [--working]
 //
 // Reads the file as git holds it at HEAD (or `rev`), and writes it to <term>/tmp/retired/<d>/<name> (`d` defaults to
 // make). `--working` takes the working copy instead of git's. The write uses the `wx` flag, so an existing file, a race
 // and a symbolic link at the target all refuse. Exit 0 saved, 2 refused or bad usage, 1 unreadable source.
 //
-// The path is relative to the Term package, the way the old script's was (`deck/make/code/compile/host.ts`).
+// The path is relative to the Term package, the way the old script's was (`deck/compiler/code/compile/host.ts`).
 
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -45,7 +45,7 @@ if (source === undefined || name === undefined || positional.length !== 2) {
   usage('needs a path and a name')
 }
 const rev = options.get('--at') ?? 'HEAD'
-const deck = options.get('--deck') ?? 'make'
+const deck = options.get('--deck') ?? 'compiler'
 
 if (working && options.has('--at')) {
   usage('--working and --at are exclusive')
@@ -93,6 +93,6 @@ try {
 console.log(`saved: ${target} ${bytes.length}`)
 
 function usage(why: string): never {
-  console.error(`${why}\nusage: save-before.ts <deck/make/code/path.ts> <name> [--at <rev>] [--deck <d>] [--working]`)
+  console.error(`${why}\nusage: save-before.ts <deck/compiler/code/path.ts> <name> [--at <rev>] [--deck <d>] [--working]`)
   process.exit(2)
 }

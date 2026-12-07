@@ -191,7 +191,7 @@ The repository's folders, and what each one holds:
 ```
 .
 ├── deck/                 every package
-│   ├── make/             @term/make   the compiler
+│   ├── make/             @term/compiler   the compiler
 │   │   └── code/
 │   │       ├── parser/   .tree text to a generic tree, and diagnostic codes
 │   │       ├── compile/  mill to typed AST, then one emitter per backend
@@ -201,17 +201,17 @@ The repository's folders, and what each one holds:
 │   │       ├── ir/       the optimizer's passes
 │   │       ├── lint/     lint rules
 │   │       └── format/   the formatter
-│   ├── mill/             @term/mill   every grammar
+│   ├── mill/             @term/grammar   every grammar
 │   │   ├── code/tree/    the tree dialects, a mine.tree and mint.tree each (code, view, host, zone, ...)
 │   │   ├── code/text/    text format readers (json, hex, ...) and embedded grammars (note)
 │   │   ├── code/blob/    binary format readers (gzip, pdf, font/otf, ...)
 │   │   └── code/feed.tree  the byte and text cursors every format reader reads
-│   ├── call/             @term/call   the CLI, built to host/line.js
+│   ├── call/             @term/cli   the CLI, built to host/line.js
 │   │   └── code/         line/base.tree is the console, work/ holds each verb:
 │   │                     work/build the build, work/testing the test runner,
 │   │                     work/hold the proof gate
-│   ├── flow/             @term/flow   the language server
-│   ├── deck/             @term/deck   the package manager
+│   ├── flow/             @term/language-server   the language server
+│   ├── deck/             @term/package   the package manager
 │   ├── base/             @term/base   the standard library, in .tree
 │   │   ├── code/         one file per type (list.tree, text.tree, ...)
 │   │   │   ├── mask/     traits
@@ -219,13 +219,13 @@ The repository's folders, and what each one holds:
 │   │   │   └── native/   per-platform impls (node, browser, rust, swift, kotlin, shared)
 │   │   ├── test/         stdlib tests
 │   │   └── hold.json     the proof baseline `term hold` reads
-│   ├── site/             @term/site   app framework: DOM, http, graphics
-│   ├── face/             @term/face   headless UI components
-│   ├── bind/             @term/bind   typed platform bindings, the largest deck
-│   ├── host/             @term/host   the data dialect, read at run time
-│   ├── cask/             @term/cask   native app shell: window, WebView, bridge
-│   ├── mark/             @term/mark   the benchmark runner behind term mark
-│   ├── scan/             @term/scan   dependency and advisory scanning
+│   ├── site/             @term/application   app framework: DOM, http, graphics
+│   ├── face/             @term/interface   headless UI components
+│   ├── bind/             @term/platform   typed platform bindings, the largest deck
+│   ├── host/             @term/data   the data dialect, read at run time
+│   ├── cask/             @term/native   native app shell: window, WebView, bridge
+│   ├── mark/             @term/benchmark   the benchmark runner behind term mark
+│   ├── scan/             @term/audit   dependency and advisory scanning
 │   ├── save/             @cluesurf/save  version control for structured data
 │   └── test/             @term/test   fuzzing, benchmarks, model checking
 ├── mark/                 the benchmark programs term mark times
@@ -241,10 +241,10 @@ Where to start digging:
 
 | you want | open |
 | --- | --- |
-| what a keyword means | [term.surf/guides](https://term.surf/guides), then the dialect in `deck/mill/code/tree/` |
-| why a file fails to compile | `deck/make/code/check/` |
-| what a backend emits | `deck/make/code/compile/<target>-emit.tree` |
-| what a CLI command does | `deck/call/code/line/`, then the file it dispatches to |
+| what a keyword means | [term.surf/guides](https://term.surf/guides), then the dialect in `deck/grammar/code/tree/` |
+| why a file fails to compile | `deck/compiler/code/check/` |
+| what a backend emits | `deck/compiler/code/compile/<target>-emit.tree` |
+| what a CLI command does | `deck/cli/code/line/`, then the file it dispatches to |
 | a stdlib type or task | `deck/base/code/<name>.tree` |
 | the tests for any of it | `test/<area>/` |
 
@@ -278,8 +278,8 @@ Generics, traits, async, and effects lower to the natural construct on
 each target: native traits on Rust, protocols on Swift, interfaces on
 Kotlin, and monomorphization on WGSL.
 
-The CLI ([call](./deck/call)) drives the whole pipeline and ships a dev
-server with hot module reload. The language server ([flow](./deck/flow))
+The CLI ([call](./deck/cli)) drives the whole pipeline and ships a dev
+server with hot module reload. The language server ([flow](./deck/language-server))
 reuses the same analysis for diagnostics, hover, and go-to-definition.
 
 ## Developing Term
@@ -372,7 +372,7 @@ goes further.
 - [The standard library](#the-standard-library), area by area
 - [Native code and docks](#native-code-and-docks)
 - [Dialects, mills and roles](#dialects-mills-and-roles), data files and documents
-- [Applications](#applications): `@term/site`, `@term/face`, `@term/cask`, `@term/bind`
+- [Applications](#applications): `@term/application`, `@term/interface`, `@term/native`, `@term/platform`
 - [Parsers](#parsers): text, bytes and grammars
 - [Packages and the registry](#packages-and-the-registry)
 - [The command line](#the-command-line): every verb, grouped
@@ -2932,7 +2932,7 @@ A public module of the standard library loads
 `.../native/{platform}/<name>`, and the build fills `{platform}` with
 the environment it is building for. A bind's text is spliced as written,
 so its parameters' names must not collide with anything in the text.
-`@term/bind` holds 3,092 binding files, typed handles for each host's
+`@term/platform` holds 3,092 binding files, typed handles for each host's
 APIs, across these platforms:
 
 - `node`
@@ -2989,7 +2989,7 @@ A role may carry `mark lean`, which reads its files in the lean spelling with la
 A mill is a dialect's grammar, written in Term itself: `mine.tree`
 matches the parsed tree and names its parts, and `mint.tree` says what
 each match becomes. The code dialect has been read by its own grammar
-since 2026-09-01. The compiler's grammar folder, `deck/mill/code/tree/`,
+since 2026-09-01. The compiler's grammar folder, `deck/grammar/code/tree/`,
 holds 11 dialects:
 
 - `base`
@@ -3005,7 +3005,7 @@ holds 11 dialects:
 - `zone`
 
 The `note` grammar under
-`deck/mill/code/text/` reads infix arithmetic inside `role note`, and
+`deck/grammar/code/text/` reads infix arithmetic inside `role note`, and
 lowers it to the same calls as the code dialect.
 [Mills](https://term.surf/guides/language/dsls/mills),
 [Tree assembly](https://term.surf/guides/language/syntax/assembly).
@@ -3035,7 +3035,7 @@ host service
 
 A data file is `host` keys, `list` lists and `mesh` maps inside a list,
 with `tree` anchors copied in by `fuse`. `term make` compiles it to a
-typed module, and `@term/host` reads it at run time, in a long and a
+typed module, and `@term/data` reads it at run time, in a long and a
 compact form:
 
 ```sh
@@ -3078,20 +3078,20 @@ route task that picks what to render for each URL, served by `host` on a
 port:
 
 ```tree
-load @term/site/dom/dom
+load @term/application/dom/dom
   find view
 
-load @term/site/dom/page
+load @term/application/dom/page
   find set-title
 
-load @term/site/view/native/{platform}/host
+load @term/application/view/native/{platform}/host
   find host
 
-load @term/site/http/http
+load @term/application/http/http
   find request
   find response
 
-load @term/site/view/route-answer
+load @term/application/view/route-answer
   find answer-nothing
 
 load @term/base/maybe
@@ -3119,26 +3119,26 @@ task boot
   host(route, port)
 ```
 
-`@term/site` is the application framework. A `view` is a component that
+`@term/application` is the application framework. A `view` is a component that
 renders on the server and is taken over by the client, and `term boot`
 serves it with hot module reload. Reactive state is fine-grained: a
 signal's readers update the DOM directly, with no virtual DOM.
 
 | part | module | does |
 | --- | --- | --- |
-| components | `@term/site/dom/dom` | `view` with `take` props, `site` for the caller's children, `seed` for attributes and events |
-| state | `@term/site/view/reactive` | `make-signal`, `read-signal`, `write-signal`, `make-effect`, `make-memo`, `batch` |
-| routes | `@term/site/http/http` | a top-level `hook /path` per page, `task post` and the other methods under it, `route-server` for an API |
-| forms | `@term/site/http/body` | `read-body`, `fill` into a form, `redirect` |
+| components | `@term/application/dom/dom` | `view` with `take` props, `site` for the caller's children, `seed` for attributes and events |
+| state | `@term/application/view/reactive` | `make-signal`, `read-signal`, `write-signal`, `make-effect`, `make-memo`, `batch` |
+| routes | `@term/application/http/http` | a top-level `hook /path` per page, `task post` and the other methods under it, `route-server` for an API |
+| forms | `@term/application/http/body` | `read-body`, `fill` into a form, `redirect` |
 | styles | a stylesheet file | `face` classes, `tone` themes, `case sm` and `case hover` variants, compiled to CSS |
-| databases | `@term/site/base/postgres` | `connect`, `query`, `run`, `field` |
-| graphics | `@term/site/graphics` | a drawing surface |
+| databases | `@term/application/base/postgres` | `connect`, `query`, `run`, `field` |
+| graphics | `@term/application/graphics` | a drawing surface |
 
 ```tree
-load @term/site/dom/dom
+load @term/application/dom/dom
   find view
 
-load @term/site/view/reactive
+load @term/application/view/reactive
   find make-signal
   find read-signal
   find write-signal
@@ -3210,11 +3210,11 @@ face title, have font-size, 28px
 [Styles](https://term.surf/guides/applications/web/styles),
 [Databases](https://term.surf/guides/applications/databases).
 
-### `@term/face`
+### `@term/interface`
 
-`@term/face` is a library of headless user interface components written
+`@term/interface` is a library of headless user interface components written
 in Term. Headless means each holds its behavior and leaves its look to
-the stylesheet. There are 74 of them under `deck/face/code/component/`,
+the stylesheet. There are 74 of them under `deck/interface/code/component/`,
 among them:
 
 - `button`
@@ -3286,14 +3286,14 @@ term boot code/greet.tree --out host/greet       # a runnable command
 
 [Command-line applications](https://term.surf/guides/applications/command-line).
 
-### Native applications: `@term/cask`
+### Native applications: `@term/native`
 
-A native application is a desktop or phone app. `@term/cask` opens a
+A native application is a desktop or phone app. `@term/native` opens a
 native window around the platform's WebView and shows a Term page in
 it:
 
 ```tree
-load @term/cask/cask
+load @term/native/cask
   find open-window
   find load-bundle
   find load-url
@@ -3301,7 +3301,7 @@ load @term/cask/cask
   find activate
   find run
 
-load @term/site/dom/dom
+load @term/application/dom/dom
   find view
 
 task dispatch
@@ -3347,7 +3347,7 @@ with the platform's own toolchain, for any of these platforms:
 
 Measured on macOS on 2026-10-05: a 237 KB binary, cold start in 298 ms.
 Device features (the camera, notifications, the file picker, audio
-recording) reach the page through `@term/bind`, behind a permission the
+recording) reach the page through `@term/platform`, behind a permission the
 app declares. [Native applications](https://term.surf/guides/applications/native),
 [Device features](https://term.surf/guides/applications/device).
 
@@ -3393,7 +3393,7 @@ nom looks for:
 The reader below reads a number one digit at a time on a text cursor:
 
 ```tree
-load @term/mill/feed
+load @term/grammar/feed
   find text-cursor
   find make-text-cursor
   find peek-text-cursor
@@ -3401,7 +3401,7 @@ load @term/mill/feed
   find read-text-cursor
   find get-text-cursor-position
 
-load @term/mill/text/json/code
+load @term/grammar/text/json/code
   find read-json
   find write-json
 
@@ -3437,10 +3437,10 @@ task boot
   log write-json(value)
 ```
 
-`@term/mill` reads formats at run time. `feed.tree` holds a text cursor
+`@term/grammar` reads formats at run time. `feed.tree` holds a text cursor
 and a byte cursor with a writer (`read-byte`, `read-bytes`, `seek`,
 `write-int` in either byte order), and the readers are written on them.
-Grammars for text formats live under `deck/mill/code/text/`, among them:
+Grammars for text formats live under `deck/grammar/code/text/`, among them:
 
 - JSON
 - CSV
@@ -3453,7 +3453,7 @@ Grammars for text formats live under `deck/mill/code/text/`, among them:
 - email addresses
 - dates
 
-Grammars for binary formats live under `deck/mill/code/blob/`:
+Grammars for binary formats live under `deck/grammar/code/blob/`:
 
 - fonts
 - archives
@@ -3758,7 +3758,7 @@ An install centers on one bundled script, `host/line.js`, holding:
 - the dev server
 
 It sits beside smaller scripts for its workers, the `.tree` source of
-the standard library, `@term/mill` and `@term/host`, the test reporter's
+the standard library, `@term/grammar` and `@term/data`, the test reporter's
 files, and three packages that cannot be bundled (`esbuild`, `hono`,
 `@hono/node-server`).
 Node, the web and Cloudflare need nothing more. The native backends need
@@ -3792,7 +3792,7 @@ same release. The version a command runs, first match wins:
 
 ## The editor and the language server
 
-`@term/flow` is the language server, and the VS Code extension
+`@term/language-server` is the language server, and the VS Code extension
 (`cluesurf.term-code`) carries it with the highlighting. The server
 calls the same `compile` that `term make` calls, with the same resolver,
 roles and lean flag, so a red line in the editor is a failed build.
@@ -3809,14 +3809,14 @@ roles and lean flag, so a red line in the editor is a failed build.
 The parser recovers from errors, so a half-written line does not stop
 the rest of the file from being read. The server speaks the Language
 Server Protocol over stdio, so another editor can start it with
-`node make/server.js` from `deck/flow/`. The extension is built from
+`node make/server.js` from `deck/language-server/`. The extension is built from
 this repository:
 
 ```sh
-pnpm --dir deck/flow install --ignore-workspace
-pnpm --dir deck/flow build
-pnpm --dir deck/flow make     # writes make/term-code.vsix
-pnpm --dir deck/flow bind     # installs it into VS Code
+pnpm --dir deck/language-server install --ignore-workspace
+pnpm --dir deck/language-server build
+pnpm --dir deck/language-server make     # writes make/term-code.vsix
+pnpm --dir deck/language-server bind     # installs it into VS Code
 ```
 
 [Editor support](https://term.surf/guides/basics/editor).
@@ -3829,7 +3829,7 @@ files now, alongside the standard library, the application framework,
 the grammars and the bindings. Each ported module is a `.tree` file the
 build compiles into its deck's `host/port/` (`pnpm run make:port`), and
 the CLI entry `host/line.js` is bundled from the Term console,
-`deck/call/code/line/base.tree`.
+`deck/cli/code/line/base.tree`.
 
 The compiler compiles itself to the same text. That test is a fixpoint:
 a frozen older compiler builds the source, the result builds the same
@@ -3843,7 +3843,7 @@ to `.tree`, with the files they reach. `pnpm term:left` lists every
 hand-written `.ts` file that remains, including the ones only the
 TypeScript suites under `test/` import.
 
-The kernel is Term (`deck/make/code/check/judging.tree`), and it ships
+The kernel is Term (`deck/compiler/code/check/judging.tree`), and it ships
 inside the compiler's bundle, so a Term program cannot load it. The plan
 ends in a native `term` binary built by Term's own Rust backend, in Term
 3.0. Today `term` runs on Node, and `term --version` takes about 0.13

@@ -7,21 +7,21 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { compileText, textRequest } from '@term/make/host/port/code/compile/program-entry'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { leanOf as roleLeanOf, makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
-import { declaresDraft } from '@term/call/host/port/code/draft-mark'
+import { compileText, textRequest } from '@term/compiler/host/port/code/compile/program-entry'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { leanOf as roleLeanOf, makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectHands } from '@term/cli/host/port/code/work/build/project-compiling'
+import { declaresDraft } from '@term/cli/host/port/code/draft-mark'
 import { TERM_ROOT } from './root'
 
 const TERM = TERM_ROOT
 const ROOTS: [string, string][] = [
-  ['make', 'code'],
-  ['deck', 'code'],
-  ['flow', 'code'],
-  ['scan', 'code'],
+  ['compiler', 'code'],
+  ['package', 'code'],
+  ['language-server', 'code'],
+  ['audit', 'code'],
   ['test', 'code'],
-  ['call', 'code'],
+  ['cli', 'code'],
   ['base', 'code'],
 ]
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build'])

@@ -28,14 +28,14 @@
 
 import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import type { Span } from '@term/make/host/port/code/parser/diagnostic'
-import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
-import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
-import type { Source } from '@term/call/host/port/code/work/build/project-resolving'
-import { nativeEnvs } from '@term/make/host/port/code/compile/native-env'
-import type { NativeEnv } from '@term/make/host/port/code/compile/native-env'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import type { Span } from '@term/compiler/host/port/code/parser/diagnostic'
+import { spanOfNode as portSpanOfNode } from '@term/compiler/host/port/code/compile/mill-running'
+import { makeProjectResolver, resolveInProject } from '@term/cli/host/port/code/work/build/project-resolving'
+import type { Source } from '@term/cli/host/port/code/work/build/project-resolving'
+import { nativeEnvs } from '@term/compiler/host/port/code/compile/native-env'
+import type { NativeEnv } from '@term/compiler/host/port/code/compile/native-env'
 import { TERM_ROOT, parentPaths, parentRoot } from './root'
 
 type GroupNode = Extract<Node, { kind: 'group' }>

@@ -1,7 +1,7 @@
 // Type the parameters the strict census names (`pnpm term:param-type-migrate`), decisions-2026-10.md, D10.
 //
 // Under TERM_INFER_STRICT the checker refuses `"<name>" of "<task>" is never given a type` for a parameter no call and
-// no use gives a type (deck/make/code/check/infer.ts, check/strict.ts). This writes the type the person names, on the
+// no use gives a type (deck/compiler/code/check/infer.ts, check/strict.ts). This writes the type the person names, on the
 // parameter's own `take` line: `take class` becomes `take class, like text`. A parameter is found by what the checker
 // reported, never by its spelling: the diagnostic's span is the task or view it belongs to, and the `take` is the child
 // of that definition, read from the compiler's own parse (parser/tree.ts), so a `take class` of a task the checker did
@@ -23,24 +23,24 @@
 
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { compileText, freshCompileState } from '@term/make/host/port/code/compile/program-entry'
-import type { CompileResult } from '@term/make/host/port/code/compile/program-entry'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf as portRoleOf } from '@term/call/host/port/code/work/build/role-reading'
-import type { RoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
+import { compileText, freshCompileState } from '@term/compiler/host/port/code/compile/program-entry'
+import type { CompileResult } from '@term/compiler/host/port/code/compile/program-entry'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf as portRoleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import type { RoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
 import {
   carriesTests,
   noSnapshots,
   readable,
-} from '@term/call/host/port/code/work/preprocess/test-rewriting'
-import type { Diagnostic, Span } from '@term/make/host/port/code/parser/diagnostic'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import { spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
+} from '@term/cli/host/port/code/work/preprocess/test-rewriting'
+import type { Diagnostic, Span } from '@term/compiler/host/port/code/parser/diagnostic'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import { spanOfNode as portSpanOfNode } from '@term/compiler/host/port/code/compile/mill-running'
 import { TERM_ROOT, parentPaths } from './root'
 
 type GroupNode = Extract<Node, { kind: 'group' }>

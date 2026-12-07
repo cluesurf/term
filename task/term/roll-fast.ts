@@ -3,7 +3,7 @@
 //
 // `term make` writes host/roll.json from a roll of every entry, read off the entry's whole program. Compiled in full,
 // that program goes through the kernel, the provers and every pass after them, none of which the roll reads, and on
-// a cold @term/bind that was most of the build. `rollFast` (compile/compile.ts) builds the roll once the program is
+// a cold @term/platform that was most of the build. `rollFast` (compile/compile.ts) builds the roll once the program is
 // typed and its async tasks are resolved, and only for an entry the build already knows builds. That is safe exactly
 // while no pass it skips changes anything the roll reads, which nothing but this comparison can show: for every file
 // that builds, the two rolls must be the same JSON. Exit 1 on any difference, naming the file and the first line
@@ -16,17 +16,17 @@
 
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { compileText } from '@term/make/host/port/code/compile/program-entry'
-import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
-import { plainRoll } from '@term/make/host/port/code/compile/rolling-plain'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { isWholeFile } from '@term/call/host/port/code/work/build/unit-naming'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { buildRequest } from '@term/call/host/port/code/work/build/project-compiling'
-import { compileCacheClean, compileCacheState, newCompileCache } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
+import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
+import { plainRoll } from '@term/compiler/host/port/code/compile/rolling-plain'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { isWholeFile } from '@term/cli/host/port/code/work/build/unit-naming'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { buildRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { compileCacheClean, compileCacheState, newCompileCache } from '@term/cli/host/port/code/work/cache/node-compile-cache'
 import { COMPILE_PACKAGES } from './gate/compile-packages'
 import { TERM_ROOT } from './root'
 

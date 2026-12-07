@@ -1,0 +1,635 @@
+# `term walk`, the REPL. Ported from call/code/walk.ts, term-cli-in-term-0024.
+#
+# A live session: accumulate definitions, and evaluate an expression by wrapping it in a task, compiling the whole
+# accumulated program with the real compiler, transpiling the emitted TypeScript to JavaScript, running the wrapper in
+# a subprocess, and printing its formatted result. `make-repl` and `feed-block` hold no terminal I/O, so they are
+# testable; `call-walk` is the session on a terminal or a pipe. How a block is read (call/code/repl-read.tree) was
+# already Term.
+#
+# The compiler is loaded from its Term entry (compile/program-entry.tree, term-self-host-001-2008). The transform is
+# the bundle task's (work/bundle/bundling.tree), where esbuild's was docked (decision 130 section 1, item 1049). The
+# project resolver is the build lane's port (term-cli-in-term-0214). The disk, paths, standard input line reading,
+# subprocess evaluation, process exit and typed printer are @term/base's and Term's, with no node docks or host binds
+# (item term-self-host-001-1391).
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name join-lines
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split, name split-text
+  find trim, name trim-text
+  find starts-with
+  find substring
+  find to-upper-case
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find concat, name bytes-concat
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @term/base/path
+  find join, name path-join
+  find file-name
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-whole
+  find write-path
+
+load @term/base/file/temporary
+  find make, name make-temporary
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/process/input
+  find read-bytes
+
+load @term/base/process/run
+  find run, name run-process
+  find run-result
+
+load @term/base/process/current
+  find read, name read-process
+  find exit, name end-process
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse-result
+
+load @term/compiler/compile/node
+  find twin
+
+load @term/compiler/compile/loading
+  find source, name module-source
+  find load-how
+  find walked-module
+
+load @term/compiler/compile/loading-parses
+  find fresh-parse-memo
+  find parse-remembered
+
+load @term/compiler/compile/program-entry
+  find compile-request
+  find compile-result
+  find caller-hands
+  find compile-text
+  find emit-typescript
+  find no-deck
+  find no-role
+  find no-lean
+  find no-mark
+
+load ../bundle/bundling
+  find transform-options
+  find transform-code
+  find notes-said
+
+load @term/cli/repl-read
+  find read-block
+  find repl-input
+  find trim-start
+  find is-blank
+  find is-definition
+
+load ../build/project-resolving
+  find project-resolver
+  find make-project-resolver
+  find resolve-in-project
+  find load-how, name lane-load-how
+
+load ../build/project-compiling
+  find project-hands
+
+load @term/cli/work/output/printer
+  find fail-raised-run
+  find field
+  find print-data
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find no-item-fields
+  find no-tallies
+  find report-typed
+  find run-closing
+  find close-typed-run
+
+load @term/cli/work/item/event
+  find item-field
+
+# ---- the session ----
+
+# the definitions accepted so far, the resolver loads go through (none for the standard library alone), and the file
+# the session's text is taken to live in, so a relative `load` resolves from the project folder
+form repl-session
+  mark shared
+  link definitions, like list, like text
+  link resolver, like maybe, like project-resolver
+  link file, like text
+
+# what a block answered: empty, a definition (its name), a value (its line), or an error (its text and any compiler
+# diagnostics, each drawn as its own Problem item)
+form feed-result
+  case fed-empty
+  case fed-definition
+    link text, like text
+  case fed-value
+    link text, like text
+  case fed-error
+    link text, like text
+    link diagnostics, like list, like diagnostic
+
+# what evaluating a compiled expression answered
+form eval-outcome
+  link ok, like boolean
+  link text, like text
+
+# a line reader over standard input bytes, keeping bytes past the last newline and distinguishing a blank line from EOF
+form line-reader
+  mark shared
+  link rest, like bytes
+  link ended, like boolean
+
+form walk-ask
+  link root, like text
+
+# `name: message` per diagnostic, one a line
+task diagnostic-lines
+  take diagnostics, like list, like diagnostic
+  like text
+  mark private
+
+  save lines, make list
+  walk diagnostics
+    take one
+    lines/push(<{one/name}: {one/message}>)
+  back join-lines(lines, <\n>)
+
+# the first character upper-cased (`text.charAt(0).toUpperCase() + text.slice(1)`)
+task capital-first
+  take text, like text
+  like text
+  mark private
+
+  fork test, is-equal(text, <>)
+    hold
+      back <>
+  back <{to-upper-case(substring(text, 0, 1))}{substring(text, 1)}>
+
+task make-repl
+  take resolver
+    like maybe, like project-resolver
+    fall make none
+  take file
+    like text
+    fall <repl.tree>
+  like repl-session
+
+  back make(repl-session, bind(definitions, make list), bind(resolver, resolver), bind(file, file))
+
+# the accepted definitions and one more, as one program separated by blank lines
+task program-with
+  take session, like repl-session
+  take last, like text
+  like text
+  mark private
+
+  save parts, make list
+  walk session/definitions
+    take one
+    parts/push(one)
+  parts/push(last)
+  back join-lines(parts, <\n\n>)
+
+# caller hands with no project resolver (standard library alone)
+task standalone-hands
+  like caller-hands
+  mark private
+
+  save resolve-none
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like load-how
+      like maybe, like module-source
+      back make none
+  save memo, fresh-parse-memo(2048)
+  save parse
+    task
+      take unit, like token-source
+      like parse-result
+      back parse-remembered(memo, make(module-source, bind(file, unit/file), bind(text, unit/text)))
+  save adjust
+    task
+      take twins, like list, like twin
+      like list, like twin
+      back twins
+  save clean
+    task
+      take path, like text
+      like boolean
+      back true
+  save on-load
+    task
+      take path, like text
+      take graph, like dynamic
+      like boolean
+      back true
+  save walked, like hash, like text, like walked-module
+    make hash
+  back make(caller-hands, bind(has-resolve, false), bind(resolve, resolve-none), bind(parse, parse), bind(walked, walked), bind(keeps-walked, false), bind(adjusted, false), bind(adjust, adjust), bind(clean, clean), bind(on-load, on-load))
+
+# compile one REPL program through compile/program-entry.tree `compile-text`
+task compile-repl
+  take file, like text
+  take text, like text
+  take resolver, like maybe, like project-resolver
+  like compile-result
+  mark private
+
+  save hands, standalone-hands()
+  sift resolver
+    case some
+      link one
+      save hands, project-hands(one)
+    case none
+      save skipped, 0
+  save request
+    make compile-request
+      bind file, file
+      bind source, make(some, text)
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, no-lean
+      bind mark-of, no-mark
+      bind hands, make(some, hands)
+  back compile-text(request)
+
+# whether the session's resolver answers a `load` path (true when no resolver is set)
+task answers-load
+  take resolver, like maybe, like project-resolver
+  take name, like text
+  take file, like text
+  like boolean
+  mark private
+
+  sift resolver
+    case some
+      link one
+      save no-how, like maybe, like lane-load-how
+        make none
+      sift resolve-in-project(one, name, file, no-how)
+        case some
+          link found
+          back true
+        case none
+          back false
+    case none
+      back true
+
+task refused
+  take diagnostics, like list, like diagnostic
+  like feed-result
+  mark private
+
+  back make(fed-error, bind(text, diagnostic-lines(diagnostics)), bind(diagnostics, diagnostics))
+
+task feed-block
+  take session, like repl-session
+  take block, like text
+  like feed-result
+  mark async
+
+  save read, read-block(block)
+  sift read
+    case empty
+      back make fed-empty
+    case definition
+      link trimmed
+      link named
+      # a definition: accept it only if the program still compiles with it added
+      save result, compile-repl(session/file, program-with(session, trimmed), session/resolver)
+      fork test, not(result/ok)
+        hold
+          back refused(result/diagnostics)
+      # a `load` of a path nothing answers is refused, not `added`: it was accepted, and the first call to a name it
+      # was to bring failed as an unknown name
+      fork test, and(starts-with(trim-start(trimmed), <load >), not(answers-load(session/resolver, named, session/file)))
+        hold
+          back make(fed-error, bind(text, <nothing answers load {named}>), bind(diagnostics, make list))
+      session/definitions/push(trimmed)
+      back make(fed-definition, bind(text, named))
+    case expression
+      link wrapped
+      # an expression: wrapped as `task seed-repl-eval / send back / <expr>`, and the wrapper run
+      save result, compile-repl(session/file, program-with(session, wrapped), session/resolver)
+      fork test, not(result/ok)
+        hold
+          back refused(result/diagnostics)
+      save outcome, run-program(emit-typescript(result))
+      fork test, outcome/ok
+        hold
+          back make(fed-value, bind(text, outcome/text))
+      back make(fed-error, bind(text, outcome/text), bind(diagnostics, make list))
+
+# the node executable to run the REPL module: this process's own executable when running on node, else `node` on PATH
+task node-command
+  like text
+  mark private
+
+  save exe, read-process()/executable
+  fork test, or(is-equal(file-name(exe), <node>), is-equal(file-name(exe), <node.exe>))
+    hold
+      back exe
+  back <node>
+
+# the tiny ESM runner that imports `./repl.mjs`, calls `seedReplEval`, formats the value as `display` did, and writes
+# either `result.txt` or `error.txt` beside it
+task runner-script
+  like text
+  mark private
+
+  save lines, make list
+  lines/push(<import \{ writeFileSync \} from "node:fs";>)
+  lines/push(<try \{>)
+  lines/push(<  const mod = await import("./repl.mjs");>)
+  lines/push(<  const value = mod.seedReplEval ? await mod.seedReplEval() : undefined;>)
+  lines/push(<  const shown = typeof value === "string" || (value && typeof value === "object") ? JSON.stringify(value) : String(value);>)
+  lines/push(<  writeFileSync("./result.txt", shown, "utf8");>)
+  lines/push(<\} catch (error) \{>)
+  lines/push(<  const text = error instanceof Error ? error.message : String(error);>)
+  lines/push(<  writeFileSync("./error.txt", text, "utf8");>)
+  lines/push(<  process.exit(1);>)
+  lines/push(<\}>)
+  back join-lines(lines, <\n>)
+
+task eval-in-folder
+  take dir, like text
+  take js-code, like text
+  like eval-outcome
+  mark async
+  mark private
+
+  save mod-file, path-join(dir, <repl.mjs>)
+  save run-file, path-join(dir, <run.mjs>)
+  save out-file, path-join(dir, <result.txt>)
+  save err-file, path-join(dir, <error.txt>)
+  fork test, not(write-path(mod-file, js-code))
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, <{mod-file} could not be written>))
+  fork test, not(write-path(run-file, runner-script()))
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, <{run-file} could not be written>))
+  save args, make list
+  args/push(run-file)
+  save done, make(run-result, bind(code, -1), bind(output, <>), bind(error, <node could not start>), bind(signal, 0))
+  fork
+    mark unsafe
+    save done, run-process(node-command(), args, dir)
+  halt take
+    take problem
+    save ignored, 0
+  fork test, and(is-equal(done/code, 0), path-exists(out-file))
+    hold
+      back make(eval-outcome, bind(ok, true), bind(text, read-whole(out-file)))
+  fork test, path-exists(err-file)
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, read-whole(err-file)))
+  save message, trim-text(done/error)
+  fork test, is-equal(message, <>)
+    hold
+      save message, <exit code {done/code}>
+  back make(eval-outcome, bind(ok, false), bind(text, message))
+
+# transpile the emitted TypeScript to an ES module, run its eval wrapper, and clean up its temporary folder
+task run-program
+  take typescript, like text
+  like eval-outcome
+  mark async
+  mark private
+
+  save asked, transform-options(typescript, <ts>)
+  save asked/format, <esm>
+  save transformed, transform-code(asked)
+  fork test, not(transformed/ok)
+    hold
+      back make(eval-outcome, bind(ok, false), bind(text, notes-said(transformed/notes)))
+  save dir, make-temporary(<directory>, <seed-repl->)
+  save outcome, eval-in-folder(dir, transformed/code)
+  fork
+    mark unsafe
+    remove-all(dir)
+  halt take
+    take problem
+    save ignored, 0
+  back outcome
+
+# ---- the session on a terminal or a pipe ----
+
+# index of the first line feed (0x0a) in `raw`, or -1 when there is none
+task newline-index
+  take raw, like bytes
+  like number
+  mark private
+
+  save octets, to-byte-list(raw)
+  save at, 0
+  walk octets
+    take byte
+    fork test, is-equal(byte, 10)
+      hold
+        back at
+    save at, add(at, 1)
+  back -1
+
+# strip a trailing carriage return (0x0d) from a line's bytes
+task drop-cr
+  take raw, like bytes
+  like bytes
+  mark private
+
+  save size, bytes-length(raw)
+  fork test, is-above(size, 0)
+    hold
+      save byte-list, to-byte-list(raw)
+      save last, subtract(size, 1)
+      fork test, is-equal(list-get(byte-list, last), 13)
+        hold
+          back bytes-slice(raw, 0, last)
+  back raw
+
+# the next line from standard input (without its newline, `some <>` for a blank line), or `none` at end of input
+task next-line
+  take reader, like line-reader
+  like maybe, like text
+  mark async
+  mark private
+
+  walk test
+    hook test, true
+    hook hold
+      save at, newline-index(reader/rest)
+      fork test, not(is-below(at, 0))
+        hold
+          save line-bytes, drop-cr(bytes-slice(reader/rest, 0, at))
+          save total, bytes-length(reader/rest)
+          save reader/rest, bytes-slice(reader/rest, add(at, 1), total)
+          save line, bytes-to-text(line-bytes)
+          back make(some, line)
+      fork test, reader/ended
+        hold
+          save total, bytes-length(reader/rest)
+          fork test, is-above(total, 0)
+            hold
+              save tail-bytes, drop-cr(reader/rest)
+              save reader/rest, bytes-from-text(<>)
+              save tail, bytes-to-text(tail-bytes)
+              back make(some, tail)
+          back make none
+      save chunk, read-bytes()
+      fork test, is-equal(bytes-length(chunk), 0)
+        hold
+          save reader/ended, true
+        miss
+          save reader/rest, bytes-concat(reader/rest, chunk)
+  back make none
+
+# one diagnostic as a Problem item: its first line the subject, its name a fact, the rest the message, its hint next
+task report-diagnostic
+  take diagnostic, like diagnostic
+  like void
+  mark private
+
+  save lines, split-text(diagnostic/message, <\n>)
+  save first, <>
+  fork test, is-above(lines/length, 0)
+    hold
+      save first, list-get(lines, 0)
+  save rest, like list, like text
+    make list
+  save at, 1
+  walk test
+    hook test, is-below(at, lines/length)
+    hook hold
+      rest/push(list-get(lines, at))
+      save at, add(at, 1)
+  save glyph, <failed>
+  sift diagnostic/severity
+    case warning
+      save glyph, <warning>
+    case error
+      save glyph, <failed>
+    case info
+      save glyph, <failed>
+  save facts, make list
+  facts/push(diagnostic/name)
+  save fields, like list, like item-field
+    make list
+  fork test, is-unequal(diagnostic/hint, <>)
+    hold
+      fields/push(field(<next>, diagnostic/hint))
+  report-typed(make-typed-item(make(item-input, bind(glyph, glyph), bind(kind, <problem>), bind(verb, <check>), bind(subject, capital-first(first)), bind(facts, facts), bind(message, rest), bind(fields, fields))))
+
+# the block typed so far, fed, and what it answered printed
+task flush-walk
+  take repl, like repl-session
+  take buffer, like list, like text
+  like void
+  mark async
+  mark private
+
+  save block, join-lines(buffer, <\n>)
+  fork test, is-blank(block)
+    hold
+      back void
+  save answer, feed-block(repl, block)
+  sift answer
+    case fed-empty
+      back void
+    case fed-value
+      link text
+      print-data(<{text}\n>)
+    case fed-definition
+      link text
+      print-data(<added {text}\n>)
+    case fed-error
+      link text
+      link diagnostics
+      fork test, is-above(diagnostics/length, 0)
+        hold
+          # the message is the subject and the name a fact (section 12); the session's text is not a file, so no `at`
+          walk diagnostics
+            take diagnostic
+            report-diagnostic(diagnostic)
+        miss
+          report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(verb, <run>), bind(subject, capital-first(text)), bind(fields, no-item-fields()))))
+
+# THE SESSION IS AN INTERACTION, so its dialog is data on stdout: the prompt, each value, `added <name>` for a
+# definition, and `bye`, exactly as typed and answered. Around it the run is items on stderr: the opening with how to
+# use it, a Problem item per input that did not compile or threw, and the closing item
+task call-walk
+  take input, like walk-ask
+  like void
+  mark async
+
+  open-typed-run(make(run-opening, bind(verb, <walk>), bind(root, input/root), bind(subject, <Term REPL>), bind(has-subject, true), bind(counts, no-tallies())))
+  save said, make list
+  said/push(<A definition is task, form or load. Finish a multi-line block with a blank line.>)
+  report-typed(make-typed-item(make(item-input, bind(glyph, <info>), bind(verb, <walk>), bind(subject, <Type a definition to add it, an expression to evaluate it, or exit>), bind(message, said), bind(fields, no-item-fields()))))
+  # the project the session was started in, as `term make` resolves it: its own files by a relative path and its
+  # linked decks as well as the standard library
+  save resolver, make-project-resolver(input/root, <node>, input/root)
+  save repl, make-repl(make(some, resolver), path-join(input/root, <repl.tree>))
+  save reader, make(line-reader, bind(rest, bytes-from-text(<>)), bind(ended, false))
+  save buffer, like list, like text
+    make list
+  save running, true
+  fork
+    mark unsafe
+    walk test
+      hook test, running
+      hook hold
+        print-data(<term\> >)
+        save next-input, like maybe, like text
+          next-line(reader)
+        sift next-input
+          case none
+            save running, false
+          case some
+            link line
+            fork test, is-equal(trim-text(line), <exit>)
+              hold
+                save running, false
+              miss
+                fork test, is-blank(line)
+                  hold
+                    flush-walk(repl, buffer)
+                    save buffer, make list
+                  miss
+                    buffer/push(line)
+                    # a single-line expression evaluates at once; an indented block waits for a blank line
+                    fork test, and(is-equal(buffer/length, 1), not(is-definition(trim-start(line))))
+                      hold
+                        flush-walk(repl, buffer)
+                        save buffer, make list
+    # a block left in the buffer when input ends without a trailing blank line is flushed, never dropped
+    flush-walk(repl, buffer)
+    print-data(<bye\n>)
+    end-process(close-typed-run(make(run-closing, bind(verdict, <Session ended>), bind(counts, no-tallies()))))
+  halt take
+    take error
+    end-process(fail-raised-run(error, input/root))

@@ -28,12 +28,12 @@ import { join, dirname, relative } from 'node:path'
 import {
   grammarFileOnDisk,
   loadRoleGrammar,
-} from '@term/make/host/port/code/compile/mill-files-disk'
+} from '@term/compiler/host/port/code/compile/mill-files-disk'
 import {
   codeRootOnDisk,
   makeCodeRoots,
-} from '@term/make/host/port/code/package-paths-disk'
-import type { MineRule } from '@term/make/host/port/code/compile/mill-running'
+} from '@term/compiler/host/port/code/package-paths-disk'
+import type { MineRule } from '@term/compiler/host/port/code/compile/mill-running'
 import { TERM_ROOT } from './root'
 
 type GrammarRule = {
@@ -77,7 +77,7 @@ function readGrammarFile(file: string): GrammarFile | undefined {
 }
 
 const TERM = TERM_ROOT
-const MILL = join(TERM, 'deck/mill/code/tree')
+const MILL = join(TERM, 'deck/grammar/code/tree')
 const ROLE = process.argv.find(a => a.startsWith('--role='))?.slice(7) ?? 'code'
 const commit = process.argv.includes('--commit')
 const ROOT = join(MILL, ROLE)
@@ -396,7 +396,7 @@ function main(): void {
         const rel = relative(ROOT, home).replace(/\/?mint\.tree$/, '')
         const path = rel === '' ? '' : `/${rel}`
 
-        return `load @term/mill/tree/${ROLE}${path}/mint\n${names
+        return `load @term/grammar/tree/${ROLE}${path}/mint\n${names
           .sort()
           .map(n => `  find ${n}\n`)
           .join('')}`

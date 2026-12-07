@@ -28,32 +28,32 @@ import {
 import { tmpdir, cpus } from 'node:os'
 import { join, relative, resolve as resolvePath, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse } from '@term/make/host/port/code/parser/tree'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
 import {
   applyPackageResolver,
   codeRootOnDisk,
   makeCodeRoots,
   stdlibBaseFrom,
   stdlibResolverFrom,
-} from '@term/make/host/port/code/package-paths-disk'
-import { mill } from '@term/make/host/port/code/compile/minting'
+} from '@term/compiler/host/port/code/package-paths-disk'
+import { mill } from '@term/compiler/host/port/code/compile/minting'
 import {
   bindModules,
   stampModule,
-} from '@term/make/host/port/code/check/module-binding'
-import { bindFormsByImport } from '@term/make/host/port/code/check/scope'
-import { extendForms } from '@term/make/host/port/code/check/extend'
+} from '@term/compiler/host/port/code/check/module-binding'
+import { bindFormsByImport } from '@term/compiler/host/port/code/check/scope'
+import { extendForms } from '@term/compiler/host/port/code/check/extend'
 import {
   disambiguate,
   freshOverloadBound,
   keepOverloadBound,
-} from '@term/make/host/port/code/check/disambiguate'
-import { pendingValues } from '@term/make/host/port/code/check/pending'
-import { resolveProgram } from '@term/make/host/port/code/check/resolving'
-import { inferProgram } from '@term/make/host/port/code/check/inferring-main'
-import { switchesFromEnv } from '@term/make/host/port/code/check/checker-switches'
-import { resolveAsync } from '@term/make/host/port/code/check/async-resolve'
-import { simplifyProgram } from '@term/make/host/port/code/ir/simplifying-program'
+} from '@term/compiler/host/port/code/check/disambiguate'
+import { pendingValues } from '@term/compiler/host/port/code/check/pending'
+import { resolveProgram } from '@term/compiler/host/port/code/check/resolving'
+import { inferProgram } from '@term/compiler/host/port/code/check/inferring-main'
+import { switchesFromEnv } from '@term/compiler/host/port/code/check/checker-switches'
+import { resolveAsync } from '@term/compiler/host/port/code/check/async-resolve'
+import { simplifyProgram } from '@term/compiler/host/port/code/ir/simplifying-program'
 import {
   collectModules,
   scanParsed,
@@ -62,28 +62,28 @@ import {
   type Maybe,
   type Source,
   type WalkedModule,
-} from '@term/make/host/port/code/compile/loading'
+} from '@term/compiler/host/port/code/compile/loading'
 import {
   freshParseMemo,
   parseRemembered,
   platformRefusals,
-} from '@term/make/host/port/code/compile/loading-parses'
+} from '@term/compiler/host/port/code/compile/loading-parses'
 import {
   nativeCandidates,
   nativePrelude as nativePreludePort,
-} from '@term/make/host/port/code/compile/runtime-prelude'
-import { expandTemplates } from '@term/make/host/port/code/compile/templates'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
+} from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { expandTemplates } from '@term/compiler/host/port/code/compile/templates'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
 import {
   emitSwift as emitSwiftPort,
   swiftListText,
   swiftMapText,
-} from '@term/make/host/port/code/compile/swift-program'
+} from '@term/compiler/host/port/code/compile/swift-program'
 import {
   emitKotlin as emitKotlinPort,
   hoistKotlinImports,
-} from '@term/make/host/port/code/compile/kotlin-program'
-import type { Program, Statement } from '@term/make/host/port/code/compile/node'
+} from '@term/compiler/host/port/code/compile/kotlin-program'
+import type { Program, Statement } from '@term/compiler/host/port/code/compile/node'
 import { DECIDED } from './native-decided'
 import { TERM_ROOT } from './root'
 
@@ -110,7 +110,7 @@ const OTHER_NATIVE: Record<Env, string[]> = {
   kotlin: ['node', 'browser', 'cloudflare', 'javascript', 'webview', 'rust', 'swift'],
 }
 
-// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/make/host/port/code/package-paths-disk)
+// the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 // and a relative path beside its importer
 const codeRoots = makeCodeRoots()
 const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>

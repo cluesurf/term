@@ -1,0 +1,807 @@
+# The one analysis of a file the editor drives. Parses the text exactly once (tolerantly), and holds every view over
+# that one parse: the concrete tree (for layout and trivia), the milled program (for lint and checking), the merged
+# diagnostics, and the four lazy answers, `format`, `lint`, `fix` and `check`. See plans/19-format-and-lint.
+#
+# Ported from analyze.ts (item term-self-host-001-0045), which stays as the face and keeps the `Analysis` shape its
+# callers read. The decisions:
+#   - the original's four closures per kind of file are `analysis-held`, a form with a case per kind holding exactly
+#     what that kind's closures captured, run by `apply-format`, `apply-lint`, `apply-fix` and `apply-check` (spec.md
+#     section 4.9, the `kernel-closure` pattern). The four closures of one kind capture one environment, so one case
+#     stands for all four
+#   - what is Term is loaded (the tolerant parse, the data reader, the layout, the lint driver, the fixes). The mill is
+#     compile/minting.tree's `mill` and the format format/milled-meaning.tree's `format-checked`, the ports
+#     compile/mill.ts and format/format.ts stood over (decision 153 rule 2, item term-self-host-001-1623): the role the
+#     faces turned into a `maybe` is turned here (`analyzer-role`, absent for none), the code layout takes the file's
+#     lean flag as given and the mill layout leaves it to the file, and only the answer's `ok`, `program` and
+#     `diagnostics` are read, as the faces' were. The check is compile/program-entry.tree's `check-milled-program`
+#     over the program milled here, the port of compile/compile.ts's `compileProgram` (ruling on Decide 2081 (b), item
+#     term-self-host-001-2082), so no @term/compiler face is docked. The template expansion is compile/templates.tree's, handed the
+#     empty tables compile/template.ts handed it (item 0951). L040's findings
+#     are made here of lint/data-check.tree's reports (item 0087), where they were a dock of lint/rules/data-grammar.ts.
+#     The lint driver, lint/rule-check-dispatch.tree, was a dock of lint/lint.ts until item 0078,
+#     and the view gate, compile/view-catalog-handed.tree, a dock of compile/view.ts until item 0079 (loaded here once
+#     check/scope bound a shared case's owner by its written name, item 0310, traps.md T-0079). The view's lowering
+#     is compile/view-document.tree's `lower-view`, a dock of compile/view.ts until item 0951
+#   - parser/narrow.ts's `groupsOf` is a sift on the node's kind (decision 031 section 5)
+#   - the suppressions are a hash of line to a hash of code to `true`, lint-lines' `lint-setting` table, and the
+#     severities a hash of code to severity, which the face makes of the caller's record
+#   - `/lint\s+off\s+([A-Za-z0-9]+)/` is written out by character over the comment's code points: `\s` is JavaScript's
+#     whitespace (compile/main-entry `whitespace-code`), and neither it nor the code's characters is ever astral
+#   - the role is handed on as the face was given it, absent included (`null` reaches here as absent), and so is the
+#     view catalog. A lint config's `lean`, when the caller wrote the key, wins over the file's, as the original's spread
+#     let it
+#   - the milled or lowered program is held as its statements, and a lint config's `lean` as a boolean, so no
+#     `dynamic` reaches a typed place on Rust (items term-self-host-001-1868 and 1947, decision 133 point 2)
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load ./parser/tree
+  find node
+  find root-node
+  find comment
+  find parse-tolerant
+
+load ./parser/token
+  find token-source
+
+load ./parser/diagnostic
+  find diagnostic
+
+load ./compile/host-data
+  find is-data-tree
+  find read-data
+  find expand-data
+  find format-data
+
+load ./format/layout
+  find layout-options
+  find format-tree
+
+load ./format/milled-meaning
+  find format-checked
+
+load ./compile/minting
+  find mill, name analyzer-mint
+
+load ./lint/lint-lines
+  find lint-finding
+  find lint-setting
+  find apply-fixes
+
+load ./lint/rule-check-dispatch
+  find lint-program
+
+load ./lint/rule-check
+  find rule-report
+
+load ./lint/data-check
+  find data-reports
+
+load ./compile/main-entry
+  find whitespace-code
+
+load ./compile/view-catalog-handed
+  find handed-check
+  find handed-result
+  find check-handed-view
+
+load ./compile/view-document
+  find view-file
+  find lower-view
+
+load ./compile/node
+  find statement
+
+load ./compile/templates
+  find expand-templates
+  find tree-template
+  find template-problem
+
+load ./compile/program-entry
+  find check-milled-program
+  find program-checked
+
+# ---- what the docks and ports are handed and answer ----
+
+# the role as the caller handed it, a `maybe` for the mill and the layout: none when absent, as compile/mill.ts and
+# format/format.ts read `undefined` and `null`. Natively a role is a text when one was handed, and anything else is none
+bind analyzer-role
+  take value, like dynamic
+  like maybe, like text
+  case node
+    text <($value == null ? \{ form: 'none' \} : \{ form: 'some', value: $value \})>
+  case browser
+    text <($value == null ? \{ form: 'none' \} : \{ form: 'some', value: $value \})>
+  case rust
+    text <(match (*$value).downcast_ref::\<String\>() \{ Some(analyzer_role_text) =\> Maybe::Some \{ value: analyzer_role_text.clone() \}, None =\> Maybe::None \})>
+  case swift
+    text <(($value as? String).map \{ analyzerRoleText in Maybe.`some`(value: analyzerRoleText) \} ?? Maybe.none)>
+  case kotlin
+    text <(($value as? String)?.let \{ analyzerRoleText -\> MaybeSome(value = analyzerRoleText) \} ?: MaybeNone)>
+
+# the gate's options as the caller gave them: the catalog, absent (`undefined`) when the caller gave none. Read back
+# as compile/view-catalog-handed's `handed-check`, whose absent field is `none`
+form view-given
+  link catalog, like dynamic
+
+task handed-of
+  take given, like dynamic
+  like handed-check
+  mark private
+
+  back given
+
+# what the mill answers, as far as the analysis reads it. `program` is read only when `ok`, and `diagnostics` only when
+# not
+form mill-answer
+  link ok, like boolean
+  link program, like list, like statement
+  link diagnostics, like list, like diagnostic
+
+# a lint config as the caller gave it: the per-rule severities (absent for none), and `lean` when the caller wrote
+# that key
+form lint-asked
+  link severity
+    like maybe, like hash, like text, like text
+    need false
+  link lean, like maybe, like boolean
+
+# ---- the analysis ----
+
+form analysis-kind
+  mark text
+  case code
+  case data
+  case view
+  case mill
+
+# the closures, one case per kind of file, each holding what that kind's four closures captured
+form analysis-held
+  case view-held
+    link written, like text
+    link tree, like root-node
+    link parsed, like list, like diagnostic
+    link viewed, like handed-result
+  case mill-held
+    link source, like token-source
+    link parsed, like list, like diagnostic
+  case code-held
+    link source, like token-source
+    link parsed, like list, like diagnostic
+    link all, like list, like diagnostic
+    link program, like maybe, like list, like statement
+    link lean, like boolean
+    link role, like dynamic
+    link suppress, like hash, like number, like hash, like text, like boolean
+  case data-held
+    link source, like token-source
+    link tree, like root-node
+    link diagnostics, like list, like diagnostic
+
+form analysis
+  link tree, like root-node
+  link kind, like analysis-kind
+  link program, like maybe, like list, like statement
+  link diagnostics, like list, like diagnostic
+  link held, like analysis-held
+
+# ---- small pieces ----
+
+task joined
+  take first, like list, like diagnostic
+  take second, like list, like diagnostic
+  like list, like diagnostic
+  mark private
+
+  save out, make list
+  walk first
+    take one
+    out/push(one)
+  walk second
+    take one
+    out/push(one)
+  back out
+
+task no-diagnostics
+  like list, like diagnostic
+  mark private
+
+  back make list
+
+task no-findings
+  like list, like lint-finding
+  mark private
+
+  back make list
+
+task rune-at
+  take runes, like list, like number
+  take at, like number
+  like number
+  mark private
+
+  fork test, is-below(at, runes/length)
+    hold
+      back get(runes, at)
+  back -1
+
+task is-code-rune
+  take code, like number
+  like boolean
+  mark private
+
+  fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+    hold
+      back true
+  fork test, and(is-minimum(code, 65), is-maximum(code, 90))
+    hold
+      back true
+  back and(is-minimum(code, 97), is-maximum(code, 122))
+
+# does `word` (lowercase ASCII) start at `at`?
+task word-at
+  take runes, like list, like number
+  take at, like number
+  take word, like text
+  like boolean
+  mark private
+
+  save letters, to-runes(word)
+  save index, 0
+  walk letters
+    take letter
+    fork test, is-unequal(rune-at(runes, add(at, index)), letter)
+      hold
+        back false
+    save index, add(index, 1)
+  back true
+
+# how many whitespace characters run from `at`
+task space-run
+  take runes, like list, like number
+  take at, like number
+  like number
+  mark private
+
+  save end, at
+  walk test
+    hook test, whitespace-code(rune-at(runes, end))
+    hook hold
+      save end, add(end, 1)
+  back subtract(end, at)
+
+# the code `/lint\s+off\s+([A-Za-z0-9]+)/` captures in a comment's text, at the leftmost place it matches
+task suppressed-code
+  take text, like text
+  like maybe, like text
+  mark private
+
+  save runes, to-runes(text)
+  save start, 0
+  walk test
+    hook test, is-below(start, runes/length)
+    hook hold
+      fork test, word-at(runes, start, <lint>)
+        hold
+          save at, add(start, 4)
+          save gap, space-run(runes, at)
+          fork test, and(is-above(gap, 0), word-at(runes, add(at, gap), <off>))
+            hold
+              save at, add(add(at, gap), 3)
+              save gap, space-run(runes, at)
+              fork test, is-above(gap, 0)
+                hold
+                  save at, add(at, gap)
+                  save captured, make list
+                  walk test
+                    hook test, is-code-rune(rune-at(runes, at))
+                    hook hold
+                      captured/push(rune-at(runes, at))
+                      save at, add(at, 1)
+                  fork test, is-above(captured/length, 0)
+                    hold
+                      save rule-code, from-runes(captured)
+                      back make(some, rule-code)
+      save start, add(start, 1)
+  back make none
+
+task comments-of
+  take group, like node
+  like list, like comment
+  mark private
+
+  save none-yet, make list
+  sift group
+    case group
+      sift comments
+        case some
+          link written
+          back written
+        case none
+          back none-yet
+    miss
+      back none-yet
+
+task nodes-of
+  take group, like node
+  like list, like node
+  mark private
+
+  save none-yet, make list
+  sift group
+    case group
+      back nodes
+    miss
+      back none-yet
+
+task is-group
+  take one, like node
+  like boolean
+  mark private
+
+  sift one
+    case group
+      back true
+    miss
+      back false
+
+# a `# lint off Lxxx` comment turns that rule off on the line after it. Each group's comments, then the groups it holds
+task visit-suppressions
+  take group, like node
+  take lines, like hash, like number, like hash, like text, like boolean
+  mark private
+
+  walk comments-of(group)
+    take one
+    sift suppressed-code(one/text)
+      case some
+        link rule-code
+        save line, add(one/span/start/line, 1)
+        save codes, make hash
+        fork test, lines/has(line)
+          hold
+            save codes, lines/get(line)
+        codes/set(rule-code, true)
+        lines/set(line, codes)
+      case none
+        save nothing, 0
+  walk nodes-of(group)
+    take child
+    fork test, is-group(child)
+      hold
+        visit-suppressions(child, lines)
+
+# Gather inline lint suppressions from the tree's comment trivia, by the line they turn off. Walks the concrete tree, so
+# the formatter and the linter read one comment source
+task suppressions
+  take tree, like root-node
+  like hash, like number, like hash, like text, like boolean
+
+  save lines, make hash
+  sift tree
+    case root
+      walk nodes
+        take group
+        fork test, is-group(group)
+          hold
+            visit-suppressions(group, lines)
+  back lines
+
+# ---- the docks, typed ----
+
+# the expansion's tables as compile/template.ts's `expandTemplates(tree)` left them: no template or enumeration from
+# another module, and the problems it meets kept by nobody
+task no-templates
+  like hash, like text, like tree-template
+  mark private
+
+  back make hash
+
+task no-enumerations
+  like hash, like text, like list, like text
+  mark private
+
+  back make hash
+
+task no-problems
+  like list, like template-problem
+  mark private
+
+  back make list
+
+# a document lowered to its program, held as the analysis holds a program: its statements, as compile/view.ts's
+# `lowerView` answered them
+task lowered-view
+  take document, like view-file
+  like list, like statement
+  mark private
+
+  back lower-view(document)
+
+task view-checked
+  take source, like token-source
+  take catalog, like dynamic
+  like handed-result
+  mark private
+
+  save given
+    make view-given
+      bind catalog, catalog
+  back check-handed-view(source, handed-of(given))
+
+task milled
+  take tree, like root-node
+  take file, like text
+  take role, like dynamic
+  take lean, like boolean
+  like mill-answer
+  mark private
+
+  save expanded, expand-templates(tree, no-templates(), no-enumerations(), no-problems())
+  save minted, analyzer-mint(expanded, file, analyzer-role(role), lean)
+  back
+    make mill-answer
+      bind ok, minted/ok
+      bind program, minted/program
+      bind diagnostics, minted/diagnostics
+
+# the five phases over the program the analysis already milled (compile/program-entry `check-milled-program`, the port
+# of compile/compile.ts's `compileProgram` with every option absent): parse and mill are not repeated
+task compiled
+  take program, like list, like statement
+  take file, like text
+  like program-checked
+  mark private
+
+  back check-milled-program(program, file)
+
+task code-formatted
+  take source, like token-source
+  take lean, like boolean
+  take role, like dynamic
+  like text
+  mark private
+
+  save no-stack, make list
+  save options
+    make layout-options
+      bind wrap, make none
+      bind stack, no-stack
+      bind calls, make none
+      bind lean, make(some, lean)
+      bind role, analyzer-role(role)
+      bind dialect, make none
+  back format-checked(source/file, source/text, options)/text
+
+task mill-formatted
+  take source, like token-source
+  like text
+  mark private
+
+  save no-stack, make list
+  save options
+    make layout-options
+      bind wrap, make none
+      bind stack, no-stack
+      bind calls, make none
+      bind lean, make none
+      bind role, make(some, <mill>)
+      bind dialect, make none
+  back format-checked(source/file, source/text, options)/text
+
+task view-formatted
+  take tree, like root-node
+  like text
+  mark private
+
+  save no-stack, make list
+  save options
+    make layout-options
+      bind wrap, make none
+      bind stack, no-stack
+      bind calls, make none
+      bind lean, make none
+      bind role, make(some, <view>)
+      bind dialect, make none
+  back format-tree(tree, options)
+
+task linted
+  take program, like list, like statement
+  take source, like token-source
+  take config, like lint-setting
+  like list, like lint-finding
+  mark private
+
+  back lint-program(program, source/file, source/text, config)
+
+task data-linted
+  take tree, like root-node
+  take file, like text
+  like list, like lint-finding
+  mark private
+
+  save findings, make list
+  walk data-reports(tree, file)
+    take report
+    push(findings, data-finding(report))
+  back findings
+
+# L040 (data-grammar): one report of the data reader or the expander as a finding under the rule's name, code and
+# severity
+task data-finding
+  take report, like rule-report
+  like lint-finding
+  mark private
+
+  back
+    make lint-finding
+      bind rule, <data-grammar>
+      bind code, <L040>
+      bind severity, make error
+      bind message, report/message
+      bind span, report/span
+
+# ---- the analysis ----
+
+task analyze-data
+  take source, like token-source
+  take tree, like root-node
+  like analysis
+  mark private
+
+  save data-read, read-data(tree, source/file)
+  save diagnostics, data-read/diagnostics
+  fork test, data-read/ok
+    hold
+      save expanded, expand-data(data-read/file, source/file)
+      save diagnostics, no-diagnostics()
+      fork test, not(expanded/ok)
+        hold
+          save diagnostics, expanded/diagnostics
+  back
+    make analysis
+      bind tree, tree
+      bind kind, make data
+      bind program, make none
+      bind diagnostics, diagnostics
+      bind held
+        make data-held
+          bind source, source
+          bind tree, tree
+          bind diagnostics, diagnostics
+
+# One parse, then every view of it. `role` is the role a project's `role.tree` gives the file (absent for none),
+# `lean` the `mark lean` on that rule, and `catalog` the view catalog a `view` document is read against
+task analyze
+  take source, like token-source
+  take role, like dynamic
+  take lean, like boolean
+  take catalog, like dynamic
+  like analysis
+
+  save parsed, parse-tolerant(source)
+  save tree, parsed/tree
+  save diagnostics, parsed/diagnostics
+  # the `view` role: the sandboxed document dialect, through the one gate the compiler and `term view` call, so the
+  # editor cannot be more permissive than a save. A document IS tree syntax, so its layout is the tree formatter's
+  fork test, is-equal(role, <view>)
+    hold
+      save viewed, view-checked(source, catalog)
+      save program, make none
+      save refused, no-diagnostics()
+      save read-file, viewed/file
+      sift read-file
+        case some
+          link document
+          save lowered, lowered-view(document)
+          save program, make(some, lowered)
+        case none
+          save refused, viewed/diagnostics
+      back
+        make analysis
+          bind tree, tree
+          bind kind, make view
+          bind program, program
+          bind diagnostics, joined(diagnostics, refused)
+          bind held
+            make view-held
+              bind written, source/text
+              bind tree, tree
+              bind parsed, diagnostics
+              bind viewed, viewed
+  # a mill DEFINITION: a grammar, not a program. No code lint rule says anything true about a `mine` rule, and what a
+  # mill definition owes is checked by compile/mill-check, which needs a resolver this entry does not have
+  fork test, is-equal(role, <mill>)
+    hold
+      back
+        make analysis
+          bind tree, tree
+          bind kind, make mill
+          bind program, make none
+          bind diagnostics, diagnostics
+          bind held
+            make mill-held
+              bind source, source
+              bind parsed, diagnostics
+  # a data file (the host dialect) has no program: the data reader reads it, the data writer lays it out, and its
+  # findings are the grammar's rules
+  fork test, and(is-equal(diagnostics/length, 0), is-data-tree(tree))
+    hold
+      back analyze-data(source, tree)
+  save built, milled(tree, source/file, role, lean)
+  save program, make none
+  save all, diagnostics
+  fork test, built/ok
+    hold
+      save built-program, built/program
+      save program, make(some, built-program)
+    miss
+      save all, joined(diagnostics, built/diagnostics)
+  back
+    make analysis
+      bind tree, tree
+      bind kind, make code
+      bind program, program
+      bind diagnostics, all
+      bind held
+        make code-held
+          bind source, source
+          bind parsed, diagnostics
+          bind all, all
+          bind program, program
+          bind lean, lean
+          bind role, role
+          bind suppress, suppressions(tree)
+
+# ---- the four closures ----
+
+# the canonical layout. A file that does not parse is left as written
+task apply-format
+  take held, like analysis-held
+  like text
+
+  sift held
+    case view-held
+      fork test, is-above(parsed/length, 0)
+        hold
+          back written
+      back view-formatted(tree)
+    case mill-held
+      fork test, is-above(parsed/length, 0)
+        hold
+          back source/text
+      back mill-formatted(source)
+    case code-held
+      fork test, is-above(parsed/length, 0)
+        hold
+          back source/text
+      back code-formatted(source, lean, role)
+    case data-held
+      fork test, is-above(diagnostics/length, 0)
+        hold
+          back source/text
+      back format-data(tree, source/file)
+
+# the config the lint driver is handed: the file's lean flag, the caller's config over it, and the suppressions over
+# both
+task lint-config
+  take asked, like lint-asked
+  take lean, like boolean
+  take suppress, like hash, like number, like hash, like text, like boolean
+  like lint-setting
+  mark private
+
+  save chosen, lean
+  sift asked/lean
+    case some
+      link given
+      save chosen, given
+    case none
+      save nothing, 0
+  back
+    make lint-setting
+      bind severity, asked/severity
+      bind suppress, make(some, suppress)
+      bind lean, make(some, chosen)
+
+# the lint rules over the milled program. A file that does not mill still gets the rules that read its text and tree
+# (L053, the line rules), over an empty program, which no program rule finds anything in
+task code-findings
+  take source, like token-source
+  take program, like maybe, like list, like statement
+  take lean, like boolean
+  take suppress, like hash, like number, like hash, like text, like boolean
+  take asked, like lint-asked
+  like list, like lint-finding
+  mark private
+
+  save config, lint-config(asked, lean, suppress)
+  sift program
+    case some
+      link milled-program
+      back linted(milled-program, source, config)
+    case none
+      save empty, make list
+      back linted(empty, source, config)
+
+task apply-lint
+  take held, like analysis-held
+  take asked, like lint-asked
+  like list, like lint-finding
+
+  sift held
+    case code-held
+      back code-findings(source, program, lean, suppress, asked)
+    case data-held
+      back data-linted(tree, source/file)
+    miss
+      back no-findings()
+
+# lint, apply every fix, and lay the result out: the whole auto-fix in one call. A fixed text that no longer parses is
+# returned as fixed
+task apply-fix
+  take held, like analysis-held
+  take asked, like lint-asked
+  like text
+
+  sift held
+    case view-held
+      back written
+    case mill-held
+      back source/text
+    case code-held
+      save findings, code-findings(source, program, lean, suppress, asked)
+      save fixed, apply-fixes(source/text, findings)
+      save again
+        make token-source
+          bind file, source/file
+          bind text, fixed
+      save reparsed, parse-tolerant(again)
+      fork test, is-above(reparsed/diagnostics/length, 0)
+        hold
+          back fixed
+      back code-formatted(again, lean, role)
+    case data-held
+      fork test, is-above(diagnostics/length, 0)
+        hold
+          back source/text
+      back format-data(tree, source/file)
+
+# the full type check over the milled program: parse and mill are not repeated
+task apply-check
+  take held, like analysis-held
+  like list, like diagnostic
+
+  sift held
+    case view-held
+      fork test, viewed/ok
+        hold
+          back no-diagnostics()
+      back viewed/diagnostics
+    case mill-held
+      back parsed
+    case code-held
+      sift program
+        case some
+          link milled-program
+          save result, compiled(milled-program, source/file)
+          fork test, result/ok
+            hold
+              back result/warnings
+          back result/diagnostics
+        case none
+          back all
+    case data-held
+      back diagnostics

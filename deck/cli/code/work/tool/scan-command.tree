@@ -1,0 +1,466 @@
+# `term scan <file>`: type-check one file with its project's imports resolved, its role and `mark lean` read from the
+# project's role files and a test file rewritten, as `term make` reads it, and report diagnostics. This is the agent's
+# fast inner-loop verifier. `--back json` returns `{ ok, diagnostics }` with codes and spans, and the process exits
+# non-zero on any error.
+#
+# Each diagnostic carries its `fixes`, the edits that resolve it (make/code/fixing.tree), and `--fix` writes the SURE
+# ones into the file and scans again; a guess is offered, never written.
+#
+# Ported from deck/cli/code/scan.ts (term-cli-in-term-0059). The compile is the compiler's Term entry through the build
+# lane's project-compiling.tree, where compile/compile.ts was docked (item term-self-host-001-2029), and the export
+# search package-paths.tree's own through project-search.tree, where make/code/resolve.ts was docked (item
+# term-self-host-001-2016, part of 1238). `callScan(input)` takes the original's record.
+#
+# Typed, on @term/base (item term-self-host-001-1723): the file is read, tested and written through file/blocking, its
+# path made and shown through path, the exit code set by printer.tree's set-exit-code, and the run printed through
+# printer.tree's typed tasks (decision 167 point 5). The role is the build lane's typed role-of and the text compiled
+# its buildable, as time-command reads them. The compile's diagnostics are parser/diagnostic.tree's diagnostic and the
+# fixes fixing.tree's fix and refusal, so the JSON is written as text in the original's key order, each text quoted by
+# @term/base/json. Left: report-problems, still printer-input.tree's until item 1754 moves it into printer.tree. A diagnostic's hint is written into the JSON when it
+# is not empty: the original wrote it whenever the compiler set it, and every catalog hint is a text that is not empty
+
+load @term/base/list
+  find list
+
+load @term/base/path
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-whole
+  find exists, name path-exists
+  find write-path
+
+load @term/base/json
+  find from-text, name json-from-text
+  find stringify, name json-stringify
+
+# the build's reader and resolver and the role readers: the build and workers lanes' ports, where make.ts and
+# role-of.ts were docked (term-cli-in-term-0069)
+load @term/cli/work/build/role-reading
+  find make-role-reader
+  find role-of
+
+load @term/cli/work/build/project-resolving
+  find make-project-resolver
+
+load @term/cli/work/build/project-compiling
+  find compile-in-project
+
+load @term/cli/work/build/project-search
+  find modules-exporting
+
+load @term/cli/work/build/build-input
+  find buildable
+
+load @term/cli/work/output/printer
+  find count
+  find field
+  find print-data
+  find set-exit-code
+  find run-opening
+  find open-typed-run
+  find item-input
+  find make-typed-item
+  find report-typed
+  find run-closing
+  find close-typed-run
+  find no-tallies
+
+# a batch of diagnostics as problem items, still the node-only face's until item 1754 moves it into printer.tree
+load @term/cli/work/output/printer-input
+  find problem-entry
+  find report-problems
+
+load @term/cli/work/item/event
+  find tally
+  find item-field
+
+# the fixes, where make/code/fix.ts was docked until term-self-host-001-0960: every fix of a diagnostic with the export
+# search the face made of `findExport` (asked only for an unknown name), and the applying
+load @term/compiler/fixing
+  find fixes-of
+  find apply-fixes
+  find refusal
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+  find fix
+  find edit
+  find position
+
+# the import path of every module of the stdlib and the project's `link/` packages that defines `name` at top level, in
+# the order the search offers them (make/code/fix.ts `pathsOf`)
+task scan-import-paths
+  take root, like text
+  take name, like text
+  like list, like text
+  mark private
+
+  save paths, make list
+  walk modules-exporting(root, name)
+    take one
+    paths/push(one/import-path)
+  back paths
+
+# what `term scan` is asked: the root, the file, --fix and the program's --back, as scan.tree's `scan` makes it. Kept
+# here, beside call-scan, so the verb finds it (term-self-host-001-0775, as 1084 and 1092 moved the asks into their
+# callees)
+form scan-ask
+  link root, like text
+  link file, like text
+  link fix, like boolean
+  link back, like text
+
+# one file compiled the way `term make` reads it: its role, its lean flag, and a test file rewritten. `ok` and
+# `diagnostics` are what the compile answered, the diagnostics its errors when it failed and its warnings when not
+form scanned
+  link ok, like boolean
+  link diagnostics, like list, like diagnostic
+  link source, like text
+  link text, like text
+
+# which modules export a name, asked once a run per name: it reads every module the project can reach. Keyed by the
+# root, a slash and the name, which holds no slash
+host exported, make hash
+
+task exporting
+  take root, like text
+  take name, like text
+  like list, like text
+  mark private
+
+  save key, <{root}/{name}>
+  fork test, not(exported/has(key))
+    hold
+      save exported/{key}, scan-import-paths(root, name)
+  back exported/get(key)
+
+task scan-once
+  take root, like text
+  take file, like text
+  like scanned
+  mark private
+
+  save source, read-whole(file)
+  save reader, make-role-reader(root)
+  save role, <>
+  sift role-of(reader, file)
+    case some
+      link value
+      save role, value
+    case none
+      save role, <>
+  # a grammar the build refuses is compiled as written, as the original compiled the source for a unit with no text
+  save text, source
+  sift buildable(file, source, role)
+    case refused
+      save text, source
+    case readable
+      link unit-text
+      save text, unit-text
+  save result, compile-in-project(file, text, make-project-resolver(root, <node>, root), reader)
+  # its errors when it failed, its warnings (unused, termination, unchecked holds) when it compiled
+  save diagnostics, result/diagnostics
+  fork test, result/ok
+    hold
+      save diagnostics, result/warnings
+  back make(scanned, bind(ok, result/ok), bind(diagnostics, diagnostics), bind(source, source), bind(text, text))
+
+# the fixes of a diagnostic in the scanned file. A test file is compiled rewritten, so its fixes are offered only when
+# the rewrite and the file are one text. A diagnostic in an imported module is that module's to fix
+task fixes-for
+  take root, like text
+  take file, like text
+  take d, like diagnostic
+  take one, like scanned
+  like list, like fix
+  mark private
+
+  fork test, or(is-unequal(d/file, file), is-unequal(one/text, one/source))
+    hold
+      save none, make list
+      back none
+  save finder
+    task
+      take name, like text
+      like list, like text
+      back exporting(root, name)
+  back fixes-of(d, one/source, true, finder)
+
+task sure-fixes
+  take root, like text
+  take file, like text
+  take diagnostics, like list, like diagnostic
+  take one, like scanned
+  like list, like fix
+  mark private
+
+  save sure, make list
+  walk diagnostics
+    take d, like diagnostic
+    walk fixes-for(root, file, d, one)
+      take each, like fix
+      fork test, each/sure
+        hold
+          sure/push(each)
+  back sure
+
+# ---- the JSON an agent consumes: stable, workspace-relative, no machine paths or timestamps ----
+
+# a text as JSON writes it, quoted and escaped
+task scan-quoted
+  take value, like text
+  like text
+  mark private
+
+  back json-stringify(json-from-text(value))
+
+task scan-truth
+  take value, like boolean
+  like text
+  mark private
+
+  fork test, value
+    hold
+      back <true>
+  back <false>
+
+task severity-text
+  take value, like severity
+  like text
+  mark private
+
+  sift value
+    case error
+      back <error>
+    case warning
+      back <warning>
+    case info
+      back <info>
+
+task scan-position-json
+  take at, like position
+  like text
+  mark private
+
+  back <\{"line":{at/line},"column":{at/column}\}>
+
+# the items of a list written between brackets, a comma between each
+task scan-array
+  take items, like list, like text
+  like text
+  mark private
+
+  save out, <>
+  walk items
+    take one, like text
+    fork test, is-equal(out, <>)
+      hold
+        save out, one
+      miss
+        save out, <{out},{one}>
+  back <[{out}]>
+
+task scan-fix-json
+  take one, like fix
+  like text
+  mark private
+
+  save edits, make list
+  walk one/edits
+    take each, like edit
+    edits/push(<\{"span":\{"start":{scan-position-json(each/span/start)},"end":{scan-position-json(each/span/end)}\},"text":{scan-quoted(each/text)},"was":{scan-quoted(each/was)}\}>)
+  back <\{"title":{scan-quoted(one/title)},"sure":{scan-truth(one/sure)},"edits":{scan-array(edits)}\}>
+
+task scan-json-diagnostic
+  take root, like text
+  take d, like diagnostic
+  take fixes, like list, like fix
+  like text
+  mark private
+
+  save hint, <>
+  fork test, is-unequal(d/hint, <>)
+    hold
+      save hint, <,"hint":{scan-quoted(d/hint)}>
+  save shaped, make list
+  walk fixes
+    take one, like fix
+    shaped/push(scan-fix-json(one))
+  save span, <\{"start":{scan-position-json(d/span/start)},"end":{scan-position-json(d/span/end)}\}>
+  back <\{"code":{d/code},"name":{scan-quoted(d/name)},"severity":{scan-quoted(severity-text(d/severity))},"message":{scan-quoted(d/message)}{hint},"file":{scan-quoted(relative-path(root, d/file))},"span":{span},"fixes":{scan-array(shaped)}\}>
+
+task scan-json-answer
+  take ok, like boolean
+  take diagnostics, like list, like text
+  take fixing, like boolean
+  take applied, like list, like fix
+  take refused, like list, like refusal
+  like text
+  mark private
+
+  save more, <>
+  fork test, fixing
+    hold
+      save titles, make list
+      walk applied
+        take one, like fix
+        titles/push(scan-quoted(one/title))
+      save refusals, make list
+      walk refused
+        take one, like refusal
+        refusals/push(<\{"title":{scan-quoted(one/fix/title)},"reason":{scan-quoted(one/reason)}\}>)
+      save more, <,"applied":{scan-array(titles)},"refused":{scan-array(refusals)}>
+  back <\{"ok":{scan-truth(ok)},"diagnostics":{scan-array(diagnostics)}{more}\}>
+
+# ---- the run ----
+
+# the fixed text written over the file, raising when it could not be (writeFileSync threw)
+task scan-write
+  take file, like text
+  take text, like text
+  like void
+  mark private
+
+  fork test, not(write-path(file, text))
+    hold
+      halt <{file} could not be written>
+
+task scan-close
+  take verdict, like text
+  take counts, like list, like tally
+  take next, like text
+  like void
+  mark private
+
+  close-typed-run(make(run-closing, bind(verdict, verdict), bind(counts, counts), bind(next, next)))
+
+task call-scan
+  take input, like scan-ask
+  like void
+
+  save root, input/root
+  save json, is-equal(input/back, <json>)
+  save fixing, input/fix
+  save file, resolve-path(root, input/file)
+  save facts, make list
+  facts/push(input/file)
+
+  fork test, not(path-exists(file))
+    hold
+      fork test, json
+        hold
+          print-data(<\{"ok":false,"error":"not-found","file":{scan-quoted(input/file)}\}\n>)
+          set-exit-code(1)
+        miss
+          open-typed-run(make(run-opening, bind(verb, <scan>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
+          # relative to the working folder, the way the file was named
+          save looked, relative-path(root, file)
+          fork test, is-equal(looked, <>)
+            hold
+              save looked, file
+          save fields, make list
+          fields/push(field(<looked>, looked))
+          report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(subject, <There is no such file>), bind(fields, fields))))
+          scan-close(<Nothing scanned>, no-tallies(), <>)
+      back
+
+  save one, scan-once(root, file)
+  save diagnostics, one/diagnostics
+  save applied, make list
+  save refused, make list
+
+  # --fix: write every sure fix, then scan again, while a round writes something, at most four rounds
+  save round, 0
+  walk test
+    hook test, and(fixing, is-below(round, 4))
+    hook hold
+      save round, add(round, 1)
+      save sure, sure-fixes(root, file, diagnostics, one)
+      fork test, is-equal(sure/length, 0)
+        hold
+          halt
+      save done, apply-fixes(one/source, sure)
+      walk done/refused
+        take each, like refusal
+        refused/push(each)
+      save written, done/applied
+      fork test, is-equal(written/length, 0)
+        hold
+          halt
+      walk written
+        take each, like fix
+        applied/push(each)
+      scan-write(file, done/text)
+      save one, scan-once(root, file)
+      save diagnostics, one/diagnostics
+
+  fork test, json
+    hold
+      # the answer the agent asked for: data on stdout, the exit code the gate
+      save shaped, make list
+      walk diagnostics
+        take d, like diagnostic
+        shaped/push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
+      print-data(<{scan-json-answer(one/ok, shaped, fixing, applied, refused)}\n>)
+      fork test, not(one/ok)
+        hold
+          set-exit-code(1)
+      back
+
+  # the working folder is the subject, the file a fact
+  open-typed-run(make(run-opening, bind(verb, <scan>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
+  walk applied
+    take each, like fix
+    report-typed(make-typed-item(make(item-input, bind(glyph, <changed>), bind(kind, <change>), bind(verb, <fix>), bind(subject, each/title))))
+  walk refused
+    take refusal, like refusal
+    save fields, make list
+    fields/push(field(<why>, refusal/reason))
+    report-typed(make-typed-item(make(item-input, bind(glyph, <warning>), bind(kind, <problem>), bind(verb, <fix>), bind(subject, <Not applied: {refusal/fix/title}>), bind(fields, fields))))
+
+  # each diagnostic a Problem item with its frame; the run fails on any error
+  save problems, make list
+  save errors, 0
+  walk diagnostics
+    take d, like diagnostic
+    fork test, is-equal(d/file, file)
+      hold
+        problems/push(make(problem-entry, bind(diagnostic, d), bind(text, one/text)))
+      miss
+        problems/push(make(problem-entry, bind(diagnostic, d)))
+    fork test, is-equal(severity-text(d/severity), <error>)
+      hold
+        save errors, add(errors, 1)
+  report-problems(problems, root)
+  save warnings, subtract(diagnostics/length, errors)
+  save sure-count, 0
+  fork test, not(fixing)
+    hold
+      save sure-count, sure-fixes(root, file, diagnostics, one)/length
+
+  save counts, make list
+  fork test, is-above(applied/length, 0)
+    hold
+      counts/push(count(applied/length, <fixes applied>, <fix applied>))
+  fork test, is-above(errors, 0)
+    hold
+      counts/push(count(errors, <errors>, <error>))
+  fork test, is-above(warnings, 0)
+    hold
+      counts/push(count(warnings, <warnings>, <warning>))
+  save verdict, <{input/file} does not check>
+  fork test, one/ok
+    hold
+      save verdict, <{input/file} checks>
+  fork test, is-above(sure-count, 0)
+    hold
+      save which, <the {sure-count} sure fixes>
+      fork test, is-equal(sure-count, 1)
+        hold
+          save which, <the one sure fix>
+      scan-close(verdict, counts, <term scan {input/file} --fix, which applies {which}>)
+      back
+  scan-close(verdict, counts, <>)

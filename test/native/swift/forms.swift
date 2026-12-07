@@ -1,9 +1,9 @@
 // The forms a runtime shim expects from the emitted program. This file stands in for the emitted module: a shim
 // is a source fragment the compiler prepends to emitted code and reads these out of that scope.
 //
-// They match what deck/make/code/compile/swift.ts emits for the matching `form` declarations. If the emitter
+// They match what deck/compiler/code/compile/swift.ts emits for the matching `form` declarations. If the emitter
 // changes shape, this is where the suite stops compiling, which is the point.
-// the emitted SeedMap holds an insertion-ordered SeedOrdered (deck/make/code/compile/swift.ts). The shims only use its
+// the emitted SeedMap holds an insertion-ordered SeedOrdered (deck/compiler/code/compile/swift.ts). The shims only use its
 // Dictionary-like surface, which a Dictionary also has, so the stand-in keeps one and adds the `pairs` initializer.
 final class SeedMap<K: Hashable, V> {
   var data: [K: V]

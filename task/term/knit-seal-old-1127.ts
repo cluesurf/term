@@ -1,4 +1,4 @@
-// Seal a Term project with the law library, as `term knit` does before every round (deck/call/code/knit-law.ts):
+// Seal a Term project with the law library, as `term knit` does before every round (deck/cli/code/knit-law.ts):
 // each file that fuses a library law gets the law's template text below the marker at its end, and every named law is
 // checked to be the library's statement with the project's fill. Reports by default, writes only with --commit.
 //
@@ -7,11 +7,11 @@
 
 import path from 'node:path'
 import { readFileSync } from 'node:fs'
-import { parse } from '@term/make/code/parser/tree'
-import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, sealed, seal } from '@term/call/code/work/knit/law-library'
-import { packageRoot } from '@term/call/code/work/knit/project-frame'
-import { makeRoleReader } from '@term/call/code/work/build/role-reading'
-import { faceLeanReader, faceRoleReader } from '@term/call/code/work/build/host-faces'
+import { parse } from '@term/compiler/code/parser/tree'
+import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, sealed, seal } from '@term/cli/code/work/knit/law-library'
+import { packageRoot } from '@term/cli/code/work/knit/project-frame'
+import { makeRoleReader } from '@term/cli/code/work/build/role-reading'
+import { faceLeanReader, faceRoleReader } from '@term/cli/code/work/build/host-faces'
 
 const args = process.argv.slice(2)
 const commit = args.includes('--commit')

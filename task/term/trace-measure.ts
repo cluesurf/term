@@ -39,7 +39,7 @@ type Corpus = { name: string; from: string; stdlib: boolean }
 
 const CORPORA: Corpus[] = [
   ...(PARENT_ROOT ? [{ name: 'zone', from: parentPaths('deck/zone')[0]!, stdlib: false }] : []),
-  { name: 'host', from: 'deck/host', stdlib: false },
+  { name: 'data', from: 'deck/data', stdlib: false },
   { name: 'base', from: 'deck/base', stdlib: true },
 ]
 

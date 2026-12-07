@@ -1,4 +1,4 @@
-// What a `term test` run says it did, read off the item it closes on (deck/call/code/test-plan.tree `totals-counts`,
+// What a `term test` run says it did, read off the item it closes on (deck/cli/code/test-plan.tree `totals-counts`,
 // `round-verdict`): `✓ test Tests passed` with its facts `10.3s · 270 tests · 270 passed`, and in its other forms
 // `✗ test Test run failed` with `3.1s · 5 tests · 3 passed · 2 failed · 1 file did not build`, and
 // `Every test was skipped` with `4 tests · 0 passed · 4 skipped`. A count of one is singular (`1 test`,

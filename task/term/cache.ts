@@ -1,7 +1,7 @@
 // The cache report. What every Term cache on this machine holds, whether it is live or stranded, and whether it is
 // over budget.
 //
-// WHY THIS EXISTS. On 2026-09-01 there was 101 GB of Term build cache on one laptop, 86 GB of it under `deck/bind`
+// WHY THIS EXISTS. On 2026-09-01 there was 101 GB of Term build cache on one laptop, 86 GB of it under `deck/platform`
 // in 143,604 files in a single directory, and every gate was green the whole time because no gate asked. About 36 GB
 // a day of it, from ordinary work. `deck/base` held 20,216 output entries for a 532-file package, which is 38
 // stranded copies of every file: the cache key carries a hash of the compiler, so every rebuild of the compiler
@@ -21,7 +21,7 @@
 //
 // Run from the repository root: `pnpm term:cache`. REPORTS BY DEFAULT AND REMOVES NOTHING. `--commit` reclaims the
 // stale and legacy directories, which is the same thing the compiler now does for itself on startup
-// (`reclaimStaleVersions` in deck/call/code/cache-store.ts); this is the way to do it without waiting for a build.
+// (`reclaimStaleVersions` in deck/cli/code/cache-store.ts); this is the way to do it without waiting for a build.
 //
 // Design: note/project/term/archive/build-cache-size.md.
 
@@ -33,14 +33,14 @@ import {
   legacyCacheDirs,
   asideCacheDirs,
   keepVersions,
-} from '@term/call/host/port/code/work/cache/entry-layout'
+} from '@term/cli/host/port/code/work/cache/entry-layout'
 import {
   cacheHome,
   compilerVersion,
-} from '@term/call/host/port/code/work/cache/compile-store'
-import { budgetFor } from '@term/call/host/port/code/cache-plan'
-import { legacyUserHome } from '@term/call/host/port/code/work/small/home-folder'
-import { cacheScope } from '@term/make/host/port/code/compile/cache-scope'
+} from '@term/cli/host/port/code/work/cache/compile-store'
+import { budgetFor } from '@term/cli/host/port/code/cache-plan'
+import { legacyUserHome } from '@term/cli/host/port/code/work/small/home-folder'
+import { cacheScope } from '@term/compiler/host/port/code/compile/cache-scope'
 import { TERM_ROOT } from './root'
 
 const KEEP_VERSIONS = keepVersions()

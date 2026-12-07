@@ -1,11 +1,11 @@
-// Move the tree dialects of @term/mill from deck/mill/code/<dialect> to deck/mill/code/tree/<dialect>, so the mill can
+// Move the tree dialects of @term/grammar from deck/grammar/code/<dialect> to deck/grammar/code/tree/<dialect>, so the mill can
 // hold every grammar: `tree/` for the tree dialects, `text/` and `blob/` for the formats @term/feed held
 // (note/project/term/mill-merge-and-role-scopes.md, phase 1).
 //
-// Every `load @term/mill/...` in every .tree file is resolved to the FILE it reaches today, by the resolver the mill
-// loader calls (`resolveMillImport`), and rewritten to that file's new path, `@term/mill/tree/<path>`. So the move
-// cannot change what a load reaches. It also ends the ambiguous `code` segment: `@term/mill/code/tell/mine` reached
-// code/code/tell while `@term/mill/code/view/seed/mine` fell back to the package root and reached code/view/seed.
+// Every `load @term/grammar/...` in every .tree file is resolved to the FILE it reaches today, by the resolver the mill
+// loader calls (`resolveMillImport`), and rewritten to that file's new path, `@term/grammar/tree/<path>`. So the move
+// cannot change what a load reaches. It also ends the ambiguous `code` segment: `@term/grammar/code/tell/mine` reached
+// code/code/tell while `@term/grammar/code/view/seed/mine` fell back to the package root and reached code/view/seed.
 // Loads are found with the compiler's parser, never a pattern.
 //
 // Reports by default. `--commit` rewrites the loads, then moves the folders.
@@ -15,11 +15,11 @@
 
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import { headWord, spanOfNode, wordOf } from '@term/make/host/port/code/compile/mill-running'
-import { resolveMillImport } from '@term/make/host/port/code/compile/mill-files-disk'
-import { codeRootOnDisk, makeCodeRoots } from '@term/make/host/port/code/package-paths-disk'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import { headWord, spanOfNode, wordOf } from '@term/compiler/host/port/code/compile/mill-running'
+import { resolveMillImport } from '@term/compiler/host/port/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/compiler/host/port/code/package-paths-disk'
 import { TERM_ROOT, parentPaths } from './root'
 
 const unbox = <T>(value: { form: 'some'; value: T } | { form: 'none' }): T | undefined =>
@@ -29,7 +29,7 @@ const codeRoots = makeCodeRoots()
 
 const TERM = TERM_ROOT
 const HOME = TERM_ROOT
-const MILL = join(TERM, 'deck/mill/code')
+const MILL = join(TERM, 'deck/grammar/code')
 const TREE = join(MILL, 'tree')
 
 const commit = process.argv.includes('--commit')
@@ -70,11 +70,11 @@ function moved(file: string): string {
   return inside.startsWith('..') || inside.startsWith('tree/') ? file : join(TREE, inside)
 }
 
-// the load path that reaches `file` from its new home: `@term/mill/tree/<path>`, a folder's base.tree named by the folder
+// the load path that reaches `file` from its new home: `@term/grammar/tree/<path>`, a folder's base.tree named by the folder
 function loadPathOf(file: string): string {
   const path = relative(MILL, moved(file)).replace(/\.tree$/, '').replace(/\/base$/, '')
 
-  return `@term/mill/${path}`
+  return `@term/grammar/${path}`
 }
 
 type Edit = { line: number; column: number; was: string; now: string }
@@ -97,7 +97,7 @@ function editsOf(file: string, text: string): { edits: Edit[]; unresolved: strin
     const path = target ? unbox(wordOf(target)) : undefined
     const at = target ? unbox(spanOfNode(target)) : undefined
 
-    if (!path || !at || !path.startsWith('@term/mill/')) {
+    if (!path || !at || !path.startsWith('@term/grammar/')) {
       continue
     }
 
@@ -147,7 +147,7 @@ function main(): void {
   for (const file of files) {
     const text = readFileSync(file, 'utf8')
 
-    if (!text.includes('@term/mill/')) {
+    if (!text.includes('@term/grammar/')) {
       continue
     }
 
@@ -198,7 +198,7 @@ function main(): void {
     renameSync(join(MILL, folder), join(TREE, folder))
   }
 
-  console.log(`  wrote ${plan.length} files, moved ${folders.length} folders into deck/mill/code/tree`)
+  console.log(`  wrote ${plan.length} files, moved ${folders.length} folders into deck/grammar/code/tree`)
 }
 
 main()

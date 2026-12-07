@@ -15,7 +15,7 @@
 // Walked: every deck under <term>/deck/ (named by its folder: `make`, `call`, ...) and the Term package's own `test/`,
 // `task/`, `hold/` and `mark/` (named `pkg/test`, `pkg/task`, `pkg/hold`, `pkg/mark`). `--deck pkg` takes all four.
 // The excludes are floor.ts's, plus `host/` and `*-cache`, and any file git ignores: build output no git tracks
-// (`deck/flow/make/*`) is not counted (D104). A file counts when it is source: `.ts`, `.mts`, `.mjs`, `.js`, or the foreign
+// (`deck/language-server/make/*`) is not counted (D104). A file counts when it is source: `.ts`, `.mts`, `.mjs`, `.js`, or the foreign
 // `.rs`, `.swift`, `.kt`, `.py`, `.sh`, `.go`, `.ps1`, and is not `.d.ts` or `*.generated.ts`. Every other file (data,
 // media, docs, manifests, config) is listed apart by D104's kind, in the verdict and as `apart` in the JSON, and is in no
 // bucket. Every counted file lands in exactly one bucket, taken in this order:
@@ -39,15 +39,15 @@
 // a dynamic `import()` or a `require`.
 //
 // A `.tree` DOCK is an importer too (term-self-host-001-1296, decision 157 rule 4, trap T-0118). Every `.tree` under the
-// walked roots is read as the build reads it: `buildable` (deck/call/code/make.ts) turns a file of `test` blocks into
+// walked roots is read as the build reads it: `buildable` (deck/cli/code/make.ts) turns a file of `test` blocks into
 // its rewritten text and a feed grammar into the reader it generates, then the compiler's parser
-// (`@term/make/code/parser/tree`) reads that, its nodes walked the way dock-aliases.ts walks them, never a regex. Each
+// (`@term/compiler/code/parser/tree`) reads that, its nodes walked the way dock-aliases.ts walks them, never a regex. Each
 // `load <module>` whose module resolves to a walked `.ts` is an edge, its importer the `.tree` path. A shelved `.tree`
 // (`mark draft`) is read too and flagged `shelved`: the build skips it, but it still names the module and breaks when
 // unshelved. A `.tree` that neither builds nor parses is listed as unread, never passed over. Each dock is marked
 // SUBJECT when the `.tree` is the target's own suite, and OTHER otherwise. A suite is the target's own when it is
 //   - a suite of the target's deck, `deck/<d>/test/**/*.test.tree` docking a file under `deck/<d>/` (decision 157 rule
-//     1: the deck/deck suites are statement ports of the faces' own tests, owed with the face), or
+//     1: the deck/package suites are statement ports of the faces' own tests, owed with the face), or
 //   - a package suite of the same path, `test/<p>.tree` docking `deck/<d>/code/<p>.ts` (decision 106 rule 2).
 // An OTHER dock of a face loads the port now (decision 157 rule 2), and gate 0137 step 1 fails on one. The JSON's
 // `docks` lists every dock of a file with its mark, and `treeDocks` and the verdict list every `.tree` that docks the
@@ -63,9 +63,9 @@ import { dirname, join, relative, resolve } from 'node:path'
 import ts from 'typescript'
 import { classOfPath, FLOOR_F1_FILES, stayOf } from './floor'
 import { PARENT_ROOT, TERM_ROOT, parentRoot } from './root'
-// the shelf marker, spelled as deck/call/code/draft.ts tests it (an unindented `mark draft` or `note draft` line). Not
+// the shelf marker, spelled as deck/cli/code/draft.ts tests it (an unindented `mark draft` or `note draft` line). Not
 // imported: draft.ts reaches a PORT (draft-mark.tree) through the Term package's tsconfig paths, which a run from the
-// repository root never reads, and the import failed as "Cannot find module @term/call/code/draft"
+// repository root never reads, and the import failed as "Cannot find module @term/cli/code/draft"
 const declaresDraft = (text: string): boolean => /^(mark|note) draft\s*$/m.test(text)
 
 // absolute, so the command works from any directory (the way save-before.ts does)
@@ -111,7 +111,7 @@ const PIPELINE = new Set(
     'compile/watch',
     'compile/worker-pool',
     'compile/def-worker',
-  ].map(name => `deck/make/code/${name}.ts`),
+  ].map(name => `deck/compiler/code/${name}.ts`),
 )
 
 // the host-by-design files D029 (item 0092) ports: the six time/ drivers, and check/views (item 0103's). The three
@@ -125,7 +125,7 @@ const HOST = new Set(
     'time/output',
     'time/runner',
     'check/views',
-  ].map(name => `deck/make/code/${name}.ts`),
+  ].map(name => `deck/compiler/code/${name}.ts`),
 )
 
 // F1 by name: one list with floor.ts, so the two tools cannot disagree (D029)
@@ -134,7 +134,7 @@ const F1_NAMED = new Set(FLOOR_F1_FILES.map(entry => entry.path))
 // dead by D029: REMOVE batch 2 (item term-self-host-001-0118) deletes them. engine/backend/typescript.ts was copied to
 // test/engine/backend/compiled.ts, its one importer's helper
 const DEAD = new Set(
-  ['view/terminal', 'lint/seed-rule', 'engine/backend/typescript'].map(name => `deck/make/code/${name}.ts`),
+  ['view/terminal', 'lint/seed-rule', 'engine/backend/typescript'].map(name => `deck/compiler/code/${name}.ts`),
 )
 
 // never walked: floor.ts's own list, and the generated and cached folders the brief names
@@ -272,8 +272,8 @@ async function main(): Promise<void> {
   }
 
   // every `.tree` dock of a walked file (T-0118: the edges above read code files only)
-  parse = (await import('@term/make/host/port/code/parser/tree')).parse
-  buildable = (await import('@term/call/host/port/code/work/build/build-input')).buildable
+  parse = (await import('@term/compiler/host/port/code/parser/tree')).parse
+  buildable = (await import('@term/cli/host/port/code/work/build/build-input')).buildable
   const treeRead = treeDocks(trees, byAbs)
 
   for (const [target, docks] of treeRead.docks) {
@@ -467,7 +467,7 @@ function dockedModules(nodes: ParseNode[]): string[] {
   return out
 }
 
-// SUBJECT: the target's own suite (the header above). Decision 157's census reads so: the deck/deck/test suites are the
+// SUBJECT: the target's own suite (the header above). Decision 157's census reads so: the deck/package/test suites are the
 // faces' own, and test/compile, test/call, test/deck, test/view and task/ use a face as a helper
 function subjectOf(tree: string, target: string): boolean {
   const suite = /^deck\/([^/]+)\/test\/.*\.test\.tree$/.exec(tree)
@@ -604,7 +604,7 @@ function printBundles(bundles: BundleCount[]): void {
     const names = Object.keys(one.deck).sort((a, b) => one.deck[b]!.ts - one.deck[a]!.ts || a.localeCompare(b))
     const calls = one.deck.call?.ts ?? 0
 
-    console.log(`${one.bundle.padEnd(20)} ${String(one.total.ts).padStart(4)} .ts (${one.total.tsLines} lines), ${one.total.port} ports, deck/call .ts ${calls}; metafile of ${one.built}`)
+    console.log(`${one.bundle.padEnd(20)} ${String(one.total.ts).padStart(4)} .ts (${one.total.tsLines} lines), ${one.total.port} ports, deck/cli .ts ${calls}; metafile of ${one.built}`)
 
     for (const name of names) {
       const row = one.deck[name]!
@@ -616,7 +616,7 @@ function printBundles(bundles: BundleCount[]): void {
 // THE HIDDEN-DOCK CHECK (decision cli-in-term/018 part 1). A bundle's metafile shows what esbuild found by a static
 // import, and a dock census shows a `dock load`. Neither sees a port that loads code at run time: an `import(` or
 // `require(` whose argument is computed, a literal dynamic import of the toolchain's own source (0069 found five binds
-// whose text was `import("@term/call/code/feed")` and the like), or a text naming a `.ts` file that the port reads, copies
+// whose text was `import("@term/cli/code/feed")` and the like), or a text naming a `.ts` file that the port reads, copies
 // or bundles (boot-running.tree's hook-dispatch.ts candidates, which esbuild bundled at run time). Every emitted port
 // (deck/*/host/port/**/*.ts) is read here, each finding grouped by its text across the ports that inline it, and each
 // must be named in HIDDEN_ALLOWED with its target, or the check fails
@@ -642,7 +642,7 @@ const HIDDEN_ALLOWED: Array<{ name: string; target: string; kind: HiddenKind; ma
   { name: 'prelude.ts', target: 'the prelude unit-writing writes beside a unit', kind: 'ts-text', match: /^prelude\.ts$/ },
   { name: 'module.ts', target: 'the test module test-running writes before importing it', kind: 'ts-text', match: /^module\.ts$/ },
   { name: 'fuzz-entry.ts', target: 'the fuzz campaign entry hunt writes', kind: 'ts-text', match: /^fuzz-entry\.ts$/ },
-  { name: 'grammar.ts', target: 'deck/deck/code/grammar.ts, which grammar-bundling WRITES from the mill grammar', kind: 'ts-text', match: /^grammar\.ts$/ },
+  { name: 'grammar.ts', target: 'deck/package/code/grammar.ts, which grammar-bundling WRITES from the mill grammar', kind: 'ts-text', match: /^grammar\.ts$/ },
 ]
 
 function listPortDirs(): string[] {
@@ -968,7 +968,7 @@ function resolveImport(spec: string, from: string): Resolved {
   } else if (spec.startsWith('@/')) {
     bases.push(join(TERM, spec.slice(2)))
   } else if (spec === '@cluesurf/deck.tree') {
-    bases.push(join(TERM, 'deck/deck/code/index'))
+    bases.push(join(TERM, 'deck/package/code/index'))
   }
 
   for (const base of bases) {
@@ -1111,7 +1111,7 @@ function bucketOf(file: File, locks: string[]): { bucket: Bucket; owned: Bucket 
 //  - the named PIPELINE and HOST lists come before the face test, which would otherwise take every one of them
 //    (compile.ts imports 25 passes, time/benchmark.ts imports time/compare)
 function classify(file: File): Bucket {
-  // an oracle or a foreign host's script is that whatever it imports: `mark/*/idiom.ts`, deck/mark's `same.ts`, `mac.js`.
+  // an oracle or a foreign host's script is that whatever it imports: `mark/*/idiom.ts`, deck/benchmark's `same.ts`, `mac.js`.
   // A foreign file has no imports to read
   const floor = floorClass(file)
 
@@ -1153,7 +1153,7 @@ function classify(file: File): Bucket {
 }
 
 // a shelved `.tree` is skipped by the build and is no port of anything, asked the way the build walk asks it
-// (`declaresDraft`, deck/call/code/draft.ts): an unindented line, anywhere in the raw text
+// (`declaresDraft`, deck/cli/code/draft.ts): an unindented line, anywhere in the raw text
 function isDraft(tree: string): boolean {
   return declaresDraft(readFileSync(tree, 'utf8'))
 }

@@ -1,10 +1,10 @@
 // Is anything reading `.tree` syntax with a regex instead of the parser?
 //
 // WHY THIS EXISTS. There is ONE parser for `.tree` (note/project/term/one-parser.md). The rule was broken INSIDE the compiler
-// itself: deck/make/code/compile/load.ts discovered a module's imports with a column-0 line scan, and that scan
+// itself: deck/compiler/code/compile/load.ts discovered a module's imports with a column-0 line scan, and that scan
 // counted the `<` and `>` on `#` comment lines toward text-literal balance. One bare `<` in an English sentence made
 // every `load` in the file vanish, and every imported name failed later as `unknown-name`, pointing nowhere near the
-// comment. It was almost all of @term/face's 40 errors and took a line-by-line bisect to find.
+// comment. It was almost all of @term/interface's 40 errors and took a line-by-line bisect to find.
 //
 // A rule nothing checks comes back. This looks for a regex anchored on a Term head word, which is what a second
 // reader of the grammar looks like every time.
@@ -39,9 +39,9 @@ const GRAMMAR_REGEX = new RegExp(
 const ALLOWED: Record<string, string> = {
   // build-worker.ts, hold.ts, make.ts and roll.ts probed for `test ` themselves until 2026-10-04, when `buildable`
   // (call/code/make.ts) became the one decision of what a file compiles as, through test-preprocess.ts below
-  'deck/call/code/mark.ts':
-    'the `deck @term/mark` manifest line, to recognize the benchmark suite\'s own folder by its name. It reads no structure',
-  'deck/call/code/test-preprocess.ts':
+  'deck/cli/code/mark.ts':
+    'the `deck @term/benchmark` manifest line, to recognize the benchmark suite\'s own folder by its name. It reads no structure',
+  'deck/cli/code/test-preprocess.ts':
     'the `test <phrase>` preprocessor itself: it rewrites test blocks into tasks BEFORE the file is Term, so there is nothing yet to parse',
   'task/term/await-migrate.ts':
     'the same `mark draft` marker probe, to skip shelved files the way the build walk does. Each file it rewrites is compiled before and after by the real compiler, and must emit the same TypeScript and Rust',

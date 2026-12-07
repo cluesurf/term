@@ -12,7 +12,7 @@
 // write through a parameter whose caller never reads it again is still counted, so it is an upper bound on the work,
 // never an under-count. It sizes each port chunk's D1 cost before the chunk starts, the way port-order sizes lines.
 //
-//   pnpm term:alias-count make            every file of @term/make, worst first
+//   pnpm term:alias-count make            every file of @term/compiler, worst first
 //   pnpm term:alias-count make check/     one directory
 
 import { readdirSync, readFileSync, statSync } from 'node:fs'

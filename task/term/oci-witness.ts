@@ -21,10 +21,10 @@ import os from 'os'
 import path from 'path'
 import { promisify } from 'util'
 
-import { generateKeypair } from '@term/deck/code/object/id-signing'
-import { layoutTransport } from '@term/deck/code/oci/image-layout'
-import { installOciVersion, readOciVersion } from '@term/deck/code/oci/version-installing'
-import { publishToOci } from '@term/deck/code/oci/oci-publishing'
+import { generateKeypair } from '@term/package/code/object/id-signing'
+import { layoutTransport } from '@term/package/code/oci/image-layout'
+import { installOciVersion, readOciVersion } from '@term/package/code/oci/version-installing'
+import { publishToOci } from '@term/package/code/oci/oci-publishing'
 
 const NONE = { form: 'none' as const }
 const some = <T>(value: T): { form: 'some'; value: T } => ({ form: 'some', value })

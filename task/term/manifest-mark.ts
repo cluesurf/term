@@ -6,7 +6,7 @@
 //   bear ./src                   ->  code ./src
 //
 // The edits are the ones `term lint --fix` applies (`manifest-code-version`, `manifest-bear`): both call
-// `manifestSpellings` in deck/deck/code/manifest.ts, so the task and the lint rule cannot disagree. Each edit touches
+// `manifestSpellings` in deck/package/code/manifest.ts, so the task and the lint rule cannot disagree. Each edit touches
 // one word or one line, so comments, blank lines and field order are kept.
 //
 // A MANIFEST is a `deck.tree` whose top-level `deck` statement names a package (manifestName). A stdlib code module
@@ -24,8 +24,8 @@
 
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { manifestName as portManifestName } from '@term/make/code/manifest-read'
-import { rewriteManifestSpellings } from '@term/deck/code/package/spelling'
+import { manifestName as portManifestName } from '@term/compiler/code/manifest-read'
+import { rewriteManifestSpellings } from '@term/package/code/package/spelling'
 import { TERM_ROOT } from './root'
 
 const ROOT = TERM_ROOT
@@ -59,7 +59,7 @@ function walk(dir: string, out: string[]): void {
     }
 
     if (isDir) {
-      // `host/` is build output, EXCEPT the @term/host package, which is a directory with its own manifest
+      // `host/` is build output, EXCEPT the @term/data package, which is a directory with its own manifest
       if (entry === 'host' && !statSync(join(full, 'deck.tree'), { throwIfNoEntry: false })) {
         continue
       }

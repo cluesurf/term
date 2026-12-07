@@ -1,4 +1,4 @@
-// THE NATIVE ENTRY'S RULER: how far rustc gets on the CLI's own entry, `deck/call/code/line/base.tree`, and what stops it,
+// THE NATIVE ENTRY'S RULER: how far rustc gets on the CLI's own entry, `deck/cli/code/line/base.tree`, and what stops it,
 // by class (item term-self-host-001-0796, the first step of the native CLI).
 //
 // It compiles the entry for Rust as a library, writes it with its prelude and crates as a cargo project under
@@ -10,7 +10,7 @@
 //
 // The classes, in the order a native CLI meets them:
 //
-//   unlinkable use      a dock the emitter wrote as a `use` no crate holds, by source: node, @term/make, @cluesurf/save,
+//   unlinkable use      a dock the emitter wrote as a `use` no crate holds, by source: node, @term/compiler, @cluesurf/save,
 //                       another @term package, other
 //   javascript bind     a bind with no rust case: the emitter writes SEED_UNSUPPORTED_BIND_<name> at each site
 //   unresolved module   E0433 and E0432 in pass 2, by the module named (most are the node and global docks)
@@ -39,19 +39,19 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve as resolvePath } from 'node:path'
-import { compileText } from '@term/make/host/port/code/compile/program-entry'
-import { nativePrelude as nativePreludePort } from '@term/make/host/port/code/compile/runtime-prelude'
-import { stdlibBaseFrom } from '@term/make/host/port/code/package-paths-disk'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
-import { swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
-import { cratesNamed } from '@term/make/host/port/code/compile/main-entry'
-import { makeProjectResolver, resolveInProject } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { projectRequestFor } from '@term/call/host/port/code/work/build/project-compiling'
-import { projectHome } from '@term/call/host/port/code/work/small/home-folder'
-import { parse, renderHead } from '@term/make/host/port/code/parser/tree'
-import type { Node as TreeNode } from '@term/make/host/port/code/parser/tree'
+import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
+import { nativePrelude as nativePreludePort } from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { stdlibBaseFrom } from '@term/compiler/host/port/code/package-paths-disk'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { swiftListText, swiftMapText } from '@term/compiler/host/port/code/compile/swift-program'
+import { cratesNamed } from '@term/compiler/host/port/code/compile/main-entry'
+import { makeProjectResolver, resolveInProject } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { projectRequestFor } from '@term/cli/host/port/code/work/build/project-compiling'
+import { projectHome } from '@term/cli/host/port/code/work/small/home-folder'
+import { parse, renderHead } from '@term/compiler/host/port/code/parser/tree'
+import type { Node as TreeNode } from '@term/compiler/host/port/code/parser/tree'
 import { TERM_ROOT } from './root'
 import { commentUnlinkable, crateRoots, unlinkableUse } from './native-use'
 
@@ -89,7 +89,7 @@ function nativePrelude(
   return answer.text
 }
 
-const ENTRY = 'deck/call/code/line/base.tree'
+const ENTRY = 'deck/cli/code/line/base.tree'
 const argv = process.argv.slice(2)
 const flag = (name: string): boolean => argv.includes(name)
 const valueOf = (name: string): string | undefined => {
@@ -102,7 +102,7 @@ type Item = { start: number; name: string }
 type Statement = { name?: string; span?: { file?: string } }
 
 const read = (path: string): string | undefined => (existsSync(path) ? readFileSync(path, 'utf8') : undefined)
-const callRoot = (): string => join(TERM_ROOT, 'deck/call')
+const callRoot = (): string => join(TERM_ROOT, 'deck/cli')
 
 // a name as both spellings meet: `char-code-at`, `char_code_at`, `CharCodeAt` and `char_code_at__native3` are one
 function plain(name: string): string {
@@ -147,7 +147,7 @@ function emitEntry(entry: string): { source: string; preludeLines: number; names
 
 function useSource(spec: string): string {
   if (spec.startsWith('node::')) return 'node'
-  if (spec.startsWith('@term::make')) return '@term/make'
+  if (spec.startsWith('@term::make')) return '@term/compiler'
   if (spec.startsWith('@cluesurf::save')) return '@cluesurf/save'
   if (spec.startsWith('@term::')) return `@term/${spec.split('::')[1]}`
   return 'other'
@@ -156,7 +156,7 @@ function useSource(spec: string): string {
 function dockSource(spec: string): string {
   if (spec.startsWith('node:')) return 'node'
   if (spec.startsWith('global:')) return 'global'
-  if (spec.startsWith('@term/make')) return '@term/make'
+  if (spec.startsWith('@term/compiler')) return '@term/compiler'
   if (spec.startsWith('@cluesurf/save')) return '@cluesurf/save'
   if (spec.startsWith('@term/')) return `@term/${spec.split('/')[1]}`
   if (spec.startsWith('.')) return 'relative'
@@ -224,7 +224,7 @@ function groupsOf(entry: string): Map<string, Set<string>> {
     const stack = [start.file]
     while (stack.length) for (const next of loads(stack.pop()!)) if (!seen.has(next)) (seen.add(next), stack.push(next))
     groups.set(
-      path.replace('@term/call/work/', ''),
+      path.replace('@term/cli/work/', ''),
       new Set([...seen].map(file => relative(TERM_ROOT, file))),
     )
   }
@@ -478,7 +478,7 @@ function main(): void {
   for (const line of defects.slice(0, 80)) console.log(`  ${line}`)
   report.pass2 = { status: second.status, errors: second.errors.length, classes, defects }
 
-  const columns = ['files', 'dock node', 'dock global', 'dock @term/make', 'dock @cluesurf/save', 'bind names', 'bind sites', ...KINDS]
+  const columns = ['files', 'dock node', 'dock global', 'dock @term/compiler', 'dock @cluesurf/save', 'bind names', 'bind sites', ...KINDS]
   const short = ['files', 'node', 'global', 'make', 'save', 'binds', 'b-sites', 'b-errs', 'module', 'crate', 'loose', 'defect']
   console.log('\nper group (overlapping: a file, a bind or an error counts for every group whose closure holds it):')
   console.log(`  ${'group'.padEnd(20)}${short.map(h => h.padStart(8)).join('')}`)

@@ -6,7 +6,7 @@
 // It does this and nothing else, so it holds no decision of the build (an F7 script, task/term/floor.ts HOST_SCRIPTS):
 //
 //   1. reads task/stage0.json and loads the pinned bundle `~/.base/@term/code/stage0/<id>/compile.mjs` (the path
-//      deck/call/code/home.ts `userHome('stage0', id, 'compile.mjs')` names, held equal by test/call/launch-home.ts).
+//      deck/cli/code/home.ts `userHome('stage0', id, 'compile.mjs')` names, held equal by test/call/launch-home.ts).
 //      A missing bundle exits 1 naming the command that installs it
 //   2. compiles `task/<name>.tree` as ONE merged node program with stage0's own names (compile, nativePrelude,
 //      projectResolver, projectLeanOf), never a name stage0 does not already export. A refused compile prints its
@@ -35,7 +35,7 @@ if (!name) {
 const sha = data => createHash('sha256').update(data).digest('hex')
 
 // the stdlib every task loads is the working tree's: stage0's file sits under the user home, where the compiler's walk
-// up from its own file finds none (the same folder that walk finds from deck/make)
+// up from its own file finds none (the same folder that walk finds from deck/compiler)
 process.env.TERM_STDLIB ??= join(ROOT, 'deck', 'base')
 
 // 1. stage0

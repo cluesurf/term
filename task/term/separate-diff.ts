@@ -1,6 +1,6 @@
 // The separate build against the merged build, file by file (`pnpm term:separate-diff`).
 //
-// `term make` compiles one unit at a time (deck/make/code/compile/separate.ts), each module checked against the STUBS
+// `term make` compiles one unit at a time (deck/compiler/code/compile/separate.ts), each module checked against the STUBS
 // of what it loads, and `term make --merged` compiles each file with everything it loads. The two must agree on what
 // every file builds and refuses: a stub that leaves out something a whole-program analysis reads of a body makes the
 // separate build refuse, or allow, what the merged one does not, and nothing else notices. Every disagreement this
@@ -18,21 +18,21 @@
 
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { compileText } from '@term/make/host/port/code/compile/program-entry'
-import { isLookStylesheet } from '@term/make/host/port/code/compile/side-files'
-import { isDataFile } from '@term/make/host/port/code/compile/host-data'
-import { freshParseMemo, parseRemembered } from '@term/make/host/port/code/compile/loading-parses'
-import type { WalkedModule } from '@term/make/host/port/code/compile/loading'
-import { buildable } from '@term/call/host/port/code/work/build/build-input'
-import { findTreeFiles } from '@term/call/host/port/code/work/build/tree-finding'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeDeckFinder } from '@term/call/host/port/code/work/build/deck-finding'
-import { makeRoleReader, roleOf } from '@term/call/host/port/code/work/build/role-reading'
-import { faceDeckFinder, faceLeanReader, faceProjectResolver, faceRoleReader } from '@term/call/host/port/code/work/build/host-faces'
-import { buildRequest } from '@term/call/host/port/code/work/build/project-compiling'
-import { compileSeparateEntry } from '@term/call/host/port/code/work/build/separate-compiling'
-import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
-import { compileCacheClean, compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
+import { compileText } from '@term/compiler/host/port/code/compile/program-entry'
+import { isLookStylesheet } from '@term/compiler/host/port/code/compile/side-files'
+import { isDataFile } from '@term/compiler/host/port/code/compile/host-data'
+import { freshParseMemo, parseRemembered } from '@term/compiler/host/port/code/compile/loading-parses'
+import type { WalkedModule } from '@term/compiler/host/port/code/compile/loading'
+import { buildable } from '@term/cli/host/port/code/work/build/build-input'
+import { findTreeFiles } from '@term/cli/host/port/code/work/build/tree-finding'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeDeckFinder } from '@term/cli/host/port/code/work/build/deck-finding'
+import { makeRoleReader, roleOf } from '@term/cli/host/port/code/work/build/role-reading'
+import { faceDeckFinder, faceLeanReader, faceProjectResolver, faceRoleReader } from '@term/cli/host/port/code/work/build/host-faces'
+import { buildRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { compileSeparateEntry } from '@term/cli/host/port/code/work/build/separate-compiling'
+import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
+import { compileCacheClean, compileCacheState } from '@term/cli/host/port/code/work/cache/node-compile-cache'
 import { COMPILE_PACKAGES } from './gate/compile-packages'
 import { TERM_ROOT } from './root'
 
@@ -41,7 +41,7 @@ const REPO = TERM_ROOT
 
 // A leg of the gate (task/term/test.ts) is one package, or one shard of one: SEPARATE_DIFF_PACKAGE names the package,
 // SEPARATE_DIFF_SHARD `k/n` keeps every n-th file from the k-th of its sorted list. One process over every package
-// was killed at the gate's 3600s twice on 2026-10-20 and 21, @term/bind still running after 40 minutes of it
+// was killed at the gate's 3600s twice on 2026-10-20 and 21, @term/platform still running after 40 minutes of it
 const named = process.argv.slice(2)
 const packages = named.length ? named : process.env.SEPARATE_DIFF_PACKAGE ? [process.env.SEPARATE_DIFF_PACKAGE] : COMPILE_PACKAGES
 const [shardAt, shardOf] = (process.env.SEPARATE_DIFF_SHARD ?? '0/1').split('/').map(Number) as [number, number]
@@ -56,7 +56,7 @@ type Answer = {
 }
 
 // a file's errors, or when it builds, the warnings `term make` prints for it: its own file's, as compileProject
-// filters them. Warnings differed by 549 on @term/bind while every error agreed, which an error-only diff cannot see
+// filters them. Warnings differed by 549 on @term/platform while every error agreed, which an error-only diff cannot see
 const answerOf = (file: string, run: () => Answer): string[] => {
   try {
     const r = run()
@@ -105,7 +105,7 @@ for (const pkg of packages) {
 
   // cold, then warm with the disk cache full and nothing in memory, as a second `term make` sees it. Each leg holds one
   // walk memo across its entries, as term make's session does (unit-pool.tree passes session/walked to every entry):
-  // without it each of @term/bind's 3,091 entries walked its whole closure again, 368 s of a warm separate pass against
+  // without it each of @term/platform's 3,091 entries walked its whole closure again, 368 s of a warm separate pass against
   // 199 s with one (term-self-host-001-0331)
   const time = (make: () => () => Map<string, string[]>): { answers: Map<string, string[]>; cold: number; warm: number } => {
     let started = Date.now()
@@ -183,7 +183,7 @@ for (const pkg of packages) {
     const a = merged.answers.get(file)!
     const b = separate.answers.get(file)!
 
-    // only the lines one side says and the other does not: a file of @term/bind carries dozens of warnings both agree on
+    // only the lines one side says and the other does not: a file of @term/platform carries dozens of warnings both agree on
     const onlyMerged = a.filter(line => !b.includes(line))
     const onlySeparate = b.filter(line => !a.includes(line))
 

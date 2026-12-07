@@ -1,0 +1,616 @@
+# CODE ACTIONS: the quick fixes for the diagnostics the editor sends back, an import for an unknown name a module
+# exports, the lint fixes in range, and every lint fix at once as `source.fixAll`.
+#
+# A diagnostic carries the fixes `term scan` reports (fixing.tree), placed when the diagnostic was: a sure one is the
+# preferred action, which an editor applies on its own key, and a guess is offered beside it. A client that keeps a
+# diagnostic's name and drops the rest still gets what the text alone can answer. The import search reads every
+# reachable module, so it runs only for an unknown name, and its answer per package and name is kept until a `.tree`
+# file changes on disk (the server's `exporting`).
+#
+# Ported from server.ts (term-cli-in-term-0104, part 5 of 5): codeActions and handle's case `textDocument/codeAction`.
+# The decisions:
+#   - what the client sends back (its diagnostics, their `data`, a range, `only`) and the lint findings a view keeps
+#     are @term/base/json's values, read as the original read them, and an action carrying the client's own edits
+#     hands them back as they came
+#   - an action is a JSON object built field by field in the original's key order (set-field's answer kept, T-1863),
+#     its `changes` keyed by the document's uri, `isPreferred` there only for a sure fix
+#   - the fixes are fixing.tree's `text-fixes`, `name-in` and `import-fixes`, where server.ts reached them through
+#     make/code/fix.ts; the import lookup is package-paths.tree's `find-modules-exporting` over navigation.tree's
+#     `project-disk` (decision 168), where server.ts called resolve.ts's face of it, and the server's `exporting` keeps
+#     each answer as a JSON array of its import paths
+#   - this file loads no host module (item term-self-host-001-1968)
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+
+load @term/base/text/unicode
+  find from-runes
+
+load @term/base/json
+  find get-field
+  find json-kind
+  find as-text
+  find as-number
+  find as-boolean
+  find is-null
+  find is-text
+  find is-array
+  find array-size
+  find array-item
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+  find stringify
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/compiler/parser/diagnostic
+  find span
+  find position
+  find entry-of
+
+load @term/compiler/fixing
+  find text-fixes
+  find import-fixes
+  find name-in
+
+load @term/compiler/package-paths
+  find find-modules-exporting
+
+load ./geometry
+  find lsp-range
+
+load ./analysis
+  find to-range
+
+load ./language-server
+  find language-server
+  find document
+
+load ./document-analysis
+  find settled
+  find text-edit
+
+load ./navigation
+  find project-root-of
+  find project-disk
+
+load ./server-reply
+  find respond
+
+# ---- the JSON the client sent ----
+
+# a value's truth as the host read it: null, false, 0 and the empty text are false, anything else true
+task json-truth
+  take value, like dynamic
+  like boolean
+  mark private
+
+  save kind, json-kind(value)
+  fork test, is-equal(kind, <null>)
+    hold
+      back false
+  fork test, is-equal(kind, <boolean>)
+    hold
+      back as-boolean(value)
+  fork test, is-equal(kind, <number>)
+    hold
+      back is-unequal(as-number(value), to-decimal(0))
+  fork test, is-equal(kind, <text>)
+    hold
+      back is-unequal(as-text(value), <>)
+  back true
+
+# `a === b` of two JSON values: the same kind and the same value, two objects or arrays never
+task is-same-json
+  take one, like dynamic
+  take other, like dynamic
+  like boolean
+  mark private
+
+  save kind, json-kind(one)
+  fork test, is-unequal(kind, json-kind(other))
+    hold
+      back false
+  fork test, is-equal(kind, <null>)
+    hold
+      back true
+  fork test, is-equal(kind, <text>)
+    hold
+      back is-equal(as-text(one), as-text(other))
+  fork test, is-equal(kind, <number>)
+    hold
+      back is-equal(as-number(one), as-number(other))
+  fork test, is-equal(kind, <boolean>)
+    hold
+      back is-equal(as-boolean(one), as-boolean(other))
+  back false
+
+# `String(value)` of a JSON text or number, as a template literal wrote it
+task json-shown
+  take value, like dynamic
+  like text
+  mark private
+
+  fork test, is-text(value)
+    hold
+      back as-text(value)
+  back stringify(value)
+
+# a number field of a JSON object, 0 when it is not a number
+task number-field
+  take value, like dynamic
+  take key, like text
+  like number
+  mark private
+
+  save given, get-field(value, key)
+  fork test, is-equal(json-kind(given), <number>)
+    miss
+      back 0
+  back to-number(as-number(given))
+
+# the items of a JSON array, none when the value is not one (built typed, T-1862)
+task json-items
+  take value, like dynamic
+  like list, like dynamic
+  mark private
+
+  save out, make list
+  fork test, is-array(value)
+    hold
+      save size, array-size(value)
+      save k, 0
+      walk test
+        hook test, is-below(k, size)
+        hook hold
+          push-onto(out, array-item(value, k))
+          save k, add(k, 1)
+  back out
+
+task push-onto
+  take out, like list, like dynamic
+  take item, like dynamic
+  like void
+  mark private
+
+  push(out, item)
+
+# `!only?.length || only.some(kind => kind === 'quickfix' || kind.startsWith('quickfix.'))`
+task wants-quickfix
+  take only, like dynamic
+  like boolean
+  mark private
+
+  fork test, is-array(only)
+    miss
+      back is-equal(has-length(only), false)
+  fork test, is-equal(array-size(only), 0)
+    hold
+      back true
+  walk json-items(only)
+    take kind
+    save asked, as-text(kind)
+    fork test, or(is-equal(asked, <quickfix>), starts-with(asked, <quickfix.>))
+      hold
+        back true
+  back false
+
+# `Boolean(only?.length)`
+task has-length
+  take only, like dynamic
+  like boolean
+  mark private
+
+  fork test, is-array(only)
+    hold
+      back is-above(array-size(only), 0)
+  fork test, is-text(only)
+    hold
+      back is-unequal(as-text(only), <>)
+  back false
+
+# whether an import is searched for a diagnostic: its name as the server placed it is `unknown-name`, or, with no name,
+# its code as a client may send it bare is the compiler's number for an unknown name or that name, or it has no code.
+# server.ts: `named = diag.data?.name ?? (code === undefined ? undefined : ...)`, searched unless `named` is given and
+# not 'unknown-name'
+task asks-import
+  take diag, like dynamic
+  take code, like number
+  like boolean
+  mark private
+
+  save name, get-field(get-field(diag, <data>), <name>)
+  fork test, is-null(name)
+    miss
+      back and(is-text(name), is-equal(as-text(name), <unknown-name>))
+  save given, get-field(diag, <code>)
+  fork test, is-null(given)
+    hold
+      back true
+  fork test, is-equal(json-kind(given), <number>)
+    hold
+      back is-equal(as-number(given), to-decimal(code))
+  back and(is-text(given), is-equal(as-text(given), <unknown-name>))
+
+# an LSP range as the compiler's span: the same zero-based coordinates under the compiler's names
+task to-span
+  take range, like dynamic
+  like span
+
+  save start, get-field(range, <start>)
+  save end, get-field(range, <end>)
+  back
+    make span
+      bind start, make(position, bind(line, number-field(start, <line>)), bind(column, number-field(start, <character>)))
+      bind end, make(position, bind(line, number-field(end, <line>)), bind(column, number-field(end, <character>)))
+
+# a compiler span written in JSON, `{ start: { line, column }, end }`, as the compiler's span
+task json-span
+  take where, like dynamic
+  like span
+  mark private
+
+  save start, get-field(where, <start>)
+  save end, get-field(where, <end>)
+  back
+    make span
+      bind start, make(position, bind(line, number-field(start, <line>)), bind(column, number-field(start, <column>)))
+      bind end, make(position, bind(line, number-field(end, <line>)), bind(column, number-field(end, <column>)))
+
+# the finding's span overlaps the asked range, or no range was asked
+task overlaps
+  take range, like dynamic
+  take where, like dynamic
+  like boolean
+  mark private
+
+  fork test, json-truth(range)
+    miss
+      back true
+  save asked, to-span(range)
+  save found, json-span(where)
+  fork test, is-below(found/end/line, asked/start/line)
+    hold
+      back false
+  fork test, and(is-equal(found/end/line, asked/start/line), is-below(found/end/column, asked/start/column))
+    hold
+      back false
+  fork test, is-above(found/start/line, asked/end/line)
+    hold
+      back false
+  fork test, and(is-equal(found/start/line, asked/end/line), is-above(found/start/column, asked/end/column))
+    hold
+      back false
+  back true
+
+# the diagnostic shown for a finding: its code, at its start
+task is-shown-for
+  take diagnostic, like dynamic
+  take finding, like dynamic
+  like boolean
+  mark private
+
+  fork test, is-same-json(get-field(diagnostic, <code>), get-field(finding, <code>))
+    miss
+      back false
+  save shown, get-field(get-field(diagnostic, <range>), <start>)
+  save found, get-field(get-field(finding, <span>), <start>)
+  back and(is-same-json(get-field(shown, <line>), get-field(found, <line>)), is-same-json(get-field(shown, <character>), get-field(found, <column>)))
+
+# `${root}\0${name}`
+task export-key
+  take root, like text
+  take name, like text
+  like text
+  mark private
+
+  save nul, make list
+  push(nul, 0)
+  back <{root}{from-runes(nul)}{name}>
+
+# ---- the actions as JSON ----
+
+task position-json
+  take line, like number
+  take character, like number
+  like dynamic
+  mark private
+
+  save out, set-field(make-object(), <line>, from-number(to-decimal(line)))
+  back set-field(out, <character>, from-number(to-decimal(character)))
+
+task range-json
+  take range, like lsp-range
+  like dynamic
+  mark private
+
+  save out, set-field(make-object(), <start>, position-json(range/start/line, range/start/character))
+  back set-field(out, <end>, position-json(range/end/line, range/end/character))
+
+# the edits as the wire writes them: `{ range, newText }` each
+task edits-json
+  take edits, like list, like text-edit
+  like dynamic
+  mark private
+
+  save out, make-array()
+  walk edits
+    take one
+    save edit, set-field(make-object(), <range>, range-json(one/range))
+    save edit, set-field(edit, <newText>, from-text(one/new-text))
+    save out, push-item(out, edit)
+  back out
+
+# `{ changes: { [uri]: edits } }`
+task edit-json
+  take uri, like text
+  take edits, like dynamic
+  like dynamic
+  mark private
+
+  save changes, set-field(make-object(), uri, edits)
+  back set-field(make-object(), <changes>, changes)
+
+# `{ title, kind: 'quickfix', ...(sure ? { isPreferred: true } : {}), edit: { changes: { [uri]: edits } } }`
+task fix-action
+  take title, like dynamic
+  take sure, like boolean
+  take edits, like dynamic
+  take uri, like text
+  like dynamic
+  mark private
+
+  save out, set-field(make-object(), <title>, title)
+  save out, set-field(out, <kind>, from-text(<quickfix>))
+  fork test, sure
+    hold
+      save out, set-field(out, <isPreferred>, from-boolean(true))
+  back set-field(out, <edit>, edit-json(uri, edits))
+
+# a fix the client sent back on its diagnostic, its title and edits as they came
+task carried-action
+  take fix, like dynamic
+  take uri, like text
+  like dynamic
+  mark private
+
+  back fix-action(get-field(fix, <title>), json-truth(get-field(fix, <sure>)), get-field(fix, <edits>), uri)
+
+# `{ title, kind: 'quickfix', edit }`
+task import-action
+  take title, like text
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+  mark private
+
+  save out, set-field(make-object(), <title>, from-text(title))
+  save out, set-field(out, <kind>, from-text(<quickfix>))
+  back set-field(out, <edit>, edit-json(uri, edits-json(edits)))
+
+# `{ title, kind: 'quickfix', diagnostics: shown, edit }`
+task lint-action
+  take title, like text
+  take shown, like list, like dynamic
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+  mark private
+
+  save diagnostics, make-array()
+  walk shown
+    take one
+    save diagnostics, push-item(diagnostics, one)
+  save out, set-field(make-object(), <title>, from-text(title))
+  save out, set-field(out, <kind>, from-text(<quickfix>))
+  save out, set-field(out, <diagnostics>, diagnostics)
+  back set-field(out, <edit>, edit-json(uri, edits-json(edits)))
+
+# `{ title: 'Fix all N lint findings', kind: 'source.fixAll', edit }`
+task fix-all-action
+  take count, like number
+  take uri, like text
+  take edits, like list, like text-edit
+  like dynamic
+  mark private
+
+  save out, set-field(make-object(), <title>, from-text(<Fix all {count} lint findings>))
+  save out, set-field(out, <kind>, from-text(<source.fixAll>))
+  back set-field(out, <edit>, edit-json(uri, edits-json(edits)))
+
+# the actions of the kinds asked for: `String(kind).startsWith(asked)` for one of them
+task of-kinds
+  take actions, like list, like dynamic
+  take only, like dynamic
+  like list, like dynamic
+  mark private
+
+  save asked, json-items(only)
+  save out, make list
+  walk actions
+    take action
+    save kind, json-shown(get-field(action, <kind>))
+    save kept, false
+    walk asked
+      take one
+      fork test, starts-with(kind, json-shown(one))
+        hold
+          save kept, true
+          halt
+    fork test, kept
+      hold
+        push-onto(out, action)
+  back out
+
+# the import paths a search's answer keeps
+task import-paths
+  take found, like dynamic
+  like list, like text
+  mark private
+
+  save out, make list
+  walk json-items(found)
+    take one
+    push(out, as-text(one))
+  back out
+
+# ---- the actions ----
+
+task code-actions
+  take server, like language-server
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like list, like dynamic
+
+  save actions, make list
+  sift settled(server, params, outbox)
+    case some
+      link doc
+      sift doc/view
+        case some
+          link view
+          save range, get-field(params, <range>)
+          save root, <>
+          fork test, is-unequal(doc/path, <>)
+            hold
+              save root, project-root-of(doc/path)
+          # the kinds the editor asked for. A save asks for `source.fixAll` alone, and a quick fix is never one of
+          # those, so none is computed for it
+          save only, get-field(get-field(params, <context>), <only>)
+          save seen, make hash
+          fork test, wants-quickfix(only)
+            hold
+              walk json-items(get-field(get-field(params, <context>), <diagnostics>))
+                take diag
+                save carried, get-field(get-field(diag, <data>), <fixes>)
+                fork test, is-null(carried)
+                  miss
+                    walk json-items(carried)
+                      take fix
+                      push-onto(actions, carried-action(fix, doc/uri))
+                  hold
+                    save asked-name, get-field(get-field(diag, <data>), <name>)
+                    fork test, and(is-text(asked-name), json-truth(asked-name))
+                      hold
+                        walk text-fixes(as-text(asked-name), to-span(get-field(diag, <range>)), doc/text)
+                          take fix
+                          save edits, make list
+                          walk fix/edits
+                            take one
+                            push(edits, make(text-edit, bind(range, to-range(one/span)), bind(new-text, one/text)))
+                          push-onto(actions, fix-action(from-text(fix/title), fix/sure, edits-json(edits), doc/uri))
+                # auto-import: an unknown name modules export is offered as a `load` / `find`, one action per module
+                save unknown-kind, make unknown-name
+                fork test, or(is-equal(root, <>), is-equal(asks-import(diag, entry-of(unknown-kind)/code), false))
+                  hold
+                    turn next
+                save span-at, to-span(get-field(diag, <range>))
+                save wanted, <>
+                sift name-in(doc/text, span-at)
+                  case some
+                    link given
+                    save wanted, given
+                  case none
+                    save wanted, <>
+                fork test, or(is-equal(wanted, <>), seen/has(wanted))
+                  hold
+                    turn next
+                seen/set(wanted, true)
+                save key, export-key(root, wanted)
+                fork test, server/exporting/has(key)
+                  miss
+                    save exporting, make-array()
+                    fork
+                      mark unsafe
+                      walk find-modules-exporting(root, wanted, project-disk())
+                        take offer
+                        save exporting, push-item(exporting, from-text(offer/import-path))
+                    halt take
+                      take problem
+                      save exporting, make-array()
+                    server/exporting/set(key, exporting)
+                save paths, import-paths(server/exporting/get(key))
+                save lookup
+                  task
+                    take name, like text
+                    like list, like text
+                    back paths
+                walk import-fixes(doc/text, span-at, lookup)
+                  take fix
+                  save edits, make list
+                  walk fix/edits
+                    take one
+                    push(edits, make(text-edit, bind(range, to-range(one/span)), bind(new-text, one/text)))
+                  push-onto(actions, import-action(fix/title, doc/uri, edits))
+
+          # lint fixes: the findings of the last analysis (the same ones shown as diagnostics), each fixable one in
+          # range as a quick fix, and every fixable one at once as `source.fixAll`
+          save fixable, make list
+          walk view/findings
+            take finding
+            fork test, json-truth(get-field(finding, <fix>))
+              hold
+                push-onto(fixable, finding)
+          walk fixable
+            take finding
+            fork test, overlaps(range, get-field(finding, <span>))
+              miss
+                turn next
+            save shown, make list
+            walk view/diagnostics
+              take diagnostic
+              fork test, is-shown-for(diagnostic, finding)
+                hold
+                  push-onto(shown, diagnostic)
+                  halt
+            save edits, make list
+            push(edits, finding-edit(finding))
+            save title, <{json-shown(get-field(finding, <message>))} ({json-shown(get-field(finding, <code>))})>
+            push-onto(actions, lint-action(title, shown, doc/uri, edits))
+          fork test, is-above(fixable/length, 1)
+            hold
+              save edits, make list
+              walk fixable
+                take finding
+                push(edits, finding-edit(finding))
+              push-onto(actions, fix-all-action(fixable/length, doc/uri, edits))
+          fork test, has-length(only)
+            hold
+              back of-kinds(actions, only)
+          back actions
+        case none
+          back actions
+    case none
+      back actions
+
+# a lint finding's fix as an edit: its span placed, its text as written
+task finding-edit
+  take finding, like dynamic
+  like text-edit
+  mark private
+
+  save fix, get-field(finding, <fix>)
+  back make(text-edit, bind(range, to-range(json-span(get-field(fix, <span>)))), bind(new-text, as-text(get-field(fix, <text>))))
+
+task code-action-request
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  back respond(message, code-actions(server, params, outbox))

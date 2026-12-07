@@ -24,7 +24,7 @@ import { TERM_ROOT } from './root'
 const TERM = TERM_ROOT
 const DECK = join(TERM, 'deck')
 const LINE = join(TERM, 'host/line.js')
-// Every @term/* package lives in deck/<name>. @term/bind used to sit a level up as
+// Every @term/* package lives in deck/<name>. @term/platform used to sit a level up as
 // `deck/term/deck/bind.tree`, a sibling of the term package, and was named here as a special case. It moved in on
 // 2026-08-30 (19M of package; its 374M of generator inputs stayed behind), so the special case is gone and bind is
 // found by the ordinary walk like everything else.
@@ -34,14 +34,14 @@ const LINE = join(TERM, 'host/line.js')
 // starts working (so the list cannot rot into a place things are hidden).
 // EMPTY, and it should stay that way. Both entries were cleared on 2026-08-30:
 //
-//   face  40 errors -> 0. Most were one compiler bug: deck/make/code/compile/load.ts discovered a module's imports
+//   face  40 errors -> 0. Most were one compiler bug: deck/compiler/code/compile/load.ts discovered a module's imports
 //         with a hand-rolled line scan that counted the `<` and `>` on COMMENT lines toward text-literal balance, so
 //         one bare `<` in an English sentence ("cell < row < list/selection") left the depth stuck at 1, every
 //         column-0 line after it read as literal content, and the file's `load` directives vanished. The scan is
-//         gone; the real parser reads the imports now. The last one was a package-global name collision: @term/bind
-//         and @term/site's node DOM both defined `form element`, so `read x/parent` reached the wrong one.
+//         gone; the real parser reads the imports now. The last one was a package-global name collision: @term/platform
+//         and @term/application's node DOM both defined `form element`, so `read x/parent` reached the wrong one.
 //   site  9 errors -> 0. A `deck.tree` MANIFEST was being compiled as code, and the build walk descended into the
-//         blog sample app (its own package, `deck @term/blog`) and resolved its `@term/site` imports against the
+//         blog sample app (its own package, `deck @term/blog`) and resolved its `@term/application` imports against the
 //         wrong root. Neither is the walk's business. The rest were an example written against a lifecycle hook
 //         that never existed (`hook mount-start`, now `call on-mount`) and a parameter named `get` for `source`.
 //
@@ -51,7 +51,7 @@ const KNOWN: Record<string, string> = {}
 
 // skipped, with the reason, the way the gate skips a toolchain suite
 const SKIP: Record<string, string> = {
-  mill: 'holds mill grammar files, checked by pnpm term:mill-forms instead',
+  grammar: 'holds mill grammar files, checked by pnpm term:mill-forms instead',
 }
 
 type Package = { name: string; dir: string }
@@ -79,7 +79,7 @@ function hasMakeScript(dir: string): boolean {
 
 function builds(dir: string): { ok: boolean; note: string } {
   try {
-    // the buffer is the warnings' room: @term/bind prints one per undeclared host type (45,677 on 2026-10-03), which
+    // the buffer is the warnings' room: @term/platform prints one per undeclared host type (45,677 on 2026-10-03), which
     // overran the default 1 MB, threw, and was reported as a broken build quoting the first warning
     const out = execFileSync('node', [LINE, 'make'], {
       cwd: dir,

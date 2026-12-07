@@ -6,10 +6,10 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse } from '@term/make/host/port/code/parser/tree'
-import { mill } from '@term/make/host/port/code/compile/minting'
-import { expandTemplates } from '@term/make/host/port/code/compile/templates'
-import type { Type } from '@term/make/host/port/code/compile/node'
+import { parse } from '@term/compiler/host/port/code/parser/tree'
+import { mill } from '@term/compiler/host/port/code/compile/minting'
+import { expandTemplates } from '@term/compiler/host/port/code/compile/templates'
+import type { Type } from '@term/compiler/host/port/code/compile/node'
 import { TERM_ROOT, parentRoot } from './root'
 
 const here = dirname(fileURLToPath(import.meta.url))

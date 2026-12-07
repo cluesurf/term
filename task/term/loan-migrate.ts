@@ -19,10 +19,10 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import ts from 'typescript'
-import { parse, printTree } from '@term/make/host/port/code/parser/tree'
-import type { Node } from '@term/make/host/port/code/parser/tree'
-import type { Span } from '@term/make/host/port/code/parser/diagnostic'
-import { headWord as portHeadWord, spanOfNode as portSpanOfNode } from '@term/make/host/port/code/compile/mill-running'
+import { parse, printTree } from '@term/compiler/host/port/code/parser/tree'
+import type { Node } from '@term/compiler/host/port/code/parser/tree'
+import type { Span } from '@term/compiler/host/port/code/parser/diagnostic'
+import { headWord as portHeadWord, spanOfNode as portSpanOfNode } from '@term/compiler/host/port/code/compile/mill-running'
 import { TERM_ROOT, parentPaths } from './root'
 
 const headWord = (node: Node): string | undefined => {
@@ -47,7 +47,7 @@ const HOME = TERM_ROOT
 // grammar keeps reading `loan`, so the bridge can name it when it refuses it, and a shelved file that records an old
 // layout (`mark draft`) is left as it was written
 const ROOTS = [join(TERM, 'deck'), join(TERM, 'test'), join(TERM, 'mark'), join(TERM, 'task'), ...parentPaths('deck/term/deck/seed.tree'), ...parentPaths('deck/zone'), ...parentPaths('mesh/site')]
-const LEFT = [join(TERM, 'deck/mill/code/'), join(TERM, 'deck/bind/bind/file.tree')]
+const LEFT = [join(TERM, 'deck/grammar/code/'), join(TERM, 'deck/platform/bind/file.tree')]
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build'])
 const commit = process.argv.includes('--commit')
 

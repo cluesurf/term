@@ -21,8 +21,8 @@ pnpm install
 pnpm run install:all
 ```
 
-`install:all` installs the root and then the packages that keep their own lockfile (`deck/deck`, `deck/mill`,
-`deck/base`, and `deck/flow` outside the workspace).
+`install:all` installs the root and then the packages that keep their own lockfile (`deck/package`, `deck/grammar`,
+`deck/base`, and `deck/language-server` outside the workspace).
 
 ## Build the CLI
 
@@ -57,7 +57,7 @@ The CLI runs inside a package folder:
 ```sh
 pnpm --dir deck/base exec node "$PWD/host/line.js" test     # the stdlib's tests
 pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees
-pnpm --dir deck/make exec node "$PWD/host/line.js" test
+pnpm --dir deck/compiler exec node "$PWD/host/line.js" test
 ```
 
 `$PWD` is the repository root, expanded before pnpm changes folder. `term make` is the only trustworthy compile

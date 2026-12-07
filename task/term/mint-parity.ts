@@ -18,24 +18,24 @@
 
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs'
 import { join, relative } from 'node:path'
-import { parse } from '@term/make/code/parser/tree'
-import type { RootNode } from '@term/make/code/parser/tree'
-import { expandTemplates } from '@term/make/code/compile/templates'
-import { loadRoleGrammar as loadRoleGrammarDisk } from '@term/make/code/compile/mill-files-disk'
-import { codeRootOnDisk, makeCodeRoots } from '@term/make/code/package-paths-disk'
-import { makeRoleReader } from '@term/call/code/work/build/role-reading'
-import { faceLeanReader, faceRoleReader } from '@term/call/code/work/build/host-faces'
-import { buildable } from '@term/call/code/work/build/build-input'
-import { readLeanRules as readLeanRulesPort } from '@term/make/code/compile/mill-running'
-import type { MineRule, MintRule } from '@term/make/code/compile/mill-running'
-import { millByGrammar as millByGrammarPort } from '@term/make/code/compile/minting'
-import * as canon from '@term/make/code/compile/program-canon'
+import { parse } from '@term/compiler/code/parser/tree'
+import type { RootNode } from '@term/compiler/code/parser/tree'
+import { expandTemplates } from '@term/compiler/code/compile/templates'
+import { loadRoleGrammar as loadRoleGrammarDisk } from '@term/compiler/code/compile/mill-files-disk'
+import { codeRootOnDisk, makeCodeRoots } from '@term/compiler/code/package-paths-disk'
+import { makeRoleReader } from '@term/cli/code/work/build/role-reading'
+import { faceLeanReader, faceRoleReader } from '@term/cli/code/work/build/host-faces'
+import { buildable } from '@term/cli/code/work/build/build-input'
+import { readLeanRules as readLeanRulesPort } from '@term/compiler/code/compile/mill-running'
+import type { MineRule, MintRule } from '@term/compiler/code/compile/mill-running'
+import { millByGrammar as millByGrammarPort } from '@term/compiler/code/compile/minting'
+import * as canon from '@term/compiler/code/compile/program-canon'
 import {
   bakedMineText,
   bakedMintText,
   bakedReadText,
-} from '@term/make/code/compile/mill-grammar'
-import { grammarReadText } from '@term/make/code/compile/mill-grammar-text'
+} from '@term/compiler/code/compile/mill-grammar'
+import { grammarReadText } from '@term/compiler/code/compile/mill-grammar-text'
 import { TERM_ROOT } from './root'
 
 type MineGrammar = Map<string, MineRule[]>
@@ -286,11 +286,11 @@ function shadowedAlternatives(mine: MineGrammar): string[] {
 
 // run from the Term root, the way every other term gate is (the `@term/*` path aliases resolve there)
 const TERM = TERM_ROOT
-const MILL = join(TERM, 'deck/mill/code/tree')
+const MILL = join(TERM, 'deck/grammar/code/tree')
 const DECK = join(TERM, 'deck')
 
 // Every package's `.tree` code, not just the stdlib. The stdlib is the biggest pool but it is not the widest:
-// `deck/site` writes `hook </path>` routes, `deck/face` writes views, `deck/zone` writes its own dialect. A
+// `deck/application` writes `hook </path>` routes, `deck/interface` writes views, `deck/zone` writes its own dialect. A
 // reader proven on one package is a reader proven on one package.
 //
 // READ FROM THE DIRECTORY, never a written list. This used to be twelve names typed out, and the three it did
@@ -328,7 +328,7 @@ const NAMED_SKIP: Record<string, string> = {
 // it produces is not a program either, which is quirk 5's family.
 //
 // `view` came OFF this list on 2026-08-31. It is the component head in the code role, `view-rename` is done, and
-// the component is a real grammar now (deck/mill/code/tree/code/view/) with a real bridge, so those files are
+// the component is a real grammar now (deck/grammar/code/tree/code/view/) with a real bridge, so those files are
 // measured rather than skipped. Skipping them hid 639 disagreements, more than a quarter of everything left.
 const STYLE_DIALECT = /^(face|tone)\b/m
 
@@ -477,9 +477,9 @@ function checkGrammar(
 // The build walk's own rule: a `draft.tree` in a directory shelves that directory and everything under it, and
 // a `mark draft` line (or the old `note draft`) shelves one file. A shelved module is not in the build, so it is not something the reader
 // is asked to agree about either. The per-file marker was honoured here from the start and the DIRECTORY one was
-// not, which is how three half-written `lace` files in `deck/mill/code/text/html/` (shelved by their own
+// not, which is how three half-written `lace` files in `deck/grammar/code/text/html/` (shelved by their own
 // `draft.tree` since before this gate existed) were counted against the grammar as unbuilt constructs.
-// See `findTreeFiles` in deck/call/code/make.ts.
+// See `findTreeFiles` in deck/cli/code/make.ts.
 function walk(dir: string, into: string[] = []): string[] {
   if (existsSync(join(dir, 'draft.tree'))) {
     return into
@@ -596,7 +596,7 @@ async function main(): Promise<void> {
   // A file whose role rule carries `mark lean` is read with the lean surface, as the compiler reads it
   // (compile/mill.ts): the role's lean flag and the grammar's `mark lean` rules both go to the bridge. Without them a
   // lean property head is built as a call, and a head that names a statement (`note(note)`, a field called `note` in
-  // deck/call/code/work/hook/parsing.tree) is refused, though the build reads it (item term-self-host-001-1224).
+  // deck/cli/code/work/hook/parsing.tree) is refused, though the build reads it (item term-self-host-001-1224).
   const leans = new Map<string, boolean>()
   const leanRules = readLeanRules(
     parse({ file: 'mine.tree', text: grammar.mineText }).tree as never,
@@ -676,7 +676,7 @@ async function main(): Promise<void> {
       continue
     }
 
-    // a format grammar's `mine.tree` (deck/mill/code/text, blob) is no program: the build generates the reader it
+    // a format grammar's `mine.tree` (deck/grammar/code/text, blob) is no program: the build generates the reader it
     // describes and mills THAT (call/code/make.ts `buildable`), so this compares what the build compiles. Milling the
     // grammar itself as code read the LaTeX grammar's `send` rename as a call to a task named `send` (2026-10-06)
     const asBuilt = buildable(file, source, roles.get(file) ?? '')

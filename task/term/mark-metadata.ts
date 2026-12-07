@@ -23,17 +23,17 @@
 
 import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
-import { compileText, emitTypescript } from '@term/make/host/port/code/compile/program-entry'
-import { emitRust as emitRustPort } from '@term/make/host/port/code/compile/rust-program'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { makeRoleReader } from '@term/call/host/port/code/work/build/role-reading'
-import { memoHands, projectRequest } from '@term/call/host/port/code/work/build/project-compiling'
-import { freshParseMemo } from '@term/make/host/port/code/compile/loading-parses'
-import type { CompileCache } from '@term/make/host/port/code/compile/cache-store'
-import { projectCache } from '@term/call/host/port/code/work/cache/compile-store'
-import { compileCacheState } from '@term/call/host/port/code/work/cache/node-compile-cache'
-import { noteMetadataSites } from '@term/make/code/check/note-metadata'
-import { parse, printTree } from '@term/make/code/parser/tree'
+import { compileText, emitTypescript } from '@term/compiler/host/port/code/compile/program-entry'
+import { emitRust as emitRustPort } from '@term/compiler/host/port/code/compile/rust-program'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { makeRoleReader } from '@term/cli/host/port/code/work/build/role-reading'
+import { memoHands, projectRequest } from '@term/cli/host/port/code/work/build/project-compiling'
+import { freshParseMemo } from '@term/compiler/host/port/code/compile/loading-parses'
+import type { CompileCache } from '@term/compiler/host/port/code/compile/cache-store'
+import { projectCache } from '@term/cli/host/port/code/work/cache/compile-store'
+import { compileCacheState } from '@term/cli/host/port/code/work/cache/node-compile-cache'
+import { noteMetadataSites } from '@term/compiler/code/check/note-metadata'
+import { parse, printTree } from '@term/compiler/code/parser/tree'
 import { TERM_ROOT, parentPaths } from './root'
 
 const TERM = TERM_ROOT
@@ -59,7 +59,7 @@ function trees(dir: string, out: string[]): void {
   }
 
   for (const name of readdirSync(dir).sort()) {
-    // `host/` beside a deck.tree is build output, and `deck/host` is the @term/host PACKAGE, which is source
+    // `host/` beside a deck.tree is build output, and `deck/data` is the @term/data PACKAGE, which is source
     const output = name === 'host' ? existsSync(join(dir, 'deck.tree')) : SKIP.has(name)
 
     if (output || name.endsWith('-cache')) {

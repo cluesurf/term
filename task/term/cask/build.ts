@@ -7,18 +7,18 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { build, type Plugin } from 'esbuild'
-import { nativeEnvOf } from '@term/make/host/port/code/compile/native-env'
-import { compileText, emitTypescript, textRequest } from '@term/make/host/port/code/compile/program-entry'
-import { nativePrelude } from '@term/make/host/port/code/compile/runtime-prelude'
-import { emitSwift, swiftListText, swiftMapText } from '@term/make/host/port/code/compile/swift-program'
-import { projectHands } from '@term/call/host/port/code/work/build/project-compiling'
-import { makeProjectResolver } from '@term/call/host/port/code/work/build/project-resolving'
-import { runningStdlibBase } from '@term/call/host/port/code/work/build/project-search'
+import { nativeEnvOf } from '@term/compiler/host/port/code/compile/native-env'
+import { compileText, emitTypescript, textRequest } from '@term/compiler/host/port/code/compile/program-entry'
+import { nativePrelude } from '@term/compiler/host/port/code/compile/runtime-prelude'
+import { emitSwift, swiftListText, swiftMapText } from '@term/compiler/host/port/code/compile/swift-program'
+import { projectHands } from '@term/cli/host/port/code/work/build/project-compiling'
+import { makeProjectResolver } from '@term/cli/host/port/code/work/build/project-resolving'
+import { runningStdlibBase } from '@term/cli/host/port/code/work/build/project-search'
 import { nativeFlags } from './native-flags'
 import { TERM_ROOT } from '../root'
 
 export const TERM = TERM_ROOT
-export const CASK = join(TERM, 'deck/cask')
+export const CASK = join(TERM, 'deck/native')
 export const OUT = join(TERM, 'tmp/cask')
 
 const readRuntime = (
