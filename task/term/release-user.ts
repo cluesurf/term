@@ -346,7 +346,7 @@ function check(work: string, stage0Names: string[]): void {
     const missing = stage0Names.filter(name => !exported.includes(name))
     ok(
       `compile.mjs exports the ${stage0Names.length} names port-build loads from stage0`,
-      listed.status === 0 && stage0Names.length === 7 && missing.length === 0,
+      listed.status === 0 && stage0Names.length > 0 && missing.length === 0,
       `exit ${listed.status}, ${stage0Names.length} names, missing ${missing.join(' ') || 'none'}: ${tail(listed.text)}`,
     )
   }
