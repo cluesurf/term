@@ -1,0 +1,856 @@
+# `term run boot`: fetch the stage0 boot.tree pins, verify it, and run the fixpoint chain with it.
+# Ported from task/term/boot.ts to pure Term.
+#
+# boot.tree, at the Term root, read through its mill (deck/grammar/code/tree/boot/mine.tree), never by hand:
+#
+#   boot
+#     code <2.10.0>
+#     site <oci://ghcr.io/cluesurf/term/code@sha256:...>
+#
+# THE DIGEST IS THE TRUST ANCHOR. It is the release's image index digest, which covers every platform at once. This
+# tool reads the index under the version tag and refuses unless the registry serves exactly that digest, then reads
+# this platform's manifest and config, checks the signature over the layer (toolchain-release.tree `read-release`) and
+# the signer against the scope's key set (key-trust.tree `trusted-keys`), downloads the layer and checks its sha256,
+# and takes term/host/compile.mjs out of it: stage0, the bundle of the release tree. The folder holding it goes to
+# `task/fixpoint.tree --stage0 <dir>`, which builds stage1 and stage2 with it.
+#
+# A site with no digest is refused: a pin with no digest anchors nothing.
+#
+# --install puts that fetched compile.mjs where task/launch.mjs and port-build load stage0:
+# `.base/@term/code/stage0/<id>/compile.mjs` in the user home, `<id>` being task/stage0.json's id, and only when the
+# fetched bytes hash to that id. It runs no fixpoint. A file already there with those bytes is kept and nothing is
+# fetched. A file there with other bytes is refused and left as it is.
+#
+#   term boot task/boot.tree -- boot                         fetch, verify, then fixpoint --stage0 <dir>
+#   term boot task/boot.tree -- boot --fetch-only            fetch and verify, print the folder, run nothing
+#   term boot task/boot.tree -- boot --install               fetch, verify, install as the pinned stage0, run nothing
+#   term boot task/boot.tree -- boot --boot <file>           another boot.tree (a fixture)
+#   --only <text>, --out <dir>, --jobs <n>, --targets ts,rust   handed to fixpoint as they are
+#
+# Exit 0 when fixpoint holds (or the fetch did with --fetch-only, or the install did with --install), 1 when a pin is
+# refused or fixpoint finds a difference, 2 on usage, else fixpoint's own exit.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/environment
+  find variable
+  find has-variable
+  find directory
+
+load @term/base/process
+  find exit
+
+load @term/base/list
+  find list
+  find join
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/text
+  find trim
+  find starts-with
+  find ends-with
+  find substring
+
+load @term/base/bytes
+  find bytes
+  find length, name bytes-length
+
+load @term/base/exception
+  find failure
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/compile/mill-running
+  find read-mine-grammar
+  find run-mine
+  find mill-capture
+
+load @term/package/oci/oci-failure
+  find oci-failure
+
+load @term/package/oci/registry-transport
+  find oci-transport
+  find manifest-request
+  find blob-request
+  find fetched-manifest
+
+load @term/package/oci/toolchain-release
+  find current-platform
+  find read-release
+  find release-route
+  find release-read
+
+load @term/package/oci/oci-routing
+  find transport-for
+  find trust-dir
+  find oci-route
+
+load @term/package/oci/key-trust
+  find trusted-keys
+  find trusted-key-set
+
+load @term/cli/work/small/home-folder
+  find user-home
+
+dock load
+  load <node:fs>, name node-fs
+  load <node:path>, name node-path
+
+# ---- the constants ----
+
+task package-name
+  like text
+
+  back <@term/code>
+
+task usage-line
+  like text
+
+  back <usage: boot [--boot \<boot.tree\>] [--fetch-only | --install] [--only \<text\>] [--out \<dir\>] [--jobs \<n\>] [--targets ts,rust]>
+
+# the largest payload a release layer may be, as version-install.tree reads one (512 MiB)
+task layer-limit
+  like number
+
+  back 536870912
+
+# ---- the shapes ----
+
+form boot-pin
+  link file, like text
+  link version, like text
+  link site, like text
+  link host, like text
+  link repository, like text
+  link digest, like text
+
+form moved-state
+  mark shared
+  link reason, like text
+
+# a refusal: one line naming the pin and the reason, caught at the command boundary and reported as exit 1
+form boot-refusal
+  like failure
+    bind note, <boot pin refused>
+
+# ---- the host values Term has no word for ----
+
+bind resolved-from
+  take base, like text
+  take given, like text
+  like text
+  case node
+    text <<process.getBuiltinModule("node:path").resolve($base, $given)>>
+
+bind sha-bytes
+  take data, like dynamic
+  like text
+  case node
+    text <<process.getBuiltinModule("node:crypto").createHash("sha256").update($data).digest("hex")>>
+
+bind read-bytes
+  take path, like text
+  like dynamic
+  case node
+    text <<process.getBuiltinModule("node:fs").readFileSync($path)>>
+
+bind bytes-equal
+  take left, like dynamic
+  take right, like dynamic
+  like boolean
+  case node
+    text <<Buffer.from($left).equals(Buffer.from($right))>>
+
+bind write-bytes
+  take path, like text
+  take data, like dynamic
+  like void
+  case node
+    text <<process.getBuiltinModule("node:fs").writeFileSync($path, $data)>>
+
+bind make-folder
+  take path, like text
+  like void
+  case node
+    text <<void process.getBuiltinModule("node:fs").mkdirSync($path, { recursive: true })>>
+
+bind remove-path
+  take path, like text
+  like void
+  case node
+    text <<void process.getBuiltinModule("node:fs").rmSync($path, { recursive: true, force: true })>>
+
+bind process-id
+  like number
+  case node
+    text <<process.pid>>
+
+bind host-platform
+  like text
+  case node
+    text <<process.platform>>
+
+bind host-arch
+  like text
+  case node
+    text <<process.arch>>
+
+bind host-env
+  like dynamic
+  case node
+    text <<process.env>>
+
+bind route-env-with
+  take registry, like text
+  like dynamic
+  case node
+    text <<({ ...process.env, TERM_RELEASE_REGISTRY: $registry })>>
+
+bind parse-json-id
+  take text, like text
+  like text
+  case node
+    text <<(() => { const id_ = JSON.parse($text)?.id; return typeof id_ === "string" ? id_ : "" })()>>
+
+bind is-semver
+  take text, like text
+  like boolean
+  case node
+    text <</^\d+\.\d+\.\d+$/.test($text)>>
+
+bind is-sha256-hex
+  take text, like text
+  like boolean
+  case node
+    text <</^[a-f0-9]{64}$/.test($text)>>
+
+# parse `oci://<host>/<repository>[@sha256:<64 hex>]` into `[host, repository, digest]` or empty list
+bind parse-oci-site
+  take site, like text
+  like list, like text
+  case node
+    text <<(() => { const hit_ = /^oci:\/\/([^/@]+)\/([a-z0-9._/-]+?)(?:@(sha256:[a-f0-9]{64}))?$/.exec($site); return hit_ ? [hit_[1], hit_[2], hit_[3] ?? ""] : [] })()>>
+
+bind list-item-at
+  take items, like list, like text
+  take at, like number
+  like text
+  case node
+    text <<($items[$at] ?? "")>>
+
+bind has-text
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+  case node
+    text <<$items.includes($wanted)>>
+
+bind strip-suffix
+  take text, like text
+  take suffix, like text
+  like text
+  case node
+    text <<($text.endsWith($suffix) ? $text.slice(0, -$suffix.length) : $text)>>
+
+bind strip-prefix
+  take text, like text
+  take prefix, like text
+  like text
+  case node
+    text <<($text.startsWith($prefix) ? $text.slice($prefix.length) : $text)>>
+
+bind untar-entry
+  take archive, like text
+  take staging, like text
+  take entry, like text
+  like number
+  case node
+    text <<(() => { const ran_ = process.getBuiltinModule("node:child_process").spawnSync("tar", ["-xzf", $archive, "-C", $staging, $entry], { encoding: "utf8" }); return ran_.status === null ? 1 : ran_.status })()>>
+
+bind spawn-inherited
+  take command, like text
+  take arguments, like list, like text
+  take cwd, like text
+  like number
+  case node
+    text <<(() => { const ran_ = process.getBuiltinModule("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, stdio: "inherit" }); return ran_.status === null ? 3 : ran_.status })()>>
+
+bind node-program
+  like text
+  case node
+    text <<process.execPath>>
+
+bind is-boot-refusal
+  take problem, like dynamic
+  like boolean
+  case node
+    text <<($problem?.form === "boot-refusal")>>
+
+bind refusal-thing
+  take problem, like dynamic
+  like text
+  case node
+    text <<String($problem?.link?.thing ?? "")>>
+
+bind reason-of
+  take problem, like dynamic
+  like text
+  case node
+    text <<(() => { const thing_ = $problem?.link?.thing; if (typeof thing_ === "string" && thing_ !== "") return thing_; if ($problem instanceof Error) return $problem.message; return String($problem) })()>>
+
+bind raise-again
+  take problem, like dynamic
+  like void
+  case node
+    text <<(() => { throw $problem })()>>
+
+# ---- the root and working folder ----
+
+task term-root
+  like text
+
+  save named, trim(variable(<TERM_ROOT>))
+  fork test, is-unequal(named, <>)
+    hold
+      back resolved-from(directory(), named)
+  save start, directory()
+  save at, start
+  save found, <>
+  save looking, true
+  walk test
+    hook test, looking
+    hook step
+      fork test, node-fs/exists-sync(node-path/join(at, <boot.tree>))
+        hold
+          save found, at
+          save looking, false
+        miss
+          fork test, node-fs/exists-sync(node-path/join(at, <task>, <term>, <root.ts>))
+            hold
+              save found, at
+              save looking, false
+            miss
+              save up, node-path/dirname(at)
+              fork test, is-equal(up, at)
+                hold
+                  save looking, false
+                miss
+                  save at, up
+  fork test, is-equal(found, <>)
+    hold
+      back start
+  back found
+
+task caller-cwd
+  like text
+
+  fork test, has-variable(<INIT_CWD>)
+    hold
+      save given, trim(variable(<INIT_CWD>))
+      fork test, is-unequal(given, <>)
+        hold
+          back given
+  back directory()
+
+task usage-fail
+  take message, like text
+  like void
+
+  error(<{message}\n{usage-line()}>)
+  exit(2)
+
+task refuse-boot
+  take message, like text
+  like void
+
+  halt boot-refusal
+    bind thing, message
+
+# ---- reading boot.tree through its mill ----
+
+task text-captures-at
+  take table, like hash, like text, like list, like mill-capture
+  take site, like text
+  like list, like text
+
+  save found, make list
+  fork test, not(table/has(site))
+    hold
+      back found
+  save captures, table/get(site)
+  walk captures
+    take capture
+    sift capture
+      case match
+        link rule
+        link inner
+        fork test, inner/has(<text>)
+          hold
+            save texts, inner/get(<text>)
+            fork test, is-above(texts/length, 0)
+              hold
+                save first, texts/0
+                sift first
+                  case text
+                    link value
+                    found/push(value)
+                  miss
+                    turn next
+      miss
+        turn next
+  back found
+
+task read-boot
+  take root, like text
+  take file, like text
+  like boot-pin
+
+  save grammar-file, node-path/join(root, <deck>, <grammar>, <code>, <tree>, <boot>, <mine.tree>)
+  save grammar-text, node-fs/read-file-sync(grammar-file, <utf8>)
+  save grammar-parsed
+    parse
+      make token-source
+        bind file, <boot-mine.tree>
+        bind text, grammar-text
+  save grammar, read-mine-grammar(grammar-parsed/tree)
+
+  fork test, not(node-fs/exists-sync(file))
+    hold
+      refuse-boot(<{file}: there is no boot.tree>)
+
+  save boot-text, node-fs/read-file-sync(file, <utf8>)
+  save parsed
+    parse
+      make token-source
+        bind file, <boot.tree>
+        bind text, boot-text
+  fork test, not(parsed/ok)
+    hold
+      refuse-boot(<{file}: not a boot pin (boot, then code \<version\> and site \<oci://...\>)>)
+
+  save mined, run-mine(grammar, <boot-file>, parsed/tree)
+  fork test, not(mined/ok)
+    hold
+      refuse-boot(<{file}: not a boot pin (boot, then code \<version\> and site \<oci://...\>)>)
+
+  fork test, not(mined/match/has(<boot>))
+    hold
+      refuse-boot(<{file}: a boot pin is one boot with one code and one site>)
+
+  save boots, mined/match/get(<boot>)
+  fork test, is-unequal(boots/length, 1)
+    hold
+      refuse-boot(<{file}: a boot pin is one boot with one code and one site>)
+
+  save codes, make list
+  save sites, make list
+  save first-boot, boots/0
+  sift first-boot
+    case match
+      link rule
+      link inner
+      save codes, text-captures-at(inner, <code>)
+      save sites, text-captures-at(inner, <site>)
+    miss
+      refuse-boot(<{file}: a boot pin is one boot with one code and one site>)
+
+  fork test, or(is-unequal(codes/length, 1), is-unequal(sites/length, 1))
+    hold
+      refuse-boot(<{file}: a boot pin is one boot with one code and one site>)
+
+  save version, list-item-at(codes, 0)
+  save site, list-item-at(sites, 0)
+  save parts, parse-oci-site(site)
+  fork test, or(not(is-semver(version)), is-equal(parts/length, 0))
+    hold
+      refuse-boot(<{file}: code \<{version}\> site \<{site}\> is not a version and an oci://\<host\>/\<repository\>[@sha256:\<digest\>] site>)
+
+  back
+    make boot-pin
+      bind file, file
+      bind version, version
+      bind site, site
+      bind host, list-item-at(parts, 0)
+      bind repository, list-item-at(parts, 1)
+      bind digest, list-item-at(parts, 2)
+
+# ---- fetching and verifying the pinned release ----
+
+task pinned-transport
+  take served, like oci-transport
+  take pin, like boot-pin
+  take moved, like moved-state
+  like oci-transport
+
+  save checked-manifest
+    task
+      mark async
+      take asked, like manifest-request
+      like maybe, like fetched-manifest
+      save got, served/get-manifest(asked)
+      sift got
+        case some
+          link fetched
+          fork test, and(and(is-equal(asked/repository, pin/repository), is-equal(asked/reference, pin/version)), is-unequal(fetched/digest, pin/digest))
+            hold
+              save message, <{pin/host}/{pin/repository}:{pin/version} serves the index {fetched/digest}, not the pinned one>
+              save moved/reason, message
+              halt oci-failure
+                bind thing, message
+        case none
+          save absent, 0
+      back got
+
+  back
+    make oci-transport
+      bind label, served/label
+      bind has-blob, served/has-blob
+      bind get-blob, served/get-blob
+      bind put-blob, served/put-blob
+      bind get-manifest, checked-manifest
+      bind put-manifest, served/put-manifest
+      bind list-tags, served/list-tags
+      bind referrers, served/referrers
+
+task fetch-pinned
+  mark async
+  take pin, like boot-pin
+  like text
+
+  save pkg, package-name()
+  fork test, not(ends-with(pin/repository, </code>))
+    hold
+      refuse-boot(<{pin/digest}: the site {pin/site} is not a {pkg} repository (\<namespace\>/code)>)
+
+  save namespace, strip-suffix(pin/repository, </code>)
+  save override-env, route-env-with(<oci://{pin/host}/{namespace}>)
+  save route, release-route(pkg, make(some, override-env))
+  fork test, is-unequal(route/repository/name, pin/repository)
+    hold
+      refuse-boot(<{pin/digest}: {pkg} routes to {route/repository/name} on {pin/host}, not the pinned {pin/repository}>)
+
+  save platform, <>
+  sift current-platform()
+    case some
+      link found
+      save platform, found
+    case none
+      refuse-boot(<{pin/digest}: no release is built for {host-platform()}-{host-arch()}>)
+
+  save served, transport-for(pin/host, false)
+  save moved, make(moved-state, bind(reason, <>))
+  save transport, pinned-transport(served, pin, moved)
+
+  save release-found, make none
+  save trusted-found, make none
+  fork
+    mark unsafe
+    save got-release, read-release(transport, pin/repository, pkg, pin/version, platform)
+    save release-found, make(some, got-release)
+    save trusted-found, trusted-keys(transport, route/keys-repository, route/scope, pin/host, trust-dir(), host-env())
+  halt take
+    take problem
+    fork test, is-unequal(moved/reason, <>)
+      hold
+        refuse-boot(<{pin/digest}: {moved/reason}>)
+    refuse-boot(<{pin/digest}: {reason-of(problem)}>)
+
+  save layer-digest, <>
+  save layer-size, 0
+  save signer-key, <>
+  sift release-found
+    case some
+      link rel
+      save layer-digest, rel/layer
+      save layer-size, rel/size
+      save signer-key, rel/config/key
+    case none
+      refuse-boot(<{pin/digest}: release metadata could not be read>)
+
+  save trusted-keys-list, make list
+  save trusted-source, <>
+  sift trusted-found
+    case some
+      link found-keys
+      save trusted-keys-list, found-keys/keys
+      save trusted-source, found-keys/source
+    case none
+      refuse-boot(<{pin/digest}: {route/scope} publishes no key set at {pin/host}/{route/keys-repository}>)
+
+  fork test, not(has-text(trusted-keys-list, signer-key))
+    hold
+      refuse-boot(<{pin/digest}: {pkg}@{pin/version} for {platform} is signed by a key outside the key set of {route/scope} ({trusted-source})>)
+
+  save blob-found, make none
+  fork
+    mark unsafe
+    save asked-blob
+      make blob-request
+        bind repository, pin/repository
+        bind digest, layer-digest
+        bind size, make(some, layer-size)
+        bind limit, layer-limit()
+    save got-blob, transport/get-blob(asked-blob)
+    save blob-found, make(some, got-blob)
+  halt take
+    take problem
+    refuse-boot(<{pin/digest}: the {platform} layer {layer-digest} could not be read: {reason-of(problem)}>)
+
+  save blob-bytes, read-bytes(pin/file)
+  save blob-size, 0
+  sift blob-found
+    case some
+      link got
+      save blob-bytes, got
+      save blob-size, bytes-length(got)
+    case none
+      refuse-boot(<{pin/digest}: the {platform} layer {layer-digest} could not be read>)
+
+  save got-sha, sha-bytes(blob-bytes)
+  fork test, is-unequal(<sha256:{got-sha}>, layer-digest)
+    hold
+      refuse-boot(<{pin/digest}: the {platform} layer downloaded as sha256:{got-sha}, and the signed manifest names {layer-digest}>)
+
+  log(<term:boot: {pkg} {pin/version} {platform}: index {pin/digest} as pinned, layer {layer-digest} ({blob-size} bytes), signed by a key of {route/scope} ({trusted-source})>)
+
+  save home-parts, make list
+  home-parts/push(<boot>)
+  home-parts/push(strip-prefix(pin/digest, <sha256:>))
+  home-parts/push(platform)
+  save target, user-home(home-parts)
+  save staging, <{target}.{process-id()}>
+  save archive, node-path/join(staging, <layer.tar.gz>)
+  save inner, node-path/join(<term>, <host>, <compile.mjs>)
+
+  make-folder(staging)
+  write-bytes(archive, blob-bytes)
+  save status, untar-entry(archive, staging, inner)
+  remove-path(archive)
+
+  save extracted, node-path/join(staging, inner)
+  fork test, or(is-unequal(status, 0), not(node-fs/exists-sync(extracted)))
+    hold
+      remove-path(staging)
+      refuse-boot(<{pin/digest}: {pkg}@{pin/version} for {platform} carries no {inner}, so it is no stage0>)
+
+  save fetched, read-bytes(extracted)
+  fork test, node-fs/exists-sync(target)
+    hold
+      save kept, node-path/join(target, inner)
+      save same, false
+      fork test, node-fs/exists-sync(kept)
+        hold
+          save same, bytes-equal(read-bytes(kept), fetched)
+      remove-path(staging)
+      fork test, not(same)
+        hold
+          refuse-boot(<{pin/digest}: {target} holds other bytes than this release: left as it is>)
+    miss
+      make-folder(node-path/dirname(target))
+      node-fs/rename-sync(staging, target)
+
+  back node-path/join(target, <term>, <host>)
+
+# ---- stage0 pin install ----
+
+task pinned-id
+  take root, like text
+  like text
+
+  save pin-file, node-path/join(root, <task>, <stage0.json>)
+  fork test, not(node-fs/exists-sync(pin-file))
+    hold
+      refuse-boot(<{pin-file}: there is no stage0 pin>)
+  save id, parse-json-id(node-fs/read-file-sync(pin-file, <utf8>))
+  fork test, not(is-sha256-hex(id))
+    hold
+      refuse-boot(<{pin-file}: its id is no sha256>)
+  back id
+
+task stage0-file
+  take id, like text
+  like text
+
+  save parts, make list
+  parts/push(<stage0>)
+  parts/push(id)
+  parts/push(<compile.mjs>)
+  back user-home(parts)
+
+task is-installed
+  take file, like text
+  take id, like text
+  like boolean
+
+  fork test, not(node-fs/exists-sync(file))
+    hold
+      back false
+  save held, sha-bytes(read-bytes(file))
+  fork test, is-unequal(held, id)
+    hold
+      refuse-boot(<{id}: {file} holds other bytes (sha256 {held}), left as it is>)
+  back true
+
+task install-stage0
+  take pin, like boot-pin
+  take fetched, like text
+  take id, like text
+  take file, like text
+  like void
+
+  save bytes, read-bytes(node-path/join(fetched, <compile.mjs>))
+  save got, sha-bytes(bytes)
+  fork test, is-unequal(got, id)
+    hold
+      refuse-boot(<{pin/digest}: {package-name()}@{pin/version}'s compile.mjs is sha256 {got}, and task/stage0.json pins {id}>)
+
+  save staging, <{file}.{process-id()}>
+  make-folder(node-path/dirname(file))
+  write-bytes(staging, bytes)
+  node-fs/rename-sync(staging, file)
+  log(<term:boot: installed stage0 {id} at {file}>)
+
+# ---- the command ----
+
+task boot-command
+  mark async
+  take boot, like text
+  take fetch-only, like boolean
+  take install, like boolean
+  take only, like text
+  take out, like text
+  take jobs, like text
+  take targets, like text
+  like void
+
+  fork test, and(install, fetch-only)
+    hold
+      usage-fail(<--install and --fetch-only are two ways to run nothing after the fetch: give one>)
+
+  save root, term-root()
+  save cwd, caller-cwd()
+  save boot-file, node-path/join(root, <boot.tree>)
+  fork test, is-unequal(boot, <>)
+    hold
+      save boot-file, resolved-from(cwd, boot)
+
+  save stage0, <>
+  save done, false
+  fork
+    mark unsafe
+    save pin, read-boot(root, boot-file)
+    fork test, is-equal(pin/digest, <>)
+      hold
+        refuse-boot(<{pin/site}: boot.tree pins no image index digest, so it anchors no release>)
+
+    fork test, install
+      hold
+        save id, pinned-id(root)
+        save target, stage0-file(id)
+        fork test, is-installed(target, id)
+          hold
+            log(<term:boot: stage0 {id} is installed at {target}: nothing to do>)
+          miss
+            save fetched, fetch-pinned(pin)
+            install-stage0(pin, fetched, id, target)
+        save done, true
+      miss
+        save stage0, fetch-pinned(pin)
+        save digest, sha-bytes(read-bytes(node-path/join(stage0, <compile.mjs>)))
+        log(<term:boot: stage0 {digest} at {stage0}>)
+  halt take
+    take problem
+    fork test, is-boot-refusal(problem)
+      hold
+        error(<term:boot: refused {refusal-thing(problem)}>)
+        exit(1)
+    raise-again(problem)
+
+  fork test, or(done, fetch-only)
+    hold
+      back
+
+  save passed, make list
+  fork test, is-unequal(only, <>)
+    hold
+      passed/push(<--only>)
+      passed/push(only)
+  fork test, is-unequal(out, <>)
+    hold
+      passed/push(<--out>)
+      passed/push(resolved-from(cwd, out))
+  fork test, is-unequal(jobs, <>)
+    hold
+      passed/push(<--jobs>)
+      passed/push(jobs)
+  fork test, is-unequal(targets, <>)
+    hold
+      passed/push(<--targets>)
+      passed/push(targets)
+
+  save shown-passed, <>
+  fork test, is-above(passed/length, 0)
+    hold
+      save shown-passed, < {join(passed, < >)}>
+
+  log(<term:boot: fixpoint --stage0 {stage0}{shown-passed}>)
+  save run-args, make list
+  run-args/push(node-path/join(root, <host>, <line.js>))
+  run-args/push(<boot>)
+  run-args/push(node-path/join(root, <task>, <fixpoint.tree>))
+  run-args/push(<-->)
+  run-args/push(<fixpoint>)
+  run-args/push(<--stage0>)
+  run-args/push(stage0)
+  walk passed
+    take flag
+    run-args/push(flag)
+
+  save code, spawn-inherited(node-program(), run-args, root)
+  fork test, is-unequal(code, 0)
+    hold
+      exit(code)
+
+# ---------------------------------------------------------------- the console
+
+# Fetch the stage0 release boot.tree pins, verify its digest and signature, and run the fixpoint chain
+hook boot
+  # another boot.tree file (default boot.tree at the Term root)
+  take boot
+    like text
+    bind <>
+  # fetch and verify stage0, print its folder, and stop
+  take fetch-only
+    like boolean
+    bind code false
+  # fetch, verify, and install as the pinned stage0 in ~/.base/@term/code/stage0/<id>/compile.mjs
+  take install
+    like boolean
+    bind code false
+  # filter modules handed to fixpoint (smoke run)
+  take only
+    like text
+    bind <>
+  # output folder handed to fixpoint
+  take out
+    like text
+    bind <>
+  # parallel Rust emit jobs handed to fixpoint
+  take jobs
+    like text
+    bind <>
+  # targets handed to fixpoint (ts, rust, or ts,rust)
+  take targets
+    like text
+    bind <ts,rust>
+  task boot-command

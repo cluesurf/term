@@ -14,7 +14,7 @@
   term
 </h3>
 <p align='center'>
-  Typed Expressions for Reliable Models
+  A reactive modeling language Ψ
 </p>
 
 <br/>
@@ -23,10 +23,10 @@
 
 ## Introduction
 
-**Term** (Typed Expressions for Reliable Models) is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts fast.
+**Term** is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts fast.
 
 - **Four native targets from one source** compiling to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps with no virtual machine or custom rendering engine.
-- **Formal modeling built into the base** combining algebraic data types, refinement types, linear ownership, explicit checked errors, and verified invariants checked ahead of time (list bounds, division by zero, loop termination, and custom theorems) with optional Lean 4 export (`term hold --lean`).
+- **Formal modeling built into the base** combining algebraic data types, refinement types, linear ownership, explicit checked errors, and verified invariants checked ahead of time (list bounds, division by zero, loop termination, and custom theorems) with optional Lean 4 export (`term prove --lean`).
 - **Customizable embedded syntax and DSLs** defined directly with grammar rules inside `.tree` files, letting you design minimal domain languages and data models without external preprocessors.
 - **Custom text and binary grammars** written declaratively and compiled straight into optimized target-language parsers and printers.
 - **Reactive native UI and device APIs** compiling declarative components and fine-grained reactive state straight to DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, alongside typed OS and device bindings.
@@ -63,7 +63,7 @@ task area
       back multiply(width, height)
 ```
 
-`term make --emit <node|rust|swift|kotlin> <file.tree>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/explore!) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
+`term build --emit <node|rust|swift|kotlin> <file.tree>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/explore!) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
 
 TypeScript emits a discriminated union and a branch on `form`:
 
@@ -152,7 +152,7 @@ Xcode builds the Swift directly, Gradle builds the Kotlin directly, and Cargo bu
 
 ## Proofs before code runs
 
-A unit test checks a program on the inputs someone thought to write. `term hold` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items/0` reads index 0 of `items`, and `save` binds a local variable:
+A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items/0` reads index 0 of `items`, and `save` binds a local variable:
 
 ```tree
 task first
@@ -169,7 +169,7 @@ task newest
   back first(scores)
 ```
 
-`term make` compiles without running the proof pass, because `first` works on any non-empty list and leaves the non-empty check to its callers. `newest` passes an empty list, so `term hold` rejects the call and points to the exact line:
+`term build` compiles without running the proof pass, because `first` works on any non-empty list and leaves the non-empty check to its callers. `newest` passes an empty list, so `term prove` rejects the call and points to the exact line:
 
 ```
 ✗ prove This read is not shown to be inside the list: it does not follow from
@@ -185,7 +185,7 @@ task newest
     1 not proven and not in hold.json
 ```
 
-Give `scores` two numbers and run `term hold` again:
+Give `scores` two numbers and run `term prove` again:
 
 ```tree
 task first
@@ -207,12 +207,12 @@ task newest
   203ms · 1/1 obligations proven · 0 in the baseline
 ```
 
-No test was written for either case. `term hold` checks list bounds, non-zero divisors, and loop termination automatically (plus fixed-width integer bounds when `TERM_WIDTH_RANGES=1` is set). Any custom invariant beyond those is written as a `rule` and checked by the same proof checker.
+No test was written for either case. `term prove` checks list bounds, non-zero divisors, and loop termination automatically (plus fixed-width integer bounds when `TERM_WIDTH_RANGES=1` is set). Any custom invariant beyond those is written as a `rule` and checked by the same proof checker.
 
 What the checker proves versus what runs at run time:
 
-- **Proven ahead of time by `term hold`:** list bounds, non-zero divisors, loop termination, function preconditions (`have`), function guarantees (`must`), loop invariants, and explicit `rule` laws (skipping any recorded gaps listed in a project's `hold.json` baseline while printing a trust summary of impure functions, declared axioms, unverified recursion warnings, and intentionally infinite loops marked `mark roam`). `term hold --lean` exports kernel-only rules (rules proved directly inside the type kernel without solver steps) to Lean 4 and fails if Lean's `#print axioms` reports any axiom at all, including standard Lean axioms.
-- **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` / `__termIntStop` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term hold`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
+- **Proven ahead of time by `term prove`:** list bounds, non-zero divisors, loop termination, function preconditions (`have`), function guarantees (`must`), loop invariants, and explicit `rule` laws (skipping any recorded gaps listed in a project's `hold.json` baseline while printing a trust summary of impure functions, declared axioms, unverified recursion warnings, and intentionally infinite loops marked `mark roam`). `term prove --lean` exports kernel-only rules (rules proved directly inside the type kernel without solver steps) to Lean 4 and fails if Lean's `#print axioms` reports any axiom at all, including standard Lean axioms.
+- **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` / `__termIntStop` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term prove`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
 - **Assumed without proof:** native host bindings (`dock load`), non-linear polynomial solvers (Sturm sequences and cylindrical algebraic decomposition, which do not yet emit independently re-checked certificates, unlike the linear refutation and sum-of-squares solvers), and each platform's own compiler (`tsc`, `rustc`, `swiftc`, `kotlinc`).
 
 ## How Term differs
@@ -223,7 +223,7 @@ Every piece of Term overlaps with existing tools, and the difference is what hap
 | --- | --- |
 | Flutter, Dart, and React Native | Flutter ships its own Skia/Impeller rendering engine and Dart VM, and React Native runs a JavaScript runtime over a bridge. Term compiles straight to readable TypeScript, Rust, Swift, and Kotlin and drives each platform's own compiler and native controls (DOM, UIKit, AppKit, Android Views, Jetpack Compose, terminal grids) with no VM or custom renderer. |
 | Kotlin Multiplatform and Haxe | Kotlin Multiplatform ties builds to the JVM/Gradle toolchain and leaves UI and proofs outside the language. Haxe focuses on cross-compilation without dependent refinements, termination checking, linear ownership, or native platform UI. Term pairs four native backends with built-in formal verification, linear ownership, reactive native UI, and custom dialects. |
-| Lean, Rocq, and Dafny | Interactive theorem provers excel at mathematics and standalone verification, not shipping web, server, iOS, and Android apps with native UI and device APIs. Term keeps a small proof kernel and Lean 4 cross-check (`term hold --lean`) inside the same language you compile to production targets, so you can add proofs incrementally beside ordinary code. |
+| Lean, Rocq, and Dafny | Interactive theorem provers excel at mathematics and standalone verification, not shipping web, server, iOS, and Android apps with native UI and device APIs. Term keeps a small proof kernel and Lean 4 cross-check (`term prove --lean`) inside the same language you compile to production targets, so you can add proofs incrementally beside ordinary code. |
 | Rails, Next.js, and web frameworks | Full-stack web frameworks lock your domain model, routing, and templates into one runtime (Ruby or JavaScript) and leave native mobile, desktop, CLI tools, and formal safety rules to separate codebases. Term compiles web SSR, reactive views, HTTP routes, native mobile and desktop shells, and standalone Rust CLI binaries from one typed model. |
 | Writing Rust, Swift, Kotlin, and TypeScript directly | If you ship on one platform and want full access to its native idioms, use that language directly. Term exists both to learn by building a full compiler stack from first principles and to give builders a smaller, customizable language for modeling domain data, defining custom DSLs, proving invariants, and targeting multiple platforms from one source without four drifting rewrites. |
 | Why `.tree` syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive UI, text and binary grammars, and custom dialects directly inside one parser, formatter, and compiler pipeline. |
@@ -256,9 +256,9 @@ Manage multiple versions side by side per project:
 
 ```sh
 term --version          # print the active release version
-term self need 3.0.0    # pin the project's toolchain in deck.tree and lock.tree
+term self pin 3.0.0     # pin the project's toolchain in deck.tree and lock.tree
 term self update        # install the newest verified release beside the current one
-term self back          # switch back to the previous release with no download
+term self rollback      # switch back to the previous release with no download
 ```
 
 See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
@@ -268,15 +268,15 @@ See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, an
 The commands a project uses from day one:
 
 ```sh
-term wake hello          # scaffold a new project in ./hello
+term initialize hello    # scaffold a new project in ./hello
 cd hello
-term boot                # build and run (watches and restarts servers on save)
-term make                # compile the project
+term run                 # build and run (watches and restarts servers on save)
+term build               # compile the project
 term test                # run unit tests and property laws
-term hold                # verify bounds, divisors, termination, and rules
-term walk                # open the interactive REPL
-term save @scope/name    # add and install a dependency
-term load                # install dependencies pinned in lock.tree
+term prove               # verify bounds, divisors, termination, and rules
+term shell               # open the interactive REPL
+term add @scope/name     # add and install a dependency
+term install             # install dependencies pinned in lock.tree
 term --help              # list every command
 ```
 
@@ -320,7 +320,7 @@ task boot
   log greet(<ada>)
 ```
 
-Running `term boot` builds the project and executes `boot`:
+Running `term run` builds the project and executes `boot`:
 
 ```
 ● boot hello
@@ -403,10 +403,10 @@ Every `.tree` file moves through five stages:
 1. **Parse:** an error-recovering parser turns indented text into a generic concrete tree while keeping whitespace and comments intact for the formatter.
 2. **Lower syntax:** a declarative grammar (`mine.tree` and `mint.tree`) translates that tree into typed syntax nodes (AST), so code, UI views, data files, manifests, and binary/text formats all share one front end.
 3. **Resolve:** imports, per-file name disambiguation, argument-count and type overloads, and compile-time templates resolve across the module graph.
-4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.tree`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term hold`.
+4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.tree`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term prove`.
 5. **Emit:** shared intermediate representation (IR) optimization passes (folding constants, narrowing numeric ranges, hoisting list lengths, removing dead branches) feed target emitters that generate idiomatic source per platform. Incremental separate compilation caches per-unit results by content hash.
 
-`term make` emits TypeScript by default. Pass `--env <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.tree>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
+`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.tree>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
 
 ## Self-hosting
 
@@ -431,7 +431,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 ├── deck/
 │   ├── base/             @term/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
 │   ├── compiler/         @term/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
-│   ├── cli/              @term/cli              command-line interface, build driver, dev server, test & hold runners
+│   ├── cli/              @term/cli              command-line interface, build driver, dev server, test & prove runners
 │   ├── package/          @term/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
 │   ├── language-server/  @term/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
 │   ├── grammar/          @term/grammar          tree dialects, text/binary format readers, ahead-of-time grammar compiler
@@ -441,7 +441,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 │   ├── native/           @term/native           native desktop & mobile webview shell (window, bridge, device APIs)
 │   ├── platform/         @term/platform         typed host API bindings (browser DOM, Node, Apple, Android, Rust)
 │   ├── test/             @term/test             testing, property checks, differential compiler fuzzing, constraint-solver (SMT) helpers
-│   ├── benchmark/        @term/benchmark        the `term mark` cross-backend benchmark runner
+│   ├── benchmark/        @term/benchmark        the `term benchmark compare` cross-backend benchmark runner
 │   └── audit/            @term/audit            dependency, code, and security advisory scanning
 ├── test/                 cross-cutting .tree test suites (parser, check, compile, cli, native, server)
 ├── task/                 bootstrap, fixpoint, floor, native build, and release scripts
@@ -452,7 +452,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 
 ## Editor support
 
-`@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term make`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code (`cluesurf.term-code`).
+`@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term build`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code (`cluesurf.term-code`).
 
 Build and install the VS Code extension from a bootstrapped checkout (first installing dependencies and building `host/line.js` and the workspace packages at the repository root):
 
@@ -509,7 +509,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 | [Basics](https://term.surf/guides/basics) | installation, first program, tour, project layout, editor setup |
 | [Language](https://term.surf/guides/language) | syntax, values, tasks, forms, matching, errors, modules, async, templates, dialects |
 | [Types](https://term.surf/guides/types) | annotations, generics, inference, masks, gradual types, dependent kernel |
-| [Proofs](https://term.surf/guides/proofs) | `term hold`, contracts, theorems, induction, indexed families, Lean 4 export |
+| [Proofs](https://term.surf/guides/proofs) | `term prove`, contracts, theorems, induction, indexed families, Lean 4 export |
 | [Tests](https://term.surf/guides/tests) | unit tests, laws, property checks, fuzzing, benchmarks |
 | [Library](https://term.surf/guides/library) | `@term/base` module by module |
 | [Applications](https://term.surf/guides/applications) | web apps, `@term/interface`, `@term/native`, Compose, UIKit, terminal, backends |
