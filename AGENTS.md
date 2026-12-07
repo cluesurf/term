@@ -11,7 +11,7 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 | `@term/application` | `deck/application/` | web SSR/signals, HTTP routing, Canvas/2D/3D, Compose, UIKit, terminal |
 | `@term/audit` | `deck/audit/` | dependency, code, and security advisory scanning |
 | `@term/base` | `deck/base/` | the standard library |
-| `@term/benchmark` | `deck/benchmark/` | the `term mark` cross-backend benchmark runner |
+| `@term/benchmark` | `deck/benchmark/` | the `term benchmark compare` cross-backend benchmark runner |
 | `@term/cli` | `deck/cli/` | the CLI, built to `host/native/term` and `host/line.js` |
 | `@term/compiler` | `deck/compiler/` | parser, mill, type checker, proof kernel, IR optimizer, target emitters |
 | `@term/data` | `deck/data/` | the data dialect, JSON and binary codecs, typed encode/decode |
@@ -41,8 +41,8 @@ Every package lives under `deck/` and is named by the `deck <name>` line of its 
 | rebuild CLI bundles after compiler or CLI edits | `pnpm make:cli` (takes the line lock, runs `make:port` first) |
 | build native Rust CLI (`host/native/term`) | `pnpm make:native` (after `pnpm make:cli`) |
 | hold the line lock while editing a live compiler `.tree` | `node task/term/line-lock.ts take --by <item>`, then `free --by <item>` |
-| build one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" make` |
-| build the stdlib | `pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees` |
+| build one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" build` |
+| build the stdlib | `pnpm --dir deck/base exec node "$PWD/host/line.js" build --trees` |
 | test one package | `pnpm --dir deck/<name> exec node "$PWD/host/line.js" test` |
 | run every test suite | `pnpm term:test` (`--only <substr>` for a subset, `--fresh` ignores cache, `--list` lists suites) |
 | verify self-hosting floor | `pnpm term:floor` |
@@ -96,7 +96,7 @@ Everything Term keeps lives under `.base/@term/code/`, built in one place: `deck
 ## Never
 
 - Grep or glob the whole repository without scoping to a folder.
-- Trust `term scan` alone. Only `term make` proves a file compiles.
+- Trust `term check` alone. Only `term build` proves a file compiles.
 - Use `take` inside a `load`, or `find X as Y`.
 - Use `term` for strings, or `back` outside a lean file.
 - Name a task with a module prefix.

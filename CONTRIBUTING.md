@@ -35,7 +35,7 @@ toolchain is missing):
 - [Android Studio and Android SDK](https://developer.android.com/studio)
   with an emulator (Android and Jetpack Compose mobile suites)
 - [Lean 4](https://lean-lang.org/install/) (optional, for
-  `term hold --lean` verification suites)
+  `term prove --lean` verification suites)
 
 ```sh
 git clone https://github.com/cluesurf/term.git
@@ -93,13 +93,13 @@ written in `.tree` and runs through `term test`:
 
 ```sh
 pnpm --dir deck/base exec node "$PWD/host/line.js" test         # standard library tests
-pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees # build the standard library
+pnpm --dir deck/base exec node "$PWD/host/line.js" build --trees # build the standard library
 pnpm --dir deck/compiler exec node "$PWD/host/line.js" test     # compiler package tests
 node host/line.js test test/compile/fill.tree                   # one cross-cutting suite
 ```
 
 `$PWD` is the repository root, expanded before pnpm changes directory.
-`term make` is the only full compile signal, while `term scan` checks
+`term build` is the only full compile signal, while `term check` checks
 one file without cross-file imports.
 
 ## The gate
