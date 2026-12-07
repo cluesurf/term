@@ -4,6 +4,8 @@ load @term/base/list
 
 load @term/base/hash
   find hash
+  find set
+  find get-or-default
 
 load @term/base/text
   find trim
@@ -40,24 +42,26 @@ load @term/base/json
   find is-text
   find is-null
 
-load @term/base/network/server/request
-  find request
-
-load @term/base/network/server/response
-  find response
-  find make, name make-response
-  find with-header
-  find with-content-type
-  find make-status
-
 load @term/base/maybe
   find maybe
 
+load @term/application/http/http
+  find request
+  find response
+  find route
+  find server
+  find route-server
+  find find-node
+  find bind-params
+
+load @term/application/http/body
+  find redirect
+
+load @term/application/http/serve
+  find serve
+
 load ./model
-  find priority
-  find status
   find todo-filter
-  find make-empty-filter
   find try-parse-priority
   find try-parse-status
   find validate-title
@@ -66,7 +70,6 @@ load ./model
 
 load ./store
   find todo-store
-  find todo-patch
   find make-empty-patch
   find try-parse-json
   find safe-as-text
@@ -88,25 +91,26 @@ load ./store
 
 load ./view
   find render-home-page
+  find safe-escape
 
 task attach-headers
   take res, like response
 
   like response
 
-  host a, with-header(res, <x-content-type-options>, <nosniff>)
-  host b, with-header(a, <access-control-allow-origin>, <*>)
-  host c
-    call with-header
-      read b
-      text <access-control-allow-methods>
-      text <GET, POST, PATCH, DELETE, OPTIONS>
-  host d
-    call with-header
-      read c
-      text <access-control-allow-headers>
-      text <Content-Type>
-  back d
+  save out, make hash
+  walk res/headers/entries()
+    take entry
+    set(out, entry/first, entry/second)
+  set(out, <x-content-type-options>, <nosniff>)
+  set(out, <access-control-allow-origin>, <*>)
+  set(out, <access-control-allow-methods>, <GET, POST, PATCH, DELETE, OPTIONS>)
+  set(out, <access-control-allow-headers>, <Content-Type>)
+  back
+    make response
+      bind status, res/status
+      bind body, res/body
+      bind headers, out
 
 task json-response
   take code, like number
@@ -115,9 +119,15 @@ task json-response
   like response
 
   host body, stringify(payload)
-  host res, with-content-type(make-response(code, body), <application/json; charset=utf-8>)
-  host no-cache, with-header(res, <cache-control>, <no-store>)
-  back attach-headers(no-cache)
+  save headers, make hash
+  set(headers, <content-type>, <application/json; charset=utf-8>)
+  set(headers, <cache-control>, <no-store>)
+  back
+    attach-headers
+      make response
+        bind status, code
+        bind body, body
+        bind headers, headers
 
 task json-error
   take code, like number
@@ -135,8 +145,14 @@ task html-response
 
   like response
 
-  host res, with-content-type(make-response(code, body), <text/html; charset=utf-8>)
-  back attach-headers(res)
+  save headers, make hash
+  set(headers, <content-type>, <text/html; charset=utf-8>)
+  back
+    attach-headers
+      make response
+        bind status, code
+        bind body, body
+        bind headers, headers
 
 task decode-component
   take raw, like text
@@ -170,7 +186,9 @@ task parse-params
               hold
                 host k, decode-component(substring(pair, 0, eq-at))
                 host plen, char-count(pair)
-                host v, decode-component(substring(pair, add(eq-at, 1), plen))
+                host v
+                  decode-component
+                    substring(pair, add(eq-at, 1), plen)
                 map/set(k, v)
               miss
                 host k, decode-component(pair)
@@ -184,19 +202,13 @@ task param-or
 
   like text
 
-  sift map/get(key)
-    case some
-      link value
-      back value
-    case none
-      back fallback
+  back get-or-default(map, key, fallback)
 
 task filter-from-query
-  take query, like text
+  take map, like hash, like text, like text
 
   like todo-filter
 
-  host map, parse-params(query)
   save st, to-lower-case(trim(param-or(map, <status>, <all>)))
   fork test, is-equal(st, <>)
     hold
@@ -264,7 +276,8 @@ task handle-home
   host stats, store-stats(store)
   host projects, list-projects(store)
   host next-up, next-up-title(store/items)
-  host html, render-home-page(filtered, stats, projects, filter, next-up)
+  host html
+    render-home-page(filtered, stats, projects, filter, next-up)
   back html-response(200, html)
 
 task handle-list-todos
@@ -304,8 +317,7 @@ task handle-create-todo
   sift try-parse-json(body)
     case bad
       link error
-      host prefix, <invalid json: >
-      back json-error(400, <{prefix}{error}>)
+      back json-error(400, <invalid json: {error}>)
     case ok
       link val
       fork test, not(is-object(val))
@@ -325,7 +337,7 @@ task handle-create-todo
         hold
           fork test, not(is-text(p-field))
             hold
-              back json-error(400, <priority must be low medium high or urgent>)
+              back json-error(400, <invalid priority>)
           host p-raw, safe-as-text(p-field, <>)
           sift try-parse-priority(p-raw)
             case some
@@ -370,8 +382,16 @@ task handle-create-todo
                 hold
                   save tags, parse-tags(safe-as-text(tags-field, <>))
                 miss
-                  back json-error(400, <tags must be a list or comma text>)
-      host created, create-todo(store, title-raw, notes, project, chosen-priority, due, tags)
+                  back json-error(400, <tags must be list or text>)
+      host created
+        create-todo
+          store
+          title-raw
+          notes
+          project
+          chosen-priority
+          due
+          tags
       back json-response(201, todo-to-json(created))
 
 task handle-form-create
@@ -387,7 +407,10 @@ task handle-form-create
       back html-response(400, <title is required>)
   host notes, param-or(form-data, <notes>, <>)
   host project, param-or(form-data, <project>, <>)
-  host p-raw, param-or(form-data, <priority>, <medium>)
+  save p-raw, trim(param-or(form-data, <priority>, <medium>))
+  fork test, is-equal(p-raw, <>)
+    hold
+      save p-raw, <medium>
   save chosen-priority, make medium
   sift try-parse-priority(p-raw)
     case some
@@ -398,8 +421,7 @@ task handle-form-create
   host due, param-or(form-data, <due>, <>)
   host tags, parse-tags(param-or(form-data, <tags>, <>))
   create-todo(store, title-raw, notes, project, chosen-priority, due, tags)
-  host res, make-status(303)
-  back attach-headers(with-header(res, <location>, </>))
+  back attach-headers(redirect(</>))
 
 task handle-get-todo
   take store, like todo-store
@@ -432,8 +454,7 @@ task handle-update-todo
   sift try-parse-json(body)
     case bad
       link error
-      host prefix, <invalid json: >
-      back json-error(400, <{prefix}{error}>)
+      back json-error(400, <invalid json: {error}>)
     case ok
       link val
       fork test, not(is-object(val))
@@ -515,9 +536,10 @@ task handle-update-todo
               fork test, is-text(tags-field)
                 hold
                   save patch/has-tags, true
-                  save patch/tags, parse-tags(safe-as-text(tags-field, <>))
+                  host parsed, parse-tags(safe-as-text(tags-field, <>))
+                  save patch/tags, parsed
                 miss
-                  back json-error(400, <tags must be a list or comma text>)
+                  back json-error(400, <tags must be list or text>)
       sift update-todo(store, id, patch)
         case some
           link item
@@ -574,121 +596,327 @@ task handle-clear-completed
   set-field(obj, <removed>, from-number(to-decimal(removed)))
   back json-response(200, obj)
 
-task handle-item-route
+task id-from-params
+  take params, like hash, like text, like text
+
+  like maybe, like number
+
+  back parse-positive-id(param-or(params, <id>, <>))
+
+tree push-simple-route
+  take http-method
+  take route-path
+  take handler-task
+  hook fuse
+    push
+      routes
+      make route
+        bind method, text <{http-method}>
+        bind path, text <{route-path}>
+        bind handle
+          task on-{handler-task}
+            take req, like request
+            take params, like hash, like text, like text
+            like response
+            back {handler-task}(store)
+
+task apply-form-action
   take store, like todo-store
-  take method, like text
-  take tail, like text
-  take body, like text
+  take params, like hash, like text, like text
+  take kind, like text
 
   like response
 
-  host parts, split(tail, </>)
-  fork test, is-equal(parts/length, 1)
-    hold
-      sift parse-positive-id(parts/{0})
-        case none
-          back json-error(404, <todo not found>)
-        case some
-          link id
-          fork test, is-equal(method, <GET>)
-            hold
-              back handle-get-todo(store, id)
-          fork test, is-equal(method, <PATCH>)
-            hold
-              back handle-update-todo(store, id, body)
-          fork test, is-equal(method, <DELETE>)
-            hold
-              back handle-delete-todo(store, id)
-          back json-error(405, <method not allowed>)
-  fork test, is-equal(parts/length, 2)
-    hold
-      sift parse-positive-id(parts/{0})
-        case none
-          back json-error(404, <todo not found>)
-        case some
-          link id
-          host action, parts/{1}
-          fork test, is-equal(action, <toggle>)
-            hold
-              fork test, is-equal(method, <POST>)
-                hold
-                  back handle-toggle-todo(store, id)
-              back json-error(405, <method not allowed>)
-          fork test, is-equal(action, <archive>)
-            hold
-              fork test, is-equal(method, <POST>)
-                hold
-                  back handle-archive-todo(store, id)
-              back json-error(405, <method not allowed>)
-          back json-error(404, <not found>)
-  back json-error(404, <not found>)
+  sift id-from-params(params)
+    case some
+      link id
+      fork test, is-equal(kind, <toggle>)
+        hold
+          toggle-todo(store, id)
+      fork test, is-equal(kind, <archive>)
+        hold
+          archive-todo(store, id)
+      fork test, is-equal(kind, <delete>)
+        hold
+          delete-todo(store, id)
+    case none
+      back attach-headers(redirect(</>))
+  back attach-headers(redirect(</>))
 
-task handle-request
+task api-route-list
   take store, like todo-store
+
+  like list, like route
+
+  save routes, like list, like route
+    make list
+  fuse push-simple-route
+    bind http-method, GET
+    bind route-path, /health
+    bind handler-task, handle-health
+  fuse push-simple-route
+    bind http-method, GET
+    bind route-path, /api/stats
+    bind handler-task, handle-stats
+  fuse push-simple-route
+    bind http-method, DELETE
+    bind route-path, /api/todos/completed
+    bind handler-task, handle-clear-completed
+  push
+    routes
+    make route
+      bind method, text <GET>
+      bind path, text </api/todos>
+      bind handle
+        task on-list-todos
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back handle-list-todos(store, req)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </api/todos>
+      bind handle
+        task on-create-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back handle-create-todo(store, req/body)
+  push
+    routes
+    make route
+      bind method, text <GET>
+      bind path, text </api/todos/:id>
+      bind handle
+        task on-get-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          sift id-from-params(params)
+            case some
+              link id
+              back handle-get-todo(store, id)
+            case none
+              back json-error(404, <todo not found>)
+  push
+    routes
+    make route
+      bind method, text <PATCH>
+      bind path, text </api/todos/:id>
+      bind handle
+        task on-update-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          sift id-from-params(params)
+            case some
+              link id
+              back handle-update-todo(store, id, req/body)
+            case none
+              back json-error(404, <todo not found>)
+  push
+    routes
+    make route
+      bind method, text <DELETE>
+      bind path, text </api/todos/:id>
+      bind handle
+        task on-delete-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          sift id-from-params(params)
+            case some
+              link id
+              back handle-delete-todo(store, id)
+            case none
+              back json-error(404, <todo not found>)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </api/todos/:id/toggle>
+      bind handle
+        task on-toggle-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          sift id-from-params(params)
+            case some
+              link id
+              back handle-toggle-todo(store, id)
+            case none
+              back json-error(404, <todo not found>)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </api/todos/:id/archive>
+      bind handle
+        task on-archive-todo
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          sift id-from-params(params)
+            case some
+              link id
+              back handle-archive-todo(store, id)
+            case none
+              back json-error(404, <todo not found>)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </todos>
+      bind handle
+        task on-form-create
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back handle-form-create(store, req/body)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </todos/completed/delete>
+      bind handle
+        task on-form-clear
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          clear-completed(store)
+          back attach-headers(redirect(</>))
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </todos/:id/toggle>
+      bind handle
+        task on-form-toggle
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back apply-form-action(store, params, <toggle>)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </todos/:id/archive>
+      bind handle
+        task on-form-archive
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back apply-form-action(store, params, <archive>)
+  push
+    routes
+    make route
+      bind method, text <POST>
+      bind path, text </todos/:id/delete>
+      bind handle
+        task on-form-delete
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back apply-form-action(store, params, <delete>)
+  back routes
+
+task build-api-server
+  take store, like todo-store
+
+  like server
+
+  back route-server(api-route-list(store))
+
+task build-web-server
+  take store, like todo-store
+
+  like server
+
+  save routes, api-route-list(store)
+  push
+    routes
+    make route
+      bind method, text <GET>
+      bind path, text </>
+      bind handle
+        task on-home
+          take req, like request
+          take params, like hash, like text, like text
+          like response
+          back handle-home(store, req)
+  back route-server(routes)
+
+task has-other-method
+  take api, like server
+  take segments, like list, like text
+
+  like boolean
+
+  save verbs, make(list, <GET>, <POST>, <PATCH>, <DELETE>, <PUT>)
+  walk verbs
+    take verb
+    sift find-node(api/root, verb, segments, 0)
+      case some
+        link matched
+        fork test, is-equal(matched/params/length, matched/params/length)
+          hold
+            back true
+      case none
+        turn next
+  back false
+
+task dispatch-api
+  take api, like server
+  take req, like request
+
+  like maybe, like response
+
+  host method, to-upper-case(trim(req/method))
+  fork test, is-equal(method, <OPTIONS>)
+    hold
+      save empty-headers, make hash
+      host ok
+        attach-headers
+          make response
+            bind status, 204
+            bind body, <>
+            bind headers, empty-headers
+      back make some, bind value, ok
+  host segs, split(trim(req/path), </>)
+  sift find-node(api/root, method, segs, 0)
+    case some
+      link found
+      host params, bind-params(found/params, segs, make hash)
+      host res, found/handle(req, params)
+      back make some, bind value, res
+    case none
+      fork test, has-other-method(api, segs)
+        hold
+          back make some, bind value, json-error(405, <method not allowed>)
+      fork test, starts-with(trim(req/path), </api/>)
+        hold
+          back make some, bind value, json-error(404, <not found>)
+      back make none
+
+task serve-todo-request
+  take store, like todo-store
+  take srv, like server
   take req, like request
 
   like response
 
-  host method, to-upper-case(trim(req/method))
-  host path, trim(req/path)
-  fork test, is-equal(method, <OPTIONS>)
-    hold
-      back attach-headers(make-status(204))
-  fork test, is-equal(path, </health>)
-    hold
-      fork test, is-equal(method, <GET>)
-        hold
-          back handle-health(store)
-      back json-error(405, <method not allowed>)
-  fork test, is-equal(path, </>)
-    hold
-      fork test, is-equal(method, <GET>)
-        hold
-          back handle-home(store, req)
-      back json-error(405, <method not allowed>)
-  fork test, is-equal(path, </todos>)
-    hold
-      fork test, is-equal(method, <POST>)
-        hold
-          back handle-form-create(store, req/body)
-      back json-error(405, <method not allowed>)
-  fork test, is-equal(path, </api/stats>)
-    hold
-      fork test, is-equal(method, <GET>)
-        hold
-          back handle-stats(store)
-      back json-error(405, <method not allowed>)
-  fork test, is-equal(path, </api/todos>)
-    hold
-      fork test, is-equal(method, <GET>)
-        hold
-          back handle-list-todos(store, req)
-      fork test, is-equal(method, <POST>)
-        hold
-          back handle-create-todo(store, req/body)
-      back json-error(405, <method not allowed>)
-  fork test, is-equal(path, </api/todos/completed>)
-    hold
-      fork test, is-equal(method, <DELETE>)
-        hold
-          back handle-clear-completed(store)
-      back json-error(405, <method not allowed>)
-  fork test, starts-with(path, </api/todos/>)
-    hold
-      host plen, char-count(path)
-      host tail, substring(path, 11, plen)
-      back handle-item-route(store, method, tail, req/body)
-  back json-error(404, <not found>)
+  sift dispatch-api(srv, req)
+    case some
+      link res
+      back res
+    case none
+      host escaped, safe-escape(req/path)
+      back json-error(404, <not found: {escaped}>)
 
-task make-api-handler
+task start-api-server
   take store, like todo-store
+  take port, like u16
 
-  like task
-    take req, like request
-    like response
-
-  back
-    task dispatch
-      take req, like request
-      like response
-      back handle-request(store, req)
+  serve(build-web-server(store), port)
