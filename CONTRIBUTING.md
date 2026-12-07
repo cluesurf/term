@@ -1,150 +1,130 @@
 # Contributing to Term
 
-Every command here runs from the root of this repository, the folder that holds this file. The rules an agent follows
-when it edits the code are in `AGENTS.md`.
+Every command here runs from the root of this repository, the folder that holds this file. The rules an agent follows when editing this codebase are in `AGENTS.md`.
 
 ## The one rule about paths
 
-No absolute path is ever committed or published. That covers a path into one machine's home folder, a home path into
-one person's layout, and a relative path that climbs out of the repository root. `pnpm term:self-contained` checks the
-tree, and the release checks every payload it stages the same way. When a test needs an absolute path as data, give it
-a fake root and put that root on `task/term/self-contained.allow`, with the reason.
+No absolute path is ever committed or published. That covers a path into one machine's home folder, a home path into one person's layout, and a relative path that climbs out of the repository root. `pnpm term:self-contained` checks the tree, and the release checks every payload it stages the same way. When a test needs an absolute path as data, give it a fake root and put that root in `task/term/self-contained.allow`, with the reason.
 
 ## Install
 
-Term needs Node 22.18 or newer (the tooling runs `.ts` files with Node's own type stripping) and pnpm.
+Term development requires Node.js 22.18 or newer (tooling runs `.ts` scripts using Node's built-in type stripping) and pnpm.
 
 ```sh
 git clone https://github.com/cluesurf/term.git
 cd term
-pnpm install
 pnpm run install:all
 ```
 
-`install:all` installs the root and then the packages that keep their own lockfile (`deck/package`, `deck/grammar`,
-`deck/base`, and `deck/language-server` outside the workspace).
+`install:all` installs the root workspace and the packages that keep their own lockfile (`deck/package`, `deck/grammar`, `deck/base`, and `deck/language-server` outside the workspace).
 
 ## Build the CLI
 
+Building the compiler from source requires the pinned stage0 compiler under `~/.base/@term/code/stage0/` matching `task/stage0.json` (installed via `pnpm term:boot --install` once `boot.tree` and `task/stage0.json` pin the same signed release, or pinned locally via `pnpm run stage0:pin` in an already-built tree).
+
 ```sh
-pnpm run make:line
+pnpm run make:line      # compile workspace ports and bundle host/line.js and workers
+pnpm run make:native    # build the standalone native Rust binary at host/native/term (after make:line)
 ```
 
-This builds `host/line.js`, the CLI, and its worker bundles. It first runs `make:port`, which compiles every ported
-toolchain module from `.tree` to `deck/<package>/host/port/`. A fresh clone runs it before anything else, and you run
-it again after editing any compiler or CLI `.ts`, or a ported `.tree`, or you measure a stale binary.
+`make:line` first runs `make:port`, which compiles every toolchain module from `.tree` into `deck/<package>/host/port/`, then bundles `host/line.js` and its worker scripts. Re-run `make:line` after editing any compiler, CLI, or toolchain `.tree` file so you never measure a stale binary.
 
-`make:line` runs under the line lock, `task/term/line-lock.ts`. Only one build of the CLI and its ports runs at a time
-in a checkout, because a port compiles with the working tree's compiler and a half-made edit breaks it. A second
-`make:line` started while one runs waits for the first (up to an hour), so parallel work in one checkout queues here
-instead of colliding.
+`make:line` runs under the line lock (`task/term/line-lock.ts`). Only one build of the CLI and its ports runs at a time in a checkout, because ports compile with the working tree's compiler and a half-made edit breaks it. A second `make:line` started while one is running waits for the first (up to an hour), so parallel work queues instead of colliding.
 
 ```sh
 node task/term/line-lock.ts show                  # who holds it, or free
 node task/term/line-lock.ts take --by <name>      # hold it while you edit a live compiler .tree by hand
-node task/term/line-lock.ts free --by <name>      # let it go
+node task/term/line-lock.ts free --by <name>      # release it
 pnpm run make:line --by <name>                    # build while you hold it, without waiting on yourself
 ```
 
-A lock whose process died is broken by the next taker. A lock taken by hand lapses after 20 minutes without a renewal,
-and after 15 minutes from its take however often it was renewed. The lock lives in `.base/@term/code/line-lock/` and is
-never committed.
+A lock whose process died is broken by the next taker. A lock taken by hand lapses 15 minutes after it is taken however often it is renewed (or sooner if a shorter `--hours` timeout is passed without renewal). The lock lives in `.base/@term/code/line-lock/` and is never committed.
 
-## Test one package
+## Test one package or suite
 
-The CLI runs inside a package folder:
+Every test suite under `test/` and the workspace decks (`deck.tree`) is written in `.tree` and runs through `term test`:
 
 ```sh
-pnpm --dir deck/base exec node "$PWD/host/line.js" test     # the stdlib's tests
-pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees
-pnpm --dir deck/compiler exec node "$PWD/host/line.js" test
+pnpm --dir deck/base exec node "$PWD/host/line.js" test         # standard library tests
+pnpm --dir deck/base exec node "$PWD/host/line.js" make --trees # build the standard library
+pnpm --dir deck/compiler exec node "$PWD/host/line.js" test     # compiler package tests
+node host/line.js test test/compile/fill.tree                   # one cross-cutting suite
 ```
 
-`$PWD` is the repository root, expanded before pnpm changes folder. `term make` is the only trustworthy compile
-signal. `term scan` cannot resolve cross-file imports.
-
-The TypeScript suites run one at a time with `npx tsx test/<area>/<file>.ts`, and the vitest suite with
-`npx vitest run`.
+`$PWD` is the repository root, expanded before pnpm changes directory. `term make` is the only full compile signal, while `term scan` checks one file without cross-file imports.
 
 ## The gate
 
 ```sh
 pnpm term:test                   # every suite
-pnpm term:test --only parser     # the suites whose name holds "parser"
-pnpm term:test --list            # the suites, without running them
-pnpm term:test --quick           # only the suites that last took under 30 seconds
+pnpm term:test --only parser     # suites whose name holds "parser"
+pnpm term:test --list            # list suites without running them
+pnpm term:test --quick           # only suites that last took under 30 seconds
 pnpm term:test --fresh           # every suite, ignoring the result cache
 ```
 
-One line per suite with its count, and a non-zero exit when any suite fails. Suites run at the same time, longest
-first (`--jobs N`, default the cores minus one).
+One line prints per suite with its pass count, exiting non-zero if any suite fails. Suites run in parallel, longest first (`--jobs N`, defaulting to CPU count minus one).
 
-The gate keeps a result cache: a suite whose inputs have not changed since its last pass is answered from it, and the
-line says `cached`. Run `--fresh` before a release, and whenever you doubt a cached answer. The first run after
-changing the gate itself reruns every suite.
+The gate keeps a result cache: a suite whose inputs have not changed since its last pass answers from cache and prints `cached`. Run `--fresh` before a release or whenever you doubt a cached result. Changing the gate itself reruns every suite automatically.
 
-`self-contained` is one of the suites, so `pnpm term:test` fails on a path leak too. On its own:
+Self-hosting and repository verification checks:
 
 ```sh
-pnpm term:self-contained                       # the tracked tree
-pnpm term:self-contained --payload <folder>    # a staged release payload
+pnpm term:floor                                # verify non-.tree files stay within the floor baseline
+pnpm term:fixpoint                             # verify stage1 == stage2 byte-for-byte on TS and Rust
+pnpm term:two-substrate                        # verify Node bundle and native binary agree (after make:line and make:native)
+pnpm term:repro                                # verify reproducible native builds (after make:line)
+pnpm term:self-contained                       # verify no path leaks outside the repository
+pnpm term:self-contained --payload <folder>    # verify a staged release payload
 ```
 
-It exits 0 clean and 1 on a leak, one line per leak and a summary line. In the tree, mentions of the notes and sites
-that live outside this repository may only fall, against `task/term/self-contained.baseline.json`. When you remove
-some, `pnpm term:self-contained --write-baseline` lowers the baseline. It refuses to raise it.
+`term:self-contained` exits 0 when clean and 1 on any leak. Mentions of notes and sites outside this repository may only decrease against `task/term/self-contained.baseline.json`. After removing mentions, run `pnpm term:self-contained --write-baseline` to lower the baseline (it refuses to raise it).
 
 ## Toolchains
 
-A full gate builds and runs the emitted code on every backend, so it wants:
+A full gate builds and runs emitted code on every backend, so it looks for:
 
 - `cargo` (Rust)
 - `swiftc` (Swift), and on macOS the iOS simulator (`xcrun simctl`)
-- `kotlinc`, a JDK and Maven (Kotlin), and the Android SDK with an emulator for the mobile suites
+- `kotlinc`, a JDK, and Maven (Kotlin), plus the Android SDK and an emulator for mobile suites
 
-A suite whose toolchain is missing is skipped, with the reason on its line, and never fails. One command checks them
-all on macOS, Linux or Windows, and installs what is missing with `--commit`:
+A suite whose native toolchain is missing is skipped with the reason printed and does not fail. Check which toolchains are installed on macOS, Linux, or Windows with:
 
 ```sh
 sh task/dev/bootstrap/start.sh check
-sh task/dev/bootstrap/start.sh install --commit
 powershell -ExecutionPolicy Bypass -File task\dev\bootstrap\start.ps1 check
 ```
 
 ## Tests that reach outside data
 
-A few suites compare Term against data this repository does not carry. Each reads a path from the environment and
-skips, saying so, when it is not set. A relative path resolves against the folder you typed the command in.
+A few suites compare Term against external datasets this repository does not carry. Each reads a path from the environment and skips when unset. Relative paths resolve against your current working directory.
 
 | variable | what it names | suites |
 | --- | --- | --- |
-| `TERM_TEST_MODULES` | a project with `@playwright/test` and `string-width` installed, when the Term root has neither | the web suites, the cell grid width table |
-| `TERM_VOCABULARY` | a `terms.json` word list for the vocabulary | `test/compile/head-words.ts` |
-| `TERM_SEED_TREE` | a checkout of the seed.tree project | `test/check/law-english.ts` |
-| `BEAT_TERM_ROOT` | the beat-term app folder | the beat-term app builds |
-| `DATABASE_URL` | a Postgres the suites may write | `test/site/blog-db.ts`, `test/site/blog-loop.ts` |
+| `TERM_TEST_MODULES` | a project with `@playwright/test` and `string-width` installed when the Term root has neither | web suites and the cell grid width table |
+| `TERM_VOCABULARY` | a `terms.json` word list for vocabulary checks | `test/compile/head-words.tree` |
+| `TERM_SEED_TREE` | a checkout of the `seed.tree` project | `test/check/law-english.tree` |
+| `BEAT_TERM_ROOT` | the `beat-term` app folder | `beat-term` app builds |
+| `DATABASE_URL` | a Postgres database the suites may write | `test/site/blog-db.tree`, `test/site/blog-loop.tree` |
 
 ## Release
 
 ```sh
 pnpm term:release --dry      # build tmp/release/<version>/term-<platform>.tar.gz for every platform and stop
-pnpm term:release            # build, then publish @term/code to ghcr.io/cluesurf/term/code and tell the index
+pnpm term:release            # build, publish @term/code to ghcr.io/cluesurf/term/code, and update the index
 ```
 
-Every staged payload passes `term:self-contained --payload` before it is packed, and a leak refuses the release with
-nothing published.
+Every staged payload passes `term:self-contained --payload` before packing, and any leak aborts the release with nothing published.
 
-Credentials come from the environment, and this repository holds no secret store:
+Credentials come from environment variables, and this repository holds no secret store:
 
 | variable | for |
 | --- | --- |
-| `TERM_OCI_TOKEN`, `TERM_OCI_USERNAME`, `TERM_OCI_HOST` | the registry push, to the host `TERM_OCI_HOST` names (default `ghcr.io`) |
-| `GHCR_TOKEN`, `GHCR_USERNAME` | the registry push to ghcr.io, when `TERM_OCI_TOKEN` is unset |
-| `TERM_RELEASE_REGISTRY` | another registry for both publishing and `term self`, as `oci://host/namespace` |
-| `TERM_MACHINE_MODULE` | the module that rents the Windows machine the windows-x64 build runs on |
+| `TERM_OCI_TOKEN`, `TERM_OCI_USERNAME`, `TERM_OCI_HOST` | registry push to the host `TERM_OCI_HOST` names (default `ghcr.io`) |
+| `GHCR_TOKEN`, `GHCR_USERNAME` | registry push to `ghcr.io` when `TERM_OCI_TOKEN` is unset |
+| `TERM_RELEASE_REGISTRY` | alternate registry for both publishing and `term self`, as `oci://host/namespace` |
+| `TERM_MACHINE_MODULE` | module that rents the Windows machine the `windows-x64` build runs on |
 
-Without either token the push falls back to the docker config (`$DOCKER_CONFIG/config.json`). Without
-`TERM_MACHINE_MODULE`, a dry run can pack windows-x64 here instead, untested, with `--windows-cross`.
+Without either token, pushing falls back to Docker credentials (`$DOCKER_CONFIG/config.json`). Without `TERM_MACHINE_MODULE`, a dry run can pack `windows-x64` locally with `--windows-cross`.
 
-`pnpm term:distro` makes the packages for the Linux and Windows package managers. It writes the public files the
-installer serves to `--site <folder>`, else `TERM_SITE_DIR`, else `host/site/`.
+`pnpm term:distro` builds packages for Linux and Windows package managers and writes public installer files to `--site <folder>`, else `TERM_SITE_DIR`, else `host/site/`.

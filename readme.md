@@ -68,11 +68,11 @@ export type Shape =
 export function area(s: Shape): number {
   if (s.form === "square") {
     const side = s.side
-    return __termInt(side * side)
+    const __n0 = side * side; if (!(__n0 <= 9007199254740991 && __n0 >= -9007199254740991)) __termIntStop(__n0); return __n0
   } else {
     const width = s.width
     const height = s.height
-    return __termInt(width * height)
+    const __n1 = width * height; if (!(__n1 <= 9007199254740991 && __n1 >= -9007199254740991)) __termIntStop(__n1); return __n1
   }
 }
 ```
@@ -108,7 +108,7 @@ enum Shape {
   case rectangle(width: Int, height: Int)
 }
 
-func area(_ s: Shape) -> Int {
+func area(s: Shape) -> Int {
   switch s {
     case let .square(side):
       return (termMultiply(side, side))
@@ -205,7 +205,7 @@ No test was written for either case. `term hold` checks list bounds, non-zero di
 What the checker proves versus what runs at run time:
 
 - **Proven ahead of time by `term hold`:** list bounds, non-zero divisors, loop termination, function preconditions (`have`), function guarantees (`must`), loop invariants, and explicit `rule` laws (skipping any recorded gaps listed in a project's `hold.json` baseline while printing a trust summary of impure functions, declared axioms, unverified recursion warnings, and intentionally infinite loops marked `mark roam`). `term hold --lean` exports kernel-only rules (rules proved directly inside the type kernel without solver steps) to Lean 4 and fails if Lean's `#print axioms` reports any axiom at all, including standard Lean axioms.
-- **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term hold`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
+- **Checked at run time:** integer overflow always halts the program without being catchable (`__termInt` / `__termIntStop` past `2^53 - 1` on TypeScript, `checked_*` panic on Rust, `termStop` writing stderr and calling `exit(1)` on Swift over 64-bit `Int`, and `TermStop` on Kotlin). If code runs without passing `term hold`, integer division or remainder by zero raises a catchable `TermException` of form `defect` on TypeScript and Kotlin, while Rust panics and Swift traps on bare `/` and `%`.
 - **Assumed without proof:** native host bindings (`dock load`), non-linear polynomial solvers (Sturm sequences and cylindrical algebraic decomposition, which do not yet emit independently re-checked certificates, unlike the linear refutation and sum-of-squares solvers), and each platform's own compiler (`tsc`, `rustc`, `swiftc`, `kotlinc`).
 
 ## Install
@@ -230,7 +230,7 @@ Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf
 | Debian or Ubuntu | signed `apt` repo at `https://term.surf/apt/term.list` |
 | Fedora or RHEL | signed `dnf` repo at `https://term.surf/rpm/term.repo` |
 
-The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing `term` on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. The current release installer and CLI require Node.js 22.3 or newer on `PATH`, and `pnpm run make:native` builds the standalone native Rust binary (`host/native/term`) from source.
+The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing `term` on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. The current release installer and CLI require Node.js 22.3 or newer on `PATH`, and `pnpm run make:native` (after `pnpm run make:line`) builds the standalone native Rust binary (`host/native/term`) from source.
 
 Manage multiple versions side by side per project:
 
@@ -371,16 +371,15 @@ Every `.tree` file moves through five stages:
 
 The compiler, CLI, package manager, language server, and standard library implementations live in `.tree` down to the thin platform boundary (native host bindings, editor glue, foreign package manifests, external reference tests, and thin TypeScript interop faces), and every test suite under `test/` and the workspace decks (`deck.tree`) runs as pure `.tree` under `term test`.
 
-The compiler compiles itself to both TypeScript and a standalone native Rust CLI binary (`host/native/term`) that runs without Node underneath and starts in ~2 to 8 ms (versus ~130 ms on Node). Anyone can independently verify the self-hosting fixpoint (that the compiler reproduces itself byte for byte) from a fresh clone:
+The compiler compiles itself to both TypeScript and a standalone native Rust CLI binary (`host/native/term`) that runs without Node underneath and starts in ~2 to 8 ms (versus ~130 ms on Node). In a bootstrapped checkout (with compiled workspace ports and the pinned stage0 compiler available under `~/.base/@term/code/stage0/`), verify the self-hosting fixpoint (that the compiler reproduces itself byte for byte) with:
 
 ```sh
 pnpm term:boot            # fetch and verify the signed stage0 release in boot.tree and run the full fixpoint chain
-pnpm term:boot --install  # install the pinned stage0 compiler locally for make:line and standalone term:fixpoint
 pnpm term:fixpoint        # stage0 builds stage1, stage1 builds stage2, compare TS and Rust byte for byte
 pnpm term:floor           # verify non-.tree files stay within the self-hosting floor baseline (0 unported under test/)
 ```
 
-Cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` verifies reproducible native builds across independent directories.
+After running `pnpm run make:line` and `pnpm run make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm run make:line`) verifies reproducible native builds across independent directories.
 
 ## Workspace layout
 
@@ -392,7 +391,7 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 │   ├── base/             @term/base             standard library (collections, text, numbers, IO, async, crypto, proofs)
 │   ├── compiler/         @term/compiler         parser, mill, type checker, proof kernel, IR optimizer, target emitters
 │   ├── cli/              @term/cli              command-line interface, build driver, dev server, test & hold runners
-│   ├── package/          @term/package          package manager, manifests, lockfiles, signed OCI bundles, registry client
+│   ├── package/          @term/package          package manager, manifests, lockfiles, signed container-registry (OCI) bundles, registry client
 │   ├── language-server/  @term/language-server  LSP server and VS Code extension (diagnostics, hover, Proof View)
 │   ├── grammar/          @term/grammar          tree dialects, text/binary format readers, ahead-of-time grammar compiler
 │   ├── data/             @term/data             tree data dialect, JSON & binary codecs, typed encode/decode (fill/melt)
@@ -414,11 +413,10 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 
 `@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term make`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code (`cluesurf.term-code`).
 
-Build and install the VS Code extension from a fresh clone (first installing dependencies and stage0 and building `host/line.js` and the workspace packages at the repository root):
+Build and install the VS Code extension from a bootstrapped checkout (first installing dependencies and building `host/line.js` and the workspace packages at the repository root):
 
 ```sh
 pnpm run install:all
-pnpm term:boot --install
 pnpm run make:line
 pnpm --dir deck/language-server build
 pnpm --dir deck/language-server make
@@ -441,21 +439,21 @@ See [Editor support](https://term.surf/guides/basics/editor).
 
 ## Building from a clone
 
-Working on Term itself requires Node.js 22.18 or newer, pnpm, and whichever native toolchains you plan to test (Rust, Swift/Xcode, JDK/Kotlin/Maven, Android SDK). Check or install prerequisites with:
+Working on Term itself requires Node.js 22.18 or newer, pnpm, and whichever native toolchains you plan to test (Rust, Swift/Xcode, JDK/Kotlin/Maven, Android SDK). Check which native toolchains are present with:
 
 ```sh
 sh task/dev/bootstrap/start.sh check
-sh task/dev/bootstrap/start.sh install --commit
 ```
+
+Building the compiler from source (`pnpm run make:line`) requires the pinned stage0 compiler under `~/.base/@term/code/stage0/` matching `task/stage0.json` (installed by `pnpm term:boot --install` once `boot.tree` and `task/stage0.json` pin the same signed release, or pinned locally via `pnpm run stage0:pin` in an already-built tree).
 
 Development commands from the repository root:
 
 | task | command |
 | --- | --- |
 | install workspace dependencies | `pnpm run install:all` |
-| install pinned stage0 compiler | `pnpm term:boot --install` |
 | rebuild CLI bundles (`host/line.js`) | `pnpm run make:line` |
-| build native Rust binary (`host/native/term`) | `pnpm run make:native` |
+| build native Rust binary (`host/native/term`, after `make:line`) | `pnpm run make:native` |
 | run the test suite | `pnpm term:test` (`--only <substr>` for a subset) |
 | check the self-hosting floor | `pnpm term:floor` |
 | verify TS and Rust fixpoint | `pnpm term:fixpoint` |
@@ -484,7 +482,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 
 ## License
 
-Copyright 2026 Lance Pollard / <a href='https://clue.surf'>ClueSurf</a>
+Copyright 2018-2026 Lance Pollard / <a href='https://clue.surf'>ClueSurf</a>
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
