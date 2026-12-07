@@ -72,6 +72,58 @@ Use full, readable kebab-case words for every binding, parameter, form, and task
 
 Reserve short names only for obvious loop indices (`at`, `index`) or math coordinates (`x`, `y`). Avoid prefixing every variable with type letters like `r-` or `j-` when a plain noun (`health-response`, `health-body`) reads like English.
 
+## Named arguments (`bind`) for non-obvious calls
+
+Use explicit named `bind <param>, <value>` arguments whenever a call takes more than two arguments, or whenever a one- or two-argument call passes a value whose role is not immediately obvious at the call site.
+
+- **Three or more arguments**: always name every argument with `bind <param>, <value>` matching the callee's `take` parameter names.
+- **One or two arguments**: keep calls positional when the meaning is obvious (`add(1, 2)`, `is-equal(left, right)`, `push(items, item)`, `get(items, index)`, `make-world(16, 16)`), where naming every parameter gets in the way.
+- **Ambiguous one- or two-argument calls**: use `bind` whenever a bare literal hides its meaning, such as boolean flags (`with-wrap`), magic numbers (`clamp-context-start`), or empty-string fallbacks (`safe-as-text`, `collect-files`).
+
+Avoid opaque stacks of positional flags and defaults:
+
+```tree
+# Avoid: positional booleans, magic numbers, and empty-string defaults
+save miss-outcome
+  execute-seek <NO_SUCH_NEEDLE_XYZ>
+    single-path(root)
+    true
+    false
+    false
+    false
+    false
+    <tree>
+    0
+    0
+    true
+
+host bounded, with-wrap(toroidal, false)
+```
+
+Spell out each parameter with `bind` so a reader understands the call without jumping to the definition:
+
+```tree
+# Clean: every option and flag is self-documenting at the call site
+save miss-outcome
+  execute-seek
+    bind pattern, <NO_SUCH_NEEDLE_XYZ>
+    bind paths, single-path(root)
+    bind fixed, true
+    bind ignore-case, false
+    bind invert, false
+    bind count, false
+    bind files, false
+    bind extension, <tree>
+    bind context, 0
+    bind max-count, 0
+    bind line-numbers, true
+
+host bounded
+  with-wrap
+    bind rules, toroidal
+    bind wrap, false
+```
+
 ## Readable READMEs
 
 Write project READMEs for someone opening the repository for the first time:
@@ -108,17 +160,25 @@ test <api works>
 Split scenarios into focused tests backed by a small fixture helper, use plain human names, and separate setup, action, and assertions with blank lines:
 
 ```tree
-# Clean: shared fixture, focused tests, readable names, logical spacing
+# Clean: shared fixture, focused tests, readable names, named arguments, logical spacing
 test <health check returns ok and rejects malformed create payloads>
   host live, open-live-server()
 
-  host health-response, http-send(<GET>, <{live/base-url}/health>, <>)
+  host health-response
+    http-send
+      bind method, <GET>
+      bind url, <{live/base-url}/health>
+      bind body, <>
   host health-body, json-read-doc(health-response/body)
 
   want hold, is-equal(health-response/status, 200)
   want hold, json-bool(health-body, <ok>)
 
-  host bad-json-response, http-send(<POST>, <{live/base-url}/api/todos>, <not-json>)
+  host bad-json-response
+    http-send
+      bind method, <POST>
+      bind url, <{live/base-url}/api/todos>
+      bind body, <not-json>
   want hold, is-equal(bad-json-response/status, 400)
 
   want hold, is-equal(close-live-server(live), <>)
@@ -126,7 +186,11 @@ test <health check returns ok and rejects malformed create payloads>
 test <unsupported HTTP methods return 405>
   host live, open-live-server()
 
-  host method-response, http-send(<DELETE>, <{live/base-url}/health>, <>)
+  host method-response
+    http-send
+      bind method, <DELETE>
+      bind url, <{live/base-url}/health>
+      bind body, <>
   want hold, is-equal(method-response/status, 405)
 
   want hold, is-equal(close-live-server(live), <>)
