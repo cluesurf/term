@@ -1,5 +1,7 @@
 # Term Applications and Build Targets
 
+Always use Term's declarative DSLs first: `hook`/`slot`/`take` for CLIs (never manual `argv` loops), `@term/application` `view` and `hook /path` for web pages and UI (never raw HTML string concatenation), Term's `style` DSL for styling (never raw `<style>` CSS strings), and `tree`/`fuse` templates whenever definitions repeat.
+
 Choose `@term/base/network/server` for portable low-level HTTP across Node, Rust, Swift, and Kotlin, or `@term/application` for full-stack SSR web apps, trie-routed APIs, WebView casks, and native OS UI views.
 
 ## CLI Applications (`hook`, `slot`, `take`)
