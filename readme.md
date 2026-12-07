@@ -38,6 +38,7 @@ Documentation, the live compiler playground, and the signed package index live o
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
 - **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.tree` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
+- **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.tree` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
 - **[case/](./case/readme.md)** for three complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), and [`flux`](./case/flux) (Game of Life cellular automata)
 - **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/term/blob/make/note/readme.md` or `https://term.surf/llms.txt`)
 
@@ -454,9 +455,15 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 
 ## Editor support
 
-`@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term build`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code (`cluesurf.term-code`).
+`@term/language-server` speaks the Language Server Protocol over stdio and runs the exact same compiler pipeline as `term build`, so diagnostics in the editor match build failures identically. Features include live diagnostics with lint rule codes, hover types, path and export completion, interactive type holes, go-to-definition, find references, rename, code actions, and a live `Term: Show Proof` panel in VS Code ([Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code), `cluesurf.term-code`).
 
-Build and install the VS Code extension from a bootstrapped checkout (first installing dependencies and building `host/line.js` and the workspace packages at the repository root):
+Install from the [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code):
+
+```sh
+code --install-extension cluesurf.term-code
+```
+
+Or build and install the VS Code extension from a bootstrapped checkout (first installing dependencies and building `host/line.js` and the workspace packages at the repository root):
 
 ```sh
 pnpm install:all
