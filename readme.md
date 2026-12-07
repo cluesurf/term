@@ -280,6 +280,27 @@ term load                # install dependencies pinned in lock.tree
 term --help              # list every command
 ```
 
+A new project has a flat layout built around `deck.tree`, `code/`, and `test/`:
+
+```
+hello/
+├── deck.tree        package name, version, dependencies, and entry point
+├── code/
+│   └── boot.tree    application entry module (and library source files)
+├── test/
+│   └── boot.tree    unit tests and property checks
+├── lock.tree        pinned dependency versions (written on install)
+└── host/            compiled output (gitignored)
+```
+
+`deck.tree` declares the package metadata, entry point, and dependencies (see [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
+
+```tree
+deck hello
+  mark <0.0.1>
+  boot ./code/boot
+```
+
 A program starts at `task boot` inside `code/boot.tree` (text literals sit inside `<...>` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
 
 ```tree
