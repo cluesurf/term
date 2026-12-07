@@ -38,6 +38,7 @@ Documentation, the live compiler playground, and the signed package index live o
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
 - **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.tree` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
+- **[case/note](./case/note)** for a complete runnable todo app example with unit tests, proofs, and multi-target output
 
 ## One source for four platforms
 
@@ -148,7 +149,7 @@ fun area(s: Shape): Long {
 }
 ```
 
-Xcode builds the Swift directly, Gradle builds the Kotlin directly, and Cargo builds the Rust directly. Instead of shipping a cross-platform rendering engine like Flutter, Term compiles into each platform's own compiler and native UI controls.
+Xcode's `swiftc` builds the Swift directly, `kotlinc` (with Android build tools for APKs) builds the Kotlin directly, and Cargo builds the Rust directly. Instead of shipping a cross-platform rendering engine like Flutter, Term compiles into each platform's own compiler and native UI controls.
 
 ## Proofs before code runs
 
@@ -180,7 +181,7 @@ task newest
      │        ━━━━━━━━━━━━
   next add the assumption it needs (e.g. a natural-number bound), or weaken the
     claim
-✗ hold Does not hold
+✗ prove Does not hold
   33ms · 0/1 obligations proven · 0 in the baseline ·
     1 not proven and not in hold.json
 ```
@@ -203,7 +204,7 @@ task newest
 ```
 
 ```
-✓ hold Holds
+✓ prove Holds
   203ms · 1/1 obligations proven · 0 in the baseline
 ```
 
@@ -230,10 +231,10 @@ Every piece of Term overlaps with existing tools, and the difference is what hap
 
 ## Install
 
-Install `term` on macOS or Linux with one shell command:
+Install `term` on macOS or Linux with one shell command (then open a new shell or run the printed `export PATH` line):
 
 ```sh
-eval "$(curl -fsSL https://term.surf/load | sh)"
+curl -fsSL https://term.surf/load | sh
 ```
 
 Or with Homebrew:
@@ -293,7 +294,7 @@ hello/
 └── host/            compiled output (gitignored)
 ```
 
-`deck.tree` declares the package metadata, entry point, and dependencies (see [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
+`deck.tree` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
 
 ```tree
 deck hello
