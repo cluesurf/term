@@ -4,6 +4,12 @@ The VS Code extension for Term. It provides `.tree` syntax highlighting, lean-sy
 
 The extension identifier is `cluesurf.term-code`, and its client id is `term`, so all settings live under `term.*`.
 
+Install from the [Visual Studio Code Marketplace](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code):
+
+```bash
+code --install-extension cluesurf.term-code
+```
+
 ## What it contributes
 
 | piece | file |
