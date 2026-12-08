@@ -2,7 +2,15 @@
 mod work_directory {
     pub fn get() -> String {
         std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(|p| {
+                let text = p.to_string_lossy().to_string();
+                #[cfg(windows)]
+                {
+                    return text.replace('\\', "/");
+                }
+                #[cfg(not(windows))]
+                text
+            })
             .unwrap_or_default()
     }
 

@@ -177,7 +177,21 @@ mod blocking {
 
     pub fn real_path(path: String) -> String {
         match std::fs::canonicalize(&path) {
-            Ok(real) => real.to_string_lossy().to_string(),
+            Ok(real) => {
+                let text = real.to_string_lossy().to_string();
+                #[cfg(windows)]
+                {
+                    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                        return format!(r"\\{}", rest);
+                    }
+                    if let Some(rest) = text.strip_prefix(r"\\?\") {
+                        return rest.replace('\\', "/");
+                    }
+                    return text.replace('\\', "/");
+                }
+                #[cfg(not(windows))]
+                text
+            }
             Err(_) => path,
         }
     }

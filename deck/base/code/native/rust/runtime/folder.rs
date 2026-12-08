@@ -2,8 +2,25 @@
 // the Apple layout under `~/Library`, the Windows `APPDATA` / `LOCALAPPDATA` pair, and the XDG base directories
 // elsewhere, falling back to the documented default when the XDG variable is unset.
 mod folder {
+    fn normalize_host(value: String) -> String {
+        #[cfg(windows)]
+        {
+            return value.replace('\\', "/");
+        }
+        #[cfg(not(windows))]
+        value
+    }
+
     fn home_or_empty() -> String {
-        std::env::var("HOME").unwrap_or_default()
+        #[cfg(windows)]
+        {
+            if let Ok(value) = std::env::var("USERPROFILE") {
+                if !value.is_empty() {
+                    return normalize_host(value);
+                }
+            }
+        }
+        normalize_host(std::env::var("HOME").unwrap_or_default())
     }
 
     fn xdg_or(variable: &str, fallback: &str) -> String {
@@ -18,14 +35,14 @@ mod folder {
     }
 
     pub fn temporary() -> String {
-        std::env::temp_dir().to_string_lossy().to_string()
+        normalize_host(std::env::temp_dir().to_string_lossy().to_string())
     }
 
     pub fn data() -> String {
         if cfg!(target_os = "macos") {
             format!("{}/Library/Application Support", home_or_empty())
         } else if cfg!(target_os = "windows") {
-            std::env::var("APPDATA").unwrap_or_default()
+            normalize_host(std::env::var("APPDATA").unwrap_or_default())
         } else {
             xdg_or("XDG_DATA_HOME", ".local/share")
         }
@@ -35,7 +52,7 @@ mod folder {
         if cfg!(target_os = "macos") {
             format!("{}/Library/Preferences", home_or_empty())
         } else if cfg!(target_os = "windows") {
-            std::env::var("APPDATA").unwrap_or_default()
+            normalize_host(std::env::var("APPDATA").unwrap_or_default())
         } else {
             xdg_or("XDG_CONFIG_HOME", ".config")
         }
@@ -46,8 +63,8 @@ mod folder {
             format!("{}/Library/Caches", home_or_empty())
         } else if cfg!(target_os = "windows") {
             format!(
-                "{}\\Temp",
-                std::env::var("LOCALAPPDATA").unwrap_or_default()
+                "{}/Temp",
+                normalize_host(std::env::var("LOCALAPPDATA").unwrap_or_default())
             )
         } else {
             xdg_or("XDG_CACHE_HOME", ".cache")
