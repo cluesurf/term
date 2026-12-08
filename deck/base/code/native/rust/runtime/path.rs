@@ -10,6 +10,7 @@ mod path {
         match Path::new(&target).parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().to_string(),
             None if target.starts_with('/') => "/".to_string(),
+            None if Path::new(&target).is_absolute() => target,
             _ => ".".to_string(),
         }
     }

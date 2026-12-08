@@ -11,15 +11,31 @@ mod current {
         std::rc::Rc::new(std::cell::RefCell::new(std::env::args().skip(1).collect()))
     }
 
+    fn plain_path(path: std::path::PathBuf) -> String {
+        let text = path.to_string_lossy().to_string();
+        #[cfg(windows)]
+        {
+            if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                return format!(r"\\{}", rest);
+            }
+            if let Some(rest) = text.strip_prefix(r"\\?\") {
+                return rest.replace('\\', "/");
+            }
+            return text.replace('\\', "/");
+        }
+        #[cfg(not(windows))]
+        text
+    }
+
     pub fn directory() -> String {
         std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(plain_path)
             .unwrap_or_default()
     }
 
     pub fn executable() -> String {
         std::env::current_exe()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(plain_path)
             .unwrap_or_default()
     }
 
@@ -27,7 +43,7 @@ mod current {
     pub fn program_file() -> String {
         std::env::current_exe()
             .and_then(std::fs::canonicalize)
-            .map(|p| p.to_string_lossy().to_string())
+            .map(plain_path)
             .unwrap_or_default()
     }
 
