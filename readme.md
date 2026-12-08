@@ -78,11 +78,15 @@ export type Shape =
 export function area(s: Shape): number {
   if (s.form === "square") {
     const side = s.side
-    const __n0 = side * side; if (!(__n0 <= 9007199254740991 && __n0 >= -9007199254740991)) __termIntStop(__n0); return __n0
+    const __n0 = side * side; if (
+      !(__n0 <= 9007199254740991 && __n0 >= -9007199254740991)
+    ) __termIntStop(__n0); return __n0
   } else {
     const width = s.width
     const height = s.height
-    const __n1 = width * height; if (!(__n1 <= 9007199254740991 && __n1 >= -9007199254740991)) __termIntStop(__n1); return __n1
+    const __n1 = width * height; if (
+      !(__n1 <= 9007199254740991 && __n1 >= -9007199254740991)
+    ) __termIntStop(__n1); return __n1
   }
 }
 ```
