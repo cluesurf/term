@@ -1,0 +1,1259 @@
+# Shared pure-AST ownership and reuse analysis for recursive variant forms.
+#
+# Replaces backend-coupled boxing probes (such as Kotlin invoking a full Rust emission pass via `rust-boxing-of`) with
+# one backend-neutral AST pass shared across Rust, Swift, and Kotlin.
+#
+# A recursive non-generic, non-shared form is reusable / uniquely boxable when:
+#   - no binding holding a value of the form (or a form containing it) is read more than once along any execution path
+#     (sequential reads add, mutually exclusive `if`/`match`/`conditional` branches take the maximum, and reading an
+#     outer variable inside a `while`/`for-each` loop counts as multiple reads)
+#   - no value of the form is captured by a closure, read from a module-level `let`, copied out of a collection
+#     (`get`/`at`/`slice`/`concat`/`map`/`filter`/`values`/`keys`), projected via field read, melted, or thrown
+#   - no value of the form touches an `async` task/closure, `background` (`tick`) call, `parallel` walk, or crosses a
+#     `native` call boundary (scoped per form rather than globally disabling reuse across the whole program)
+#   - the aliased set is closed transitively over all fields and variant payloads of every `record-type`.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find char-code-at
+  find split
+
+load ../compile/node
+  find statement
+  find expression
+  find type
+  find native-kind
+
+# result of the pure-AST reuse analysis: aliased forms and reusable recursive forms (both sorted)
+form ast-reuse-result
+  link aliased, like list, like text
+  link reusable, like list, like text
+
+# mutable analysis state for one program walk
+form reuse-scan
+  mark shared
+  link aliased, like hash, like text, like boolean
+  link records, like hash, like text, like statement
+  link record-order, like list, like text
+  link module-lets, like hash, like text, like boolean
+  link native-names, like hash, like text, like boolean
+  link escaped-dynamic, like hash, like text, like boolean
+  link dynamic-cloned, like boolean
+
+task expr-type
+  take node, like expression
+  like maybe, like type
+  mark private
+
+  sift node
+    case integer
+      back type
+    case float
+      back type
+    case boolean
+      back type
+    case string
+      back type
+    case template
+      back type
+    case unit
+      back type
+    case null
+      back type
+    case variable
+      back type
+    case binary
+      back type
+    case unary
+      back type
+    case call
+      back type
+    case array
+      back type
+    case map
+      back type
+    case record
+      back type
+    case member
+      back type
+    case await
+      back type
+    case closure
+      back type
+    case conditional
+      back type
+    case hole
+      back type
+
+task is-lower-letter
+  take text, like text
+  like boolean
+  mark private
+
+  fork test, is-unequal(text/length, 1)
+    hold
+      back false
+  save code, char-code-at(text, 0)
+  back and(is-minimum(code, 97), is-maximum(code, 122))
+
+task has-text
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+task text-below
+  take left, like text
+  take right, like text
+  like boolean
+  mark private
+
+  save left-len, left/length
+  save right-len, right/length
+  save limit, left-len
+  fork test, is-below(right-len, limit)
+    hold
+      save limit, right-len
+  save at, 0
+  walk test
+    hook test, is-below(at, limit)
+    hook hold
+      save a, char-code-at(left, at)
+      save b, char-code-at(right, at)
+      fork test, is-unequal(a, b)
+        hold
+          back is-below(a, b)
+      save at, add(at, 1)
+  back is-below(left-len, right-len)
+
+task sort-texts
+  take values, like list, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  walk values
+    take value
+    save placed, false
+    save next, make list
+    walk out
+      take one
+      fork test, and(not(placed), text-below(value, one))
+        hold
+          push(next, value)
+          save placed, true
+      push(next, one)
+    fork test, not(placed)
+      hold
+        push(next, value)
+    save out, next
+  back out
+
+# collect every named form mentioned inside a type
+task form-names-of
+  take given, like type
+  like list, like text
+  mark private
+
+  save out, make list
+  sift given
+    case named
+      link type-name
+      link type-args
+      push(out, type-name)
+      walk type-args
+        take arg
+        walk form-names-of(arg)
+          take one
+          push(out, one)
+    case array
+      link element
+      walk form-names-of(element)
+        take one
+        push(out, one)
+    case map
+      link map-key
+      link map-value
+      walk form-names-of(map-key)
+        take one
+        push(out, one)
+      walk form-names-of(map-value)
+        take one
+        push(out, one)
+    case function
+      link fn-params
+      link fn-result
+      walk fn-params
+        take param
+        walk form-names-of(param)
+          take one
+          push(out, one)
+      walk form-names-of(fn-result)
+        take one
+        push(out, one)
+    miss
+      save nothing, 0
+  back out
+
+# mark every form reachable from a type as aliased (or mark dynamic-cloned if the type is opaque/generic)
+task mark-type-aliased
+  take given, like maybe, like type
+  take st, like reuse-scan
+  mark private
+
+  sift given
+    case some
+      link known
+      mark-known-aliased(known, st)
+    case none
+      save st/dynamic-cloned, true
+
+task mark-known-aliased
+  take known, like type
+  take st, like reuse-scan
+  mark private
+
+  sift known
+    case named
+      link type-name
+      link type-args
+      fork test, and(is-lower-letter(type-name), not(st/records/has(type-name)))
+        hold
+          save st/dynamic-cloned, true
+      st/aliased/set(type-name, true)
+      walk type-args
+        take arg
+        mark-known-aliased(arg, st)
+    case array
+      link element
+      mark-known-aliased(element, st)
+    case map
+      link map-key
+      link map-value
+      mark-known-aliased(map-key, st)
+      mark-known-aliased(map-value, st)
+    case function
+      link fn-params
+      link fn-result
+      walk fn-params
+        take param
+        mark-known-aliased(param, st)
+      mark-known-aliased(fn-result, st)
+    case unknown
+      save st/dynamic-cloned, true
+    case dynamic
+      save st/dynamic-cloned, true
+    case variable
+      save st/dynamic-cloned, true
+    miss
+      save nothing, 0
+
+# mark only named forms in a type as aliased without triggering dynamic-cloned (for concurrent / native touches)
+task mark-named-aliased
+  take given, like maybe, like type
+  take st, like reuse-scan
+  mark private
+
+  sift given
+    case some
+      link known
+      walk form-names-of(known)
+        take name
+        st/aliased/set(name, true)
+    case none
+      save nothing, 0
+
+task is-type-native
+  take kind, like maybe, like native-kind
+  like boolean
+  mark private
+
+  sift kind
+    case some
+      link known
+      sift known
+        case type
+          back true
+        case module
+          back false
+    case none
+      back false
+
+task is-collection-read
+  take name, like text
+  like boolean
+  mark private
+
+  back has-text(split(<get at concat slice to-reversed toReversed map filter some every reduce find-index findIndex flat keys values>, < >), name)
+
+# merge branch counts: out[k] = max(target[k], branch[k])
+task merge-max-counts
+  take target, like hash, like text, like number
+  take branch, like hash, like text, like number
+  like hash, like text, like number
+  mark private
+
+  save out, copy-counts(target)
+  walk branch/keys()
+    take k
+    save bv, branch/get(k)
+    save tv, 0
+    fork test, out/has(k)
+      hold
+        save tv, out/get(k)
+    fork test, is-above(bv, tv)
+      hold
+        out/set(k, bv)
+  back out
+
+# record one read of `name` at `given` type; on second read mark its type aliased
+task record-read
+  take name, like text
+  take given, like maybe, like type
+  take counts, like hash, like text, like number
+  take locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  fork test, in-concurrent
+    hold
+      mark-named-aliased(given, st)
+  # reading a module-level binding clones it out of global state
+  fork test, and(st/module-lets/has(name), not(locals/has(name)))
+    hold
+      mark-type-aliased(given, st)
+      back
+  # reading an outer local inside a loop executes on every iteration -> multi-use
+  fork test, and(in-loop, and(locals/has(name), not(loop-locals/has(name))))
+    hold
+      mark-type-aliased(given, st)
+      counts/set(name, 2)
+      back
+  save prev, 0
+  fork test, counts/has(name)
+    hold
+      save prev, counts/get(name)
+  save next, add(prev, 1)
+  counts/set(name, next)
+  fork test, is-above(next, 1)
+    hold
+      mark-type-aliased(given, st)
+
+task copy-flags
+  take given, like hash, like text, like boolean
+  like hash, like text, like boolean
+  mark private
+
+  save out, make hash
+  walk given/keys()
+    take k
+    out/set(k, given/get(k))
+  back out
+
+task copy-counts
+  take given, like hash, like text, like number
+  like hash, like text, like number
+  mark private
+
+  save out, make hash
+  walk given/keys()
+    take k
+    out/set(k, given/get(k))
+  back out
+
+task scan-expr
+  take node, like expression
+  take counts, like hash, like text, like number
+  take locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  save node-type, expr-type(node)
+  fork test, in-concurrent
+    hold
+      mark-named-aliased(node-type, st)
+  sift node
+    case variable
+      link var-name
+      record-read(var-name, node-type, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case binary
+      link binary-op
+      link binary-left
+      link binary-right
+      scan-expr(binary-left, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      scan-expr(binary-right, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case unary
+      link unary-op
+      link unary-operand
+      scan-expr(unary-operand, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link part-expr
+            scan-expr(part-expr, counts, locals, loop-locals, in-loop, in-concurrent, st)
+          case chunk
+            save nothing, 0
+    case array
+      link items
+      walk items
+        take item
+        scan-expr(item, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case map
+      link entries
+      walk entries
+        take entry
+        scan-expr(entry/key, counts, locals, loop-locals, in-loop, in-concurrent, st)
+        scan-expr(entry/value, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case record
+      link rec-name
+      link rec-fields
+      link rec-span
+      link rec-type
+      link rec-positional
+      walk rec-fields
+        take field
+        scan-expr(field/value, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      walk rec-positional
+        take pos
+        scan-expr(pos, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      fork test, in-concurrent
+        hold
+          st/aliased/set(rec-name, true)
+    case member
+      link mem-target
+      link mem-name
+      link mem-index
+      scan-expr(mem-target, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      sift mem-index
+        case some
+          link idx-expr
+          scan-expr(idx-expr, counts, locals, loop-locals, in-loop, in-concurrent, st)
+        case none
+          save nothing, 0
+      # projecting a field out of a value copies/aliases the field value
+      mark-type-aliased(node-type, st)
+      # indexed collection access copies element type
+      sift mem-index
+        case some
+          mark-type-aliased(expr-type(mem-target), st)
+        case none
+          save nothing, 0
+    case await
+      link awaited
+      scan-expr(awaited, counts, locals, loop-locals, in-loop, true, st)
+    case call
+      link call-callee
+      link call-args
+      save is-bg, read(background)
+      save call-concurrent, or(in-concurrent, is-bg)
+      save callee-name, <>
+      save is-native-call, false
+      save is-collection-op, false
+      save collection-target, make none
+      sift call-callee
+        case variable
+          link vn
+          save callee-name, vn
+          fork test, and(st/native-names/has(vn), not(locals/has(vn)))
+            hold
+              save is-native-call, true
+        case member
+          link m-target
+          link m-name
+          save callee-name, m-name
+          sift m-target
+            case variable
+              link root-name
+              fork test, and(st/native-names/has(root-name), not(locals/has(root-name)))
+                hold
+                  save is-native-call, true
+            miss
+              save nothing, 0
+          fork test, is-collection-read(m-name)
+            hold
+              save is-collection-op, true
+              save collection-target, make(some, m-target)
+        miss
+          save nothing, 0
+      # collection method reading elements (map/list get/at/slice/...) aliases element types
+      fork test, is-collection-op
+        hold
+          sift collection-target
+            case some
+              link ctarget
+              sift expr-type(ctarget)
+                case some
+                  link ctype
+                  sift ctype
+                    case array
+                      link elem
+                      mark-known-aliased(elem, st)
+                    case map
+                      link mk
+                      link mv
+                      mark-known-aliased(mk, st)
+                      mark-known-aliased(mv, st)
+                    miss
+                      save st/dynamic-cloned, true
+                case none
+                  save st/dynamic-cloned, true
+            case none
+              save nothing, 0
+      # free collection helper calls like `get(xs, i)` / `at(xs, i)` / `slice(xs, ...)`
+      fork test, and(not(is-collection-op), and(is-collection-read(callee-name), is-above(call-args/length, 0)))
+        hold
+          save first-arg, get(call-args, 0)
+          sift expr-type(first-arg)
+            case some
+              link ftype
+              sift ftype
+                case array
+                  link elem
+                  mark-known-aliased(elem, st)
+                case map
+                  link mk
+                  link mv
+                  mark-known-aliased(mk, st)
+                  mark-known-aliased(mv, st)
+                miss
+                  save nothing, 0
+            case none
+              save nothing, 0
+      # melt/fill serialize/clone form payloads
+      fork test, or(is-equal(callee-name, <melt>), is-equal(callee-name, <fill>))
+        hold
+          sift read(into)
+            case some
+              link into-t
+              mark-known-aliased(into-t, st)
+            case none
+              save nothing, 0
+          walk call-args
+            take arg
+            mark-type-aliased(expr-type(arg), st)
+      # native calls: only forms crossing this call boundary are marked aliased
+      fork test, is-native-call
+        hold
+          mark-named-aliased(node-type, st)
+          walk call-args
+            take arg
+            mark-named-aliased(expr-type(arg), st)
+      # scan callee and arguments (skip scanning bare variable callee when it is a top-level function call)
+      sift call-callee
+        case variable
+          link vn
+          fork test, locals/has(vn)
+            hold
+              scan-expr(call-callee, counts, locals, loop-locals, in-loop, call-concurrent, st)
+        miss
+          scan-expr(call-callee, counts, locals, loop-locals, in-loop, call-concurrent, st)
+      walk call-args
+        take arg
+        scan-expr(arg, counts, locals, loop-locals, in-loop, call-concurrent, st)
+    case closure
+      link cl-params
+      link cl-body
+      save cl-async, read(async)
+      save inner-concurrent, or(in-concurrent, cl-async)
+      save inner-locals, make hash
+      walk cl-params
+        take p
+        inner-locals/set(p/name, true)
+        fork test, inner-concurrent
+          hold
+            mark-named-aliased(p/type, st)
+      # collect captures: any variable in cl-body belonging to outer `locals` (not inner-locals) is captured -> aliased
+      save inner-counts, make hash
+      save empty-loop, make hash
+      scan-closure-body(cl-body, inner-counts, inner-locals, locals, empty-loop, false, inner-concurrent, st)
+    case conditional
+      link cond-branches
+      link cond-otherwise
+      save max-branch, make hash
+      walk cond-branches
+        take br
+        scan-expr(br/cond, counts, locals, loop-locals, in-loop, in-concurrent, st)
+        save b-counts, copy-counts(counts)
+        scan-expr(br/value, b-counts, locals, loop-locals, in-loop, in-concurrent, st)
+        save max-branch, merge-max-counts(max-branch, b-counts)
+      sift cond-otherwise
+        case some
+          link other
+          save o-counts, copy-counts(counts)
+          scan-expr(other, o-counts, locals, loop-locals, in-loop, in-concurrent, st)
+          save max-branch, merge-max-counts(max-branch, o-counts)
+        case none
+          save nothing, 0
+      walk max-branch/keys()
+        take k
+        counts/set(k, max-branch/get(k))
+    miss
+      save nothing, 0
+
+# scan a closure body: reads of outer locals are marked aliased (captured), inner locals track their own read counts
+task scan-closure-body
+  take body, like list, like statement
+  take inner-counts, like hash, like text, like number
+  take inner-locals, like hash, like text, like boolean
+  take outer-locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  save merged-locals, copy-flags(inner-locals)
+  walk body
+    take stmt
+    scan-stmt-capturing(stmt, inner-counts, merged-locals, outer-locals, loop-locals, in-loop, in-concurrent, st)
+
+task scan-stmt-capturing
+  take stmt, like statement
+  take inner-counts, like hash, like text, like number
+  take inner-locals, like hash, like text, like boolean
+  take outer-locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  # mark every outer variable read in `stmt` as captured/aliased, then run normal statement scan
+  mark-captured-in-stmt(stmt, inner-locals, outer-locals, st)
+  scan-stmt(stmt, inner-counts, inner-locals, loop-locals, in-loop, in-concurrent, st)
+
+task mark-captured-in-expr
+  take node, like expression
+  take inner-locals, like hash, like text, like boolean
+  take outer-locals, like hash, like text, like boolean
+  take st, like reuse-scan
+  mark private
+
+  sift node
+    case variable
+      link var-name
+      fork test, and(outer-locals/has(var-name), not(inner-locals/has(var-name)))
+        hold
+          mark-type-aliased(expr-type(node), st)
+    case binary
+      link op
+      link left
+      link right
+      mark-captured-in-expr(left, inner-locals, outer-locals, st)
+      mark-captured-in-expr(right, inner-locals, outer-locals, st)
+    case unary
+      link op
+      link operand
+      mark-captured-in-expr(operand, inner-locals, outer-locals, st)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link part-expr
+            mark-captured-in-expr(part-expr, inner-locals, outer-locals, st)
+          case chunk
+            save nothing, 0
+    case array
+      link items
+      walk items
+        take item
+        mark-captured-in-expr(item, inner-locals, outer-locals, st)
+    case map
+      link entries
+      walk entries
+        take entry
+        mark-captured-in-expr(entry/key, inner-locals, outer-locals, st)
+        mark-captured-in-expr(entry/value, inner-locals, outer-locals, st)
+    case record
+      link rec-name
+      link rec-fields
+      link rec-span
+      link rec-type
+      link rec-positional
+      walk rec-fields
+        take field
+        mark-captured-in-expr(field/value, inner-locals, outer-locals, st)
+      walk rec-positional
+        take pos
+        mark-captured-in-expr(pos, inner-locals, outer-locals, st)
+    case member
+      link mem-target
+      link mem-name
+      link mem-index
+      mark-captured-in-expr(mem-target, inner-locals, outer-locals, st)
+      sift mem-index
+        case some
+          link idx
+          mark-captured-in-expr(idx, inner-locals, outer-locals, st)
+        case none
+          save nothing, 0
+    case await
+      link awaited
+      mark-captured-in-expr(awaited, inner-locals, outer-locals, st)
+    case call
+      link call-callee
+      link call-args
+      mark-captured-in-expr(call-callee, inner-locals, outer-locals, st)
+      walk call-args
+        take arg
+        mark-captured-in-expr(arg, inner-locals, outer-locals, st)
+    case closure
+      link cl-params
+      link cl-body
+      save nested-inner, copy-flags(inner-locals)
+      walk cl-params
+        take p
+        nested-inner/set(p/name, true)
+      walk cl-body
+        take s
+        mark-captured-in-stmt(s, nested-inner, outer-locals, st)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take br
+        mark-captured-in-expr(br/cond, inner-locals, outer-locals, st)
+        mark-captured-in-expr(br/value, inner-locals, outer-locals, st)
+      sift otherwise
+        case some
+          link other
+          mark-captured-in-expr(other, inner-locals, outer-locals, st)
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+
+task mark-captured-in-stmt
+  take stmt, like statement
+  take inner-locals, like hash, like text, like boolean
+  take outer-locals, like hash, like text, like boolean
+  take st, like reuse-scan
+  mark private
+
+  sift stmt
+    case let
+      link let-name
+      link let-init
+      mark-captured-in-expr(let-init, inner-locals, outer-locals, st)
+      inner-locals/set(let-name, true)
+    case assign
+      link target
+      link op
+      link value
+      mark-captured-in-expr(target, inner-locals, outer-locals, st)
+      mark-captured-in-expr(value, inner-locals, outer-locals, st)
+    case expression
+      link expr
+      mark-captured-in-expr(expr, inner-locals, outer-locals, st)
+    case return
+      link ret-val
+      sift ret-val
+        case some
+          link v
+          mark-captured-in-expr(v, inner-locals, outer-locals, st)
+        case none
+          save nothing, 0
+    case throw
+      link thrown
+      mark-captured-in-expr(thrown, inner-locals, outer-locals, st)
+    case if
+      link branches
+      link otherwise
+      walk branches
+        take br
+        mark-captured-in-expr(br/cond, inner-locals, outer-locals, st)
+        save b-inner, copy-flags(inner-locals)
+        walk br/body
+          take s
+          mark-captured-in-stmt(s, b-inner, outer-locals, st)
+      sift otherwise
+        case some
+          link body
+          save o-inner, copy-flags(inner-locals)
+          walk body
+            take s
+            mark-captured-in-stmt(s, o-inner, outer-locals, st)
+        case none
+          save nothing, 0
+    case while
+      link cond
+      link body
+      mark-captured-in-expr(cond, inner-locals, outer-locals, st)
+      save w-inner, copy-flags(inner-locals)
+      walk body
+        take s
+        mark-captured-in-stmt(s, w-inner, outer-locals, st)
+    case for-each
+      link item
+      link index
+      link iterable
+      link body
+      mark-captured-in-expr(iterable, inner-locals, outer-locals, st)
+      save f-inner, copy-flags(inner-locals)
+      f-inner/set(item, true)
+      fork test, is-unequal(index, <>)
+        hold
+          f-inner/set(index, true)
+      walk body
+        take s
+        mark-captured-in-stmt(s, f-inner, outer-locals, st)
+    case match
+      link subject
+      link cases
+      link otherwise
+      mark-captured-in-expr(subject, inner-locals, outer-locals, st)
+      walk cases
+        take c
+        save c-inner, copy-flags(inner-locals)
+        walk c/binds
+          take b
+          c-inner/set(b, true)
+        walk c/body
+          take s
+          mark-captured-in-stmt(s, c-inner, outer-locals, st)
+      sift otherwise
+        case some
+          link body
+          save o-inner, copy-flags(inner-locals)
+          walk body
+            take s
+            mark-captured-in-stmt(s, o-inner, outer-locals, st)
+        case none
+          save nothing, 0
+    case guard
+      link body
+      link catch-clause
+      save g-inner, copy-flags(inner-locals)
+      walk body
+        take s
+        mark-captured-in-stmt(s, g-inner, outer-locals, st)
+      sift catch-clause
+        case some
+          link clause
+          save h-inner, copy-flags(inner-locals)
+          h-inner/set(clause/name, true)
+          walk clause/body
+            take s
+            mark-captured-in-stmt(s, h-inner, outer-locals, st)
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+
+task scan-body
+  take body, like list, like statement
+  take counts, like hash, like text, like number
+  take locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  walk body
+    take stmt
+    scan-stmt(stmt, counts, locals, loop-locals, in-loop, in-concurrent, st)
+
+task scan-stmt
+  take stmt, like statement
+  take counts, like hash, like text, like number
+  take locals, like hash, like text, like boolean
+  take loop-locals, like hash, like text, like boolean
+  take in-loop, like boolean
+  take in-concurrent, like boolean
+  take st, like reuse-scan
+  mark private
+
+  sift stmt
+    case let
+      link let-name
+      link let-init
+      scan-expr(let-init, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      locals/set(let-name, true)
+      fork test, in-loop
+        hold
+          loop-locals/set(let-name, true)
+      # fresh binding resets read count for its name
+      counts/set(let-name, 0)
+    case assign
+      link target
+      link op
+      link value
+      scan-expr(value, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      # assigning to a variable overwrites it (does not read it unless compound op); assigning to a member reads target
+      sift target
+        case variable
+          link vn
+          fork test, is-unequal(to-text(op), <=>)
+            hold
+              scan-expr(target, counts, locals, loop-locals, in-loop, in-concurrent, st)
+            miss
+              counts/set(vn, 0)
+        miss
+          scan-expr(target, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case expression
+      link expr
+      scan-expr(expr, counts, locals, loop-locals, in-loop, in-concurrent, st)
+    case return
+      link ret-val
+      sift ret-val
+        case some
+          link v
+          scan-expr(v, counts, locals, loop-locals, in-loop, in-concurrent, st)
+        case none
+          save nothing, 0
+    case throw
+      link thrown
+      scan-expr(thrown, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      mark-type-aliased(expr-type(thrown), st)
+    case if
+      link branches
+      link otherwise
+      save max-after, copy-counts(counts)
+      walk branches
+        take br
+        scan-expr(br/cond, counts, locals, loop-locals, in-loop, in-concurrent, st)
+        save b-counts, copy-counts(counts)
+        save b-locals, copy-flags(locals)
+        save b-loop-locals, copy-flags(loop-locals)
+        scan-body(br/body, b-counts, b-locals, b-loop-locals, in-loop, in-concurrent, st)
+        save max-after, merge-max-counts(max-after, b-counts)
+      sift otherwise
+        case some
+          link body
+          save o-counts, copy-counts(counts)
+          save o-locals, copy-flags(locals)
+          save o-loop-locals, copy-flags(loop-locals)
+          scan-body(body, o-counts, o-locals, o-loop-locals, in-loop, in-concurrent, st)
+          save max-after, merge-max-counts(max-after, o-counts)
+        case none
+          save max-after, merge-max-counts(max-after, counts)
+      walk max-after/keys()
+        take k
+        counts/set(k, max-after/get(k))
+    case while
+      link cond
+      link body
+      save w-locals, copy-flags(locals)
+      save w-loop-locals, make hash
+      scan-expr(cond, counts, w-locals, w-loop-locals, true, in-concurrent, st)
+      scan-body(body, counts, w-locals, w-loop-locals, true, in-concurrent, st)
+    case for-each
+      link fe-item
+      link fe-index
+      link fe-iterable
+      link fe-body
+      link fe-span
+      link fe-must
+      link fe-label
+      link fe-row
+      link fe-parallel
+      save loop-concurrent, or(in-concurrent, fe-parallel)
+      scan-expr(fe-iterable, counts, locals, loop-locals, in-loop, loop-concurrent, st)
+      # iterating over a collection reads each element
+      sift expr-type(fe-iterable)
+        case some
+          link itype
+          sift itype
+            case array
+              link elem
+              mark-known-aliased(elem, st)
+            case map
+              link mk
+              link mv
+              mark-known-aliased(mk, st)
+              mark-known-aliased(mv, st)
+            miss
+              save nothing, 0
+        case none
+          save nothing, 0
+      save f-locals, copy-flags(locals)
+      save f-loop-locals, make hash
+      f-locals/set(fe-item, true)
+      f-loop-locals/set(fe-item, true)
+      fork test, is-unequal(fe-index, <>)
+        hold
+          f-locals/set(fe-index, true)
+          f-loop-locals/set(fe-index, true)
+      scan-body(fe-body, counts, f-locals, f-loop-locals, true, loop-concurrent, st)
+    case match
+      link subject
+      link cases
+      link otherwise
+      scan-expr(subject, counts, locals, loop-locals, in-loop, in-concurrent, st)
+      save max-after, copy-counts(counts)
+      walk cases
+        take c
+        save c-counts, copy-counts(counts)
+        save c-locals, copy-flags(locals)
+        save c-loop-locals, copy-flags(loop-locals)
+        walk c/binds
+          take b
+          c-locals/set(b, true)
+          c-counts/set(b, 0)
+          fork test, in-loop
+            hold
+              c-loop-locals/set(b, true)
+        scan-body(c/body, c-counts, c-locals, c-loop-locals, in-loop, in-concurrent, st)
+        save max-after, merge-max-counts(max-after, c-counts)
+      sift otherwise
+        case some
+          link body
+          save o-counts, copy-counts(counts)
+          save o-locals, copy-flags(locals)
+          save o-loop-locals, copy-flags(loop-locals)
+          scan-body(body, o-counts, o-locals, o-loop-locals, in-loop, in-concurrent, st)
+          save max-after, merge-max-counts(max-after, o-counts)
+        case none
+          save max-after, merge-max-counts(max-after, counts)
+      walk max-after/keys()
+        take k
+        counts/set(k, max-after/get(k))
+    case guard
+      link body
+      link catch-clause
+      save g-locals, copy-flags(locals)
+      save g-loop-locals, copy-flags(loop-locals)
+      scan-body(body, counts, g-locals, g-loop-locals, in-loop, in-concurrent, st)
+      sift catch-clause
+        case some
+          link clause
+          save h-locals, copy-flags(locals)
+          save h-loop-locals, copy-flags(loop-locals)
+          h-locals/set(clause/name, true)
+          fork test, in-loop
+            hold
+              h-loop-locals/set(clause/name, true)
+          scan-body(clause/body, counts, h-locals, h-loop-locals, in-loop, in-concurrent, st)
+        case none
+          save nothing, 0
+    case function
+      scan-function(stmt, st)
+    miss
+      save nothing, 0
+
+task scan-function
+  take stmt, like statement
+  take st, like reuse-scan
+  mark private
+
+  sift stmt
+    case function
+      link fn-name
+      link fn-params
+      link fn-body
+      link fn-result
+      save fn-async, read(async)
+      save locals, make hash
+      save counts, make hash
+      walk fn-params
+        take p
+        locals/set(p/name, true)
+        counts/set(p/name, 0)
+        fork test, fn-async
+          hold
+            mark-named-aliased(p/type, st)
+      fork test, fn-async
+        hold
+          mark-named-aliased(fn-result, st)
+      save empty-loop, make hash
+      scan-body(fn-body, counts, locals, empty-loop, false, fn-async, st)
+    miss
+      save nothing, 0
+
+# close `aliased` transitively over all fields and variant payloads of every record-type
+task close-aliased
+  take st, like reuse-scan
+  like hash, like text, like boolean
+  mark private
+
+  save held, make hash
+  save work, make list
+  walk st/aliased/keys()
+    take name
+    held/set(name, true)
+    push(work, name)
+  walk test
+    hook test, is-above(work/length, 0)
+    hook hold
+      save next, work/pop()
+      fork test, st/records/has(next)
+        hold
+          save record, st/records/get(next)
+          save inner, make list
+          sift record
+            case record-type
+              link record-name
+              link record-params
+              link record-indices
+              link record-fields
+              link record-variants
+              walk record-fields
+                take field
+                walk form-names-of(field/type)
+                  take one
+                  push(inner, one)
+              walk record-variants
+                take variant
+                walk variant/fields
+                  take field
+                  walk form-names-of(field/type)
+                    take one
+                    push(inner, one)
+            miss
+              save nothing, 0
+          walk inner
+            take name
+            fork test, not(held/has(name))
+              hold
+                held/set(name, true)
+                push(work, name)
+  back held
+
+# pure-AST analysis of which recursive variant forms are uniquely owned and safe to reuse / box
+task analyze-ast-reuse
+  take program, like list, like statement
+  like ast-reuse-result
+
+  save st
+    make reuse-scan
+      bind aliased, make hash
+      bind records, make hash
+      bind record-order, make list
+      bind module-lets, make hash
+      bind native-names, make hash
+      bind escaped-dynamic, make hash
+      bind dynamic-cloned, false
+
+  # pass 1: index all record-types, module-level bindings, and native module bindings
+  save has-recursive, false
+  walk program
+    take stmt
+    sift stmt
+      case record-type
+        link rt-name
+        link rt-params
+        link rt-indices
+        link rt-fields
+        link rt-variants
+        fork test, not(st/records/has(rt-name))
+          hold
+            push(st/record-order, rt-name)
+        st/records/set(rt-name, stmt)
+        walk rt-variants
+          take variant
+          walk variant/fields
+            take field
+            sift field/type
+              case named
+                link named-name
+                fork test, is-equal(named-name, rt-name)
+                  hold
+                    save has-recursive, true
+              miss
+                save nothing, 0
+      case let
+        link let-name
+        st/module-lets/set(let-name, true)
+      case native
+        link nat-name
+        link nat-module
+        link nat-kind
+        fork test, not(is-type-native(nat-kind))
+          hold
+            st/native-names/set(nat-name, true)
+      miss
+        save nothing, 0
+
+  # fast exit when the program defines no recursive variant form
+  fork test, not(has-recursive)
+    hold
+      back
+        make ast-reuse-result
+          bind aliased, make list
+          bind reusable, make list
+
+  # pass 2: scan all functions and top-level statements
+  save top-locals, make hash
+  save top-counts, make hash
+  save empty-loop, make hash
+  walk program
+    take stmt
+    sift stmt
+      case function
+        scan-function(stmt, st)
+      case let
+        link let-name
+        link let-init
+        scan-expr(let-init, top-counts, top-locals, empty-loop, false, false, st)
+      miss
+        scan-stmt(stmt, top-counts, top-locals, empty-loop, false, false, st)
+
+  save closed, close-aliased(st)
+  save aliased-list, make list
+  walk closed/keys()
+    take name
+    push(aliased-list, name)
+
+  save reusable, make list
+  fork test, not(st/dynamic-cloned)
+    hold
+      walk st/record-order
+        take name
+        save record, st/records/get(name)
+        sift record
+          case record-type
+            link rt-name
+            link rt-params
+            link rt-indices
+            link rt-fields
+            link rt-variants
+            fork test, and(and(not(read(shared)), is-equal(rt-params/length, 0)), not(closed/has(rt-name)))
+              hold
+                save recursive, false
+                walk rt-variants
+                  take variant
+                  walk variant/fields
+                    take field
+                    sift field/type
+                      case named
+                        link type-name
+                        fork test, is-equal(type-name, rt-name)
+                          hold
+                            save recursive, true
+                      miss
+                        save nothing, 0
+                fork test, recursive
+                  hold
+                    push(reusable, rt-name)
+          miss
+            save nothing, 0
+
+  back
+    make ast-reuse-result
+      bind aliased, sort-texts(aliased-list)
+      bind reusable, sort-texts(reusable)

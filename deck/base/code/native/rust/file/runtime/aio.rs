@@ -90,12 +90,30 @@ mod aio {
         .await
     }
 
+    #[cfg(unix)]
+    type DirId = (u64, u64);
+
+    #[cfg(not(unix))]
+    type DirId = std::path::PathBuf;
+
+    #[cfg(unix)]
+    fn dir_id(path: &std::path::Path) -> Option<DirId> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn dir_id(path: &std::path::Path) -> Option<DirId> {
+        std::fs::canonicalize(path).ok()
+    }
+
     // `deep` copies a directory tree; without it this is a single file copy, the same split node's `cp` /
     // `copyFile` pair makes
     pub async fn file_copy(from: String, to: String, deep: bool) {
         crate::__term_hand_back(move || {
             if deep {
-                copy_tree(from.into(), to.into());
+                let mut visited = std::collections::HashSet::new();
+                copy_tree(from.into(), to.into(), &mut visited);
             } else {
                 let _ = std::fs::copy(&from, &to);
             }
@@ -103,7 +121,11 @@ mod aio {
         .await
     }
 
-    fn copy_tree(from: std::path::PathBuf, to: std::path::PathBuf) {
+    fn copy_tree(
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+        visited: &mut std::collections::HashSet<DirId>,
+    ) {
         let meta = match std::fs::metadata(&from) {
             Ok(meta) => meta,
             Err(_) => return,
@@ -115,14 +137,25 @@ mod aio {
             return;
         }
 
+        if let Some(id) = dir_id(&from) {
+            if !visited.insert(id) {
+                return;
+            }
+        }
+
         let _ = std::fs::create_dir_all(&to);
+        // guard against copying a directory into a subdirectory of itself
+        if let Some(dest_id) = dir_id(&to) {
+            visited.insert(dest_id);
+        }
+
         let entries = match std::fs::read_dir(&from) {
             Ok(entries) => entries,
             Err(_) => return,
         };
 
         for entry in entries.flatten() {
-            copy_tree(entry.path(), to.join(entry.file_name()));
+            copy_tree(entry.path(), to.join(entry.file_name()), visited);
         }
     }
 

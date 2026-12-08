@@ -24,6 +24,7 @@
 load @term/base/list
   find list
   find get
+  find join
 
 load @term/base/maybe
   find maybe
@@ -43,6 +44,9 @@ load @term/base/json
 load @term/base/text
   find split
   find starts-with
+  find ends-with
+  find trim
+  find substring
   find contains, name text-contains
 
 load @term/compiler/fixing
@@ -60,10 +64,25 @@ load @term/compiler/parser/token
   find token-source
 
 load @term/compiler/parser/tree
+  find node
   find parse-result
   find root-node
   find parse-tolerant
   find render-head
+
+load @term/compiler/compile/minting
+  find mill, name partial-mill
+
+load @term/compiler/compile/templates
+  find expand-templates
+  find tree-template
+  find template-problem
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/check/checker-switches
+  find switches-from-env
 
 load @term/compiler/compile/node
   find statement
@@ -152,6 +171,7 @@ load ./server-reply
   find notify
   find log-message
   find uri-of
+  find range-of
 
 dock load
   load <node:path>, name node-path
@@ -895,7 +915,7 @@ task is-code-head
   mark private
 
   walk
-    make list, <load>, <bear>, <task>, <form>, <mask>, <bind>, <test>, <rule>, <dock>, <view>, <host>, <wear>, <suit>, <tree>, <mine>, <mint>, <mill>, <tell>, <roll>, <twin>
+    make list, <load>, <bear>, <task>, <form>, <mask>, <bind>, <test>, <rule>, <dock>, <view>, <look>, <hook>, <slot>, <host>, <wear>, <suit>, <tree>, <mine>, <mint>, <mill>, <tell>, <roll>, <twin>
     take one
     fork test, is-equal(one, head)
       hold
@@ -1184,8 +1204,10 @@ task analyze-now
       save typed, true
       fork test, is-truthy(surface)
         hold
+          save doc/last-surface, surface
           save summary, summarize(joined-statements(surface, program))
         miss
+          save doc/last-surface, imported-statements(result/program, doc/file)
           save summary, summarize(result/program)
     miss
       fork test, and(map/identity, is-truthy(milled))
@@ -1205,10 +1227,25 @@ task analyze-now
           halt take
             take problem
             save program, make list
+      # error-tolerant recovery: when a syntax or mill error broke one top-level block, mill every surviving top-level
+      # block (and any valid task signature + body statements inside a broken task) so the file never drops to empty
+      fork test, and(is-equal(program/length, 0), is-equal(is-own-reader-role(role), false))
+        hold
+          save program, recover-milled-program(doc/file, inner, role-text, lean)
+      # error-tolerant partial typing: run type inference over the recovered statements together with the last clean
+      # closure surface so hover, inlay hints, member-definition and type-definition stay typed on every healthy
+      # declaration in the file even while another line or task has a syntax or type error
+      fork test, and(is-above(program/length, 0), is-equal(is-own-reader-role(role), false))
+        hold
+          save partially-typed, partially-type-program(doc/last-surface, program, doc/file)
+          fork test, is-above(partially-typed/length, 0)
+            hold
+              save program, partially-typed
+              save typed, true
 
   # a failed compile keeps the last good closure summary, with this file's own forms and tasks laid over it, so a
   # record declared here still completes its fields while a line below it is half written
-  fork test, typed
+  fork test, compiled-ok
     miss
       save summary, merge-summary(summary, summarize(program))
 
@@ -1263,6 +1300,203 @@ bind own-statements
   like list, like statement
   case node
     text <$program.filter((s) =\> s.span.file === $file)>
+
+# `program.filter(s => s.span.file !== file)`
+bind imported-statements
+  take program, like dynamic
+  take file, like text
+  like list, like statement
+  case node
+    text <$program.filter((s) =\> s.span.file !== $file)>
+
+# ---- error-tolerant recovery and partial typing ----
+
+task optional-role
+  take role-text, like text
+  like maybe, like text
+  mark private
+
+  fork test, is-equal(role-text, <>)
+    hold
+      back make none
+  back make(some, role-text)
+
+task head-word-of-node
+  take one, like node
+  like text
+  mark private
+
+  sift one
+    case group
+      fork test, is-above(nodes/length, 0)
+        hold
+          save first, get(nodes, 0)
+          sift first
+            case name
+              back render-head(first)
+            miss
+              back <>
+      back <>
+    miss
+      back <>
+
+task is-task-signature-head
+  take head, like text
+  like boolean
+  mark private
+
+  walk
+    make list, <take>, <like>, <mark>, <free>, <seat>, <hold>
+    take one
+    fork test, is-equal(one, head)
+      hold
+        back true
+  back false
+
+task mill-single-group
+  take group, like node
+  take file, like text
+  take role-maybe, like maybe, like text
+  take lean, like boolean
+  like maybe, like list, like statement
+  mark private
+
+  save out, like maybe, like list, like statement
+    make none
+  fork
+    mark unsafe
+    save single, like list, like node
+      make list
+    push(single, group)
+    save one-tree, make(root, bind(nodes, single))
+    save no-templates, like hash, like text, like tree-template
+      make hash
+    save no-enums, like hash, like text, like list, like text
+      make hash
+    save no-problems, like list, like template-problem
+      make list
+    save expanded, expand-templates(one-tree, no-templates, no-enums, no-problems)
+    save minted, partial-mill(expanded, file, role-maybe, lean)
+    fork test, minted/ok
+      hold
+        save out, make(some, minted/program)
+  halt take
+    take problem
+    save out, make none
+  back out
+
+# Recover valid top-level statements when a syntax or mill error broke one block in the file:
+# every healthy top-level definition is milled independently, and for a broken `task` we also
+# try keeping its signature plus every body child that still mills cleanly.
+task recover-milled-program
+  take file, like text
+  take text, like text
+  take role-text, like text
+  take lean, like boolean
+  like list, like statement
+  mark private
+
+  save out, like list, like statement
+    make list
+  save role-maybe, optional-role(role-text)
+  fork
+    mark unsafe
+    save parsed, parse-tolerant(make(token-source, bind(file, file), bind(text, text)))
+    sift parsed/tree
+      case root
+        walk nodes
+          take one
+          sift mill-single-group(one, file, role-maybe, lean)
+            case some
+              link stmts
+              walk stmts
+                take stmt
+                push(out, stmt)
+            case none
+              fork test, is-equal(head-word-of-node(one), <task>)
+                hold
+                  sift one
+                    case group
+                      fork test, is-above(nodes/length, 2)
+                        hold
+                          # build the task signature prefix (`task <name>` + `take`/`like`/`mark`/`free`/`seat`)
+                          save kept, like list, like node
+                            make list
+                          push(kept, get(nodes, 0))
+                          push(kept, get(nodes, 1))
+                          save body-candidates, like list, like node
+                            make list
+                          save idx, 2
+                          walk test
+                            hook test, is-below(idx, nodes/length)
+                            hook hold
+                              save child, get(nodes, idx)
+                              fork test, is-task-signature-head(head-word-of-node(child))
+                                hold
+                                  push(kept, child)
+                                miss
+                                  push(body-candidates, child)
+                              save idx, add(idx, 1)
+                          # keep each body statement that does not break milling the task
+                          walk body-candidates
+                            take candidate
+                            save trial, like list, like node
+                              make list
+                            walk kept
+                              take prev
+                              push(trial, prev)
+                            push(trial, candidate)
+                            sift mill-single-group(make(group, bind(nodes, trial)), file, role-maybe, lean)
+                              case some
+                                push(kept, candidate)
+                              case none
+                                save skipped, true
+                          sift mill-single-group(make(group, bind(nodes, kept)), file, role-maybe, lean)
+                            case some
+                              link recovered-task
+                              walk recovered-task
+                                take stmt
+                                push(out, stmt)
+                            case none
+                              save skipped, true
+                    miss
+                      save skipped, true
+  halt take
+    take problem
+    save skipped, true
+  back out
+
+# Run the typechecker's inference pass over the recovered own statements + last clean closure surface
+# so healthy tasks and expressions keep real zonked types even while another line has a type or syntax error.
+task partially-type-program
+  take surface, like list, like statement
+  take own, like list, like statement
+  take file, like text
+  like list, like statement
+  mark private
+
+  save out, like list, like statement
+    make list
+  fork
+    mark unsafe
+    save combined, like list, like statement
+      make list
+    walk surface
+      take one
+      push(combined, one)
+    walk own
+      take one
+      push(combined, one)
+    save empty-overloads, like hash, like text, like list, like text
+      make hash
+    save no-only, make none
+    save no-profile, make none
+    save st, infer-program(combined, file, true, no-only, switches-from-env(), no-profile, empty-overloads)
+    save out, own-statements(st/program, file)
+  halt take
+    take problem
+    save out, make list
+  back out
 
 bind joined-statements
   take surface, like dynamic
@@ -1488,10 +1722,129 @@ task format-document
             save formatted, doc/text
           fork test, is-unequal(formatted, doc/text)
             hold
-              save line-count, split(doc/text, <\n>)/length
+              save doc-lines, split(doc/text, <\n>)
+              save last-line, subtract(doc-lines/length, 1)
+              fork test, is-below(last-line, 0)
+                hold
+                  save last-line, 0
+              save last-char, 0
+              fork test, is-below(last-line, doc-lines/length)
+                hold
+                  save last-char, units-of(get(doc-lines, last-line))/length
               save start, make(lsp-position, bind(line, 0), bind(character, 0))
-              save end, make(lsp-position, bind(line, line-count), bind(character, 0))
+              save end, make(lsp-position, bind(line, last-line), bind(character, last-char))
               push(out, make(text-edit, bind(range, make(lsp-range, bind(start, start), bind(end, end))), bind(new-text, formatted)))
+        case none
+          save skipped, true
+    case none
+      save skipped, true
+  back respond(message, out)
+
+# Whether a line starts a top-level definition (column 0, non-blank, non-comment).
+task is-top-level-opener
+  take line, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(trim(line), <>)
+    hold
+      back false
+  fork test, or(starts-with(line, < >), starts-with(line, <\t>))
+    hold
+      back false
+  back not(starts-with(line, <#>))
+
+# `textDocument/rangeFormatting`: expand the requested range to the smallest enclosing top-level block(s),
+# format only that slice with the compiler's canonical layout, and return a minimal TextEdit when it differs.
+task format-document-range
+  take server, like language-server
+  take message, like dynamic
+  take params, like dynamic
+  take outbox, like list, like dynamic
+  like dynamic
+
+  save out, like list, like text-edit
+    make list
+  save requested, range-of(params)
+  save found, settled(server, params, outbox)
+  fork test, server/config/format-enable
+    miss
+      back respond(message, out)
+  sift found
+    case some
+      link doc
+      sift doc/view
+        case some
+          link view
+          fork test, view/manifest
+            hold
+              back respond(message, out)
+          save lines, split(doc/text, <\n>)
+          fork test, is-equal(lines/length, 0)
+            hold
+              back respond(message, out)
+          save max-line, subtract(lines/length, 1)
+          save start-line, requested/start/line
+          fork test, is-above(start-line, max-line)
+            hold
+              save start-line, max-line
+          save end-line, requested/end/line
+          fork test, is-above(end-line, max-line)
+            hold
+              save end-line, max-line
+          fork test, is-below(end-line, start-line)
+            hold
+              save end-line, start-line
+          # walk up to the start of the enclosing top-level definition (and any attached leading comments)
+          walk test
+            hook test, and(is-above(start-line, 0), not(is-top-level-opener(get(lines, start-line))))
+            hook hold
+              save start-line, subtract(start-line, 1)
+          walk test
+            hook test, and(is-above(start-line, 0), starts-with(get(lines, subtract(start-line, 1)), <#>))
+            hook hold
+              save start-line, subtract(start-line, 1)
+          # walk down to include the full enclosing top-level definition, stopping before the next top-level block
+          walk test
+            hook test, and(is-below(add(end-line, 1), lines/length), not(is-top-level-opener(get(lines, add(end-line, 1)))))
+            hook hold
+              save end-line, add(end-line, 1)
+          # exclude trailing blank lines and comments that belong to the following top-level block
+          walk test
+            hook test, and(is-above(end-line, start-line), or(is-equal(trim(get(lines, end-line)), <>), starts-with(get(lines, end-line), <#>)))
+            hook hold
+              save end-line, subtract(end-line, 1)
+          save slice-lines, make list
+          save idx, start-line
+          walk test
+            hook test, is-maximum(idx, end-line)
+            hook hold
+              push(slice-lines, get(lines, idx))
+              save idx, add(idx, 1)
+          save slice-body, join(slice-lines, <\n>)
+          save slice-input, <{slice-body}\n>
+          save role-arg, no-value()
+          fork test, is-unequal(view/role, <>)
+            hold
+              save role-arg, view/role
+          save formatted-slice, slice-input
+          fork
+            mark unsafe
+            save local, analyze-source(make(token-source, bind(file, doc/file), bind(text, slice-input)), role-arg, view/lean, no-value())
+            save formatted-slice, apply-format(local/held)
+          halt take
+            take problem
+            save formatted-slice, slice-input
+          # strip the single trailing newline formatter adds so replacement matches lines[start-line..end-line]
+          save replacement, formatted-slice
+          fork test, ends-with(replacement, <\n>)
+            hold
+              save replacement, substring(replacement, 0, subtract(replacement/length, 1))
+          fork test, is-unequal(replacement, slice-body)
+            hold
+              save start, make(lsp-position, bind(line, start-line), bind(character, 0))
+              save end, make(lsp-position, bind(line, end-line), bind(character, units-of(get(lines, end-line))/length))
+              push(out, make(text-edit, bind(range, make(lsp-range, bind(start, start), bind(end, end))), bind(new-text, replacement)))
         case none
           save skipped, true
     case none

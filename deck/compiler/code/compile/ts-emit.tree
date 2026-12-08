@@ -196,6 +196,8 @@ form emit-facts
   link self-roots, like hash, like text, like list, like text
   link env, like text
   link hmr, like boolean
+  # opt-in Term call-frame tracing (`__site` / `__termFrame` / `__termTop`): false by default for idiomatic TypeScript
+  link trace-frames, like boolean
   # the render runtime names as the build bound them (D020), for a view's zone: empty where the build split no name
   link runtime, like list, like runtime-bound
   # the analyses' answers about nodes, each asked of the face
@@ -1909,7 +1911,7 @@ task emit-expression
       # a closure making a call that passes a raise out keeps its own `__site`, as a task does; any other writes none,
       # and so never the `__site` of the task it is written in
       save outer-local, st/site-local
-      save framed, holds-passing-call(closure-body, facts/raising)
+      save framed, and(facts/trace-frames, holds-passing-call(closure-body, facts/raising))
       save st/site-local, framed
       fork test, framed
         hold
@@ -2409,7 +2411,7 @@ task emit-call
       save called, <{callee-text}({join-texts(rendered, <, >)}){bang}>
       # A CALL THAT PASSES A RAISE OUT names its frame first (term/hive decision 001): one store in the task's `__site`,
       # which the task's catch appends on the way out. Outside every task the call is wrapped once
-      fork test, passes-raise(node, facts/raising)
+      fork test, and(facts/trace-frames, passes-raise(node, facts/raising))
         hold
           save st/flow-used, true
           fork test, st/site-local
@@ -3769,7 +3771,7 @@ task emit-parallel-for-each
       save st/fast-loops, make list
       save st/hoisted, text-texts()
       save st/arm-cases, text-texts()
-      save turn-framed, holds-passing-call(each-body, facts/raising)
+      save turn-framed, and(facts/trace-frames, holds-passing-call(each-body, facts/raising))
       save st/site-local, turn-framed
       save st/parallel-slots, slot-map
       save st/current-fn, make none
@@ -4762,7 +4764,7 @@ task emit-function
       # A TASK MAKING A CALL THAT PASSES A RAISE OUT keeps `__site`, the frame of the call it is making, and appends it
       # to whatever raise leaves its body (term/hive decision 001): a store per such call, and nothing else on the way
       save outer-local, st/site-local
-      save framed, and(not(stub), holds-passing-call(fn-body, facts/raising))
+      save framed, and(facts/trace-frames, and(not(stub), holds-passing-call(fn-body, facts/raising)))
       save st/site-local, framed
       fork test, stub
         hold
@@ -5173,3 +5175,278 @@ task emit-reusing
   save text, emit-statement(copy, 0, st, facts)
   save st/reusing, make none
   back text
+
+# ---- Source Maps v3 (ECMA-426) ----
+#
+# Self-contained linear-time Base64-VLQ encoder and statement-span mapper for emitted TypeScript/JavaScript.
+# Maps emitted lines and columns back to exact `.tree` source file, 0-based line/column, and original Term
+# kebab-case declaration names. Callers in module assembly (`ts-assemble.tree` / `ts-program.tree`) pass the
+# emitted statement chunks and prelude line offset into `build-source-map-for-statements` and serialize with
+# `source-map-json` + `source-map-url-comment`.
+
+form source-mapping
+  link generated-line, like number
+  link generated-column, like number
+  link source-file, like text
+  link source-line, like number
+  link source-column, like number
+  link name, like maybe, like text
+
+form source-map-v3
+  link version, like number
+  link file, like text
+  link sources, like list, like text
+  link names, like list, like text
+  link mappings, like text
+
+form emitted-chunk
+  link node, like statement
+  link text, like text
+
+# Linear-time signed Base64-VLQ encoding of one integer delta (ECMA-426 section 4.2.1)
+task encode-vlq-number
+  take value, like number
+  like text
+
+  save alphabet, <ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/>
+  save vlq, multiply(value, 2)
+  fork test, is-below(value, 0)
+    hold
+      save vlq, add(multiply(subtract(0, value), 2), 1)
+  save out, <>
+  save more, true
+  walk test
+    hook test, more
+    hook hold
+      save digit, modulo(vlq, 32)
+      save vlq, divide(vlq, 32)
+      fork test, is-above(vlq, 0)
+        hold
+          save digit, add(digit, 32)
+        miss
+          save more, false
+      save ch, char-at(alphabet, digit)
+      save out, <{out}{ch}>
+  back out
+
+task intern-table-index
+  take items, like list, like text
+  take lookup, like hash, like text, like number
+  take value, like text
+  like number
+  mark private
+
+  fork test, lookup/has(value)
+    hold
+      back lookup/get(value)
+  save idx, items/length
+  push(items, value)
+  lookup/set(value, idx)
+  back idx
+
+# Encode an ordered list of `source-mapping` entries into a standard ECMA-426 Source Map v3 record.
+task encode-source-map-v3
+  take generated-file, like text
+  take entries, like list, like source-mapping
+  like source-map-v3
+
+  save sources, make list
+  save source-index, like hash, like text, like number
+    make hash
+  save names, make list
+  save name-index, like hash, like text, like number
+    make hash
+  save lines, make list
+  save current-segments, make list
+  save current-line, 0
+  save prev-gen-col, 0
+  save prev-source-idx, 0
+  save prev-source-line, 0
+  save prev-source-col, 0
+  save prev-name-idx, 0
+  walk entries
+    take entry
+    save target-line, entry/generated-line
+    fork test, is-below(target-line, current-line)
+      hold
+        turn next
+    walk test
+      hook test, is-below(current-line, target-line)
+      hook hold
+        push(lines, join-texts(current-segments, <,>))
+        save current-segments, make list
+        save prev-gen-col, 0
+        save current-line, add(current-line, 1)
+    save gen-col, entry/generated-column
+    fork test, is-below(gen-col, 0)
+      hold
+        save gen-col, 0
+    save src-idx, intern-table-index(sources, source-index, entry/source-file)
+    save src-line, entry/source-line
+    fork test, is-below(src-line, 0)
+      hold
+        save src-line, 0
+    save src-col, entry/source-column
+    fork test, is-below(src-col, 0)
+      hold
+        save src-col, 0
+    save seg-gen-col, encode-vlq-number(subtract(gen-col, prev-gen-col))
+    save seg-src-idx, encode-vlq-number(subtract(src-idx, prev-source-idx))
+    save seg-src-line, encode-vlq-number(subtract(src-line, prev-source-line))
+    save seg-src-col, encode-vlq-number(subtract(src-col, prev-source-col))
+    save segment, <{seg-gen-col}{seg-src-idx}{seg-src-line}{seg-src-col}>
+    save prev-gen-col, gen-col
+    save prev-source-idx, src-idx
+    save prev-source-line, src-line
+    save prev-source-col, src-col
+    sift entry/name
+      case some
+        link orig-name
+        fork test, is-unequal(orig-name, <>)
+          hold
+            save nm-idx, intern-table-index(names, name-index, orig-name)
+            save seg-nm, encode-vlq-number(subtract(nm-idx, prev-name-idx))
+            save segment, <{segment}{seg-nm}>
+            save prev-name-idx, nm-idx
+      case none
+        save nothing, 0
+    push(current-segments, segment)
+  fork test, is-above(current-segments/length, 0)
+    hold
+      push(lines, join-texts(current-segments, <,>))
+  back
+    make source-map-v3
+      bind version, 3
+      bind file, generated-file
+      bind sources, sources
+      bind names, names
+      bind mappings, join-texts(lines, <;>)
+
+task quote-text-list
+  take items, like list, like text
+  like text
+  mark private
+
+  save out, make list
+  walk items
+    take item
+    push(out, json-quote(item))
+  back <[{join-texts(out, <,>)}]>
+
+# Serialize a `source-map-v3` record as exact ECMA-426 JSON.
+task source-map-json
+  take map, like source-map-v3
+  like text
+
+  save file-json, json-quote(map/file)
+  save sources-json, quote-text-list(map/sources)
+  save names-json, quote-text-list(map/names)
+  save mappings-json, json-quote(map/mappings)
+  back <\{"version":{map/version},"file":{file-json},"sources":{sources-json},"names":{names-json},"mappings":{mappings-json}\}>
+
+# Standard trailing source map reference comment for emitted `.ts` / `.js` files.
+task source-map-url-comment
+  take map-file, like text
+  like text
+
+  back <//# sourceMappingURL={map-file}>
+
+# Original Term declaration name of a statement (kebab-case before camelCase lowering), when it declares one.
+task statement-source-name
+  take node, like statement
+  like maybe, like text
+  mark private
+
+  sift node
+    case function
+      link fn-name
+      back make(some, fn-name)
+    case record-type
+      link form-name
+      back make(some, form-name)
+    case let
+      link let-name
+      back make(some, let-name)
+    case view
+      link view-name
+      back make(some, view-name)
+    case mask
+      link mask-name
+      back make(some, mask-name)
+    miss
+      back make none
+
+task leading-spaces-of
+  take line, like text
+  like number
+  mark private
+
+  save at, 0
+  save size, char-count(line)
+  walk test
+    hook test, and(is-below(at, size), is-equal(char-code-at(line, at), 32))
+    hook hold
+      save at, add(at, 1)
+  back at
+
+# Emit one statement and pair its emitted text with the AST node for Source Map v3 assembly.
+task emit-statement-mapped
+  take node, like statement
+  take depth, like number
+  take st, like emit-state
+  take facts, like emit-facts
+  like emitted-chunk
+
+  back
+    make emitted-chunk
+      bind node, node
+      bind text, emit-statement(node, depth, st, facts)
+
+# Build a Source Map v3 for a list of emitted top-level statement chunks joined with `between-lines`
+# blank lines (default 2 newlines, matching `ts-assemble.tree`'s `\n\n` separator) starting at `line-offset`.
+task build-source-map-for-statements
+  take generated-file, like text
+  take default-source, like text
+  take chunks, like list, like emitted-chunk
+  take line-offset, like number
+  take between-lines, like number
+  like source-map-v3
+
+  save entries, make list
+  save gen-line, line-offset
+  save first, true
+  walk chunks
+    take chunk
+    fork test, is-equal(chunk/text, <>)
+      hold
+        turn next
+    fork test, not(first)
+      hold
+        save gen-line, add(gen-line, between-lines)
+    save first, false
+    save sp, statement-span(chunk/node)
+    save src-file, default-source
+    sift sp/file
+      case some
+        link written-file
+        fork test, is-unequal(written-file, <>)
+          hold
+            save src-file, written-file
+      case none
+        save nothing, 0
+    save chunk-lines, split(chunk/text, <\n>)
+    save orig-name, statement-source-name(chunk/node)
+    save line-idx, 0
+    walk chunk-lines
+      take line-text
+      fork test, is-unequal(line-text, <>)
+        hold
+          save col, leading-spaces-of(line-text)
+          save mapping-name, make none
+          fork test, is-equal(line-idx, 0)
+            hold
+              save mapping-name, orig-name
+          push(entries, make(source-mapping, bind(generated-line, add(gen-line, line-idx)), bind(generated-column, col), bind(source-file, src-file), bind(source-line, sp/start/line), bind(source-column, sp/start/column), bind(name, mapping-name)))
+      save line-idx, add(line-idx, 1)
+    save gen-line, add(gen-line, subtract(chunk-lines/length, 1))
+  back encode-source-map-v3(generated-file, entries)

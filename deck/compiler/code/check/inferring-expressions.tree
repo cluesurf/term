@@ -127,6 +127,9 @@ load ./inferring-state
   find hole
   find arrangement
   find task-signature
+  find type-bound
+  find pending-bound
+  find active-generics
   find instantiate
   find instantiate-held
   find bound-scheme
@@ -2775,8 +2778,7 @@ task check-let
       sift let-type
         case some
           link written-type
-          save no-generics, make hash
-          save seeded, seed-given-type(st, written-type, no-generics)
+          save seeded, seed-given-type(st, written-type, active-generics(st))
           save annotated, make(some, seeded)
         case none
           save nothing, 0
@@ -2884,8 +2886,19 @@ task check-return
           sift held-result
             case variable
               expect(st, unit-type(), result, returned-span, <return value>)
-            miss
+            case unit
               save nothing, 0
+            case unknown
+              save nothing, 0
+            case dynamic
+              save nothing, 0
+            case named
+              link result-name
+              fork test, and(is-unequal(result-name, <void>), is-unequal(result-name, <unit>))
+                hold
+                  expect(st, unit-type(), result, returned-span, <return value>)
+            miss
+              expect(st, unit-type(), result, returned-span, <return value>)
       back node
     miss
       back node
@@ -2941,22 +2954,33 @@ task check-if
     case if
       link if-branches
       link if-otherwise
+      link if-span
       save branches-out, make list
+      save any-body, false
       walk if-branches
         take branch
         save cond-found, infer-expression(st, branch/cond, env)
         save branch/cond, cond-found/node
         expect(st, cond-found/type, boolean-type(), expression-span(cond-found/node), <branch condition>)
+        fork test, is-above(branch/body/length, 0)
+          hold
+            save any-body, true
         save branch/body, check-body(st, branch/body, env, result)
         push(branches-out, branch)
       save current/branches, branches-out
       sift if-otherwise
         case some
           link otherwise-body
+          fork test, is-above(otherwise-body/length, 0)
+            hold
+              save any-body, true
           save otherwise-checked, check-body(st, otherwise-body, env, result)
           save current/otherwise, make(some, otherwise-checked)
         case none
           save nothing, 0
+      fork test, not(any-body)
+        hold
+          say-hinted(st, make(unexpected-node), if-span, <`fork` has no `hold` or `miss` body>, <add a `hold` (or `miss`) block under `fork`>)
       back current
     miss
       back current
@@ -3896,16 +3920,44 @@ task check-match
       fork test, or(over-exception, caught-without-form)
         hold
           back check-exception-match(st, node, env, result)
+      save is-enum-subject, false
+      save is-empty-closed, false
       sift subject-type
         case named
           link enum-name
           fork test, st/enums/has(enum-name)
             hold
+              save is-enum-subject, true
               fork test, enum-closes(st, enum-name, subject-type, cleared, has-otherwise, match-span)
+                hold
+                  save node/closed, true
+            miss
+              # an empty form with no fields and no variants (e.g. `form falsity`) is closed on a zero-arm `sift`
+              fork test, and(not(has-otherwise), and(is-equal(cleared/length, 0), and(st/records/has(enum-name), is-equal(entry-count(st/records/get(enum-name)), 0))))
+                hold
+                  save node/closed, true
+                  save is-empty-closed, true
+        case boolean
+          fork test, not(has-otherwise)
+            hold
+              save saw-true, false
+              save saw-false, false
+              walk cleared
+                take arm
+                fork test, is-equal(arm/label, <true>)
+                  hold
+                    save saw-true, true
+                fork test, is-equal(arm/label, <false>)
+                  hold
+                    save saw-false, true
+              fork test, and(saw-true, saw-false)
                 hold
                   save node/closed, true
         miss
           save nothing, 0
+      fork test, and(not(has-otherwise), and(is-equal(cleared/length, 0), and(not(is-enum-subject), not(is-empty-closed))))
+        hold
+          say-hinted(st, make(unexpected-node), match-span, <`sift` has no `case` or `miss` arms>, <add at least one `case` arm (or a `miss` fallback) under `sift`>)
       save node/cases, checked-arms(st, subject-type, subject-var, cleared, match-span, env, result)
       sift match-otherwise
         case some
@@ -4971,8 +5023,22 @@ task infer-expression
               back inferred-of(found-type, with-type(node, found-type))
       fork test, st/functions/has(variable-name)
         hold
-          # a task referenced as a first-class value: its (freshly instantiated) function type
+          # a task referenced as a first-class value: its (freshly instantiated) function type, with any `need` bounds
+          # recorded for deferred verification once call-site / flow unification pins its type variables
           save signature, instantiate(st/functions/get(variable-name), st/sub)
+          fork test, is-above(signature/bounds/length, 0)
+            hold
+              save snapshot-bounds, make list
+              walk st/current-bounds
+                take enclosing
+                push(snapshot-bounds, enclosing)
+              save pending
+                make pending-bound
+                  bind bounds, signature/bounds
+                  bind enclosing, snapshot-bounds
+                  bind span, expression-span(node)
+                  bind file, st/current-file
+              push(st/pending-bounds, pending)
           save found-type, function-of(signature/params, signature/result)
           back inferred-of(found-type, with-type(node, found-type))
       # a module ANOTHER file docks, reached here through `load` and `find` (the flat merge binds the name to that
@@ -5080,7 +5146,7 @@ task infer-expression
         save cond-found, infer-expression(st, branch/cond, env)
         expect(st, cond-found/type, boolean-type(), expression-span(cond-found/node), <conditional condition>)
         save value-found, infer-expression(st, branch/value, env)
-        unify-at(st, found-type, value-found/type, expression-span(value-found/node))
+        expect(st, value-found/type, found-type, expression-span(value-found/node), <conditional branch>)
         save branch/cond, cond-found/node
         save branch/value, value-found/node
         push(branches-out, branch)
@@ -5089,7 +5155,7 @@ task infer-expression
         case some
           link otherwise-value
           save otherwise-found, infer-expression(st, otherwise-value, env)
-          unify-at(st, found-type, otherwise-found/type, expression-span(otherwise-found/node))
+          expect(st, otherwise-found/type, found-type, expression-span(otherwise-found/node), <conditional branch>)
           save node/otherwise, make(some, otherwise-found/node)
         case none
           save nothing, 0
@@ -5337,6 +5403,84 @@ task equated
   save found-type, boolean-type()
   back inferred-of(found-type, with-type(node, found-type))
 
+# whether a closure body contains any valued `return` or `throw` (at its own nesting, not inside nested closures)
+task closure-returns-or-throws
+  take stmts, like list, like statement
+  like boolean
+  mark private
+
+  walk stmts
+    take s
+    sift s
+      case return
+        link value
+        sift value
+          case some
+            back true
+          case none
+            turn next
+      case throw
+        back true
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take br
+          fork test, closure-returns-or-throws(br/body)
+            hold
+              back true
+        sift otherwise
+          case some
+            link ob
+            fork test, closure-returns-or-throws(ob)
+              hold
+                back true
+          case none
+            turn next
+      case match
+        link cases
+        link otherwise
+        walk cases
+          take arm
+          fork test, closure-returns-or-throws(arm/body)
+            hold
+              back true
+        sift otherwise
+          case some
+            link ob
+            fork test, closure-returns-or-throws(ob)
+              hold
+                back true
+          case none
+            turn next
+      case while
+        link body
+        fork test, closure-returns-or-throws(body)
+          hold
+            back true
+      case for-each
+        link body
+        fork test, closure-returns-or-throws(body)
+          hold
+            back true
+      case guard
+        link body
+        link catch
+        fork test, closure-returns-or-throws(body)
+          hold
+            back true
+        sift catch
+          case some
+            link clause
+            fork test, closure-returns-or-throws(clause/body)
+              hold
+                back true
+          case none
+            turn next
+      miss
+        turn next
+  back false
+
 # a closure: its body checked with the parameters in scope, as a control-flow scope of its own (a `walk` around the
 # literal does not make `turn next` legal inside it), typed as a task
 task infer-closure
@@ -5352,15 +5496,16 @@ task infer-closure
       link closure-body
       link closure-result
       link closure-async
+      save generics, active-generics(st)
       save inner, copy-env(env)
       save params, make list
       walk closure-params
         take param
-        save param-type, unknown-type()
+        save param-type, fresh-variable(st)
         sift param/type
           case some
             link written
-            save param-type, written
+            save param-type, seed-given-type(st, written, generics)
           case none
             save nothing, 0
         push(params, param-type)
@@ -5369,25 +5514,27 @@ task infer-closure
       save outer-labels, st/loop-labels
       save st/loop-depth, 0
       save st/loop-labels, make list
-      save body-result, unknown-type()
+      save body-result, fresh-variable(st)
+      save declared-result, false
       sift closure-result
         case some
           link written-result
-          save body-result, written-result
+          save body-result, seed-given-type(st, written-result, generics)
+          save declared-result, true
         case none
           save nothing, 0
       save checked, check-body(st, closure-body, inner, body-result)
       save node/body, checked
       save st/loop-depth, outer-depth
       save st/loop-labels, outer-labels
-      save fn-result, unknown-type()
-      sift closure-result
-        case some
-          link written-result
-          save fn-result, written-result
-        case none
-          save nothing, 0
-      save found-type, function-of(params, fn-result)
+      fork test, and(not(declared-result), not(closure-returns-or-throws(checked)))
+        hold
+          sift resolve-held(st, body-result)
+            case variable
+              unify-at(st, body-result, unit-type(), expression-span(node))
+            miss
+              save nothing, 0
+      save found-type, function-of(params, body-result)
       fork test, closure-async
         hold
           sift found-type
@@ -6724,94 +6871,7 @@ task infer-call
                     say(st, make(type-mismatch), expression-span(get(args, at)), raw-why)
             save at, add(at, 1)
       # INSTANCE RESOLUTION (tabled, cycle-checked, supporting multi-parent masks, conditional suits, out/semi-out, priority)
-      save locals, make list
-      walk st/current-bounds
-        take enclosing-bound
-        save enc-var, resolve-deep(st, enclosing-bound/variable)
-        sift enc-var
-          case variable
-            link enc-id
-            save enc-args, make list
-            walk enclosing-bound/args
-              take ea
-              push(enc-args, resolve-deep(st, ea))
-            save loc
-              make local-bound
-                bind var-id, enc-id
-                bind var-name, <>
-                bind mask, enclosing-bound/mask
-                bind args, enc-args
-                bind dict-var, <trait-arg-{enclosing-bound/mask}-{enc-id}>
-            push(locals, loc)
-          miss
-            save nothing, 0
-      walk signature/bounds
-        take bound
-        save concrete, resolve-deep(st, bound/variable)
-        save goal-args, make list
-        push(goal-args, concrete)
-        walk bound/args
-          take ba
-          push(goal-args, resolve-deep(st, ba))
-        save goal
-          make instance-goal
-            bind mask, bound/mask
-            bind args, goal-args
-        sift concrete
-          case named
-            link concrete-name
-            sift resolve-instance(st/search-table, goal, locals)
-              case some
-                link sol
-                save out-args, make list
-                sift sol
-                  case local-dict
-                    link solved-args
-                    save out-args, solved-args
-                  case project-dict
-                    link solved-args
-                    save out-args, solved-args
-                  case apply-dict
-                    link solved-args
-                    save out-args, solved-args
-                # propagate `out` / `semi-out` solved type arguments back into the call site's bound args
-                save bi, 0
-                walk bound/args
-                  take ba
-                  save si, add(bi, 1)
-                  fork test, is-below(si, out-args/length)
-                    hold
-                      unify-at(st, ba, get(out-args, si), call-span)
-                  save bi, add(bi, 1)
-              case none
-                say(st, make(no-instance), call-span, <no "{bound/mask}" instance for "{concrete-name}">)
-          case variable
-            sift resolve-instance(st/search-table, goal, locals)
-              case some
-                link sol
-                save out-args, make list
-                sift sol
-                  case local-dict
-                    link solved-args
-                    save out-args, solved-args
-                  case project-dict
-                    link solved-args
-                    save out-args, solved-args
-                  case apply-dict
-                    link solved-args
-                    save out-args, solved-args
-                save bi, 0
-                walk bound/args
-                  take ba
-                  save si, add(bi, 1)
-                  fork test, is-below(si, out-args/length)
-                    hold
-                      unify-at(st, ba, get(out-args, si), call-span)
-                  save bi, add(bi, 1)
-              case none
-                say(st, make(no-instance), call-span, <the type variable here is not known to implement "{bound/mask}"; add a "need {bound/mask}" bound>)
-          miss
-            save nothing, 0
+      verify-trait-bounds(st, signature/bounds, st/current-bounds, call-span)
       back inferred-of(signature/result, with-type(current, signature/result))
   # the RESULT of a native collection method, which has no Term signature: used only where the callee has no type of
   # its own. A native collection method constrains the element (key, value) type of its receiver
@@ -7032,3 +7092,112 @@ task infer-masked
           save nothing, 0
   save found-type, unknown-type()
   back inferred-of(found-type, with-type(node, found-type))
+
+# Verify a list of instantiated `need` trait bounds against `enclosing-bounds` and `st/search-table` at `at-span`.
+# Enforces bounds on named forms, type variables, AND built-in primitives, lists, hashes, and function/closure types
+# (skipping only gradual `unknown` / `dynamic`). Shared by direct calls and deferred first-class task values.
+task verify-trait-bounds
+  take st, like infer-state
+  take bounds, like list, like type-bound
+  take enclosing-bounds, like list, like type-bound
+  take at-span, like span
+
+  fork test, is-equal(bounds/length, 0)
+    hold
+      back
+  save locals, make list
+  walk enclosing-bounds
+    take enclosing-bound
+    save enc-var, resolve-deep(st, enclosing-bound/variable)
+    sift enc-var
+      case variable
+        link enc-id
+        save enc-args, make list
+        walk enclosing-bound/args
+          take ea
+          push(enc-args, resolve-deep(st, ea))
+        save loc
+          make local-bound
+            bind var-id, enc-id
+            bind var-name, <>
+            bind mask, enclosing-bound/mask
+            bind args, enc-args
+            bind dict-var, <trait-arg-{enclosing-bound/mask}-{enc-id}>
+        push(locals, loc)
+      miss
+        save nothing, 0
+  walk bounds
+    take bound
+    save concrete, resolve-deep(st, bound/variable)
+    save goal-args, make list
+    push(goal-args, concrete)
+    walk bound/args
+      take ba
+      push(goal-args, resolve-deep(st, ba))
+    save goal
+      make instance-goal
+        bind mask, bound/mask
+        bind args, goal-args
+    sift concrete
+      case unknown
+        turn next
+      case dynamic
+        turn next
+      case variable
+        sift resolve-instance(st/search-table, goal, locals)
+          case some
+            link sol
+            save out-args, make list
+            sift sol
+              case local-dict
+                link solved-args
+                save out-args, solved-args
+              case project-dict
+                link solved-args
+                save out-args, solved-args
+              case apply-dict
+                link solved-args
+                save out-args, solved-args
+            save bi, 0
+            walk bound/args
+              take ba
+              save si, add(bi, 1)
+              fork test, is-below(si, out-args/length)
+                hold
+                  unify-at(st, ba, get(out-args, si), at-span)
+              save bi, add(bi, 1)
+          case none
+            say(st, make(no-instance), at-span, <the type variable here is not known to implement "{bound/mask}"; add a "need {bound/mask}" bound>)
+      miss
+        save target-label, show-type(concrete)
+        sift concrete
+          case named
+            link concrete-name
+            save target-label, concrete-name
+          miss
+            save nothing, 0
+        sift resolve-instance(st/search-table, goal, locals)
+          case some
+            link sol
+            save out-args, make list
+            sift sol
+              case local-dict
+                link solved-args
+                save out-args, solved-args
+              case project-dict
+                link solved-args
+                save out-args, solved-args
+              case apply-dict
+                link solved-args
+                save out-args, solved-args
+            # propagate `out` / `semi-out` solved type arguments back into the call site's bound args
+            save bi, 0
+            walk bound/args
+              take ba
+              save si, add(bi, 1)
+              fork test, is-below(si, out-args/length)
+                hold
+                  unify-at(st, ba, get(out-args, si), at-span)
+              save bi, add(bi, 1)
+          case none
+            say(st, make(no-instance), at-span, <no "{bound/mask}" instance for "{target-label}">)

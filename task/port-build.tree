@@ -1545,7 +1545,7 @@ bind trimmed-program
 bind default-jobs
   like number
   case node
-    text <<Math.max(1, Math.min(8, process.getBuiltinModule("node:os").availableParallelism() - 4, Math.floor(process.getBuiltinModule("node:os").totalmem() / (6 * 1024 ** 3))))>>
+    text <<Math.max(1, Math.min(16, process.getBuiltinModule("node:os").availableParallelism() - 2, Math.floor(process.getBuiltinModule("node:os").totalmem() / (4 * 1024 ** 3))))>>
 
 bind whole-number
   take value, like dynamic
@@ -1560,9 +1560,8 @@ bind as-number
     text <<Number($value)>>
 
 
-# `--jobs <n>`, or as many as the machine has cores and memory to spare: four cores left for everything else, and no
-# more workers than its memory holds. The room one worker needs is 6 GB, the heaviest measured (item
-# term-self-host-001-1016), and 8 the most workers worth starting
+# `--jobs <n>`, or as many as the machine has cores and memory to spare: two cores left for everything else, and no
+# more workers than its memory holds (4 GB per worker, capped at 16)
 task job-count
   like number
   fork test
@@ -2821,6 +2820,245 @@ task fan-out
                       call is-below
                         read fan/next
                         read work/length
+                      call is-unequal
+                        read code
+                        code 0
+                hook hold
+                  save compiling, text <>
+                  fork test
+                    hook test
+                      call is-something, read held
+                    hook hold
+                      save compiling, text < compiling {held/name}>
+                  save ended
+                    call exit-text
+                      read code
+                      read signal
+                  call apply-one
+                    read stop-for
+                    call error-of, text <port-build: a worker ended ({ended}){compiling}>
+              fork test
+                hook test
+                  call is-equal
+                    read fan/running/size
+                    code 0
+                hook hold
+                  call node-process-off
+                    text <exit>
+                    read stop
+                  call off-signals, read stopped
+                  fork test
+                    hook test
+                      call is-something, read fan/failure
+                    hook hold
+                      call apply-one
+                        read fail
+                        read fan/failure
+                    hook miss
+                      call call-none, read done
+
+# a dependency-gated DAG scheduler over one persistent worker pool: shared foundation units finish into the disk store
+# before dependents start, eliminating duplicate compilation across workers while preserving deterministic plan order
+bind make-dag-queue
+  take keys, like list, like text
+  take names, like list, like text
+  take previous, like dynamic
+  like dynamic
+  case node
+    text <<(() => { const keys = $keys; const names = $names; const previous = $previous; const n = keys.length; const dependents = Array.from({ length: n }, () => []); const remaining = new Array(n).fill(0); const priority = new Array(n).fill(0); const slugToIndex = new Map(); const indexToSlug = new Array(n); if (previous?.shims && previous?.units) { for (let i = 0; i < n; i++) { const slug = previous.shims[keys[i]]?.unit; if (typeof slug === "string" && !slugToIndex.has(slug)) { slugToIndex.set(slug, i); indexToSlug[i] = slug } } } if (slugToIndex.size > 0) { const directPlanned = Array.from({ length: n }, () => new Set()); for (let i = 0; i < n; i++) { const own = indexToSlug[i]; if (!own) continue; const seen = new Set([own]); const queue = [own]; while (queue.length > 0) { const cur = queue.pop(); for (const dep of Object.keys(previous.units[cur]?.imports ?? {})) { if (seen.has(dep)) continue; seen.add(dep); const depIdx = slugToIndex.get(dep); if (depIdx !== undefined) { directPlanned[i].add(depIdx) } else { queue.push(dep) } } } } const state = new Uint8Array(n); const acyclic = Array.from({ length: n }, () => []); const visit = (u) => { state[u] = 1; for (const v of directPlanned[u]) { if (state[v] === 1) continue; acyclic[u].push(v); if (state[v] === 0) visit(v) } state[u] = 2 }; for (let i = 0; i < n; i++) { if (state[i] === 0) visit(i) } for (let i = 0; i < n; i++) { remaining[i] = acyclic[i].length; for (const dep of acyclic[i]) { dependents[dep].push(i) } } for (let i = 0; i < n; i++) { priority[i] = dependents[i].length } } else { const layerOf = (name) => name.startsWith("deck/base/") ? 0 : (name.startsWith("deck/package/") || name.startsWith("deck/grammar/")) ? 1 : name.startsWith("deck/compiler/") ? 2 : 3; const byLayer = [[], [], [], []]; for (let i = 0; i < n; i++) byLayer[layerOf(names[i] ?? "")].push(i); let prev = []; for (const group of byLayer) { if (group.length === 0) continue; if (prev.length > 0) { for (const u of group) { remaining[u] = prev.length; for (const p of prev) dependents[p].push(u) } } prev = group } } const ready = []; const started = new Uint8Array(n); for (let i = 0; i < n; i++) { if (remaining[i] === 0) ready.push(i) } ready.sort((a, b) => priority[b] - priority[a] || a - b); let completed = 0; return { total: n, nextReady() { if (ready.length > 0) { const idx = ready.shift(); started[idx] = 1; return idx } return -1 }, nextFallback() { for (let i = 0; i < n; i++) { if (!started[i]) { started[i] = 1; return i } } return -1 }, finish(idx) { completed += 1; const unlocked = []; for (const dep of dependents[idx]) { if (started[dep]) continue; remaining[dep] -= 1; if (remaining[dep] <= 0) unlocked.push(dep) } if (unlocked.length > 0) { unlocked.sort((a, b) => priority[b] - priority[a] || a - b); for (const u of unlocked) ready.push(u) } }, done() { return completed >= n } } })()>>
+
+form dag-fan-state
+  mark shared
+  link running, like dynamic
+  link idle, like dynamic
+  link failure, like dynamic
+
+task fan-out-dag
+  mark async
+  take count, like number
+  take flags, like list, like text
+  take work, like list, like fan-job
+  take queue, like dynamic
+  take arrive, like dynamic
+  like void
+  save program
+    call variable, text <TERM_TASK_PROGRAM>
+  save fan
+    make dag-fan-state
+      bind running
+        call new-map
+      bind idle
+        call new-array
+      bind failure
+        call build-nothing
+  call settle-promise
+    task
+      take done, like dynamic
+      take fail, like dynamic
+      like void
+      save stop
+        task
+          like void
+          walk list
+            call items-of
+              call fan/running/keys
+            hook next
+              take site, name child
+              call child/kill, text <SIGKILL>
+      save stopped
+        task
+          like void
+          call call-none, read stop
+          call exit-now, code 130
+      call node-process-on
+        text <exit>
+        read stop
+      call on-signals, read stopped
+      save stop-for
+        task
+          take error, like dynamic
+          like void
+          fork test
+            hook test
+              call is-nothing, read fan/failure
+            hook hold
+              save fan/failure, read error
+          call call-none, read stop
+      save dispatch
+        task
+          like void
+          walk test
+            hook test
+              call is-above
+                read fan/idle/length
+                code 0
+            hook hold
+              save next-index
+                call queue/next-ready
+              fork test
+                hook test
+                  call is-below
+                    read next-index
+                    code 0
+                hook hold
+                  fork test
+                    hook test
+                      call queue/done
+                    hook hold
+                      walk test
+                        hook test
+                          call is-above
+                            read fan/idle/length
+                            code 0
+                        hook hold
+                          save leaving
+                            call fan/idle/pop
+                          call fan/running/set
+                            read leaving
+                            call build-nothing
+                          call leaving/disconnect
+                      halt
+                  # safety fallback if no worker is busy and work remains
+                  fork test
+                    hook test
+                      call is-equal
+                        read fan/idle/length
+                        read fan/running/size
+                    hook hold
+                      save next-index
+                        call queue/next-fallback
+                  fork test
+                    hook test
+                      call is-below
+                        read next-index
+                        code 0
+                    hook hold
+                      halt
+              save worker
+                call fan/idle/pop
+              save item
+                call member
+                  read work
+                  read next-index
+              call fan/running/set
+                read worker
+                read item
+              call worker/send, read item/job
+      save starting
+        call minimum-two
+          read count
+          read work/length
+      walk list
+        call count-list, read starting
+        hook next
+          take site, name index
+          save child
+            call fork-worker
+              read program
+              read flags
+          call fan/running/set
+            read child
+            call build-nothing
+          call child/on
+            text <message>
+            task
+              take reply, like dynamic
+              like void
+              fork test
+                hook test
+                  call is-something, read fan/failure
+                hook hold
+                  send back
+              save holding-item
+                call fan/running/get, read child
+              fork test
+                hook test
+                  call is-something, read reply/thrown
+                hook hold
+                  call apply-one
+                    read stop-for
+                    call error-of, text <port-build: {holding-item/name} threw in a worker\n{reply/thrown}>
+                  send back
+              fork test
+                hook test
+                  call is-something, read reply/answer
+                hook hold
+                  call apply-two
+                    read arrive
+                    read holding-item/at
+                    read reply/answer
+                  call queue/finish, read holding-item/at
+                  call fan/running/set
+                    read child
+                    call build-nothing
+                  call fan/idle/push, read child
+                  call call-none, read dispatch
+                  send back
+              fork test
+                hook test
+                  call truthy, read reply/ready
+                hook hold
+                  call fan/idle/push, read child
+                  call call-none, read dispatch
+          call child/on
+            text <error>
+            read stop-for
+          call child/on
+            text <exit>
+            task
+              take code, like dynamic
+              take signal, like dynamic
+              like void
+              save held
+                call fan/running/get, read child
+              call fan/running/delete, read child
+              fork test
+                hook test
+                  call or
+                    call is-something, read held
+                    call or
+                      call not
+                        call queue/done
                       call is-unequal
                         read code
                         code 0
@@ -4592,16 +4830,18 @@ bind readers-of
   case node
     text <<({ resolve: $compiler.projectResolver($root), leanOf: $compiler.projectLeanOf($root), roleOf: $compiler.projectRoleOf($root) })>>
 
-# a console's run entry reads its routes off the entry's docks and the stubs' parameter names (`program`)
+# a console's run entry reads its routes off the entry's docks and the stubs' parameter names (`program`). Reuses the
+# `walked` map from `collect-modules` so compile-separate never walks the module closure a second time
 bind separate-options
   take readers, like dynamic
   take work, like dynamic
   take modules, like dynamic
   take parsed, like dynamic
+  take walked, like dynamic
   take program, like boolean
   like dynamic
   case node
-    text <<({ resolve: $readers.resolve, cache: $work.cache, modules: $modules, roleOf: $readers.roleOf, leanOf: $readers.leanOf, deckOf: $work.deckOf, parsed: $parsed, units: $work.memo, walked: new Map(), keepProgram: $program })>>
+    text <<({ resolve: $readers.resolve, cache: $work.cache, modules: $modules, roleOf: $readers.roleOf, leanOf: $readers.leanOf, deckOf: $work.deckOf, parsed: $parsed, units: $work.memo, walked: $walked, keepProgram: $program })>>
 
 bind copied-map
   take value, like dynamic
@@ -4630,7 +4870,14 @@ bind slashed
   case node
     text <<$path.split(process.getBuiltinModule("node:path").sep).join("/")>>
 
-# a module's unit name: its deck's name and its path in the deck, flattened (make-plan unit-slug-of)
+# flat slug for bootstrap host/unit/ ports (stays flat for stage0/stage1 parity and cache-scope.tree)
+bind flat-unit-slug-of
+  take named, like text
+  like text
+  case node
+    text <<$named.replace(/\.tree$/, "").replace(/[^A-Za-z0-9._-]/g, "_")>>
+
+# a module's bootstrap port unit name under host/unit/: its deck's name and its path in the deck, flattened
 task unit-slug
   take work, like dynamic
   take term, like text
@@ -4654,7 +4901,7 @@ task unit-slug
           read module
       save path, text <{deck/name}/{inside}>
   send back
-    call work/c/unit-slug-of, read path
+    call flat-unit-slug-of, read path
 
 # THE INTERFACE OF AN EMITTED MODULE. The engine hands back no unit's interface hash, but every unit answer of the
 # process sits in its unit memo (separate-units.tree `unit-answer`: the build's files with their emits, and its
@@ -4825,6 +5072,12 @@ task compile-entry
       read readers/lean-of
       read file
       read source
+  # reuse `walked` from `collect-modules`: when the printer keeper extended `file`, only `file`'s own walk entry moved
+  fork test
+    hook test
+      read keep
+    hook hold
+      call walked/delete, read file
   save result
     call compiler/compile-separate
       call compile-source
@@ -4843,6 +5096,7 @@ task compile-entry
               read module
           send back, text <./{slug}>
         read parsed
+        read walked
         call is-equal
           call node-path/basename, read root
           text <cli>
@@ -6450,6 +6704,11 @@ task units-main
     hook hold
       save keys
         make list
+      save names
+        make list
+      save work-list
+        make list
+      save at, code 0
       walk list
         read order
         hook next
@@ -6460,18 +6719,7 @@ task units-main
               call port-path
                 read item/root
                 read item/file
-      save work-list
-        make list
-      walk list
-        call units-longest-first
-          read keys
-          read previous
-        hook next
-          take site, name at
-          save item
-            call member
-              read order
-              read at
+          call names/push, read item/name
           call work-list/push
             make fan-job
               bind at, read at
@@ -6481,6 +6729,15 @@ task units-main
                   read item/root
                   read item/file
                   read store
+          save at
+            call add
+              read at
+              code 1
+      save queue
+        call make-dag-queue
+          read keys
+          read names
+          read previous
       save keep
         task
           take at, like number
@@ -6492,10 +6749,11 @@ task units-main
             read turn
       save flags
         make list
-      call fan-out
+      call fan-out-dag
         read jobs
         read flags
         read work-list
+        read queue
         read keep
   save place, code 0
   walk list

@@ -1,9 +1,10 @@
 # Separate compilation for the whole project (`term make --separate`, the default): every module of every entry's
-# closure is checked once against its dependencies' INTERFACES and emitted once into host/.unit/<slug>.ts (imports are
-# sibling-relative, so one artifact serves every importer), with each entry keeping a re-export shim at its classic
-# host/<path>.ts location. Units are cached by content and dependency interface hashes, so a body-only edit in a shared
-# module rebuilds one unit and replays the rest. Ported from call/code/make.ts (`compileProjectSeparate`, `liveRolls`),
-# part 4 of that file. See note/project/term/compiler/incremental-compilation.md and code/compile/separate.ts.
+# closure is checked once against its dependencies' INTERFACES and emitted once into nested folders under
+# host/.unit/<slug>.ts (cross-unit imports are relative between nested unit paths, so one artifact serves every
+# importer), with each entry keeping a re-export shim at its classic host/<path>.ts location. Units are cached by
+# content and dependency interface hashes, so a body-only edit in a shared module rebuilds one unit and replays the
+# rest. Ported from call/code/make.ts (`compileProjectSeparate`, `liveRolls`), part 4 of that file. See
+# note/project/term/compiler/incremental-compilation.md and code/compile/separate.ts.
 #
 # The session (build-session.tree) is what one build learns and the next may keep, held by the build graph that
 # build-graph.tree `build-request` is handed (decision 094); a watch keeps one graph across rebuilds, so an edit re-walks
@@ -51,8 +52,13 @@ load @term/compiler/compile/loading
 load @term/compiler/compile/program-emit
   find emitted-module
 
+load @term/compiler/compile/ts-preludes
+  find emit-shared-runtime-ts
+  find shared-runtime-path
+
 load @term/cli/make-plan
   find shim-export
+  find uses-shared-runtime
 
 load ./build-session
   find build-session
@@ -463,16 +469,30 @@ task compile-project-separate
               take unit-roll
               save session/rolls/{unit-roll/label}, unit-roll/roll
             save artifacts, make list
+            save needs-runtime, false
             walk ans/modules/keys()
               take mod-file
               save mod-code, emit-code-of(ans/modules/get(mod-file))
-              save unit-path, base-join(base-join(base-join(root, <host>), <.unit>), <{slug(mod-file)}.ts>)
+              fork test, uses-shared-runtime(mod-code)
+                hold
+                  save needs-runtime, true
+              save unit-path, base-join(base-join(root, <host>), <{slug(mod-file)}.ts>)
               artifacts/push(unit-path)
               write-artifact(writer, unit-path, mod-code)
-            save shim-text, entry-shim(root, file, shim-exports-from(ans/exports), slug)
+            fork test, needs-runtime
+              hold
+                save runtime-path, base-join(base-join(root, <host>), <{shared-runtime-path()}.ts>)
+                artifacts/push(runtime-path)
+                fork test, not(writer/paths/has(runtime-path))
+                  hold
+                    write-artifact(writer, runtime-path, emit-shared-runtime-ts())
+            save entry-unit-path, base-join(base-join(root, <host>), <{slug(file)}.ts>)
             save shim-path, base-join(base-join(root, <host>), swap-ending(base-relative(root, file), <.ts>))
-            artifacts/push(shim-path)
-            write-artifact(writer, shim-path, shim-text)
+            fork test, is-unequal(shim-path, entry-unit-path)
+              hold
+                save shim-text, entry-shim(root, file, shim-exports-from(ans/exports), slug)
+                artifacts/push(shim-path)
+                write-artifact(writer, shim-path, shim-text)
             save outcome, make(entry-outcome, bind(problems, own), bind(open, open-claims), bind(obligations, result-obligations), bind(units, add(built-count, reused-count)), bind(closure-key, closure-key), bind(artifacts, artifacts))
             save session/entries/{file}, outcome
             save closures/{file}, closure-key
@@ -522,22 +542,36 @@ task compile-project-separate
             save session/rolls/{answer-text(answer-item(labelled, 0))}, answer-item(labelled, 1)
             save roll-at, add(roll-at, 1)
         save artifacts, make list
+        save needs-runtime, false
         walk module-pairs(answer-field(result, <modules>))
           take emitted
-          save unit-path, base-join(base-join(base-join(root, <host>), <.unit>), <{slug(emitted/file)}.ts>)
+          fork test, uses-shared-runtime(emitted/code)
+            hold
+              save needs-runtime, true
+          save unit-path, base-join(base-join(root, <host>), <{slug(emitted/file)}.ts>)
           artifacts/push(unit-path)
           write-artifact(writer, unit-path, emitted/code)
-        # the entry shim, written by the worker that built the entry when a parallel pass did
-        save shim, answer-field(result, <shim>)
-        save shim-text, <>
-        fork test, is-text(shim)
+        fork test, needs-runtime
           hold
-            save shim-text, answer-text(shim)
-          miss
-            save shim-text, entry-shim(root, file, as-shim-exports(answer-field(result, <exports>)), slug)
+            save runtime-path, base-join(base-join(root, <host>), <{shared-runtime-path()}.ts>)
+            artifacts/push(runtime-path)
+            fork test, not(writer/paths/has(runtime-path))
+              hold
+                write-artifact(writer, runtime-path, emit-shared-runtime-ts())
+        # the entry shim is written only when the entry unit lives under host/deck/ rather than directly at host/<rel>.ts
+        save entry-unit-path, base-join(base-join(root, <host>), <{slug(file)}.ts>)
         save shim-path, base-join(base-join(root, <host>), swap-ending(base-relative(root, file), <.ts>))
-        artifacts/push(shim-path)
-        write-artifact(writer, shim-path, shim-text)
+        fork test, is-unequal(shim-path, entry-unit-path)
+          hold
+            save shim, answer-field(result, <shim>)
+            save shim-text, <>
+            fork test, is-text(shim)
+              hold
+                save shim-text, answer-text(shim)
+              miss
+                save shim-text, entry-shim(root, file, as-shim-exports(answer-field(result, <exports>)), slug)
+            artifacts/push(shim-path)
+            write-artifact(writer, shim-path, shim-text)
         save outcome, make(entry-outcome, bind(problems, own), bind(open, open-claims), bind(obligations, result-obligations), bind(units, add(built-count, reused-count)), bind(closure-key, closure-key), bind(artifacts, artifacts))
         save session/entries/{file}, outcome
         save closures/{file}, closure-key
@@ -655,8 +689,10 @@ task sweep-all
 
   save sep, </>
   save folders, make hash
-  save units-folder, <host{sep}.unit>
-  save folders/{units-folder}, true
+  save deck-folder, <host{sep}deck>
+  save folders/{deck-folder}, true
+  save legacy-units-folder, <host{sep}.unit>
+  save folders/{legacy-units-folder}, true
   walk standing/keys()
     take one
     save at, split(one, sep)

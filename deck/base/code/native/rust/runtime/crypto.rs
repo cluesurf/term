@@ -62,7 +62,10 @@ mod crypto {
                 for (a, b) in t.iter_mut().zip(u.iter()) { *a ^= b; }
             }
             out.extend_from_slice(&t);
-            block += 1;
+            block = match block.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
         }
         out.truncate(length as usize);
         out

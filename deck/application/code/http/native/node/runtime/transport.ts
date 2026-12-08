@@ -16,7 +16,7 @@ type ZstdCodec = {
 }
 const transportZstd = transportZlib as unknown as ZstdCodec
 
-// tree/code (note/project/term/host/10-code.md): bytes on the wire, base64 inside the program, the way a binary asset
+// tree/code wire contract: bytes on the wire, base64 inside the program, the way a binary asset
 // already travels, since `request.body` and `response.body` are text. A request body is read as bytes, never as
 // UTF-8 (which would corrupt it), and unpacked when it came as `Content-Encoding: zstd`, up to TREE_CODE_LIMIT. A
 // response body is packed with Zstandard when the client accepts it and that makes it smaller

@@ -1,0 +1,173 @@
+note <regression tests for @term/base concurrency, security, and reliability hardening fixes>
+
+load @term/base/channel
+  find make-channel
+  find channel
+
+load @term/base/process/run
+  find run
+  find run-with-input
+
+load @term/base/process/child
+  find start, name child-start
+  find write, name child-write
+  find close, name child-close
+  find read, name child-read
+  find wait, name child-wait
+
+load @term/base/file/watch
+  find watch, name watch-path
+  find next, name next-event
+  find close, name close-watch
+  find watcher
+
+load @term/base/network/tcp
+  find listen
+  find connect
+
+load @term/base/network/server
+  find start, name serve-start
+  find stop, name serve-stop
+
+load @term/base/network/server/request
+  find request
+
+load @term/base/network/server/response
+  find response
+  find make-ok
+
+load @term/base/network/http
+  find fetch
+
+load @term/base/environment
+  find set-variable
+  find remove-variable
+
+load @term/base/random
+  find integer, name draw-integer
+
+load @term/base/clock
+  find sleep
+  find read-nanoseconds
+
+load @term/base/text
+  find trim
+  find starts-with
+  find ends-with
+
+load @term/base/list
+  find list
+
+task sh-args
+  take script, like text
+  like list, like text
+  save words, make list
+  words/push(<-c>)
+  words/push(script)
+  back words
+
+task sh-out
+  mark async
+  take script, like text
+  like text
+  save res, run(<sh>, sh-args(script), bind(limit, 5000))
+  back trim(res/output)
+
+task receive-and-mark
+  mark async
+  take ch, like channel text
+  take done, like channel text
+  like void
+  ch/receive()
+  done/send(<woke>)
+
+task close-after-delay
+  mark async
+  take ch, like channel text
+  like void
+  sleep(20)
+  ch/close()
+
+task make-big-payload
+  like text
+  save chunk, <0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n>
+  save text-out, <>
+  save i, 0
+  walk test
+    hook test
+      call is-below
+        read i
+        code 2200
+    hook hold
+      save text-out, <{text-out}{chunk}>
+      save i, add(i, 1)
+  back text-out
+
+task ok-handler
+  take _req, like request
+  like response
+  back make-ok(<ok>)
+
+test <channel close wakes waiting receiver cleanly>
+  save ch, make-channel()
+  save done, make-channel()
+  tick receive-and-mark(ch, done)
+  tick close-after-delay(ch)
+  save mark, done/receive()
+  want hold, is-equal(mark, <woke>)
+
+test <signal-killed subprocess maps to 128 plus signal number and never zero>
+  save res-term, run(<sh>, sh-args(<kill -15 $$>), bind(limit, 5000))
+  save res-kill, run(<sh>, sh-args(<kill -9 $$>), bind(limit, 5000))
+  want hold, and(is-equal(res-term/code, 143), is-equal(res-kill/code, 137))
+
+test <large stdin and stdout round-trip through run-with-input without pipe deadlock>
+  save payload, make-big-payload()
+  save empty, make list
+  save res, run-with-input(<cat>, empty, payload, bind(limit, 10000))
+  want hold, and(is-equal(res/code, 0), is-equal(res/output/length, payload/length))
+
+test <child process async write, close, wait and fast exit under long limit>
+  save started, read-nanoseconds()
+  save empty, make list
+  save proc, child-start(<cat>, empty, bind(limit, 30000))
+  child-write(proc, <hello hardening\n>)
+  child-close(proc)
+  save out, child-read(proc)
+  save ended, child-wait(proc)
+  save elapsed-ms, divide(subtract(read-nanoseconds(), started), 1000000)
+  want hold, and(is-equal(ended/code, 0), and(is-equal(out, <hello hardening\n>), is-below(elapsed-ms, 5000)))
+
+test <five concurrent file watchers do not deadlock async I/O>
+  save d1, sh-out(<mktemp -d>)
+  save d2, sh-out(<mktemp -d>)
+  save d3, sh-out(<mktemp -d>)
+  save d4, sh-out(<mktemp -d>)
+  save d5, sh-out(<mktemp -d>)
+  save w1, watch-path(d1, false)
+  save w2, watch-path(d2, false)
+  save w3, watch-path(d3, false)
+  save w4, watch-path(d4, false)
+  save w5, watch-path(d5, false)
+  save probe, sh-out(<printf ok>)
+  close-watch(w1)
+  close-watch(w2)
+  close-watch(w3)
+  close-watch(w4)
+  close-watch(w5)
+  sh-out(<rm -rf "{d1}" "{d2}" "{d3}" "{d4}" "{d5}">)
+  want hold, is-equal(probe, <ok>)
+
+test <tcp close releases bound port immediately for re-bind>
+  save port, draw-integer(21000, 32000)
+  save first, listen(port, <127.0.0.1>)
+  first/close()
+  save second, listen(port, <127.0.0.1>)
+  second/close()
+  want hold, is-equal(second/port, port)
+
+test <http server starts, responds, and stops cleanly>
+  save srv, serve-start(0, <127.0.0.1>, ok-handler)
+  save res, fetch(<http://127.0.0.1:{srv/port}/>)
+  serve-stop(srv)
+  want hold, and(is-equal(res/status, 200), is-equal(res/body, <ok>))

@@ -15,15 +15,30 @@
 #     base <html, body> / have font-size, text <17px>
 #     tone dark / have color-x, text <#fff>
 #
-#   NEW (structured selectors + bare / list / function / tint values), documented in book/language/css.md:
+#   NEW (structured selectors + bare / list / function / tint values + standard `host` tokens):
+#     host paper, tint hex, <f8f7f4>
+#       case dark, tint hex, <111113>
+#     host dark
+#       host ink, tint hex, <f4f4f5>
 #     base font-face / have src / have url, </a.otf>
-#     base style / find html / find body / have color, tint rgb, 63, 63, 70
+#     base style / find html / find body / have color, ink
 #     base media / have width / have min, 640px / base style ...
 #     base container / face card ...
-#     tone base  (explicit default scope for :root)
+#     tone base / tone dark  (legacy token block, kept during migration to `host`)
 #
-# The value renderer accepts both `text <x>` (old) and bare / `<x>` / `tint ...` / list / function (new), so a sheet
-# can migrate rule by rule.
+# The value renderer accepts both `text <x>` (old), `<var(--token)>`, `read <token>`, bare `host`-declared token
+# names, and bare / `<x>` / `tint ...` / list / function (new), so sheets migrate rule by rule.
+#
+# TYPED-LOOK MIGRATION PATH (from raw parse-tree walking to full Term typechecking):
+#   1. Immediate (landed here): replace bespoke `tone` with Term's standard `host` declarations (supporting flat
+#      `host name, value` + `case dark` overrides and grouped `host base` / `host dark` blocks), resolve declared
+#      token names directly to `var(--name)` (and via `read name`), and validate property names, known CSS enum
+#      keywords, CSS dimension units, `tint` colors, and `read` token references inside `check-look`.
+#   2. Typed forms in `@term/base/code/look`: define closed value forms for CSS properties, enum keywords, typed
+#      lengths (`px`, `rem`, `em`, `pct`, `vw`, `vh`, `fr`), colors (`tint`), and `host`-bound design tokens.
+#   3. Full mill -> typechecker lowering: route `deck/grammar/code/look` through the standard mill and Term
+#      typechecker so invalid property names, invalid enum keywords, mistyped units, and undeclared tokens fail
+#      during normal typechecking, then retire this raw-tree walker once `case/note`, `case/flux` and guides migrate.
 #
 # Ported from compile/look-css.ts (self-hosting, 2026-10-05). Its lookup tables are tasks answering `<>` for a name
 # they do not hold (`breakpoint-of`, `state-attribute-of`), where the original exported objects a caller tested with
@@ -266,6 +281,9 @@ task first-text
 task rendered-after
   take parts, like list, like node
   take from, like number
+  take tokens
+    like list, like text
+    fall make list
   like list, like text
   mark private
 
@@ -275,7 +293,7 @@ task rendered-after
     take at
     fork test, is-minimum(at, from)
       hold
-        push(out, render-value-node(part))
+        push(out, render-value-node(part, tokens))
   back out
 
 # `tint <space>, ...components` -> a CSS color. The space is the tint group's first child; the components follow.
@@ -301,11 +319,14 @@ task render-tint
 # a nested `have <fn>, <arg>...` inside a value -> `fn(arg)`. `url` / `format` args are quoted.
 task render-function
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   save fn, arg-name(group, 0)
-  save args, rendered-after(rest-of(group), 1)
+  save args, rendered-after(rest-of(group), 1, tokens)
   fork test, or(is-equal(fn, <url>), is-equal(fn, <format>))
     hold
       save quoted, make list
@@ -335,40 +356,69 @@ task transform-function
       back axis
   back <>
 
-# render one value node: a leaf, a `text <x>` wrapper, a `tint ...`, a function, or a bare value group
+# CSS-wide keywords that are never rewritten to `var(--...)` even if a token shares the word
+task is-css-wide-keyword
+  take word, like text
+  like boolean
+  mark private
+
+  back or(is-equal(word, <inherit>), or(is-equal(word, <initial>), or(is-equal(word, <unset>), or(is-equal(word, <revert>), or(is-equal(word, <revert-layer>), or(is-equal(word, <none>), is-equal(word, <auto>)))))))
+
+# render one value node: a leaf, a `text <x>` wrapper, a `read <token>`, a `tint ...`, a function, a `host` token
+# reference, or a bare value group
 task render-value-node
   take given, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   fork test, not(is-group(given))
     hold
-      back node-text(given)
+      save leaf, node-text(given)
+      fork test, and(is-equal(given/kind, <name>), and(not(is-css-wide-keyword(leaf)), has-text(tokens, leaf)))
+        hold
+          back <var(--{leaf})>
+      back leaf
   save head, head-name(given)
   fork test, is-equal(head, <tint>)
     hold
       back render-tint(given)
+  fork test, is-equal(head, <read>)
+    hold
+      save ref, arg-name(given, 0)
+      fork test, is-unequal(ref, <>)
+        hold
+          back <var(--{ref})>
+      back <>
   fork test, is-equal(head, <have>)
     hold
-      back render-function(given)
+      back render-function(given, tokens)
   # old syntax `text <x>`: unwrap
   fork test, is-equal(head, <text>)
     hold
-      back join(rendered-after(rest-of(given), 0), < >)
+      back join(rendered-after(rest-of(given), 0, tokens), < >)
   save axis-function, transform-function(head)
   fork test, is-unequal(axis-function, <>)
     hold
-      back <{axis-function}({join(rendered-after(rest-of(given), 0), <, >)})>
-  # a bare value group `[name 17px]` or a multi-token value `[name 2n, ...]`
-  save more, join(rendered-after(rest-of(given), 0), < >)
+      back <{axis-function}({join(rendered-after(rest-of(given), 0, tokens), <, >)})>
+  # a bare value group `[name 17px]`, a `host` token reference `[name paper]`, or a multi-token value `[name 2n, ...]`
+  save more, join(rendered-after(rest-of(given), 0, tokens), < >)
   fork test, is-equal(more, <>)
     hold
+      fork test, and(not(is-css-wide-keyword(head)), has-text(tokens, head))
+        hold
+          back <var(--{head})>
       back head
   back <{head} {more}>
 
 # render the full value of a `have <property>, ...` declaration
 task render-value
   take have, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
 
   save property, arg-name(have, 0)
@@ -397,7 +447,7 @@ task render-value
                 save named, axis
             push(parts, <{named}({arg-text(v, 1)})>)
           miss
-            push(parts, render-value-node(v))
+            push(parts, render-value-node(v, tokens))
       back join(parts, < >)
   # a sequence of `have <fn>` children (e.g. `src: url(...) format(...)`)
   fork test, and(is-above(values/length, 1), all-have(values))
@@ -405,13 +455,13 @@ task render-value
       save parts, make list
       walk values
         take v
-        push(parts, render-function(v))
+        push(parts, render-function(v, tokens))
       back join(parts, < >)
   fork test, is-equal(values/length, 1)
     hold
-      back render-value-node(get(values, 0))
+      back render-value-node(get(values, 0), tokens)
   # a list of simple values: comma- or space-joined by the property
-  save rendered, rendered-after(values, 0)
+  save rendered, rendered-after(values, 0, tokens)
   fork test, is-comma-list(property)
     hold
       back join(rendered, <, >)
@@ -432,6 +482,9 @@ task all-have
 # the CSS declarations from a group's direct `have <property>, <value>` children
 task declarations
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -439,7 +492,7 @@ task declarations
   walk children-named(group, <have>)
     take one
     save property, arg-name(one, 0)
-    save value, render-value(one)
+    save value, render-value(one, tokens)
     fork test, is-unequal(property, <>)
       hold
         push(out, <  {property}: {value};>)
@@ -712,6 +765,9 @@ task escape-class
 # one utility class (`face <name>`) and a rule per `case <variant>` child
 task emit-face
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -721,14 +777,14 @@ task emit-face
       back <>
   save css, <.{escape-class(name)}>
   save rules, make list
-  save base, declarations(group)
+  save base, declarations(group, tokens)
   fork test, is-unequal(base, <>)
     hold
       push(rules, <{css} \{\n{base}\n\}>)
   walk children-named(group, <case>)
     take one
     save variant, arg-name(one, 0)
-    save body, declarations(one)
+    save body, declarations(one, tokens)
     fork test, is-equal(body, <>)
       hold
         turn next
@@ -758,8 +814,12 @@ task emit-face
   back join(rules, <\n\n>)
 
 # theme tokens: `tone base` -> :root, `tone dark` -> .dark. (Bare `tone` still means :root.)
+# Legacy spelling kept working during migration to standard `host` token declarations.
 task emit-tone
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -772,7 +832,7 @@ task emit-tone
   walk children-named(group, <have>)
     take one
     save token, arg-name(one, 0)
-    save value, render-value(one)
+    save value, render-value(one, tokens)
     fork test, is-unequal(token, <>)
       hold
         push(out, <  --{token}: {value};>)
@@ -781,13 +841,176 @@ task emit-tone
       back <>
   back <{selector-text} \{\n{join(out, <\n>)}\n\}>
 
-# `base font-face` -> @font-face
-task emit-font-face
+# render the value part of a `host <name>, <value>...` or `case <theme>, <value>...` token declaration,
+# skipping any nested `case` theme-override blocks
+task render-token-value
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
-  save body, declarations(group)
+  save values, make list
+  walk rest-of(group)
+    take one
+    take at
+    fork test, is-above(at, 0)
+      hold
+        fork test, and(is-group(one), is-equal(head-name(one), <case>))
+          hold
+            turn next
+        push(values, one)
+  fork test, is-equal(values/length, 0)
+    hold
+      back <>
+  fork test, is-equal(values/length, 1)
+    hold
+      back render-value-node(get(values, 0), tokens)
+  back join(rendered-after(values, 0, tokens), < >)
+
+# Whether a top-level `host` group is a grouped theme scope (`host base` or `host dark` containing nested
+# `host` or `have` token declarations) rather than a single `host <name>, <value>` declaration.
+task is-host-theme-block
+  take group, like node
+  like boolean
+  mark private
+
+  save scope, arg-name(group, 0)
+  fork test, not(or(is-equal(scope, <base>), is-equal(scope, <dark>)))
+    hold
+      back false
+  save nested-hosts, children-named(group, <host>)
+  save nested-haves, children-named(group, <have>)
+  back or(is-above(nested-hosts/length, 0), is-above(nested-haves/length, 0))
+
+# Collect all `host`-declared design token names across a stylesheet so rules can reference them directly
+# (`have background, paper` -> `background: var(--paper);`) or via `read paper`.
+task collect-host-tokens
+  take groups, like list, like node
+  like list, like text
+  mark private
+
+  save out, make list
+  walk groups
+    take group
+    fork test, is-unequal(head-name(group), <host>)
+      hold
+        turn next
+    fork test, is-host-theme-block(group)
+      hold
+        walk children-named(group, <host>)
+          take child
+          save name, arg-name(child, 0)
+          fork test, and(is-unequal(name, <>), not(has-text(out, name)))
+            hold
+              push(out, name)
+        walk children-named(group, <have>)
+          take child
+          save name, arg-name(child, 0)
+          fork test, and(is-unequal(name, <>), not(has-text(out, name)))
+            hold
+              push(out, name)
+      miss
+        save name, arg-name(group, 0)
+        fork test, and(is-unequal(name, <>), not(has-text(out, name)))
+          hold
+            push(out, name)
+  back out
+
+# Collect all token names from both `host` and legacy `tone` blocks (for `read <token>` validation in `check-look`).
+task collect-all-tokens
+  take groups, like list, like node
+  like list, like text
+  mark private
+
+  save out, collect-host-tokens(groups)
+  walk groups
+    take group
+    fork test, is-equal(head-name(group), <tone>)
+      hold
+        walk children-named(group, <have>)
+          take child
+          save name, arg-name(child, 0)
+          fork test, and(is-unequal(name, <>), not(has-text(out, name)))
+            hold
+              push(out, name)
+  back out
+
+# Emit standard Term `host` design tokens as `:root` and `.dark` CSS custom-property blocks:
+#   flat:    `host paper, tint hex, <f8f7f4>` with optional `case dark, tint hex, <111113>`
+#   grouped: `host base` / `host dark` containing nested `host` (or `have`) token declarations
+task emit-host-tokens
+  take groups, like list, like node
+  take tokens, like list, like text
+  like list, like text
+  mark private
+
+  save root-lines, make list
+  save dark-lines, make list
+  walk groups
+    take group
+    fork test, is-unequal(head-name(group), <host>)
+      hold
+        turn next
+    fork test, is-host-theme-block(group)
+      hold
+        save scope, arg-name(group, 0)
+        walk children-named(group, <host>)
+          take child
+          save name, arg-name(child, 0)
+          save value, render-token-value(child, tokens)
+          fork test, and(is-unequal(name, <>), is-unequal(value, <>))
+            hold
+              fork test, is-equal(scope, <dark>)
+                hold
+                  push(dark-lines, <  --{name}: {value};>)
+                miss
+                  push(root-lines, <  --{name}: {value};>)
+        walk children-named(group, <have>)
+          take child
+          save name, arg-name(child, 0)
+          save value, render-value(child, tokens)
+          fork test, and(is-unequal(name, <>), is-unequal(value, <>))
+            hold
+              fork test, is-equal(scope, <dark>)
+                hold
+                  push(dark-lines, <  --{name}: {value};>)
+                miss
+                  push(root-lines, <  --{name}: {value};>)
+      miss
+        save name, arg-name(group, 0)
+        save value, render-token-value(group, tokens)
+        fork test, and(is-unequal(name, <>), is-unequal(value, <>))
+          hold
+            push(root-lines, <  --{name}: {value};>)
+        walk children-named(group, <case>)
+          take override
+          fork test, is-equal(arg-name(override, 0), <dark>)
+            hold
+              save dark-value, render-token-value(override, tokens)
+              fork test, and(is-unequal(name, <>), is-unequal(dark-value, <>))
+                hold
+                  push(dark-lines, <  --{name}: {dark-value};>)
+  save blocks, make list
+  fork test, is-above(root-lines/length, 0)
+    hold
+      push(blocks, <:root \{\n{join(root-lines, <\n>)}\n\}>)
+  fork test, is-above(dark-lines/length, 0)
+    hold
+      push(blocks, <.dark \{\n{join(dark-lines, <\n>)}\n\}>)
+  back blocks
+
+# `base font-face` -> @font-face
+task emit-font-face
+  take group, like node
+  take tokens
+    like list, like text
+    fall make list
+  like text
+  mark private
+
+  save body, declarations(group, tokens)
   fork test, is-equal(body, <>)
     hold
       back <>
@@ -796,11 +1019,14 @@ task emit-font-face
 # `base style` -> a selector rule. The selector is a find/link tree; the declarations are the direct `have`s.
 task emit-style
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   save sel, selector-of(group)
-  save body, declarations(group)
+  save body, declarations(group, tokens)
   fork test, or(is-equal(sel, <>), is-equal(body, <>))
     hold
       back <>
@@ -911,11 +1137,14 @@ task condition-one
 task emit-query
   take group, like node
   take is-container, like boolean
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   save query, conditions(group, is-container)
-  save inner, nested-rules(group)
+  save inner, nested-rules(group, tokens)
   fork test, is-equal(inner, <>)
     hold
       back <>
@@ -966,11 +1195,14 @@ task first-name-child
 # `base layer, name <x>` -> `@layer x { ... }`
 task emit-layer
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   save name, first-name-child(group)
-  save inner, nested-rules(group)
+  save inner, nested-rules(group, tokens)
   fork test, or(is-equal(name, <>), is-equal(inner, <>))
     hold
       back <>
@@ -979,6 +1211,9 @@ task emit-layer
 # `base keyframes, name <x>` -> `@keyframes x { <stop> { ... } }` from its `case` children
 task emit-keyframes
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -993,7 +1228,7 @@ task emit-keyframes
     fork test, is-equal(at, <>)
       hold
         save at, arg-text(stop, 0)
-    save body, declarations(stop)
+    save body, declarations(stop, tokens)
     fork test, and(is-unequal(at, <>), is-unequal(body, <>))
       hold
         push(stops, <{at} \{\n{body}\n\}>)
@@ -1005,6 +1240,9 @@ task emit-keyframes
 # the rules nested inside an at-rule block (media / container / layer): `base style` / `face` / further at-rules
 task nested-rules
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -1014,7 +1252,7 @@ task nested-rules
     fork test, not(is-group(one))
       hold
         turn next
-    save rendered, emit-base(one)
+    save rendered, emit-base(one, tokens)
     fork test, is-unequal(rendered, <>)
       hold
         push(out, rendered)
@@ -1025,47 +1263,53 @@ task nested-rules
 # compatibility with sheets that have not migrated.
 task emit-base
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
   save head, head-name(group)
   fork test, is-equal(head, <face>)
     hold
-      back emit-face(group)
+      back emit-face(group, tokens)
   fork test, is-equal(head, <tone>)
     hold
-      back emit-tone(group)
+      back emit-tone(group, tokens)
   fork test, is-unequal(head, <base>)
     hold
       back <>
   save which, arg-name(group, 0)
   fork test, is-equal(which, <font-face>)
     hold
-      back emit-font-face(group)
+      back emit-font-face(group, tokens)
   fork test, is-equal(which, <style>)
     hold
-      back emit-style(group)
+      back emit-style(group, tokens)
   fork test, is-equal(which, <media>)
     hold
-      back emit-query(group, false)
+      back emit-query(group, false, tokens)
   fork test, is-equal(which, <container>)
     hold
-      back emit-query(group, true)
+      back emit-query(group, true, tokens)
   fork test, is-equal(which, <layers>)
     hold
       back emit-layers(group)
   fork test, is-equal(which, <layer>)
     hold
-      back emit-layer(group)
+      back emit-layer(group, tokens)
   fork test, is-equal(which, <keyframes>)
     hold
-      back emit-keyframes(group)
-  back emit-base-raw(group)
+      back emit-keyframes(group, tokens)
+  back emit-base-raw(group, tokens)
 
 # OLD raw-selector rule: `base <html, body>` -> `html, body { ... }`, with nested `base <@media ...>` at-rule wrappers.
 # The selector is a verbatim text literal. Kept so pre-migration sheets (clue.surf/home2) still compile.
 task emit-base-raw
   take group, like node
+  take tokens
+    like list, like text
+    fall make list
   like text
   mark private
 
@@ -1076,14 +1320,14 @@ task emit-base-raw
   save nested, make list
   walk children-named(group, <base>)
     take one
-    save written, emit-base-raw(one)
+    save written, emit-base-raw(one, tokens)
     fork test, is-unequal(written, <>)
       hold
         push(nested, written)
   fork test, is-above(nested/length, 0)
     hold
       back <{sel} \{\n{join(nested, <\n>)}\n\}>
-  save body, declarations(group)
+  save body, declarations(group, tokens)
   fork test, is-equal(body, <>)
     hold
       back <>
@@ -1108,8 +1352,8 @@ task root-groups
   back out
 
 # compile a `.tree` look sheet into a CSS stylesheet. With `restricted`, this is the Tailwind JIT: emit only the `face`
-# rules whose class name is in `only` (matched by FULL name). Every non-`face` block (`base ...`, `tone`) is always
-# emitted (the resets, fonts, theme tokens, and at-rules the utilities rely on).
+# rules whose class name is in `only` (matched by FULL name). Every non-`face` block (`host`, `base ...`, `tone`) is
+# always emitted (the design tokens, resets, fonts, and at-rules the utilities rely on).
 task compile-look-css
   take source, like token-source
   take only
@@ -1122,8 +1366,10 @@ task compile-look-css
   fork test, not(parsed/ok)
     hold
       back <>
-  save blocks, make list
-  walk root-groups(parsed/tree)
+  save groups, root-groups(parsed/tree)
+  save host-tokens, collect-host-tokens(groups)
+  save blocks, emit-host-tokens(groups, host-tokens)
+  walk groups
     take group
     save name, head-name(group)
     fork test, is-equal(name, <face>)
@@ -1131,21 +1377,21 @@ task compile-look-css
         fork test, and(restricted, not(has-text(only, arg-name(group, 0))))
           hold
             turn next
-        save written, emit-face(group)
+        save written, emit-face(group, host-tokens)
         fork test, is-unequal(written, <>)
           hold
             push(blocks, written)
         turn next
     fork test, is-equal(name, <tone>)
       hold
-        save written, emit-tone(group)
+        save written, emit-tone(group, host-tokens)
         fork test, is-unequal(written, <>)
           hold
             push(blocks, written)
         turn next
     fork test, is-equal(name, <base>)
       hold
-        save written, emit-base(group)
+        save written, emit-base(group, host-tokens)
         fork test, is-unequal(written, <>)
           hold
             push(blocks, written)
@@ -1407,8 +1653,470 @@ task group-span
       bind start, start
       bind end, start
 
-# what stops a sheet compiling: a parse error, or a `tint` that is not a CSS color. `compile` refuses the sheet with
-# these, so `term make` and `term boot` say so rather than writing a rule the browser drops
+# ── typed property / enum / unit / token validation ──
+
+task is-css-identifier
+  take name, like text
+  like boolean
+  mark private
+
+  save count, char-count(name)
+  fork test, is-equal(count, 0)
+    hold
+      back false
+  save lowered, to-lower-case(name)
+  save first, char-at(lowered, 0)
+  fork test, not(or(contains(<abcdefghijklmnopqrstuvwxyz>, first), is-equal(first, <->)))
+    hold
+      back false
+  save at, 1
+  walk test
+    hook test, is-below(at, count)
+    hook hold
+      save c, char-at(lowered, at)
+      fork test, not(contains(<abcdefghijklmnopqrstuvwxyz0123456789->, c))
+        hold
+          back false
+      save at, add(at, 1)
+  back true
+
+# Standard CSS dimension units allowed on numeric tokens (lengths, viewport, container, angles, time, grid, resolution).
+task is-valid-css-unit
+  take unit, like text
+  like boolean
+  mark private
+
+  save lowered, to-lower-case(unit)
+  save valid, make list
+  push(valid, <px>)
+  push(valid, <rem>)
+  push(valid, <em>)
+  push(valid, <ch>)
+  push(valid, <ex>)
+  push(valid, <cap>)
+  push(valid, <ic>)
+  push(valid, <lh>)
+  push(valid, <rlh>)
+  push(valid, <%>)
+  push(valid, <vw>)
+  push(valid, <vh>)
+  push(valid, <vi>)
+  push(valid, <vb>)
+  push(valid, <vmin>)
+  push(valid, <vmax>)
+  push(valid, <svw>)
+  push(valid, <svh>)
+  push(valid, <lvw>)
+  push(valid, <lvh>)
+  push(valid, <dvw>)
+  push(valid, <dvh>)
+  push(valid, <cqw>)
+  push(valid, <cqh>)
+  push(valid, <cqi>)
+  push(valid, <cqb>)
+  push(valid, <cqmin>)
+  push(valid, <cqmax>)
+  push(valid, <cm>)
+  push(valid, <mm>)
+  push(valid, <in>)
+  push(valid, <pt>)
+  push(valid, <pc>)
+  push(valid, <q>)
+  push(valid, <fr>)
+  push(valid, <deg>)
+  push(valid, <rad>)
+  push(valid, <grad>)
+  push(valid, <turn>)
+  push(valid, <s>)
+  push(valid, <ms>)
+  push(valid, <hz>)
+  push(valid, <khz>)
+  push(valid, <dpi>)
+  push(valid, <dpcm>)
+  push(valid, <dppx>)
+  push(valid, <x>)
+  back has-text(valid, lowered)
+
+# If `token` looks like a numeric dimension (`[-+]?\d+(?:\.\d+)?<unit>`), verify `<unit>` is a standard CSS unit.
+# Returns `<>` when valid or not a dimension token, else an actionable error message.
+task dimension-unit-problem
+  take token, like text
+  like text
+  mark private
+
+  save count, char-count(token)
+  fork test, is-below(count, 2)
+    hold
+      back <>
+  save at, 0
+  save first, char-at(token, 0)
+  fork test, or(is-equal(first, <->), is-equal(first, <+>))
+    hold
+      save at, 1
+  save digit-start, at
+  walk test
+    hook test, and(is-below(at, count), contains(<0123456789>, char-at(token, at)))
+    hook hold
+      save at, add(at, 1)
+  fork test, is-equal(at, digit-start)
+    hold
+      back <>
+  fork test, and(is-below(at, count), is-equal(char-at(token, at), <.>))
+    hold
+      save at, add(at, 1)
+      walk test
+        hook test, and(is-below(at, count), contains(<0123456789>, char-at(token, at)))
+        hook hold
+          save at, add(at, 1)
+  fork test, is-equal(at, count)
+    hold
+      back <>
+  save unit, substring(token, at, count)
+  # only check pure alphabetic or `%` suffixes so tokens like `2n+1` or CSS functions are never false positives
+  save u-at, 0
+  save u-count, char-count(unit)
+  walk test
+    hook test, is-below(u-at, u-count)
+    hook hold
+      save uc, char-at(to-lower-case(unit), u-at)
+      fork test, not(or(contains(<abcdefghijklmnopqrstuvwxyz>, uc), is-equal(uc, <%>)))
+        hold
+          back <>
+      save u-at, add(u-at, 1)
+  fork test, is-valid-css-unit(unit)
+    hold
+      back <>
+  back <`{token}` uses unknown CSS unit `{unit}`>
+
+# Known closed keyword enums for high-signal CSS properties; returns empty list for open properties.
+task allowed-enum-values
+  take property, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork test, is-equal(property, <display>)
+    hold
+      push(out, <block>)
+      push(out, <inline>)
+      push(out, <inline-block>)
+      push(out, <flex>)
+      push(out, <inline-flex>)
+      push(out, <grid>)
+      push(out, <inline-grid>)
+      push(out, <flow-root>)
+      push(out, <none>)
+      push(out, <contents>)
+      push(out, <table>)
+      push(out, <inline-table>)
+      push(out, <table-row>)
+      push(out, <table-cell>)
+      push(out, <list-item>)
+      push(out, <ruby>)
+      push(out, <subgrid>)
+      back out
+  fork test, is-equal(property, <position>)
+    hold
+      push(out, <static>)
+      push(out, <relative>)
+      push(out, <absolute>)
+      push(out, <fixed>)
+      push(out, <sticky>)
+      back out
+  fork test, is-equal(property, <flex-direction>)
+    hold
+      push(out, <row>)
+      push(out, <row-reverse>)
+      push(out, <column>)
+      push(out, <column-reverse>)
+      back out
+  fork test, is-equal(property, <flex-wrap>)
+    hold
+      push(out, <nowrap>)
+      push(out, <wrap>)
+      push(out, <wrap-reverse>)
+      back out
+  fork test, is-equal(property, <box-sizing>)
+    hold
+      push(out, <content-box>)
+      push(out, <border-box>)
+      back out
+  fork test, is-equal(property, <text-align>)
+    hold
+      push(out, <left>)
+      push(out, <right>)
+      push(out, <center>)
+      push(out, <justify>)
+      push(out, <start>)
+      push(out, <end>)
+      push(out, <match-parent>)
+      back out
+  fork test, is-equal(property, <border-style>)
+    hold
+      push(out, <none>)
+      push(out, <hidden>)
+      push(out, <dotted>)
+      push(out, <dashed>)
+      push(out, <solid>)
+      push(out, <double>)
+      push(out, <groove>)
+      push(out, <ridge>)
+      push(out, <inset>)
+      push(out, <outset>)
+      back out
+  fork test, or(is-equal(property, <overflow>), or(is-equal(property, <overflow-x>), is-equal(property, <overflow-y>)))
+    hold
+      push(out, <visible>)
+      push(out, <hidden>)
+      push(out, <clip>)
+      push(out, <scroll>)
+      push(out, <auto>)
+      back out
+  fork test, is-equal(property, <visibility>)
+    hold
+      push(out, <visible>)
+      push(out, <hidden>)
+      push(out, <collapse>)
+      back out
+  fork test, is-equal(property, <pointer-events>)
+    hold
+      push(out, <auto>)
+      push(out, <none>)
+      push(out, <all>)
+      push(out, <visible>)
+      push(out, <painted>)
+      push(out, <fill>)
+      push(out, <stroke>)
+      back out
+  fork test, is-equal(property, <white-space>)
+    hold
+      push(out, <normal>)
+      push(out, <nowrap>)
+      push(out, <pre>)
+      push(out, <pre-wrap>)
+      push(out, <pre-line>)
+      push(out, <break-spaces>)
+      push(out, <collapse>)
+      push(out, <preserve>)
+      back out
+  fork test, is-equal(property, <text-transform>)
+    hold
+      push(out, <none>)
+      push(out, <capitalize>)
+      push(out, <uppercase>)
+      push(out, <lowercase>)
+      push(out, <full-width>)
+      push(out, <full-size-kana>)
+      back out
+  back out
+
+form look-findings
+  mark shared
+  link items, like list, like diagnostic
+
+task push-look-problem
+  take one, like node
+  take file, like text
+  take problem, like text
+  take found, like look-findings
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, group-span(one, file)
+      bind message, make(some, problem)
+  save kind, make look-tint
+  push(found/items, diagnose(kind, input))
+
+task validate-value-nodes
+  take nodes, like list, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like look-findings
+  mark private
+
+  walk nodes
+    take one
+    fork test, is-group(one)
+      hold
+        save head, head-name(one)
+        fork test, is-equal(head, <read>)
+          hold
+            save ref, arg-name(one, 0)
+            fork test, or(is-equal(ref, <>), not(has-text(all-tokens, ref)))
+              hold
+                push-look-problem(one, file, <`read {ref}` references undeclared design token `{ref}`>, found)
+            turn next
+        fork test, is-equal(head, <tint>)
+          hold
+            turn next
+        fork test, is-equal(head, <text>)
+          hold
+            turn next
+        save kids, rest-of(one)
+        fork test, is-equal(kids/length, 0)
+          hold
+            save unit-err, dimension-unit-problem(head)
+            fork test, is-unequal(unit-err, <>)
+              hold
+                push-look-problem(one, file, unit-err, found)
+          miss
+            validate-value-nodes(kids, file, all-tokens, found)
+      miss
+        save leaf, node-text(one)
+        save unit-err, dimension-unit-problem(leaf)
+        fork test, is-unequal(unit-err, <>)
+          hold
+            push-look-problem(one, file, unit-err, found)
+
+task validate-declaration
+  take have, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like look-findings
+  mark private
+
+  save property, arg-name(have, 0)
+  fork test, not(is-css-identifier(property))
+    hold
+      push-look-problem(have, file, <`{property}` is not a valid CSS property name>, found)
+      back
+  save values, make list
+  walk rest-of(have)
+    take one
+    take at
+    fork test, is-above(at, 0)
+      hold
+        push(values, one)
+  fork test, is-equal(values/length, 0)
+    hold
+      push-look-problem(have, file, <`have {property}` is missing a CSS value>, found)
+      back
+  validate-value-nodes(values, file, all-tokens, found)
+  save allowed, allowed-enum-values(property)
+  fork test, is-above(allowed/length, 0)
+    hold
+      save rendered, trim(render-value(have, all-tokens))
+      fork test, or(starts-with(rendered, <var(>), or(starts-with(rendered, <calc(>), starts-with(rendered, <env(>)))
+        hold
+          back
+      fork test, or(is-css-wide-keyword(rendered), has-text(allowed, rendered))
+        hold
+          back
+      push-look-problem(have, file, <`{rendered}` is not a valid `{property}` value>, found)
+
+task validate-rule-block
+  take group, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like look-findings
+  mark private
+
+  save head, head-name(group)
+  fork test, is-equal(head, <face>)
+    hold
+      walk children-named(group, <have>)
+        take decl
+        validate-declaration(decl, file, all-tokens, found)
+      walk children-named(group, <case>)
+        take variant
+        walk children-named(variant, <have>)
+          take decl
+          validate-declaration(decl, file, all-tokens, found)
+      back
+  fork test, is-equal(head, <host>)
+    hold
+      fork test, is-host-theme-block(group)
+        hold
+          walk children-named(group, <host>)
+            take child
+            validate-host-token(child, file, all-tokens, found)
+          walk children-named(group, <have>)
+            take child
+            validate-host-token(child, file, all-tokens, found)
+        miss
+          validate-host-token(group, file, all-tokens, found)
+      back
+  fork test, is-equal(head, <base>)
+    hold
+      save which, arg-name(group, 0)
+      fork test, or(is-equal(which, <style>), is-equal(which, <font-face>))
+        hold
+          walk children-named(group, <have>)
+            take decl
+            validate-declaration(decl, file, all-tokens, found)
+          back
+      fork test, or(is-equal(which, <media>), or(is-equal(which, <container>), is-equal(which, <layer>)))
+        hold
+          walk rest-of(group)
+            take child
+            fork test, is-group(child)
+              hold
+                validate-rule-block(child, file, all-tokens, found)
+          back
+      fork test, is-equal(which, <keyframes>)
+        hold
+          walk children-named(group, <case>)
+            take stop
+            walk children-named(stop, <have>)
+              take decl
+              validate-declaration(decl, file, all-tokens, found)
+          back
+      fork test, is-equal(which, <layers>)
+        hold
+          back
+      # legacy raw-selector `base <...>`
+      walk children-named(group, <have>)
+        take decl
+        validate-declaration(decl, file, all-tokens, found)
+      walk children-named(group, <base>)
+        take nested
+        validate-rule-block(nested, file, all-tokens, found)
+
+task validate-host-token
+  take group, like node
+  take file, like text
+  take all-tokens, like list, like text
+  take found, like look-findings
+  mark private
+
+  save name, arg-name(group, 0)
+  fork test, not(is-css-identifier(name))
+    hold
+      push-look-problem(group, file, <`{name}` is not a valid design token name>, found)
+      back
+  save values, make list
+  walk rest-of(group)
+    take one
+    take at
+    fork test, is-above(at, 0)
+      hold
+        fork test, and(is-group(one), is-equal(head-name(one), <case>))
+          hold
+            save override-values, make list
+            walk rest-of(one)
+              take ov
+              take ov-at
+              fork test, is-above(ov-at, 0)
+                hold
+                  push(override-values, ov)
+            fork test, is-equal(override-values/length, 0)
+              hold
+                push-look-problem(one, file, <`case {arg-name(one, 0)}` for token `{name}` is missing a value>, found)
+              miss
+                validate-value-nodes(override-values, file, all-tokens, found)
+            turn next
+        push(values, one)
+  fork test, is-equal(values/length, 0)
+    hold
+      push-look-problem(group, file, <`host {name}` is missing a token value>, found)
+      back
+  validate-value-nodes(values, file, all-tokens, found)
+
+# what stops a sheet compiling: a parse error, a `tint` that is not a CSS color, or a typed property/enum/unit/token
+# violation. `compile` refuses the sheet with these, so `term make` and `term boot` catch mistakes before the browser
+# silently drops rules
 task check-look
   take source, like token-source
   like list, like diagnostic
@@ -1417,11 +2125,16 @@ task check-look
   fork test, not(parsed/ok)
     hold
       back parsed/diagnostics
-  save found, make list
-  walk root-groups(parsed/tree)
+  save found
+    make look-findings
+      bind items, make list
+  save groups, root-groups(parsed/tree)
+  save all-tokens, collect-all-tokens(groups)
+  walk groups
     take group
-    visit-tints(group, source/file, found)
-  back found
+    visit-tints(group, source/file, found/items)
+    validate-rule-block(group, source/file, all-tokens, found)
+  back found/items
 
 task visit-tints
   take one, like node

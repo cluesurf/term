@@ -102,6 +102,10 @@ form compile-cache
     like hash
       like text
       like unknown
+  link traces
+    like hash
+      like text
+      like unknown
   link scans
     like hash
       like text
@@ -152,6 +156,7 @@ task make-compile-cache
       bind mills, make hash
       bind outputs, make hash
       bind units, make hash
+      bind traces, make hash
       bind scans, make hash
       bind hits, 0
       bind misses, 0
@@ -248,6 +253,9 @@ task evict-to
       like text
       like unknown
   take cap, like number
+  like hash
+    like text
+    like unknown
   mark private
 
   walk test
@@ -258,6 +266,7 @@ task evict-to
           halt
       save oldest, first-key(map)
       map/remove(oldest)
+  back map
 
 # a hit: the key moves to the end of the order
 task touch
@@ -267,10 +276,14 @@ task touch
       like unknown
   take key, like text
   take value, like unknown
+  like hash
+    like text
+    like unknown
   mark private
 
   map/remove(key)
   map/set(key, value)
+  back map
 
 task bump-hits
   take cache, like compile-cache
@@ -289,6 +302,25 @@ task bump-disk-hits
   mark private
 
   save cache/disk-hits, add(cache/disk-hits, 1)
+
+task store-bucket
+  take cache, like compile-cache
+  take kind, like text
+  take bucket
+    like hash
+      like text
+      like unknown
+  mark private
+
+  fork test, is-equal(kind, <unit>)
+    hold
+      save cache/units, bucket
+      back
+  fork test, is-equal(kind, <trace>)
+    hold
+      save cache/traces, bucket
+      back
+  save cache/outputs, bucket
 
 # the compiler's fingerprint for one kind, which `term make --explain` reports when it moved
 task version-for
@@ -321,25 +353,23 @@ task milled-unit
     hold
       save cached, get-or-default(cache/mills, key, make void)
       bump-hits(cache)
-      touch(cache/mills, key, cached)
+      save cache/mills, touch(cache/mills, key, cached)
       back clone-unit(cached)
 
   sift read-entry(<mill>, key, <mill>)
     case some
       link unit
       cache/mills/set(key, unit)
-      evict-to(cache/mills, cache/mill-cap)
+      save cache/mills, evict-to(cache/mills, cache/mill-cap)
       bump-disk-hits(cache)
       back clone-unit(unit)
     case none
-      save absent, true
-
-  bump-misses(cache)
-  save fresh, build()
-  cache/mills/set(key, fresh)
-  evict-to(cache/mills, cache/mill-cap)
-  write-entry(<mill>, key, fresh)
-  back clone-unit(fresh)
+      bump-misses(cache)
+      save fresh, build()
+      cache/mills/set(key, fresh)
+      save cache/mills, evict-to(cache/mills, cache/mill-cap)
+      write-entry(<mill>, key, fresh)
+      back clone-unit(fresh)
 
 # WHAT A MODULE'S TEXT IMPORTS (its `load` lines), for the module walk: a module whose text is unchanged is not parsed
 # to find its dependencies, in this process or the next. Stored beside the mill entries, under the mill kind's version.
@@ -362,28 +392,26 @@ task scanned
     hold
       save cached, get-or-default(cache/scans, key, make void)
       bump-hits(cache)
-      touch(cache/scans, key, cached)
+      save cache/scans, touch(cache/scans, key, cached)
       back cached
 
   sift read-entry(<mill>, key, <scan>)
     case some
       link stored
       cache/scans/set(key, stored)
-      evict-to(cache/scans, cache/mill-cap)
+      save cache/scans, evict-to(cache/scans, cache/mill-cap)
       bump-disk-hits(cache)
       back stored
     case none
-      save absent, true
+      bump-misses(cache)
+      save fresh, build()
+      cache/scans/set(key, fresh)
+      save cache/scans, evict-to(cache/scans, cache/mill-cap)
+      write-entry(<mill>, key, fresh)
+      back fresh
 
-  bump-misses(cache)
-  save fresh, build()
-  cache/scans/set(key, fresh)
-  evict-to(cache/scans, cache/mill-cap)
-  write-entry(<mill>, key, fresh)
-  back fresh
-
-# THE WHOLE COMPILED OUTPUT FOR A GRAPH KEY, under a kind (`output`, or `unit` for one unit of the separate build,
-# which the store keeps machine-wide beside the mill): from memory, then the store, then built
+# THE WHOLE COMPILED OUTPUT FOR A GRAPH KEY, under a kind (`output`, `unit`, or `trace` for one unit of the separate
+# build, which the store keeps machine-wide beside the mill): from memory, then the store, then built
 task output
   take cache, like compile-cache
   take key, like text
@@ -403,30 +431,32 @@ task output
     hold
       save bucket, cache/units
       save cap, cache/unit-cap
+  fork test, is-equal(kind, <trace>)
+    hold
+      save bucket, cache/traces
+      save cap, cache/unit-cap
 
   fork test, has(bucket, versioned)
     hold
       save cached, get-or-default(bucket, versioned, make void)
       bump-hits(cache)
-      touch(bucket, versioned, cached)
+      store-bucket(cache, kind, touch(bucket, versioned, cached))
       back cached
 
   sift read-entry(kind, versioned, kind)
     case some
       link stored
       bucket/set(versioned, stored)
-      evict-to(bucket, cap)
+      store-bucket(cache, kind, evict-to(bucket, cap))
       bump-disk-hits(cache)
       back stored
     case none
-      save absent, true
-
-  bump-misses(cache)
-  save fresh, build()
-  bucket/set(versioned, fresh)
-  evict-to(bucket, cap)
-  write-entry(kind, versioned, fresh)
-  back fresh
+      bump-misses(cache)
+      save fresh, build()
+      bucket/set(versioned, fresh)
+      store-bucket(cache, kind, evict-to(bucket, cap))
+      write-entry(kind, versioned, fresh)
+      back fresh
 
 # AN ADVISORY ENTRY WRITTEN OVER WHAT THE KEY HELD (decision 103 item 4): the one kind of entry a key can hold two values
 # of, the `trace:` pointer, which names the last trace and is validated at every read. An answer is never written so
@@ -446,8 +476,12 @@ task output-replace
     hold
       save bucket, cache/units
       save cap, cache/unit-cap
+  fork test, is-equal(kind, <trace>)
+    hold
+      save bucket, cache/traces
+      save cap, cache/unit-cap
   bucket/set(versioned, value)
-  evict-to(bucket, cap)
+  store-bucket(cache, kind, evict-to(bucket, cap))
   write-entry(kind, versioned, value)
   back true
 
@@ -469,11 +503,71 @@ form entry-store
       take value, like text
       like boolean
 
+# A READ-ONLY FALLBACK STORE, such as an install-bundled pre-warmed stdlib cache (`<install-root>/cache/stdlib/`).
+# Checked in order on a primary read miss or unusable primary entry; never written to.
+form read-only-store
+  link read
+    like task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+
+# Compose a primary writable store with zero or more read-only fallback stores. Reads check primary first, then each
+# fallback in order. Writes go only to the primary store and never mutate any fallback.
+task with-fallback-stores
+  take primary, like entry-store
+  take fallbacks, like list, like read-only-store
+  like entry-store
+
+  save primary-present, primary/present
+  save primary-read, primary/read
+  save primary-write, primary/write
+  save any-present, or(primary-present, is-above(fallbacks/length, 0))
+  save combined-read
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+      fork test, primary-present
+        hold
+          sift primary-read(kind, key)
+            case some
+              link hit
+              back make(some, hit)
+            case none
+              save nothing, 0
+      walk fallbacks
+        take fallback
+        save fb-read, fallback/read
+        sift fb-read(kind, key)
+          case some
+            link hit
+            back make(some, hit)
+          case none
+            save nothing, 0
+      back make none
+  save combined-write
+    task
+      take kind, like text
+      take key, like text
+      take value, like text
+      like boolean
+      fork test, not(primary-present)
+        hold
+          back true
+      back primary-write(kind, key, value)
+  back
+    make entry-store
+      bind present, any-present
+      bind read, combined-read
+      bind write, combined-write
+
 # A STORED ENTRY READ BACK, undefined when it does not parse. JSON has no integer wider than a double, so a bigint (an
 # integer literal past 2^53) is stored tagged and revived from its tag. An import scan holds no `null` of its own: JSON
 # wrote each `undefined` alias as one, so each is read back as `undefined` (the dev-loop bench, 2026-10-05). A corrupt
 # entry is a miss, never a crash: a full disk, a killed process or a half-synced share can leave a cut file, and the build
-# was going to compute the value anyway. Natively there is no store, so no entry is read
+# was going to compute the value anyway. On Rust, parsed into `Rc<RefCell<serde_json::Value>>` (matching `@term/base/json`),
+# or `Rc::new(())` on parse error.
 bind stored-entry-parse
   take text, like text
   take shape, like text
@@ -483,7 +577,7 @@ bind stored-entry-parse
   case browser
     text <(() =\> \{ try \{ return $shape === 'scan' ? JSON.parse($text, (_k, v) =\> v === null ? undefined : v) : ($text.includes('$' + 'bigint') ? JSON.parse($text, (_k, v) =\> v !== null && typeof v === 'object' && !Array.isArray(v) && typeof v['$' + 'bigint'] === 'string' && Object.keys(v).length === 1 ? BigInt(v['$' + 'bigint']) : v) : JSON.parse($text)) \} catch \{ return undefined \} \})()>
   case rust
-    text <<(std::rc::Rc::new($text) as std::rc::Rc<dyn std::any::Any>)>>
+    text <<(if ($shape) == "unit" || ($shape) == "trace" { match serde_json::from_str::<serde_json::Value>(&($text)) { Ok(v) => std::rc::Rc::new(std::cell::RefCell::new(v)) as std::rc::Rc<dyn std::any::Any>, Err(_) => std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any> } } else { std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any> })>>
   case swift
     text <$text>
   case kotlin
@@ -498,7 +592,7 @@ bind stored-entry-text
   case browser
     text <(() =\> \{ try \{ return JSON.stringify($value) \} catch \{ return JSON.stringify($value, (_k, v) =\> typeof v === 'bigint' ? \{ ['$' + 'bigint']: v.toString() \} : v) \} \})()>
   case rust
-    text <format!("\{:?\}", $value)>
+    text <<(if let Some(cell) = ($value).downcast_ref::<std::cell::RefCell<serde_json::Value> >() { serde_json::to_string(&*cell.borrow()).unwrap_or_default() } else if let Some(v) = ($value).downcast_ref::<serde_json::Value>() { serde_json::to_string(v).unwrap_or_default() } else if let Some(s) = ($value).downcast_ref::<String>() { serde_json::to_string(s).unwrap_or_default() } else { String::new() })>>
   case swift
     text <String(describing: $value)>
   case kotlin
@@ -513,7 +607,7 @@ bind stored-absent
   case browser
     text <($value === undefined)>
   case rust
-    text <false>
+    text <<($value).is::<()>()>>
   case swift
     text <false>
   case kotlin
@@ -528,7 +622,7 @@ bind stored-is-record
   case browser
     text <($value !== null && typeof $value === 'object')>
   case rust
-    text <false>
+    text <<(if let Some(cell) = ($value).downcast_ref::<std::cell::RefCell<serde_json::Value> >() { let v = cell.borrow(); v.is_object() || v.is_array() } else if let Some(v) = ($value).downcast_ref::<serde_json::Value>() { v.is_object() || v.is_array() } else { false })>>
   case swift
     text <false>
   case kotlin
@@ -544,7 +638,7 @@ bind stored-field-kind
   case browser
     text <(Array.isArray($value[$field]) ? 'list' : typeof $value[$field])>
   case rust
-    text <String::new()>
+    text <<({ let __kind = |v: &serde_json::Value| -> String { match v.get(($field).as_str()) { Some(serde_json::Value::Array(_)) => "list".to_string(), Some(serde_json::Value::Bool(_)) => "boolean".to_string(), Some(serde_json::Value::String(_)) => "string".to_string(), Some(serde_json::Value::Number(_)) => "number".to_string(), Some(serde_json::Value::Object(_)) | Some(serde_json::Value::Null) => "object".to_string(), None => "undefined".to_string() } }; if let Some(cell) = ($value).downcast_ref::<std::cell::RefCell<serde_json::Value> >() { __kind(&cell.borrow()) } else if let Some(v) = ($value).downcast_ref::<serde_json::Value>() { __kind(v) } else { "undefined".to_string() } })>>
   case swift
     text <"">
   case kotlin
@@ -560,7 +654,7 @@ bind stored-field-flag
   case browser
     text <($value[$field] === true)>
   case rust
-    text <false>
+    text <<(if let Some(cell) = ($value).downcast_ref::<std::cell::RefCell<serde_json::Value> >() { cell.borrow().get(($field).as_str()).and_then(|x| x.as_bool()) == Some(true) } else if let Some(v) = ($value).downcast_ref::<serde_json::Value>() { v.get(($field).as_str()).and_then(|x| x.as_bool()) == Some(true) } else { false })>>
   case swift
     text <false>
   case kotlin
@@ -629,14 +723,32 @@ task usable-entry
       back is-equal(stored-field-kind(value, <portable>), <string>)
   back true
 
-# THE CACHE'S IO OVER A STORE: an entry read as its shape reads it (none when there is no store, no entry, or one that
-# does not parse or has the wrong shape), a fresh entry written as text, and a milled unit handed back as a copy
-task store-cache-io
+# Parse and validate one stored entry text for `shape`: none when corrupt or wrong shape
+task parse-usable-entry
+  take text, like text
+  take shape, like text
+  like maybe, like unknown
+  mark private
+
+  save value, stored-entry-parse(text, shape)
+  fork test, stored-absent(value)
+    hold
+      back make none
+  fork test, not(usable-entry(shape, value))
+    hold
+      back make none
+  back make(some, value)
+
+# THE CACHE'S IO OVER A STORE AND OPTIONAL READ-ONLY FALLBACKS: reads try the primary store first, and on a miss or
+# corrupt/unusable entry walk `fallbacks` in order (such as an install-bundled pre-warmed stdlib cache at
+# `<install-root>/cache/stdlib/`). Writes always go only to the primary store and never mutate any fallback.
+task store-cache-io-with-fallbacks
   take version-of
     like task
       take kind, like text
       like text
   take store, like entry-store
+  take fallbacks, like list, like read-only-store
   like cache-io
 
   save read-stored, store/read
@@ -648,22 +760,34 @@ task store-cache-io
       take key, like text
       take shape, like text
       like maybe, like unknown
-      fork test, not(present)
+      fork test, present
         hold
-          back make none
-      sift read-stored(kind, key)
-        case some
-          link text
-          save value, stored-entry-parse(text, shape)
-          fork test, stored-absent(value)
-            hold
-              back make none
-          fork test, not(usable-entry(shape, value))
-            hold
-              back make none
-          back make(some, value)
-        case none
-          back make none
+          sift read-stored(kind, key)
+            case some
+              link text
+              sift parse-usable-entry(text, shape)
+                case some
+                  link value
+                  back make(some, value)
+                case none
+                  save nothing, 0
+            case none
+              save nothing, 0
+      walk fallbacks
+        take fallback
+        save fb-read, fallback/read
+        sift fb-read(kind, key)
+          case some
+            link text
+            sift parse-usable-entry(text, shape)
+              case some
+                link value
+                back make(some, value)
+              case none
+                save nothing, 0
+          case none
+            save nothing, 0
+      back make none
   save write-entry
     task
       take kind, like text
@@ -673,7 +797,11 @@ task store-cache-io
       fork test, not(present)
         hold
           back true
-      back write-stored(kind, key, stored-entry-text(value))
+      save serialized, stored-entry-text(value)
+      fork test, is-equal(serialized, <>)
+        hold
+          back true
+      back write-stored(kind, key, serialized)
   save clone-unit
     task
       take unit, like unknown
@@ -685,6 +813,20 @@ task store-cache-io
       bind read-entry, read-entry
       bind write-entry, write-entry
       bind clone-unit, clone-unit
+
+# THE CACHE'S IO OVER A STORE: an entry read as its shape reads it (none when there is no store, no entry, or one that
+# does not parse or has the wrong shape), a fresh entry written as text, and a milled unit handed back as a copy
+task store-cache-io
+  take version-of
+    like task
+      take kind, like text
+      like text
+  take store, like entry-store
+  like cache-io
+
+  save no-fallbacks, like list, like read-only-store
+    make list
+  back store-cache-io-with-fallbacks(version-of, store, no-fallbacks)
 
 # ---- the writes-off view (decision 098 rule 6, item 1237) ----
 
@@ -715,6 +857,7 @@ task without-writes
       cache/scans/remove(key)
       cache/outputs/remove(key)
       cache/units/remove(key)
+      cache/traces/remove(key)
       back true
   save held-io
     make cache-io

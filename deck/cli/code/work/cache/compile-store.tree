@@ -28,6 +28,7 @@ load @term/base/ordering
 
 load @term/base/text
   find ends-with
+  find substring
 
 load @term/base/float
   find round-down
@@ -41,6 +42,7 @@ load @term/base/path
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-path
+  find read-bytes
   find list, name list-entries
   find path-kind
   find stat, name stat-path
@@ -49,6 +51,9 @@ load @term/base/file/blocking
   find path-entry
   find path-stat
   find entry-kind
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
 
 # mkdirSync with `recursive`, raising on a refusal
 load @term/base/file/create
@@ -85,6 +90,7 @@ load @term/compiler/check/eliminate
 # the cache format epoch, and the files each kind's version is fingerprinted against, both Term (decision 169 point 6)
 load @term/compiler/compile/cache-store
   find cache-epoch
+  find read-only-store
 
 load @term/compiler/compile/cache-scope
   find cache-scope
@@ -92,6 +98,10 @@ load @term/compiler/compile/cache-scope
 load @term/cli/work/small/home-folder
   find project-home
   find read-env
+  find existing-bundled-stdlib-cache
+
+load @term/cli/work/need/running-install
+  find find-install-root
 
 load ./entry-layout
   find version-slug
@@ -102,9 +112,11 @@ load ./entry-layout
   find enforce-budget
   find is-shared-kind
 
-# the TypeScript `CompileCache` and the store's miss as it reads one, node only
+# the host `CompileCache` view, `CacheStore` face, and fallback wiring
 load ./node-compile-cache
+  find cache-store-face
   find new-compile-cache
+  find new-compile-cache-with-fallbacks
   find host-entry
 
 # the package store's folders: @term/package's file-store port (term-cli-in-term-0234, where its face package/store.ts was
@@ -136,11 +148,6 @@ form disk-state
   link slugs, like hash, like text, like text
   link ensured, like hash, like text, like boolean
   link swept, like hash, like text, like boolean
-
-# compile/cache.ts `CacheStore`, as the host takes it
-form cache-store-face
-  link load, like dynamic
-  link save, like dynamic
 
 # the counter that makes each temp name of this process unique, and this process's id once read
 host counters, make hash
@@ -253,6 +260,22 @@ task dir-for
       save state/ensured/{sub}, true
   back sub
 
+# read an entry without sweeping, reclaiming, or writing `.budget`: used for read-only fallback caches
+# (such as the install-bundled stdlib cache at `<install-root>/cache/stdlib`)
+task load-entry-read-only
+  take state, like disk-state
+  take kind, like text
+  take key, like text
+  like maybe, like text
+
+  fork
+    mark unsafe
+    save text, read-path(entry-path-by-slug(state/dir, kind, slug-for(state, kind), key))
+    back make(some, text)
+  halt take
+    take problem
+    back make none
+
 # an entry's text, or none: absent, unreadable, or written by an older layout are all a miss, never a crash
 task load-entry
   take state, like disk-state
@@ -261,13 +284,7 @@ task load-entry
   like maybe, like text
 
   sweep(state, kind)
-  fork
-    mark unsafe
-    save text, read-path(entry-path-by-slug(state/dir, kind, slug-for(state, kind), key))
-    back make(some, text)
-  halt take
-    take problem
-    back make none
+  back load-entry-read-only(state, kind, key)
 
 task next-temp
   like number
@@ -593,10 +610,10 @@ task running-file-hash
   save running/{name}, hash
   back hash
 
-# Diverges: original, the hash of the running bundle's text, and only when it ends `.js` or `.mjs`; new, the hash of
-# the program file's stat line (path, size, change time), whatever its extension (decision 169 point 5). Reason: the
-# native program is a binary whose bytes are not text, which the original skipped, so an installed native `term` got a
-# fixed version and served stale entries across an upgrade
+# Hash the running program's own bytes (SHA-256, first 32 lowercase hex digits, matching `hash-key`) so an installed
+# binary or bundle produces the exact same compiler fingerprint across release-build machines and user installs
+# (enabling pre-warmed `<install-root>/cache/stdlib/` hits) while still invalidating whenever the binary bytes change.
+# Falls back to stat metadata only if the running program file cannot be read.
 task hash-running-file
   like text
   mark private
@@ -607,11 +624,17 @@ task hash-running-file
       back <>
   fork
     mark unsafe
-    save stat, stat-path(file)
-    back hash-key(stat-line(file, stat))
+    save content, read-bytes(file)
+    back substring(digest-sha256-bytes-text(content), 0, 32)
   halt take
-    take problem
-    back <>
+    take read-problem
+    fork
+      mark unsafe
+      save stat, stat-path(file)
+      back hash-key(stat-line(file, stat))
+    halt take
+      take stat-problem
+      back <>
 
 task compiler-code-hash
   take kind, like text
@@ -705,9 +728,58 @@ task version-for-kind
       back compiler-version(kind)
   back as-text(given)
 
-# A persistent compile cache for a project: per-module mills shared machine-wide, the project's compiled output local.
-# `version` is every kind's version (a host record), which a BUILD WORKER is handed because it cannot work it out for
-# itself; `mill-cap` the milled modules held in memory. Null or none for either is the default
+# Locate an existing read-only pre-warmed stdlib cache directory (`<install-root>/cache/stdlib`) beside `package-root()`
+# or `find-install-root()`, returning none when absent.
+task bundled-stdlib-dir
+  like maybe, like text
+  mark private
+
+  save root, package-root()
+  sift existing-bundled-stdlib-cache(root)
+    case some
+      link dir
+      back make(some, dir)
+    case none
+      save install, find-install-root()
+      fork test, is-equal(install, root)
+        hold
+          back make none
+      back existing-bundled-stdlib-cache(install)
+
+# Build the list of read-only fallback stores for shared kinds (`mill` and `unit`), reading from the install-bundled
+# pre-warmed stdlib cache without ever calling `sweep`, writing `.budget`, or mutating the install directory.
+task bundled-stdlib-fallbacks
+  take version-of
+    like task
+      take kind, like text
+      like text
+  like list, like read-only-store
+  mark private
+
+  save fallbacks, like list, like read-only-store
+    make list
+  sift bundled-stdlib-dir()
+    case some
+      link stdlib-dir
+      save stdlib-state, make-disk-state(stdlib-dir, version-of)
+      save reader
+        task
+          take kind, like text
+          take key, like text
+          like maybe, like text
+          fork test, is-shared-kind(kind)
+            hold
+              back load-entry-read-only(stdlib-state, kind, key)
+          back make none
+      fallbacks/push(make(read-only-store, bind(read, reader)))
+      back fallbacks
+    case none
+      back fallbacks
+
+# A persistent compile cache for a project: per-module mills and units shared machine-wide (falling back read-only to
+# `<install-root>/cache/stdlib` when present), the project's compiled output local. `version` is every kind's version
+# (a host record), which a BUILD WORKER is handed because it cannot work it out for itself; `mill-cap` the milled
+# modules held in memory. Null or none for either is the default
 task project-cache
   take project-root, like text
   take version, like dynamic, fall make-null()
@@ -724,7 +796,8 @@ task project-cache
       like text
       back version-for-kind(given, kind)
   save store, shared-store-of(project-cache-dir(project-root), cache-home(), for-kind)
-  back new-compile-cache(store, for-kind, mill-cap)
+  save fallbacks, bundled-stdlib-fallbacks(for-kind)
+  back new-compile-cache-with-fallbacks(store, fallbacks, for-kind, mill-cap)
 
 # ONE CACHE PER PROJECT FOR THE LIFE OF THE PROCESS, for every compile a dev loop runs
 task process-cache

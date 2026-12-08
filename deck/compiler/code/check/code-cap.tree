@@ -1,0 +1,485 @@
+# Compile-time resource caps for general-purpose Term code in sandbox mode.
+#
+# A capability policy stops untrusted code from calling host APIs it was not granted,
+# while resource caps stop untrusted code from exhausting compiler memory or CPU via
+# oversized source files, giant expanded ASTs, pathological nesting, deeply nested generic
+# types, or macro expansion bombs.
+#
+# Every cap has a deterministic refusal message naming the exact cap hit and the measured
+# count. Traversals are iterative (explicit stack) so deeply nested hostile inputs never
+# overflow the compiler's own call stack.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load ../parser/diagnostic
+  find position
+  find span
+
+load ../parser/tree
+  find node
+  find root-node
+  find render-head
+
+load ../compile/node
+  find statement
+  find statement-span
+  find expression-span
+  find type
+
+load ../compile/node-children
+  find node-handle
+  find node-children
+  find skip-carried
+
+# Every compile-time bound for sandboxed Term code in one place.
+form code-caps
+  # maximum raw UTF-8 source size in bytes per file
+  link source-bytes, like number
+  # maximum total AST nodes across a milled program
+  link node, like number
+  # maximum AST nesting depth
+  link deep, like number
+  # maximum type-expression nesting depth
+  link type-deep, like number
+  # maximum number of files in one sandboxed module graph
+  link file-count, like number
+  # maximum number of macro (fuse) expansions per file
+  link macro-expansions, like number
+
+# Measured compile-time resource counts for one unit.
+form code-metrics
+  link source-bytes, like number
+  link node, like number
+  link deep, like number
+  link type-deep, like number
+  link deep-span, like span
+  link type-span, like span
+
+# One compile-time cap violation.
+form code-cap-finding
+  link code, like text
+  link cap, like text
+  link measured, like number
+  link limit, like number
+  link message, like text
+  link file, like text
+  link span, like span
+  link hint, like text
+
+# Stack frame for iterative AST traversal.
+form measure-frame
+  link handle, like node-handle
+  link ast-depth, like number
+  link type-depth, like number
+  link owner-span, like span
+
+task cap-zero-span
+  take file, like text
+  like span
+  mark private
+
+  save zero
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, zero
+      bind end, zero
+      bind file, make(some, file)
+
+task cap-finding
+  take cap, like text
+  take measured, like number
+  take limit, like number
+  take message, like text
+  take file, like text
+  take at, like span
+  take hint, like text
+  like code-cap-finding
+  mark private
+
+  back
+    make code-cap-finding
+      bind code, <sandbox/cap>
+      bind cap, cap
+      bind measured, measured
+      bind limit, limit
+      bind message, message
+      bind file, file
+      bind span, at
+      bind hint, hint
+
+# Default bounds: generous for human-authored Term code, tight enough to catch
+# machine-generated DoS bombs before expansion or checking exhausts memory.
+task make-code-caps
+  like code-caps
+
+  back
+    make code-caps
+      bind source-bytes, 262144
+      bind node, 20000
+      bind deep, 64
+      bind type-deep, 24
+      bind file-count, 256
+      bind macro-expansions, 2048
+
+# Clear refusal message naming the exact cap hit and measured count.
+task code-cap-message
+  take cap, like text
+  take measured, like number
+  take caps
+    like code-caps
+    fall call make-code-caps
+  like text
+
+  fork test, is-equal(cap, <source-bytes>)
+    hold
+      back <source size is {measured} bytes and the source-bytes cap is {caps/source-bytes}>
+  fork test, is-equal(cap, <node>)
+    hold
+      back <program builds {measured} AST nodes and the node cap is {caps/node}>
+  fork test, is-equal(cap, <deep>)
+    hold
+      back <program nests {measured} levels deep and the deep cap is {caps/deep}>
+  fork test, is-equal(cap, <type-deep>)
+    hold
+      back <type expression nests {measured} levels deep and the type-deep cap is {caps/type-deep}>
+  fork test, is-equal(cap, <file-count>)
+    hold
+      back <sandbox graph contains {measured} files and the file-count cap is {caps/file-count}>
+  fork test, is-equal(cap, <macro-expansions>)
+    hold
+      back <source requests {measured} macro expansions and the macro-expansions cap is {caps/macro-expansions}>
+  back <resource cap {cap} exceeded: measured {measured}>
+
+# Exact UTF-8 byte length of source text.
+task source-byte-count
+  take source-text, like text
+  like number
+
+  back bytes-length(bytes-from-text(source-text))
+
+# Check only the raw source-bytes bound, so oversized inputs can be rejected before parsing.
+task check-source-bytes-cap
+  take file, like text
+  take source-text, like text
+  take caps
+    like code-caps
+    fall call make-code-caps
+  like list, like code-cap-finding
+
+  save out, make list
+  save measured, source-byte-count(source-text)
+  fork test, is-above(measured, caps/source-bytes)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <source-bytes>
+          bind measured, measured
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <source-bytes>
+          bind measured, measured
+          bind limit, caps/source-bytes
+          bind message, msg
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, <split the file or raise `limit source-bytes` in sandbox.tree>
+      out/push(finding)
+  back out
+
+# Check file count across a sandboxed module graph.
+task check-file-count-cap
+  take file, like text
+  take count, like number
+  take caps
+    like code-caps
+    fall call make-code-caps
+  like list, like code-cap-finding
+
+  save out, make list
+  fork test, is-above(count, caps/file-count)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <file-count>
+          bind measured, count
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <file-count>
+          bind measured, count
+          bind limit, caps/file-count
+          bind message, msg
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, <reduce transitive module imports or raise `limit file-count` in sandbox.tree>
+      out/push(finding)
+  back out
+
+# Check macro expansion count bound.
+task check-macro-cap
+  take file, like text
+  take expansions, like number
+  take caps
+    like code-caps
+    fall call make-code-caps
+  like list, like code-cap-finding
+
+  save out, make list
+  fork test, is-above(expansions, caps/macro-expansions)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <macro-expansions>
+          bind measured, expansions
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <macro-expansions>
+          bind measured, expansions
+          bind limit, caps/macro-expansions
+          bind message, msg
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, <reduce `fuse` macro sites or raise `limit macro-expansions` in sandbox.tree>
+      out/push(finding)
+  back out
+
+# Count `fuse` heads across a parsed concrete syntax tree iteratively.
+task count-fuses
+  take tree, like root-node
+  like number
+
+  save count, 0
+  save stack
+    like list, like node
+    make list
+  sift tree
+    case root
+      walk nodes
+        take top
+        stack/push(top)
+
+  walk test
+    hook test, is-above(stack/length, 0)
+    hook hold
+      save current, stack/pop()
+      sift current
+        case group
+          fork test, is-above(nodes/length, 0)
+            hold
+              save first, get(nodes, 0)
+              sift first
+                case name
+                  fork test, is-equal(render-head(first), <fuse>)
+                    hold
+                      save count, add(count, 1)
+                miss
+                  save count, count
+          walk nodes
+            take child
+            stack/push(child)
+        case interpolation
+          sift group
+            case some
+              link inner
+              stack/push(inner)
+            case none
+              turn next
+        miss
+          turn next
+  back count
+
+task handle-span-or
+  take handle, like node-handle
+  take fallback, like span
+  like span
+  mark private
+
+  sift handle
+    case statement-handle
+      back statement-span(node)
+    case expression-handle
+      back expression-span(node)
+    miss
+      back fallback
+
+# Measure AST node count, max AST nesting depth, and max type nesting depth iteratively.
+task measure-code-metrics
+  take file, like text
+  take source-text, like text
+  take program, like list, like statement
+  like code-metrics
+
+  save byte-count, source-byte-count(source-text)
+  save total-nodes, 0
+  save max-deep, 0
+  save max-type-deep, 0
+  save default-span, cap-zero-span(file)
+  save deep-span, default-span
+  save type-span, default-span
+
+  save skip, skip-carried(make list)
+  save stack
+    like list, like measure-frame
+    make list
+
+  walk program
+    take stmt
+    save stmt-handle
+      make node-handle/statement-handle
+        bind node, stmt
+    save frame
+      make measure-frame
+        bind handle, stmt-handle
+        bind ast-depth, 1
+        bind type-depth, 0
+        bind owner-span, statement-span(stmt)
+    stack/push(frame)
+
+  walk test
+    hook test, is-above(stack/length, 0)
+    hook hold
+      save current, stack/pop()
+      save total-nodes, add(total-nodes, 1)
+      save current-span, handle-span-or(current/handle, current/owner-span)
+      fork test, is-above(current/ast-depth, max-deep)
+        hold
+          save max-deep, current/ast-depth
+          save deep-span, current-span
+      fork test, is-above(current/type-depth, max-type-deep)
+        hold
+          save max-type-deep, current/type-depth
+          save type-span, current-span
+
+      save children, node-children(current/handle, skip)
+      walk children
+        take child
+        save next-ast, add(current/ast-depth, 1)
+        save next-type, 0
+        sift child
+          case type-handle
+            save next-type, add(current/type-depth, 1)
+          miss
+            save next-type, 0
+        save next-frame
+          make measure-frame
+            bind handle, child
+            bind ast-depth, next-ast
+            bind type-depth, next-type
+            bind owner-span, current-span
+        stack/push(next-frame)
+
+  back
+    make code-metrics
+      bind source-bytes, byte-count
+      bind node, total-nodes
+      bind deep, max-deep
+      bind type-deep, max-type-deep
+      bind deep-span, deep-span
+      bind type-span, type-span
+
+# Check source bytes, AST node count, AST nesting depth, and type nesting depth against `caps`.
+task check-code-caps
+  take file, like text
+  take source-text, like text
+  take program, like list, like statement
+  take caps
+    like code-caps
+    fall call make-code-caps
+  like list, like code-cap-finding
+
+  save findings
+    like list, like code-cap-finding
+    make list
+  save metrics
+    call measure-code-metrics
+      bind file, file
+      bind source-text, source-text
+      bind program, program
+
+  fork test, is-above(metrics/source-bytes, caps/source-bytes)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <source-bytes>
+          bind measured, metrics/source-bytes
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <source-bytes>
+          bind measured, metrics/source-bytes
+          bind limit, caps/source-bytes
+          bind message, msg
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, <split the file or raise `limit source-bytes` in sandbox.tree>
+      findings/push(finding)
+
+  fork test, is-above(metrics/node, caps/node)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <node>
+          bind measured, metrics/node
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <node>
+          bind measured, metrics/node
+          bind limit, caps/node
+          bind message, msg
+          bind file, file
+          bind at, cap-zero-span(file)
+          bind hint, <split the module or raise `limit node` in sandbox.tree>
+      findings/push(finding)
+
+  fork test, is-above(metrics/deep, caps/deep)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <deep>
+          bind measured, metrics/deep
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <deep>
+          bind measured, metrics/deep
+          bind limit, caps/deep
+          bind message, msg
+          bind file, file
+          bind at, metrics/deep-span
+          bind hint, <flatten nested blocks or expressions, or raise `limit deep` in sandbox.tree>
+      findings/push(finding)
+
+  fork test, is-above(metrics/type-deep, caps/type-deep)
+    hold
+      save msg
+        call code-cap-message
+          bind cap, <type-deep>
+          bind measured, metrics/type-deep
+          bind caps, caps
+      save finding
+        call cap-finding
+          bind cap, <type-deep>
+          bind measured, metrics/type-deep
+          bind limit, caps/type-deep
+          bind message, msg
+          bind file, file
+          bind at, metrics/type-span
+          bind hint, <introduce named forms for deeply nested types or raise `limit type-deep` in sandbox.tree>
+      findings/push(finding)
+
+  back findings

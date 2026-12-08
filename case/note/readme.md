@@ -22,9 +22,10 @@ A full-stack todo application and REST API written in pure Term, sharing one typ
 
 ## Sample commands
 
-Start the development server with live rebuilds:
+Install dependencies and start the development server with live rebuilds:
 
 ```sh
+term install
 term develop --port 3456
 ```
 
@@ -34,10 +35,11 @@ Run with an isolated data file:
 NOTE_DATA=/tmp/note-demo.json term run --port 3456
 ```
 
-Check types, formatting, linting, proofs, and tests:
+Check types, sandbox purity, formatting, linting, proofs, and tests:
 
 ```sh
 term check code/model.tree
+term check --sandbox pure code/model.tree
 term format --check
 term lint
 term prove

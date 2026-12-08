@@ -83,6 +83,7 @@ load ./inferring-expressions
   find infer-expression
   find check-body
   find check-statement
+  find verify-trait-bounds
 
 # ---- the entry ----
 
@@ -103,6 +104,7 @@ task infer-program
   fill-tables(st)
   check-module-bindings(st)
   check-bodies(st)
+  check-pending-bounds(st)
   sift only
     case none
       default-unfixed-results(st)
@@ -166,6 +168,38 @@ task gather-variables
 
 # ---- the passes, in order ----
 
+task has-view-in-file
+  take program, like list, like statement
+  take file, like text
+  like boolean
+  mark private
+
+  walk program
+    take one
+    sift one
+      case view
+        fork test, is-equal(file-or(statement-span(one), file), file)
+          hold
+            back true
+      miss
+        save nothing, 0
+  back false
+
+task is-signal-init
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          back or(is-equal(name, <make-signal>), or(is-equal(name, <make-range>), or(is-equal(name, <make-disclosure>), or(is-equal(name, <create-signal>), is-equal(name, <signal>)))))
+        miss
+          back false
+    miss
+      back false
+
 # FIRST PASS: the module-level bindings typed into the module environment, so the bodies checked next see their types.
 # A foreign host global whose name a task has is skipped: bind's `Element`/`Text` globals must not shadow the
 # framework's `element`/`text` render helpers
@@ -174,6 +208,7 @@ task check-module-bindings
   mark private
 
   save skip, top-level-skip()
+  save has-view, has-view-in-file(st/program, st/file)
   save at, 0
   walk st/program
     take one
@@ -185,10 +220,25 @@ task check-module-bindings
         save skipped, true
       case let
         link name
+        link init
+        link mutable
+        link span
         link foreign
+        link stub-export
         fork test, and(is-unequal(foreign, <>), st/functions/has(name))
           hold
             save skipped, true
+        fork test, and(mutable, and(is-equal(foreign, <>), and(is-equal(stub-export, <>), and(is-equal(st/current-file, st/file), and(not(has-view), not(is-signal-init(init)))))))
+          hold
+            save top-input
+              make diagnostic-input
+                bind file, st/current-file
+                bind span, span
+                bind message, make(some, <`save {name}` is at top level>)
+                bind hint, make(some, <save is for local variables inside a task; use `host {name}, ...` at top level>)
+            save top-warn, diagnose(make(unexpected-node), top-input)
+            save top-warn/severity, make warning
+            push(st/diagnostics, top-warn)
       miss
         save nothing, 0
     fork test, not(skipped)
@@ -386,9 +436,23 @@ task check-function
         save at, add(at, 1)
       check-fallbacks(st, task-params, signature/params)
       save node/body, check-body(st, task-body, env, signature/result)
+      save st/current-bounds, make list
+      save st/current-generic-names, make hash
       back node
     miss
       back node
+
+# Verify deferred `need` trait bounds collected when a bounded generic task was referenced as a first-class value
+task check-pending-bounds
+  take st, like infer-state
+  mark private
+
+  walk st/pending-bounds
+    take item
+    save prev-file, st/current-file
+    save st/current-file, item/file
+    verify-trait-bounds(st, item/bounds, item/enclosing, item/span)
+    save st/current-file, prev-file
 
 # A `fall` DEFAULT IS A VALUE OF ITS PARAMETER'S TYPE, checked once here on a copy, since each call site that leaves
 # the parameter out infers its own copy. A parameter whose type still mentions a generic is skipped, since unifying
@@ -440,6 +504,7 @@ task check-zone
   like statement
 
   save st/current-bounds, make list
+  save st/current-generic-names, make hash
   sift node
     case view
       link params

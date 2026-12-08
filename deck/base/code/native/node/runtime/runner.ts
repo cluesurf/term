@@ -1,8 +1,8 @@
-// Subprocess runner over node:child_process. Spawns the command, accumulates stdout and stderr as raw buffers before
-// decoding UTF-8 once (so multi-byte characters split across pipe chunks are never corrupted), and resolves with the
-// exit code and captured streams when the process closes. A signal-killed child resolves with 128 plus its signal
-// number (matching Rust runner.rs and process/runtime/runner.ts) instead of 0. A spawn failure resolves with code -1
-// and the error text, so the public run API stays total. Reached only through the public run API.
+// Subprocess runner over node:child_process. Spawns the command, decodes stdout and stderr incrementally via
+// TextDecoder({ stream: true }) (so multi-byte UTF-8 characters split across pipe chunks are never corrupted), and
+// resolves with the exit code and captured streams when the process closes. A signal-killed child resolves with 128
+// plus its signal number (matching Rust runner.rs and process/runtime/runner.ts) instead of 0. A spawn failure
+// resolves with code -1 and the error text, so the public run API stays total. Reached only through the public run API.
 import { spawn as runnerSpawn } from 'node:child_process'
 import { constants as runnerConstants } from 'node:os'
 
@@ -28,8 +28,10 @@ const runner = {
     argumentList: string[],
   ): Promise<{ code: number; output: string; error: string }> =>
     new Promise(resolve => {
-      const outputChunks: Buffer[] = []
-      const errorChunks: Buffer[] = []
+      const outputDecoder = new TextDecoder('utf-8')
+      const errorDecoder = new TextDecoder('utf-8')
+      let output = ''
+      let error = ''
       let done = false
       const finish = (result: { code: number; output: string; error: string }) => {
         if (done) return
@@ -39,23 +41,23 @@ const runner = {
       try {
         const child = runnerSpawn(command, argumentList)
         child.stdout.on('data', (chunk: Buffer) => {
-          outputChunks.push(chunk)
+          output += outputDecoder.decode(chunk, { stream: true })
         })
         child.stderr.on('data', (chunk: Buffer) => {
-          errorChunks.push(chunk)
+          error += errorDecoder.decode(chunk, { stream: true })
         })
         child.on('error', (cause: Error) => {
           finish({
             code: -1,
-            output: Buffer.concat(outputChunks).toString('utf8'),
-            error: Buffer.concat(errorChunks).toString('utf8') + String(cause),
+            output: output + outputDecoder.decode(),
+            error: error + errorDecoder.decode() + String(cause),
           })
         })
         child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
           finish({
             code: runnerCloseCode(code, signal),
-            output: Buffer.concat(outputChunks).toString('utf8'),
-            error: Buffer.concat(errorChunks).toString('utf8'),
+            output: output + outputDecoder.decode(),
+            error: error + errorDecoder.decode(),
           })
         })
       } catch (cause) {
@@ -93,8 +95,10 @@ const runner = {
     input: string,
   ): Promise<{ code: number; output: string; error: string }> =>
     new Promise(resolve => {
-      const outputChunks: Buffer[] = []
-      const errorChunks: Buffer[] = []
+      const outputDecoder = new TextDecoder('utf-8')
+      const errorDecoder = new TextDecoder('utf-8')
+      let output = ''
+      let error = ''
       let done = false
       const finish = (result: { code: number; output: string; error: string }) => {
         if (done) return
@@ -104,23 +108,23 @@ const runner = {
       try {
         const child = runnerSpawn(command, argumentList)
         child.stdout.on('data', (chunk: Buffer) => {
-          outputChunks.push(chunk)
+          output += outputDecoder.decode(chunk, { stream: true })
         })
         child.stderr.on('data', (chunk: Buffer) => {
-          errorChunks.push(chunk)
+          error += errorDecoder.decode(chunk, { stream: true })
         })
         child.on('error', (cause: Error) => {
           finish({
             code: -1,
-            output: Buffer.concat(outputChunks).toString('utf8'),
-            error: Buffer.concat(errorChunks).toString('utf8') + String(cause),
+            output: output + outputDecoder.decode(),
+            error: error + errorDecoder.decode() + String(cause),
           })
         })
         child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
           finish({
             code: runnerCloseCode(code, signal),
-            output: Buffer.concat(outputChunks).toString('utf8'),
-            error: Buffer.concat(errorChunks).toString('utf8'),
+            output: output + outputDecoder.decode(),
+            error: error + errorDecoder.decode(),
           })
         })
         child.stdin.on('error', () => {})

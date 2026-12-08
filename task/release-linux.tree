@@ -4,13 +4,16 @@
 # the environment it was given, which holds the EC2 key. This:
 #
 #   1  rents a Debian 13 machine (the library TERM_MACHINE_MODULE names, linux-x64 or linux-arm64, use release) with
-#      build-essential and Rust (`needs: ["build"]`, zero Node, zero Go, zero Docker), ending itself after --hours
-#   2  ships the emitted Rust crate (`--crate <dir>`) to the machine and checks `rustc --version` & `cargo --version`
-#   3  BUILDS THE NATIVE BINARY THERE: `cargo build --release --locked --quiet`, and brings `target/release/term` back
-#      into `<stage>/term/bin/term` (mode 0755)
+#      build-essential, Rust and Docker (`needs: ["build", "docker"]`, zero Node, zero Go), ending itself after --hours
+#   2  ships the emitted Rust crate (`--crate <dir>`) to the machine and checks `rust:1-bookworm` (Debian 12, glibc
+#      2.36) via Docker, with a clean fallback to host `rustc`/`cargo` if Docker is absent
+#   3  BUILDS THE NATIVE BINARY THERE inside `rust:1-bookworm` (or host fallback): `cargo build --release --locked
+#      --quiet`, verifies the resulting binary requires `GLIBC <= 2.36` (Debian 12 Bookworm compatible as well as
+#      Ubuntu 24.04+), and brings `target/release/term` back into `<stage>/term/bin/term` (mode 0755)
 #   4  packs the stage here (task/release-pack.tree, as every platform is packed), and ships the tarball back
 #   5  SMOKE-RUNS THE TARBALL THERE WITH ZERO NODE ON PATH: its sha256 read on the machine, unpacked into a fresh
-#      folder under a fresh HOME, run under `env -i HOME=... PATH=/usr/bin:/bin TERM_NEED=local`:
+#      folder under a fresh HOME, run under `env -i HOME=... PATH=/usr/bin:/bin TERM_NEED=local` on the host AND
+#      inside `debian:12-slim` when Docker is available:
 #      `term/bin/term --version` and `term/bin/term build --plain --color never` on a one-file project
 #   6  destroys the machine, in a `finally`, after a failure or a signal too
 #
@@ -242,7 +245,8 @@ bind machine-instance
   case node
     text <$machine.instance>
 
-# the session the library rents: build-essential and Rust only (`needs: ["build"]`) via ec2-linux.ts
+# the session the library rents: build-essential, Rust and Docker (`needs: ["build", "docker"]`) via ec2-linux.ts so
+# Linux release binaries compile inside `rust:1-bookworm` (Debian 12, glibc <= 2.36) with host fallback if Docker is off
 bind open-session
   take machines, like dynamic
   take platform, like text
@@ -251,7 +255,7 @@ bind open-session
   take context, like dynamic
   like dynamic
   case node
-    text <<$machines.session({ platform: $platform, use: "release", needs: ["build"], hours: $hours, work: (machine_, stopped_) => $work(machine_, stopped_, $context) })>>
+    text <<$machines.session({ platform: $platform, use: "release", needs: ["build", "docker"], hours: $hours, work: (machine_, stopped_) => $work(machine_, stopped_, $context) })>>
 
 bind is-stopped
   take stopped, like dynamic
@@ -400,7 +404,54 @@ task wait-staged
         read context/stage
         read context/out
 
-# the smoke run's script: runs `term` under `env -i HOME=... PATH=/usr/bin:/bin TERM_NEED=local` (zero Node)
+# check the toolchain on the builder: prefer `rust:1-bookworm` via Docker so shipped binaries target Debian 12
+# (glibc 2.36), falling back cleanly to host `rustc`/`cargo` when Docker is absent
+task tools-script
+  like text
+  save lines
+    make list
+  call lines/push, text <set -e>
+  call lines/push, text <if command -v docker \>/dev/null 2\>&1 && docker info \>/dev/null 2\>&1; then>
+  call lines/push, text <  docker pull --quiet rust:1-bookworm \>/dev/null>
+  call lines/push, text <  echo "mode bookworm-docker">
+  call lines/push, text <  docker --version>
+  call lines/push, text <  docker run --rm rust:1-bookworm sh -c 'rustc --version && cargo --version && ldd --version | head -n 1'>
+  call lines/push, text <else>
+  call lines/push, text <  echo "mode host-fallback">
+  call lines/push, text <  rustc --version && cargo --version>
+  call lines/push, text <fi>
+  send back
+    call lines/join, text <\n>
+
+# compile the emitted Rust crate in release mode inside `rust:1-bookworm` (Debian 12, glibc <= 2.36) when Docker is
+# available, failing closed if any linked GLIBC symbol exceeds 2.36; falls back cleanly to host cargo if Docker is off
+task build-script
+  take bin-name, like text
+  like text
+  save remote
+    call remote-folder
+  save lines
+    make list
+  call lines/push, text <set -eu>
+  call lines/push, text <root="$HOME/{remote}">
+  call lines/push, text <if command -v docker \>/dev/null 2\>&1 && docker info \>/dev/null 2\>&1; then>
+  call lines/push, text <  mkdir -p "$root/cargo">
+  call lines/push, text <  docker run --rm -u "$(id -u):$(id -g)" -v "$root/crate:/term-build/crate" -v "$root/cargo:/term-build/cargo" -w /term-build/crate -e HOME=/term-build -e CARGO_HOME=/term-build/cargo -e RUSTFLAGS="-Awarnings --remap-path-prefix=/term-build=/term-build" -e CARGO_BUILD_JOBS=2 -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 rust:1-bookworm cargo build --release --locked --quiet>
+  call lines/push, text <  bin_path="$root/crate/target/release/{bin-name}">
+  call lines/push, text <  if [ ! -f "$bin_path" ] && [ -f "$root/crate/target/release/term" ]; then bin_path="$root/crate/target/release/term"; fi>
+  call lines/push, text <  max_glibc=$(readelf -sW "$bin_path" 2\>/dev/null | grep -oE 'GLIBC_[0-9]+\\.[0-9]+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)>
+  call lines/push, text <  if [ -n "$max_glibc" ] && ! dpkg --compare-versions "$max_glibc" le 2.36; then>
+  call lines/push, text <    echo "glibc compatibility gate failed: binary requires GLIBC_$max_glibc (limit 2.36 for Debian 12)" \>&2>
+  call lines/push, text <    exit 1>
+  call lines/push, text <  fi>
+  call lines/push, text <else>
+  call lines/push, text <  cd "$root/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 cargo build --release --locked --quiet>
+  call lines/push, text <fi>
+  send back
+    call lines/join, text <\n>
+
+# the smoke run's script: runs `term` under `env -i HOME=... PATH=/usr/bin:/bin TERM_NEED=local` (zero Node) on the host
+# and, when Docker is available, also verifies execution inside `debian:12-slim` (real Debian 12 Bookworm, glibc 2.36)
 task smoke-script
   take platform, like text
   like text
@@ -412,7 +463,7 @@ task smoke-script
   call lines/push, text <root="$HOME/{remote}">
   call lines/push, text <hash=$(sha256sum "$root/smoke/term-{platform}.tar.gz" | awk '\{print $1\}')>
   call lines/push, text <echo "digest sha256:$hash">
-  call lines/push, text <rm -rf "$root/run" "$root/home">
+  call lines/push, text <rm -rf "$root/run" "$root/home" "$root/run12" "$root/home12">
   call lines/push, text <mkdir -p "$root/run" "$root/home">
   call lines/push, text <tar -xzf "$root/smoke/term-{platform}.tar.gz" -C "$root/run" || \{ echo "unpack failed $?"; exit 1; \}>
   call lines/push, text <ver_out=$(env -i HOME="$root/home" PATH=/usr/bin:/bin TERM_NEED=local "$root/run/term/bin/term" --version 2\>&1)>
@@ -421,10 +472,21 @@ task smoke-script
   call lines/push, text <make_out=$(env -i HOME="$root/home" PATH=/usr/bin:/bin TERM_NEED=local "$root/run/term/bin/term" build --plain --color never 2\>&1)>
   call lines/push, text <make_code=$?>
   call lines/push, text <hosted=$(find host -type f 2\>/dev/null | tr '\\n' ' ')>
+  call lines/push, text <b12_code=0>
+  call lines/push, text <b12_out="">
+  call lines/push, text <if command -v docker \>/dev/null 2\>&1 && docker info \>/dev/null 2\>&1; then>
+  call lines/push, text <  docker pull --quiet debian:12-slim \>/dev/null 2\>&1 || true>
+  call lines/push, text <  mkdir -p "$root/run12" "$root/home12">
+  call lines/push, text <  cp -R "$root/smoke/sample" "$root/run12/sample">
+  call lines/push, text <  rm -rf "$root/run12/sample/host">
+  call lines/push, text <  b12_out=$(docker run --rm -u "$(id -u):$(id -g)" -v "$root/run:/opt/run:ro" -v "$root/run12:/work" -v "$root/home12:/tmp/home" debian:12-slim sh -c 'env -i HOME=/tmp/home PATH=/usr/bin:/bin TERM_NEED=local /opt/run/term/bin/term --version && cd /work/sample && env -i HOME=/tmp/home PATH=/usr/bin:/bin TERM_NEED=local /opt/run/term/bin/term build --plain --color never' 2\>&1)>
+  call lines/push, text <  b12_code=$?>
+  call lines/push, text <fi>
   call lines/push, text <printf 'bin %s %s\\n' "$ver_code" "$ver_out">
   call lines/push, text <printf 'make %s %s\\n' "$make_code" "$make_out">
   call lines/push, text <printf 'host %s\\n' "$hosted">
-  call lines/push, text <if [ "$ver_code" -ne 0 ] || [ "$make_code" -ne 0 ]; then exit 1; fi>
+  call lines/push, text <if [ -n "$b12_out" ] || [ "$b12_code" -ne 0 ]; then printf 'bookworm %s %s\\n' "$b12_code" "$b12_out"; fi>
+  call lines/push, text <if [ "$ver_code" -ne 0 ] || [ "$make_code" -ne 0 ] || [ "$b12_code" -ne 0 ]; then exit 1; fi>
   call lines/push, text <exit 0>
   send back
     call lines/join, text <\n>
@@ -449,8 +511,8 @@ task work-on-linux
     call machine-run
       read machines
       read machine
-      text <rustc --version && cargo --version>
-      code 120000
+      call tools-script
+      code 300000
   fork test
     hook test
       call or
@@ -482,12 +544,13 @@ task work-on-linux
   call halt-when-stopped
     read stopped
 
-  # 3  build the native binary with cargo in release mode
+  # 3  build the native binary with cargo in release mode inside Debian 12 Bookworm (glibc <= 2.36), or host fallback
   save built
     call machine-run
       read machines
       read machine
-      text <cd "$HOME/{remote}/crate" && RUSTFLAGS="-Awarnings --remap-path-prefix=$HOME=/term-build" CARGO_BUILD_JOBS=2 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4 cargo build --release --locked --quiet>
+      call build-script
+        read context/bin-name
       code 2400000
   fork test
     hook test

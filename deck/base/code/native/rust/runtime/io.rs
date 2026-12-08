@@ -52,20 +52,50 @@ mod io {
             Err(_) => Vec::new(),
         }
     }
+    #[cfg(unix)]
+    type DirId = (u64, u64);
+
+    #[cfg(not(unix))]
+    type DirId = std::path::PathBuf;
+
+    #[cfg(unix)]
+    fn dir_id(path: &std::path::Path) -> Option<DirId> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(unix))]
+    fn dir_id(path: &std::path::Path) -> Option<DirId> {
+        std::fs::canonicalize(path).ok()
+    }
+
     pub fn dir_walk(path: String) -> Vec<String> {
-        fn collect(dir: &std::path::Path, out: &mut Vec<String>) {
+        fn collect(
+            dir: &std::path::Path,
+            visited: &mut std::collections::HashSet<DirId>,
+            out: &mut Vec<String>,
+        ) {
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     let child = entry.path();
                     out.push(child.to_string_lossy().to_string());
                     if child.is_dir() {
-                        collect(&child, out);
+                        if let Some(id) = dir_id(&child) {
+                            if visited.insert(id) {
+                                collect(&child, visited, out);
+                            }
+                        }
                     }
                 }
             }
         }
         let mut out = Vec::new();
-        collect(std::path::Path::new(&path), &mut out);
+        let mut visited = std::collections::HashSet::new();
+        let root = std::path::Path::new(&path);
+        if let Some(id) = dir_id(root) {
+            visited.insert(id);
+        }
+        collect(root, &mut visited, &mut out);
         out
     }
 }

@@ -20,9 +20,10 @@ A fast, read-only recursive file and text search CLI written in pure Term, model
 
 ## Sample commands
 
-Inspect all available CLI flags:
+Install dependencies and inspect all available CLI flags:
 
 ```sh
+term install
 term run -- seek --help
 ```
 
@@ -43,10 +44,11 @@ term run -- seek -C 2 "search-file" code/matcher.tree
 term run -- seek --invert --max 5 "load " code/boot.tree
 ```
 
-Check types, formatting, tests, proofs, and compile a native Rust binary:
+Check types, sandbox purity, formatting, linting, tests, proofs, and compile a native Rust binary:
 
 ```sh
 term check code/matcher.tree
+term check --sandbox pure code/matcher.tree
 term format --check
 term lint
 term test

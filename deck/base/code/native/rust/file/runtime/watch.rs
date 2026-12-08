@@ -6,9 +6,10 @@
 // Swift's DispatchSource, the JVM's WatchService), so the Term API above it is the same everywhere. A callback
 // shape is not: it would need a `task` value crossing into a platform thread on three of the four.
 //
-// `watch_next` polls the channel non-blockingly (`try_recv`) on Term's own loop with exponential backoff up to 8 ms
-// via `crate::__TERM_WAKE` (matching network/runtime/server.rs `Dispatch`), rather than pinning a blocking `recv()`
-// onto the 4-thread `__term_pool` (which deadlocked all async I/O when 4+ watchers were open concurrently).
+// `watch_next` polls the channel non-blockingly (`try_recv`) on Term's own loop rather than pinning a blocking
+// `recv()` onto the 4-thread `__term_pool` (which deadlocked all async I/O when 4+ watchers were open concurrently).
+// On unix, the notify callback rings `crate::__term_ring()` and `WatchNext` waits via `crate::__term_wait_ring()`,
+// waking immediately with zero idle wakeups; off unix it uses exponential backoff up to 8 ms via `crate::__TERM_WAKE`.
 //
 // Reached only through the public file/watch API.
 mod watch_file {
@@ -17,8 +18,17 @@ mod watch_file {
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
 
-    // the longest the loop waits between two looks for a filesystem event, in microseconds
+    // the longest the loop waits between two looks for a filesystem event off unix, in microseconds
+    #[cfg(not(unix))]
     const QUIET_MOST: u64 = 8000;
+
+    #[cfg(unix)]
+    fn ring() {
+        crate::__term_ring();
+    }
+
+    #[cfg(not(unix))]
+    fn ring() {}
 
     // the running watcher: the notify handle is held only to keep it alive (dropping it stops the watch and drops the
     // sender, so a waiting `watch_next` answers), and the receiver is where changes arrive
@@ -82,6 +92,11 @@ mod watch_file {
             });
         }
 
+        #[cfg(unix)]
+        {
+            crate::__term_ring_made();
+        }
+
         let mut refusal = carried();
         let watcher = notify::recommended_watcher(
             move |event: notify::Result<notify::Event>| {
@@ -90,11 +105,20 @@ mod watch_file {
                     Err(_) => return,
                 };
 
+                let mut sent = false;
                 for at in event.paths {
-                    let _ = send.send(WatchEvent {
-                        kind: name(&event.kind).to_string(),
-                        path: at.to_string_lossy().to_string(),
-                    });
+                    if send
+                        .send(WatchEvent {
+                            kind: name(&event.kind).to_string(),
+                            path: at.to_string_lossy().to_string(),
+                        })
+                        .is_ok()
+                    {
+                        sent = true;
+                    }
+                }
+                if sent {
+                    ring();
                 }
             },
         );
@@ -173,17 +197,25 @@ mod watch_file {
                     std::task::Poll::Ready(empty())
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // the first look again on the next round, then 50 us doubling up to QUIET_MOST
-                    let quiet = if this.tries == 0 {
-                        0
-                    } else {
-                        (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
-                    };
-                    this.tries = this.tries.saturating_add(1);
-                    let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
-                    crate::__TERM_WAKE.with(|wake| {
-                        wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
-                    });
+                    #[cfg(unix)]
+                    {
+                        let _ = &mut this.tries;
+                        crate::__term_wait_ring();
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        // the first look again on the next round, then 50 us doubling up to QUIET_MOST
+                        let quiet = if this.tries == 0 {
+                            0
+                        } else {
+                            (50u64 << (this.tries - 1).min(16)).min(QUIET_MOST)
+                        };
+                        this.tries = this.tries.saturating_add(1);
+                        let at = std::time::Instant::now() + std::time::Duration::from_micros(quiet);
+                        crate::__TERM_WAKE.with(|wake| {
+                            wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at))))
+                        });
+                    }
                     cx.waker().wake_by_ref();
                     std::task::Poll::Pending
                 }
@@ -206,5 +238,6 @@ mod watch_file {
         if let Ok(mut keep) = watcher.keep.lock() {
             *keep = None;
         }
+        ring();
     }
 }

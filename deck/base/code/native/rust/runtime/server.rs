@@ -1,33 +1,93 @@
 // HTTP server runtime: a blocking std::net accept loop, no async runtime. Each connection reads one
-// HTTP/1.1 request (request line, bounded headers up to 64 KiB, bounded Content-Length body up to 64 MiB), hands the
+// HTTP/1.1 request (request line, bounded headers up to 64 KiB by default, bounded Content-Length body up to 10 MiB
+// by default, configurable via ServerLimits or TERM_SERVER_* env vars, with read/write/idle timeouts), hands the
 // normalized `Request` record to the seed handler, and writes the handler's `Response` back with Connection: close.
+// Bind/port failures return a typed `TermException` via `serve_checked` instead of panicking.
 // The `Request` and `Response` forms come from the emitted program this shim is prepended to (`use super::*`).
 mod runtime {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::time::Duration;
 
-    const MAX_HEADER_BYTES: usize = 64 * 1024;
-    const MAX_HEADERS: usize = 256;
-    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-    const IO_TIMEOUT: Duration = Duration::from_secs(30);
+    pub const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
+    pub const DEFAULT_MAX_HEADERS: usize = 256;
+    pub const DEFAULT_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+    pub const DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
+    pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+    pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct ServerLimits {
+        pub max_header_bytes: usize,
+        pub max_headers: usize,
+        pub max_body_bytes: usize,
+        pub read_timeout: Duration,
+        pub write_timeout: Duration,
+        pub idle_timeout: Duration,
+    }
+
+    impl Default for ServerLimits {
+        fn default() -> Self {
+            Self {
+                max_header_bytes: DEFAULT_MAX_HEADER_BYTES,
+                max_headers: DEFAULT_MAX_HEADERS,
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                read_timeout: Duration::from_millis(DEFAULT_READ_TIMEOUT_MS),
+                write_timeout: Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS),
+                idle_timeout: Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS),
+            }
+        }
+    }
+
+    impl ServerLimits {
+        pub fn from_env() -> Self {
+            let env_usize = |name: &str, fallback: usize| -> usize {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback)
+            };
+            let env_ms = |name: &str, fallback: u64| -> Duration {
+                let ms = std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback);
+                Duration::from_millis(ms)
+            };
+            Self {
+                max_header_bytes: env_usize("TERM_SERVER_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES),
+                max_headers: env_usize("TERM_SERVER_MAX_HEADERS", DEFAULT_MAX_HEADERS),
+                max_body_bytes: env_usize("TERM_SERVER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES),
+                read_timeout: env_ms("TERM_SERVER_READ_TIMEOUT_MS", DEFAULT_READ_TIMEOUT_MS),
+                write_timeout: env_ms("TERM_SERVER_WRITE_TIMEOUT_MS", DEFAULT_WRITE_TIMEOUT_MS),
+                idle_timeout: env_ms("TERM_SERVER_IDLE_TIMEOUT_MS", DEFAULT_IDLE_TIMEOUT_MS),
+            }
+        }
+    }
 
     pub fn serve(
         port: i64,
         host: String,
         handler: std::rc::Rc<dyn Fn(Request) -> Response>,
     ) {
-        if port < 0 || port > 65535 {
-            eprintln!("server: invalid port {}", port);
-            return;
+        if let Err(error) = serve_checked(port, host, handler, ServerLimits::from_env()) {
+            eprintln!("server: {}", error);
         }
-        let listener = match std::net::TcpListener::bind((host.as_str(), port as u16)) {
-            Ok(listener) => listener,
-            Err(error) => {
-                eprintln!("server: bind {}:{} failed: {}", host, port, error);
-                return;
-            }
-        };
+    }
+
+    pub fn serve_checked(
+        port: i64,
+        host: String,
+        handler: std::rc::Rc<dyn Fn(Request) -> Response>,
+        limits: ServerLimits,
+    ) -> Result<(), super::TermException> {
+        if port < 0 || port > 65535 {
+            return Err(super::term_fail(format!("server: invalid port {}", port)));
+        }
+        let listener = std::net::TcpListener::bind((host.as_str(), port as u16))
+            .map_err(|error| super::term_fail(format!("server: bind {}:{} failed: {}", host, port, error)))?;
 
         for stream in listener.incoming() {
             let stream = match stream {
@@ -35,8 +95,9 @@ mod runtime {
                 Err(_) => continue,
             };
 
-            handle(stream, handler.clone());
+            handle(stream, handler.clone(), limits);
         }
+        Ok(())
     }
 
     fn write_error(out: &mut std::net::TcpStream, status: u16, reason: &str) {
@@ -66,9 +127,11 @@ mod runtime {
     fn handle(
         mut stream: std::net::TcpStream,
         handler: std::rc::Rc<dyn Fn(Request) -> Response>,
+        limits: ServerLimits,
     ) {
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let initial_read = limits.read_timeout.min(limits.idle_timeout);
+        let _ = stream.set_read_timeout(Some(initial_read));
+        let _ = stream.set_write_timeout(Some(limits.write_timeout));
 
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
@@ -76,7 +139,7 @@ mod runtime {
         });
 
         let mut header_bytes: usize = 0;
-        let line = match read_line_bounded(&mut reader, MAX_HEADER_BYTES) {
+        let line = match read_line_bounded(&mut reader, limits.max_header_bytes) {
             Ok(Some(line)) => {
                 header_bytes += line.len();
                 line
@@ -86,8 +149,13 @@ mod runtime {
                 write_error(&mut stream, 431, "Request Header Fields Too Large");
                 return;
             }
-            Err(false) => return,
+            Err(false) => {
+                write_error(&mut stream, 408, "Request Timeout");
+                return;
+            }
         };
+
+        let _ = stream.set_read_timeout(Some(limits.read_timeout));
 
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or("GET").to_string();
@@ -106,8 +174,8 @@ mod runtime {
         let mut header_count: usize = 0;
 
         loop {
-            let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
-            if remaining == 0 || header_count >= MAX_HEADERS {
+            let remaining = limits.max_header_bytes.saturating_sub(header_bytes);
+            if remaining == 0 || header_count >= limits.max_headers {
                 write_error(&mut stream, 431, "Request Header Fields Too Large");
                 return;
             }
@@ -121,7 +189,10 @@ mod runtime {
                     write_error(&mut stream, 431, "Request Header Fields Too Large");
                     return;
                 }
-                Err(false) => return,
+                Err(false) => {
+                    write_error(&mut stream, 408, "Request Timeout");
+                    return;
+                }
             };
 
             let trimmed = header.trim_end();
@@ -144,7 +215,7 @@ mod runtime {
                             return;
                         }
                     };
-                    if parsed > MAX_BODY_BYTES {
+                    if parsed > limits.max_body_bytes {
                         write_error(&mut stream, 413, "Payload Too Large");
                         return;
                     }

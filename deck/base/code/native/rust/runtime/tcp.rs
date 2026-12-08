@@ -1,24 +1,182 @@
-// TCP runtime over std::net. The opaque handle a seed connection / listener holds is an Arc-wrapped TcpStream /
-// TcpListener (Arc so the handle is Clone, which every emitted struct derives; std's Read and Write are implemented
-// for &TcpStream and accept takes &self, so a shared reference is enough). Reached only through the public TCP API.
+// TCP runtime over std::net with real TLS via rustls (`tokio_rustls::rustls` + `rustls_pemfile`). The opaque handle
+// a seed connection / listener holds is `tcp::Connection` / `tcp::Listener` (Clone via internal Arc). Reached only
+// through the public TCP API.
 //
 // A socket wait holds no pool worker (item 1156, ruled 2026-11-10: Term is identical on every backend). Every socket is
 // non-blocking, and each accept, read and write is a future the program's loop re-polls: an attempt that would block
 // answers pending, so any number of sockets wait at once, as on node, whose sockets are not on libuv's pool either.
 // While it waits it notes its descriptor with the loop (`crate::__term_wait_ready`, item 2140), and `__term_block_on`
-// waits in poll(2) until it is ready rather than stopping with the defect or spinning. Off unix it notes a wake time in
-// the loop's `__TERM_WAKE`, as a timer does: soon at first, backing off to 8 ms while the socket stays quiet. Resolving
-// and binding a listener and connecting, which end on their own, are HANDED BACK
-// (note/project/term/decision/001-native-work-hands-back-to-the-loop.md) through `crate::__term_hand_back`, as aio.rs
-// does for a read. tokio::net sockets needed a tokio reactor, which Term's own loop does not have (item 1151).
+// waits in kqueue/epoll/poll until it is ready rather than spinning. Off unix it notes a wake time in `__TERM_WAKE`,
+// backing off up to 8 ms while quiet. Resolving, binding, connecting and TLS handshakes are HANDED BACK through
+// `crate::__term_hand_back`. `secure: true` always performs real TLS and refuses plaintext fallback. `close` and
+// `close_server` immediately shut down sockets / drop listeners, and transient `accept` errors retry cleanly without
+// panicking.
 mod tcp {
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-    use std::sync::Arc;
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
-    // the longest a quiet socket waits between two attempts, in microseconds
+    // the longest a quiet socket waits between two attempts off unix, in microseconds
     #[cfg(not(unix))]
     const QUIET_MOST: u64 = 8000;
+
+    enum TlsState {
+        Client(tokio_rustls::rustls::ClientConnection),
+        Server(tokio_rustls::rustls::ServerConnection),
+    }
+
+    impl TlsState {
+        fn read_from(&mut self, stream: &TcpStream, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut s = stream;
+            match self {
+                TlsState::Client(conn) => tokio_rustls::rustls::Stream::new(conn, &mut s).read(buf),
+                TlsState::Server(conn) => tokio_rustls::rustls::Stream::new(conn, &mut s).read(buf),
+            }
+        }
+
+        fn write_to(&mut self, stream: &TcpStream, data: &[u8]) -> std::io::Result<usize> {
+            let mut s = stream;
+            match self {
+                TlsState::Client(conn) => {
+                    let mut tls = tokio_rustls::rustls::Stream::new(conn, &mut s);
+                    let written = tls.write(data)?;
+                    let _ = tls.flush();
+                    Ok(written)
+                }
+                TlsState::Server(conn) => {
+                    let mut tls = tokio_rustls::rustls::Stream::new(conn, &mut s);
+                    let written = tls.write(data)?;
+                    let _ = tls.flush();
+                    Ok(written)
+                }
+            }
+        }
+
+        fn close_notify(&mut self, stream: &TcpStream) {
+            let mut s = stream;
+            match self {
+                TlsState::Client(conn) => {
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut s);
+                }
+                TlsState::Server(conn) => {
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut s);
+                }
+            }
+        }
+    }
+
+    struct ConnectionInner {
+        stream: Option<TcpStream>,
+        tls: Option<Mutex<TlsState>>,
+        closed: AtomicBool,
+    }
+
+    #[derive(Clone)]
+    pub struct Connection(Arc<ConnectionInner>);
+
+    impl Connection {
+        fn open(stream: TcpStream, tls: Option<TlsState>) -> Self {
+            Self(Arc::new(ConnectionInner {
+                stream: Some(stream),
+                tls: tls.map(Mutex::new),
+                closed: AtomicBool::new(false),
+            }))
+        }
+
+        fn closed_placeholder() -> Self {
+            Self(Arc::new(ConnectionInner {
+                stream: None,
+                tls: None,
+                closed: AtomicBool::new(true),
+            }))
+        }
+    }
+
+    struct ListenerInner {
+        listener: Mutex<Option<TcpListener>>,
+        address: Option<SocketAddr>,
+        tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+        closed: AtomicBool,
+    }
+
+    #[derive(Clone)]
+    pub struct Listener(Arc<ListenerInner>);
+
+    impl Listener {
+        pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+            if let Ok(guard) = self.0.listener.lock() {
+                if let Some(ref listener) = *guard {
+                    return listener.local_addr();
+                }
+            }
+            self.0
+                .address
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotConnected, "listener closed"))
+        }
+
+        pub fn is_secure(&self) -> bool {
+            self.0.tls.is_some()
+        }
+    }
+
+    // load PEM CA certificates from environment override or standard system trust bundles
+    fn load_root_certs() -> Result<tokio_rustls::rustls::RootCertStore, String> {
+        let mut store = tokio_rustls::rustls::RootCertStore::empty();
+        let mut candidates: Vec<String> = Vec::new();
+        for env_name in ["TERM_TLS_CA_CERT", "SSL_CERT_FILE"] {
+            if let Ok(path) = std::env::var(env_name) {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    candidates.push(trimmed.to_string());
+                }
+            }
+        }
+        for default_path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/ca-bundle.pem",
+        ] {
+            candidates.push(default_path.to_string());
+        }
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                let certs: Vec<_> = rustls_pemfile::certs(&mut bytes.as_slice())
+                    .filter_map(|res| res.ok())
+                    .collect();
+                if !certs.is_empty() {
+                    let (added, _) = store.add_parsable_certificates(certs);
+                    if added > 0 {
+                        return Ok(store);
+                    }
+                }
+            }
+        }
+        Err("connect tls: no trusted root certificates found (set SSL_CERT_FILE or TERM_TLS_CA_CERT)".to_string())
+    }
+
+    fn build_server_tls(certificate: &str, key: &str) -> Result<Arc<tokio_rustls::rustls::ServerConfig>, String> {
+        if certificate.trim().is_empty() || key.trim().is_empty() {
+            return Err("listen tls: certificate and key are required when secure is true".to_string());
+        }
+        let chain = rustls_pemfile::certs(&mut certificate.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("listen tls: invalid certificate: {}", error))?;
+        if chain.is_empty() {
+            return Err("listen tls: certificate chain is empty".to_string());
+        }
+        let private = rustls_pemfile::private_key(&mut key.as_bytes())
+            .map_err(|error| format!("listen tls: invalid private key: {}", error))?
+            .ok_or_else(|| "listen tls: private key not found".to_string())?;
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, private)
+            .map_err(|error| format!("listen tls: server config: {}", error))?;
+        Ok(Arc::new(config))
+    }
 
     // one socket call retried each time the loop polls it, until it no longer would block. `fd` is the socket it waits
     // on, to read or, when `write`, to write. `tries` paces the wait off unix
@@ -54,10 +212,14 @@ mod tcp {
         }
     }
 
-    // a socket that would block waits until the loop's poll(2) says it is ready
+    // a socket that would block waits until the loop's kqueue/epoll/poll says it is ready
     #[cfg(unix)]
     fn wait(fd: i32, write: bool, _tries: &mut u32) {
-        crate::__term_wait_ready(fd, write);
+        if fd >= 0 {
+            crate::__term_wait_ready(fd, write);
+        } else {
+            crate::__term_wait_ring();
+        }
     }
 
     // off unix: the first retry on the next round, then 50 us doubling up to QUIET_MOST
@@ -138,17 +300,35 @@ mod tcp {
     }
 
     // A connect or a listen the system refuses answers Err with the host's words, and network/tcp.tree raises it as
-    // `failure`, as node's and kotlin's raise their host error (item 1808). It was an expect, a panic no catch takes,
-    // which ended the program
-    pub async fn connect(host: String, port: i64, _secure: bool) -> Result<Arc<TcpStream>, String> {
+    // `failure`, as node's and kotlin's raise their host error (item 1808). When `secure` is true, real TLS is always
+    // required and plaintext fallback is refused.
+    pub async fn connect(host: String, port: i64, secure: bool) -> Result<Connection, String> {
         let at = format!("{}:{}", host, port);
         crate::__term_hand_back(move || {
-            let open = || -> std::io::Result<TcpStream> {
-                let stream = TcpStream::connect(&at)?;
-                stream.set_nonblocking(true)?;
-                Ok(stream)
-            };
-            open().map(Arc::new).map_err(|error| format!("connect {}: {}", at, error))
+            let mut stream = TcpStream::connect(&at).map_err(|error| format!("connect {}: {}", at, error))?;
+            if secure {
+                let roots = load_root_certs()?;
+                let config = tokio_rustls::rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
+                    .map_err(|error| format!("connect tls {}: invalid server name: {}", at, error))?;
+                let mut tls = tokio_rustls::rustls::ClientConnection::new(Arc::new(config), server_name)
+                    .map_err(|error| format!("connect tls {}: {}", at, error))?;
+                while tls.is_handshaking() {
+                    tls.complete_io(&mut stream)
+                        .map_err(|error| format!("connect tls {}: {}", at, error))?;
+                }
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| format!("connect tls {}: {}", at, error))?;
+                Ok(Connection::open(stream, Some(TlsState::Client(tls))))
+            } else {
+                stream
+                    .set_nonblocking(true)
+                    .map_err(|error| format!("connect {}: {}", at, error))?;
+                Ok(Connection::open(stream, None))
+            }
         })
         .await
     }
@@ -156,13 +336,25 @@ mod tcp {
     pub async fn listen(
         port: i64,
         host: String,
-        _secure: bool,
-        _certificate: String,
-        _key: String,
-    ) -> Result<Arc<TcpListener>, String> {
+        secure: bool,
+        certificate: String,
+        key: String,
+    ) -> Result<Listener, String> {
         let at = format!("{}:{}", host, port);
         crate::__term_hand_back(move || {
-            listen_at(at.clone()).map(Arc::new).map_err(|error| format!("listen {}: {}", at, error))
+            let tls = if secure {
+                Some(build_server_tls(&certificate, &key)?)
+            } else {
+                None
+            };
+            let listener = listen_at(at.clone()).map_err(|error| format!("listen {}: {}", at, error))?;
+            let address = listener.local_addr().ok();
+            Ok(Listener(Arc::new(ListenerInner {
+                listener: Mutex::new(Some(listener)),
+                address,
+                tls,
+                closed: AtomicBool::new(false),
+            })))
         })
         .await
     }
@@ -185,18 +377,125 @@ mod tcp {
         }
     }
 
-    pub async fn accept(listener: Arc<TcpListener>) -> Arc<TcpStream> {
-        let fd = descriptor(&*listener);
-        let (stream, _) = attempt(fd, false, move || listener.accept()).await.expect("tcp accept");
-        // linux gives an accepted socket blocking mode whatever its listener's, and the BSDs pass the listener's on
-        stream.set_nonblocking(true).expect("tcp accept");
-        Arc::new(stream)
+    pub fn is_secure(listener: Listener) -> bool {
+        listener.is_secure()
+    }
+
+    // accept the next incoming connection, retrying transient accept or TLS-handshake errors instead of panicking
+    pub async fn accept(listener: Listener) -> Connection {
+        loop {
+            if listener.0.closed.load(Ordering::SeqCst) {
+                return Connection::closed_placeholder();
+            }
+            let fd = match listener.0.listener.lock() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(sock) => descriptor(sock),
+                    None => return Connection::closed_placeholder(),
+                },
+                Err(_) => return Connection::closed_placeholder(),
+            };
+            let accepted = attempt(fd, false, || {
+                if listener.0.closed.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "listener closed",
+                    ));
+                }
+                let guard = listener
+                    .0
+                    .listener
+                    .lock()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "listener lock poisoned"))?;
+                match guard.as_ref() {
+                    Some(sock) => sock.accept(),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "listener closed",
+                    )),
+                }
+            })
+            .await;
+
+            let mut stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) if listener.0.closed.load(Ordering::SeqCst) => {
+                    return Connection::closed_placeholder();
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    // transient fd/resource exhaustion (EMFILE/ENFILE/ENOBUFS): back off briefly and retry
+                    crate::__term_sleep(10).await;
+                    continue;
+                }
+            };
+
+            if let Some(server_config) = listener.0.tls.clone() {
+                let handshaken = crate::__term_hand_back(move || -> Result<Connection, String> {
+                    // ensure blocking mode during TLS handshake so complete_io finishes cleanly
+                    stream
+                        .set_nonblocking(false)
+                        .map_err(|error| error.to_string())?;
+                    let mut tls = tokio_rustls::rustls::ServerConnection::new(server_config)
+                        .map_err(|error| error.to_string())?;
+                    while tls.is_handshaking() {
+                        tls.complete_io(&mut stream).map_err(|error| error.to_string())?;
+                    }
+                    stream
+                        .set_nonblocking(true)
+                        .map_err(|error| error.to_string())?;
+                    Ok(Connection::open(stream, Some(TlsState::Server(tls))))
+                })
+                .await;
+                match handshaken {
+                    Ok(conn) => return conn,
+                    Err(_) => continue,
+                }
+            }
+
+            // linux gives an accepted socket blocking mode whatever its listener's, and the BSDs pass the listener's on
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            return Connection::open(stream, None);
+        }
     }
 
     // what one read gives, up to 64 KiB, or the empty text at the end of the stream or on an error
-    pub async fn read(stream: Arc<TcpStream>) -> String {
+    pub async fn read(connection: Connection) -> String {
+        if connection.0.closed.load(Ordering::SeqCst) {
+            return String::new();
+        }
+        let stream = match connection.0.stream.as_ref() {
+            Some(stream) => stream,
+            None => return String::new(),
+        };
+        let fd = descriptor(stream);
         let mut buffer = vec![0u8; 65536];
-        let count = attempt(descriptor(&*stream), false, || (&*stream).read(&mut buffer)).await;
+        let count = attempt(fd, false, || {
+            if connection.0.closed.load(Ordering::SeqCst) {
+                return Ok(0);
+            }
+            if let Some(ref tls) = connection.0.tls {
+                let mut guard = tls
+                    .lock()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "tls lock poisoned"))?;
+                guard.read_from(stream, &mut buffer)
+            } else {
+                (&*stream).read(&mut buffer)
+            }
+        })
+        .await;
         match count {
             Ok(count) => String::from_utf8_lossy(&buffer[..count]).to_string(),
             Err(_) => String::new(),
@@ -204,15 +503,58 @@ mod tcp {
     }
 
     // how many bytes one write took, 0 on an error
-    pub async fn write(stream: Arc<TcpStream>, data: String) -> i64 {
-        attempt(descriptor(&*stream), true, || (&*stream).write(data.as_bytes()))
-            .await
-            .map(|count| count as i64)
-            .unwrap_or(0)
+    pub async fn write(connection: Connection, data: String) -> i64 {
+        if connection.0.closed.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let stream = match connection.0.stream.as_ref() {
+            Some(stream) => stream,
+            None => return 0,
+        };
+        let fd = descriptor(stream);
+        let bytes = data.as_bytes();
+        attempt(fd, true, || {
+            if connection.0.closed.load(Ordering::SeqCst) {
+                return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed"));
+            }
+            if let Some(ref tls) = connection.0.tls {
+                let mut guard = tls
+                    .lock()
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::Other, "tls lock poisoned"))?;
+                guard.write_to(stream, bytes)
+            } else {
+                (&*stream).write(bytes)
+            }
+        })
+        .await
+        .map(|count| count as i64)
+        .unwrap_or(0)
     }
 
-    // the socket closes when the last Arc to it drops; there is no explicit close.
-    pub async fn close(_stream: Arc<TcpStream>) {}
+    // send TLS close_notify if secure and shut down both halves of the TCP socket immediately
+    pub async fn close(connection: Connection) {
+        if connection.0.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(ref stream) = connection.0.stream {
+            if let Some(ref tls) = connection.0.tls {
+                if let Ok(mut guard) = tls.lock() {
+                    guard.close_notify(stream);
+                }
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        #[cfg(unix)]
+        crate::__term_ring();
+    }
 
-    pub async fn close_server(_listener: Arc<TcpListener>) {}
+    // drop the underlying TcpListener immediately so the bound port is released right away
+    pub async fn close_server(listener: Listener) {
+        listener.0.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = listener.0.listener.lock() {
+            *guard = None;
+        }
+        #[cfg(unix)]
+        crate::__term_ring();
+    }
 }

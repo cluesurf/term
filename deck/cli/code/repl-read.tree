@@ -1,6 +1,6 @@
-# `term walk`, the REPL: how a block a person typed is read. A definition (a block opening with `task`, `form`, `load`
-# and the other heads that begin one) is added to the session, anything else is an expression, wrapped in a task so the
-# compiler can run it, and a blank block is nothing.
+# `term interact`, the REPL: how a block a person typed is read. A definition (a block opening with `task`, `form`,
+# `host`, `save`, `load` and the other heads that begin one) is added to the session, anything else is an expression,
+# wrapped in a task so the compiler can run it, and a blank block is nothing.
 #
 # Ported from deck/cli/code/walk.ts (self-hosting, 2026-10-06), which stays as the face: it compiles, runs the emitted
 # module and prints. White space here is JavaScript's (every code point `\s` matches, which `trim` removes), as the
@@ -15,6 +15,7 @@ load @term/base/list
 load @term/base/text
   find split
   find starts-with
+  find substring
   find char-code-at
 
 load @term/compiler/parser/tree
@@ -46,6 +47,8 @@ task definition-heads
   save out, make list
   push(out, <task>)
   push(out, <form>)
+  push(out, <host>)
+  push(out, <save>)
   push(out, <load>)
   push(out, <mask>)
   push(out, <dock>)
@@ -54,6 +57,21 @@ task definition-heads
   push(out, <deck>)
   push(out, <note>)
   push(out, <hold>)
+  back out
+
+# the heads that declare a single named top-level symbol (so redefining that name replaces the earlier entry)
+task named-definition-heads
+  like list, like text
+  mark private
+
+  save out, make list
+  push(out, <task>)
+  push(out, <form>)
+  push(out, <host>)
+  push(out, <save>)
+  push(out, <mask>)
+  push(out, <dock>)
+  push(out, <suit>)
   back out
 
 task points-of
@@ -122,11 +140,11 @@ task is-blank
         back false
   back true
 
-# Does this line open a definition? Read with the parser, never matched: a line that does not parse is not a
-# definition rather than an error, and a head inside a text literal is not a head
-task is-definition
+# the nodes of the first top-level group parsed from `line`, or an empty list when it does not parse
+task first-group-nodes
   take line, like text
-  like boolean
+  like list, like node
+  mark private
 
   save source
     make token-source
@@ -135,32 +153,102 @@ task is-definition
   save parsed, parse(source)
   fork test, not(parsed/ok)
     hold
-      back false
+      back make list
   sift parsed/tree
     case root
-      walk nodes
+      link root-nodes
+      walk root-nodes
         take one
         sift one
           case group
-            fork test, is-equal(nodes/length, 0)
-              hold
-                back false
-            save head, get(nodes, 0)
-            sift head
-              case name
-                back contains(definition-heads(), render-head(head))
-              miss
-                back false
+            link group-nodes
+            back group-nodes
           miss
-            save nothing, 0
+            turn next
+      back make list
+
+# the head word of a group's nodes when it starts with a name, or empty text
+task group-head-word
+  take group-nodes, like list, like node
+  like text
+  mark private
+
+  fork test, is-equal(group-nodes/length, 0)
+    hold
+      back <>
+  save head, get(group-nodes, 0)
+  sift head
+    case name
+      back render-head(head)
+    miss
+      back <>
+
+# whether a node is a `like ...` type clause rather than an inline value
+task node-is-like-clause
+  take item, like node
+  like boolean
+  mark private
+
+  sift item
+    case group
+      link item-nodes
+      back is-equal(group-head-word(item-nodes), <like>)
+    miss
       back false
 
-# the second word of a text that starts with a word, as `split(/\s+/)[1] ?? ''` reads it: 0 in the first word, 1 in the
-# white space after it, 2 in the second word
+# The head word when `line` opens a definition, read with the parser so a line that does not parse is not a definition
+# and a head inside a text literal is not a head. Returns empty text otherwise.
+task definition-head
+  take line, like text
+  like text
+
+  save head, group-head-word(first-group-nodes(line))
+  fork test, contains(definition-heads(), head)
+    hold
+      back head
+  back <>
+
+# Does this line open a definition? Read with the parser, never matched: a line that does not parse is not a
+# definition rather than an error, and a head inside a text literal is not a head
+task is-definition
+  take line, like text
+  like boolean
+
+  back is-unequal(definition-head(line), <>)
+
+# Whether a definition line is already complete on its own line (`host x, 1`, `save x, 1`, `bear ./foo`),
+# so the REPL runs it immediately on Enter instead of waiting for a blank line.
+task is-single-line-definition
+  take line, like text
+  like boolean
+
+  save group-nodes, first-group-nodes(trim-start(line))
+  save head, group-head-word(group-nodes)
+  fork test, is-equal(head, <bear>)
+    hold
+      back not(is-below(group-nodes/length, 2))
+  fork test, or(is-equal(head, <host>), is-equal(head, <save>))
+    hold
+      fork test, is-below(group-nodes/length, 3)
+        hold
+          back false
+      fork test, is-above(group-nodes/length, 3)
+        hold
+          back true
+      back not(node-is-like-clause(get(group-nodes, 2)))
+  back false
+
+# Whether a definition declares a single named top-level symbol (so redefining that name replaces the earlier entry)
+task is-named-definition
+  take line, like text
+  like boolean
+
+  back contains(named-definition-heads(), definition-head(trim-start(line)))
+
+# the second word of a text that starts with a word, stopping at white space or a trailing comma (so `host x, 1` yields `x`)
 task second-word
   take value, like text
   like text
-  mark private
 
   save word, make list
   save state, 0
@@ -180,8 +268,23 @@ task second-word
             save state, 2
         fork test, is-equal(state, 2)
           hold
+            fork test, is-equal(point, <,>)
+              hold
+                back join(word, <>)
             push(word, point)
   back join(word, <>)
+
+# rewrite top-level `save <name>, <expr>` (or multi-line `save <name>`) to `host` so both bind values in the REPL
+task normalize-definition
+  take trimmed, like text
+  take opened, like text
+  like text
+  mark private
+
+  fork test, and(is-equal(definition-head(opened), <save>), or(starts-with(opened, <save >), or(starts-with(opened, <save\t>), starts-with(opened, <save\n>))))
+    hold
+      back <host{substring(opened, 4)}>
+  back trimmed
 
 # one block, read
 task read-block
@@ -197,7 +300,7 @@ task read-block
     hold
       back
         make definition
-          bind text, trimmed
+          bind text, normalize-definition(trimmed, opened)
           bind name, second-word(opened)
   save lines, make list
   walk split(trimmed, <\n>)

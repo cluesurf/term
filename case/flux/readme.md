@@ -23,9 +23,10 @@ Conway's Game of Life and configurable cellular automata written in pure Term, w
 
 ## Sample commands
 
-Inspect all available CLI flags:
+Install dependencies and inspect all available CLI flags:
 
 ```sh
+term install
 term run -- flux --help
 ```
 
@@ -63,10 +64,11 @@ Start the interactive web UI:
 term run code/web.tree --port 4901
 ```
 
-Check types, formatting, tests, proofs, and compile a native Rust binary:
+Check types, sandbox purity, formatting, linting, tests, proofs, and compile a native Rust binary:
 
 ```sh
 term check code/grid.tree
+term check --sandbox pure code/grid.tree
 term format --check
 term lint
 term test

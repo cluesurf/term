@@ -258,10 +258,10 @@ The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the
 Manage multiple versions side by side per project:
 
 ```sh
-term --version          # print the active release version
-term pin 3.0.0          # pin the project's toolchain in deck.tree and lock.tree
-term update             # install the newest verified release beside the current one
-term rollback           # switch back to the previous release with no download
+term -v                 # print the active release version
+term use 3.0.2          # pin the project's toolchain (or --local / -g)
+term upgrade            # upgrade to the newest verified release (or --check)
+term show versions      # list installed releases and active pins
 ```
 
 See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
@@ -274,13 +274,14 @@ The commands a project uses from day one:
 term create hello        # scaffold a new project in ./hello
 cd hello
 term run                 # build and run (watches and restarts servers on save)
-term build               # compile the project
+term build               # compile the project into clean host/code/ + host/deck/
 term test                # run unit tests and property laws
 term prove               # verify bounds, divisors, termination, and rules
 term interact            # open the interactive REPL
-term add @scope/name     # add and install a dependency
+term check --sandbox pure code/boot.tree   # enforce compile-time sandbox gates
+term install @scope/name # add and install a dependency
 term install             # install dependencies pinned in lock.tree
-term --help              # list every command
+term -h                  # list every command
 ```
 
 A new project has a flat layout built around `deck.tree`, `code/`, and `test/`:
@@ -293,7 +294,7 @@ hello/
 ├── test/
 │   └── boot.tree    unit tests and property checks
 ├── lock.tree        pinned dependency versions (written on install)
-└── host/            compiled output (gitignored)
+└── host/            compiled output (host/code/, host/deck/, gitignored)
 ```
 
 `deck.tree` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
@@ -323,18 +324,11 @@ task boot
   log greet(<ada>)
 ```
 
-Running `term run` builds the project and executes `boot`:
+Running `term run` builds the project and executes `boot` with clean raw stdout (pass `-v` for step-by-step build and runtime traces):
 
 ```
-● boot hello
-  term 3.0.0 · development
-✓ build code/boot.tree
-  124ms
-● log hello
-  ⇒ hello from term
-    hello, ada
-✓ boot Done
-  up 148ms
+hello from term
+hello, ada
 ```
 
 Passing a number where `text` is expected stops the build with a stable error code, source span, and fix hint:

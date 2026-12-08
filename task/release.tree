@@ -38,6 +38,9 @@
 #                            project compiles (`shipped-call`), with term/deck/compiler/ the one file of the compiler
 #                            that printer loads (`shipped-make`)
 #   term/deck/grammar/       `@term/grammar`, every grammar, its deck.tree and code/, reached by name beside the stdlib
+#   term/deck/application/   `@term/application`, the application framework, bundled in `@term/code` (single-toolchain-dep)
+#   term/deck/interface/     `@term/interface`, headless UI components, bundled in `@term/code`
+#   term/deck/platform/      `@term/platform`, typed host platform bindings, bundled in `@term/code`
 #
 # Beside the platform tarballs, each release packages two "From nothing" source artifacts into `<out-dir>/`:
 #   term-source-rust-<version>.tar.gz   the emitted Rust crate (`cargo build --release --locked`)
@@ -187,13 +190,17 @@ task dock-banner
 
 # the packages that ship beside the stdlib, each with its manifest so the sibling resolver reaches it by name from an
 # installed `term`, as it does in this repository. `@term/grammar` holds the format readers, `@term/data` is the data
-# dialect the test report writes its lines in. Its tests stay here, and a shelved draft builds nothing
+# dialect the test report writes its lines in, and `@term/application`, `@term/interface` and `@term/platform` are
+# bundled with `@term/code` so user apps depend on one toolchain package. Tests stay here, and shelved drafts build nothing
 task shipped-packages
   like list, like text
   save all
     make list
   call all/push, text <grammar>
   call all/push, text <data>
+  call all/push, text <application>
+  call all/push, text <interface>
+  call all/push, text <platform>
   send back, read all
 
 # the files of `@term/cli` a user's project compiles: the test report's own program, which `term test` builds
@@ -739,6 +746,28 @@ bind has-built-base
   like boolean
   case node
     text <<((fs_, path_) => { const host_ = path_.join($project-dir, "host"); if (!fs_.existsSync(host_)) return false; const walk_ = (dir_) => { for (const entry_ of fs_.readdirSync(dir_, { withFileTypes: true })) { const at_ = path_.join(dir_, entry_.name); if (entry_.isDirectory()) { if (walk_(at_)) return true } else if (/^base\.(ts|js)$/.test(entry_.name)) return true } return false }; return walk_(host_) })(require("node:fs"), require("node:path"))>>
+
+# run a binary with zero Node on PATH, an isolated HOME and an explicit TERM_CACHE_HOME
+bind run-zero-node-cached
+  take command, like text
+  take arguments, like dynamic
+  take cwd, like text
+  take home, like text
+  take cache-home, like text
+  like dynamic
+  case node
+    text <<((ran_) => ({ ok: ran_.status === 0, status: ran_.status, output: `${ran_.stdout ?? ""}${ran_.stderr ?? ""}${ran_.error ? `\n${ran_.error.message}` : ""}` }))(require("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, env: { HOME: $home, PATH: "/usr/bin:/bin", TERM_NEED: "local", TERM_CACHE_HOME: $cache-home }, encoding: "utf8", timeout: 180000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 }))>>
+
+# copy only portable `@term/base` unit cache entries from a warmed cache dir into `<root>/cache/stdlib/unit/`,
+# excluding `.budget` stamps, `@warm/seed` entries, and anything naming a host path so payload-leaks stays clean.
+# Answers the number of portable unit entries copied.
+bind copy-portable-stdlib-units
+  take from-cache, like text
+  take into-stdlib-cache, like text
+  take skip-root, like text
+  like number
+  case node
+    text <<((fs_, path_) => { const srcUnit_ = path_.join($from-cache, "unit"); if (!fs_.existsSync(srcUnit_)) return 0; const dstUnit_ = path_.join($into-stdlib-cache, "unit"); const badPath_ = /(\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|[A-Za-z]:[\\/]+Users[\\/])/; let copied_ = 0; const walk_ = (cur_, rel_) => { for (const entry_ of fs_.readdirSync(cur_, { withFileTypes: true })) { const at_ = path_.join(cur_, entry_.name); const nextRel_ = rel_ === "" ? entry_.name : path_.join(rel_, entry_.name); if (entry_.isDirectory()) { walk_(at_, nextRel_) } else if (entry_.isFile() && entry_.name.endsWith(".json")) { const body_ = fs_.readFileSync(at_, "utf8"); if (body_.includes("@warm/seed") || ($skip-root !== "" && body_.includes($skip-root)) || badPath_.test(body_)) continue; const outAt_ = path_.join(dstUnit_, nextRel_); fs_.mkdirSync(path_.dirname(outAt_), { recursive: true }); fs_.writeFileSync(outAt_, body_, "utf8"); copied_++ } } }; walk_(srcUnit_, ""); if (copied_ === 0) fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); return copied_ })(require("node:fs"), require("node:path"))>>
 
 # ---- children ----
 
@@ -1371,6 +1400,47 @@ task copy-shipped-packages
           read name
           text <code>
         read is-shipped
+      save top-role
+        call node-path/join
+          read from
+          text <role.tree>
+      fork test
+        hook test
+          call node-fs/exists-sync
+            read top-role
+        hook hold
+          call node-fs/cp-sync
+            read top-role
+            call node-path/join
+              read into
+              text <deck>
+              read name
+              text <role.tree>
+      save base-role
+        call node-path/join
+          read from
+          text <base>
+          text <role.tree>
+      fork test
+        hook test
+          call node-fs/exists-sync
+            read base-role
+        hook hold
+          call node-fs/mkdir-sync
+            call node-path/join
+              read into
+              text <deck>
+              read name
+              text <base>
+            call recursive-options
+          call node-fs/cp-sync
+            read base-role
+            call node-path/join
+              read into
+              text <deck>
+              read name
+              text <base>
+              text <role.tree>
   call copy-package-files
     read term
     read into
@@ -1462,6 +1532,201 @@ task build-native-binary
   call node-fs/chmod-sync
     read out-bin
     code 493
+
+# Pre-warm `<root>/cache/stdlib/unit/` inside a staged release payload by invoking the freshly built native `term`
+# binary against a tiny seed project importing the core `@term/base` modules with `TERM_CACHE_HOME` pointed at a
+# temporary folder, then copying only portable `@term/base` unit entries (no host paths, no `@warm/seed` entries).
+# Fail-safe: skips cleanly on hosts that cannot execute the target binary, and cleans up on error without breaking
+# the release.
+task warm-stdlib-cache
+  take platform, like text
+  take root, like text
+  take out-dir, like text
+  like void
+  fork test
+    hook test
+      call is-unequal
+        call host-platform
+        text <darwin>
+    hook hold
+      send back
+  fork test
+    hook test
+      call and
+        call is-equal
+          read platform
+          text <darwin-x64>
+        call not
+          call rosetta-works
+    hook hold
+      send back
+  fork test
+    hook test
+      call and
+        call is-equal
+          read platform
+          text <darwin-arm64>
+        call is-unequal
+          call host-arch
+          text <arm64>
+    hook hold
+      send back
+  save bin
+    call node-path/join
+      read root
+      text <bin>
+      text <term>
+  fork test
+    hook test
+      call not
+        call node-fs/exists-sync
+          read bin
+    hook hold
+      send back
+  save warm-dir
+    call node-path/join
+      read out-dir
+      text <warm-{platform}>
+  save warm-home
+    call node-path/join
+      read warm-dir
+      text <home>
+  save warm-cache
+    call node-path/join
+      read warm-dir
+      text <cache>
+  save seed-dir
+    call node-path/join
+      read warm-dir
+      text <seed>
+  save stdlib-cache
+    call node-path/join
+      read root
+      text <cache>
+      text <stdlib>
+  fork
+    mark unsafe
+    call node-fs/rm-sync
+      read warm-dir
+      call forced-options
+    call node-fs/mkdir-sync
+      read warm-home
+      call recursive-options
+    call node-fs/mkdir-sync
+      read warm-cache
+      call recursive-options
+    call node-fs/mkdir-sync
+      call node-path/join
+        read seed-dir
+        text <code>
+      call recursive-options
+    call node-fs/write-file-sync
+      call node-path/join
+        read seed-dir
+        text <deck.tree>
+      text <deck @warm/seed\nhead \<Pre-warms core @term/base units during release staging\>\nmark \<0.0.0\>\n>
+    save seed-lines
+      make list
+    call seed-lines/push, text <load @term/base/list>
+    call seed-lines/push, text <  find list>
+    call seed-lines/push, text <load @term/base/hash>
+    call seed-lines/push, text <  find hash>
+    call seed-lines/push, text <load @term/base/maybe>
+    call seed-lines/push, text <  find maybe>
+    call seed-lines/push, text <load @term/base/text>
+    call seed-lines/push, text <  find split>
+    call seed-lines/push, text <load @term/base/text/unicode>
+    call seed-lines/push, text <  find byte-count>
+    call seed-lines/push, text <load @term/base/ordering>
+    call seed-lines/push, text <  find ordering>
+    call seed-lines/push, text <load @term/base/float>
+    call seed-lines/push, text <  find round-down>
+    call seed-lines/push, text <load @term/base/path>
+    call seed-lines/push, text <  find join>
+    call seed-lines/push, text <load @term/base/file/blocking>
+    call seed-lines/push, text <  find exists>
+    call seed-lines/push, text <load @term/base/json>
+    call seed-lines/push, text <  find parse>
+    call seed-lines/push, text <load @term/base/environment>
+    call seed-lines/push, text <  find variable>
+    call seed-lines/push, text <load @term/base/time>
+    call seed-lines/push, text <  find now>
+    call seed-lines/push, text <load @term/base/process/current>
+    call seed-lines/push, text <  find read>
+    call seed-lines/push, text <>
+    call seed-lines/push, text <task warm>
+    call seed-lines/push, text <  take label, like text>
+    call seed-lines/push, text <  like number>
+    call seed-lines/push, text <  save parts, split(label, \<,\>)>
+    call seed-lines/push, text <  save path-val, join(label, \<x\>)>
+    call seed-lines/push, text <  save _exists, exists(path-val)>
+    call seed-lines/push, text <  save _env, variable(\<PATH\>)>
+    call seed-lines/push, text <  save _when, now()>
+    call seed-lines/push, text <  save _cur, read()>
+    call seed-lines/push, text <  save _parsed, parse(\<\{\}\>)>
+    call seed-lines/push, text <  save _whole, round-down(1.5)>
+    call seed-lines/push, text <  back add(byte-count(label), parts/length)>
+    call node-fs/write-file-sync
+      call node-path/join
+        read seed-dir
+        text <code>
+        text <base.tree>
+      text <{joined(seed-lines, <\n>)}\n>
+    save build-args
+      make list
+    call build-args/push, text <build>
+    call build-args/push, text <--plain>
+    call build-args/push, text <--color>
+    call build-args/push, text <never>
+    save ran
+      call run-zero-node-cached
+        read bin
+        read build-args
+        read seed-dir
+        read warm-home
+        read warm-cache
+    fork test
+      hook test
+        call answer-ok
+          read ran
+      hook hold
+        save copied
+          call copy-portable-stdlib-units
+            read warm-cache
+            read stdlib-cache
+            read out-dir
+        fork test
+          hook test
+            call is-above
+              read copied
+              code 0
+          hook hold
+            call report
+              make fields-item
+                bind glyph, text <done>
+                bind verb, text <warm>
+                bind subject, text <{platform} stdlib cache>
+                bind fields
+                  call one-field
+                    text <entries>
+                    text <{copied}>
+      hook miss
+        call node-fs/rm-sync
+          read stdlib-cache
+          call forced-options
+  halt take
+    take problem
+    call node-fs/rm-sync
+      read stdlib-cache
+      call forced-options
+  fork
+    mark unsafe
+    call node-fs/rm-sync
+      read warm-dir
+      call forced-options
+  halt take
+    take cleanup-err
+    save ignored, true
 
 # Local zero-Node smoke test on macOS (PATH=/usr/bin:/bin): unpacks the built tarball into a fresh folder and runs
 # `term --version`, `term pin --help`, and `term build --plain --color never` on a minimal sample project.
@@ -3216,6 +3481,10 @@ task build-and-release
               read root
               text <bin>
               text <term>
+          call warm-stdlib-cache
+            read one/name
+            read root
+            read out-dir
       # the payload gate, before anything is packed or sent: a leak refuses the release here, with nothing published
       save gate
         call payload-leaks
