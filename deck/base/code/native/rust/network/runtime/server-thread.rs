@@ -291,34 +291,85 @@
         }
     }
 
+    const DEFAULT_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+    const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
+    const DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
+
+    #[derive(Clone, Copy)]
+    struct ServerLimits {
+        max_body_bytes: usize,
+        max_header_bytes: usize,
+        read_timeout: std::time::Duration,
+    }
+
+    impl ServerLimits {
+        fn from_env() -> Self {
+            let env_usize = |name: &str, fallback: usize| -> usize {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback)
+            };
+            let env_ms = |name: &str, fallback: u64| -> std::time::Duration {
+                let ms = std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(fallback);
+                std::time::Duration::from_millis(ms)
+            };
+            Self {
+                max_body_bytes: env_usize("TERM_SERVER_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES),
+                max_header_bytes: env_usize("TERM_SERVER_MAX_HEADER_BYTES", DEFAULT_MAX_HEADER_BYTES),
+                read_timeout: env_ms("TERM_SERVER_READ_TIMEOUT_MS", DEFAULT_READ_TIMEOUT_MS),
+            }
+        }
+    }
+
     // one connection, for as many requests as the client keeps it open for
     async fn hold<I>(io: I, ask: std::sync::mpsc::Sender<Asked>, ring: fn())
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
     {
+        let limits = ServerLimits::from_env();
         let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
             let ask = ask.clone();
 
-            async move { reply(request, ask, ring).await }
+            async move { reply(request, ask, ring, limits).await }
         });
 
         // no `with_upgrades`: a websocket upgrade is the websocket module's job, not this one's
         let _ = http1::Builder::new()
             .keep_alive(true)
+            .max_buf_size(limits.max_header_bytes.max(8192))
+            .header_read_timeout(limits.read_timeout)
+            .timer(hyper_util::rt::TokioTimer::new())
             .serve_connection(io, service)
             .await;
     }
 
-    // one request read whole, handed to the program's thread, and its answer written
+    // one request read whole (bounded by max_body_bytes and read_timeout), handed to the program's thread, and its
+    // answer written
     async fn reply(
         request: hyper::Request<hyper::body::Incoming>,
         ask: std::sync::mpsc::Sender<Asked>,
         ring: fn(),
+        limits: ServerLimits,
     ) -> Result<hyper::Response<Out>, std::convert::Infallible> {
         let method = request.method().to_string();
         let url = request.uri().to_string();
         let path = request.uri().path().to_string();
         let query = request.uri().query().unwrap_or("").to_string();
+        if let Some(cl) = request.headers().get(hyper::header::CONTENT_LENGTH) {
+            if let Ok(text) = cl.to_str() {
+                match text.trim().parse::<usize>() {
+                    Ok(n) if n > limits.max_body_bytes => return Ok(bare(413)),
+                    Err(_) => return Ok(bare(400)),
+                    _ => {}
+                }
+            }
+        }
         let headers = request
             .headers()
             .iter()
@@ -330,11 +381,17 @@
             })
             .collect();
 
-        // the WHOLE body, however many packets it arrived in and whether or not it was chunked. The old shim
-        // took the first read and called it the body.
-        let body = match request.into_body().collect().await {
-            Ok(collected) => String::from_utf8_lossy(&collected.to_bytes()).to_string(),
-            Err(_) => String::new(),
+        // the WHOLE body up to max_body_bytes, however many packets it arrived in and whether or not it was chunked.
+        let limited = http_body_util::Limited::new(request.into_body(), limits.max_body_bytes);
+        let body = match tokio::time::timeout(limits.read_timeout, limited.collect()).await {
+            Ok(Ok(collected)) => String::from_utf8_lossy(&collected.to_bytes()).to_string(),
+            Ok(Err(error)) => {
+                if error.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                    return Ok(bare(413));
+                }
+                return Ok(bare(400));
+            }
+            Err(_) => return Ok(bare(408)),
         };
 
         let (answered, answer) = tokio::sync::oneshot::channel::<Answer>();

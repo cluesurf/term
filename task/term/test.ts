@@ -101,10 +101,13 @@ function summary(output: string): { pass: number; fail: number } | undefined {
   const lines = output.split('\n').reverse()
 
   for (const line of lines) {
-    const found = /(\d+) pass(?:ed)?(?:(?:, | · )(\d+) fail(?:ed)?)?/.exec(line)
+    const found = /([\d,]+) pass(?:ed)?(?:(?:, | · )([\d,]+) fail(?:ed)?)?/.exec(line)
 
     if (found) {
-      return { pass: Number(found[1]), fail: Number(found[2] ?? 0) }
+      return {
+        pass: Number(found[1].replace(/,/g, '')),
+        fail: Number((found[2] ?? '0').replace(/,/g, '')),
+      }
     }
   }
 

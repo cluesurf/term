@@ -60,6 +60,7 @@ load @term/cli/work/item/run
   find make-options
   find make-opening
   find make-crash
+  find exit-code
 
 load @term/cli/work/item/event
   find event
@@ -219,6 +220,7 @@ form output-state
   # none or one: the open run
   link runners, like list, like runner
   link started, like number
+  link max-step-duration, like number, fall 0
   link verb, like text
   # TERM_DEPTH before the run opened, and whether it was set at all
   link outer-depth, like text
@@ -240,6 +242,7 @@ host state
     version(<>)
     runners(make list)
     started(0)
+    max-step-duration(0)
     verb(<>)
     outer-depth(<>)
     outer-set(false)
@@ -448,7 +451,8 @@ task make-output-setting
     miss
       save yes-on, is-equal(chosen-answer, <yes>)
 
-  save raw-on, or(flags/raw, is-equal(to-lower-case(trim(flags/child-output)), <raw>))
+  save chosen-child-output, to-lower-case(trim(flags/child-output))
+  save raw-on, or(flags/raw, is-equal(chosen-child-output, <raw>))
 
   save chosen-source, flags/source
   fork test, is-unequal(flags/service, <>)
@@ -494,6 +498,7 @@ task make-output-setting
       yes(yes-on)
       answer(chosen-answer)
       raw(raw-on)
+      child-output(chosen-child-output)
       source(chosen-source)
 
   back make output-setting, version(flags/version), show-all(show-all), problem-limit(cap), verb(flags/verb), options(options)
@@ -564,6 +569,7 @@ form item-input
   link fields, like list, like item-field
     fall make list
   link duration, like number, fall -1
+  link level, like text, fall <>
 
 # no fields, for a caller in another unit that names none: the form's own fall, emitted in that unit, names this
 # unit's item-field type, which the caller's unit does not import (TS2304 in stopping.ts)
@@ -594,6 +600,7 @@ task make-typed-item
   save one/facts, input/facts
   save one/message, input/message
   save one/fields, input/fields
+  save one/level, input/level
   fork test, not(is-below(input/duration, 0))
     hold
       save one/duration, input/duration
@@ -625,6 +632,22 @@ form run-opening
   link facts, like list, like text
     fall make list
 
+# whether this run uses minimal default output (neither verbose/trace nor machine/plain output)
+task is-minimal-mode
+  take options, like run-options
+  like boolean
+  mark private
+
+  back and(not(options/verbose), and(not(options/trace), and(not(options/json), not(options/plain))))
+
+# long-running interactive/daemon verbs that keep their opening context header
+task is-long-running-verb
+  take verb, like text
+  like boolean
+  mark private
+
+  back or(is-equal(verb, <develop>), or(is-equal(verb, <work>), or(is-equal(verb, <serve>), is-equal(verb, <feed>))))
+
 # the opening item: the command's verb, the working directory or project root, the tool and version, and up to three
 # context counts (section 3)
 task open-typed-run
@@ -632,6 +655,7 @@ task open-typed-run
   like void
 
   save state/verb, input/verb
+  save state/max-step-duration, 0
   fork test, is-below(input/started, 0)
     hold
       save state/started, now()
@@ -643,7 +667,14 @@ task open-typed-run
   save depth, read-depth(depth-variable)
   save state/outer-set, has-variable(depth-variable)
   save state/outer-depth, variable(depth-variable)
-  save state/options, options-at(state/options, depth)
+  save minimal, is-minimal-mode(state/options)
+  save keep-open
+    or not(minimal)
+      or input/has-tool
+        or is-equal(input/verb, <term>)
+          is-long-running-verb(input/verb)
+  save quiet-open, not(keep-open)
+  save state/options, options-at(state/options, depth, quiet-open, minimal)
   set-variable(depth-variable, <{add(depth, 1)}>)
 
   save subject, input/subject
@@ -669,6 +700,8 @@ task open-typed-run
 task options-at
   take one, like run-options
   take depth, like number
+  take quiet-open, like boolean, fall false
+  take compact-close, like boolean, fall false
   like run-options
 
   save made
@@ -686,8 +719,11 @@ task options-at
       yes(one/yes)
       answer(one/answer)
       raw(one/raw)
+      child-output(one/child-output)
       source(one/source)
       color(one/color)
+      quiet-open(quiet-open)
+      compact-close(compact-close)
       depth(depth)
   back made
 
@@ -741,6 +777,10 @@ task report-typed
   fork test, is-equal(made/verb, <>)
     hold
       save event/verb, state/verb
+
+  fork test, is-above(event/duration, state/max-step-duration)
+    hold
+      save state/max-step-duration, event/duration
 
   state/steps/remove(step-key(event))
 
@@ -878,16 +918,34 @@ task draw-live
         items/push timed
       miss
         items/push each
-  save region, region-of(items, state/live/height, state/live/drawn-at, state/live/turn)
+  save region
+    region-of
+      bind items, items
+      bind height, state/live/height
+      bind drawn-at, state/live/drawn-at
+      bind spin, state/live/turn
   save state/live, region
 
   save footer, make list
   save plan
-    plan-frame(region, footer, moment, force, state/options/motion, room, is-equal(state/options/source, <>))
+    plan-frame
+      bind one, region
+      bind footer, footer
+      bind now, moment
+      bind force, force
+      bind motion, state/options/motion
+      bind room, room
+      bind tagged, is-equal(state/options/source, <>)
 
   fork test, plan/draw
     hold
-      print-raw-error(write-frame(plan, region/height, one/output/palette, room/standard))
+      save drawn
+        write-frame
+          bind plan, plan
+          bind height, region/height
+          bind palette, one/output/palette
+          bind standard, room/standard
+      print-raw-error(drawn)
       save state/live, plan/region
 
 # the region taken off the screen: up over its lines and cleared, so the next line printed is where it began
@@ -898,9 +956,20 @@ task erase-live
     hold
       save one, held-runner()
       save blank, make frame-plan, region(state/live), committed(make list), lines(make list), draw(true)
-      print-raw-error(write-frame(blank, state/live/height, one/output/palette, one/output/room/standard))
+      save cleared
+        write-frame
+          bind plan, blank
+          bind height, state/live/height
+          bind palette, one/output/palette
+          bind standard, one/output/room/standard
+      print-raw-error(cleared)
 
-  save state/live, region-of(state/live/items, 0, -1, state/live/turn)
+  save state/live
+    region-of
+      bind items, state/live/items
+      bind height, 0
+      bind drawn-at, -1
+      bind spin, state/live/turn
 
 # an item reported while the region is on screen: put in its place (finishing the running step it names), the
 # finished items at the top printed for good through the run, and what is still running drawn again under them
@@ -980,6 +1049,8 @@ form run-closing
   link uptime, like boolean, fall false
   link next, like text, fall <>
   link done, like boolean, fall false
+  # suppress the closing line on clean minimal-mode runs (e.g. one-shot `term run`)
+  link silent, like boolean, fall false
 
 # the closing item: the verdict, the total time and the counts, a `next` field when there is one. The glyph is the
 # worst of the run, and the exit code follows it (section 18). Sets the process's exit code, and answers it
@@ -1013,7 +1084,14 @@ task close-typed-run
   fork test, input/titled
     hold
       save closing/subject, plain-subject(input/verdict)
-  save closing/duration, subtract(moment, state/started)
+  save total-duration, subtract(moment, state/started)
+  fork test, is-below(total-duration, 0)
+    hold
+      save total-duration, 0
+  fork test, is-below(total-duration, state/max-step-duration)
+    hold
+      save total-duration, state/max-step-duration
+  save closing/duration, total-duration
   save closing/tallies, input/counts
   save closing/facts, input/facts
   save closing/message, message
@@ -1043,7 +1121,19 @@ task close-typed-run
     hold
       save one/session/failure, input/failure
 
-  save code, end-run(one, closing)
+  save suppress-close
+    and input/silent
+      and is-minimal-mode(state/options)
+        and is-equal(input/failure, <>)
+          and is-unequal(one/session/worst-glyph, <failed>)
+            is-unequal(one/session/worst-glyph, <warning>)
+
+  save code, 0
+  fork test, suppress-close
+    hold
+      save code, exit-code(one/session, rules)
+    miss
+      save code, end-run(one, closing)
   drop-runner()
   set-exit-code(code)
 
@@ -1105,7 +1195,14 @@ task fail-typed-run
   fork test, is-equal(verb, <>)
     hold
       save verb, <term>
-  save crash, make-crash(verb, <Term stopped on an internal error: {message}>, <>, log, now(), output-standard())
+  save crash
+    make-crash
+      bind verb, verb
+      bind subject, <Term stopped on an internal error: {message}>
+      bind where, <>
+      bind log, log
+      bind clock, now()
+      bind standard, output-standard()
   crash/fields/push field(output-standard()/fields/next-key, <this is a bug in Term and your code may be fine; term report files it>)
   report-typed(crash)
 
@@ -1130,7 +1227,14 @@ task write-typed-crash-log
     mark unsafe
     save where, crash-join(crash-join(root, <.term>), <crash-{crash-time(now())}.log>)
     crash-make-directory(crash-directory-of(where))
-    save log, crash-open(where, false, true, true, false, true)
+    save log
+      crash-open
+        bind path, where
+        bind read, false
+        bind write, true
+        bind create, true
+        bind append, false
+        bind clear, true
     crash-write(log, <{stack}\n>)
     crash-close(log)
     back where
@@ -1159,7 +1263,13 @@ task fail-noted-run
         hold
           save shown, show-path(log, root)
   save quote, make list
-  back fail-typed-run(note, <>, bug, quote, shown)
+  back
+    fail-typed-run
+      bind message, note
+      bind failure, <>
+      bind bug, bug
+      bind quote, quote
+      bind log, shown
 
 # A STEP THAT FAILED FOR A REASON A PERSON CAN ACT ON (rulings on 1802 and 1812, item term-self-host-001-1755): a
 # missing tool, a failed tool step, a target or an entry that is not there. Raised as a Term record on every backend:

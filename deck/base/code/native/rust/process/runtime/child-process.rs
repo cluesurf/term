@@ -19,6 +19,8 @@ mod child_process {
 
     type Environment = std::rc::Rc<std::cell::RefCell<crate::TermMap<String, String>>>;
     type Shared<T> = std::sync::Arc<std::sync::Mutex<T>>;
+    type WatchPair = std::sync::Arc<(std::sync::Mutex<Watch>, std::sync::Condvar)>;
+    type StdinSlot = std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>;
 
     // what a stream has written that nobody took yet, the mark of each line in it (one per newline, and one more for a
     // last line with no newline once the stream ended), and whether it has ended
@@ -38,22 +40,75 @@ mod child_process {
     struct Held {
         child: Option<std::process::Child>,
         refusal: String,
-        stdin: Option<std::process::ChildStdin>,
+        stdin: Option<StdinSlot>,
         out: Shared<Stream>,
         err: Shared<Stream>,
-        watch: Shared<Watch>,
+        watch: WatchPair,
         pid: i32,
         group: bool,
         limit: i64,
         code: i64,
         signal: i64,
         exited: Option<std::time::Instant>,
+        waited: bool,
+        out_drained: bool,
+        err_drained: bool,
     }
+
+    const DONE_CAP: usize = 64;
 
     thread_local! {
         static HELD: std::cell::RefCell<std::collections::HashMap<i64, Held>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
+        // bounded ring of `(handle, code, signal)` for children already waited and removed from HELD, so a caller
+        // asking `read-state` after `wait` still sees the settled exit status while memory stays O(1)
+        static DONE: std::cell::RefCell<std::collections::VecDeque<(i64, i64, i64)>> =
+            std::cell::RefCell::new(std::collections::VecDeque::new());
         static NEXT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn record_done(handle: i64, code: i64, signal: i64) {
+        DONE.with(|done| {
+            let mut done = done.borrow_mut();
+            if done.iter().any(|entry| entry.0 == handle) {
+                return;
+            }
+            if done.len() >= DONE_CAP {
+                done.pop_front();
+            }
+            done.push_back((handle, code, signal));
+        });
+    }
+
+    fn lookup_done(handle: i64) -> Option<(i64, i64)> {
+        DONE.with(|done| {
+            done.borrow()
+                .iter()
+                .rev()
+                .find(|entry| entry.0 == handle)
+                .map(|entry| (entry.1, entry.2))
+        })
+    }
+
+    fn drop_stdin(slot: Option<StdinSlot>) {
+        if let Some(stdin) = slot {
+            let closed = match stdin.try_lock() {
+                Ok(mut guard) => {
+                    *guard = None;
+                    true
+                }
+                Err(_) => false,
+            };
+            if !closed {
+                // a background write currently holds the lock; close stdin as soon as it finishes without blocking
+                // the executor thread
+                let _ = std::thread::spawn(move || {
+                    if let Ok(mut guard) = stdin.lock() {
+                        *guard = None;
+                    }
+                });
+            }
+        }
     }
 
     // the pids of the group children not yet reaped, each the id of its group, taken down when this process exits
@@ -138,8 +193,8 @@ mod child_process {
         format!("Error: spawn {} {}", command, code)
     }
 
-    fn signal_unreaped(watch: &Shared<Watch>, pid: i32, group: bool, signum: i32) {
-        if let Ok(state) = watch.lock() {
+    fn signal_unreaped(watch: &WatchPair, pid: i32, group: bool, signum: i32) {
+        if let Ok(state) = watch.0.lock() {
             if !state.reaped {
                 send(pid, group, signum);
             }
@@ -192,13 +247,14 @@ mod child_process {
         (status.code().unwrap_or(0) as i64, 0)
     }
 
-    // reap the child if it has exited, noting its code and when
+    // reap the child if it has exited, noting its code and when, and waking any waiting timeout thread immediately
     fn poll(held: &mut Held) {
         if held.exited.is_some() {
             return;
         }
         if let Some(child) = held.child.as_mut() {
-            if let Ok(mut state) = held.watch.lock() {
+            let mut woke = false;
+            if let Ok(mut state) = held.watch.0.lock() {
                 if let Ok(Some(status)) = child.try_wait() {
                     state.reaped = true;
                     let (code, signal) = finished(status);
@@ -208,7 +264,11 @@ mod child_process {
                     if held.group {
                         unguard(held.pid);
                     }
+                    woke = true;
                 }
+            }
+            if woke {
+                held.watch.1.notify_all();
             }
         }
     }
@@ -316,7 +376,10 @@ mod child_process {
         let out = stream();
         let err = stream();
         let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let watch = std::sync::Arc::new(std::sync::Mutex::new(Watch { reaped: false, fired: false }));
+        let watch: WatchPair = std::sync::Arc::new((
+            std::sync::Mutex::new(Watch { reaped: false, fired: false }),
+            std::sync::Condvar::new(),
+        ));
         let mut held = Held {
             child: None,
             refusal: String::new(),
@@ -330,6 +393,9 @@ mod child_process {
             code: -1,
             signal: 0,
             exited: None,
+            waited: false,
+            out_drained: false,
+            err_drained: false,
         };
         match shaped.spawn() {
             Ok(mut child) => {
@@ -337,7 +403,7 @@ mod child_process {
                 if group {
                     guard(held.pid);
                 }
-                held.stdin = child.stdin.take();
+                held.stdin = child.stdin.take().map(|s| std::sync::Arc::new(std::sync::Mutex::new(Some(s))));
                 match child.stdout.take() {
                     Some(from) => reading(from, out, count.clone()),
                     None => reading(std::io::empty(), out, count.clone()),
@@ -350,16 +416,43 @@ mod child_process {
                 if limit > 0 {
                     let pid = held.pid;
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(limit as u64));
-                        if let Ok(mut state) = watch.lock() {
-                            if state.reaped {
-                                return;
+                        let (lock, cvar) = &*watch;
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(limit as u64);
+                        let mut state = match lock.lock() {
+                            Ok(state) => state,
+                            Err(_) => return,
+                        };
+                        while !state.reaped {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                break;
                             }
-                            state.fired = true;
-                            send(pid, group, 15);
+                            let (next, _) = match cvar.wait_timeout(state, deadline - now) {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            };
+                            state = next;
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(2000));
-                        signal_unreaped(&watch, pid, group, 9);
+                        if state.reaped {
+                            return;
+                        }
+                        state.fired = true;
+                        send(pid, group, 15);
+                        let kill_deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+                        while !state.reaped {
+                            let now = std::time::Instant::now();
+                            if now >= kill_deadline {
+                                break;
+                            }
+                            let (next, _) = match cvar.wait_timeout(state, kill_deadline - now) {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            };
+                            state = next;
+                        }
+                        if !state.reaped {
+                            send(pid, group, 9);
+                        }
                     });
                 }
             }
@@ -367,14 +460,27 @@ mod child_process {
                 held.refusal = refusal_text(&command, &cause);
             }
         }
-        HELD.with(|all| all.borrow_mut().insert(handle, held));
+        HELD.with(|all| {
+            let mut all = all.borrow_mut();
+            if all.len() >= DONE_CAP {
+                all.retain(|_, entry| !entry.waited);
+            }
+            all.insert(handle, held);
+        });
         handle
     }
 
     pub fn refusal(handle: i64) -> String {
-        HELD.with(|all| match all.borrow().get(&handle) {
-            Some(held) => held.refusal.clone(),
-            None => String::from("no such child"),
+        HELD.with(|all| {
+            let mut all = all.borrow_mut();
+            let (text, failed) = match all.get(&handle) {
+                Some(held) => (held.refusal.clone(), held.child.is_none() && !held.refusal.is_empty()),
+                None => return String::from("no such child"),
+            };
+            if failed {
+                all.remove(&handle);
+            }
+            text
         })
     }
 
@@ -439,34 +545,62 @@ mod child_process {
                 None => return String::new(),
             };
             let stream = if error { err } else { out };
-            if let Ok(mut held) = stream.lock() {
+            let drained = if let Ok(mut held) = stream.lock() {
                 if held.ended || done {
                     let rest = std::mem::take(&mut held.bytes);
                     held.marks.clear();
-                    return String::from_utf8_lossy(&rest).to_string();
+                    Some(String::from_utf8_lossy(&rest).to_string())
+                } else {
+                    None
                 }
+            } else {
+                None
+            };
+            if let Some(text) = drained {
+                HELD.with(|all| {
+                    let mut all = all.borrow_mut();
+                    let remove = if let Some(held) = all.get_mut(&handle) {
+                        if error {
+                            held.err_drained = true;
+                        } else {
+                            held.out_drained = true;
+                        }
+                        let fired = held.watch.0.lock().map(|s| s.fired).unwrap_or(false);
+                        // on a timeout wait, process/child.tree halts right after draining both streams and never
+                        // calls `signal`, so reclaim the HELD entry immediately here
+                        held.waited && held.out_drained && held.err_drained && fired
+                    } else {
+                        false
+                    };
+                    if remove {
+                        all.remove(&handle);
+                    }
+                });
+                return text;
             }
             super::__term_sleep(2).await;
         }
     }
 
+    // write to stdin on the runtime worker pool so a full pipe buffer never stalls the executor thread
     pub async fn write(handle: i64, data: String) {
-        HELD.with(|all| {
-            if let Some(held) = all.borrow_mut().get_mut(&handle) {
-                if let Some(stdin) = held.stdin.as_mut() {
-                    let _ = stdin.write_all(data.as_bytes());
-                    let _ = stdin.flush();
+        let stdin = HELD.with(|all| all.borrow().get(&handle).and_then(|held| held.stdin.clone()));
+        if let Some(stdin) = stdin {
+            crate::__term_hand_back(move || {
+                if let Ok(mut guard) = stdin.lock() {
+                    if let Some(pipe) = guard.as_mut() {
+                        let _ = pipe.write_all(data.as_bytes());
+                        let _ = pipe.flush();
+                    }
                 }
-            }
-        });
+            })
+            .await;
+        }
     }
 
     pub fn close(handle: i64) {
-        HELD.with(|all| {
-            if let Some(held) = all.borrow_mut().get_mut(&handle) {
-                held.stdin = None;
-            }
-        });
+        let stdin = HELD.with(|all| all.borrow_mut().get_mut(&handle).and_then(|held| held.stdin.take()));
+        drop_stdin(stdin);
     }
 
     // the signal `number` (2 INT, 15 TERM, 9 KILL...), to the whole group when the child leads one. A child already
@@ -490,15 +624,20 @@ mod child_process {
                     Some(held) => held,
                     None => return Some(-1),
                 };
-                if held.child.is_none() {
+                if held.child.is_none() && !held.waited {
+                    all.remove(&handle);
                     return Some(-1);
                 }
                 poll(held);
                 if !over(held) {
                     return None;
                 }
-                held.stdin = None;
-                let fired = held.watch.lock().map(|state| state.fired).unwrap_or(false);
+                let stdin = held.stdin.take();
+                drop_stdin(stdin);
+                held.child = None;
+                held.waited = true;
+                let fired = held.watch.0.lock().map(|state| state.fired).unwrap_or(false);
+                record_done(handle, held.code, held.signal);
                 Some(if fired { -2 } else { held.code })
             });
             if let Some(code) = answer {
@@ -509,12 +648,19 @@ mod child_process {
     }
 
     pub fn signal(handle: i64) -> i64 {
-        HELD.with(|all| match all.borrow().get(&handle) {
-            Some(held) => {
-                let fired = held.watch.lock().map(|state| state.fired).unwrap_or(false);
-                if fired { 0 } else { held.signal }
+        HELD.with(|all| {
+            let mut all = all.borrow_mut();
+            let (sig, remove) = match all.get(&handle) {
+                Some(held) => {
+                    let fired = held.watch.0.lock().map(|state| state.fired).unwrap_or(false);
+                    (if fired { 0 } else { held.signal }, held.waited)
+                }
+                None => return lookup_done(handle).map(|entry| entry.1).unwrap_or(0),
+            };
+            if remove {
+                all.remove(&handle);
             }
-            None => 0,
+            sig
         })
     }
 
@@ -534,7 +680,7 @@ mod child_process {
     pub fn code(handle: i64) -> i64 {
         HELD.with(|all| match all.borrow().get(&handle) {
             Some(held) => held.code,
-            None => -1,
+            None => lookup_done(handle).map(|entry| entry.0).unwrap_or(-1),
         })
     }
 
@@ -542,7 +688,7 @@ mod child_process {
     pub fn ended_signal(handle: i64) -> i64 {
         HELD.with(|all| match all.borrow().get(&handle) {
             Some(held) => held.signal,
-            None => 0,
+            None => lookup_done(handle).map(|entry| entry.1).unwrap_or(0),
         })
     }
 }

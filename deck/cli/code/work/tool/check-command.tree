@@ -22,6 +22,9 @@
 load @term/base/list
   find list
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/path
   find resolve-path
   find relative-path
@@ -66,6 +69,7 @@ load @term/cli/work/output/printer
   find run-closing
   find close-typed-run
   find no-tallies
+  find is-showing-all
 
 # a batch of diagnostics as problem items, still the node-only face's until item 1754 moves it into printer.tree
 load @term/cli/work/output/printer-input
@@ -90,6 +94,16 @@ load @term/compiler/parser/diagnostic
   find edit
   find position
 
+load @term/compiler/check/sandbox
+  find sandbox-policy
+  find sandbox-finding
+  find make-sandbox-policy
+  find policy-with-allow
+  find parse-sandbox-policy
+  find check-sandbox-unit
+  find finding-to-diagnostic
+  find format-capability-audit
+
 # the import path of every module of the stdlib and the project's `link/` packages that defines `name` at top level, in
 # the order the search offers them (make/code/fix.ts `pathsOf`)
 task scan-import-paths
@@ -112,6 +126,18 @@ form scan-ask
   link file, like text
   link fix, like boolean
   link back, like text
+  link sandbox
+    like maybe, like text
+    fall make none
+  link allow
+    like list, like text
+    fall make list
+  link audit-capabilities
+    like boolean
+    fall false
+  link all-warnings
+    like boolean
+    fall false
 
 # one file compiled the way `term make` reads it: its role, its lean flag, and a test file rewritten. `ok` and
 # `diagnostics` are what the compile answered, the diagnostics its errors when it failed and its warnings when not
@@ -240,6 +266,54 @@ task severity-text
     case info
       back <info>
 
+# a warning belongs to the checked file when its file (or span file) resolves to `target-file`, or carries no file
+task is-target-warning
+  take root, like text
+  take target-file, like text
+  take d, like diagnostic
+  like boolean
+  mark private
+
+  save diag-file, d/file
+  fork test, is-equal(diag-file, <>)
+    hold
+      sift d/span/file
+        case some
+          link span-file
+          save diag-file, span-file
+        case none
+          back true
+  fork test, is-equal(diag-file, <>)
+    hold
+      back true
+  fork test, is-equal(diag-file, target-file)
+    hold
+      back true
+  back is-equal(resolve-path(root, diag-file), resolve-path(root, target-file))
+
+# keep every error from any file, and keep warnings only from the checked file unless `include-all` is set
+task filter-scan-diagnostics
+  take root, like text
+  take target-file, like text
+  take diagnostics, like list, like diagnostic
+  take include-all, like boolean
+  like list, like diagnostic
+
+  fork test, include-all
+    hold
+      back diagnostics
+  save kept, make list
+  walk diagnostics
+    take d, like diagnostic
+    fork test, is-equal(severity-text(d/severity), <error>)
+      hold
+        kept/push(d)
+      miss
+        fork test, is-target-warning(root, target-file, d)
+          hold
+            kept/push(d)
+  back kept
+
 task scan-position-json
   take at, like position
   like text
@@ -337,6 +411,44 @@ task scan-close
 
   close-typed-run(make(run-closing, bind(verdict, verdict), bind(counts, counts), bind(next, next)))
 
+task is-sandbox-profile
+  take value, like text
+  like boolean
+  mark private
+
+  back or(is-equal(value, <pure>), or(is-equal(value, <script>), or(is-equal(value, <plugin>), is-equal(value, <local>))))
+
+task resolve-sandbox-policy
+  take root, like text
+  take sandbox-opt, like maybe, like text
+  take allow-list, like list, like text
+  like sandbox-policy
+  mark private
+
+  save base-policy, make-sandbox-policy(<pure>)
+  sift sandbox-opt
+    case some
+      link spec
+      fork test, or(is-equal(spec, <>), is-equal(spec, <true>))
+        hold
+          save base-policy, make-sandbox-policy(<pure>)
+        miss
+          fork test, is-sandbox-profile(spec)
+            hold
+              save base-policy, make-sandbox-policy(spec)
+            miss
+              save policy-path, resolve-path(root, spec)
+              fork test, not(path-exists(policy-path))
+                hold
+                  halt <sandbox policy file not found: {spec}>
+              save base-policy, parse-sandbox-policy(read-whole(policy-path))
+    case none
+      save base-policy, make-sandbox-policy(<pure>)
+  fork test, is-above(allow-list/length, 0)
+    hold
+      back policy-with-allow(base-policy, allow-list)
+  back base-policy
+
 task call-scan
   take input, like scan-ask
   like void
@@ -355,7 +467,7 @@ task call-scan
           print-data(<\{"ok":false,"error":"not-found","file":{scan-quoted(input/file)}\}\n>)
           set-exit-code(1)
         miss
-          open-typed-run(make(run-opening, bind(verb, <scan>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
+          open-typed-run(make(run-opening, bind(verb, <check>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
           # relative to the working folder, the way the file was named
           save looked, relative-path(root, file)
           fork test, is-equal(looked, <>)
@@ -367,8 +479,9 @@ task call-scan
           scan-close(<Nothing scanned>, no-tallies(), <>)
       back
 
+  save include-all-warnings, or(input/all-warnings, is-showing-all())
   save one, scan-once(root, file)
-  save diagnostics, one/diagnostics
+  save diagnostics, filter-scan-diagnostics(root, file, one/diagnostics, include-all-warnings)
   save applied, make list
   save refused, make list
 
@@ -395,7 +508,42 @@ task call-scan
         applied/push(each)
       scan-write(file, done/text)
       save one, scan-once(root, file)
-      save diagnostics, one/diagnostics
+      save diagnostics, filter-scan-diagnostics(root, file, one/diagnostics, include-all-warnings)
+
+  save overall-ok, one/ok
+  save has-sandbox, false
+  sift input/sandbox
+    case some
+      link chosen-sandbox
+      fork test, is-unequal(chosen-sandbox, <false>)
+        hold
+          save has-sandbox, true
+    case none
+      save has-sandbox, false
+  save sandbox-active, or(has-sandbox, or(is-above(input/allow/length, 0), input/audit-capabilities))
+  save audit-text, <>
+  fork test, sandbox-active
+    hold
+      save policy
+        call resolve-sandbox-policy
+          bind root, root
+          bind sandbox-opt, input/sandbox
+          bind allow-list, input/allow
+      save checked-sandbox
+        call check-sandbox-unit
+          bind file, file
+          bind source-text, one/source
+          bind policy, policy
+          bind deck, <root>
+      walk checked-sandbox/findings
+        take sb-finding, like sandbox-finding
+        diagnostics/push(finding-to-diagnostic(sb-finding))
+      fork test, not(checked-sandbox/ok)
+        hold
+          save overall-ok, false
+      fork test, input/audit-capabilities
+        hold
+          save audit-text, format-capability-audit(checked-sandbox/audit)
 
   fork test, json
     hold
@@ -404,14 +552,14 @@ task call-scan
       walk diagnostics
         take d, like diagnostic
         shaped/push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
-      print-data(<{scan-json-answer(one/ok, shaped, fixing, applied, refused)}\n>)
-      fork test, not(one/ok)
+      print-data(<{scan-json-answer(overall-ok, shaped, fixing, applied, refused)}\n>)
+      fork test, not(overall-ok)
         hold
           set-exit-code(1)
       back
 
   # the working folder is the subject, the file a fact
-  open-typed-run(make(run-opening, bind(verb, <scan>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
+  open-typed-run(make(run-opening, bind(verb, <check>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
   walk applied
     take each, like fix
     report-typed(make-typed-item(make(item-input, bind(glyph, <changed>), bind(kind, <change>), bind(verb, <fix>), bind(subject, each/title))))
@@ -435,6 +583,9 @@ task call-scan
       hold
         save errors, add(errors, 1)
   report-problems(problems, root)
+  fork test, and(input/audit-capabilities, is-unequal(audit-text, <>))
+    hold
+      print-data(<{audit-text}\n>)
   save warnings, subtract(diagnostics/length, errors)
   save sure-count, 0
   fork test, not(fixing)
@@ -452,7 +603,7 @@ task call-scan
     hold
       counts/push(count(warnings, <warnings>, <warning>))
   save verdict, <{input/file} does not check>
-  fork test, one/ok
+  fork test, overall-ok
     hold
       save verdict, <{input/file} checks>
   fork test, is-above(sure-count, 0)
@@ -461,6 +612,6 @@ task call-scan
       fork test, is-equal(sure-count, 1)
         hold
           save which, <the one sure fix>
-      scan-close(verdict, counts, <term scan {input/file} --fix, which applies {which}>)
+      scan-close(verdict, counts, <term check {input/file} --fix, which applies {which}>)
       back
   scan-close(verdict, counts, <>)

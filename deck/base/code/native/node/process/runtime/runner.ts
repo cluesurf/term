@@ -24,14 +24,17 @@ const signalNumber = (name: string | null): number =>
     ? 0
     : ((runnerConstants.signals as Record<string, number>)[name] ?? 0)
 
-// the exit code a close answers: the child's own, or 128 plus its signal
+// the exit code a close answers: the child's own, or 128 plus its signal (never 0 when code is null)
 const closeCode = (
   code: number | null,
   name: string | null,
 ): number => {
   const signal = signalNumber(name)
 
-  return signal > 0 ? 128 + signal : (code ?? 0)
+  if (signal > 0) {
+    return 128 + signal
+  }
+  return code !== null ? code : 1
 }
 
 // `group` makes the child lead a new process group (detached), so the limit can signal everything it started

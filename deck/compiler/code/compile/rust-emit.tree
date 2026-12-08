@@ -418,6 +418,8 @@ form rust-state
   link closure-depth, like number
   link current-async, like boolean
   link guard-depth, like number
+  link guard-count, like number
+  link guard-label, like text
   # within a guard's body at this closure level: the labels of the loops opened inside it (`<>` for an unnamed one),
   # and each `turn next` or `halt` written there that leaves through the guard to a loop outside it (`emit-guard`)
   link guard-active, like boolean
@@ -508,6 +510,8 @@ task new-rust-state
       bind closure-depth, 0
       bind current-async, false
       bind guard-depth, 0
+      bind guard-count, 0
+      bind guard-label, <>
       bind guard-active, false
       bind guard-loops, make list
       bind guard-exits, make list
@@ -1464,6 +1468,217 @@ task is-lower-letter
 
   save code, char-code-at(text, 0)
   back and(is-minimum(code, 97), is-maximum(code, 122))
+
+# when a plain owned Vec / stack collection is cloned, its element types are cloned too
+task clone-collection-elements
+  take known, like type
+  take st, like rust-state
+  take facts, like rust-facts
+  mark private
+
+  sift known
+    case array
+      link element
+      note-clone(make(some, element), st, facts)
+    case map
+      link map-key
+      link map-value
+      note-clone(make(some, map-key), st, facts)
+      note-clone(make(some, map-value), st, facts)
+    miss
+      save nothing, 0
+
+form var-type-bag
+  mark shared
+  link types, like hash, like text, like type
+
+# collect checked AST types of variable reads matching `wanted` inside a closure body so captured variables mark only
+# the specific forms they hold instead of tripping the global `clone-generic` cliff
+task collect-var-types-expr
+  take node, like expression
+  take wanted, like hash, like text, like boolean
+  take out, like var-type-bag
+  mark private
+
+  sift node
+    case variable
+      link vn
+      fork test, and(wanted/has(vn), not(out/types/has(vn)))
+        hold
+          sift expression-type(node)
+            case some
+              link known
+              out/types/set(vn, known)
+            case none
+              save nothing, 0
+    case binary
+      link op
+      link left
+      link right
+      collect-var-types-expr(left, wanted, out)
+      collect-var-types-expr(right, wanted, out)
+    case unary
+      link op
+      link operand
+      collect-var-types-expr(operand, wanted, out)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link part-expr
+            collect-var-types-expr(part-expr, wanted, out)
+          case chunk
+            save nothing, 0
+    case array
+      link items
+      walk items
+        take item
+        collect-var-types-expr(item, wanted, out)
+    case map
+      link entries
+      walk entries
+        take entry
+        collect-var-types-expr(entry/key, wanted, out)
+        collect-var-types-expr(entry/value, wanted, out)
+    case record
+      link rec-name
+      link rec-fields
+      link rec-span
+      link rec-type
+      link rec-positional
+      walk rec-fields
+        take field
+        collect-var-types-expr(field/value, wanted, out)
+      walk rec-positional
+        take pos
+        collect-var-types-expr(pos, wanted, out)
+    case member
+      link mem-target
+      link mem-name
+      link mem-index
+      collect-var-types-expr(mem-target, wanted, out)
+      sift mem-index
+        case some
+          link idx
+          collect-var-types-expr(idx, wanted, out)
+        case none
+          save nothing, 0
+    case await
+      link awaited
+      collect-var-types-expr(awaited, wanted, out)
+    case call
+      link call-callee
+      link call-args
+      collect-var-types-expr(call-callee, wanted, out)
+      walk call-args
+        take arg
+        collect-var-types-expr(arg, wanted, out)
+    case closure
+      link cl-params
+      link cl-body
+      collect-var-types-body(cl-body, wanted, out)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take br
+        collect-var-types-expr(br/cond, wanted, out)
+        collect-var-types-expr(br/value, wanted, out)
+      sift otherwise
+        case some
+          link other
+          collect-var-types-expr(other, wanted, out)
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+
+task collect-var-types-body
+  take body, like list, like statement
+  take wanted, like hash, like text, like boolean
+  take out, like var-type-bag
+  mark private
+
+  walk body
+    take stmt
+    sift stmt
+      case let
+        link let-name
+        link let-init
+        collect-var-types-expr(let-init, wanted, out)
+      case assign
+        link target
+        link op
+        link value
+        collect-var-types-expr(target, wanted, out)
+        collect-var-types-expr(value, wanted, out)
+      case expression
+        link expr
+        collect-var-types-expr(expr, wanted, out)
+      case return
+        link ret-val
+        sift ret-val
+          case some
+            link v
+            collect-var-types-expr(v, wanted, out)
+          case none
+            save nothing, 0
+      case throw
+        link thrown
+        collect-var-types-expr(thrown, wanted, out)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take br
+          collect-var-types-expr(br/cond, wanted, out)
+          collect-var-types-body(br/body, wanted, out)
+        sift otherwise
+          case some
+            link b
+            collect-var-types-body(b, wanted, out)
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link wbody
+        collect-var-types-expr(cond, wanted, out)
+        collect-var-types-body(wbody, wanted, out)
+      case for-each
+        link item
+        link index
+        link iterable
+        link fbody
+        collect-var-types-expr(iterable, wanted, out)
+        collect-var-types-body(fbody, wanted, out)
+      case match
+        link subject
+        link cases
+        link otherwise
+        collect-var-types-expr(subject, wanted, out)
+        walk cases
+          take c
+          collect-var-types-body(c/body, wanted, out)
+        sift otherwise
+          case some
+            link b
+            collect-var-types-body(b, wanted, out)
+          case none
+            save nothing, 0
+      case guard
+        link gbody
+        link gcatch
+        collect-var-types-body(gbody, wanted, out)
+        sift gcatch
+          case some
+            link clause
+            collect-var-types-body(clause/body, wanted, out)
+          case none
+            save nothing, 0
+      miss
+        save nothing, 0
 
 # a read just written as a `.clone()`: counted as a clone, not as some other use of its name
 task count-clone
@@ -2665,6 +2880,23 @@ task raise-suffix
       back <.map_err(|e| {framed})?>
   back <.unwrap_or_else(|e| __term_unhandled({framed}))>
 
+# unwrap a raising expression: inside a labeled-block guard, break to the guard label on Err instead of returning from
+# the enclosing function; outside a guard, apply `raise-suffix` as before
+task unwrap-raising
+  take expr, like text
+  take st, like rust-state
+  take site, like text
+  like text
+  mark private
+
+  fork test, is-unequal(st/guard-label, <>)
+    hold
+      fork test, is-equal(site, <>)
+        hold
+          back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> break {st/guard-label} std::result::Result::Err(__e) \})>
+      back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> break {st/guard-label} std::result::Result::Err(__e.at({json-text(site)})) \})>
+  back <{expr}{raise-suffix(st, site)}>
+
 # PREEMPTION BY BUDGET: a loop in an ASYNCHRONOUS task checks a per-thread budget at the top of each turn, left out of
 # a loop whose condition bounds its counter by a small literal
 task budget-check
@@ -2691,13 +2923,15 @@ task budget-check
   save st/budget-uses, add(st/budget-uses, 1)
   back <{pad(depth)}__term_budget().await;\n>
 
-# the read of a module binding, by its kind. A non-scalar one is cloned out of its static or its thread-local at a type
-# this site does not hold, so it counts as a generic clone (item 0029)
-task module-read
+# the read of a module binding, by its kind: records only the concrete form being cloned when `given` is known so
+# unrelated recursive forms keep `Box<T>` instead of tripping `clone-generic`
+task module-read-typed
   take name, like text
+  take given, like maybe, like type
   take st, like rust-state
   take facts, like rust-facts
   like text
+  mark private
 
   fork test, facts/scalar-consts/has(name)
     hold
@@ -2705,7 +2939,7 @@ task module-read
         hold
           back <{module-const-name(name)}.to_string()>
       back module-const-name(name)
-  save st/clone-generic, true
+  note-clone(given, st, facts)
   fork test, facts/module-slots/has(name)
     hold
       back <{module-const-name(name)}.with(|v| v.borrow().clone().unwrap())>
@@ -2713,6 +2947,15 @@ task module-read
     hold
       back <(*{module-const-name(name)}).clone()>
   back <{module-const-name(name)}.with(|v| v.clone())>
+
+task module-read
+  take name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  save absent, make none
+  back module-read-typed(name, absent, st, facts)
 
 # whether every mention of `name` in a body is an argument at a position its task takes borrowed or the target of a
 # field read, outside any closure: then a reference serves for the value
@@ -2981,6 +3224,19 @@ task float-literal
       back <{text}.0>
   back text
 
+# integer literal divisor proven neither 0 nor -1: raw `/` and `%` cannot divide by zero or overflow i64::MIN
+task is-safe-divisor
+  take side, like expression
+  like boolean
+  mark private
+
+  sift side
+    case integer
+      link val
+      back or(is-above(val, 0), is-below(val, -1))
+    miss
+      back false
+
 # a sum, difference or product of two numbers is checked unless proven: `checked_add`, `checked_sub`, `checked_mul`
 task checked-name
   take op, like text
@@ -3186,6 +3442,26 @@ task emit-binary
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
           back <i64::{checked}({left}, {right}).expect("excess: a number past i64")>
+      # checked integer `/` and `%`: zero divisor raises catchable `defect` (parity with TS/Kotlin/Swift), and
+      # `i64::MIN / -1` stops on excess while `i64::MIN % -1` yields 0
+      fork test, and(and(or(is-equal(op, </>), is-equal(op, <%>)), and(is-equal(left-kind, <number>), is-equal(right-kind, <number>))), and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(binary-right))))
+        hold
+          save st/carries, true
+          save left, bare(emit-expr(binary-left, st, facts))
+          save right, bare(emit-expr(binary-right, st, facts))
+          save defect-err, <TermException(Box::new(TermRaised \{ host: "@term/base".to_string(), form: "defect".to_string(), note: "Invalid".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(()), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}))>
+          save on-zero, <__term_unhandled({defect-err})>
+          fork test, is-unequal(st/guard-label, <>)
+            hold
+              save on-zero, <break {st/guard-label} std::result::Result::Err({defect-err})>
+            miss
+              fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+                hold
+                  save on-zero, <return std::result::Result::Err({defect-err})>
+          fork test, is-equal(op, </>)
+            hold
+              back <\{ let __a: i64 = {left}; let __b: i64 = {right}; if __b == 0 \{ {on-zero} \} else \{ __a.checked_div(__b).expect("excess: a number past i64") \} \}>
+          back <\{ let __a: i64 = {left}; let __b: i64 = {right}; if __b == 0 \{ {on-zero} \} else if __b == -1 \{ 0i64 \} else \{ __a % __b \} \}>
       # in a task's unchecked copy, a division whose operands are proven non-negative is unsigned
       fork test, and(and(st/unchecked-ints, or(is-equal(op, </>), is-equal(op, <%>))), facts/is-unsigned-div(node))
         hold
@@ -3573,7 +3849,7 @@ task emit-name
   # a module-level constant lives in a thread_local, cloned out on a read
   fork test, and(facts/module-consts/has(name), not(st/local-names/has(name)))
     hold
-      back module-read(name, st, facts)
+      back module-read-typed(name, given, st, facts)
   # a mutated capture lives in an Rc<RefCell> handle: a read borrows and clones the value out
   fork test, st/cell-vars/has(name)
     hold
@@ -4518,7 +4794,7 @@ task emit-await
         hold
           push(st/awaited-calls, await-expr)
           save inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st)
-          back <{inner}.await{raise-suffix(st, frames-of(await-expr))}>
+          back unwrap-raising(<{inner}.await>, st, frames-of(await-expr))
       sift await-expr
         case call
           link call-callee
@@ -4529,7 +4805,7 @@ task emit-await
                 hold
                   push(st/awaited-calls, await-expr)
                   save inner, pin-await(emit-expr(await-expr, st, facts), await-expr, st)
-                  back <{inner}.await{raise-suffix(st, frames-of(await-expr))}>
+                  back unwrap-raising(<{inner}.await>, st, frames-of(await-expr))
             miss
               save nothing, 0
           # `wait true` on a call whose callee is checked synchronous: the await is dropped. A task's name used as a
@@ -4700,6 +4976,7 @@ task emit-closure
       save st/current-async, closure-async
       save outer-raising, st/current-raising
       save outer-guard-depth, st/guard-depth
+      save outer-guard-label, st/guard-label
       save outer-result, st/current-result
       # a closure into a slot that answers `Result` carries its raise out as a raising task does (decision 089 rule 5).
       # Any other keeps today's shape: a raise in it unwinds to the job, or ends the program
@@ -4722,6 +4999,7 @@ task emit-closure
       save st/value-slot, make none
       save st/current-raising, closure-raising
       save st/guard-depth, 0
+      save st/guard-label, <>
       # a guard around the closure is no guard inside it
       save outer-guard-active, st/guard-active
       save st/guard-active, false
@@ -4867,6 +5145,7 @@ task emit-closure
       save st/closure-depth, subtract(st/closure-depth, 1)
       save st/current-raising, outer-raising
       save st/guard-depth, outer-guard-depth
+      save st/guard-label, outer-guard-label
       save st/guard-active, outer-guard-active
       save st/current-result, outer-result
       save st/current-async, previous-async
@@ -4901,7 +5180,26 @@ task emit-closure
             push(cells, name)
       fork test, is-above(captured/length, 0)
         hold
-          save st/clone-generic, true
+          save wanted-caps, make hash
+          walk captured
+            take name
+            wanted-caps/set(name, true)
+          save cap-bag
+            make var-type-bag
+              bind types, make hash
+          collect-var-types-body(closure-body, wanted-caps, cap-bag)
+          walk captured
+            take name
+            fork test, cap-bag/types/has(name)
+              hold
+                save cap-type, cap-bag/types/get(name)
+                note-clone(make(some, cap-type), st, facts)
+                fork test, or(st/owned-names/has(name), st/stack-names/has(name))
+                  hold
+                    clone-collection-elements(cap-type, st, facts)
+              miss
+                save absent, make none
+                note-clone(absent, st, facts)
       save clones, make list
       walk cells
         take name
@@ -5549,7 +5847,7 @@ task emit-call
                 specs/set(one/form, one)
               fork test, is-equal(callee-name, <fill-form>)
                 hold
-                  back <__fill_{snake(spec/form)}({emit-expr(first-arg(call-args), st, facts)}, String::new()){raise-suffix(st, frames-of(node))}>
+                  back unwrap-raising(<__fill_{snake(spec/form)}({emit-expr(first-arg(call-args), st, facts)}, String::new())>, st, frames-of(node))
               # lent, so the value is still there after its melt
               back <__melt_{snake(spec/form)}(&({emit-expr(first-arg(call-args), st, facts)}))>
             case none
@@ -5867,14 +6165,10 @@ task emit-call
       # a generic trait-method call lowers to a Rust method call through the trait bound
       fork test, and(and(callee-variable, facts/mask-methods/has(callee-name)), is-above(arg-list/length, 0))
         hold
-          save suffix, <>
           save mask, <>
           fork test, facts/mask-of/has(callee-name)
             hold
               save mask, facts/mask-of/get(callee-name)
-          fork test, trait-raises(mask, callee-name, facts)
-            hold
-              save suffix, raise-suffix(st, frames-of(node))
           save rest, make list
           walk arg-list
             take one
@@ -5882,16 +6176,16 @@ task emit-call
             fork test, is-above(at, 0)
               hold
                 push(rest, one)
-          back lend-wrap(<({get(arg-list, 0)}).{snake(callee-name)}({join-texts(rest, <, >)}){suffix}>, hoisted, unit, fresh)
+          save trait-call, <({get(arg-list, 0)}).{snake(callee-name)}({join-texts(rest, <, >)})>
+          fork test, trait-raises(mask, callee-name, facts)
+            hold
+              save trait-call, unwrap-raising(trait-call, st, frames-of(node))
+          back lend-wrap(trait-call, hoisted, unit, fresh)
 
       # a call through a slot that answers `Result` (decisions 086 rule 4 and 089 rule 5)
       fork test, slot-call-raises(node, st)
         hold
           save st/carries, true
-          save slot-suffix, raise-suffix(st, frames-of(node))
-          fork test, is-in-list(st/awaited-calls, node, facts)
-            hold
-              save slot-suffix, <>
           save slot-callee, <>
           sift call-callee
             case member
@@ -5903,7 +6197,11 @@ task emit-call
                   save slot-callee, <({slot-path})>
             miss
               save slot-callee, vname(callee-name)
-          back lend-wrap(<{slot-callee}({args}){slot-suffix}>, hoisted, unit, fresh)
+          save slot-call, <{slot-callee}({args})>
+          fork test, not(is-in-list(st/awaited-calls, node, facts))
+            hold
+              save slot-call, unwrap-raising(slot-call, st, frames-of(node))
+          back lend-wrap(slot-call, hoisted, unit, fresh)
       # a slashed callee is a module path; a field holding a closure is invoked with parens (and cloned out of a
       # `mark shared` borrow before the call so a re-entrant callee can borrow the same cell mutably)
       sift call-callee
@@ -5921,15 +6219,15 @@ task emit-call
         miss
           save nothing, 0
 
-      # a call to a raising task: `?` inside a raising task or a guard, after `.await` where an await wraps it
+      # a call to a raising task: `?` inside a raising task, labeled break inside a guard, after `.await` where an await wraps it
       fork test, and(and(callee-variable, facts/raising/has(callee-name)), not(st/current-params/has(callee-name)))
         hold
-          save suffix, raise-suffix(st, frames-of(node))
-          fork test, is-in-list(st/awaited-calls, node, facts)
+          save raising-call, <{snake(callee-name)}({args})>
+          fork test, not(is-in-list(st/awaited-calls, node, facts))
             hold
-              save suffix, <>
+              save raising-call, unwrap-raising(raising-call, st, frames-of(node))
           # named, never the value: an inlined call's callee carries a task type, and a raising task as a value is adapted
-          back lend-wrap(<{snake(callee-name)}({args}){suffix}>, hoisted, unit, fresh)
+          back lend-wrap(raising-call, hoisted, unit, fresh)
 
       # a callee that is not a name is grouped
       save callee, emit-expr(call-callee, st, facts)
@@ -6498,9 +6796,13 @@ task host-check
   mark private
 
   save raise, <__term_unhandled(__raised)>
-  fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+  fork test, is-unequal(st/guard-label, <>)
     hold
-      save raise, <return std::result::Result::Err(__raised)>
+      save raise, <break {st/guard-label} std::result::Result::Err(__raised)>
+    miss
+      fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+        hold
+          save raise, <return std::result::Result::Err(__raised)>
   save found, <let __found = if __host.is::\<String\>() \{ "a text" \} else if __host.is::\<i64\>() || __host.is::\<f64\>() \{ "a number" \} else if __host.is::\<bool\>() \{ "a boolean" \} else \{ "an object" \};>
   save link, <let __link: std::collections::HashMap\<String, String\> = [("thing".to_string(), "host value".to_string()), ("path".to_string(), "{name}".to_string()), ("reason".to_string(), format!("is \{\} where {wanted} belongs", __found))].into_iter().collect();>
   save raised, <let __raised = TermException(Box::new(TermRaised \{ host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}));>
@@ -7395,7 +7697,7 @@ task emit-return
       fork test, diverges-text(casted)
         hold
           back <{casted};>
-      fork test, is-above(st/guard-depth, 0)
+      fork test, and(is-above(st/guard-depth, 0), is-equal(st/guard-label, <>))
         hold
           back <return std::result::Result::Ok(Some({answer}));>
       fork test, st/current-raising
@@ -7484,6 +7786,9 @@ task emit-throw
       fork test, is-unequal(raise-site, <>)
         hold
           save carrier, <({carrier}).at({json-text(raise-site)})>
+      fork test, is-unequal(st/guard-label, <>)
+        hold
+          back <break {st/guard-label} std::result::Result::Err({carrier});>
       fork test, or(st/current-raising, is-above(st/guard-depth, 0))
         hold
           back <return std::result::Result::Err({carrier});>
@@ -7561,8 +7866,9 @@ task emit-while
     miss
       back <>
 
-# the body runs as a closure returning `Result<Option<T>, TermException>`: a `send back` inside it is `Ok(Some(v))`,
-# falling off the end `Ok(None)`, a raise `Err(e)` that runs the handler
+# the body runs as a labeled block `'__guard_N: { ... }` returning `Result<(), TermException>`: raises break to
+# `'__guard_N` with `Err(e)`, falling off the end yields `Ok(())`, and `return` / `break` / `continue` target the
+# enclosing function or loop natively across arbitrarily nested guards with zero closure allocation (fixes T-0185)
 task emit-guard
   take node, like statement
   take depth, like number
@@ -7576,38 +7882,14 @@ task emit-guard
       link guard-body
       link guard-catch
       save st/carries, true
-      save result, <()>
-      fork test, and(is-unequal(kind-of(st/current-result), <>), is-unequal(kind-of(st/current-result), <unit>))
-        hold
-          save result, spell(st/current-result, facts)
-      # a task answering a fresh list answers the `Vec` itself (its signature's `plain-result`), so the body's answer
-      # is that `Vec` too, never the shared cell `spell` writes (term-self-host-001-1101)
-      fork test, and(and(st/emitting-fresh, is-equal(kind-of(st/current-result), <array>)), is-equal(st/closure-depth, 0))
-        hold
-          save result, <Vec\<{spell-element(st/current-result, facts)}\>>
-      save outer-raising, st/current-raising
+      save st/guard-count, add(st/guard-count, 1)
+      save label, <'__guard_{to-text(st/guard-count)}>
+      save outer-label, st/guard-label
       save st/guard-depth, add(st/guard-depth, 1)
-      save outer-active, st/guard-active
-      save outer-loops, st/guard-loops
-      save outer-exits, st/guard-exits
-      save st/guard-active, true
-      save st/guard-loops, make list
-      save st/guard-exits, make list
+      save st/guard-label, label
       save body, emit-block(guard-body, add(depth, 2), st, facts)
-      save exits, st/guard-exits
-      save st/guard-active, outer-active
-      save st/guard-loops, outer-loops
-      save st/guard-exits, outer-exits
+      save st/guard-label, outer-label
       save st/guard-depth, subtract(st/guard-depth, 1)
-      save returned, <return value>
-      fork test, outer-raising
-        hold
-          save returned, <return std::result::Result::Ok(value)>
-      # inside an outer guard a `return` leaves the outer body's closure or async block, not the task, so the answer
-      # goes on as that body's `Ok(Some(v))` (term-self-host-001-1101)
-      fork test, is-above(st/guard-depth, 0)
-        hold
-          save returned, <return std::result::Result::Ok(Some(value))>
       # the caught value is bound only where the handler reads it
       save handler, <std::result::Result::Err(_) =\> \{\}>
       sift guard-catch
@@ -7623,23 +7905,7 @@ task emit-guard
           save handler, <std::result::Result::Err({bound}) =\> \{\n{handler-body}\n{pad(add(depth, 1))}\}>
         case none
           save nothing, 0
-      # inside an asynchronous body the guard is an async block awaited in place
-      save guarded, <(|| -\> std::result::Result\<Option\<{result}\>, TermException\> \{\n{body}\n{pad(add(depth, 1))}std::result::Result::Ok(None)\n{pad(depth)}\})()>
-      fork test, st/current-async
-        hold
-          save guarded, <(async \{ \n{body}\n{pad(add(depth, 1))}std::result::Result::Ok::\<Option\<{result}\>, TermException\>(None)\n{pad(depth)}\}).await>
-      save matched, <match {guarded} \{\n{pad(add(depth, 1))}std::result::Result::Ok(Some(value)) =\> {returned},\n{pad(add(depth, 1))}std::result::Result::Ok(None) =\> \{\}\n{pad(add(depth, 1))}{handler}\n{pad(depth)}\}>
-      fork test, is-equal(exits/length, 0)
-        hold
-          back matched
-      # the loop exits the body recorded (`loop-exit`), each written here, outside the closure. Not again through an
-      # outer guard: a guard inside a guard does not build on Rust (trap T-0185)
-      save after, make list
-      walk exits
-        take written
-        take at
-        push(after, <if __guard_exit == {to-text(add(at, 1))} \{ {written} \}>)
-      back <\{ let mut __guard_exit: u8 = 0;\n{pad(depth)}{matched}\n{pad(depth)}{join-texts(after, <\n{pad(depth)}>)} \}>
+      back <match {label}: \{\n{body}\n{pad(add(depth, 1))}#[allow(unreachable_code)]\n{pad(add(depth, 1))}std::result::Result::Ok::\<(), TermException\>(())\n{pad(depth)}\} \{\n{pad(add(depth, 1))}std::result::Result::Ok(()) =\> \{\}\n{pad(add(depth, 1))}{handler}\n{pad(depth)}\}>
     miss
       back <>
 
@@ -7782,6 +8048,7 @@ task emit-parallel-for-each
       save entered, facts/enter-parallel()
       save prev-raising, st/current-raising
       save prev-guard-depth, st/guard-depth
+      save prev-guard-label, st/guard-label
       save prev-guard-active, st/guard-active
       save prev-guard-loops, st/guard-loops
       save prev-guard-exits, st/guard-exits
@@ -7827,6 +8094,7 @@ task emit-parallel-for-each
 
       save st/current-raising, true
       save st/guard-depth, 0
+      save st/guard-label, <>
       save st/guard-active, false
       save st/guard-loops, make list
       save st/guard-exits, make list
@@ -7858,6 +8126,7 @@ task emit-parallel-for-each
 
       save st/current-raising, prev-raising
       save st/guard-depth, prev-guard-depth
+      save st/guard-label, prev-guard-label
       save st/guard-active, prev-guard-active
       save st/guard-loops, prev-guard-loops
       save st/guard-exits, prev-guard-exits
@@ -8090,9 +8359,13 @@ task emit-parallel-for-each
   fork test, is-above(fact/raises/length, 0)
     hold
       save raise-action, <__term_unhandled(__p_raised);>
-      fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+      fork test, is-unequal(st/guard-label, <>)
         hold
-          save raise-action, <return std::result::Result::Err(__p_raised);>
+          save raise-action, <break {st/guard-label} std::result::Result::Err(__p_raised);>
+        miss
+          fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+            hold
+              save raise-action, <return std::result::Result::Err(__p_raised);>
       push(out, <{d2}if let Some((_, _, __p_err_bytes)) = __p_err \{ let __p_raised = term_fill_raise(__term_from_code(&__p_err_bytes)).unwrap_or_else(|e| e); {raise-action} \}>)
     miss
       push(out, <{d2}let _ = __p_err;>)

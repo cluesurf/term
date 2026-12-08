@@ -266,7 +266,7 @@ mod runner {
                 before.push((signum, unsafe { signal(signum, IGNORE) }));
             }
             for signum in PASSED {
-                before.push((signum, unsafe { signal(signum, notice as usize) }));
+                before.push((signum, unsafe { signal(signum, notice as *const () as usize) }));
             }
             Held { before }
         }

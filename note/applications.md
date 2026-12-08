@@ -93,9 +93,9 @@ view shelf
   take host, like view
   view h1, <Shelf>
   view form
-    seed method, <post>
+    bind method, <post>
     view input
-      seed name, <title>
+      bind name, <title>
     view button, <Add>
 
 hook /
@@ -148,7 +148,7 @@ Cloudflare Workers return `415` on `Content-Encoding: zstd` request bodies becau
 
 `@term/application/view/reactive` implements fine-grained signals without a virtual DOM (`make-signal`, `read-signal`, `write-signal`, `make-effect`, `make-memo` with `bind fallback`, `batch`, `open-scope`, `close-scope`, `make-root`, `dispose-scope`, `on-cleanup`, `untrack`, `on-mount`). Records use `mark shared` for reference semantics across value-type targets such as Swift.
 
-Inside `view <name>` (`take host, like view`), create raw HTML tags via `view <tag>` (or `node <tag>` if shadowed by a component), reactive text via `read <expr>`, attributes/events via `seed <attr>, <val>` and `seed <event>`, element refs via `name <ref>`, child slots via `site`, conditionals via `fork test`, and loops via `walk list` (`hook next / take site, name x`). Note that `walk list` rebuilds rows rather than keying (`renderEach`), and component list items wrap in `<seed-fragment>`.
+Inside `view <name>` (`take host, like view`), create raw HTML tags via `view <tag>` (or `node <tag>` if shadowed by a component), reactive text via `read <expr>`, attributes and component props via `bind <attr>, <val>`, event handlers via `hook <event>`, element refs via `name <ref>`, child slots via `site`, conditionals via `fork test`, and loops via `walk list` (`hook next / take site, name x`). Note that `walk list` rebuilds rows rather than keying (`renderEach`), and component list items wrap in `<seed-fragment>`.
 
 One `view` definition renders natively with no WebView or JS engine by replacing `page-body()` with `open-root(title, width, height)` and `run-app()` from `@term/application/dom/native/toolkit/dom`:
 
@@ -167,7 +167,7 @@ view counter
   take host, like view
   save count, make-signal(0)
   view button
-    seed click
+    hook click
       write-signal count, add(read-signal(count), 1)
     read <{read-signal(count)}>
 

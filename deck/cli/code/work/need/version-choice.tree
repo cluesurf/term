@@ -10,10 +10,11 @@
 #
 #   1  `+<range>`, the first argument               this command alone
 #   2  TERM_VERSION                                 every command that sees it
-#   3  the nearest deck.tree holding a `need`       its lock.tree's pin while the pin still satisfies it
-#   4  ~/.base/@term/code/need.tree                 the user's default, from `term use`
-#   5  the front, call/term                         else the newest version installed under code/
-#   6  the running term itself                      a Homebrew or source copy, with nothing installed
+#   3  ~/.base/@term/code/override.tree             local directory override, from `term use --local` (walked upward)
+#   4  the nearest deck.tree holding a `need`       its lock.tree's pin while the pin still satisfies it
+#   5  ~/.base/@term/code/need.tree                 the user's global default, from `term use --global`
+#   6  the active launcher, call/term               else the newest version installed under code/
+#   7  the running term itself                      a Homebrew or source copy, with nothing installed
 #
 # THE SHAPES ARE VERSION.TREE'S. A request's `hold` is a `code-hold` and its pin's `code` a `code`, as version.tree
 # parses them and need-choose.tree asks them, on every backend (item term-self-host-001-1732). They were @term/package's
@@ -41,6 +42,11 @@ load @term/base/maybe
 load @term/base/text
   find split
   find trim, name choice-trim
+  find char-count
+  find char-code-at
+  find starts-with
+  find substring
+  find index-of
 
 # node's path.join, dirname and resolve, over `/` on every backend
 load @term/base/path
@@ -214,6 +220,16 @@ form choose-ask
 form version-ask
   link home, like text
   link version, like text
+
+# a local directory override entry in `~/.base/@term/code/override.tree`
+form override-entry
+  link dir, like text
+  link range, like text
+
+# A parsed package target: `@scope/name` and optional version constraint (`1.2.0` or `<>`)
+form package-spec
+  link deck, like text
+  link mark, like text
 
 # a `need` read from one file: none there, one that cannot be used (and why), or the range it writes
 form need-written
@@ -635,7 +651,179 @@ task request-of
     miss
       halt <request-of needs a need that was found>
 
-# The user's default, `need.tree` under the home, written by `term use`
+# Every local directory override stored in `~/.base/@term/code/override.tree`
+task read-overrides
+  take home, like text
+  like list, like override-entry
+
+  save file, choice-join(home, <override.tree>)
+  fork test, not(choice-exists(file))
+    hold
+      back make list
+  save body, <>
+  fork
+    mark unsafe
+    save body, choice-read(file)
+  halt take
+    take problem
+    back make list
+  fork test, is-equal(choice-trim(body), <>)
+    hold
+      back make list
+  save reading, read-tree(file, body)
+  fork test, not(reading/ok)
+    hold
+      back make list
+  save out, like list, like override-entry
+    make list
+  walk reading/forms
+    take form
+    fork test, is-equal(form/head, <override>)
+      hold
+        save dir, filled(form/value)
+        save range, filled(value-of(form, <mark>))
+        fork test, and(is-unequal(dir, <>), is-unequal(range, <>))
+          hold
+            out/push(make(override-entry, bind(dir, dir), bind(range, range)))
+  back out
+
+# Render `~/.base/@term/code/override.tree` from a list of entries
+task override-tree-text
+  take entries, like list, like override-entry
+  like text
+
+  save lines, make list
+  lines/push(<# Local directory overrides. Written by `term use --local`.>)
+  walk entries
+    take entry
+    lines/push(<override \<{entry/dir}\>, mark \<{entry/range}\>>)
+  back <{join(lines, <\n>)}\n>
+
+# Write or replace a local directory override for `dir` in `~/.base/@term/code/override.tree`
+task set-local-override
+  take home, like text
+  take dir, like text
+  take range, like text
+  like boolean
+
+  save target, choice-resolve(choice-cwd(), dir)
+  save existing, read-overrides(home)
+  save next, like list, like override-entry
+    make list
+  save replaced, false
+  walk existing
+    take entry
+    save resolved, choice-resolve(choice-cwd(), entry/dir)
+    fork test, is-equal(resolved, target)
+      hold
+        fork test, not(replaced)
+          hold
+            next/push(make(override-entry, bind(dir, target), bind(range, range)))
+            save replaced, true
+      miss
+        next/push(entry)
+  fork test, not(replaced)
+    hold
+      next/push(make(override-entry, bind(dir, target), bind(range, range)))
+  save file, choice-join(home, <override.tree>)
+  back choice-write(file, override-tree-text(next))
+
+# Remove a local directory override for `dir` from `~/.base/@term/code/override.tree`; true when one was removed
+task clear-local-override
+  take home, like text
+  take dir, like text
+  like boolean
+
+  save target, choice-resolve(choice-cwd(), dir)
+  save existing, read-overrides(home)
+  save kept, like list, like override-entry
+    make list
+  save removed, false
+  walk existing
+    take entry
+    save resolved, choice-resolve(choice-cwd(), entry/dir)
+    fork test, is-equal(resolved, target)
+      hold
+        save removed, true
+      miss
+        kept/push(entry)
+  fork test, not(removed)
+    hold
+      back false
+  save file, choice-join(home, <override.tree>)
+  back and(removed, choice-write(file, override-tree-text(kept)))
+
+# The nearest local directory override in `~/.base/@term/code/override.tree`, walking upward from `cwd`
+task override-request
+  take home, like text
+  take cwd, like text
+  like maybe, like request-found
+
+  save file, choice-join(home, <override.tree>)
+  fork test, not(choice-exists(file))
+    hold
+      back make none
+  save body, <>
+  fork
+    mark unsafe
+    save body, choice-read(file)
+  halt take
+    take problem
+    back make none
+  fork test, is-equal(choice-trim(body), <>)
+    hold
+      back make none
+  save reading, read-tree(file, body)
+  fork test, not(reading/ok)
+    hold
+      save said, <a syntax error>
+      fork test, is-above(reading/diagnostics/length, 0)
+        hold
+          save first-problem, get(reading/diagnostics, 0)
+          save said, first-problem/message
+      back make(some, make(request-found, bind(refuse, make(some, <{file} does not parse: {said}>))))
+
+  save entries, like list, like override-entry
+    make list
+  walk reading/forms
+    take form
+    fork test, is-equal(form/head, <override>)
+      hold
+        save dir-text, filled(form/value)
+        save range-text, filled(value-of(form, <mark>))
+        fork test, and(is-unequal(dir-text, <>), is-unequal(range-text, <>))
+          hold
+            entries/push(make(override-entry, bind(dir, choice-resolve(choice-cwd(), dir-text)), bind(range, range-text)))
+
+  fork test, is-equal(entries/length, 0)
+    hold
+      back make none
+
+  save dir, choice-resolve(choice-cwd(), cwd)
+  walk test
+    hook test, true
+    hook hold
+      walk entries
+        take entry
+        fork test, is-equal(entry/dir, dir)
+          hold
+            save parsed, make(wild, bind(major, 0), bind(minor, -1), bind(patch, -1))
+            fork
+              mark unsafe
+              save parsed, parse-code-hold(entry/range)
+            halt take
+              take problem
+              back make(some, make(request-found, bind(refuse, make(some, <{file}: mark \<{entry/range}\> is not a version or a range>))))
+            save request, make(need-request, bind(source, <override>), bind(text, entry/range), bind(hold, parsed), bind(file, make(some, file)))
+            back make(some, make(request-found, bind(request, make(some, request))))
+      save parent, choice-parent(dir)
+      fork test, is-equal(parent, dir)
+        hold
+          back make none
+      save dir, parent
+  back make none
+
+# The user's default, `need.tree` under the home, written by `term use --global`
 task default-request
   take home, like text
   like request-found
@@ -721,6 +909,14 @@ task read-request
     hold
       back hold-of(<env>, env-range, flag/argv)
 
+  save local-override, override-request(world/home, world/cwd)
+  sift local-override
+    case some
+      link found
+      back make(request-read, bind(request, found/request), bind(argv, flag/argv), bind(refuse, found/refuse))
+    case none
+      save nothing, 0
+
   save project, project-request(world/cwd)
   sift project
     case some
@@ -800,6 +996,91 @@ task request-pin-holds
   like boolean
 
   back pin-holds(pin-in-term(request/pin), request/hold)
+
+# Whether `target` names a Term toolchain version or range (starts with ASCII digit `0`-`9`, e.g. `1.0.0`, `3.0.x`).
+# A package target starts with `@` or contains `/` (e.g. `@some/lib`, `@some/lib@1.2.0`). Zero ambiguity.
+task is-toolchain-spec
+  take target, like text
+  like boolean
+
+  save trimmed, choice-trim(target)
+  fork test, is-equal(char-count(trimmed), 0)
+    hold
+      back false
+  save code, char-code-at(trimmed, 0)
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# Split `@scope/name@1.2.0` into `{ deck: "@scope/name", mark: "1.2.0" }`, keeping `fallback-mark` when no `@ver` suffix
+task split-package-spec
+  take target, like text
+  take fallback-mark, like text
+  like package-spec
+
+  fork test, starts-with(target, <@>)
+    hold
+      save rest, substring(target, 1)
+      save at, index-of(rest, <@>)
+      fork test, is-above(at, 0)
+        hold
+          save deck, substring(target, 0, add(at, 1))
+          save ver, substring(rest, add(at, 1))
+          fork test, is-equal(ver, <>)
+            hold
+              save ver, fallback-mark
+          back make(package-spec, bind(deck, deck), bind(mark, ver))
+      back make(package-spec, bind(deck, target), bind(mark, fallback-mark))
+  save at, index-of(target, <@>)
+  fork test, is-above(at, 0)
+    hold
+      save deck, substring(target, 0, at)
+      save ver, substring(target, add(at, 1))
+      fork test, is-equal(ver, <>)
+        hold
+          save ver, fallback-mark
+      back make(package-spec, bind(deck, deck), bind(mark, ver))
+  back make(package-spec, bind(deck, target), bind(mark, fallback-mark))
+
+# Whether an argv invokes bare version printing (`term -v`, `term -V`, or `term --version` with no subcommand and no
+# help flag). Keeps `term build -v`, `term -v build`, `term check -v`, `term run -v` as `--verbose`, and lets `-h` /
+# `--help` take precedence over version.
+task is-bare-version-flag
+  take words, like list, like text
+  like boolean
+
+  save want-version, false
+  save skip-next, false
+  walk words
+    take word
+    fork test, skip-next
+      hold
+        save skip-next, false
+        turn next
+    fork test, is-equal(word, <-->)
+      hold
+        halt
+    fork test, or(is-equal(word, <--help>), or(is-equal(word, <-h>), is-equal(word, <--hint>)))
+      hold
+        back false
+    fork test, or(is-equal(word, <--version>), or(is-equal(word, <-V>), is-equal(word, <-v>)))
+      hold
+        save want-version, true
+        turn next
+    fork test, or(is-equal(word, <-F>), or(is-equal(word, <--format>), or(is-equal(word, <--log-format>), is-equal(word, <--color>))))
+      hold
+        save skip-next, true
+        turn next
+    fork test, or(is-equal(word, <--timezone>), or(is-equal(word, <--answer>), or(is-equal(word, <--child-output>), or(is-equal(word, <--service>), is-equal(word, <--limit>)))))
+      hold
+        save skip-next, true
+        turn next
+    fork test, starts-with(word, <->)
+      hold
+        fork test, or(starts-with(word, <--format=>), or(starts-with(word, <--color=>), or(starts-with(word, <--timezone=>), or(starts-with(word, <--answer=>), or(starts-with(word, <--child-output=>), or(starts-with(word, <--service=>), starts-with(word, <--limit=>)))))))
+          hold
+            turn next
+        back false
+    back false
+  back want-version
 
 # Record that a command ran on a version today, so `term prune` keeps it. At most one write a day, never a failure:
 # a read-only home must never stop a command

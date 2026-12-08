@@ -8,9 +8,32 @@ Three complete reference applications written in pure Term. Each mirrors a famil
 | [`seek`](./seek) | Simplified `grep` and `ripgrep` | Command-line search tool |
 | [`flux`](./flux) | Conway's Game of Life and cellular automata | Simulation and terminal UI |
 
+## Idioms demonstrated
+
+- Declarative CLI schemas with `hook`, `slot`, and `take` (`seek`, `flux`)
+- Declarative web routes (`hook /`) and server-rendered views with unified `bind`, `hook`, and `site` syntax (`note`, `flux`)
+- Typed `look` stylesheets using `host` design tokens and `case dark` overrides (`note`, `flux`)
+- Compile-time code generation via `tree` and `fuse` (`note`, `seek`, `flux`)
+- Build-time `have`, `must`, and `rule` safety proofs verified by `term prove` (`note`, `seek`, `flux`)
+
+## Common commands
+
+From inside any example folder (`case/note`, `case/seek`, or `case/flux`):
+
+```sh
+term install
+term check code/<entry>.tree
+term check --sandbox pure code/<model>.tree
+term format --check
+term test
+term prove
+term run
+term build --emit rust --compile
+```
+
 ## [`note`](./note)
 
-A full-stack todo app and JSON REST API with persistent storage, server-rendered HTML, declarative styles, build-time safety proofs, and shared views that compile to Web, Rust, iOS UIKit, and Android Jetpack Compose.
+A full-stack todo app and JSON REST API with persistent storage, server-rendered HTML, `host`-token declarative styles with light and dark themes, build-time safety proofs, and shared views that compile to Web, Rust, iOS UIKit, and Android Jetpack Compose.
 
 ## [`seek`](./seek)
 
@@ -18,4 +41,4 @@ A read-only recursive file search CLI built with Term's declarative command-line
 
 ## [`flux`](./flux)
 
-Conway's Game of Life and custom birth/survival cellular automata with classic presets, toroidal and bounded grids, ASCII and Unicode terminal rendering, an interactive web UI, compile-time bounds and population proofs, and identical deterministic output across Node, Rust, Swift, and Kotlin.
+Conway's Game of Life and custom birth/survival cellular automata with classic presets, toroidal and bounded grids, ASCII and Unicode terminal rendering, an interactive web UI styled with `host` design tokens, compile-time bounds and population proofs, and identical deterministic output across Node, Rust, Swift, and Kotlin.

@@ -109,6 +109,11 @@ object websocket {
         termLoop.await(holder.inbox.next())
 
     suspend fun close(holder: SeedWebSocketHolder) {
-        termLoop.await(holder.socket.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, ""))
+        try {
+            termLoop.await(holder.socket.sendClose(java.net.http.WebSocket.NORMAL_CLOSURE, ""))
+        } catch (_: Throwable) {
+            // socket already closed or disconnected
+        }
+        holder.inbox.push(Message("close", ""), terminal = true)
     }
 }

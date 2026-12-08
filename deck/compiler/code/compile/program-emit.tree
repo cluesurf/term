@@ -41,6 +41,7 @@ load @term/base/maybe
 
 load @term/base/text
   find char-count
+  find starts-with
   find ends-with
   find index-of
   find substring
@@ -65,9 +66,22 @@ load ./ts-names
   find to-pascal
   find to-camel
 
+load ./ts-emit
+  find source-map-v3
+  find source-map-url-comment
+
+load ./ts-assemble
+  find source-map-request
+  find assembled-output
+  find no-source-map
+
 load ./ts-program
   find emit-type-script
+  find emit-type-script-with-map
   find new-raise-memo
+
+load ./ts-preludes
+  find shared-runtime-path
 
 load ./module-emit
   find plan-modules
@@ -409,6 +423,29 @@ form typescript-options
   link library
     like maybe, like boolean
     need false
+  link source-map
+    like maybe, like boolean
+    need false
+  link generated-file
+    like maybe, like text
+    need false
+  link map-url
+    like maybe, like text
+    need false
+  # opt-in Term call-frame tracing (`__site` / `__termFrame`): false by default for idiomatic TypeScript
+  link trace-frames
+    like maybe, like boolean
+    need false
+  # optional shared runtime module specifier (e.g. `../deck/term/runtime`); empty keeps preludes inline
+  link runtime-import
+    like maybe, like text
+    need false
+
+# TypeScript emitted from a pending emit, with optional ECMA-426 Source Map v3 sidecar JSON
+form emitted-typescript
+  link code, like text
+  link map, like maybe, like source-map-v3
+  link map-json, like maybe, like text
 
 # what the emitter calls on a refusal it finds (a sole value copied): the build stops with its reason
 task typescript-refused
@@ -418,14 +455,67 @@ task typescript-refused
 
   halt <{reason}>
 
+task default-generated-file
+  take file, like text
+  like text
+  mark private
+
+  fork test, ends-with(file, <.tree>)
+    hold
+      save stem, substring(file, 0, subtract(char-count(file), 5))
+      back <{stem}.ts>
+  back <{file}.ts>
+
+task source-map-request-of
+  take file, like text
+  take options, like typescript-options
+  like source-map-request
+  mark private
+
+  save enabled, false
+  sift options/source-map
+    case some
+      link flag
+      save enabled, flag
+    case none
+      save nothing, 0
+  fork test, not(enabled)
+    hold
+      back no-source-map()
+  save gen-file, default-generated-file(file)
+  sift options/generated-file
+    case some
+      link given-file
+      fork test, is-unequal(given-file, <>)
+        hold
+          save gen-file, given-file
+    case none
+      save nothing, 0
+  save url, <{gen-file}.map>
+  sift options/map-url
+    case some
+      link given-url
+      save url, given-url
+    case none
+      save nothing, 0
+  back
+    make source-map-request
+      bind enabled, true
+      bind generated-file, gen-file
+      bind default-source, file
+      bind map-url, url
+
 # the whole emit of one program with the emitter's defaults (compile/typescript.ts `emitTypeScript` with no options
 # but those given here): no variants, exceptions or runtime names, no context, a raise memo of its own
-task typescript-of
+task typescript-with-map-of
   take program, like list, like statement
   take env, like text
   take library, like boolean
   take wake, like maybe, like list, like warnings-wake-group
-  like text
+  take source-map, like source-map-request
+  take trace-frames, like boolean, fall false
+  take runtime-import, like text, fall <>
+  like assembled-output
   mark private
 
   save no-context, make none
@@ -435,22 +525,42 @@ task typescript-of
   sift wake
     case some
       link given-wake
-      back emit-type-script(program, no-context, no-names, false, no-exceptions, library, env, false, false, given-wake, no-runtime, new-raise-memo(), typescript-refused)
+      back emit-type-script-with-map(program, no-context, no-names, false, no-exceptions, library, env, false, false, given-wake, no-runtime, new-raise-memo(), typescript-refused, source-map, trace-frames, runtime-import)
     case none
       save no-wake, make list
-      back emit-type-script(program, no-context, no-names, false, no-exceptions, library, env, false, false, no-wake, no-runtime, new-raise-memo(), typescript-refused)
+      back emit-type-script-with-map(program, no-context, no-names, false, no-exceptions, library, env, false, false, no-wake, no-runtime, new-raise-memo(), typescript-refused, source-map, trace-frames, runtime-import)
 
-# THE TYPESCRIPT of a pending emit: the raw emit with the emitter's defaults, else the emit with the options the face
-# hands (env, wake, library: `node`, none and false where left out) and the entry's form aliases after it
-task emit-typescript
+# THE TYPESCRIPT AND OPTIONAL SOURCE MAP of a pending emit: raw emit keeps defaults, optimized emit honors options and
+# places any trailing sourceMappingURL comment after entry form aliases
+task emit-typescript-with-map
   take pending, like pending-emit
   take options, like typescript-options
-  like text
+  like emitted-typescript
 
+  save sm-req, source-map-request-of(pending/file, options)
+  save trace-frames, false
+  sift options/trace-frames
+    case some
+      link flag
+      save trace-frames, flag
+    case none
+      save nothing, 0
+  save runtime-import, <>
+  sift options/runtime-import
+    case some
+      link given-runtime
+      save runtime-import, given-runtime
+    case none
+      save nothing, 0
   sift pending/kind
     case raw-emit
       save no-wake, make none
-      back typescript-of(pending/ts-program, <node>, false, no-wake)
+      save raw-out, typescript-with-map-of(pending/ts-program, <node>, false, no-wake, sm-req, trace-frames, runtime-import)
+      back
+        make emitted-typescript
+          bind code, raw-out/code
+          bind map, raw-out/map
+          bind map-json, raw-out/map-json
     miss
       save env, <node>
       sift options/env
@@ -466,8 +576,34 @@ task emit-typescript
           save library, given-library
         case none
           save nothing, 0
-      save text, typescript-of(pending/ts-program, env, library, options/wake)
-      back <{text}{entry-form-aliases(pending/ts-program, pending/file)}>
+      # Defer appending sourceMappingURL until after entry-form-aliases so the comment stays on the last line
+      save inner-req
+        make source-map-request
+          bind enabled, sm-req/enabled
+          bind generated-file, sm-req/generated-file
+          bind default-source, sm-req/default-source
+          bind map-url, <>
+      save built, typescript-with-map-of(pending/ts-program, env, library, options/wake, inner-req, trace-frames, runtime-import)
+      save aliases, entry-form-aliases(pending/ts-program, pending/file)
+      save code, <{built/code}{aliases}>
+      fork test, and(sm-req/enabled, is-unequal(sm-req/map-url, <>))
+        hold
+          save code, <{code}{source-map-url-comment(sm-req/map-url)}\n>
+      back
+        make emitted-typescript
+          bind code, code
+          bind map, built/map
+          bind map-json, built/map-json
+
+# THE TYPESCRIPT of a pending emit: the raw emit with the emitter's defaults, else the emit with the options the face
+# hands (env, wake, library: `node`, none and false where left out) and the entry's form aliases after it
+task emit-typescript
+  take pending, like pending-emit
+  take options, like typescript-options
+  like text
+
+  save out, emit-typescript-with-map(pending, options)
+  back out/code
 
 # ---- the per-module emit (compile/modules.ts) ----
 
@@ -595,7 +731,12 @@ task emit-modules
     walk plan/statements
       take one
       push(statements, one)
-    save module-body, emit-type-script(statements, whole, variants, true, no-exceptions, false, <node>, plan/is-zone, true, no-wake, runtime, raises, typescript-refused)
+    save mod-url, url-for(plan/file)
+    save runtime-url, <>
+    fork test, starts-with(mod-url, <./>)
+      hold
+        save runtime-url, <./{shared-runtime-path()}>
+    save module-body, emit-type-script(statements, whole, variants, true, no-exceptions, false, <node>, plan/is-zone, true, no-wake, runtime, raises, typescript-refused, false, runtime-url)
 
     # the import lines, the hot handle, the body and the hot boundary, each left out when empty
     save pieces, make list

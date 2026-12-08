@@ -170,7 +170,7 @@ Emit standalone library code (omitting host `main` drivers) via `term build --em
 
 | target | `--emit` library file (`--output`) | `--units --output <dir>` layout | host project integration |
 | --- | --- | --- | --- |
-| TypeScript | Single `.ts` ESM module (`node` runtime shims prepended) | Default project build writes per-module `.ts` files under `host/.unit/` and re-exports in `host/` | Import `.ts` directly into Vite, esbuild, `tsx`, or `tsconfig.json` |
+| TypeScript | Single `.ts` ESM module (`node` runtime helpers included) | Default project build writes clean per-module `.ts` files directly under `host/code/` and dependencies under `host/deck/<scope>/<pkg>/` sharing one `host/deck/term/runtime.ts` (zero shims, `<= 96` col pretty-printed) | Import `.ts` directly into Vite, esbuild, `tsx`, or `tsconfig.json` |
 | Rust | Single self-contained `.rs` module | `main.rs` (runtime + `include!("u_<mod>.rs")`) plus `u_<mod>.rs` per unit | Load inside `src/lib.rs` via `include!` or module declarations and pin matching stdlib Cargo dependencies (`num-bigint`, `regex`, `sha2`, `tokio`, `hyper`, `reqwest`) when used |
 | Swift | Single `.swift` module | `Term.swift` (runtime) plus `U_<mod>.swift` per unit sharing one Swift module namespace | Drop `.swift` unit files directly into an Xcode target or SwiftPM target directory |
 | Kotlin | Single `.kt` file (package/imports hoisted to top) | `Term.kt` (runtime) plus `U_<mod>.kt` per unit sharing one Kotlin package | Place `.kt` files under Gradle `src/main/kotlin/` alongside JVM dependencies |

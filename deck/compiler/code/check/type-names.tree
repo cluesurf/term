@@ -30,6 +30,7 @@ load ../parser/diagnostic
   find diagnose
   find diagnostic-input
   find span
+  find nearest
 
 load ../compile/node
   find expression
@@ -224,6 +225,7 @@ task refuse
   take name, like text
   take at, like span
   take where, like text
+  take known, like list, like text
   like void
   mark private
 
@@ -239,7 +241,67 @@ task refuse
     hold
       push(out/found, refusal(file, at, <`like decimal` is the old name of `like float` ({where}): the platform float, which is not base 10>, <write `like float`, or `like big-decimal` from @term/base/decimal for exact base 10. `pnpm term:decimal-migrate --commit` rewrites every one>))
       back
-  push(out/found, refusal(file, at, <the type "{name}" is not defined ({where}). A misspelled type used to be read as no type at all>, <name a form, a mask, or a type parameter the task or form declares with `head`>))
+  save close, nearest(name, known)
+  save hint-text, <name a form, a mask, or a type parameter the task or form declares with `head`>
+  fork test, is-unequal(close, <>)
+    hold
+      save hint-text, <did you mean `{close}`? Otherwise name a form, a mask, or a type parameter declared with `head`>
+  push(out/found, refusal(file, at, <the type "{name}" is not defined ({where}). A misspelled type used to be read as no type at all>, hint-text))
+
+task duplicate-form-refusal
+  take file, like text
+  take at, like span
+  take name, like text
+  take first-line, like number
+  like diagnostic
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make(some, <`{name}` is defined twice in this file, first on line {first-line}>)
+      bind hint, make(some, <remove one of the duplicate `form {name}` definitions, or rename one>)
+  save kind, make duplicate-definition
+  back diagnose(kind, input)
+
+task stray-head-of
+  take expr, like expression
+  like text
+  mark private
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          back name
+        miss
+          back <>
+    case variable
+      back name
+    miss
+      back <>
+
+task stray-directive-refusal
+  take file, like text
+  take at, like span
+  take kind, like text
+  like diagnostic
+  mark private
+
+  save msg, <`lock` belongs in `lock.tree`, not inside a code file>
+  save tip, <`lock.tree` is managed at the package root, not inside a code file>
+  fork test, is-equal(kind, <role>)
+    hold
+      save msg, <`role` belongs in `role.tree` or `base/role.tree`, not inside a code file>
+      save tip, <move `role` declarations into `base/role.tree` (or `role.tree`) at the folder root>
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make(some, msg)
+      bind hint, make(some, tip)
+  back diagnose(make(unexpected-node), input)
 
 task refusal
   take file, like text
@@ -275,7 +337,7 @@ task check-type
     take name
     fork test, and(not(has-text(known, name)), not(has-text(generics, name)))
       hold
-        refuse(out, file, name, at, where)
+        refuse(out, file, name, at, where, known)
 
 task check-type-names
   take program, like list, like statement
@@ -287,9 +349,36 @@ task check-type-names
   save targets/{file}, true
   back check-type-names-in(program, targets)
 
+task check-body-type-names
+  take out, like refusals
+  take file, like text
+  take known, like list, like text
+  take stmts, like list, like statement
+  take type-params, like list, like text
+  take where, like text
+  mark private
+
+  walk statements-in(stmts)
+    take inner-stmt
+    sift inner-stmt
+      case let
+        check-type(out, file, known, inner-stmt/type, type-params, inner-stmt/span, where)
+      miss
+        turn next
+  walk expressions-in(stmts)
+    take inner-expr
+    sift inner-expr
+      case closure
+        walk inner-expr/params
+          take cparam
+          check-type(out, file, known, cparam/type, type-params, inner-expr/span, where)
+        check-type(out, file, known, inner-expr/result, type-params, inner-expr/span, where)
+      miss
+        turn next
+
 task check-type-names-in
   take program, like list, like statement
-  take targets, like hash, like text, like boolean
+  take target-files, like hash, like text, like boolean
   like list, like diagnostic
 
   save known, given-names()
@@ -333,24 +422,40 @@ task check-type-names-in
       bind found, make list
       bind keys, make list
 
-  # the forms by name, the last of a name winning, for a method's owner
+  # the forms by name, the last of a name winning, for a method's owner, plus top-level value names so stray `role`/`lock`
+  # checks never fire on a file that defines its own `task role` or `task lock`
   save form-names, make list
   save form-params, make list
+  save defined-values, make list
   walk program
     take one
     sift one
       case record-type
         push(form-names, name)
         push(form-params, params)
+        push(defined-values, name)
+      case function
+        push(defined-values, name)
+      case let
+        push(defined-values, name)
+      case bind
+        push(defined-values, name)
+      case native
+        fork test, is-unequal(alias, <>)
+          hold
+            push(defined-values, alias)
       miss
         turn next
+
+  save seen-forms, like hash, like text, like number
+    make hash
 
   walk program
     take one
     sift one
       case function
         save stmt-file, file-of(span)
-        fork test, or(not(targets/has(stmt-file)), stub)
+        fork test, or(not(target-files/has(stmt-file)), stub)
           hold
             turn next
         save task-span, span
@@ -442,22 +547,95 @@ task check-type-names-in
                   save at, task-span
           check-type(out, stmt-file, known, param-type, type-params, at, where)
         check-type(out, stmt-file, known, written-result, type-params, task-span, where)
+        # also check declared type annotations on `let` bindings and closure parameters/results inside the body
+        check-body-type-names(out, stmt-file, known, body, type-params, where)
+
+      # top-level `host`/`save` binding and any closure inside its initializer
+      case let
+        save stmt-file, file-of(span)
+        fork test, not(target-files/has(stmt-file))
+          hold
+            turn next
+        save no-params, make list
+        save let-where, <in `{name}`>
+        check-type(out, stmt-file, known, type, no-params, span, let-where)
+        save single, make list
+        push(single, one)
+        check-body-type-names(out, stmt-file, known, single, no-params, let-where)
+
+      # `mask` task signatures and fields
+      case mask
+        save stmt-file, file-of(span)
+        fork test, not(target-files/has(stmt-file))
+          hold
+            turn next
+        save mask-params, make list
+        walk heads
+          take h
+          push(mask-params, h/name)
+        save mask-where, <in the mask `{name}`>
+        walk fields
+          take field
+          check-type(out, stmt-file, known, make(some, field/type), mask-params, field-span(field/span, span), mask-where)
+        walk tasks
+          take mtask
+          walk mtask/signature/params
+            take mparam
+            check-type(out, stmt-file, known, mparam/type, mask-params, span, mask-where)
+          check-type(out, stmt-file, known, mtask/signature/result, mask-params, span, mask-where)
+
+      # native `bind` declaration parameter and result types
+      case bind
+        save stmt-file, file-of(span)
+        fork test, not(target-files/has(stmt-file))
+          hold
+            turn next
+        save bind-params, make list
+        walk generics
+          take generic
+          push(bind-params, generic/name)
+        save bind-where, <in `{name}`>
+        walk params
+          take bparam
+          check-type(out, stmt-file, known, bparam/type, bind-params, span, bind-where)
+        check-type(out, stmt-file, known, result, bind-params, span, bind-where)
+
+      # `view` component parameters
+      case view
+        save stmt-file, file-of(span)
+        fork test, not(target-files/has(stmt-file))
+          hold
+            turn next
+        save no-params, make list
+        save view-where, <in `{name}`>
+        walk params
+          take vparam
+          check-type(out, stmt-file, known, vparam/type, no-params, span, view-where)
 
       # `suit <form>` wears a mask for a form declared apart from it, so the form must exist somewhere in the build
       case instance
         save stmt-file, file-of(span)
-        fork test, or(not(targets/has(stmt-file)), has-text(known, target))
+        fork test, or(not(target-files/has(stmt-file)), has-text(known, target))
           hold
             turn next
         push(out/found, refusal(stmt-file, span, <`suit {target}` wears "{mask}" for the form "{target}", which this build does not have>, <declare `form {target}`, or load the file that does>))
 
       case record-type
         save stmt-file, file-of(span)
-        fork test, not(targets/has(stmt-file))
+        fork test, not(target-files/has(stmt-file))
           hold
             turn next
         save form-span, span
         save form-name, name
+        save written-name, written-form-name(form-name)
+        fork test, and(is-equal(stub-export, <>), not(ends-with(stmt-file, </css/form.tree>)))
+          hold
+            save form-key, <{stmt-file}:{form-name}>
+            fork test, seen-forms/has(form-key)
+              hold
+                push(out/found, duplicate-form-refusal(stmt-file, form-span, written-name, seen-forms/get(form-key)))
+              miss
+                save seen-forms/{form-key}, add(form-span/start/line, 1)
         save where, <in the form `{form-name}`>
         # a form's type-level parameters: bare `head` params plus any `head` whose type is a universe or type family
         # (`head p, like hold`, `head a, like, rank u`, `head p, like task ... like hold`)
@@ -507,6 +685,17 @@ task check-type-names-in
         fork test, and(is-above(params/length, 0), any-bare)
           hold
             push(out/found, self-without-parameters(stmt-file, form-span, form-name, params))
+
+      # stray `role` or `lock` directive pasted into a code file even when compiled without a module resolver
+      case expression
+        save stmt-file, file-of(span)
+        fork test, not(target-files/has(stmt-file))
+          hold
+            turn next
+        save stray-word, stray-head-of(expr)
+        fork test, and(or(is-equal(stray-word, <role>), is-equal(stray-word, <lock>)), not(has-text(defined-values, stray-word)))
+          hold
+            push(out/found, stray-directive-refusal(stmt-file, span, stray-word))
       miss
         turn next
 
@@ -582,7 +771,7 @@ task check-type-names-in
     sift one
       case function
         save stmt-file, file-of(span)
-        fork test, or(not(targets/has(stmt-file)), stub)
+        fork test, or(not(target-files/has(stmt-file)), stub)
           hold
             turn next
         save shown, name
@@ -595,7 +784,7 @@ task check-type-names-in
         refuse-made-exceptions(out, stmt-file, body, <in `{shown}`>, exception-forms, case-names)
       case let
         save stmt-file, file-of(span)
-        fork test, not(targets/has(stmt-file))
+        fork test, not(target-files/has(stmt-file))
           hold
             turn next
         save top, make list
@@ -609,7 +798,7 @@ task check-type-names-in
     sift one
       case function
         save stmt-file, file-of(span)
-        fork test, or(not(targets/has(stmt-file)), stub)
+        fork test, or(not(target-files/has(stmt-file)), stub)
           hold
             turn next
         save task-span, span

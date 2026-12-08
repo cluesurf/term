@@ -6,12 +6,16 @@ type SeedChannel = {
   // than an empty slot
   queue: { value: unknown }[]
   waiters: ((value: unknown) => void)[]
+  closed: boolean
 }
 
 const channel = {
-  make: (): SeedChannel => ({ queue: [], waiters: [] }),
+  make: (): SeedChannel => ({ queue: [], waiters: [], closed: false }),
 
   send: (target: SeedChannel, item: unknown): Promise<void> => {
+    if (target.closed) {
+      return Promise.resolve()
+    }
     const waiter = target.waiters.shift()
 
     if (waiter) {
@@ -29,10 +33,21 @@ const channel = {
 
       if (held) {
         ok(held.value)
+      } else if (source.closed) {
+        ok(undefined)
       } else {
         source.waiters.push(ok)
       }
     }),
 
-  close: (_target: SeedChannel): Promise<void> => Promise.resolve(),
+  close: (target: SeedChannel): Promise<void> => {
+    if (!target.closed) {
+      target.closed = true
+      const waiters = target.waiters.splice(0, target.waiters.length)
+      for (const waiter of waiters) {
+        waiter(undefined)
+      }
+    }
+    return Promise.resolve()
+  },
 }

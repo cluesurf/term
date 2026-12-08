@@ -14,7 +14,8 @@ export type TermTestCounts = { tests: number; passed: number; failed: number; sk
 export type TermTestResult = { ok: boolean; pass: number; fail: number; note: string }
 
 const VERDICT = /(?:Tests passed|Test run failed|Every test was skipped)\b/
-const TOTAL = /(\d+) tests? · (\d+) passed/
+const TOTAL = /([\d,]+) tests? · ([\d,]+) passed/
+const digits = (text: string | undefined): number => Number((text ?? '0').replace(/,/g, ''))
 
 // the colours a terminal run draws, which a run under the gate can still carry (FORCE_COLOR)
 const plain = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, '')
@@ -43,14 +44,14 @@ export function termTestCounts(output: string): TermTestCounts | undefined {
       continue
     }
 
-    const count = (pattern: RegExp): number => Number(pattern.exec(line)?.[1] ?? 0)
+    const count = (pattern: RegExp): number => digits(pattern.exec(line)?.[1])
 
     return {
-      tests: Number(total[1]),
-      passed: Number(total[2]),
-      failed: count(/(\d+) failed/),
-      skipped: count(/(\d+) skipped/),
-      broken: count(/(\d+) files? did not build/),
+      tests: digits(total[1]),
+      passed: digits(total[2]),
+      failed: count(/([\d,]+) failed/),
+      skipped: count(/([\d,]+) skipped/),
+      broken: count(/([\d,]+) files? did not build/),
     }
   }
 

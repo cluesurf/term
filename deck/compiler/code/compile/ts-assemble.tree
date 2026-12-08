@@ -69,6 +69,7 @@ load ./ts-preludes
   find text-prelude
   find list-prelude
   find cover-prelude
+  find shared-runtime-imports
 
 load ../term/quote
   find json-quote
@@ -76,6 +77,16 @@ load ../term/quote
 load ./worker-dispatch
   find worker-entries
   find ts-worker-dispatch
+
+load ./ts-emit
+  find emitted-chunk
+  find source-map-v3
+  find build-source-map-for-statements
+  find source-map-json
+  find source-map-url-comment
+
+load ./code-format
+  find format-emitted-code
 
 # what the emitter's facts and the assembly read of a program
 form ts-tables
@@ -129,6 +140,40 @@ form emit-flags
   link parallel-turns, like list, like text
   link fieldless, like hash, like text, like text
   link guards, like hash, like text, like text
+
+# opt-in Source Map v3 emission settings: `enabled` false keeps emitted TypeScript byte-for-byte unchanged
+form source-map-request
+  link enabled, like boolean
+  link generated-file, like text
+  link default-source, like text
+  link map-url, like text
+
+# an assembled TypeScript module paired with its optional ECMA-426 Source Map v3
+form assembled-output
+  link code, like text
+  link map, like maybe, like source-map-v3
+  link map-json, like maybe, like text
+
+task no-source-map
+  like source-map-request
+
+  back
+    make source-map-request
+      bind enabled, false
+      bind generated-file, <>
+      bind default-source, <>
+      bind map-url, <>
+
+task newline-count
+  take given, like text
+  like number
+  mark private
+
+  fork test, is-equal(given, <>)
+    hold
+      back 0
+  save parts, split(given, <\n>)
+  back subtract(parts/length, 1)
 
 # ---- reading a statement ----
 
@@ -614,10 +659,8 @@ task key-tag
       back to-member(tables/tag-by-owner/get(owner))
   back to-member(<form>)
 
-# A TypeScript module from a program read into `tables`: its imports, its statements (the last of each declared name),
-# the fast and reusing copies the emitter asked for, the preludes its code needs, the field-less constants and guards,
-# and the wake chain
-task assemble-type-script
+# A TypeScript module from a program read into `tables`, with optional ECMA-426 Source Map v3 generation
+task assemble-type-script-with-map
   take tables, like ts-tables
   take env, like text
   take export-constants, like boolean
@@ -653,10 +696,16 @@ task assemble-type-script
   take flags-of
     like task
       like emit-flags
-  like text
+  take source-map, like source-map-request
+  take runtime-import, like text, fall <>
+  like assembled-output
 
   save program, tables/program
-  save imports, module-imports(program, tables/binds, env)
+  save raw-imports, module-imports(program, tables/binds, env)
+  save imports, make list
+  walk raw-imports
+    take imp
+    push(imports, format-emitted-code(imp, 96, true))
 
   # the last of each declared name: a generated binding's overloads and a recurring interface would be declared twice
   save emittable, make list
@@ -678,6 +727,7 @@ task assemble-type-script
 
   save fall-names, fall-reached(emittable)
   save lines, make list
+  save chunks, make list
   walk emittable
     take one
     take index
@@ -691,7 +741,11 @@ task assemble-type-script
         save written, <export {written}>
     fork test, is-above(written/length, 0)
       hold
-        push(lines, written)
+        save formatted, format-emitted-code(written, 96, true)
+        push(lines, formatted)
+        fork test, source-map/enabled
+          hold
+            push(chunks, make(emitted-chunk, bind(node, one), bind(text, formatted)))
 
   # each task a guarded loop calls unchecked, once more with no overflow checks
   walk fast-tasks()
@@ -699,7 +753,11 @@ task assemble-type-script
     sift task-named(emittable, name)
       case some
         link found
-        push(lines, <export {unchecked-of(found, <{name}-fast>)}>)
+        save fast-written, format-emitted-code(<export {unchecked-of(found, <{name}-fast>)}>, 96, true)
+        push(lines, fast-written)
+        fork test, source-map/enabled
+          hold
+            push(chunks, make(emitted-chunk, bind(node, found), bind(text, fast-written)))
       case none
         turn next
 
@@ -709,84 +767,99 @@ task assemble-type-script
     sift task-named(emittable, name)
       case some
         link found
-        push(lines, <export {reusing-of(found)}>)
+        save reuse-written, format-emitted-code(<export {reusing-of(found)}>, 96, true)
+        push(lines, reuse-written)
+        fork test, source-map/enabled
+          hold
+            push(chunks, make(emitted-chunk, bind(node, found), bind(text, reuse-written)))
       case none
         turn next
 
   save flags, flags-of()
   save class-prelude, exception-prelude()
   save prelude, make list
-
-  # the exception class rides in front of the first module that raises or declares one
-  fork test, is-above(tables/exceptions/keys()/length, 0)
-    hold
-      save declares, false
-      walk program
-        take one
-        fork test, chains-exception(one)
-          hold
-            save declares, true
-      fork test, declares
-        hold
-          push(prelude, class-prelude)
-
-  # a raise and a frame are written through the class and its helpers, so they bring it when nothing else did
-  fork test, flags/flow-used
-    hold
-      fork test, is-equal(has-text(prelude, class-prelude), false)
-        hold
-          save prelude, with-first(prelude, class-prelude)
-
-  # the form walk raises through the class, so it brings the class when nothing else did. The exception codec fills and
-  # melts a raise's props through it, so it brings both
+  save shared-runtime, is-unequal(runtime-import, <>)
   save codec-used, is-unequal(flags/raise-codec, <>)
-  fork test, or(or(flags/form-walk-used, codec-used), flags/parallel-used)
+
+  fork test, not(shared-runtime)
     hold
-      fork test, is-equal(has-text(prelude, class-prelude), false)
+      # the exception class rides in front of the first module that raises or declares one
+      fork test, is-above(tables/exceptions/keys()/length, 0)
         hold
-          save prelude, with-first(prelude, class-prelude)
-      push(prelude, form-walk-prelude())
-  fork test, codec-used
-    hold
-      push(prelude, raise-codec-prelude(flags/raise-codec))
-  fork test, flags/parallel-used
-    hold
-      push(prelude, parallel-prelude())
+          save declares, false
+          walk program
+            take one
+            fork test, chains-exception(one)
+              hold
+                save declares, true
+          fork test, declares
+            hold
+              push(prelude, class-prelude)
 
-  fork test, flags/inspect-used
-    hold
-      push(prelude, inspect-prelude())
-
-  fork test, flags/maybe-field-used
-    hold
-      push(prelude, maybe-field-prelude())
-
-  fork test, flags/link-key-used
-    hold
-      push(prelude, link-key-prelude(acronyms()))
-
-  fork test, flags/host-used
-    hold
-      fork test, is-equal(has-text(prelude, class-prelude), false)
+      # a raise and a frame are written through the class and its helpers, so they bring it when nothing else did
+      fork test, flags/flow-used
         hold
-          save prelude, with-first(prelude, class-prelude)
-      push(prelude, host-value-prelude())
+          fork test, is-equal(has-text(prelude, class-prelude), false)
+            hold
+              save prelude, with-first(prelude, class-prelude)
 
-  fork test, flags/int-used
-    hold
-      push(prelude, int-prelude(has-text(prelude, class-prelude)))
+      # the form walk raises through the class, so it brings the class when nothing else did. The exception codec fills and
+      # melts a raise's props through it, so it brings both
+      fork test, or(or(flags/form-walk-used, codec-used), flags/parallel-used)
+        hold
+          fork test, is-equal(has-text(prelude, class-prelude), false)
+            hold
+              save prelude, with-first(prelude, class-prelude)
+          push(prelude, form-walk-prelude())
+      fork test, codec-used
+        hold
+          push(prelude, raise-codec-prelude(flags/raise-codec))
+      fork test, flags/parallel-used
+        hold
+          push(prelude, parallel-prelude())
 
-  fork test, flags/equal-used
-    hold
-      push(prelude, equal-prelude())
+      fork test, flags/inspect-used
+        hold
+          push(prelude, inspect-prelude())
 
-  fork test, flags/text-used
-    hold
-      push(prelude, text-prelude(join(lines, <\n>)))
+      fork test, flags/maybe-field-used
+        hold
+          push(prelude, maybe-field-prelude())
 
-  fork test, flags/list-used
-    hold
-      push(prelude, list-prelude(has-text(prelude, class-prelude)))
+      fork test, flags/link-key-used
+        hold
+          push(prelude, link-key-prelude(acronyms()))
+
+      fork test, flags/host-used
+        hold
+          fork test, is-equal(has-text(prelude, class-prelude), false)
+            hold
+              save prelude, with-first(prelude, class-prelude)
+          push(prelude, host-value-prelude())
+
+      fork test, flags/int-used
+        hold
+          push(prelude, int-prelude(has-text(prelude, class-prelude)))
+
+      fork test, flags/equal-used
+        hold
+          push(prelude, equal-prelude())
+
+      fork test, flags/text-used
+        hold
+          push(prelude, text-prelude(join(lines, <\n>)))
+
+      fork test, flags/list-used
+        hold
+          push(prelude, list-prelude(has-text(prelude, class-prelude)))
+    miss
+      # shared runtime mode: keep only module-specific preludes inline; shared helpers come from `runtime-import`
+      fork test, codec-used
+        hold
+          push(prelude, raise-codec-prelude(flags/raise-codec))
+      fork test, flags/inspect-used
+        hold
+          push(prelude, inspect-prelude())
 
   # the field-less variants' constants, ahead of every use, each keyed `<owner>/<case>` and tagged as its own form
   # declares (decision 061)
@@ -834,7 +907,7 @@ task assemble-type-script
       push(woken, <export function wakeHive(): void \{\n{join(groups, <\n>)}\n  ;(globalThis as \{ __termRaise?: (e: unknown) =\> void \}).__termRaise = (e) =\> \{\n    const x = e as \{ host: string; form: string; note: string \}\n    hiveTell(\{ host: x.host, kind: "exception", name: x.form, site: "", base: x \})\n  \}\n\}>)
 
   # a module that raises through the class without declaring an exception form of its own brings the class too
-  fork test, is-equal(has-text(prelude, class-prelude), false)
+  fork test, and(not(shared-runtime), is-equal(has-text(prelude, class-prelude), false))
     hold
       save raises, false
       save raise-text, <new {exception-class()}(>
@@ -850,18 +923,59 @@ task assemble-type-script
   # a coverage probe (ir/cover.tree) calls the set's writer, which rides in when one is written. A probe is always
   # `__termCoverHit("<key>")` (ts-emit.tree): the bare name with `(` also matched the compiler's own ports, whose
   # strings hold it, and gave each a `__termCover ??=` it never uses (count-defaulting-writes)
-  save probes, false
-  walk lines
-    take line
-    fork test, contains(line, <__termCoverHit(">)
-      hold
-        save probes, true
-  fork test, probes
+  fork test, not(shared-runtime)
     hold
-      push(prelude, cover-prelude())
+      save probes, false
+      walk lines
+        take line
+        fork test, contains(line, <__termCoverHit(">)
+          hold
+            save probes, true
+      fork test, probes
+        hold
+          push(prelude, cover-prelude())
+
+  fork test, shared-runtime
+    hold
+      save raises-any, false
+      save probes-any, false
+      save raise-text, <new {exception-class()}(>
+      walk lines
+        take line
+        fork test, contains(line, raise-text)
+          hold
+            save raises-any, true
+        fork test, contains(line, <__termCoverHit(">)
+          hold
+            save probes-any, true
+      save needs-runtime, or(or(or(flags/flow-used, raises-any), or(flags/form-walk-used, codec-used)), or(or(flags/parallel-used, flags/maybe-field-used), or(or(flags/link-key-used, flags/host-used), or(or(flags/int-used, flags/equal-used), or(or(flags/text-used, flags/list-used), probes-any)))))
+      fork test, needs-runtime
+        hold
+          save scan-parts, make list
+          walk prelude
+            take one
+            push(scan-parts, one)
+          walk lines
+            take one
+            push(scan-parts, one)
+          walk flags/parallel-turns
+            take one
+            push(scan-parts, one)
+          walk woken
+            take one
+            push(scan-parts, one)
+          save needed, shared-runtime-imports(join(scan-parts, <\n>))
+          fork test, is-above(needed/length, 0)
+            hold
+              push(imports, format-emitted-code(<import \{ {join(needed, <, >)} \} from "{runtime-import}">, 96, true))
+
+  save formatted-prelude, make list
+  walk prelude
+    take one
+    push(formatted-prelude, format-emitted-code(one, 96, true))
 
   save parts, make list
-  walk prelude
+  walk formatted-prelude
     take one
     push(parts, one)
   walk lines
@@ -869,10 +983,10 @@ task assemble-type-script
     push(parts, one)
   walk flags/parallel-turns
     take one
-    push(parts, one)
+    push(parts, format-emitted-code(one, 96, true))
   walk woken
     take one
-    push(parts, one)
+    push(parts, format-emitted-code(one, 96, true))
   # the worker entries by name, when the module declares one (ruling 1747)
   save worker-names, worker-entries(program)
   fork test, is-above(worker-names/length, 0)
@@ -881,13 +995,81 @@ task assemble-type-script
       walk worker-names
         take name
         push(worker-spelled, to-camel(name))
-      push(parts, ts-worker-dispatch(worker-names, worker-spelled))
+      push(parts, format-emitted-code(ts-worker-dispatch(worker-names, worker-spelled), 96, true))
   save body, <{join(parts, <\n\n>)}\n>
-
+  save code, body
   fork test, is-above(imports/length, 0)
     hold
-      back <{join(imports, <\n>)}\n\n{body}>
-  back body
+      save code, <{join(imports, <\n>)}\n\n{body}>
+
+  fork test, not(source-map/enabled)
+    hold
+      back
+        make assembled-output
+          bind code, code
+          bind map, make none
+          bind map-json, make none
+
+  save line-offset, 0
+  fork test, is-above(imports/length, 0)
+    hold
+      save line-offset, add(line-offset, add(newline-count(join(imports, <\n>)), 2))
+  fork test, is-above(formatted-prelude/length, 0)
+    hold
+      save line-offset, add(line-offset, add(newline-count(join(formatted-prelude, <\n\n>)), 2))
+  save built-map, build-source-map-for-statements(source-map/generated-file, source-map/default-source, chunks, line-offset, 2)
+  save built-json, source-map-json(built-map)
+  fork test, is-unequal(source-map/map-url, <>)
+    hold
+      save code, <{code}{source-map-url-comment(source-map/map-url)}\n>
+  back
+    make assembled-output
+      bind code, code
+      bind map, make(some, built-map)
+      bind map-json, make(some, built-json)
+
+# A TypeScript module from a program read into `tables`: its imports, its statements (the last of each declared name),
+# the fast and reusing copies the emitter asked for, the preludes its code needs, the field-less constants and guards,
+# and the wake chain
+task assemble-type-script
+  take tables, like ts-tables
+  take env, like text
+  take export-constants, like boolean
+  take wake-given, like boolean
+  take wake-of
+    like task
+      like list, like assembled-wake-group
+  take statement-of
+    like task
+      take node, like statement
+      like text
+  take unchecked-of
+    like task
+      take node, like statement
+      take name, like text
+      like text
+  take reusing-of
+    like task
+      take node, like statement
+      like text
+  take tag-of
+    like task
+      take variant, like text
+      like text
+  take fast-tasks
+    like task
+      like list, like text
+  take reuse-tasks
+    like task
+      like list, like text
+  take flags-of
+    like task
+      like emit-flags
+  take runtime-import, like text, fall <>
+  like text
+
+  save assembled, assemble-type-script-with-map(tables, env, export-constants, wake-given, wake-of, statement-of, unchecked-of, reusing-of, tag-of, fast-tasks, reuse-tasks, flags-of, no-source-map(), runtime-import)
+  back assembled/code
 
 # a list with one text put first
 task with-first
