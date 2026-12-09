@@ -329,9 +329,14 @@ export function render(scope: Record<string, string[]>): string {
     '',
     '# the files of each kind, by kind, in the order the walk wrote them',
     'task cache-scope',
-    '  like hash, like text, like list, like text',
+    '  like hash',
+    '    like text',
+    '    like list, like text',
     '',
-    '  save scope, like hash, like text, like list, like text',
+    '  save scope',
+    '    like hash',
+    '      like text',
+    '      like list, like text',
     '    make hash',
   ]
 
