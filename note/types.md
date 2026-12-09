@@ -13,9 +13,18 @@ Term runs two static checkers in sequence before emitting code: a **surface infe
 | `void` | Unit / no value | `void` | `()` | `Void` | `Unit` |
 | `bytes` | Raw byte buffer | `Uint8Array` | `Vec<u8>` | `[UInt8]` | `ByteArray` |
 | `like list, like T` | Ordered mutable list | `T[]` | `Rc<RefCell<Vec<T>>>` | `SeedList<T>` | `MutableList<T>` |
-| `like hash, like K, like V` | Insertion-ordered map | `Map<K, V>` | `Rc<RefCell<TermMap<K, V>>>` | `SeedMap<K, V>` | `MutableMap<K, V>` |
+| `like hash` (children `like K`, `like V`) | Insertion-ordered map | `Map<K, V>` | `Rc<RefCell<TermMap<K, V>>>` | `SeedMap<K, V>` | `MutableMap<K, V>` |
 
-Write annotations with `like` on `take` (parameters), `link`/`slot` (fields), and as a standalone line under `task` for the return type. Under `mark concise` in `role.tree`, `list T` shortens `like list, like T`.
+Write annotations with `like` on `take` (parameters), `link`/`slot` (fields), and as a standalone line under `task` for the return type. Multi-argument generic types such as `hash` and `result` take their type arguments as indented sibling `like` children (never comma-chained, since a comma nests the next `like` inside the previous one):
+
+```term
+take headers
+  like hash
+    like text
+    like text
+```
+
+Under `mark concise` in `role.tree`, `list T` shortens `like list, like T`.
 
 ### Numeric types and ranges
 
