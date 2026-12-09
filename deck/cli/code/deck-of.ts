@@ -16,6 +16,22 @@ import { manifestLineOf, manifestMark } from '@term/cli/code/work/small/manifest
 
 type Deck = { name: string; root: string; readonly mark: string }
 
+function manifestFileIn(dir: string): string | undefined {
+  const termPath = path.join(dir, 'deck.term')
+
+  if (existsSync(termPath)) {
+    return termPath
+  }
+
+  const treePath = path.join(dir, 'deck.tree')
+
+  if (existsSync(treePath)) {
+    return treePath
+  }
+
+  return undefined
+}
+
 // THE MARK A CONSOLE LOWERED FROM `dir` SHOWS (term/compiler decision 018, as work/build/deck-finding.tree
 // console-mark-at answers it): the mark of the nearest deck at or above `dir` whose manifest's `line` names `dir`,
 // undefined when none does (then the directory's own deck's mark stands)
@@ -25,17 +41,17 @@ function lineMarkOf(dir: string, lines: Map<string, string>): string | undefined
 
   while (at) {
     let named = lines.get(at)
+    const manifestPath = manifestFileIn(at)
 
     if (named === undefined) {
-      const manifestPath = path.join(at, 'deck.tree')
-      const written = existsSync(manifestPath) ? manifestLineOf(manifestPath) : ''
+      const written = manifestPath ? manifestLineOf(manifestPath) : ''
       named = written ? path.resolve(at, written) : ''
       lines.set(at, named)
     }
 
-    if (named === target) {
+    if (named === target && manifestPath) {
       try {
-        return manifestMark(readFileSync(path.join(at, 'deck.tree'), 'utf8'))
+        return manifestMark(readFileSync(manifestPath, 'utf8'))
       } catch {
         return ''
       }
@@ -93,28 +109,35 @@ export function projectDeckOf(): DeckOf {
     let at: string | undefined = dir
 
     while (at) {
-      const manifestPath = path.join(at, 'deck.tree')
+      for (const manifestPath of [
+        path.join(at, 'deck.term'),
+        path.join(at, 'deck.tree'),
+      ]) {
+        if (existsSync(manifestPath)) {
+          const manifest = manifestAt(manifestPath)
 
-      if (existsSync(manifestPath)) {
-        const manifest = manifestAt(manifestPath)
+          if (manifest) {
+            const own = deckOfManifest(manifest.name, at, manifest.text)
+            let mark: string | undefined
 
-        if (manifest) {
-          const own = deckOfManifest(manifest.name, at, manifest.text)
-          let mark: string | undefined
+            // this directory's answer: the deck's name and root, and the mark a console lowered from here shows, read
+            // on first ask
+            found = {
+              name: own.name,
+              root: own.root,
+              get mark() {
+                mark ??= lineMarkOf(dir, lines) ?? own.mark
 
-          // this directory's answer: the deck's name and root, and the mark a console lowered from here shows, read
-          // on first ask
-          found = {
-            name: own.name,
-            root: own.root,
-            get mark() {
-              mark ??= lineMarkOf(dir, lines) ?? own.mark
-
-              return mark
-            },
+                return mark
+              },
+            }
+            break
           }
-          break
         }
+      }
+
+      if (found) {
+        break
       }
 
       const parent = path.dirname(at)

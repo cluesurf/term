@@ -167,10 +167,10 @@ function header(): void {
   put('  find json-quote')
   put('')
   put('load ./node')
-  for (const name of reached) if (known.get(name)!.file === 'compile/node.tree') put(`  find ${name}`)
+  for (const name of reached) if (known.get(name)!.file === 'compile/node.term') put(`  find ${name}`)
   put('')
   put('load ../parser/diagnostic')
-  for (const name of reached) if (known.get(name)!.file === 'parser/diagnostic.tree') put(`  find ${name}`)
+  for (const name of reached) if (known.get(name)!.file === 'parser/diagnostic.term') put(`  find ${name}`)
   put('')
   put('# ---- the public writers ----')
   put('')
@@ -366,7 +366,7 @@ header()
 scalarLists()
 for (const line of [...listBody, ...body]) put(line)
 
-const target = join(root, 'compile/node-json.tree')
+const target = join(root, 'compile/node-json.term')
 const text = lines.join('\n').replace(/\n+$/, '\n')
 
 if (process.argv.includes('--check')) {

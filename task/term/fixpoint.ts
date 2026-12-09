@@ -99,15 +99,15 @@ const UNITS_EXPORTS = [
 // deck/compiler, the two deck/package role/grammar ports role-of.ts reaches, and the 7 deck/cli ports STAGE0_SOURCES reaches
 const BOOT_CLOSURE_FILTERS = [
   'deck/compiler/',
-  'deck/package/code/package/role-reading.tree',
-  'deck/package/code/package/grammar-reading.tree',
-  'deck/cli/code/make-plan.tree',
-  'deck/cli/code/role-check.tree',
-  'deck/cli/code/work/build/host-faces.tree',
-  'deck/cli/code/work/build/project-resolving.tree',
-  'deck/cli/code/work/cache/compile-store.tree',
-  'deck/cli/code/work/cache/entry-layout.tree',
-  'deck/cli/code/work/small/manifest-mark.tree',
+  'deck/package/code/package/role-reading.term',
+  'deck/package/code/package/grammar-reading.term',
+  'deck/cli/code/make-plan.term',
+  'deck/cli/code/role-check.term',
+  'deck/cli/code/work/build/host-faces.term',
+  'deck/cli/code/work/build/project-resolving.term',
+  'deck/cli/code/work/cache/compile-store.term',
+  'deck/cli/code/work/cache/entry-layout.term',
+  'deck/cli/code/work/small/manifest-mark.term',
 ] as const
 
 async function missingUnitsExports(id: string): Promise<string[]> {
@@ -261,6 +261,12 @@ function sourceOfPort(tree: string, port: string): { source: string; run: boolea
     return undefined
   }
 
+  const ownTerm = `deck/${match[1]}/${match[2]}.term`
+
+  if (existsSync(join(tree, ownTerm))) {
+    return { source: ownTerm, run: false }
+  }
+
   const own = `deck/${match[1]}/${match[2]}.tree`
 
   if (existsSync(join(tree, own))) {
@@ -268,6 +274,10 @@ function sourceOfPort(tree: string, port: string): { source: string; run: boolea
   }
 
   if (match[2]!.endsWith('-run')) {
+    const ranTerm = `deck/${match[1]}/${match[2]!.slice(0, -4)}.term`
+    if (existsSync(join(tree, ranTerm))) {
+      return { source: ranTerm, run: true }
+    }
     const ran = `deck/${match[1]}/${match[2]!.slice(0, -4)}.tree`
     return existsSync(join(tree, ran)) ? { source: ran, run: true } : undefined
   }
@@ -276,7 +286,7 @@ function sourceOfPort(tree: string, port: string): { source: string; run: boolea
 }
 
 function portOf(source: string): string {
-  const match = /^deck\/([^/]+)\/(.+)\.tree$/.exec(source)!
+  const match = /^deck\/([^/]+)\/(.+)\.(?:term|tree)$/.exec(source)!
   return `deck/${match[1]}/host/port/${match[2]}.ts`
 }
 
@@ -460,7 +470,7 @@ async function emitRust(list: string, outDir: string): Promise<void> {
   let refused = 0
 
   for (const [index, source] of modules.entries()) {
-    const module = source.replace(/\.tree$/, '.rs')
+    const module = source.replace(/\.(?:term|tree)$/, '.rs')
     const to = join(outDir, module)
     mkdirSync(dirname(to), { recursive: true })
     const built = build({ file: source, text: readFileSync(source, 'utf8') }, true, 'rust')

@@ -216,7 +216,7 @@ export function makeCache(root: string, term: string) {
         tsconfig: 'tsconfig.json',
         logLevel: 'silent',
         // a `.tree` or text file pulled in by an import is still an input, read as text
-        loader: { '.tree': 'text', '.md': 'text', '.txt': 'text', '.sql': 'text', '.html': 'text', '.css': 'text', '.wasm': 'binary', '.node': 'empty' },
+        loader: { '.term': 'text', '.tree': 'text', '.md': 'text', '.txt': 'text', '.sql': 'text', '.html': 'text', '.css': 'text', '.wasm': 'binary', '.node': 'empty' },
       })
 
       files = Object.keys(built.metafile!.inputs).map(p => resolve(term, p.replace(/^[a-z-]+:/, '')))

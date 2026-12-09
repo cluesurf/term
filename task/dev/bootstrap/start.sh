@@ -5,10 +5,10 @@
 #   sh task/dev/bootstrap/start.sh install            what it would run
 #   sh task/dev/bootstrap/start.sh install --commit   run it
 #
-# The setup itself is a Term program (base.tree beside this file), so this only puts in place what that program
+# The setup itself is a Term program (base.term beside this file), so this only puts in place what that program
 # needs to run: Node, pnpm, the workspace's packages and the Term CLI. Node is unpacked from nodejs.org into
 # ~/.local/share/term-dev, never installed system-wide, and only when --commit is given. Then it hands every argument
-# to base.tree.
+# to base.term.
 set -eu
 
 NODE_VERSION="24.11.0"
@@ -107,4 +107,4 @@ fi
 cd "$ROOT"
 TERM_DEV_ROOT="$ROOT"
 export TERM_DEV_ROOT PATH
-exec node "$ROOT/host/line.js" boot "$HERE/base.tree" -- "$@"
+exec node "$ROOT/host/line.js" boot "$HERE/base.term" -- "$@"

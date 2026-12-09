@@ -90,7 +90,7 @@ const target = process.argv[3]
 
 if (!env || !target) {
   console.error(
-    'usage: pnpm term:native-emit <rust|swift|kotlin|node|browser> <path/to/module.tree>',
+    'usage: pnpm term:native-emit <rust|swift|kotlin|node|browser> <path/to/module.term>',
   )
   process.exit(2)
 }
@@ -100,14 +100,14 @@ const file = resolvePath(target)
 // the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 // and a relative path beside its importer
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(SEED, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 const stdlibPackages =
   stdlibFound.form === 'some' ? stdlibFound.value : undefined
 const stdlibBase = () => {
   const found = stdlibBaseFrom(import.meta.url)
-  return found.form === 'some' ? found : stdlibBaseFrom(join(SEED, 'base.tree'))
+  return found.form === 'some' ? found : stdlibBaseFrom(join(SEED, 'base.term'))
 }
 
 const resolver = (
@@ -134,7 +134,7 @@ const resolver = (
 
   const base = resolvePath(dirname(from), path)
 
-  for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+  for (const candidate of [`${base}.term`, `${base}.tree`, join(base, 'base.term'), join(base, 'base.tree')]) {
     if (existsSync(candidate)) {
       return {
         form: 'some',

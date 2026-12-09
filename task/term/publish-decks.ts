@@ -50,7 +50,7 @@ type Deck = { name: string; dir: string; manifest: DeckManifest }
 const dirs = [
   ...readdirSync(join(TERM, 'deck'))
     .map(name => join(TERM, 'deck', name))
-    .filter(dir => existsSync(join(dir, 'deck.tree'))),
+    .filter(dir => existsSync(join(dir, 'deck.term')) || existsSync(join(dir, 'deck.tree'))),
   ...parentPaths('deck/zone'),
 ]
 // what the registry holds, read anonymously: `@term/x` lives at ghcr.io/cluesurf/term/x

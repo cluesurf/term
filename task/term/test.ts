@@ -51,7 +51,10 @@ const TERM = TERM_ROOT
 if (process.env.TERM_LINE) process.env.TERM_LINE = resolve(process.env.TERM_LINE)
 const LINE = process.env.TERM_LINE ?? join(TERM, 'host/line.js')
 
-if (!existsSync(join(TERM, 'deck/compiler/deck.tree'))) {
+if (
+  !existsSync(join(TERM, 'deck/compiler/deck.term')) &&
+  !existsSync(join(TERM, 'deck/compiler/deck.tree'))
+) {
   console.log(`run this from the repository root: ${TERM} is not the Term package`)
   process.exit(1)
 }
@@ -352,7 +355,11 @@ function buildAll(pack: string): (env: Record<string, string>) => Promise<Result
 // the packages build-all walks: every directory under deck/ with a deck.tree (build-all.ts skips `mill` itself)
 function buildAllPackages(): string[] {
   return readdirSync(join(TERM, 'deck'))
-    .filter(name => existsSync(join(TERM, 'deck', name, 'deck.tree')))
+    .filter(
+      name =>
+        existsSync(join(TERM, 'deck', name, 'deck.term')) ||
+        existsSync(join(TERM, 'deck', name, 'deck.tree')),
+    )
     .sort()
 }
 
@@ -370,9 +377,9 @@ async function closure(env: Record<string, string> = {}): Promise<Result> {
   mkdirSync(join(probe, 'code'), { recursive: true })
   symlinkSync(join(TERM, 'deck/base'), join(probe, 'link/@term/base'))
   symlinkSync(join(TERM, 'deck/data'), join(probe, 'link/@term/data'))
-  writeFileSync(join(probe, 'deck.tree'), 'deck @probe/closure\n  code <0.0.0>\n')
+  writeFileSync(join(probe, 'deck.term'), 'deck @probe/closure\n  code <0.0.0>\n')
   writeFileSync(
-    join(probe, 'code/base.tree'),
+    join(probe, 'code/base.term'),
     'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
@@ -385,7 +392,7 @@ async function closure(env: Record<string, string> = {}): Promise<Result> {
     ok: run.status === 0 && !failed,
     pass: Number(compiled?.[1] ?? 0),
     fail: Number(failed?.[1] ?? (run.status === 0 ? 0 : 1)),
-    note: failed ? output.split('\n').filter(l => /: /.test(l) && /tree/.test(l)).slice(0, 3).join(' | ') : '',
+    note: failed ? output.split('\n').filter(l => /: /.test(l) && /\.(?:term|tree)/.test(l)).slice(0, 3).join(' | ') : '',
   }
 }
 
@@ -403,9 +410,9 @@ async function emitTypes(env: Record<string, string> = {}): Promise<Result> {
   mkdirSync(join(probe, 'code'), { recursive: true })
   symlinkSync(join(TERM, 'deck/base'), join(probe, 'link/@term/base'))
   symlinkSync(join(TERM, 'deck/data'), join(probe, 'link/@term/data'))
-  writeFileSync(join(probe, 'deck.tree'), 'deck @probe/emit\n  code <0.0.0>\n')
+  writeFileSync(join(probe, 'deck.term'), 'deck @probe/emit\n  code <0.0.0>\n')
   writeFileSync(
-    join(probe, 'code/base.tree'),
+    join(probe, 'code/base.term'),
     'load @term/base/code/hive\n  find hive-wake\n\nload @term/data/code/base\n  find read\n\ntask probe\n  like number\n  send back, code 1\n',
   )
 
@@ -456,15 +463,15 @@ function treeSuite(file: string, fixedTimeout?: number): (env: Record<string, st
 // `.tree` twin. When a `.tree` suite exists for a stem, it runs through `treeSuite`; a `.ts`-only suite (such as an
 // unported device suite) still runs through `tsx`.
 function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
-  const skipped = new Set(skip.map(name => name.replace(/\.(ts|tree)$/, '')))
-  const byStem = new Map<string, { ts?: string; tree?: string }>()
+  const skipped = new Set(skip.map(name => name.replace(/\.(ts|term|tree)$/, '')))
+  const byStem = new Map<string, { ts?: string; term?: string; tree?: string }>()
 
   for (const name of readdirSync(join(TERM, 'test', dir))) {
-    if (!name.endsWith('.ts') && !name.endsWith('.tree')) {
+    if (!name.endsWith('.ts') && !name.endsWith('.term') && !name.endsWith('.tree')) {
       continue
     }
 
-    const stem = name.replace(/\.(ts|tree)$/, '')
+    const stem = name.replace(/\.(ts|term|tree)$/, '')
 
     if (skipped.has(stem)) {
       continue
@@ -472,7 +479,9 @@ function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
 
     const pair = byStem.get(stem) ?? {}
 
-    if (name.endsWith('.tree')) {
+    if (name.endsWith('.term')) {
+      pair.term = name
+    } else if (name.endsWith('.tree')) {
       pair.tree = name
     } else {
       pair.ts = name
@@ -483,11 +492,12 @@ function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
 
   return [...byStem.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([stem, pair]) =>
-      pair.tree
-        ? { name: `${prefix}/${stem}`, run: treeSuite(`test/${dir}/${pair.tree}`) }
-        : { name: `${prefix}/${stem}`, file: `test/${dir}/${pair.ts}` },
-    )
+    .map(([stem, pair]) => {
+      const chosen = pair.term ?? pair.tree
+      return chosen
+        ? { name: `${prefix}/${stem}`, run: treeSuite(`test/${dir}/${chosen}`) }
+        : { name: `${prefix}/${stem}`, file: `test/${dir}/${pair.ts}` }
+    })
 }
 
 // the self-contained gate (decision 004 of note/project/term): no absolute path, no climb out of the root, parent names
@@ -577,13 +587,13 @@ const RAW_SUITES: Suite[] = [
   // the facts the emitters read (ir/facts/), each held both ways: proven where it holds, refused at a counterexample
   ...each('ir/facts', 'ir/facts'),
   // the checker: every suite under test/check, each on its own
-  ...each('check', 'check', ['caught-form-split-forms.tree', 'parallel-walk-kinds.tree', 'zz-0900-probe.tree']).map(suite => (suite.name === 'check/cad-nvar' ? { ...suite, slow: 240 } : suite)),
+  ...each('check', 'check', ['caught-form-split-forms.term', 'parallel-walk-kinds.term', 'zz-0900-probe.term']).map(suite => (suite.name === 'check/cad-nvar' ? { ...suite, slow: 240 } : suite)),
   // the compile driver and the backends
   // feed-mill-bench builds the same program through rustc, swiftc and kotlinc, so it costs more than a suite that
   // only runs TypeScript. MEASURED at 15.6s on 2026-08-31, not guessed: the first version of this line said 120
   // on the assumption that three toolchains must mean minutes, and an inflated hint misorders the schedule just
   // as surely as a missing one.
-  ...each('compile', 'compile', ['roundtrip.ts', 'host-native.ts', 'remote-cache.ts', 'server-roundtrip.ts', 'watch.ts', 'guard-native.ts', 'unknown-native.ts', 'shared-native.ts', 'render-native.ts', 'toolkit-view.ts', 'blog-native.ts', 'toolkit-words.ts', 'toolkit-font.ts', 'toolkit-grow.ts', 'toolkit-compose.ts', 'text-golden.ts', 'toolkit-accessibility.ts', 'toolkit-navigation.ts', 'toolkit-swiftui.ts', 'toolkit-keys.ts', 'toolkit-leak.ts', 'route-table.ts', 'hive-native.ts', 'key-native.ts', 'tag-native.ts', 'inspect-native.ts', 'loop-name-native.ts', 'mask-native.ts', 'unknown-narrow.ts', 'lowered-members.ts', 'spawn-native.ts', 'caught-prop-native.ts','build-memory.ts', 'twin-diff.ts', 'compose-view.ts', 'compose-make.ts', 'compose-work.ts', 'device-features.ts', 'permission-prompt.ts', 'device-watch.ts', 'notification-prompt.ts', 'photos-prompt.ts', 'device-audio.ts', 'device-transfer.ts', 'beat-term.ts', 'beat-term-build.ts', 'uikit-make.ts', 'manifest-boot.ts', 'slot-report.ts', 'shake-differential.ts', 'host-code-term.tree', 'parallel-walk-native.tree']).map(
+  ...each('compile', 'compile', ['roundtrip.ts', 'host-native.ts', 'remote-cache.ts', 'server-roundtrip.ts', 'watch.ts', 'guard-native.ts', 'unknown-native.ts', 'shared-native.ts', 'render-native.ts', 'toolkit-view.ts', 'blog-native.ts', 'toolkit-words.ts', 'toolkit-font.ts', 'toolkit-grow.ts', 'toolkit-compose.ts', 'text-golden.ts', 'toolkit-accessibility.ts', 'toolkit-navigation.ts', 'toolkit-swiftui.ts', 'toolkit-keys.ts', 'toolkit-leak.ts', 'route-table.ts', 'hive-native.ts', 'key-native.ts', 'tag-native.ts', 'inspect-native.ts', 'loop-name-native.ts', 'mask-native.ts', 'unknown-narrow.ts', 'lowered-members.ts', 'spawn-native.ts', 'caught-prop-native.ts','build-memory.ts', 'twin-diff.ts', 'compose-view.ts', 'compose-make.ts', 'compose-work.ts', 'device-features.ts', 'permission-prompt.ts', 'device-watch.ts', 'notification-prompt.ts', 'photos-prompt.ts', 'device-audio.ts', 'device-transfer.ts', 'beat-term.ts', 'beat-term-build.ts', 'uikit-make.ts', 'manifest-boot.ts', 'slot-report.ts', 'shake-differential.ts', 'host-code-term.term', 'parallel-walk-native.term']).map(
     suite =>
       suite.name === 'compile/feed-mill-bench'
         ? { ...suite, slow: 20 }
@@ -633,7 +643,7 @@ const RAW_SUITES: Suite[] = [
   // must say why. note/project/term/mill/lean.md
   { name: 'compile/lean', file: 'test/compile/lean.ts', timeout: 300 },
   // parallel walks on Node worker threads and Rust OS threads (items 0234 and 0235, decision 021)
-  { name: 'compile/parallel-walk-native', run: treeSuite('test/compile/parallel-walk-native.tree', 600), timeout: 600, slow: 30 },
+  { name: 'compile/parallel-walk-native', run: treeSuite('test/compile/parallel-walk-native.term', 600), timeout: 600, slow: 30 },
   // every port's module on the native backends: over 1,020 checks, which ran 1,663s on a loaded machine and were
   // killed at 900s with nothing failed (2026-10-06), then at 2400s the same way at load 15 to 50 (item 0528). One suite
   // per backend, so the limit holds a quarter of the work and the pool's --jobs still bounds the parallelism. `slow`
@@ -677,14 +687,14 @@ const RAW_SUITES: Suite[] = [
   { name: 'call/emit-build kotlin', file: 'test/call/emit-build.ts', needs: ['kotlinc', 'java'], timeout: 1200, slow: 60, env: { EMIT_BUILD_ONLY: 'kotlin' } },
   // a forwarded verb of the native term against its node twin (item 0161): a probe console built for Rust, and the real
   // host/native/term when `pnpm make:native` built it (its --version and --help equal node's, decision term/compiler 018)
-  { name: 'call/native-forward', run: treeSuite('test/call/native-forward.tree', 600), needs: ['cargo'], timeout: 1500, slow: 120 },
-  // task/port-build.tree's skip on a clone of the tree: an edited stdlib file, port and compiler file each make the skip
+  { name: 'call/native-forward', run: treeSuite('test/call/native-forward.term', 600), needs: ['cargo'], timeout: 1500, slow: 120 },
+  // task/port-build.term's skip on a clone of the tree: an edited stdlib file, port and compiler file each make the skip
   // run write what a --full run writes, and --check still catches a stale or missing port (term-cli-in-term-0002). Five
   // full builds of 614 modules: 2988 s alone at load 6 to 9 once the printer keeper stopped compiling twice
   // (term-cli-in-term-0252), so the timeout leaves room for a loaded machine. 687 modules on 2026-11-03: one cold build
   // took 23 min at load 13 to 22, about 95 min for the test, so the limit is 9,000 s until the test drops the full
   // rebuilds it can do without (term-self-host-001-0917)
-  { name: 'call/port-build-skip', run: treeSuite('test/call/port-build-skip.tree', 9000), timeout: 9000, slow: 3600 },
+  { name: 'call/port-build-skip', run: treeSuite('test/call/port-build-skip.term', 9000), timeout: 9000, slow: 3600 },
   // `term build --environment`: every program of a project for one backend (call/code/make-native.ts)
   { name: 'call/make-env node', file: 'test/call/make-env.ts', timeout: 300, env: { MAKE_ENV_ONLY: 'node' } },
   { name: 'call/make-env rust', file: 'test/call/make-env.ts', needs: ['rustc'], timeout: 900, slow: 40, env: { MAKE_ENV_ONLY: 'rust' } },
@@ -859,31 +869,31 @@ const RAW_SUITES: Suite[] = [
   // no window. task/term/app-smoke.ts, the proof of cask-0004 in note/project/term/cask/checklist.json
   { name: 'cask/smoke', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
   // the generated bridge is what is on disk: the webview shims and the smoke app's dispatcher regenerate byte for byte
-  { name: 'cask/generate', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/smoke/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/smoke/page.term --check' }, timeout: 300 },
   // the data app: SQLite in the cask reached through the generated bridge, rows as opaque handles, text and number
   // parameters, and its negative control. The proof of cask-0012
   { name: 'cask/data', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
   // the generated shim and dispatcher of the data app and of the blog held to their pages
   // the route app: the app's router registered in the cask answers the page in process. The proof of cask-0018
   { name: 'cask/route', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
-  { name: 'cask/generate-route', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/route/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-route', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/route/page.term --check' }, timeout: 300 },
   // the same two apps on the two Rust cask platforms, each on its own box: the Windows guest WINDOWS_VM names, and
   // the work droplet through Docker when CASK_DROPLET is set (task/term/cask/windows.ts, task/term/cask/droplet.ts)
   { name: 'cask/data-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
   { name: 'cask/route-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
   { name: 'cask/data-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app data --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
   { name: 'cask/route-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app route --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
-  { name: 'cask/generate-data', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/data/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-data', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/data/page.term --check' }, timeout: 300 },
   // device-layer-0013: the device contracts from a WebView page, answered by the platform's own API in the cask, each
   // answer judged against pmset and pbpaste
   { name: 'cask/device', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device' }, needs: ['swiftc'], timeout: 900, slow: 60, holds: 'pasteboard', needsEnv: ['TERM_PARENT_ROOT'] },
   { name: 'cask/device-linux', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device --target linux' }, needsEnv: ['TERM_PARENT_ROOT', 'CASK_DROPLET'], timeout: 1800, slow: 120 },
   { name: 'cask/device-windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app device --target windows' }, needsEnv: ['TERM_PARENT_ROOT', 'WINDOWS_VM'], timeout: 1800, slow: 120 },
-  { name: 'cask/generate-device', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/device/page.tree --check' }, timeout: 300 },
+  { name: 'cask/generate-device', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/device/page.term --check' }, timeout: 300 },
   // native-dom-0030: two windows, each owning its handles, and a window's handles let go when it closes
   { name: 'cask/windows', file: join(PARENT_ROOT ?? '', 'task/term/app-smoke.ts'), env: { CASK_SMOKE_ARGS: '--app windows' }, needs: ['swiftc'], timeout: 900, slow: 60, needsEnv: ['TERM_PARENT_ROOT'] },
-  { name: 'cask/generate-windows', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/windows/page.tree --check' }, timeout: 300 },
-  { name: 'cask/generate-blog', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/application/test/site/face/base.tree --out deck/application/test/site --check' }, timeout: 300 },
+  { name: 'cask/generate-windows', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/native/test/windows/page.term --check' }, timeout: 300 },
+  { name: 'cask/generate-blog', file: 'task/term/cask/generate.ts', env: { CASK_GENERATE_ARGS: '--page deck/application/test/site/face/base.term --out deck/application/test/site --check' }, timeout: 300 },
   { name: 'compile/roundtrip rust', file: 'test/compile/roundtrip.ts', needs: ['cargo'], timeout: 2400, slow: 60, env: { RT_ONLY: 'rust' } },
   { name: 'compile/roundtrip swift', file: 'test/compile/roundtrip.ts', needs: ['swiftc'], timeout: 2400, slow: 20, env: { RT_ONLY: 'swift' } },
   { name: 'compile/roundtrip kotlin', file: 'test/compile/roundtrip.ts', needs: ['kotlinc'], timeout: 2400, slow: 40, env: { RT_ONLY: 'kotlin' } },
@@ -1109,7 +1119,8 @@ const SUITES: Suite[] = RAW_SUITES.map(suite => {
     return suite
   }
 
-  const tree = suite.file.replace(/\.ts$/, '.tree')
+  const term = suite.file.replace(/\.ts$/, '.term')
+  const tree = existsSync(resolve(TERM, term)) ? term : suite.file.replace(/\.ts$/, '.tree')
 
   if (!existsSync(resolve(TERM, tree))) {
     return suite

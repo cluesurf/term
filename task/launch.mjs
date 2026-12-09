@@ -34,6 +34,11 @@ if (!name) {
 
 const sha = data => createHash('sha256').update(data).digest('hex')
 
+const resolveTaskFile = taskName => {
+  const termFile = join(ROOT, 'task', `${taskName}.term`)
+  return existsSync(termFile) ? termFile : join(ROOT, 'task', `${taskName}.tree`)
+}
+
 // the stdlib every task loads is the working tree's: stage0's file sits under the user home, where the compiler's walk
 // up from its own file finds none (the same folder that walk finds from deck/compiler)
 process.env.TERM_STDLIB ??= join(ROOT, 'deck', 'base')
@@ -50,7 +55,7 @@ if (pin.kind === 'native') {
   const nativeBin = join(homedir(), '.base', '@term', 'code', 'stage0', nativeId, binaryName)
 
   if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeId) {
-    const file = join(ROOT, 'task', `${name}.tree`)
+    const file = resolveTaskFile(name)
     const run = spawnSync(nativeBin, ['run', file, '--', ...rest], {
       cwd: ROOT,
       stdio: 'inherit',
@@ -80,14 +85,14 @@ if (!existsSync(bundle) || sha(readFileSync(bundle)) !== jsId) {
 const stage0 = await import(pathToFileURL(bundle).href)
 
 // 2. the task, compiled whole
-const file = join(ROOT, 'task', `${name}.tree`)
+const file = resolveTaskFile(name)
 const result = stage0.compile(
   { file, text: readFileSync(file, 'utf8') },
   { resolve: stage0.projectResolver(ROOT), leanOf: stage0.projectLeanOf(ROOT) },
 )
 
 if (!result.ok) {
-  console.error(`launch: task/${name}.tree does not compile`)
+  console.error(`launch: ${file.startsWith(ROOT) ? file.slice(ROOT.length + 1) : file} does not compile`)
 
   for (const d of result.diagnostics.slice(0, 5)) {
     const at = d.file ? ` (${d.file.startsWith(ROOT) ? d.file.slice(ROOT.length + 1) : d.file}${d.span ? `:${d.span.start.line + 1}` : ''})` : ''

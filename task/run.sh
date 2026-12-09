@@ -1,13 +1,13 @@
 #!/bin/sh
 # Native-first Term task runner: prefers host/native/term, falls back to host/line.js, then term on PATH.
-# Usage: sh task/run.sh <task.tree> [-- <verb> [args...]]
+# Usage: sh task/run.sh <task.term> [-- <verb> [args...]]
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(dirname -- "$SCRIPT_DIR")
 
 if [ $# -lt 1 ]; then
-  echo "usage: sh task/run.sh <task.tree> [-- <verb> [args...]]" >&2
+  echo "usage: sh task/run.sh <task.term> [-- <verb> [args...]]" >&2
   exit 2
 fi
 
@@ -20,6 +20,14 @@ case "$TARGET" in
   *)
     if [ ! -e "$TARGET" ] && [ -e "$ROOT/$TARGET" ]; then
       TARGET="$ROOT/$TARGET"
+    fi
+    ;;
+esac
+case "$TARGET" in
+  *.tree)
+    TERM_ALT="${TARGET%.tree}.term"
+    if [ -e "$TERM_ALT" ]; then
+      TARGET="$TERM_ALT"
     fi
     ;;
 esac

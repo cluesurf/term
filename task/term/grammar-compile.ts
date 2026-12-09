@@ -40,9 +40,9 @@ const GRAMMARS = [
   {
     engine: 'host/code/text/latex/engine.ts',
     make: 'latexEngine',
-    out: 'code/text/latex/compiled.tree',
+    out: 'code/text/latex/compiled.term',
     prefix: 'latex',
-    source: './mine.tree',
+    source: './mine.term',
     // the rules the reader starts a run from, the most often first: tested before every other name, so a run's
     // start costs a comparison or two. Any rule may still start a run
     starts: [

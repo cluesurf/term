@@ -86,7 +86,7 @@ function copyOf(corpus: Corpus): string {
 
   mkdirSync(at, { recursive: true })
 
-  for (const part of ['deck.tree', 'role.tree', 'role', 'code', 'test', 'test.tree']) {
+  for (const part of ['deck.term', 'deck.tree', 'role.term', 'role.tree', 'role', 'code', 'test', 'test.term', 'test.tree']) {
     if (existsSync(path.join(source, part))) cpSync(path.join(source, part), path.join(at, part), { recursive: true })
   }
 

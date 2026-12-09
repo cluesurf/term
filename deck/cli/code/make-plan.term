@@ -1,0 +1,338 @@
+# The build driver's decisions that need no disk: which folder entries the file walk passes over, the flat name a
+# module's unit is written under, and the entry shim that re-exports what the merged build's artifact exported.
+#
+# Ported from deck/cli/code/make.ts (self-hosting, 2026-10-06), which stays the build driver: it reads the folders,
+# asks whether a folder holds a manifest or a draft, computes the paths, and hands the names' spellings in.
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find contains
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find char-count
+  find char-code-at
+  find last-index-of
+  find replace-all
+  find contains
+
+# the per-platform native trees. A build targets ONE of these, and `withNativeEnv` rewrites every abstract
+# `.../native/<name>` import to the concrete `.../native/<platform>/<name>`, so the other platforms' sources are never
+# reachable from it, and compiling them anyway reports errors for code the target never runs
+task native-platforms
+  like list, like text
+
+  save out, make list
+  push(out, <node>)
+  push(out, <browser>)
+  push(out, <cloudflare>)
+  push(out, <webview>)
+  push(out, <rust>)
+  push(out, <swift>)
+  push(out, <javascript>)
+  push(out, <kotlin>)
+  back out
+
+# Does the walk pass over this folder entry before looking at it? Generated output and dependencies (`node_modules`,
+# `host`, `.git`); a hidden folder (`.base`, `.build`, `.swiftpm`); scratch (`tmp`); the installed dependencies, `link`
+# at the root only (`deck/grammar/code/code/form/link` is the grammar of the `link` head, real source); and, building for
+# one platform, another platform's native tree, `shared` being every target's. Measured on the Term root, 2026-10-05:
+# 29.6 s in `tmp/` and 7.8 s in `link/` against 0.4 s for the package's own 157 files
+task walk-skips
+  take entry, like text
+  take at-root, like boolean
+  take parent, like text
+  take platform, like text
+  like boolean
+
+  fork test, or(or(is-equal(entry, <node_modules>), is-equal(entry, <host>)), is-equal(entry, <.git>))
+    hold
+      back true
+  fork test, or(starts-with(entry, <.>), is-equal(entry, <tmp>))
+    hold
+      back true
+  fork test, and(is-equal(entry, <link>), at-root)
+    hold
+      back true
+  back and(and(is-unequal(platform, <>), is-equal(parent, <native>)), and(and(is-unequal(entry, platform), is-unequal(entry, <shared>)), contains(native-platforms(), entry)))
+
+# sanitize one path segment of a unit path under host/: keep [A-Za-z0-9._-], replace any other character with `-`,
+# collapse replacement runs, and trim leading/trailing `-`
+task sanitize-unit-segment
+  take segment, like text
+  like text
+  mark private
+
+  save raw, segment
+  walk test
+    hook test, starts-with(raw, <@>)
+    hook hold
+      save raw, substring(raw, 1, char-count(raw))
+  save out, make list
+  save prev-dash, false
+  walk split(raw, <>)
+    take point
+    save code, char-code-at(point, 0)
+    save kept, or(or(and(is-minimum(code, 65), is-maximum(code, 90)), and(is-minimum(code, 97), is-maximum(code, 122))), or(and(is-minimum(code, 48), is-maximum(code, 57)), or(or(is-equal(code, 46), is-equal(code, 95)), is-equal(code, 45))))
+    fork test, kept
+      hold
+        fork test, and(is-equal(code, 45), is-equal(out/length, 0))
+          hold
+            turn next
+        push(out, point)
+        save prev-dash, is-equal(code, 45)
+      miss
+        fork test, and(is-above(out/length, 0), not(prev-dash))
+          hold
+            push(out, <->)
+            save prev-dash, true
+  walk test
+    hook test, and(is-above(out/length, 0), is-equal(get(out, subtract(out/length, 1)), <->))
+    hook hold
+      pop(out)
+  back join(out, <>)
+
+# a module's nested artifact path under host/ from its deck's name or relative path (`code/boot` or
+# `deck/term/base/code/text`): `.tree` off the end, `\` normalized to `/`, leading `@` and `/` stripped, empty / `.` /
+# `..` segments dropped so no path can escape host/, and each segment sanitized to [A-Za-z0-9._-] with `-` for others
+task unit-slug-of
+  take named, like text
+  like text
+
+  save base, named
+  fork test, or(ends-with(base, <.term>), ends-with(base, <.tree>))
+    hold
+      save base, substring(base, 0, subtract(char-count(base), 5))
+  save normalized, replace-all(base, <\\>, </>)
+  save segments, make list
+  walk split(normalized, </>)
+    take raw
+    fork test, or(or(is-equal(raw, <>), is-equal(raw, <.>)), is-equal(raw, <..>))
+      hold
+        turn next
+    save clean, sanitize-unit-segment(raw)
+    fork test, or(or(is-equal(clean, <>), is-equal(clean, <.>)), is-equal(clean, <..>))
+      hold
+        turn next
+    push(segments, clean)
+  fork test, is-equal(segments/length, 0)
+    hold
+      back <unit>
+  back join(segments, </>)
+
+# the relative POSIX import path from one unit (`./from-slug`) to another (`./to-slug`) inside host/.unit/.
+# Flat `./slug` paths stay `./to-slug`; nested paths like `./fooo/code/boot` -> `./term/base/code/console` become
+# `../../term/base/code/console`, and `./term/base/code/text` -> `./term/base/code/native/node/text` becomes
+# `./native/node/text`. Non-`./` URLs (such as dev server URLs) are returned unchanged
+task relative-unit-import
+  take from-url, like text
+  take to-url, like text
+  like text
+
+  fork test, or(not(starts-with(from-url, <./>)), not(starts-with(to-url, <./>)))
+    hold
+      back to-url
+  save from-slug, substring(from-url, 2, char-count(from-url))
+  save to-slug, substring(to-url, 2, char-count(to-url))
+  save from-parts, split(from-slug, </>)
+  fork test, is-maximum(from-parts/length, 1)
+    hold
+      back to-url
+  save to-parts, split(to-slug, </>)
+  save from-dir-len, subtract(from-parts/length, 1)
+  save to-dir-len, subtract(to-parts/length, 1)
+  save common, 0
+  walk test
+    hook test, and(and(is-below(common, from-dir-len), is-below(common, to-dir-len)), is-equal(get(from-parts, common), get(to-parts, common)))
+    hook hold
+      save common, add(common, 1)
+  save ups, subtract(from-dir-len, common)
+  save out, make list
+  fork test, is-equal(ups, 0)
+    hold
+      push(out, <.>)
+    miss
+      save up-at, 0
+      walk test
+        hook test, is-below(up-at, ups)
+        hook hold
+          push(out, <..>)
+          save up-at, add(up-at, 1)
+  save to-at, common
+  walk test
+    hook test, is-below(to-at, to-parts/length)
+    hook hold
+      push(out, get(to-parts, to-at))
+      save to-at, add(to-at, 1)
+  back join(out, </>)
+
+# rewrite cross-unit `import { ... } from "./<slug>"`, `import type { ... } from "./<slug>"`, and shared runtime
+# `"./deck/term/runtime"` lines (single-line or pretty-printed multi-line `} from "..."`) from root-relative
+# `./<to-slug>` to paths relative to `from-url`'s folder under host/
+task rewrite-unit-imports
+  take code, like text
+  take from-url, like text
+  take deps, like list, like text
+  take url-of
+    like task
+      take file, like text
+      like text
+  like text
+
+  fork test, not(starts-with(from-url, <./>))
+    hold
+      back code
+  save from-slug, substring(from-url, 2, char-count(from-url))
+  save from-parts, split(from-slug, </>)
+  fork test, is-maximum(from-parts/length, 1)
+    hold
+      back code
+  save rewrites, make hash
+  save changed, false
+  walk deps
+    take dep
+    save to-url, url-of(dep)
+    save rel, relative-unit-import(from-url, to-url)
+    fork test, is-unequal(rel, to-url)
+      hold
+        save rewrites/{to-url}, rel
+        save changed, true
+  save runtime-url, <./deck/term/runtime>
+  save runtime-rel, relative-unit-import(from-url, runtime-url)
+  fork test, is-unequal(runtime-rel, runtime-url)
+    hold
+      save rewrites/{runtime-url}, runtime-rel
+      save changed, true
+  fork test, not(changed)
+    hold
+      back code
+  save marker, < from ">
+  save out, make list
+  walk split(code, <\n>)
+    take line
+    save next, line
+    fork test, and(or(starts-with(line, <import >), starts-with(line, <\} from >)), and(ends-with(line, <">), contains(line, marker)))
+      hold
+        save at, last-index-of(line, marker)
+        fork test, is-minimum(at, 0)
+          hold
+            save spec-start, add(at, 7)
+            save spec-end, subtract(char-count(line), 1)
+            fork test, is-above(spec-end, spec-start)
+              hold
+                save spec, substring(line, spec-start, spec-end)
+                fork test, rewrites/has(spec)
+                  hold
+                    save prefix, substring(line, 0, spec-start)
+                    save next, <{prefix}{rewrites/get(spec)}">
+    push(out, next)
+  back join(out, <\n>)
+
+# whether an emitted module imports from the shared `host/deck/term/runtime.ts` runtime helper
+task uses-shared-runtime
+  take code, like text
+  like boolean
+
+  fork test, and(and(not(contains(code, <__term>)), not(contains(code, <__Term>))), not(contains(code, <TermException>)))
+    hold
+      back false
+  save marker, < from ">
+  walk split(code, <\n>)
+    take line
+    fork test, and(or(starts-with(line, <import >), starts-with(line, <\} from >)), and(contains(line, marker), ends-with(line, </runtime">)))
+      hold
+        back true
+  back false
+
+# one name of the entry's closure the shim re-exports
+form shim-export
+  link name, like text
+  link exported, like text
+  link file, like text
+  link type, like boolean
+
+# the modules in the order first met, and each one's names in order
+form shim-group
+  # one group, added to where it stands on every backend
+  mark shared
+  link file, like text
+  link names, like list, like text
+
+task add-to-group
+  take groups, like list, like shim-group
+  take file, like text
+  take name, like text
+  like void
+  mark private
+
+  walk groups
+    take group
+    fork test, is-equal(group/file, file)
+      hold
+        push(group/names, name)
+        back
+  save names, make list
+  push(names, name)
+  save made
+    make shim-group
+      bind file, file
+      bind names, names
+  push(groups, made)
+
+# THE ENTRY SHIM: the classic host/<path>.ts artifact exports what the merged build's artifact exported, every public
+# task, constant and type of the entry's closure, each from the module that defines it, so a TypeScript importer keeps
+# its import path and its names. A value is spelled camel and a type Pascal, and one exported under another name is
+# renamed back to its own
+task entry-shim-text
+  take exports, like list, like shim-export
+  take value-spelling
+    like task
+      take name, like text
+      like text
+  take type-spelling
+    like task
+      take name, like text
+      like text
+  take unit-of
+    like task
+      take file, like text
+      like text
+  like text
+
+  save values, make list
+  save types, make list
+  walk exports
+    take one
+    save local, value-spelling(one/name)
+    save remote, value-spelling(one/exported)
+    fork test, one/type
+      hold
+        save local, type-spelling(one/name)
+        save remote, type-spelling(one/exported)
+    save named, local
+    fork test, is-unequal(remote, local)
+      hold
+        save named, <{remote} as {local}>
+    fork test, one/type
+      hold
+        add-to-group(types, one/file, named)
+      miss
+        add-to-group(values, one/file, named)
+  save lines, make list
+  walk values
+    take group
+    save names, join(group/names, <, >)
+    save from, unit-of(group/file)
+    push(lines, <export \{ {names} \} from '{from}'>)
+  walk types
+    take group
+    save names, join(group/names, <, >)
+    save from, unit-of(group/file)
+    push(lines, <export type \{ {names} \} from '{from}'>)
+  save body, join(lines, <\n>)
+  back <{body}\n>

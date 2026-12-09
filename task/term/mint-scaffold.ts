@@ -144,7 +144,7 @@ function walk(dir: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       walk(path, into)
-    } else if (name === 'mint.tree' || name === 'mine.tree') {
+    } else if (name === 'mint.term' || name === 'mint.tree' || name === 'mine.term' || name === 'mine.tree') {
       into.push(path)
     }
   }
@@ -220,7 +220,7 @@ function render(
 function main(): void {
   const grammar = loadRoleGrammar(MILL, ROLE, dir => codeRootOnDisk(codeRoots, dir))
   const files = walk(ROOT)
-  const mintFiles = files.filter(f => f.endsWith('mint.tree'))
+  const mintFiles = files.filter(f => f.endsWith('mint.term') || f.endsWith('mint.tree'))
   const edits = new Map<string, string>()
 
   // one parse per file, reused: every question about a grammar file is answered from its tree
@@ -230,7 +230,7 @@ function main(): void {
 
     if (pending !== undefined) {
       // a file this run already rewrote: re-read it from the edited text through the parser
-      const scratch = join(ROOT, '.mint-scaffold-scratch.tree')
+      const scratch = join(ROOT, '.mint-scaffold-scratch.term')
       writeFileSync(scratch, pending)
       const grammarOf = readGrammarFile(scratch)
       rmSync(scratch)
@@ -250,7 +250,7 @@ function main(): void {
   // the file that defines each mine rule, so a new mint lands beside its mine
   const mineHome = new Map<string, string>()
 
-  for (const file of files.filter(f => f.endsWith('mine.tree'))) {
+  for (const file of files.filter(f => f.endsWith('mine.term') || f.endsWith('mine.tree'))) {
     for (const rule of read(file)?.rules ?? []) {
       if (rule.half === 'mine' && !mineHome.has(rule.name)) {
         mineHome.set(rule.name, file)
@@ -297,7 +297,7 @@ function main(): void {
       continue
     }
 
-    const target = join(dirname(home), 'mint.tree')
+    const target = join(dirname(home), 'mint.term')
     const text = textOf(target)
     edits.set(
       target,
@@ -393,7 +393,7 @@ function main(): void {
 
     const block = [...byFile.entries()]
       .map(([home, names]) => {
-        const rel = relative(ROOT, home).replace(/\/?mint\.tree$/, '')
+        const rel = relative(ROOT, home).replace(/\/?mint\.(?:term|tree)$/, '')
         const path = rel === '' ? '' : `/${rel}`
 
         return `load @term/grammar/tree/${ROLE}${path}/mint\n${names

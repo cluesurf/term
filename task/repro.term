@@ -1,0 +1,423 @@
+# A release built twice, in two clean folders, gives the same bytes (08-bootstrap.md "Reproducible binaries", spec
+# 4.17, item term-self-host-001-0173). A property of its own, apart from the fixpoint.
+#
+# The tracked files of this checkout (`git ls-files`, or the list `--files` names) are copied into two fresh folders
+# with absolute paths of different lengths. node_modules is linked in each, since pnpm-lock.yaml pins it. Each copy
+# then builds the native term (work/native/building.tree, what `pnpm make:native` runs), and the sha256 of every
+# artifact is compared: the emitted Rust, Cargo.toml, Cargo.lock and the release binary. A difference names the
+# artifact and, for a file in both, the first differing byte and the Mach-O or ELF section that holds it.
+#
+# THE COMPILER of each copy is this checkout's own build (host/line.js and the bundles beside it), copied in, as stage0
+# is an input of make:line. `--from-nothing` builds it in each copy instead (make:line:steps) and compares the bundles
+# too.
+#
+# The native build pins what the bytes depend on: the stdlib's Cargo.lock, `--remap-path-prefix` over the build folder
+# and CARGO_HOME, SOURCE_DATE_EPOCH, and rust-toolchain.toml when TERM_RUST_TOOLCHAIN (or `--toolchain`) names the
+# channel. `rustc -vV` as each build folder sees it is printed and must agree.
+#
+# Writes only under the folder `--into` names (new or empty), else a fresh folder in the system temp directory, and
+# removes nothing: the copies stay for a person to read.
+#
+#   node host/line.js run task/repro.tree -- repro [--into <dir>] [--files <list>] [--from-nothing] [--toolchain <c>]
+#
+# Not yet: the release payload (`pnpm term:release --dry --platform <p> --out <dir>`, its tarball) as a third artifact.
+
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/environment
+  find variable
+  find has-variable
+  find directory
+
+load @term/base/list
+  find list
+  find join
+
+dock load
+  load <node:fs>, name node-fs
+  load <node:path>, name node-path
+
+# ---- the host values Term has no word for ----
+
+# the tracked files, one relative path each: the list a file names (one per line), else `git ls-files` of the root
+bind repro-tracked
+  take root, like text
+  take listed, like text
+  like list, like text
+  case node
+    text <<($listed !== "" ? require("node:fs").readFileSync($listed, "utf8").split("\n") : require("node:child_process").execFileSync("git", ["-C", $root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 268435456 }).split("\u0000")).filter((line_) => line_ !== "")>>
+
+# a folder that is new or empty, made: the empty text when it holds anything
+bind repro-fresh-folder
+  take dir, like text
+  like text
+  case node
+    text <<((fs_) => { if (fs_.existsSync($dir) && fs_.readdirSync($dir).length !== 0) return ""; fs_.mkdirSync($dir, { recursive: true }); return fs_.realpathSync($dir) })(require("node:fs"))>>
+
+# a new folder in the system temp directory, its real path
+bind repro-temp-folder
+  like text
+  case node
+    text <<require("node:fs").realpathSync(require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "term-repro-")))>>
+
+# copy each listed file (a symbolic link as a link, the mode kept) from one root to another. Answers how many were
+# missing from the source (a file the index lists that the work tree removed)
+bind repro-copy
+  take from, like text
+  take into, like text
+  take files, like list, like text
+  like number
+  case node
+    text <<((fs_, path_) => { let missing_ = 0; for (const file_ of $files) { const source_ = path_.join($from, file_); let stat_ = undefined; try { stat_ = fs_.lstatSync(source_) } catch { missing_ += 1; continue } const target_ = path_.join($into, file_); fs_.mkdirSync(path_.dirname(target_), { recursive: true }); if (stat_.isSymbolicLink()) { fs_.symlinkSync(fs_.readlinkSync(source_), target_) } else if (stat_.isFile()) { fs_.copyFileSync(source_, target_); fs_.chmodSync(target_, stat_.mode & 511) } } return missing_ })(require("node:fs"), require("node:path"))>>
+
+bind repro-link
+  take target, like text
+  take at, like text
+  like void
+  case node
+    text <<require("node:fs").symlinkSync($target, $at)>>
+
+# run a command with its output into a log file. Answers its exit code (128 for a signal). The variables a parent run
+# of term sets for its own children are dropped, SOURCE_DATE_EPOCH and TERM_RUST_TOOLCHAIN set when given
+bind repro-run
+  take command, like text
+  take arguments, like list, like text
+  take cwd, like text
+  take log, like text
+  take epoch, like text
+  take toolchain, like text
+  like number
+  case node
+    text <<((fs_) => { const env_ = { ...process.env }; for (const name_ of ["TERM_ROOT", "TERM_LINE_NAME", "TERM_DEPTH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]) delete env_[name_]; if (!/max-old-space-size/.test(env_.NODE_OPTIONS ?? "")) env_.NODE_OPTIONS = `${env_.NODE_OPTIONS ?? ""} --max-old-space-size=16384`.trim(); if ($epoch !== "") env_.SOURCE_DATE_EPOCH = $epoch; if ($toolchain !== "") env_.TERM_RUST_TOOLCHAIN = $toolchain; const fd_ = fs_.openSync($log, "w"); const ran_ = require("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, env: env_, stdio: ["ignore", fd_, fd_] }); fs_.closeSync(fd_); return ran_.status === null ? 128 : ran_.status })(require("node:fs"))>>
+
+# what a command prints, trimmed, or the empty text when it fails
+bind repro-said
+  take command, like text
+  take arguments, like list, like text
+  take cwd, like text
+  like text
+  case node
+    text <<((ran_) => ran_.status === 0 ? String(ran_.stdout).trim() : "")(require("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, encoding: "utf8" }))>>
+
+# the artifacts of a native build folder, relative to it and sorted: every file but the cargo target, and the release
+# binary of each cargo project (an executable file directly in target/release). `.cargo/config.toml` is left out: it
+# holds the copy's own absolute path, the prefix --remap-path-prefix takes out of everything else
+bind repro-artifacts
+  take dir, like text
+  like list, like text
+  case node
+    text <<((fs_, path_) => { const found_ = []; const walk_ = (at_, relative_) => { for (const entry_ of fs_.readdirSync(at_, { withFileTypes: true })) { const full_ = path_.join(at_, entry_.name); const name_ = relative_ === "" ? entry_.name : `${relative_}/${entry_.name}`; if (entry_.isDirectory()) { if (entry_.name === "target") { const release_ = path_.join(full_, "release"); if (fs_.existsSync(release_)) for (const built_ of fs_.readdirSync(release_, { withFileTypes: true })) if (built_.isFile() && (fs_.statSync(path_.join(release_, built_.name)).mode & 73) !== 0) found_.push(`${name_}/release/${built_.name}`) } else walk_(full_, name_) } else if (entry_.isFile() && name_ !== ".cargo/config.toml" && !name_.endsWith("/.cargo/config.toml")) found_.push(name_) } }; if (fs_.existsSync($dir)) walk_($dir, ""); return found_.sort() })(require("node:fs"), require("node:path"))>>
+
+# the paths in either list, once each, sorted
+bind repro-union
+  take first, like list, like text
+  take second, like list, like text
+  like list, like text
+  case node
+    text <<[...new Set([...$first, ...$second])].sort()>>
+
+# a file's sha256, or the empty text when there is no such file
+bind repro-digest
+  take file, like text
+  like text
+  case node
+    text <<require("node:fs").existsSync($file) ? require("node:crypto").createHash("sha256").update(require("node:fs").readFileSync($file)).digest("hex") : "">>
+
+# the first byte at which two files differ (the shorter one's size when one is a prefix of the other)
+bind repro-first-difference
+  take first, like text
+  take second, like text
+  like number
+  case node
+    text <<((x_, y_) => { const size_ = Math.min(x_.length, y_.length); for (let at_ = 0; size_ > at_; at_ += 1) if (x_[at_] !== y_[at_]) return at_; return size_ })(require("node:fs").readFileSync($first), require("node:fs").readFileSync($second))>>
+
+# the section of a binary that holds a byte: `otool -l` on macOS (sections and the code signature, else the header
+# and load commands), `objdump -h` elsewhere. The empty text when neither reads the file
+bind repro-section
+  take file, like text
+  take offset, like number
+  like text
+  case node
+    text <<((cp_) => { const read_ = (command_, arguments_) => { try { return cp_.execFileSync(command_, arguments_, { encoding: "utf8", maxBuffer: 268435456, stdio: ["ignore", "pipe", "ignore"] }) } catch { return "" } }; const otool_ = read_("otool", ["-l", $file]); if (otool_ !== "") { let section_ = ""; let segment_ = ""; let start_ = -1; let size_ = 0; let lowest_ = Infinity; const lines_ = otool_.split("\n"); for (let i_ = 0; lines_.length > i_; i_ += 1) { const line_ = lines_[i_].trim(); const [key_, value_] = line_.split(/\s+/); if (key_ === "sectname") section_ = value_; if (key_ === "segname") segment_ = value_; if (key_ === "size" && section_ !== "") size_ = Number(value_); if (key_ === "offset" && section_ !== "") { start_ = Number(value_); if (start_ !== 0) lowest_ = Math.min(lowest_, start_); if ($offset >= start_ && start_ + size_ > $offset && start_ !== 0) return `${segment_},${section_}`; section_ = "" } if (key_ === "cmd" && value_ === "LC_CODE_SIGNATURE") { const at_ = Number(lines_[i_ + 2].trim().split(/\s+/)[1]); const length_ = Number(lines_[i_ + 3].trim().split(/\s+/)[1]); if ($offset >= at_ && at_ + length_ > $offset) return "the code signature (LC_CODE_SIGNATURE)" } } return lowest_ > $offset ? "the Mach-O header and load commands (LC_UUID among them)" : "no section (between sections, or the link edit data)" } const objdump_ = read_("objdump", ["-h", $file]); for (const line_ of objdump_.split("\n")) { const hit_ = /^\s*\d+\s+(\S+)\s+([0-9a-f]+)\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)/.exec(line_); if (hit_ && $offset >= parseInt(hit_[3], 16) && parseInt(hit_[3], 16) + parseInt(hit_[2], 16) > $offset) return hit_[1] } return "" })(require("node:child_process"))>>
+
+# whether a file starts with a Mach-O or ELF magic number
+bind repro-is-binary
+  take file, like text
+  like boolean
+  case node
+    text <<((head_) => ["cffaedfe", "cefaedfe", "7f454c46", "cafebabe"].includes(head_))(require("node:fs").readFileSync($file).subarray(0, 4).toString("hex"))>>
+
+bind repro-exists
+  take file, like text
+  like boolean
+  case node
+    text <<require("node:fs").existsSync($file)>>
+
+# the compiler bundles make:line writes (task/line-imports.tree reads the same six)
+task bundle-names
+  like list, like text
+  save names, make list
+  names/push(<host/line.js>)
+  names/push(<host/dock.mjs>)
+  names/push(<host/need.mjs>)
+  names/push(<host/need-hand.mjs>)
+  names/push(<host/build-worker.mjs>)
+  names/push(<host/separate-worker.mjs>)
+  back names
+
+# the Term root: TERM_ROOT, else the folder the program runs in (pnpm runs it from the root)
+task repro-root
+  like text
+  fork test, has-variable(<TERM_ROOT>)
+    hold
+      save named, variable(<TERM_ROOT>)
+      fork test, not(is-equal(named, <>))
+        hold
+          back named
+  back directory()
+
+# SOURCE_DATE_EPOCH: the one this program was given, else 1980-01-01 (the oldest time a zip entry holds)
+task repro-epoch
+  like text
+  fork test, has-variable(<SOURCE_DATE_EPOCH>)
+    hold
+      save given, variable(<SOURCE_DATE_EPOCH>)
+      fork test, not(is-equal(given, <>))
+        hold
+          back given
+  back <315532800>
+
+# one copy built: the tracked files, node_modules linked, the compiler (copied or built), the native term. Answers the
+# empty text, or what failed
+task build-copy
+  take root, like text
+  take copy, like text
+  take files, like list, like text
+  take from-nothing, like boolean
+  take epoch, like text
+  take toolchain, like text
+  like text
+
+  save missing, repro-copy(root, copy, files)
+  save count, files/length
+  log(<repro: {copy}: {count} tracked files copied, {missing} missing from the work tree>)
+  repro-link(node-path/join(root, <node_modules>), node-path/join(copy, <node_modules>))
+  save logs, node-path/join(copy, <.base>, <repro>)
+  node-fs/mkdir-sync(logs, make(repro-folder, bind(recursive, true)))
+  save bundles, bundle-names()
+  fork test, from-nothing
+    hold
+      save arguments, make list
+      arguments/push(<run>)
+      arguments/push(<make:line:steps>)
+      save line-log, node-path/join(logs, <make-line.log>)
+      log(<repro: {copy}: pnpm run make:line:steps, log {line-log}>)
+      save status, repro-run(<pnpm>, arguments, copy, line-log, epoch, toolchain)
+      fork test, not(is-equal(status, 0))
+        hold
+          back <make:line:steps exited {status} in {copy} (log {line-log})>
+    miss
+      node-fs/mkdir-sync(node-path/join(copy, <host>), make(repro-folder, bind(recursive, true)))
+      walk bundles
+        take name, like text
+        node-fs/copy-file-sync(node-path/join(root, name), node-path/join(copy, name))
+
+  save out, node-path/join(copy, <.base>, <@term>, <code>, <native>, <build>)
+  save arguments, make list
+  arguments/push(node-path/join(copy, <host>, <line.js>))
+  arguments/push(<build>)
+  arguments/push(<code/line/base.term>)
+  arguments/push(<--emit>)
+  arguments/push(<rust>)
+  arguments/push(<--compile>)
+  arguments/push(<--output>)
+  arguments/push(out)
+  arguments/push(<--color>)
+  arguments/push(<never>)
+  arguments/push(<--no-progress>)
+  save native-log, node-path/join(logs, <native.log>)
+  log(<repro: {copy}: term build code/line/base.term --emit rust --compile, log {native-log}>)
+  save status, repro-run(<node>, arguments, node-path/join(copy, <deck>, <cli>), native-log, epoch, toolchain)
+  fork test, not(is-equal(status, 0))
+    hold
+      back <term build --emit rust --compile exited {status} in {copy} (log {native-log})>
+  back <>
+
+form repro-folder
+  link recursive, like boolean
+
+# the rustc a cargo project of a build sees (its rust-toolchain.toml, when there is one), as `rustc -vV` prints it
+task rustc-seen
+  take out, like text
+  like text
+  save cwd, out
+  # a walk over a call's answer goes through a local (T-1830)
+  save artifacts, repro-artifacts(out)
+  walk artifacts
+    take name, like text
+    fork test, text-ends(name, <Cargo.toml>)
+      hold
+        save cwd, node-path/dirname(node-path/join(out, name))
+  save arguments, make list
+  arguments/push(<-vV>)
+  back repro-said(<rustc>, arguments, cwd)
+
+bind text-ends
+  take text, like text
+  take end, like text
+  like boolean
+  case node
+    text <<$text.endsWith($end)>>
+
+task repro-command
+  take into, like text
+  take files, like text
+  take from-nothing, like boolean
+  take toolchain, like text
+  like void
+
+  save root, repro-root()
+  save parent, <>
+  fork test, is-equal(into, <>)
+    hold
+      save parent, repro-temp-folder()
+    miss
+      save parent, repro-fresh-folder(node-path/resolve(into))
+      fork test, is-equal(parent, <>)
+        hold
+          log(<repro: {into} holds files: name a new or empty folder>)
+          exit(2)
+  save chosen, toolchain
+  fork test, and(is-equal(chosen, <>), has-variable(<TERM_RUST_TOOLCHAIN>))
+    hold
+      save chosen, variable(<TERM_RUST_TOOLCHAIN>)
+  save epoch, repro-epoch()
+  save tracked, repro-tracked(root, files)
+  save count, tracked/length
+  # two absolute paths of different lengths, so a path left in an artifact shows as a difference
+  save first, node-path/join(parent, <a>)
+  save second, node-path/join(parent, <second-build>)
+  log(<repro: {count} tracked files of {root}, SOURCE_DATE_EPOCH {epoch}, built in {first} and {second}>)
+
+  save failed, build-copy(root, first, tracked, from-nothing, epoch, chosen)
+  fork test, not(is-equal(failed, <>))
+    hold
+      log(<repro: {failed}>)
+      exit(1)
+  save failed, build-copy(root, second, tracked, from-nothing, epoch, chosen)
+  fork test, not(is-equal(failed, <>))
+    hold
+      log(<repro: {failed}>)
+      exit(1)
+
+  save first-out, node-path/join(first, <.base>, <@term>, <code>, <native>, <build>)
+  save second-out, node-path/join(second, <.base>, <@term>, <code>, <native>, <build>)
+  save first-rustc, rustc-seen(first-out)
+  save second-rustc, rustc-seen(second-out)
+  save first-release, <>
+  save rustc-lines, split-lines(first-rustc)
+  walk rustc-lines
+    take line, like text
+    fork test, text-starts(line, <release:>)
+      hold
+        save first-release, line
+  log(<repro: rustc {first-release} ({first-out})>)
+  save differences, make list
+  fork test, not(is-equal(first-rustc, second-rustc))
+    hold
+      differences/push(<rustc -vV differs between the two builds:\n{first-rustc}\n----\n{second-rustc}>)
+
+  # the artifacts: the native build, and the compiler bundles when each copy built its own
+  save names, make list
+  save built, repro-union(repro-artifacts(first-out), repro-artifacts(second-out))
+  walk built
+    take name, like text
+    names/push(<.base/@term/code/native/build/{name}>)
+  fork test, from-nothing
+    hold
+      save bundles, bundle-names()
+      walk bundles
+        take name, like text
+        names/push(name)
+
+  save equal, 0
+  walk names
+    take name, like text
+    save a, node-path/join(first, name)
+    save b, node-path/join(second, name)
+    save da, repro-digest(a)
+    save db, repro-digest(b)
+    fork test, is-equal(da, <>)
+      hold
+        differences/push(<{name}: only in the second build>)
+      miss
+        fork test, is-equal(db, <>)
+          hold
+            differences/push(<{name}: only in the first build>)
+          miss
+            fork test, is-equal(da, db)
+              hold
+                save equal, add(equal, 1)
+              miss
+                save at, repro-first-difference(a, b)
+                save where, <>
+                fork test, repro-is-binary(a)
+                  hold
+                    save section, repro-section(a, at)
+                    fork test, not(is-equal(section, <>))
+                      hold
+                        save where, <, in {section}>
+                differences/push(<{name}: sha256 {da} against {db}, first difference at byte {at}{where}>)
+
+  save total, names/length
+  log(<repro: two builds in {first} and {second}, {total} artifacts, {equal} equal digests>)
+  fork test, is-above(differences/length, 0)
+    hold
+      walk differences
+        take line, like text
+        log(<  DIFFERS {line}>)
+      exit(1)
+  fork test, is-equal(total, 0)
+    hold
+      log(<repro: no artifacts were built>)
+      exit(1)
+  log(<repro: EQUAL>)
+
+bind split-lines
+  take text, like text
+  like list, like text
+  case node
+    text <<$text.split("\n")>>
+
+bind text-starts
+  take text, like text
+  take start, like text
+  like boolean
+  case node
+    text <<$text.startsWith($start)>>
+
+# ---------------------------------------------------------------- the console
+
+# Build the native term twice, in two clean copies of the tracked files, and compare every artifact's sha256
+hook repro
+  # the folder the two copies go in, new or empty (else a fresh one in the system temp directory)
+  take into
+    like text
+    bind <>
+  # a file listing the tracked files, one per line (else `git ls-files`)
+  take files
+    like text
+    bind <>
+  # build the compiler in each copy (make:line:steps), and compare its bundles too
+  take from-nothing
+    like boolean
+    bind code false
+  # the rust toolchain channel each build pins in rust-toolchain.toml (else TERM_RUST_TOOLCHAIN, else none)
+  take toolchain
+    like text
+    bind <>
+  task repro-command

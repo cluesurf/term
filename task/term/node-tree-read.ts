@@ -72,7 +72,7 @@ export function read(file: string): Map<string, Record> {
 
 // every record node.tree and parser/diagnostic.tree declare, by name
 export function knownRecords(): Map<string, Record> {
-  return new Map<string, Record>([...read('compile/node.tree'), ...read('parser/diagnostic.tree')])
+  return new Map<string, Record>([...read('compile/node.term'), ...read('parser/diagnostic.term')])
 }
 
 // a field name as TypeScript spells it (`value-args` is `valueArgs`)

@@ -1,0 +1,1549 @@
+# The self-contained gate: the Term repository builds, tests and releases from a fresh clone anywhere, so nothing in
+# it may name this machine or reach outside its root.
+#
+# Pure Term port of self-contained.ts using @term/base/*. Run via `term boot task/self-contained.term -- self-contained`
+# or `term run self-contained [options]`.
+#
+#   --payload <dir>      scan a staged release payload instead of the tracked tree
+#   --name <key>         payload baseline key (requires --payload; defaults to folder basename)
+#   --write-baseline     lower the tree or payload baseline (refuses to raise any count)
+#
+# Exit 0 clean, 1 a leak or baseline rise, 2 a usage error.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/environment
+  find directory
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name
+  find is-absolute
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find read-bytes
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find resolve-real
+  find path-kind
+  find link-target
+  find write-path
+  find entry-kind
+
+load @term/base/bytes
+  find to-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @term/base/time
+  find now
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find char-count
+  find char-code-at
+  find index-of
+  find last-index-of
+  find to-lower-case
+  find trim
+  find replace-all
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find get-or-default
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find is-object
+  find is-array
+  find is-null
+  find array-size
+  find array-item
+  find object-keys
+  find as-text
+  find as-number
+  find field-text
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+load @term/base/float
+  find round
+  find to-number
+
+# ---- records ----
+
+form leak-entry
+  link file, like text
+  link line, like number
+  link kind, like text
+  link text, like text
+
+form allow-entry
+  link pattern, like text
+  link reason, like text
+
+form pending-entry
+  link item, like text
+  link file, like text
+  link match, like text
+  link reason, like text
+
+form pending-hit
+  link leak, like leak-entry
+  link item, like text
+
+form baseline-record
+  link has-note, like boolean
+  link note, like text
+  link parent-names, like hash, like text, like number
+  link pending, like list, like pending-entry
+  link payload, like hash, like text, like number
+
+form tree-file-set
+  link files, like list, like text
+  link source, like text
+
+form parent-needle
+  link text, like text
+  link word-end, like boolean
+  link is-task-term, like boolean
+
+form hit-pos
+  link found, like boolean
+  link at, like number
+
+# ---- helpers ----
+
+task at-top-dir
+  take up, like text
+  take dir, like text
+  like boolean
+
+  back or(is-equal(up, dir), is-equal(up, <>))
+
+task term-root
+  like text
+
+  fork test, has-variable(<TERM_ROOT>)
+    hold
+      save given, trim(variable(<TERM_ROOT>))
+      fork test, is-unequal(given, <>)
+        hold
+          back resolve-path(directory(), given)
+  save start, directory()
+  save at, start
+  save marker, list-join(make-three(<task>, <term>, <root.ts>), </>)
+  walk test
+    hook test, true
+    hook hold
+      fork test, or(path-exists(path-join(at, marker)), and(or(path-exists(path-join(at, <deck.term>)), path-exists(path-join(at, <deck.tree>))), path-exists(path-join(at, <deck>))))
+        hold
+          back at
+      save up, path-directory(at)
+      fork test, at-top-dir(up, at)
+        hold
+          back start
+      save at, up
+  back start
+
+task make-two
+  take a, like text
+  take b, like text
+  like list, like text
+
+  save out, make list
+  out/push(a)
+  out/push(b)
+  back out
+
+task make-three
+  take a, like text
+  take b, like text
+  take c, like text
+  like list, like text
+
+  save out, make list
+  out/push(a)
+  out/push(b)
+  out/push(c)
+  back out
+
+task make-four
+  take a, like text
+  take b, like text
+  take c, like text
+  take d, like text
+  like list, like text
+
+  save out, make list
+  out/push(a)
+  out/push(b)
+  out/push(c)
+  out/push(d)
+  back out
+
+task fail-usage
+  take message, like text
+  like void
+
+  error(<term self-contained: {message}\nusage: term run self-contained [--payload \<dir\> [--name \<name\>]] [--write-baseline]>)
+  exit(2)
+
+task format-seconds
+  take started, like number
+  like text
+
+  save elapsed, subtract(now(), started)
+  fork test, is-below(elapsed, 0)
+    hold
+      save elapsed, 0
+  save rounded, add(elapsed, 50)
+  save tenths, divide(subtract(rounded, modulo(rounded, 100)), 100)
+  save rem, modulo(tenths, 10)
+  save whole, divide(subtract(tenths, rem), 10)
+  back <{whole}.{rem}>
+
+task clip-line
+  take line, like text
+  take at, like number
+  like text
+
+  save start, subtract(at, 50)
+  fork test, is-below(start, 0)
+    hold
+      save start, 0
+  save prefix, <>
+  fork test, is-above(start, 0)
+    hold
+      save prefix, <...>
+  back <{prefix}{trim(substring(line, start, add(start, 140)))}>
+
+task is-outside
+  take root, like text
+  take target, like text
+  like boolean
+
+  fork test, is-equal(target, root)
+    hold
+      back false
+  back not(starts-with(target, <{root}/>))
+
+# ---- character classes ----
+
+task is-ascii-letter
+  take c, like number
+  like boolean
+
+  back or(and(is-minimum(c, 65), is-maximum(c, 90)), and(is-minimum(c, 97), is-maximum(c, 122)))
+
+task is-digit
+  take c, like number
+  like boolean
+
+  back and(is-minimum(c, 48), is-maximum(c, 57))
+
+task is-word-char
+  take c, like number
+  like boolean
+
+  back or(is-ascii-letter(c), or(is-digit(c), is-equal(c, 95)))
+
+# [^\s'"`<>(),;\]]
+task is-path-stop
+  take c, like number
+  like boolean
+
+  fork test, is-maximum(c, 32)
+    hold
+      back true
+  fork test, or(is-equal(c, 39), or(is-equal(c, 34), or(is-equal(c, 96), or(is-equal(c, 60), is-equal(c, 62)))))
+    hold
+      back true
+  back or(is-equal(c, 40), or(is-equal(c, 41), or(is-equal(c, 44), or(is-equal(c, 59), is-equal(c, 93)))))
+
+# [\w.@:~-]
+task is-abs-lookbehind-blocked
+  take c, like number
+  like boolean
+
+  fork test, is-word-char(c)
+    hold
+      back true
+  back or(is-equal(c, 46), or(is-equal(c, 64), or(is-equal(c, 58), or(is-equal(c, 126), is-equal(c, 45)))))
+
+# [\w.@-]
+task is-user-char
+  take c, like number
+  like boolean
+
+  back or(is-word-char(c), or(is-equal(c, 46), or(is-equal(c, 64), is-equal(c, 45))))
+
+# [\w./@-]
+task is-parent-lookbehind-blocked
+  take c, like number
+  like boolean
+
+  back or(is-word-char(c), or(is-equal(c, 46), or(is-equal(c, 47), or(is-equal(c, 64), is-equal(c, 45)))))
+
+# [\w./]
+task is-climb-lookbehind-blocked
+  take c, like number
+  like boolean
+
+  back or(is-word-char(c), or(is-equal(c, 46), is-equal(c, 47)))
+
+# [\w@.{}*\-/]
+task is-climb-tail-char
+  take c, like number
+  like boolean
+
+  fork test, is-word-char(c)
+    hold
+      back true
+  fork test, or(is-equal(c, 64), or(is-equal(c, 46), or(is-equal(c, 123), is-equal(c, 125))))
+    hold
+      back true
+  back or(is-equal(c, 42), or(is-equal(c, 45), is-equal(c, 47)))
+
+task scan-until-stop
+  take line, like text
+  take from, like number
+  like number
+
+  save n, char-count(line)
+  save p, from
+  walk test
+    hook test, and(is-below(p, n), not(is-path-stop(char-code-at(line, p))))
+    hook hold
+      save p, add(p, 1)
+  back p
+
+task word-end-ok
+  take line, like text
+  take end-pos, like number
+  like boolean
+
+  fork test, is-minimum(end-pos, char-count(line))
+    hold
+      back true
+  back not(is-word-char(char-code-at(line, end-pos)))
+
+# ---- allow list and binary checks ----
+
+task plain-token
+  take token, like text
+  like text
+
+  save bs, rune-to-text(92)
+  back replace-all(token, <{bs}{bs}>, bs)
+
+task trim-trailing-punct
+  take text, like text
+  like text
+
+  save end, char-count(text)
+  walk test
+    hook test, is-above(end, 0)
+    hook hold
+      save c, char-code-at(text, subtract(end, 1))
+      fork test, or(is-equal(c, 46), or(is-equal(c, 44), or(is-equal(c, 58), or(is-equal(c, 33), is-equal(c, 63)))))
+        hold
+          save end, subtract(end, 1)
+        miss
+          halt
+  back substring(text, 0, end)
+
+task strip-trailing-sep
+  take text, like text
+  like text
+
+  save n, char-count(text)
+  fork test, is-equal(n, 0)
+    hold
+      back text
+  save last, char-code-at(text, subtract(n, 1))
+  fork test, or(is-equal(last, 47), is-equal(last, 92))
+    hold
+      back substring(text, 0, subtract(n, 1))
+  back text
+
+task matches-allow-one
+  take candidate, like text
+  take allow, like list, like allow-entry
+  like boolean
+
+  walk allow
+    take entry
+    save p, strip-trailing-sep(entry/pattern)
+    fork test, is-equal(candidate, p)
+      hold
+        back true
+    save plen, char-count(p)
+    fork test, and(starts-with(candidate, p), is-above(char-count(candidate), plen))
+      hold
+        save next-c, char-code-at(candidate, plen)
+        fork test, or(is-equal(next-c, 47), is-equal(next-c, 92))
+          hold
+            back true
+  back false
+
+task is-allowed
+  take token, like text
+  take allow, like list, like allow-entry
+  like boolean
+
+  save whole, plain-token(token)
+  fork test, matches-allow-one(whole, allow)
+    hold
+      back true
+  save trimmed, trim-trailing-punct(whole)
+  fork test, is-unequal(trimmed, whole)
+    hold
+      back matches-allow-one(trimmed, allow)
+  back false
+
+task is-binary-ext
+  take file, like text
+  like boolean
+
+  save name, to-lower-case(file-name(file))
+  save dot, last-index-of(name, <.>)
+  fork test, is-below(dot, 0)
+    hold
+      back false
+  save ext, substring(name, add(dot, 1))
+  fork test, or(is-equal(ext, <png>), or(is-equal(ext, <jpg>), or(is-equal(ext, <jpeg>), or(is-equal(ext, <gif>), or(is-equal(ext, <webp>), or(is-equal(ext, <ico>), is-equal(ext, <icns>)))))))
+    hold
+      back true
+  fork test, or(is-equal(ext, <pdf>), or(is-equal(ext, <woff>), or(is-equal(ext, <woff2>), or(is-equal(ext, <ttf>), or(is-equal(ext, <otf>), or(is-equal(ext, <zip>), is-equal(ext, <gz>)))))))
+    hold
+      back true
+  fork test, or(is-equal(ext, <tgz>), or(is-equal(ext, <zst>), or(is-equal(ext, <tar>), or(is-equal(ext, <wasm>), or(is-equal(ext, <node>), or(is-equal(ext, <dylib>), is-equal(ext, <so>)))))))
+    hold
+      back true
+  fork test, or(is-equal(ext, <dll>), or(is-equal(ext, <exe>), or(is-equal(ext, <jar>), or(is-equal(ext, <class>), or(is-equal(ext, <bin>), or(is-equal(ext, <mp3>), is-equal(ext, <wav>)))))))
+    hold
+      back true
+  fork test, or(is-equal(ext, <ogg>), or(is-equal(ext, <mp4>), or(is-equal(ext, <mov>), or(is-equal(ext, <sqlite>), or(is-equal(ext, <db>), or(is-equal(ext, <keystore>), or(is-equal(ext, <car>), or(is-equal(ext, <a>), is-equal(ext, <o>)))))))))
+    hold
+      back true
+  back false
+
+task read-text-if-not-binary
+  take file, like text
+  like list, like text
+
+  save out, make list
+  fork test, is-binary-ext(file)
+    hold
+      back out
+  save buf, read-bytes(file)
+  save blen, bytes-length(buf)
+  save check-len, blen
+  fork test, is-above(check-len, 8000)
+    hold
+      save check-len, 8000
+  save head-bytes, to-byte-list(bytes-slice(buf, 0, check-len))
+  walk head-bytes
+    take b
+    fork test, is-equal(b, 0)
+      hold
+        back out
+  out/push(to-text(buf))
+  back out
+
+# ---- leak detectors ----
+
+task machine-words
+  like list, like text
+
+  save out, make list
+  out/push(list-join(make-two(<lance>, <pollard>), <>))
+  out/push(list-join(make-two(<crew>, <cluesurf>), </>))
+  back out
+
+task is-owner-volume
+  take tok, like text
+  like boolean
+
+  save prefix, list-join(make-three(<>, <Volumes>, <Data>), </>)
+  fork test, is-equal(tok, prefix)
+    hold
+      back true
+  back starts-with(tok, <{prefix}/>)
+
+task find-volume-leak
+  take line, like text
+  take allow, like list, like allow-entry
+  like hit-pos
+
+  save needle, list-join(make-three(<>, <Volumes>, <>), </>)
+  save sys-prefix, list-join(make-two(<>, <System>), </>)
+  save from, 0
+  save n, char-count(line)
+  walk test
+    hook test, is-below(from, n)
+    hook hold
+      save at, index-of(line, needle, from)
+      fork test, is-below(at, 0)
+        hold
+          back make(hit-pos, bind(found, false), bind(at, 0))
+      save start, at
+      fork test, and(is-minimum(at, 7), is-equal(substring(line, subtract(at, 7), at), sys-prefix))
+        hold
+          save start, subtract(at, 7)
+      save end, scan-until-stop(line, add(at, 9))
+      save tok, substring(line, start, end)
+      fork test, or(is-owner-volume(tok), not(is-allowed(tok, allow)))
+        hold
+          back make(hit-pos, bind(found, true), bind(at, start))
+      save from, add(at, 9)
+  back make(hit-pos, bind(found, false), bind(at, 0))
+
+task find-absolute-leak
+  take line, like text
+  take allow, like list, like allow-entry
+  like hit-pos
+
+  save bs, rune-to-text(92)
+  fork test, and(not(text-contains(line, </>)), not(text-contains(line, bs)))
+    hold
+      back make(hit-pos, bind(found, false), bind(at, 0))
+  # quick pre-check to skip lines with none of the anchor words
+  save p-users, <Users>
+  save p-home, list-join(make-two(<home>, <>), </>)
+  save p-priv, list-join(make-two(<private>, <var>), </>)
+  save p-varf, list-join(make-two(<var>, <folders>), </>)
+  fork test, and(not(text-contains(line, p-users)), and(not(text-contains(line, p-home)), and(not(text-contains(line, p-priv)), not(text-contains(line, p-varf)))))
+    hold
+      back make(hit-pos, bind(found, false), bind(at, 0))
+
+  save n, char-count(line)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save c, char-code-at(line, i)
+      save matched, false
+      save tok-end, i
+      # Unix paths starting with `/`
+      fork test, is-equal(c, 47)
+        hold
+          save prev-ok, true
+          fork test, is-above(i, 0)
+            hold
+              save prev-ok, not(is-abs-lookbehind-blocked(char-code-at(line, subtract(i, 1))))
+          fork test, prev-ok
+            hold
+              save rest, substring(line, i)
+              save u-pref, list-join(make-three(<>, <Users>, <>), </>)
+              save h-pref, list-join(make-three(<>, <home>, <>), </>)
+              save pv-pref, list-join(make-three(<>, <private>, <var>), </>)
+              save vf-pref, list-join(make-three(<>, <var>, <folders>), </>)
+              fork test, starts-with(rest, u-pref)
+                hold
+                  save after, add(i, 7)
+                  fork test, and(is-below(after, n), is-user-char(char-code-at(line, after)))
+                    hold
+                      save tok-end, scan-until-stop(line, after)
+                      save matched, true
+                miss
+                  fork test, starts-with(rest, h-pref)
+                    hold
+                      save after, add(i, 6)
+                      fork test, and(is-below(after, n), is-user-char(char-code-at(line, after)))
+                        hold
+                          save tok-end, scan-until-stop(line, after)
+                          save matched, true
+                    miss
+                      fork test, and(starts-with(rest, pv-pref), word-end-ok(line, add(i, 12)))
+                        hold
+                          save tok-end, scan-until-stop(line, add(i, 12))
+                          save matched, true
+                        miss
+                          fork test, and(starts-with(rest, vf-pref), word-end-ok(line, add(i, 12)))
+                            hold
+                              save tok-end, scan-until-stop(line, add(i, 12))
+                              save matched, true
+        miss
+          # Windows path: [A-Za-z]:(\\|/)+Users\b
+          fork test, and(is-ascii-letter(c), and(is-below(add(i, 1), n), is-equal(char-code-at(line, add(i, 1)), 58)))
+            hold
+              save prev-ok, true
+              fork test, is-above(i, 0)
+                hold
+                  save prev-ok, not(is-word-char(char-code-at(line, subtract(i, 1))))
+              fork test, prev-ok
+                hold
+                  save p, add(i, 2)
+                  walk test
+                    hook test, and(is-below(p, n), or(is-equal(char-code-at(line, p), 92), is-equal(char-code-at(line, p), 47)))
+                    hook hold
+                      save p, add(p, 1)
+                  fork test, and(is-above(p, add(i, 2)), and(starts-with(substring(line, p), p-users), word-end-ok(line, add(p, 5))))
+                    hold
+                      save tok-end, scan-until-stop(line, add(p, 5))
+                      save matched, true
+      fork test, matched
+        hold
+          save tok, substring(line, i, tok-end)
+          fork test, not(is-allowed(tok, allow))
+            hold
+              back make(hit-pos, bind(found, true), bind(at, i))
+          save i, tok-end
+        miss
+          save i, add(i, 1)
+  back make(hit-pos, bind(found, false), bind(at, 0))
+
+task is-home-layout
+  take tok, like text
+  like boolean
+
+  fork test, not(starts-with(tok, list-join(make-two(<~>, <>), </>)))
+    hold
+      back false
+  save after, substring(tok, 2)
+  save names, make list
+  names/push(<base>)
+  names/push(<Desktop>)
+  names/push(<Downloads>)
+  names/push(<code>)
+  names/push(<git>)
+  names/push(<github>)
+  names/push(<Projects>)
+  names/push(<stone>)
+  names/push(<seedrest>)
+  names/push(<bin>)
+  names/push(<certs>)
+  names/push(<.optmem>)
+  names/push(list-join(make-two(<Library>, <base>), </>))
+  walk names
+    take name
+    fork test, or(is-equal(after, name), starts-with(after, <{name}/>))
+      hold
+        back true
+  # .claude[\w-]*(/|$)
+  fork test, starts-with(after, <.claude>)
+    hold
+      save n, char-count(after)
+      save p, 7
+      walk test
+        hook test, and(is-below(p, n), or(is-word-char(char-code-at(after, p)), is-equal(char-code-at(after, p), 45)))
+        hook hold
+          save p, add(p, 1)
+      fork test, or(is-equal(p, n), is-equal(char-code-at(after, p), 47))
+        hold
+          back true
+  back false
+
+task find-home-leak
+  take line, like text
+  take allow, like list, like allow-entry
+  like hit-pos
+
+  save tilde-slash, list-join(make-two(<~>, <>), </>)
+  fork test, not(text-contains(line, tilde-slash))
+    hold
+      back make(hit-pos, bind(found, false), bind(at, 0))
+  save n, char-count(line)
+  save from, 0
+  walk test
+    hook test, is-below(from, n)
+    hook hold
+      save at, index-of(line, tilde-slash, from)
+      fork test, is-below(at, 0)
+        hold
+          back make(hit-pos, bind(found, false), bind(at, 0))
+      save prev-ok, true
+      fork test, is-above(at, 0)
+        hold
+          save prev-c, char-code-at(line, subtract(at, 1))
+          save prev-ok, and(not(is-word-char(prev-c)), is-unequal(prev-c, 126))
+      fork test, prev-ok
+        hold
+          save end, scan-until-stop(line, add(at, 2))
+          fork test, is-above(end, add(at, 2))
+            hold
+              save tok, substring(line, at, end)
+              fork test, or(is-home-layout(tok), not(is-allowed(tok, allow)))
+                hold
+                  back make(hit-pos, bind(found, true), bind(at, at))
+      save from, add(at, 2)
+  back make(hit-pos, bind(found, false), bind(at, 0))
+
+task parent-needles
+  like list, like parent-needle
+
+  save out, make list
+  out/push(make(parent-needle, bind(text, list-join(make-two(<task>, <term>), </>)), bind(word-end, true), bind(is-task-term, true)))
+  out/push(make(parent-needle, bind(text, list-join(make-four(<deck>, <term>, <deck>, <term>), </>)), bind(word-end, false), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<note>, <project>), </>)), bind(word-end, true), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<note>, <term>), </>)), bind(word-end, true), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<note>, <library>), </>)), bind(word-end, true), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<mesh>, <>), </>)), bind(word-end, false), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<land>, <>), </>)), bind(word-end, false), bind(is-task-term, false)))
+  out/push(make(parent-needle, bind(text, list-join(make-two(<base>, <import>), </>)), bind(word-end, true), bind(is-task-term, false)))
+  back out
+
+task find-parent-name-leak
+  take line, like text
+  take in-task, like boolean
+  take task-term, like boolean
+  take needles, like list, like parent-needle
+  like hit-pos
+
+  save best-found, false
+  save best-at, 0
+  save n, char-count(line)
+  walk needles
+    take needle
+    fork test, not(and(needle/is-task-term, or(in-task, not(task-term))))
+      hold
+        fork test, text-contains(line, needle/text)
+          hold
+            save nlen, char-count(needle/text)
+            save from, 0
+            walk test
+              hook test, is-below(from, n)
+              hook hold
+                save at, index-of(line, needle/text, from)
+                fork test, is-below(at, 0)
+                  hold
+                    halt
+                save prev-ok, true
+                fork test, is-above(at, 0)
+                  hold
+                    save prev-ok, not(is-parent-lookbehind-blocked(char-code-at(line, subtract(at, 1))))
+                save end-ok, true
+                fork test, needle/word-end
+                  hold
+                    save end-ok, word-end-ok(line, add(at, nlen))
+                fork test, and(prev-ok, end-ok)
+                  hold
+                    fork test, or(not(best-found), is-below(at, best-at))
+                      hold
+                        save best-found, true
+                        save best-at, at
+                    halt
+                save from, add(at, 1)
+  back make(hit-pos, bind(found, best-found), bind(at, best-at))
+
+task find-climb-leak
+  take line, like text
+  take root, like text
+  take dir, like text
+  take allow, like list, like allow-entry
+  like hit-pos
+
+  fork test, not(text-contains(line, <..>))
+    hold
+      back make(hit-pos, bind(found, false), bind(at, 0))
+  save n, char-count(line)
+
+  # 1. CLIMB_SLASH: (?<![\w./])((?:\.\.\/)+(?:\.\.(?![\w.]))?[\w@.{}*\-/]*)
+  save slash-needle, <../>
+  fork test, text-contains(line, slash-needle)
+    hold
+      save from, 0
+      walk test
+        hook test, is-below(from, n)
+        hook hold
+          save at, index-of(line, slash-needle, from)
+          fork test, is-below(at, 0)
+            hold
+              halt
+          save prev-ok, true
+          fork test, is-above(at, 0)
+            hold
+              save prev-ok, not(is-climb-lookbehind-blocked(char-code-at(line, subtract(at, 1))))
+          fork test, prev-ok
+            hold
+              save p, at
+              walk test
+                hook test, and(is-maximum(add(p, 3), n), is-equal(substring(line, p, add(p, 3)), slash-needle))
+                hook hold
+                  save p, add(p, 3)
+              fork test, and(is-maximum(add(p, 2), n), is-equal(substring(line, p, add(p, 2)), <..>))
+                hold
+                  save after2, add(p, 2)
+                  save dot-ok, true
+                  fork test, is-below(after2, n)
+                    hold
+                      save nc, char-code-at(line, after2)
+                      save dot-ok, and(not(is-word-char(nc)), is-unequal(nc, 46))
+                  fork test, dot-ok
+                    hold
+                      save p, after2
+              walk test
+                hook test, and(is-below(p, n), is-climb-tail-char(char-code-at(line, p)))
+                hook hold
+                  save p, add(p, 1)
+              save tok, substring(line, at, p)
+              fork test, and(is-outside(root, resolve-path(dir, tok)), not(is-allowed(tok, allow)))
+                hold
+                  back make(hit-pos, bind(found, true), bind(at, at))
+              save from, p
+            miss
+              save from, add(at, 1)
+
+  # 2. CLIMB_ARGS: (['"])\.\.\1(?:\s*,\s*(['"])\.\.\2)*
+  save i, 0
+  walk test
+    hook test, is-below(add(i, 3), n)
+    hook hold
+      save c, char-code-at(line, i)
+      fork test, and(or(is-equal(c, 39), is-equal(c, 34)), and(is-equal(substring(line, add(i, 1), add(i, 3)), <..>), is-equal(char-code-at(line, add(i, 3)), c)))
+        hold
+          save count, 1
+          save p, add(i, 4)
+          walk test
+            hook test, true
+            hook hold
+              save q, p
+              walk test
+                hook test, and(is-below(q, n), is-maximum(char-code-at(line, q), 32))
+                hook hold
+                  save q, add(q, 1)
+              fork test, and(is-below(q, n), is-equal(char-code-at(line, q), 44))
+                hold
+                  save q, add(q, 1)
+                  walk test
+                    hook test, and(is-below(q, n), is-maximum(char-code-at(line, q), 32))
+                    hook hold
+                      save q, add(q, 1)
+                  fork test, is-below(add(q, 3), n)
+                    hold
+                      save qc, char-code-at(line, q)
+                      fork test, and(or(is-equal(qc, 39), is-equal(qc, 34)), and(is-equal(substring(line, add(q, 1), add(q, 3)), <..>), is-equal(char-code-at(line, add(q, 3)), qc)))
+                        hold
+                          save count, add(count, 1)
+                          save p, add(q, 4)
+                        miss
+                          halt
+                    miss
+                      halt
+                miss
+                  halt
+          save cur, dir
+          save step, 0
+          walk test
+            hook test, is-below(step, count)
+            hook hold
+              save cur, resolve-path(cur, <..>)
+              save step, add(step, 1)
+          fork test, is-outside(root, cur)
+            hold
+              back make(hit-pos, bind(found, true), bind(at, i))
+          save i, p
+        miss
+          save i, add(i, 1)
+  back make(hit-pos, bind(found, false), bind(at, 0))
+
+# ---- file scanning ----
+
+task scan-file
+  take root, like text
+  take file, like text
+  take relative, like text
+  take allow, like list, like allow-entry
+  take task-term, like boolean
+  take words, like list, like text
+  take needles, like list, like parent-needle
+  like list, like leak-entry
+
+  save leaks, make list
+  save kind-ok, true
+  save kind, make(entry-kind/other)
+  fork
+    mark unsafe
+    save kind, path-kind(file)
+  halt take
+    take _err
+    save kind-ok, false
+  fork test, not(kind-ok)
+    hold
+      back leaks
+
+  sift kind
+    case link
+      save target, link-target(file)
+      fork test, or(is-absolute(target), is-outside(root, resolve-path(path-directory(file), target)))
+        hold
+          leaks/push(make(leak-entry, bind(file, relative), bind(line, 0), bind(kind, <symlink>), bind(text, <-\> {target}>)))
+      back leaks
+    case file
+      save content-list, read-text-if-not-binary(file)
+      fork test, is-equal(content-list/length, 0)
+        hold
+          back leaks
+      save text, list-get(content-list, 0)
+      save dir, path-directory(file)
+      save in-task, starts-with(relative, <task/>)
+      save lines, split(text, <\n>)
+      save line-no, 0
+      walk lines
+        take line
+        save line-no, add(line-no, 1)
+        save lower, to-lower-case(line)
+
+        # machine
+        save word-hit, false
+        walk words
+          take w
+          fork test, and(not(word-hit), text-contains(lower, w))
+            hold
+              leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <machine>), bind(text, clip-line(line, index-of(lower, w)))))
+              save word-hit, true
+        fork test, and(not(word-hit), text-contains(line, <Volumes>))
+          hold
+            save vh, find-volume-leak(line, allow)
+            fork test, vh/found
+              hold
+                leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <machine>), bind(text, clip-line(line, vh/at))))
+
+        # absolute
+        save ah, find-absolute-leak(line, allow)
+        fork test, ah/found
+          hold
+            leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <absolute>), bind(text, clip-line(line, ah/at))))
+
+        # home
+        save hh, find-home-leak(line, allow)
+        fork test, hh/found
+          hold
+            leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <home>), bind(text, clip-line(line, hh/at))))
+
+        # parent-name
+        save ph, find-parent-name-leak(line, in-task, task-term, needles)
+        fork test, ph/found
+          hold
+            leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <parent-name>), bind(text, clip-line(line, ph/at))))
+
+        # climb
+        save ch, find-climb-leak(line, root, dir, allow)
+        fork test, ch/found
+          hold
+            leaks/push(make(leak-entry, bind(file, relative), bind(line, line-no), bind(kind, <climb>), bind(text, clip-line(line, ch/at))))
+      back leaks
+    case directory
+      back leaks
+    case other
+      back leaks
+
+# ---- file sets ----
+
+task is-ignored-dir
+  take relative, like text
+  like boolean
+
+  save parts, split(relative, </>)
+  save name, list-get(parts, subtract(parts/length, 1))
+  fork test, or(is-equal(name, <node_modules>), or(is-equal(name, <.git>), or(is-equal(name, <tmp>), or(is-equal(name, <.base>), or(is-equal(name, <.build>), or(is-equal(name, <.unit>), or(is-equal(name, <.seed>), is-equal(name, <.term>))))))))
+    hold
+      back true
+  fork test, and(is-equal(parts/length, 1), or(is-equal(name, <host>), or(is-equal(name, <hold>), is-equal(name, <link>))))
+    hold
+      back true
+  fork test, is-unequal(name, <host>)
+    hold
+      back false
+  fork test, and(is-equal(list-get(parts, 0), <deck>), or(is-equal(parts/length, 3), and(is-equal(parts/length, 5), is-equal(list-get(parts, 2), <test>))))
+    hold
+      back true
+  fork test, and(is-equal(list-get(parts, 0), <test>), is-unequal(list-get(parts, subtract(parts/length, 2)), <bind>))
+    hold
+      back true
+  back is-equal(relative, <task/dev/bootstrap/host>)
+
+task walk-files
+  take root, like text
+  take use-skip, like boolean
+  like list, like text
+
+  save out, make list
+  save stack, make list
+  stack/push(root)
+  walk test
+    hook test, is-above(stack/length, 0)
+    hook hold
+      save dir, stack/pop()
+      save ok, true
+      save entries, make list
+      fork
+        mark unsafe
+        save entries, list-dir(dir)
+      halt take
+        take _err
+        save ok, false
+      fork test, ok
+        hold
+          walk entries
+            take entry
+            save full, path-join(dir, entry/name)
+            save rel, relative-path(root, full)
+            sift entry/kind
+              case directory
+                fork test, or(not(use-skip), not(is-ignored-dir(rel)))
+                  hold
+                    stack/push(full)
+              case link
+                fork test, not(and(use-skip, is-ignored-dir(rel)))
+                  hold
+                    out/push(rel)
+              case file
+                out/push(rel)
+              case other
+                out/push(rel)
+  back out
+
+task is-git-top
+  take root, like text
+  like boolean
+
+  save args, make list
+  args/push(<-C>)
+  args/push(root)
+  args/push(<rev-parse>)
+  args/push(<--show-toplevel>)
+  save ok, true
+  save out-text, <>
+  fork
+    mark unsafe
+    save ran, run-wait(<git>, args, <>, <>)
+    fork test, is-equal(ran/code, 0)
+      hold
+        save out-text, trim(to-text(ran/output))
+      miss
+        save ok, false
+  halt take
+    take _err
+    save ok, false
+  fork test, or(not(ok), is-equal(out-text, <>))
+    hold
+      back false
+  save same, false
+  fork
+    mark unsafe
+    save same, is-equal(resolve-real(out-text), resolve-real(root))
+  halt take
+    take _err
+    save same, false
+  back same
+
+task has-excluded-segment
+  take relative, like text
+  like boolean
+
+  save parts, split(relative, </>)
+  walk parts
+    take part
+    fork test, or(is-equal(part, <tmp>), is-equal(part, <node_modules>))
+      hold
+        back true
+  back false
+
+task tree-files
+  take root, like text
+  like tree-file-set
+
+  fork test, is-git-top(root)
+    hold
+      save nul, rune-to-text(0)
+      save args, make list
+      args/push(<-C>)
+      args/push(root)
+      args/push(<ls-files>)
+      args/push(<-z>)
+      args/push(<--cached>)
+      args/push(<--others>)
+      args/push(<--exclude-standard>)
+      save ran, run-wait(<git>, args, <>, <>)
+      save raw-items, split(to-text(ran/output), nul)
+      save seen, make hash
+      save files, make list
+      walk raw-items
+        take item
+        fork test, and(is-unequal(item, <>), and(not(hash-has(seen, item)), not(has-excluded-segment(item))))
+          hold
+            seen/set(item, true)
+            files/push(item)
+      back make(tree-file-set, bind(files, files), bind(source, <git>))
+  back make(tree-file-set, bind(files, walk-files(root, true)), bind(source, <walk>))
+
+# ---- allow list and baseline ----
+
+task read-allow
+  take file, like text
+  like list, like allow-entry
+
+  save out, make list
+  fork test, not(path-exists(file))
+    hold
+      back out
+  save tab, rune-to-text(9)
+  save lines, split(read-file(file), <\n>)
+  save idx, 0
+  walk lines
+    take line
+    save idx, add(idx, 1)
+    save trimmed, trim(line)
+    fork test, and(is-unequal(trimmed, <>), not(starts-with(line, <#>)))
+      hold
+        save tpos, index-of(line, tab)
+        fork test, or(is-maximum(tpos, 0), is-equal(trim(substring(line, add(tpos, 1))), <>))
+          hold
+            fail-usage(<{file}:{idx}: an allow line is a pattern, a tab, then the reason>)
+        out/push(make(allow-entry, bind(pattern, trim(substring(line, 0, tpos))), bind(reason, trim(substring(line, add(tpos, 1))))))
+  back out
+
+task read-baseline
+  take file, like text
+  like baseline-record
+
+  save parent-names, make hash
+  save pending, make list
+  save payload, make hash
+  fork test, not(path-exists(file))
+    hold
+      back make(baseline-record, bind(has-note, false), bind(note, <>), bind(parent-names, parent-names), bind(pending, pending), bind(payload, payload))
+  save parsed, make-object()
+  save ok, true
+  fork
+    mark unsafe
+    save parsed, json-parse(read-file(file))
+  halt take
+    take _err
+    save ok, false
+  fork test, not(ok)
+    hold
+      fail-usage(<{file}: not JSON>)
+  save note-val, get-field(parsed, <note>)
+  save has-note, not(is-null(note-val))
+  save note-text, <>
+  fork test, has-note
+    hold
+      save note-text, as-text(note-val)
+  save pn-val, get-field(parsed, <parentNames>)
+  fork test, is-object(pn-val)
+    hold
+      save keys, object-keys(pn-val)
+      walk keys
+        take k
+        parent-names/set(k, to-number(round(as-number(get-field(pn-val, k)))))
+  save pl-val, get-field(parsed, <payload>)
+  fork test, is-object(pl-val)
+    hold
+      save keys, object-keys(pl-val)
+      walk keys
+        take k
+        payload/set(k, to-number(round(as-number(get-field(pl-val, k)))))
+  save pend-val, get-field(parsed, <pending>)
+  fork test, is-object(pend-val)
+    hold
+      save items, object-keys(pend-val)
+      walk items
+        take item
+        save arr, get-field(pend-val, item)
+        fork test, is-array(arr)
+          hold
+            save n, array-size(arr)
+            save i, 0
+            walk test
+              hook test, is-below(i, n)
+              hook hold
+                save entry, array-item(arr, i)
+                pending/push(make(pending-entry, bind(item, item), bind(file, field-text(entry, <file>)), bind(match, field-text(entry, <match>)), bind(reason, field-text(entry, <reason>))))
+                save i, add(i, 1)
+  back make(baseline-record, bind(has-note, has-note), bind(note, note-text), bind(parent-names, parent-names), bind(pending, pending), bind(payload, payload))
+
+task write-baseline-file
+  take file, like text
+  take record, like baseline-record
+  like void
+
+  save obj, make-object()
+  fork test, record/has-note
+    hold
+      save obj, set-field(obj, <note>, from-text(record/note))
+
+  save pn-obj, make-object()
+  save pn-keys, list-sort(record/parent-names/keys(), from-texts)
+  walk pn-keys
+    take k
+    save pn-obj, set-field(pn-obj, k, from-number(get-or-default(record/parent-names, k, 0)))
+  save obj, set-field(obj, <parentNames>, pn-obj)
+
+  save pl-obj, make-object()
+  save pl-keys, list-sort(record/payload/keys(), from-texts)
+  walk pl-keys
+    take k
+    save pl-obj, set-field(pl-obj, k, from-number(get-or-default(record/payload, k, 0)))
+  save obj, set-field(obj, <payload>, pl-obj)
+
+  save pend-obj, make-object()
+  save pend-items, make list
+  save pend-seen, make hash
+  walk record/pending
+    take p
+    fork test, not(hash-has(pend-seen, p/item))
+      hold
+        pend-seen/set(p/item, true)
+        pend-items/push(p/item)
+  walk pend-items
+    take item
+    save arr, make-array()
+    walk record/pending
+      take p
+      fork test, is-equal(p/item, item)
+        hold
+          save row, make-object()
+          save row, set-field(row, <file>, from-text(p/file))
+          save row, set-field(row, <match>, from-text(p/match))
+          fork test, is-unequal(p/reason, <>)
+            hold
+              save row, set-field(row, <reason>, from-text(p/reason))
+          save arr, push-item(arr, row)
+    save pend-obj, set-field(pend-obj, item, arr)
+  save obj, set-field(obj, <pending>, pend-obj)
+
+  save wrote, write-path(file, <{stringify-indented(obj, 2)}\n>)
+  fork test, not(wrote)
+    hold
+      error(<term self-contained: could not write {file}>)
+      exit(1)
+
+task package-of
+  take relative, like text
+  like text
+
+  save parts, split(relative, </>)
+  fork test, and(is-equal(list-get(parts, 0), <deck>), is-above(parts/length, 2))
+    hold
+      back <deck/{list-get(parts, 1)}>
+  fork test, or(is-equal(list-get(parts, 0), <test>), is-equal(list-get(parts, 0), <task>))
+    hold
+      back list-get(parts, 0)
+  back <other>
+
+task count-parent-names
+  take leaks, like list, like leak-entry
+  like hash, like text, like number
+
+  save counts, make hash
+  walk leaks
+    take leak
+    fork test, is-equal(leak/kind, <parent-name>)
+      hold
+        save key, package-of(leak/file)
+        save prev, get-or-default(counts, key, 0)
+        counts/set(key, add(prev, 1))
+  back counts
+
+task pending-for
+  take leak, like leak-entry
+  take pending, like list, like pending-entry
+  like text
+
+  walk pending
+    take p
+    fork test, and(is-equal(p/file, leak/file), text-contains(leak/text, p/match))
+      hold
+        back p/item
+  back <>
+
+task show-leak
+  take leak, like leak-entry
+  take label, like text
+  like text
+
+  fork test, is-above(leak/line, 0)
+    hold
+      back <{leak/file}:{leak/line}: {label}: {leak/text}>
+  back <{leak/file}: {label}: {leak/text}>
+
+task tally-leaks
+  take leaks, like list, like leak-entry
+  like text
+
+  save kinds, make list
+  kinds/push(<machine>)
+  kinds/push(<absolute>)
+  kinds/push(<home>)
+  kinds/push(<climb>)
+  kinds/push(<symlink>)
+  save parts, make list
+  walk kinds
+    take kind
+    save n, 0
+    walk leaks
+      take leak
+      fork test, is-equal(leak/kind, kind)
+        hold
+          save n, add(n, 1)
+    parts/push(<{kind} {n}>)
+  back list-join(parts, <, >)
+
+task is-dir-path
+  take path, like text
+  like boolean
+
+  fork test, not(path-exists(path))
+    hold
+      back false
+  save st, path-stat-of(path)
+  sift st/kind
+    case directory
+      back true
+    case file
+      back false
+    case link
+      back false
+    case other
+      back false
+
+# ---- main command ----
+
+task self-contained-command
+  take payload-arg, like text
+  take name-arg, like text
+  take write-baseline, like boolean
+  like void
+
+  save started, now()
+  save root, term-root()
+  fork test, and(is-unequal(name-arg, <>), is-equal(payload-arg, <>))
+    hold
+      fail-usage(<--name names a payload, so it goes with --payload>)
+  fork test, not(is-dir-path(root))
+    hold
+      fail-usage(<no Term root at {root}>)
+
+  save tool-dir, path-join(root, list-join(make-two(<task>, <term>), </>))
+  save allow-file, path-join(tool-dir, <self-contained.allow>)
+  save baseline-file, path-join(tool-dir, <self-contained.baseline.json>)
+  save allow, read-allow(allow-file)
+  save baseline, read-baseline(baseline-file)
+  save words, machine-words()
+  save needles, parent-needles()
+
+  # ---- payload mode ----
+  fork test, is-unequal(payload-arg, <>)
+    hold
+      save caller-cwd, directory()
+      fork test, has-variable(<INIT_CWD>)
+        hold
+          save init-cwd, variable(<INIT_CWD>)
+          fork test, is-unequal(init-cwd, <>)
+            hold
+              save caller-cwd, init-cwd
+      save payload, resolve-path(caller-cwd, payload-arg)
+      fork test, not(is-dir-path(payload))
+        hold
+          fail-usage(<no payload folder at {payload}>)
+      save key, name-arg
+      fork test, is-equal(key, <>)
+        hold
+          save key, file-name(payload)
+      save files, walk-files(payload, false)
+      save leaks, make list
+      walk files
+        take rel
+        save file-leaks, scan-file(payload, path-join(payload, rel), rel, allow, true, words, needles)
+        walk file-leaks
+          take lk
+          leaks/push(lk)
+      save failing, make list
+      save parents, make list
+      walk leaks
+        take lk
+        fork test, is-equal(lk/kind, <parent-name>)
+          hold
+            parents/push(lk)
+          miss
+            failing/push(lk)
+      save allowed-count, get-or-default(baseline/payload, key, 0)
+
+      fork test, write-baseline
+        hold
+          fork test, and(hash-has(baseline/payload, key), is-above(parents/length, allowed-count))
+            hold
+              log(<payload {key}: parent-name: {parents/length} lines, above the baseline's {allowed-count}: refused>)
+              exit(1)
+          save next-payload, baseline/payload
+          next-payload/set(key, parents/length)
+          save next, make(baseline-record, bind(has-note, baseline/has-note), bind(note, baseline/note), bind(parent-names, baseline/parent-names), bind(pending, baseline/pending), bind(payload, next-payload))
+          write-baseline-file(baseline-file, next)
+          log(<term self-contained: wrote {baseline-file}: payload {key}, {parents/length} parent-name lines>)
+          back
+
+      walk failing
+        take lk
+        log(show-leak(lk, lk/kind))
+      save rise, is-above(parents/length, allowed-count)
+      fork test, rise
+        hold
+          walk parents
+            take lk
+            log(show-leak(lk, lk/kind))
+          log(<payload {key}: parent-name: {parents/length} lines, above the baseline's {allowed-count}>)
+      save bad, failing/length
+      save rise-note, <>
+      fork test, rise
+        hold
+          save bad, add(bad, 1)
+          save rise-note, <, a rise>
+      log(<term self-contained: payload {key} {payload}: {files/length} files, {bad} leaks ({tally-leaks(failing)}, parent-name {parents/length} of {allowed-count} allowed{rise-note}), {format-seconds(started)}s>)
+      fork test, is-above(bad, 0)
+        hold
+          exit(1)
+      back
+
+  # ---- tree mode ----
+  save scanned, tree-files(root)
+  save task-term-parent, not(path-exists(tool-dir))
+  save leaks, make list
+  walk scanned/files
+    take rel
+    save file-leaks, scan-file(root, path-join(root, rel), rel, allow, task-term-parent, words, needles)
+    walk file-leaks
+      take lk
+      leaks/push(lk)
+  save counts, count-parent-names(leaks)
+  save count-keys, list-sort(counts/keys(), from-texts)
+
+  fork test, write-baseline
+    hold
+      save has-base-file, path-exists(baseline-file)
+      save raised, 0
+      walk count-keys
+        take k
+        save n, get-or-default(counts, k, 0)
+        save prev, get-or-default(baseline/parent-names, k, 0)
+        fork test, and(has-base-file, is-above(n, prev))
+          hold
+            log(<{k}: parent-name: {n} lines, above the baseline's {prev}: refused>)
+            save raised, add(raised, 1)
+      fork test, is-above(raised, 0)
+        hold
+          log(<term self-contained: --write-baseline refused, {raised} packages would rise>)
+          exit(1)
+      save next, make(baseline-record, bind(has-note, baseline/has-note), bind(note, baseline/note), bind(parent-names, counts), bind(pending, baseline/pending), bind(payload, baseline/payload))
+      write-baseline-file(baseline-file, next)
+      save total, 0
+      walk count-keys
+        take k
+        save total, add(total, get-or-default(counts, k, 0))
+      log(<term self-contained: wrote {baseline-file}: {total} parent-name lines in {count-keys/length} packages>)
+      back
+
+  save failing, make list
+  save pending-hits, make list
+  walk leaks
+    take lk
+    fork test, is-unequal(lk/kind, <parent-name>)
+      hold
+        save item, pending-for(lk, baseline/pending)
+        fork test, is-unequal(item, <>)
+          hold
+            pending-hits/push(make(pending-hit, bind(leak, lk), bind(item, item)))
+          miss
+            failing/push(lk)
+
+  walk failing
+    take lk
+    log(show-leak(lk, lk/kind))
+
+  save rise-count, 0
+  walk count-keys
+    take k
+    save n, get-or-default(counts, k, 0)
+    save prev, get-or-default(baseline/parent-names, k, 0)
+    fork test, is-above(n, prev)
+      hold
+        log(<{k}: parent-name: {n} lines, above the baseline's {prev}>)
+        save rise-count, add(rise-count, 1)
+
+  walk pending-hits
+    take ph
+    log(show-leak(ph/leak, <pending {ph/item}>))
+
+  save falls, 0
+  save base-keys, baseline/parent-names/keys()
+  walk base-keys
+    take k
+    save prev, get-or-default(baseline/parent-names, k, 0)
+    save n, get-or-default(counts, k, 0)
+    fork test, is-below(n, prev)
+      hold
+        save falls, add(falls, 1)
+
+  save total, 0
+  walk count-keys
+    take k
+    save total, add(total, get-or-default(counts, k, 0))
+  save bad, add(failing/length, rise-count)
+  save falls-note, <>
+  fork test, is-above(falls, 0)
+    hold
+      save falls-note, <, {falls} packages below the baseline (--write-baseline lowers it)>
+  log(<term self-contained: tree {root} ({scanned/source}): {scanned/files/length} files, {bad} leaks ({tally-leaks(failing)}, parent-name rises {rise-count}), {pending-hits/length} pending, {total} parent-name lines{falls-note}, {format-seconds(started)}s>)
+  fork test, is-above(bad, 0)
+    hold
+      exit(1)
+
+# Verify the Term tree or a staged release payload has no machine-specific paths, escapes, or parent-name rises
+hook self-contained
+  # Staged release payload folder to scan instead of the tracked tree
+  take payload
+    like text
+    bind <>
+  # Payload baseline key (goes with --payload; defaults to the folder name)
+  take name
+    like text
+    bind <>
+  # Rewrite the baseline with the measured counts (shrink only)
+  take write-baseline
+    like boolean
+    bind code false
+  task self-contained-command

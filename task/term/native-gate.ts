@@ -113,14 +113,14 @@ const OTHER_NATIVE: Record<Env, string[]> = {
 // the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 // and a relative path beside its importer
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(SEED, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 const stdlibPackages =
   stdlibFound.form === 'some' ? stdlibFound.value : undefined
 const stdlibBase = () => {
   const found = stdlibBaseFrom(import.meta.url)
-  return found.form === 'some' ? found : stdlibBaseFrom(join(SEED, 'base.tree'))
+  return found.form === 'some' ? found : stdlibBaseFrom(join(SEED, 'base.term'))
 }
 
 const resolver = (
@@ -147,7 +147,7 @@ const resolver = (
 
   const base = resolvePath(dirname(from), path)
 
-  for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+  for (const candidate of [`${base}.term`, `${base}.tree`, join(base, 'base.term'), join(base, 'base.tree')]) {
     if (existsSync(candidate)) {
       return {
         form: 'some',
@@ -179,7 +179,7 @@ function walk(dir: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       walk(path, into)
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       into.push(path)
     }
   }
@@ -201,7 +201,7 @@ const isDraft = (file: string, text: string): boolean => {
   let dir = dirname(file)
 
   while (dir.startsWith(SEED)) {
-    if (existsSync(join(dir, 'draft.tree'))) {
+    if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
       return true
     }
 
@@ -755,7 +755,7 @@ async function main(): Promise<void> {
         OTHER_NATIVE[env].some(other =>
           rel.startsWith(`code/native/${other}/`),
         ) ||
-        OTHER_NATIVE[env].some(other => rel === `code/native/${other}.tree`)
+        OTHER_NATIVE[env].some(other => rel === `code/native/${other}.term` || rel === `code/native/${other}.tree`)
       ) {
         continue
       }

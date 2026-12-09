@@ -72,7 +72,7 @@ const failEmit = (reason: string): boolean => {
 }
 
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(BASE, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(BASE, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 if (stdlibFound.form !== 'some') {

@@ -167,18 +167,18 @@ function rustc(source: string, stem: string): string {
 // the Term program over a copy of the B-tree at `degree`, built for Rust or for node, as the command that runs it.
 // TypeScript is turned into plain JavaScript by esbuild first, so the timing is the program's and not tsx's compile
 function termBuild(degree: number, backend: 'rust' | 'typescript'): string[] {
-  const tree = readFileSync(join(TERM, 'deck/base/code/sorted-map.tree'), 'utf8')
+  const tree = readFileSync(join(TERM, 'deck/base/code/sorted-map.term'), 'utf8')
   const copy = tree.replace(/^host degree, \d+$/m, `host degree, ${degree}`)
 
   if (copy === tree && degree !== 16) {
-    throw new Error('sorted-map.tree has no `host degree, N` line to change')
+    throw new Error('sorted-map.term has no `host degree, N` line to change')
   }
 
   // inside the project, which is where its resolver reads a relative load
   mkdirSync(join(TERM, 'tmp'), { recursive: true })
   const folder = mkdtempSync(join(TERM, 'tmp', `sorted-map-degree-${degree}-`))
-  writeFileSync(join(folder, 'sorted-map.tree'), copy)
-  const file = join(folder, 'bench.tree')
+  writeFileSync(join(folder, 'sorted-map.term'), copy)
+  const file = join(folder, 'bench.term')
   writeFileSync(file, PROGRAM)
   const env = backend === 'rust' ? 'rust' : 'node'
   const request = textRequest(file, PROGRAM)

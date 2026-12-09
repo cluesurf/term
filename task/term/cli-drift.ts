@@ -35,7 +35,7 @@ import { CALLER_CWD, TERM_ROOT } from './root'
 const TERM = TERM_ROOT
 const CLI = join(TERM, 'host/line.js')
 const NATIVE = join(TERM, 'host/native/term')
-const TREE = join(TERM, 'deck/cli/code/line/base.tree')
+const TREE = join(TERM, 'deck/cli/code/line/base.term')
 
 const argv = process.argv.slice(2)
 const verbose = argv.includes('--verbose')
@@ -73,7 +73,7 @@ const GLOBAL_SHARED: Record<string, string> = { all: 'Show every problem and lis
 // tree and not in the CLI.
 const OPAQUE: Record<string, string> = {
   environment: 'it forwards its whole argv to the zone console and turns its own `--help` off (`.help(false)`), so help prints no parameters to compare against',
-  'benchmark compare': 'it forwards its whole argv to the benchmark runner (deck/benchmark/code/line.tree) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
+  'benchmark compare': 'it forwards its whole argv to the benchmark runner (deck/benchmark/code/line.term) and turns its own `--help` off, so the help printed is the runner\'s `run` hook, not this command',
 }
 
 type Flag = { name: string; short?: string; type?: string }
@@ -222,7 +222,7 @@ function checkTarget(target: Target, tree: Command[] | undefined, read: Console 
 
   if (tree === undefined) {
     console.log('')
-    console.log(`  write deck/cli/code/line/base.tree (cli-in-term-0002).`)
+    console.log(`  write deck/cli/code/line/base.term (cli-in-term-0002).`)
     console.log(
       `  ${shipped.length} commands to write: ${shipped.join(', ')}`,
     )

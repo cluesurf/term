@@ -163,7 +163,7 @@ export const readData = (
 
 export function expandData(
   data: DataFile,
-  file = 'data.tree',
+  file = 'data.term',
 ): { ok: true; data: Data } | { ok: false; diagnostics: Diagnostic[] } {
   const expanded = port.expandData(
     { root: toPort(data.root), trees: treesToPort(data.trees) },

@@ -21,8 +21,8 @@ import { pathToFileURL } from 'node:url'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
-const TABLE = join(TERM_ROOT, 'deck/grammar/code/text/latex/table.tree')
-const GRAMMAR = join(TERM_ROOT, 'deck/grammar/code/text/latex/mine.tree')
+const TABLE = join(TERM_ROOT, 'deck/grammar/code/text/latex/table.term')
+const GRAMMAR = join(TERM_ROOT, 'deck/grammar/code/text/latex/mine.term')
 
 // ---- the `\verb` rules at the end of the grammar ----
 //

@@ -1,0 +1,945 @@
+# The gate result cache: a suite whose inputs have not changed since it last passed is not run again.
+#
+# Pure Term port of task/term/gate/cache.ts using @term/base/* and ./track.
+# Run via `term run task/gate/cache.tree -- gate-cache status|forget|clear [options]`.
+#
+# Stored under `.base/@term/code/gate/`, one JSON file per suite plus `seconds.json`, rebuildable by running.
+# Writers (`forget`, `clear`) report by default and modify disk only on `--commit`.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/machine
+  find read-runtime
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find read-bytes
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+  find digest-sha256-bytes-text
+
+load @term/base/date
+  find now-text
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find trim
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find get-or-default
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field
+  find is-array
+  find is-object
+  find array-size
+  find array-item
+  find object-keys
+  find as-text
+  find as-number
+  find field-text
+  find field-number
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-text
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+
+load ./track
+  find read-track-directory
+  find collect-tree-closure
+
+# ---- records ----
+
+form recorded-inputs
+  link file, like hash, like text, like text
+  link list, like hash, like text, like text
+  link spawned, like list, like text
+
+form cache-entry
+  link key, like text
+  link recorded, like recorded-inputs
+  link pass, like number
+  link note, like text
+  link seconds, like float
+  link at, like text
+
+form suite-spec
+  link name, like text
+  link file, like text
+  link env, like hash, like text, like text
+  link sources, like list, like text
+  link custom-run, like boolean
+
+form store-outcome
+  link ok, like boolean
+  link reason, like text
+
+form gate-cache
+  link root, like text
+  link term, like text
+  link dir, like text
+  link salt, like text
+  link runner-hash, like text
+  link temp-dirs, like list, like text
+  link timing-file, like text
+
+# ---- module-level memo tables (avoids mutating borrowed gate-cache structs) ----
+
+host file-hash-memo
+  like hash, like text, like text
+  make hash
+
+host tool-version-memo
+  like hash, like text, like text
+  make hash
+
+host native-tree-memo
+  like hash, like text, like text
+  make hash
+
+host native-tree-flag
+  like hash, like text, like boolean
+  make hash
+
+host timing-memo
+  like hash, like text, like float
+  make hash
+
+# ---- constants & low-level helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task nul-char
+  like text
+  mark private
+  back rune-to-text(0)
+
+task toolchain-prefix
+  like text
+  mark private
+  back <{nul-char()}toolchain/>
+
+task is-native-tool
+  take tool, like text
+  like boolean
+
+  fork test, or(is-equal(tool, <rustc>), or(is-equal(tool, <cargo>), or(is-equal(tool, <swiftc>), or(is-equal(tool, <swift>), is-equal(tool, <kotlinc>)))))
+    hold
+      back true
+  fork test, or(is-equal(tool, <java>), or(is-equal(tool, <xcrun>), or(is-equal(tool, <xcodebuild>), or(is-equal(tool, <hvm>), or(is-equal(tool, <clang>), is-equal(tool, <cc>))))))
+    hold
+      back true
+  back false
+
+# Synchronous SHA-256 hex digest of UTF-8 text
+task sha256-text
+  take raw, like text
+  like text
+
+  back digest-sha256-text(raw)
+
+task read-file-or-empty
+  take path, like text
+  like text
+  mark private
+
+  fork test, not(path-exists(path))
+    hold
+      back <>
+  save out, <>
+  fork
+    mark unsafe
+    save out, read-file(path)
+  halt take
+    take problem
+    save out, <>
+  back out
+
+# Check whether an absolute path is a cacheable repository input (inside root, outside temp/caches/VCS/node_modules)
+task is-cache-input
+  take cache, like gate-cache
+  take absolute, like text
+  like boolean
+
+  walk cache/temp-dirs
+    take tp
+    fork test, starts-with(absolute, <{tp}/>)
+      hold
+        back false
+
+  fork test, not(starts-with(absolute, <{cache/root}/>))
+    hold
+      back false
+
+  save parts, split(absolute, </>)
+  walk parts
+    take seg
+    fork test, or(is-equal(seg, <node_modules>), or(is-equal(seg, <.base>), or(is-equal(seg, <.git>), or(is-equal(seg, <tmp>), ends-with(seg, <-cache>)))))
+      hold
+        back false
+
+  back true
+
+# Hash one file on disk (memoized per process): `absent`, `directory`, `unreadable`, or SHA-256 hex of raw bytes
+task hash-file-cached
+  take absolute, like text
+  like text
+
+  fork test, hash-has(file-hash-memo, absolute)
+    hold
+      back get-or-default(file-hash-memo, absolute, <unreadable>)
+
+  save digest, <unreadable>
+  fork test, not(path-exists(absolute))
+    hold
+      save digest, <absent>
+    miss
+      fork
+        mark unsafe
+        save st, path-stat-of(absolute)
+        sift st/kind
+          case directory
+            save digest, <directory>
+          case file
+            save digest, digest-sha256-bytes-text(read-bytes(absolute))
+          case link
+            save digest, digest-sha256-bytes-text(read-bytes(absolute))
+          case other
+            save digest, <unreadable>
+      halt take
+        take problem
+        save digest, <unreadable>
+
+  file-hash-memo/set(absolute, digest)
+  back digest
+
+# Hash a directory's sorted entry names joined by `\n`, or `absent`
+task hash-list-cached
+  take absolute, like text
+  like text
+
+  fork test, not(path-exists(absolute))
+    hold
+      back <absent>
+  save names, make list
+  save ok, true
+  fork
+    mark unsafe
+    walk list-dir(absolute)
+      take entry
+      names/push(entry/name)
+  halt take
+    take problem
+    save ok, false
+
+  fork test, not(ok)
+    hold
+      back <absent>
+  save sorted, list-sort(names, from-texts)
+  back digest-sha256-text(list-join(sorted, <\n>))
+
+task is-walk-skip-name
+  take name, like text
+  like boolean
+  mark private
+
+  back or(is-equal(name, <node_modules>), or(is-equal(name, <host>), or(is-equal(name, <.base>), or(is-equal(name, <tmp>), ends-with(name, <-cache>)))))
+
+task walk-native-subtree
+  take root, like text
+  take start-dir, like text
+  take start-inside, like boolean
+  like void
+  mark private
+
+  fork test, not(path-exists(start-dir))
+    hold
+      back
+
+  save dirs, make list
+  save inside-flags, make list
+  dirs/push(start-dir)
+  inside-flags/push(start-inside)
+
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(dirs/length, 0)
+        hold
+          back
+      save cur, dirs/pop()
+      save inside, inside-flags/pop()
+      save entries, make list
+      fork
+        mark unsafe
+        save entries, list-dir(cur)
+      halt take
+        take problem
+        noop()
+      walk entries
+        take entry
+        fork test, not(is-walk-skip-name(entry/name))
+          hold
+            save full, path-join(cur, entry/name)
+            save is-nat, or(inside, is-equal(entry/name, <native>))
+            sift entry/kind
+              case directory
+                dirs/push(full)
+                inside-flags/push(is-nat)
+              case file
+                fork test, is-nat
+                  hold
+                    native-tree-memo/set(relative-path(root, full), hash-file-cached(full))
+              case link
+                fork test, is-nat
+                  hold
+                    native-tree-memo/set(relative-path(root, full), hash-file-cached(full))
+              case other
+                noop()
+      save budget, add(budget, 1)
+
+# Hash every native runtime file in the repository once per process
+task native-files-cached
+  take cache, like gate-cache
+  like hash, like text, like text
+
+  fork test, not(hash-has(native-tree-flag, cache/term))
+    hold
+      walk-native-subtree(cache/root, path-join(cache/term, <deck>), false)
+      walk-native-subtree(cache/root, path-join(path-join(cache/term, <test>), <native>), true)
+      native-tree-flag/set(cache/term, true)
+
+  save copy, make hash
+  walk native-tree-memo/keys()
+    take k
+    copy/set(k, get-or-default(native-tree-memo, k, <>))
+  back copy
+
+# Hash a native toolchain's version output (memoized per process)
+task tool-version-cached
+  take tool, like text
+  like text
+
+  fork test, hash-has(tool-version-memo, tool)
+    hold
+      back get-or-default(tool-version-memo, tool, <>)
+
+  save args, make list
+  fork test, or(is-equal(tool, <kotlinc>), is-equal(tool, <java>))
+    hold
+      args/push(<-version>)
+    miss
+      args/push(<--version>)
+
+  save out-text, <>
+  fork
+    mark unsafe
+    save ran, run-wait(tool, args, <>, <>)
+    save out-text, <{to-text(ran/output)}{to-text(ran/error)}>
+  halt take
+    take problem
+    save out-text, <>
+
+  save ver, digest-sha256-text(trim(out-text))
+  tool-version-memo/set(tool, ver)
+  back ver
+
+# ---- cache construction ----
+
+task load-timings
+  take timing-file, like text
+  like void
+  mark private
+
+  fork test, not(path-exists(timing-file))
+    hold
+      back
+  fork
+    mark unsafe
+    save doc, json-parse(read-file(timing-file))
+    fork test, is-object(doc)
+      hold
+        walk object-keys(doc)
+          take k
+          timing-memo/set(k, field-number(doc, k))
+  halt take
+    take problem
+    noop()
+
+# Create and initialize a gate-cache rooted at `root` and `term` (storing entries under `<term>/.base/@term/code/gate`)
+task make-gate-cache
+  take root, like text
+  take term, like text
+  like gate-cache
+
+  save dir, path-join(path-join(path-join(path-join(term, <.base>), <@term>), <code>), <gate>)
+  make-folder(dir)
+
+  save temps, make list
+  temps/push(resolve-path(root, known-directory(<temporary>)))
+  temps/push(resolve-path(root, </tmp>))
+  temps/push(resolve-path(root, </private/tmp>))
+  temps/push(resolve-path(root, </private/var/folders>))
+  temps/push(resolve-path(root, </var/folders>))
+
+  save runner-src, read-file-or-empty(path-join(path-join(root, <task>), <test.term>))
+  fork test, is-equal(runner-src, <>)
+    hold
+      save runner-src, read-file-or-empty(path-join(path-join(root, <task>), <test.tree>))
+  fork test, is-equal(runner-src, <>)
+    hold
+      save runner-src, read-file-or-empty(path-join(path-join(path-join(root, <task>), <term>), <test.ts>))
+  save runner-hash, digest-sha256-text(runner-src)
+
+  save salt-parts, make list
+  salt-parts/push(read-file-or-empty(path-join(path-join(path-join(root, <task>), <gate>), <cache.term>)))
+  salt-parts/push(read-file-or-empty(path-join(path-join(path-join(root, <task>), <gate>), <track.term>)))
+  salt-parts/push(read-file-or-empty(path-join(root, <deck.term>)))
+  salt-parts/push(read-file-or-empty(path-join(root, <pnpm-lock.yaml>)))
+  salt-parts/push(read-file-or-empty(path-join(term, <pnpm-lock.yaml>)))
+  salt-parts/push(read-runtime())
+  save salt, digest-sha256-text(list-join(salt-parts, nul-char()))
+
+  save timing-file, path-join(dir, <seconds.json>)
+  load-timings(timing-file)
+
+  back make(gate-cache, bind(root, root), bind(term, term), bind(dir, dir), bind(salt, salt), bind(runner-hash, runner-hash), bind(temp-dirs, temps), bind(timing-file, timing-file))
+
+# Compute the deterministic cache key for a suite specification
+task suite-key
+  take cache, like gate-cache
+  take suite, like suite-spec
+  like text
+
+  save obj, make-object()
+  save obj, set-field(obj, <salt>, from-text(cache/salt))
+  save obj, set-field(obj, <name>, from-text(suite/name))
+  save obj, set-field(obj, <file>, from-text(suite/file))
+
+  save env-obj, make-object()
+  walk list-sort(suite/env/keys(), from-texts)
+    take ek
+    save env-obj, set-field(env-obj, ek, from-text(get-or-default(suite/env, ek, <>)))
+  save obj, set-field(obj, <env>, env-obj)
+
+  save src-arr, make-array()
+  walk suite/sources
+    take s
+    save src-arr, push-item(src-arr, from-text(s))
+  save obj, set-field(obj, <sources>, src-arr)
+
+  save runner-tag, <>
+  fork test, suite/custom-run
+    hold
+      save runner-tag, cache/runner-hash
+  save obj, set-field(obj, <runner>, from-text(runner-tag))
+
+  back digest-sha256-text(json-stringify(obj))
+
+# Path of the JSON cache file for a suite name
+task cache-file-for
+  take cache, like gate-cache
+  take name, like text
+  like text
+
+  save short, substring(digest-sha256-text(name), 0, 16)
+  back path-join(cache/dir, <{short}.json>)
+
+# Fresh tracking directory for one suite run
+task cache-track-dir
+  take name, like text
+  like text
+
+  save info, read-current-process()
+  save short, substring(digest-sha256-text(name), 0, 12)
+  save at, path-join(known-directory(<temporary>), <term-gate-{short}-{info/id}>)
+  fork
+    mark unsafe
+    remove-all(at)
+  halt take
+    take problem
+    noop()
+  make-folder(at)
+  back at
+
+# Environment map passed to a tracked suite run
+task cache-track-env
+  take track-dir, like text
+  like hash, like text, like text
+
+  save out, make hash
+  out/set(<TERM_GATE_TRACK>, track-dir)
+  back out
+
+# ---- JSON serialization of cache-entry ----
+
+task entry-to-json
+  take entry, like cache-entry
+  like text
+  mark private
+
+  save obj, make-object()
+  save obj, set-field(obj, <key>, from-text(entry/key))
+
+  save rec, make-object()
+  save fobj, make-object()
+  walk list-sort(entry/recorded/file/keys(), from-texts)
+    take fk
+    save fobj, set-field(fobj, fk, from-text(get-or-default(entry/recorded/file, fk, <>)))
+  save rec, set-field(rec, <file>, fobj)
+
+  save lobj, make-object()
+  walk list-sort(entry/recorded/list/keys(), from-texts)
+    take lk
+    save lobj, set-field(lobj, lk, from-text(get-or-default(entry/recorded/list, lk, <>)))
+  save rec, set-field(rec, <list>, lobj)
+
+  save sarr, make-array()
+  walk entry/recorded/spawned
+    take sp
+    save sarr, push-item(sarr, from-text(sp))
+  save rec, set-field(rec, <spawned>, sarr)
+
+  save obj, set-field(obj, <recorded>, rec)
+  save obj, set-field(obj, <pass>, from-number(entry/pass))
+  save obj, set-field(obj, <note>, from-text(entry/note))
+  save obj, set-field(obj, <seconds>, from-number(entry/seconds))
+  save obj, set-field(obj, <at>, from-text(entry/at))
+  back json-stringify(obj)
+
+task parse-entry-json
+  take raw, like text
+  like maybe, like cache-entry
+  mark private
+
+  save out, make none
+  fork
+    mark unsafe
+    save doc, json-parse(raw)
+    save key, field-text(doc, <key>)
+    save rec-doc, get-field(doc, <recorded>)
+    save file-map, make hash
+    save fdoc, get-field(rec-doc, <file>)
+    fork test, is-object(fdoc)
+      hold
+        walk object-keys(fdoc)
+          take fk
+          file-map/set(fk, field-text(fdoc, fk))
+    save list-map, make hash
+    save ldoc, get-field(rec-doc, <list>)
+    fork test, is-object(ldoc)
+      hold
+        walk object-keys(ldoc)
+          take lk
+          list-map/set(lk, field-text(ldoc, lk))
+    save spawned, make list
+    save sdoc, get-field(rec-doc, <spawned>)
+    fork test, is-array(sdoc)
+      hold
+        save sn, array-size(sdoc)
+        save si, 0
+        walk test
+          hook test, is-below(si, sn)
+          hook hold
+            spawned/push(as-text(array-item(sdoc, si)))
+            save si, add(si, 1)
+    save recorded, make(recorded-inputs, bind(file, file-map), bind(list, list-map), bind(spawned, spawned))
+    save pass-n, to-number(round(field-number(doc, <pass>)))
+    save note, field-text(doc, <note>)
+    save seconds, field-number(doc, <seconds>)
+    save at, field-text(doc, <at>)
+    save parsed, make(cache-entry, bind(key, key), bind(recorded, recorded), bind(pass, pass-n), bind(note, note), bind(seconds, seconds), bind(at, at))
+    save out, make(some, parsed)
+  halt take
+    take problem
+    save out, make none
+  back out
+
+# ---- lookup & store ----
+
+# Return the cached pass entry when key and every recorded input hash still match, else none
+task cache-lookup
+  take cache, like gate-cache
+  take suite, like suite-spec
+  like maybe, like cache-entry
+
+  save at, cache-file-for(cache, suite/name)
+  fork test, not(path-exists(at))
+    hold
+      back make none
+
+  save raw, read-file-or-empty(at)
+  fork test, is-equal(raw, <>)
+    hold
+      back make none
+
+  sift parse-entry-json(raw)
+    case none
+      back make none
+    case some
+      save entry, value
+      fork test, is-unequal(entry/key, suite-key(cache, suite))
+        hold
+          back make none
+
+      save tpref, toolchain-prefix()
+      save tplen, 11
+      walk entry/recorded/file/keys()
+        take rel
+        save want, get-or-default(entry/recorded/file, rel, <>)
+        save cur, <>
+        fork test, starts-with(rel, tpref)
+          hold
+            save cur, tool-version-cached(substring(rel, tplen))
+          miss
+            save cur, hash-file-cached(path-join(cache/root, rel))
+        fork test, is-unequal(cur, want)
+          hold
+            back make none
+
+      walk entry/recorded/list/keys()
+        take rel
+        save want, get-or-default(entry/recorded/list, rel, <>)
+        fork test, is-unequal(hash-list-cached(path-join(cache/root, rel)), want)
+          hold
+            back make none
+
+      back make(some, entry)
+
+# Record a passed suite run into the cache after verifying its tracking directory, `.tree` import closure, and native inputs
+task cache-store
+  take cache, like gate-cache
+  take suite, like suite-spec
+  take track-dir, like text
+  take pass, like number
+  take note, like text
+  take seconds, like float
+  like store-outcome
+
+  save summary, read-track-directory(track-dir)
+  fork test, not(summary/ok)
+    hold
+      back make(store-outcome, bind(ok, false), bind(reason, <no tracking record>))
+
+  save file-map, make hash
+  save list-map, make hash
+
+  walk summary/events
+    take ev
+    fork test, and(not(hash-has(summary/written, ev/path)), is-cache-input(cache, ev/path))
+      hold
+        save rel, relative-path(cache/root, ev/path)
+        fork test, is-equal(ev/kind, <h>)
+          hold
+            fork test, and(hash-has(file-map, rel), is-unequal(get-or-default(file-map, rel, <>), ev/digest))
+              hold
+                back make(store-outcome, bind(ok, false), bind(reason, <{rel} changed while the suite ran>))
+            file-map/set(rel, ev/digest)
+          miss
+            fork test, or(is-equal(ev/kind, <r>), is-equal(ev/kind, <a>))
+              hold
+                fork test, not(hash-has(file-map, rel))
+                  hold
+                    file-map/set(rel, hash-file-cached(ev/path))
+              miss
+                fork test, is-equal(ev/kind, <l>)
+                  hold
+                    list-map/set(rel, hash-list-cached(ev/path))
+
+  fork test, is-equal(summary/processes, 0)
+    hold
+      back make(store-outcome, bind(ok, false), bind(reason, <no tracked process recorded inputs>))
+
+  # Trace static `.tree` import closures for the suite file, extra sources, and recorded entry scripts
+  save scripts, make list
+  fork test, is-unequal(suite/file, <>)
+    hold
+      scripts/push(path-join(cache/term, suite/file))
+  walk suite/sources
+    take src
+    scripts/push(path-join(cache/root, src))
+  walk summary/entries
+    take ent
+    fork test, is-cache-input(cache, ent)
+      hold
+        scripts/push(ent)
+
+  walk scripts
+    take script
+    fork test, or(ends-with(script, <.term>), ends-with(script, <.tree>))
+      hold
+        walk collect-tree-closure(cache/term, script)
+          take f
+          fork test, is-cache-input(cache, f)
+            hold
+              file-map/set(relative-path(cache/root, f), hash-file-cached(f))
+      miss
+        fork test, is-cache-input(cache, script)
+          hold
+            file-map/set(relative-path(cache/root, script), hash-file-cached(script))
+
+  # If any native toolchain was spawned, record native runtime trees + toolchain versions
+  save natives, make list
+  walk summary/spawned
+    take sp
+    fork test, is-native-tool(sp)
+      hold
+        natives/push(sp)
+
+  fork test, is-above(natives/length, 0)
+    hold
+      save nfiles, native-files-cached(cache)
+      walk nfiles/keys()
+        take nk
+        file-map/set(nk, get-or-default(nfiles, nk, <>))
+      save tpref, toolchain-prefix()
+      walk natives
+        take tool
+        file-map/set(<{tpref}{tool}>, tool-version-cached(tool))
+
+  save recorded, make(recorded-inputs, bind(file, file-map), bind(list, list-map), bind(spawned, summary/spawned))
+  save entry, make(cache-entry, bind(key, suite-key(cache, suite)), bind(recorded, recorded), bind(pass, pass), bind(note, note), bind(seconds, seconds), bind(at, now-text()))
+  save wrote, write-path(cache-file-for(cache, suite/name), entry-to-json(entry))
+  fork test, not(wrote)
+    hold
+      back make(store-outcome, bind(ok, false), bind(reason, <failed to write cache entry>))
+
+  # Best-effort cleanup of the suite's temporary tracking directory
+  fork
+    mark unsafe
+    remove-all(track-dir)
+  halt take
+    take problem
+    noop()
+
+  back make(store-outcome, bind(ok, true), bind(reason, <>))
+
+# Remove one suite's cached entry
+task cache-forget
+  take cache, like gate-cache
+  take name, like text
+  like void
+
+  save at, cache-file-for(cache, name)
+  fork test, path-exists(at)
+    hold
+      fork
+        mark unsafe
+        remove-all(at)
+      halt take
+        take problem
+        noop()
+
+# Look up the last recorded wall-clock seconds for a suite name
+task cache-last-seconds
+  take name, like text
+  like maybe, like float
+
+  fork test, not(hash-has(timing-memo, name))
+    hold
+      back make none
+  save val, get-or-default(timing-memo, name, 0.0)
+  back make(some, val)
+
+# Record the latest wall-clock seconds for a suite name in memory
+task cache-note-seconds
+  take name, like text
+  take seconds, like float
+  like void
+
+  timing-memo/set(name, seconds)
+
+# Persist the recorded suite timings to `.base/@term/code/gate/seconds.json`
+task cache-save-seconds
+  take cache, like gate-cache
+  like boolean
+
+  save obj, make-object()
+  walk list-sort(timing-memo/keys(), from-texts)
+    take k
+    save obj, set-field(obj, k, from-number(get-or-default(timing-memo, k, 0.0)))
+  back write-path(cache/timing-file, <{stringify-indented(obj, 2)}\n>)
+
+# ---- CLI commands ----
+
+task status-command
+  take as-json, like boolean
+  like void
+
+  save root, term-root()
+  save cache, make-gate-cache(root, root)
+  save entry-count, 0
+  fork test, path-exists(cache/dir)
+    hold
+      walk list-dir(cache/dir)
+        take e
+        fork test, and(ends-with(e/name, <.json>), is-unequal(e/name, <seconds.json>))
+          hold
+            save entry-count, add(entry-count, 1)
+
+  save timing-count, timing-memo/length
+  fork test, as-json
+    hold
+      save obj, make-object()
+      save obj, set-field(obj, <dir>, from-text(cache/dir))
+      save obj, set-field(obj, <entries>, from-number(entry-count))
+      save obj, set-field(obj, <timings>, from-number(timing-count))
+      save obj, set-field(obj, <salt>, from-text(substring(cache/salt, 0, 16)))
+      log(stringify-indented(obj, 2))
+    miss
+      log(<gate cache: {cache/dir}>)
+      log(<entries: {entry-count}, recorded timings: {timing-count}, salt: {substring(cache/salt, 0, 16)}>)
+
+task forget-command
+  take name, like text
+  take commit, like boolean
+  like void
+
+  save root, term-root()
+  save cache, make-gate-cache(root, root)
+  save target, cache-file-for(cache, name)
+  fork test, not(path-exists(target))
+    hold
+      log(<no cache entry for {name}>)
+      back
+  fork test, not(commit)
+    hold
+      log(<dry-run: would remove {target} for {name} (pass --commit to remove)>)
+      back
+  cache-forget(cache, name)
+  log(<removed cache entry for {name}>)
+
+task clear-command
+  take commit, like boolean
+  like void
+
+  save root, term-root()
+  save cache, make-gate-cache(root, root)
+  save doomed, make list
+  fork test, path-exists(cache/dir)
+    hold
+      walk list-dir(cache/dir)
+        take e
+        fork test, ends-with(e/name, <.json>)
+          hold
+            doomed/push(path-join(cache/dir, e/name))
+
+  fork test, is-equal(doomed/length, 0)
+    hold
+      log(<gate cache is already empty>)
+      back
+  fork test, not(commit)
+    hold
+      log(<dry-run: would remove {doomed/length} cache file(s) under {cache/dir} (pass --commit to clear)>)
+      back
+  walk doomed
+    take f
+    fork
+      mark unsafe
+      remove-all(f)
+    halt take
+      take problem
+      noop()
+  log(<cleared {doomed/length} cache file(s) under {cache/dir}>)
+
+# Gate result cache under .base/@term/code/gate/
+hook gate-cache
+  # Show cached suite entry count, recorded timings, and active salt
+  hook status
+    # Emit JSON summary
+    take json
+      like boolean
+      bind code false
+    task status-command
+
+  # Forget one suite's cached entry (dry-run unless --commit)
+  hook forget
+    # Suite name to forget
+    slot name
+      like text
+    # Actually delete the cached entry
+    take commit
+      like boolean
+      bind code false
+    task forget-command
+
+  # Clear all cached entries under .base/@term/code/gate/ (dry-run unless --commit)
+  hook clear
+    # Actually delete cached files
+    take commit
+      like boolean
+      bind code false
+    task clear-command

@@ -22,8 +22,8 @@ From inside any example folder (`case/note`, `case/seek`, or `case/flux`):
 
 ```sh
 term install
-term check code/<entry>.tree
-term check --sandbox pure code/<model>.tree
+term check code/<entry>.term
+term check --sandbox pure code/<model>.term
 term format --check
 term test
 term prove

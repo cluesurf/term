@@ -58,7 +58,7 @@ type Package = { name: string; dir: string }
 
 function packages(): Package[] {
   const inner = readdirSync(DECK)
-    .filter(name => existsSync(join(DECK, name, 'deck.tree')))
+    .filter(name => existsSync(join(DECK, name, 'deck.term')) || existsSync(join(DECK, name, 'deck.tree')))
     .map(name => ({ name, dir: join(DECK, name) }))
   return inner.sort((a, b) => a.name.localeCompare(b.name))
 }
@@ -122,7 +122,7 @@ function buildsTrees(dir: string): { ok: boolean; note: string } {
     // too, and the two are indistinguishable in the summary line.
     const compiled = /Compiled (\d+) files?/.exec(out)?.[1] ?? '0'
 
-    return { ok: true, note: `own \`make\` script builds its TypeScript; ${compiled} .tree file${compiled === '1' ? '' : 's'} compile` }
+    return { ok: true, note: `own \`make\` script builds its TypeScript; ${compiled} .term file${compiled === '1' ? '' : 's'} compile` }
   } catch (error) {
     const e = error as { stdout?: string; stderr?: string }
     const text = `${e.stdout ?? ''}${e.stderr ?? ''}`

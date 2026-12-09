@@ -277,6 +277,7 @@ function testRun(root: string, home: string): Diag[] {
 
 // the file the boot adapter boots: the deck's console (`line ./code/line`), else the project's entry
 function bootEntry(truth: string): string {
+  if (existsSync(path.join(truth, 'code', 'line', 'base.term'))) return path.join('code', 'line', 'base.term')
   return existsSync(path.join(truth, 'code', 'line', 'base.tree')) ? path.join('code', 'line', 'base.tree') : projectEntry(truth)
 }
 
@@ -522,7 +523,7 @@ async function serving(root: string): Promise<Server> {
       // (`**/*.tree`, decision 098: the server turns on these, never per keystroke), then each document saved
       const events: { uri: string; type: number }[] = []
       for (const change of changes) {
-        if (change.snapshot !== undefined || !change.rel.endsWith('.tree')) {
+        if (change.snapshot !== undefined || (!change.rel.endsWith('.term') && !change.rel.endsWith('.tree'))) {
           apply(root, change)
           continue
         }
@@ -599,19 +600,20 @@ function apply(root: string, change: Change): void {
 
 // the changes a document reader is handed: a .tree under code/ written, never one removed
 const documentsOf = (changes: Change[]): (Change & { text: string })[] =>
-  changes.filter((change): change is Change & { text: string } => change.text !== undefined && change.rel.endsWith('.tree') && change.rel.startsWith('code/'))
+  changes.filter((change): change is Change & { text: string } => change.text !== undefined && (change.rel.endsWith('.term') || change.rel.endsWith('.tree')) && change.rel.startsWith('code/'))
 
 // each changed path's size on a copy, -1 where absent: a racy edit must leave them as they were
 const sizesOf = (root: string, changes: Change[]): string =>
   changes.map(change => (existsSync(path.join(root, change.rel)) ? statSync(path.join(root, change.rel)).size : -1)).join(',')
 
-// the document the rust adapter emits when an edit edited none: code/base.tree, else the first program under code/
+// the document the rust adapter emits when an edit edited none: code/base.term, else the first program under code/
 function projectEntry(truth: string): string {
   const programs = findTreeFiles(path.join(truth, 'code'), 'node', truth)
     .filter(file => !declaresDraft(readFileSync(file, 'utf8')))
     .map(file => path.relative(truth, file))
     .sort()
 
+  if (programs.includes(path.join('code', 'base.term'))) return path.join('code', 'base.term')
   return programs.includes(path.join('code', 'base.tree')) ? path.join('code', 'base.tree') : programs[0]!
 }
 
@@ -722,8 +724,8 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
         write(file, text)
         return { said: `${short} saved unchanged`, changes }
       case 'add-file': {
-        const at = path.join(truth, 'code', `replay-file-${n}.tree`)
-        const load = path.relative(path.dirname(at), file).replace(/\.tree$/, '')
+        const at = path.join(truth, 'code', `replay-file-${n}.term`)
+        const load = path.relative(path.dirname(at), file).replace(/\.(?:term|tree)$/, '')
         write(at, `load ./${load}\n\ntask replay-file-${n}\n  like number\n  send back, code ${n}\n`)
         files.push(at)
         return { said: `file ${path.relative(truth, at)} added, loading ${short}`, changes }
@@ -731,8 +733,8 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
       case 'add-called': {
         // a file defining a task, and a second file calling it by an import: the rename's material
         const name = `replay-called-${n}`
-        const lib = path.join(truth, 'code', `replay-lib-${n}.tree`)
-        const caller = path.join(truth, 'code', `replay-use-${n}.tree`)
+        const lib = path.join(truth, 'code', `replay-lib-${n}.term`)
+        const caller = path.join(truth, 'code', `replay-use-${n}.term`)
         write(lib, `task ${name}\n  take n, like number\n  like number\n  send back, read n\n`)
         write(caller, `load ./replay-lib-${n}\n  find ${name}\n\ntask replay-use-${n}\n  like number\n  send back\n    call ${name}\n      code ${n}\n`)
         called.push({ file: lib, caller, name })
@@ -742,15 +744,15 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
         // a one-statement task its own unit carries as a stub's shape, an importer whose hold unfolds it (a consult,
         // decision 103) and an importer that only calls it: the material of `consulted-body`
         const name = `replay-bump-${n}`
-        const lib = path.join(truth, 'code', `replay-bump-${n}.tree`)
+        const lib = path.join(truth, 'code', `replay-bump-${n}.term`)
         const body = '      read n\n      code 1\n'
         write(lib, `task ${name}\n  take n, like number\n  like number\n  send back\n    call add\n${body}`)
         write(
-          path.join(truth, 'code', `replay-sure-${n}.tree`),
+          path.join(truth, 'code', `replay-sure-${n}.term`),
           `load ./replay-bump-${n}\n  find ${name}\n\ntask replay-sure-${n}\n  take n, like number\n  like number\n  hold is-equal(${name}(n), add(n, 1))\n  send back, read n\n`,
         )
         write(
-          path.join(truth, 'code', `replay-plain-${n}.tree`),
+          path.join(truth, 'code', `replay-plain-${n}.term`),
           `load ./replay-bump-${n}\n  find ${name}\n\ntask replay-plain-${n}\n  take n, like number\n  like number\n  send back\n    call ${name}\n      read n\n`,
         )
         consulted.push({ file: lib, name, body })
@@ -777,7 +779,7 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
         // a build that FAILS, then mended by the next break: what a failed build leaves in host/ (host/roll.json
         // among it) must be what a clean failing build leaves (item 0429)
         if (broken === undefined) {
-          broken = path.join(truth, 'code', `replay-broken-${n}.tree`)
+          broken = path.join(truth, 'code', `replay-broken-${n}.term`)
           write(broken, `task replay-broken-${n}\n  like number\n  send back, read replay-missing-${n}\n`)
           return { said: `file ${path.relative(truth, broken)} added, failing the build`, changes }
         }
@@ -787,10 +789,10 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
         return { said: `file ${path.relative(truth, at)} mended`, changes }
       }
       case 'role': {
-        // role.tree read again: a comment changes no role, and every walk must still start over
-        const at = path.join(truth, 'role.tree')
+        // role.term read again: a comment changes no role, and every walk must still start over
+        const at = path.join(truth, 'role.term')
         write(at, `${existsSync(at) ? readFileSync(at, 'utf8') : ''}\n# replay ${n}\n`)
-        return { said: 'role.tree changed', changes }
+        return { said: 'role.term changed', changes }
       }
       case 'shelve-file': {
         const at = files.splice(Math.floor(random() * files.length), 1)[0]!
@@ -843,7 +845,7 @@ function makeEditor(truth: string, seed: number, script: string[] = []) {
 function copySources(from: string, to: string): string {
   mkdirSync(to, { recursive: true })
 
-  for (const part of ['deck.tree', 'role.tree', 'code', 'test']) {
+  for (const part of ['deck.term', 'deck.tree', 'role.term', 'role.tree', 'code', 'test']) {
     if (existsSync(path.join(from, part))) cpSync(path.join(from, part), path.join(to, part), { recursive: true })
   }
 

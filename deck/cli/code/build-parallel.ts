@@ -235,7 +235,7 @@ export function compileProjectParallel(
         'host',
         path
           .relative(root, reply.file)
-          .replace(/\.tree$/, reply.isCss ? '.css' : '.ts'),
+          .replace(/\.(term|tree)$/, reply.isCss ? '.css' : '.ts'),
       )
 
       mkdirSync(path.dirname(outPath), { recursive: true })

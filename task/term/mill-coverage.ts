@@ -93,8 +93,8 @@ function collect(file: string): void {
     if (found) { collect(found) }
   }
 }
-collect(join(MILL, 'code/mine.tree'))
-const g = parse({ file: 'code-grammar.tree', text: parts.join('\n\n') })
+collect(join(MILL, 'code/mine.term'))
+const g = parse({ file: 'code-grammar.term', text: parts.join('\n\n') })
 if (!g.ok) { console.log('grammar parse fail:', g.diagnostics[0]?.message); process.exit(1) }
 const grammar = readMineGrammar(g.tree)
 console.log('rules:', grammar.size)
@@ -103,7 +103,7 @@ function walk(dir: string, into: string[] = []): string[] {
   for (const name of readdirSync(dir).sort()) {
     const p = join(dir, name)
     if (statSync(p).isDirectory()) walk(p, into)
-    else if (name.endsWith('.tree')) into.push(p)
+    else if (name.endsWith('.term') || name.endsWith('.tree')) into.push(p)
   }
   return into
 }

@@ -4,9 +4,9 @@
 #   powershell -ExecutionPolicy Bypass -File task\dev\bootstrap\start.ps1 install
 #   powershell -ExecutionPolicy Bypass -File task\dev\bootstrap\start.ps1 install --commit
 #
-# The setup itself is a Term program (base.tree beside this file), so this only puts in place what that program
+# The setup itself is a Term program (base.term beside this file), so this only puts in place what that program
 # needs to run: Node, pnpm, the workspace's packages and the Term CLI, each only when --commit is given. Then it hands
-# every argument to base.tree.
+# every argument to base.term.
 $ErrorActionPreference = 'Stop'
 
 $PnpmVersion = '12.8.1'
@@ -69,5 +69,5 @@ if (-not (Test-Path (Join-Path $Root 'host\line.js'))) {
 
 Set-Location $Root
 $env:TERM_DEV_ROOT = "$Root"
-& node (Join-Path $Root 'host\line.js') boot (Join-Path $Here 'base.tree') -- @args
+& node (Join-Path $Root 'host\line.js') boot (Join-Path $Here 'base.term') -- @args
 exit $LASTEXITCODE

@@ -1,0 +1,518 @@
+# Measure traced vs naming unit counts per carried task across Term corpora.
+#
+# Pure Term port of task/term/trace-measure.ts using @term/base/* and ../lib/root.
+# Run via `term run task/bench/trace-measure.tree -- trace-measure [--only <csv>] [--top <n>] [--verify <mode>] [--bin <path>]`.
+#
+# Copies each selected corpus (zone when TERM_PARENT_ROOT is set, data, base) into a scratch directory,
+# builds it with `term build [--trees]` on a fresh TERM_CACHE_HOME with TERM_TRACE_SINK, deduplicates
+# emitted JSONL trace lines, and checks the < 75% gate on `base`. Cleans up scratch directories on exit.
+
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find resolve-real
+  find entry-kind
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find split
+  find ends-with
+  find trim
+  find replace-all
+  find substring
+  find char-count
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find get-or-default
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find is-array
+  find array-size
+  find array-item
+  find as-text
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+  find parent-paths
+
+# ---- records ----
+
+form corpus-spec
+  link name, like text
+  link from, like text
+  link stdlib, like boolean
+
+form trace-count
+  link tasks, like number
+  link naming, like number
+  link tracing, like number
+
+form top-locator
+  link locator, like text
+  link naming, like number
+  link tracing, like number
+
+form measured-corpus
+  link corpus, like text
+  link units, like number
+  link exit-code, like number
+  link shape, like trace-count
+  link body, like trace-count
+  link all, like trace-count
+  link most, like list, like top-locator
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task format-tenths
+  take value, like float
+  like text
+  mark private
+
+  save scaled, to-number(round(multiply(value, 10.0)))
+  save sign, <>
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, <->
+      save scaled, subtract(0, scaled)
+  save whole, divide(scaled, 10)
+  save frac, modulo(scaled, 10)
+  back <{sign}{whole}.{frac}>
+
+task copy-tree
+  take src, like text
+  take dst, like text
+  like void
+  mark private
+
+  make-folder(dst)
+  save src-stack, make list
+  save dst-stack, make list
+  src-stack/push(src)
+  dst-stack/push(dst)
+  save guard, 0
+  walk test
+    hook test, is-below(guard, 50000)
+    hook hold
+      fork test, is-equal(src-stack/length, 0)
+        hold
+          back
+      save cur-src, src-stack/pop()
+      save cur-dst, dst-stack/pop()
+      save entries, list-dir(cur-src)
+      walk entries
+        take entry
+        save s-path, path-join(cur-src, entry/name)
+        save d-path, path-join(cur-dst, entry/name)
+        sift entry/kind
+          case directory
+            make-folder(d-path)
+            src-stack/push(s-path)
+            dst-stack/push(d-path)
+          case file
+            copy-path(s-path, d-path)
+          case link
+            noop()
+          case other
+            noop()
+      save guard, add(guard, 1)
+
+task copy-corpus
+  take root, like text
+  take scratch, like text
+  take corpus, like corpus-spec
+  like text
+  mark private
+
+  save into, path-join(scratch, <copy-{corpus/name}>)
+  save source, resolve-path(root, corpus/from)
+  save at, into
+  fork test, corpus/stdlib
+    hold
+      save at, path-join(path-join(into, <deck>), <base>)
+  make-folder(at)
+
+  save parts, make list
+  parts/push(<deck.term>)
+  parts/push(<deck.tree>)
+  parts/push(<role.term>)
+  parts/push(<role.tree>)
+  parts/push(<role>)
+  parts/push(<code>)
+  parts/push(<test>)
+  parts/push(<test.term>)
+  parts/push(<test.tree>)
+
+  walk parts
+    take part
+    save src-part, path-join(source, part)
+    save dst-part, path-join(at, part)
+    fork test, path-exists(src-part)
+      hold
+        fork test, or(is-equal(part, <role>), or(is-equal(part, <code>), is-equal(part, <test>)))
+          hold
+            copy-tree(src-part, dst-part)
+          miss
+            copy-path(src-part, dst-part)
+
+  back resolve-real(at)
+
+task read-json-text-array
+  take obj, like dynamic
+  take key, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save val, get-field(obj, key)
+  fork test, not(is-array(val))
+    hold
+      back out
+  save n, array-size(val)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      out/push(as-text(array-item(val, i)))
+      save i, add(i, 1)
+  back out
+
+task compare-top-locators
+  take left, like top-locator
+  take right, like top-locator
+  like ordering
+  mark private
+
+  fork test, is-above(left/naming, right/naming)
+    hold
+      back make less
+  fork test, is-below(left/naming, right/naming)
+    hold
+      back make greater
+  back from-texts(left/locator, right/locator)
+
+task count-by-kind
+  take naming, like hash, like text, like number
+  take tracing, like hash, like text, like number
+  take suffix, like text
+  like trace-count
+  mark private
+
+  save tasks, 0
+  save n-sum, 0
+  save t-sum, 0
+  walk naming/keys()
+    take loc
+    fork test, or(is-equal(suffix, <>), ends-with(loc, suffix))
+      hold
+        save tasks, add(tasks, 1)
+        save n-sum, add(n-sum, get-or-default(naming, loc, 0))
+        save t-sum, add(t-sum, get-or-default(tracing, loc, 0))
+  back make(trace-count, bind(tasks, tasks), bind(naming, n-sum), bind(tracing, t-sum))
+
+task share-text
+  take c, like trace-count
+  like text
+  mark private
+
+  fork test, is-equal(c/naming, 0)
+    hold
+      back <n/a>
+  save pct, multiply(100.0, divide(to-decimal(c/tracing), to-decimal(c/naming)))
+  back <{format-tenths(pct)}%>
+
+task format-count-row
+  take label, like text
+  take c, like trace-count
+  like text
+  mark private
+
+  back <{label} {c/tasks} carried, {c/naming} naming units, {c/tracing} tracing units, {share-text(c)}>
+
+task measure-corpus
+  take root, like text
+  take scratch, like text
+  take bin, like text
+  take corpus, like corpus-spec
+  take top-n, like number
+  take verify, like text
+  like measured-corpus
+  mark private
+
+  save copy-root, copy-corpus(root, scratch, corpus)
+  save home, path-join(scratch, <home-{corpus/name}>)
+  make-folder(home)
+  save sink, path-join(home, <trace.jsonl>)
+
+  save env, make hash
+  env/set(<TERM_CACHE_HOME>, home)
+  env/set(<TERM_TRACE_SINK>, sink)
+  fork test, is-unequal(verify, <>)
+    hold
+      env/set(<TERM_CACHE_VERIFY>, verify)
+  fork test, corpus/stdlib
+    hold
+      env/set(<TERM_STDLIB>, copy-root)
+
+  save args, make list
+  args/push(<build>)
+  args/push(<--no-progress>)
+  args/push(<--color>)
+  args/push(<never>)
+  args/push(<--plain>)
+  fork test, corpus/stdlib
+    hold
+      args/push(<--trees>)
+
+  save ran, run-wait(bin, args, <>, copy-root, env)
+  save seen-lines, make hash
+  save unique-lines, make list
+  fork test, path-exists(sink)
+    hold
+      walk split(read-file(sink), <\n>)
+        take line
+        save clean, trim(line)
+        fork test, and(is-unequal(clean, <>), not(hash-has(seen-lines, clean)))
+          hold
+            seen-lines/set(clean, true)
+            unique-lines/push(clean)
+
+  save naming, make hash
+  save tracing, make hash
+
+  walk unique-lines
+    take line
+    save obj, json-parse(line)
+    save carried-list, read-json-text-array(obj, <carried>)
+    save traced-list, read-json-text-array(obj, <traced>)
+    save carried-set, make hash
+    walk carried-list
+      take loc
+      fork test, not(hash-has(carried-set, loc))
+        hold
+          carried-set/set(loc, true)
+          naming/set(loc, add(get-or-default(naming, loc, 0), 1))
+    save traced-seen, make hash
+    walk traced-list
+      take loc
+      fork test, and(hash-has(carried-set, loc), not(hash-has(traced-seen, loc)))
+        hold
+          traced-seen/set(loc, true)
+          tracing/set(loc, add(get-or-default(tracing, loc, 0), 1))
+
+  save ranked, make list
+  walk naming/keys()
+    take loc
+    save short-loc, replace-all(loc, copy-root, <<root>>)
+    ranked/push(make(top-locator, bind(locator, short-loc), bind(naming, get-or-default(naming, loc, 0)), bind(tracing, get-or-default(tracing, loc, 0))))
+  save sorted-ranked, list-sort(ranked, compare-top-locators)
+
+  save most, make list
+  save take-count, top-n
+  fork test, is-above(take-count, sorted-ranked/length)
+    hold
+      save take-count, sorted-ranked/length
+  save i, 0
+  walk test
+    hook test, is-below(i, take-count)
+    hook hold
+      most/push(list-get(sorted-ranked, i))
+      save i, add(i, 1)
+
+  fork test, is-unequal(ran/code, 0)
+    hold
+      save combined, <{bytes-to-text(ran/output)}{bytes-to-text(ran/error)}>
+      save clen, char-count(combined)
+      save start-at, subtract(clen, 1500)
+      fork test, is-below(start-at, 0)
+        hold
+          save start-at, 0
+      log(<{corpus/name}: term build exited {ran/code}\n{substring(combined, start-at, clen)}>)
+
+  back make(measured-corpus, bind(corpus, corpus/name), bind(units, unique-lines/length), bind(exit-code, ran/code), bind(shape, count-by-kind(naming, tracing, <#shape>)), bind(body, count-by-kind(naming, tracing, <#body>)), bind(all, count-by-kind(naming, tracing, <>)), bind(most, most))
+
+task list-contains-text
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, wanted)
+      hold
+        back true
+  back false
+
+# ---- main command ----
+
+task trace-measure-command
+  take only-arg, like text
+  take top-n, like number
+  take verify, like text
+  take bin-arg, like text
+  like void
+
+  save root, term-root()
+  save bin, host-native-term()
+  fork test, is-unequal(bin-arg, <>)
+    hold
+      save bin, resolve-path(caller-cwd(), bin-arg)
+
+  save corpora, make list
+  save zone-req, make list
+  zone-req/push(<deck/zone>)
+  save zone-paths, parent-paths(zone-req)
+  fork test, is-above(zone-paths/length, 0)
+    hold
+      corpora/push(make(corpus-spec, bind(name, <zone>), bind(from, list-get(zone-paths, 0)), bind(stdlib, false)))
+  corpora/push(make(corpus-spec, bind(name, <data>), bind(from, <deck/data>), bind(stdlib, false)))
+  corpora/push(make(corpus-spec, bind(name, <base>), bind(from, <deck/base>), bind(stdlib, true)))
+
+  save only-list, make list
+  fork test, is-unequal(trim(only-arg), <>)
+    hold
+      walk split(only-arg, <,>)
+        take part
+        save clean, trim(part)
+        fork test, is-unequal(clean, <>)
+          hold
+            only-list/push(clean)
+
+  save pid, read-current-process()/id
+  save scratch, path-join(known-directory(<temporary>), <term-trace-measure-{pid}-{epoch-now()}>)
+  make-folder(scratch)
+
+  save results, make list
+  save has-base, false
+  save base-res, make(measured-corpus, bind(corpus, <>), bind(units, 0), bind(exit-code, 1), bind(shape, make(trace-count, bind(tasks, 0), bind(naming, 0), bind(tracing, 0))), bind(body, make(trace-count, bind(tasks, 0), bind(naming, 0), bind(tracing, 0))), bind(all, make(trace-count, bind(tasks, 0), bind(naming, 0), bind(tracing, 0))), bind(most, make list))
+
+  walk corpora
+    take corpus
+    fork test, or(is-equal(only-list/length, 0), list-contains-text(only-list, corpus/name))
+      hold
+        save started, epoch-now()
+        save measured, measure-corpus(root, scratch, bin, corpus, top-n, verify)
+        results/push(measured)
+        save secs, to-number(round(divide(to-decimal(subtract(epoch-now(), started)), 1000.0)))
+        log(<{measured/corpus}: {measured/units} units built in {secs} s, exit {measured/exit-code}>)
+        log(<  {format-count-row(<shapes>, measured/shape)}>)
+        log(<  {format-count-row(<bodies>, measured/body)}>)
+        log(<  {format-count-row(<all   >, measured/all)}>)
+        walk measured/most
+          take one
+          log(<    {one/locator}: {one/naming} naming, {one/tracing} tracing>)
+        fork test, is-equal(measured/corpus, <base>)
+          hold
+            save has-base, true
+            save base-res, measured
+
+  fork test, has-base
+    hold
+      fork test, is-unequal(base-res/exit-code, 0)
+        hold
+          log(<verdict: NOT MEASURED, the base build failed>)
+        miss
+          save ratio, 1.0
+          fork test, is-above(base-res/all/naming, 0)
+            hold
+              save ratio, divide(to-decimal(base-res/all/tracing), to-decimal(base-res/all/naming))
+          save pct, format-tenths(multiply(100.0, ratio))
+          fork test, is-below(ratio, 0.75)
+            hold
+              log(<verdict: BUILD 0526: traced units are {pct}% of naming units on base, under 75%>)
+            miss
+              log(<verdict: REJECT 0526: traced units are {pct}% of naming units on base, 75% or more; drop to body-only cutoff>)
+
+  remove-all(scratch)
+
+  save any-bad, false
+  walk results
+    take res
+    fork test, or(is-unequal(res/exit-code, 0), is-equal(res/units, 0))
+      hold
+        save any-bad, true
+  fork test, any-bad
+    hold
+      exit(1)
+
+# Measure traced vs naming unit counts per carried task across Term corpora
+hook trace-measure
+  # Comma-separated corpora to measure (zone, data, base)
+  take only
+    like text
+    bind <>
+  # Print the top N most named carried tasks per corpus
+  take top
+    like number
+    bind code 0
+  # Value for TERM_CACHE_VERIFY (e.g. trace)
+  take verify
+    like text
+    bind <>
+  # Executable to drive (defaults to host/native/term or term on PATH)
+  take bin
+    like text
+    bind <>
+  task trace-measure-command

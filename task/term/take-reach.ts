@@ -295,7 +295,7 @@ export function shapeOf(take: DockTake): TakeShape {
 function main(): void {
   const term = process.cwd()
   const at = process.argv.indexOf('--file')
-  const file = at === -1 ? join(term, 'deck/cli/code/line/base.tree') : resolve(process.argv[at + 1] as string)
+  const file = at === -1 ? join(term, 'deck/cli/code/line/base.term') : resolve(process.argv[at + 1] as string)
   const console_ = readConsole(file, at === -1 ? term : dirname(file))
 
   if (process.argv.includes('--routes')) {

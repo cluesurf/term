@@ -119,14 +119,14 @@ function* treeFiles(dir: string): Generator<string> {
 
     if (statSync(path).isDirectory()) {
       yield* treeFiles(path)
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       yield path
     }
   }
 }
 
 function treeAt(path: string): string | undefined {
-  for (const candidate of [`${path}.tree`, join(path, 'base.tree'), join(path, 'note.tree')]) {
+  for (const candidate of [`${path}.term`, `${path}.tree`, join(path, 'base.term'), join(path, 'base.tree'), join(path, 'note.term'), join(path, 'note.tree')]) {
     if (existsSync(candidate) && statSync(candidate).isFile()) {
       return candidate
     }

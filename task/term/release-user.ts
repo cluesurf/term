@@ -199,12 +199,12 @@ function zeroNodeEnv(home: string): NodeJS.ProcessEnv {
 }
 
 const PROJECT_FILES: Record<string, string> = {
-  'deck.tree': 'deck @probe/user\n  mark <0.0.1>\n  test ./test\n',
-  'code/helper.tree': 'load @term/base/text\n  find trim\n\ntask answer\n  take who, like text\n  like number\n  save said, trim(who)\n  back 3\n',
+  'deck.term': 'deck @probe/user\n  mark <0.0.1>\n  test ./test\n',
+  'code/helper.term': 'load @term/base/text\n  find trim\n\ntask answer\n  take who, like text\n  like number\n  save said, trim(who)\n  back 3\n',
   // `hello` reports through the printer a program loads from the payload, @term/cli/item (item term-self-host-001-0983)
-  'code/base.tree':
+  'code/base.term':
     "load ./helper\n  find answer\n\nload @term/cli/item\n  find opening\n  find item\n  find field\n  find closing\n  find open-run\n  find report\n  find close-run\n\n# Answer with the helper's number\nhook say\n  take who\n  task answer\n\ntask hello\n  like number\n  open-run(make(opening, bind(verb, <hello>), bind(subject, <the project>), bind(tool, <user 0.0.1>)))\n  save hint, make(field, bind(key, <next>), bind(value, <user say>))\n  save hints, make list\n  hints/push hint\n  report(make(item, bind(glyph, <done>), bind(verb, <hello>), bind(subject, <said hello>), bind(fields, hints)))\n  back close-run(make(closing, bind(verdict, <Said hello>), bind(next, <>), bind(failure, <>)))\n\n# Say hello through the printer\nhook hello\n  task hello\n",
-  'test/a.tree': 'load @term/base/text\n  find trim\n\ntest trims\n  want hold\n    call is-equal\n      call trim\n        text < a >\n      text <a>\n',
+  'test/a.term': 'load @term/base/text\n  find trim\n\ntest trims\n  want hold\n    call is-equal\n      call trim\n        text < a >\n      text <a>\n',
 }
 
 function writeProject(dir: string): void {
@@ -251,11 +251,11 @@ function payload(work: string): string | undefined {
   }
 
   const out = join(work, 'release')
-  const built = run(process.execPath, ['host/line.js', 'run', 'task/release.tree', '--', 'release', '--dry', '--platform', platformName(), '--out', out], TERM, process.env, 1800)
+  const built = run(process.execPath, ['host/line.js', 'run', 'task/release.term', '--', 'release', '--dry', '--platform', platformName(), '--out', out], TERM, process.env, 1800)
   const tarball = join(out, `term-${platformName()}.tar.gz`)
   // a refused build quotes the payload gate's own lines, which name the leak, else its last lines
   const said = built.text.split('\n').filter(line => /parent-name|machine|absolute|climb|refused|rror/.test(line))
-  ok('the release payload builds (task/release.tree --dry --platform)', built.status === 0 && existsSync(tarball), said.length > 0 ? said.slice(0, 8).join(' | ').slice(0, 900) : tail(built.text, 8))
+  ok('the release payload builds (task/release.term --dry --platform)', built.status === 0 && existsSync(tarball), said.length > 0 ? said.slice(0, 8).join(' | ').slice(0, 900) : tail(built.text, 8))
 
   if (!existsSync(tarball)) {
     return undefined
@@ -394,12 +394,12 @@ function check(work: string, stage0Names: string[]): void {
   ok('term test runs the project test', tested.status === 0 && /1 test\b.*1 passed/.test(tested.text), tail(tested.text))
 
   // 3. term run, from the project and from another folder
-  const here = say('run here', ['run', 'code/base.tree', '--', 'say', '--who', 'you'], project)
+  const here = say('run here', ['run', 'code/base.term', '--', 'say', '--who', 'you'], project)
   ok('term run from the project runs the program', here.status === 3, `exit ${here.status}: ${tail(here.text)}`)
-  const away = say('run elsewhere', ['run', join(project, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere)
+  const away = say('run elsewhere', ['run', join(project, 'code', 'base.term'), '--', 'say', '--who', 'you'], elsewhere)
   ok('term run from another folder runs the program', away.status === 3, `exit ${away.status}: ${tail(away.text)}`)
   const out = join(project, 'out')
-  const booted = say('run --output', ['run', join(project, 'code', 'base.tree'), '--output', out], elsewhere)
+  const booted = say('run --output', ['run', join(project, 'code', 'base.term'), '--output', out], elsewhere)
   ok('term run --output writes the bundle', booted.status === 0 && existsSync(join(out, 'run.mjs')), tail(booted.text))
   const bundled = run(process.execPath, [join(out, 'run.mjs'), 'say', '--who', 'you'], elsewhere, env)
   ok('the --output bundle runs', bundled.status === 3, `exit ${bundled.status}: ${tail(bundled.text)}`)
@@ -431,7 +431,7 @@ function check(work: string, stage0Names: string[]): void {
   symlinkSync(join(TERM, 'deck', 'base'), join(linked, 'link', '@term', 'base'), process.platform === 'win32' ? 'junction' : undefined)
   const linkMade = run(term, ['build'], linked, noNodeEnv)
   ok('term build with link/@term/base (zero Node on PATH)', linkMade.status === 0, tail(linkMade.text))
-  const linkBoot = run(term, ['run', join(linked, 'code', 'base.tree'), '--', 'say', '--who', 'you'], elsewhere, env)
+  const linkBoot = run(term, ['run', join(linked, 'code', 'base.term'), '--', 'say', '--who', 'you'], elsewhere, env)
   ok('term run with link/@term/base, from another folder', linkBoot.status === 3, `exit ${linkBoot.status}: ${tail(linkBoot.text)}`)
   const linkTest = run(term, ['test'], linked, env)
   ok('term test with link/@term/base', linkTest.status === 0 && /1 test\b.*1 passed/.test(linkTest.text), tail(linkTest.text))

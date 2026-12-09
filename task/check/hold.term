@@ -1,0 +1,755 @@
+# Verification harness for the machine-wide device hold (`task/gate/device-hold.tree`).
+#
+# Pure Term port of task/term/check-hold.ts using @term/base/* and ../gate/device-hold.
+# Run via `term run task/check/hold.tree -- check-hold`.
+#
+# Each of the 12 cases runs under a fresh temporary TERM_HOLD_HOME, never touching ~/.base/hold.
+# Prints `ok` or `FAIL` per check and `check-hold: N pass, M fail` last; exits 1 on any failure.
+# Child workers run this same script with `child` or `child-sync` subcommands via `host-native-term()`.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/child
+  find start, name child-start
+  find read-any-line
+  find stop, name child-stop
+  find wait, name child-wait
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/environment
+  find set-variable
+  find remove-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/date
+  find now-text
+
+load @term/base/clock
+  find sleep
+
+load @term/base/text
+  find starts-with
+  find contains, name text-contains
+  find substring
+  find char-count
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/list
+  find list
+  find join, name list-join
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find field-text
+  find make-object
+  find set-field
+  find from-number
+  find from-text
+
+load ../lib/root
+  find term-root
+  find host-native-term
+
+load ../gate/device-hold
+  find hold-device
+  find hold-device-sync
+  find release-device-hold
+  find holder-of
+  find block-ms
+
+# ---- tally state ----
+
+host check-counts
+  like hash, like text, like number
+  make hash
+
+host home-counter
+  like hash, like text, like number
+  make hash
+
+# ---- records ----
+
+form wait-line-result
+  link found, like boolean
+  link value, like number
+  link line, like text
+  link log-lines, like list, like text
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task get-count
+  take key, like text
+  like number
+  mark private
+
+  fork test, check-counts/has(key)
+    hold
+      back check-counts/get-or-default(key, 0)
+  back 0
+
+task record-ok
+  take name, like text
+  take cond, like boolean
+  take info, like text
+  like void
+  mark private
+
+  fork test, cond
+    hold
+      check-counts/set(<pass>, add(get-count(<pass>), 1))
+      log(<ok    {name}>)
+    miss
+      check-counts/set(<fail>, add(get-count(<fail>), 1))
+      log(<FAIL  {name}  {info}>)
+
+task fresh-home
+  like text
+  mark private
+
+  save n, add(home-counter/get-or-default(<n>, 0), 1)
+  home-counter/set(<n>, n)
+  save info, read-current-process()
+  save home, path-join(known-directory(<temporary>), <term-hold-check-{info/id}-{epoch-now()}-{n}>)
+  make-folder(home)
+  set-variable(<TERM_HOLD_HOME>, home)
+  remove-variable(<TERM_HELD>)
+  back home
+
+task cleanup-home
+  take home, like text
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    remove-all(home)
+  halt take
+    take problem
+    noop()
+
+task dead-pid
+  like number
+  mark private
+
+  save args, make list
+  args/push(<-c>)
+  args/push(<echo $$>)
+  save ran, run-wait(<sh>, args, <>, <>)
+  save raw, trim(to-text(ran/output))
+  save out, 999999
+  fork
+    mark unsafe
+    save out, parse-integer(raw, 10)
+  halt take
+    take problem
+    save out, 999999
+  back out
+
+task parse-num-safe
+  take raw, like text
+  like number
+  mark private
+
+  save out, 0
+  fork
+    mark unsafe
+    save out, parse-integer(trim(raw), 10)
+  halt take
+    take problem
+    save out, 0
+  back out
+
+task spawn-worker
+  mark async
+  take mode, like text
+  take device, like text
+  take who, like text
+  take hold-ms, like number
+  like child
+  mark private
+
+  save bin, host-native-term()
+  save script, path-join(path-join(path-join(term-root(), <task>), <check>), <hold.term>)
+  save args, make list
+  args/push(<run>)
+  args/push(script)
+  args/push(<-->)
+  args/push(<check-hold>)
+  args/push(mode)
+  args/push(device)
+  args/push(who)
+  args/push(<{hold-ms}>)
+  back child-start(bin, args, term-root())
+
+task read-until-prefix
+  mark async
+  take proc, like child
+  take prefix, like text
+  like wait-line-result
+  mark private
+
+  save lines, make list
+  save want, <{prefix} >
+  save pref-len, char-count(want)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 400)
+    hook hold
+      save got, read-any-line(proc)
+      fork test, got/ended
+        hold
+          back make(wait-line-result, bind(found, false), bind(value, 0), bind(line, <>), bind(log-lines, lines))
+      lines/push(got/line)
+      fork test, starts-with(got/line, want)
+        hold
+          save num, parse-num-safe(substring(got/line, pref-len))
+          back make(wait-line-result, bind(found, true), bind(value, num), bind(line, got/line), bind(log-lines, lines))
+      save budget, add(budget, 1)
+  back make(wait-line-result, bind(found, false), bind(value, 0), bind(line, <>), bind(log-lines, lines))
+
+task read-until-contains
+  mark async
+  take proc, like child
+  take needle, like text
+  like wait-line-result
+  mark private
+
+  save lines, make list
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 400)
+    hook hold
+      save got, read-any-line(proc)
+      fork test, got/ended
+        hold
+          back make(wait-line-result, bind(found, false), bind(value, 0), bind(line, <>), bind(log-lines, lines))
+      lines/push(got/line)
+      fork test, text-contains(got/line, needle)
+        hold
+          back make(wait-line-result, bind(found, true), bind(value, 0), bind(line, got/line), bind(log-lines, lines))
+      save budget, add(budget, 1)
+  back make(wait-line-result, bind(found, false), bind(value, 0), bind(line, <>), bind(log-lines, lines))
+
+task any-starts-with
+  take lines, like list, like text
+  take prefix, like text
+  like boolean
+  mark private
+
+  walk lines
+    take l
+    fork test, starts-with(l, prefix)
+      hold
+        back true
+  back false
+
+task owner-summary
+  take device, like text
+  like text
+  mark private
+
+  sift holder-of(device)
+    case none
+      back <none>
+    case some
+      back <{value/who} (pid {value/pid})>
+
+task write-owner-json
+  take path, like text
+  take pid, like number
+  take who, like text
+  like void
+  mark private
+
+  save obj, make-object()
+  save obj, set-field(obj, <pid>, from-number(pid))
+  save obj, set-field(obj, <who>, from-text(who))
+  save obj, set-field(obj, <since>, from-text(now-text()))
+  write-path(path, <{json-stringify(obj)}\n>)
+
+# ---- child entrypoints ----
+
+task run-child-command
+  mark async
+  take device, like text
+  take who, like text
+  take hold-ms, like number
+  like void
+
+  save lock, hold-device(device, who)
+  log(<pid {lock/pid}>)
+  log(<held {epoch-now()}>)
+  sleep(hold-ms)
+  log(<releasing {epoch-now()}>)
+  release-device-hold(lock)
+  exit(0)
+
+task run-child-sync-command
+  take device, like text
+  take who, like text
+  take hold-ms, like number
+  like void
+
+  save lock, hold-device-sync(device, who)
+  log(<pid {lock/pid}>)
+  log(<held {epoch-now()}>)
+  block-ms(hold-ms)
+  log(<releasing {epoch-now()}>)
+  release-device-hold(lock)
+  exit(0)
+
+# ---- 12 test cases ----
+
+# 1. a hold taken by a child makes a second child wait, and the second takes it within 3 s of the first releasing
+task case-waits-for-holder
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save first, spawn-worker(<child>, <simulator>, <check-first>, 5000)
+  save first-pid-res, read-until-prefix(first, <pid>)
+  save first-held, read-until-prefix(first, <held>)
+  save owner-path, path-join(path-join(home, <simulator>), <owner.json>)
+
+  record-ok(<first child holds>, and(first-held/found, path-exists(owner-path)), list-join(first-held/log-lines, < | >))
+
+  save holder-ok, false
+  sift holder-of(<simulator>)
+    case some
+      save holder-ok, and(is-equal(value/who, <check-first>), is-equal(value/pid, first-pid-res/value))
+    case none
+      save holder-ok, false
+  record-ok(<holderOf names the first child>, holder-ok, owner-summary(<simulator>))
+
+  save second, spawn-worker(<child>, <simulator>, <check-second>, 200)
+  save second-saw, read-until-contains(second, <check-first>)
+  record-ok(<second child says who holds it>, second-saw/found, list-join(second-saw/log-lines, < | >))
+  record-ok(<second child waits while the first holds>, not(any-starts-with(second-saw/log-lines, <held >)), list-join(second-saw/log-lines, < | >))
+
+  save releasing, read-until-prefix(first, <releasing>)
+  save second-held, read-until-prefix(second, <held>)
+  child-wait(first)
+  child-wait(second)
+
+  record-ok(<second child takes it after the first releases>, and(second-held/found, and(releasing/found, is-minimum(second-held/value, releasing/value))), <first releasing {releasing/value}, second held {second-held/value}>)
+  record-ok(<second child takes it within 3 s of the release>, and(second-held/found, and(releasing/found, is-below(subtract(second-held/value, releasing/value), 3000))), <first releasing {releasing/value}, second held {second-held/value}>)
+  record-ok(<no lock is left once both are done>, not(path-exists(path-join(home, <simulator>))), <the folder is still there>)
+  log(<      witness: first held {first-held/value}, first releasing {releasing/value}, second held {second-held/value} (ms since the epoch)>)
+  cleanup-home(home)
+
+# 2. a lock left by a pid that is not alive is taken at once
+task case-takes-stale-lock
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save dead, dead-pid()
+  save emu-dir, path-join(home, <emulator>)
+  make-folder(emu-dir)
+  write-owner-json(path-join(emu-dir, <owner.json>), dead, <ghost>)
+
+  save is-none, true
+  sift holder-of(<emulator>)
+    case some
+      save is-none, false
+    case none
+      save is-none, true
+  record-ok(<holderOf ignores a holder whose process is gone>, is-none, owner-summary(<emulator>))
+
+  save started, epoch-now()
+  save lock, hold-device(<emulator>, <check-stale>)
+  save took, subtract(epoch-now(), started)
+  record-ok(<a stale lock is taken at once>, is-below(took, 500), <took {took} ms>)
+
+  save me, read-current-process()
+  save mine, false
+  sift holder-of(<emulator>)
+    case some
+      save mine, and(is-equal(value/pid, me/id), is-equal(value/who, <check-stale>))
+    case none
+      save mine, false
+  record-ok(<the new owner is this process>, mine, owner-summary(<emulator>))
+  release-device-hold(lock)
+  record-ok(<release removes the lock>, not(path-exists(emu-dir)), <the folder is still there>)
+  cleanup-home(home)
+
+# 3. a lock with no owner.json older than 10 s is stale
+task case-takes-orphan-lock
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save dir, path-join(home, <pasteboard>)
+  make-folder(dir)
+  save targs, make list
+  targs/push(<-t>)
+  targs/push(<202001010000>)
+  targs/push(dir)
+  run-wait(<touch>, targs, <>, <>)
+
+  save started, epoch-now()
+  save lock, hold-device(<pasteboard>, <check-orphan>)
+  save took, subtract(epoch-now(), started)
+  save me, read-current-process()
+  save mine, false
+  sift holder-of(<pasteboard>)
+    case some
+      save mine, is-equal(value/pid, me/id)
+    case none
+      save mine, false
+  record-ok(<an old lock with no owner.json is taken at once>, and(is-below(took, 500), mine), <took {took} ms>)
+  release-device-hold(lock)
+  cleanup-home(home)
+
+# 4. TERM_HELD=simulator answers at once while another process holds it
+task case-answers-under-term-held
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save first, spawn-worker(<child>, <simulator>, <check-ancestor>, 3000)
+  read-until-prefix(first, <held>)
+  set-variable(<TERM_HELD>, <emulator,simulator>)
+
+  save started, epoch-now()
+  save lock, hold-device(<simulator>, <check-descendant>)
+  save took, subtract(epoch-now(), started)
+  record-ok(<TERM_HELD answers at once while another process holds it>, is-below(took, 500), <took {took} ms>)
+
+  save still-ancestor, false
+  sift holder-of(<simulator>)
+    case some
+      save still-ancestor, is-equal(value/who, <check-ancestor>)
+    case none
+      save still-ancestor, false
+  record-ok(<the lock still names the real holder>, still-ancestor, owner-summary(<simulator>))
+  release-device-hold(lock)
+
+  save after-release, false
+  sift holder-of(<simulator>)
+    case some
+      save after-release, is-equal(value/who, <check-ancestor>)
+    case none
+      save after-release, false
+  record-ok(<the answered release leaves the real holder's lock>, after-release, owner-summary(<simulator>))
+  remove-variable(<TERM_HELD>)
+  child-stop(first, <gentle>)
+  child-wait(first)
+  cleanup-home(home)
+
+# 5. a release by a process that no longer owns the lock leaves the lock
+task case-leaves-lock-not-owned
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save lock, hold-device(<emulator>, <check-lost>)
+  save owner-path, path-join(path-join(home, <emulator>), <owner.json>)
+  write-owner-json(owner-path, 1, <check-successor>)
+  release-device-hold(lock)
+
+  save kept, false
+  fork test, path-exists(owner-path)
+    hold
+      save doc, json-parse(read-file(owner-path))
+      save kept, is-equal(field-text(doc, <who>), <check-successor>)
+  record-ok(<a release by a process that does not own the lock leaves it>, kept, <the lock was removed>)
+  cleanup-home(home)
+
+# 6. a child killed with SIGTERM while holding leaves no lock, and still dies of the signal
+task case-releases-on-sigterm
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save proc, spawn-worker(<child>, <emulator>, <check-killed>, 60000)
+  save held, read-until-prefix(proc, <held>)
+  record-ok(<the child to kill holds>, and(held/found, path-exists(path-join(home, <emulator>))), list-join(held/log-lines, < | >))
+
+  child-stop(proc, <gentle>)
+  save ended, child-wait(proc)
+  record-ok(<a child killed with SIGTERM leaves no lock>, not(path-exists(path-join(home, <emulator>))), <the folder is still there>)
+  record-ok(<its exit stays the signal's>, or(is-equal(ended/signal, 15), is-equal(ended/code, 143)), <code {ended/code}, signal {ended/signal}>)
+  cleanup-home(home)
+
+# 7. a sync child waits for an async holder
+task case-sync-waits-for-async
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save holder, spawn-worker(<child>, <simulator>, <check-async-holder>, 4000)
+  read-until-prefix(holder, <held>)
+  save waiter, spawn-worker(<child-sync>, <simulator>, <check-sync-waiter>, 200)
+
+  save saw, read-until-contains(waiter, <check-async-holder>)
+  record-ok(<sync child says who holds it>, saw/found, list-join(saw/log-lines, < | >))
+  record-ok(<sync child waits while the async child holds>, not(any-starts-with(saw/log-lines, <held >)), list-join(saw/log-lines, < | >))
+
+  save releasing, read-until-prefix(holder, <releasing>)
+  save held-waiter, read-until-prefix(waiter, <held>)
+  child-wait(holder)
+  child-wait(waiter)
+
+  record-ok(<sync child takes it after the async child releases>, and(held-waiter/found, and(releasing/found, is-minimum(held-waiter/value, releasing/value))), <async releasing {releasing/value}, sync held {held-waiter/value}>)
+  record-ok(<sync child takes it within 3 s of the release>, and(held-waiter/found, and(releasing/found, is-below(subtract(held-waiter/value, releasing/value), 3000))), <async releasing {releasing/value}, sync held {held-waiter/value}>)
+  cleanup-home(home)
+
+# 8. an async child waits for a sync holder
+task case-async-waits-for-sync
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save holder, spawn-worker(<child-sync>, <simulator>, <check-sync-holder>, 4000)
+  read-until-prefix(holder, <held>)
+  save waiter, spawn-worker(<child>, <simulator>, <check-async-waiter>, 200)
+
+  save saw, read-until-contains(waiter, <check-sync-holder>)
+  record-ok(<async child waits while the sync child holds>, not(any-starts-with(saw/log-lines, <held >)), list-join(saw/log-lines, < | >))
+
+  save releasing, read-until-prefix(holder, <releasing>)
+  save held-waiter, read-until-prefix(waiter, <held>)
+  child-wait(holder)
+  child-wait(waiter)
+
+  record-ok(<async child takes it after the sync child releases>, and(held-waiter/found, and(releasing/found, is-minimum(held-waiter/value, releasing/value))), <sync releasing {releasing/value}, async held {held-waiter/value}>)
+  record-ok(<async child takes it within 3 s of the release>, and(held-waiter/found, and(releasing/found, is-below(subtract(held-waiter/value, releasing/value), 3000))), <sync releasing {releasing/value}, async held {held-waiter/value}>)
+  record-ok(<no lock is left once both are done>, not(path-exists(path-join(home, <simulator>))), <the folder is still there>)
+  cleanup-home(home)
+
+# 9. TERM_HELD answers holdDeviceSync at once while another process holds it
+task case-sync-answers-under-term-held
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save first, spawn-worker(<child>, <simulator>, <check-ancestor>, 3000)
+  read-until-prefix(first, <held>)
+  set-variable(<TERM_HELD>, <emulator,simulator>)
+
+  save started, epoch-now()
+  save lock, hold-device-sync(<simulator>, <check-descendant>)
+  save took, subtract(epoch-now(), started)
+  record-ok(<TERM_HELD answers holdDeviceSync at once while another process holds it>, is-below(took, 500), <took {took} ms>)
+  release-device-hold(lock)
+
+  save kept, false
+  sift holder-of(<simulator>)
+    case some
+      save kept, is-equal(value/who, <check-ancestor>)
+    case none
+      save kept, false
+  record-ok(<holdDeviceSync's answered release leaves the real holder's lock>, kept, owner-summary(<simulator>))
+  remove-variable(<TERM_HELD>)
+  child-stop(first, <gentle>)
+  child-wait(first)
+  cleanup-home(home)
+
+# 10. holdDeviceSync takes a stale lock at once and its release removes the lock
+task case-sync-takes-stale-lock
+  like void
+  mark private
+
+  save home, fresh-home()
+  save dead, dead-pid()
+  save emu-dir, path-join(home, <emulator>)
+  make-folder(emu-dir)
+  write-owner-json(path-join(emu-dir, <owner.json>), dead, <ghost>)
+
+  save started, epoch-now()
+  save lock, hold-device-sync(<emulator>, <check-sync-stale>)
+  save took, subtract(epoch-now(), started)
+  save me, read-current-process()
+  save mine, false
+  sift holder-of(<emulator>)
+    case some
+      save mine, is-equal(value/pid, me/id)
+    case none
+      save mine, false
+  record-ok(<holdDeviceSync takes a stale lock at once>, and(is-below(took, 500), mine), <took {took} ms, {owner-summary(<emulator>)}>)
+  release-device-hold(lock)
+  record-ok(<holdDeviceSync's release removes the lock>, not(path-exists(emu-dir)), <the folder is still there>)
+  cleanup-home(home)
+
+# 11. a sync holder killed with SIGTERM dies at once, by the signal, and leaves a folder the next taker clears
+task case-sigterm-ends-sync-holder
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save proc, spawn-worker(<child-sync>, <emulator>, <check-sync-killed>, 60000)
+  read-until-prefix(proc, <held>)
+
+  save sent, epoch-now()
+  child-stop(proc, <gentle>)
+  save ended, child-wait(proc)
+  save took, subtract(epoch-now(), sent)
+
+  record-ok(<a SIGTERM ends a sync holder within 1 s>, is-below(took, 1000), <took {took} ms>)
+  record-ok(<its exit is the signal's>, or(is-equal(ended/signal, 15), is-equal(ended/code, 143)), <code {ended/code}, signal {ended/signal}>)
+
+  save is-none, true
+  sift holder-of(<emulator>)
+    case some
+      save is-none, false
+    case none
+      save is-none, true
+  record-ok(<holderOf ignores the folder it left>, and(path-exists(path-join(home, <emulator>)), is-none), owner-summary(<emulator>))
+
+  save started, epoch-now()
+  save lock, hold-device-sync(<emulator>, <check-after-kill>)
+  save take-took, subtract(epoch-now(), started)
+  save after-ok, false
+  sift holder-of(<emulator>)
+    case some
+      save after-ok, is-equal(value/who, <check-after-kill>)
+    case none
+      save after-ok, false
+  record-ok(<holdDeviceSync takes the folder it left at once>, and(is-below(take-took, 500), after-ok), <took {take-took} ms>)
+  release-device-hold(lock)
+  cleanup-home(home)
+
+# 12. a sync child WAITING killed with SIGTERM dies at once and leaves the holder's lock alone
+task case-sigterm-ends-sync-waiter
+  mark async
+  like void
+  mark private
+
+  save home, fresh-home()
+  save holder, spawn-worker(<child>, <emulator>, <check-async-keeper>, 60000)
+  save holder-pid-res, read-until-prefix(holder, <pid>)
+  read-until-prefix(holder, <held>)
+
+  save waiter, spawn-worker(<child-sync>, <emulator>, <check-sync-waiting>, 200)
+  read-until-contains(waiter, <check-async-keeper>)
+
+  save sent, epoch-now()
+  child-stop(waiter, <gentle>)
+  child-wait(waiter)
+  save took, subtract(epoch-now(), sent)
+  record-ok(<a SIGTERM ends a sync waiter within 1 s>, is-below(took, 1000), <took {took} ms>)
+
+  save untouched, false
+  sift holder-of(<emulator>)
+    case some
+      save untouched, and(is-equal(value/who, <check-async-keeper>), is-equal(value/pid, holder-pid-res/value))
+    case none
+      save untouched, false
+  record-ok(<the holder's lock is untouched>, untouched, owner-summary(<emulator>))
+
+  child-stop(holder, <gentle>)
+  child-wait(holder)
+  cleanup-home(home)
+
+# ---- main command ----
+
+task check-hold-command
+  mark async
+  like void
+
+  case-waits-for-holder()
+  case-takes-stale-lock()
+  case-takes-orphan-lock()
+  case-answers-under-term-held()
+  case-leaves-lock-not-owned()
+  case-releases-on-sigterm()
+  case-sync-waits-for-async()
+  case-async-waits-for-sync()
+  case-sync-answers-under-term-held()
+  case-sync-takes-stale-lock()
+  case-sigterm-ends-sync-holder()
+  case-sigterm-ends-sync-waiter()
+
+  save pass-n, get-count(<pass>)
+  save fail-n, get-count(<fail>)
+  log(<>)
+  log(<check-hold: {pass-n} pass, {fail-n} fail>)
+  fork test, is-above(fail-n, 0)
+    hold
+      exit(1)
+  exit(0)
+
+# Verify the machine-wide device hold across all 12 async and sync lock scenarios
+hook check-hold
+  task check-hold-command
+
+  # Internal async worker child that holds a device for hold-ms milliseconds
+  hook child
+    # Device name
+    slot device
+      like text
+    # Holder label
+    slot who
+      like text
+    # Hold duration in milliseconds
+    slot hold-ms
+      like number
+    task run-child-command
+
+  # Internal sync worker child that holds a device with blocking sleep
+  hook child-sync
+    # Device name
+    slot device
+      like text
+    # Holder label
+    slot who
+      like text
+    # Hold duration in milliseconds
+    slot hold-ms
+      like number
+    task run-child-sync-command

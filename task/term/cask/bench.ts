@@ -121,9 +121,9 @@ async function main(): Promise<void> {
   const pageDir = join(bundle.resources, 'webview')
   const work = join(OUT, 'work-bench')
 
-  generateBridge({ page: join(APP, 'page.tree'), out: APP, commit: false })
-  await buildPage({ root: TERM, page: join(APP, 'page.tree'), entry: `import { boot } from './app'\nboot()\n`, into: pageDir, title: 'Term bench', work: join(work, 'page') })
-  await buildProgram({ root: CASK, entry: join(APP, 'main.tree'), driver: `boot(${JSON.stringify(pageDir)})`, exe: bundle.exe, work })
+  generateBridge({ page: join(APP, 'page.term'), out: APP, commit: false })
+  await buildPage({ root: TERM, page: join(APP, 'page.term'), entry: `import { boot } from './app'\nboot()\n`, into: pageDir, title: 'Term bench', work: join(work, 'page') })
+  await buildProgram({ root: CASK, entry: join(APP, 'main.term'), driver: `boot(${JSON.stringify(pageDir)})`, exe: bundle.exe, work })
   await signBundle({ app: bundle.app, identity: { form: 'none' } })
   say(`assembled ${bundle.app}`)
 

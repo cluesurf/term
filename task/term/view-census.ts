@@ -28,7 +28,7 @@ import type { TreeForm as Form } from '@term/package/code/package/tree-reading'
 import { TERM_ROOT, parentRoot } from './root'
 
 const ROOT = TERM_ROOT
-const BLOG = join(TERM_ROOT, 'deck/application/test/site/face/blog.tree')
+const BLOG = join(TERM_ROOT, 'deck/application/test/site/face/blog.term')
 const FORM_SURF = (): string => join(parentRoot(), 'mesh/site/form.surf/home/site')
 const NOTE = (): string => join(parentRoot(), 'note/project/term/view/11-vocabulary.md')
 const START = '<!-- census:start -->'
@@ -82,7 +82,7 @@ function treeFiles(dir: string): string[] {
 
     if (statSync(path).isDirectory()) {
       found.push(...treeFiles(path))
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       found.push(path)
     }
   }

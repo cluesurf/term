@@ -32,7 +32,7 @@ import { dirname, join, resolve } from 'node:path'
 import { CALLER_CWD, TERM_ROOT } from './root'
 
 const LINE = join(TERM_ROOT, 'host', 'line.js')
-const ENTRY = 'code/line/base.tree'
+const ENTRY = 'code/line/base.term'
 const CALL = join(TERM_ROOT, 'deck', 'cli')
 const WORK = join(TERM_ROOT, '.base', '@term', 'code', 'native')
 const BUILD = join(WORK, 'build')

@@ -1,0 +1,374 @@
+# The native cask measuring harness: build the bench app into a macOS `.app` bundle and
+# measure binary size, shipped JavaScript, cold start to exit, time to first paint (`ready`),
+# and maximum resident set size.
+#
+# Pure Term port of task/term/cask/bench.ts using @term/base/*, task/lib/root.tree, and
+# task/native/build.tree. Reports by default; writes note/project/term/cask/bench.md only
+# on `--commit`.
+#
+#   term run task/native/bench.tree -- bench
+#   term run task/native/bench.tree -- bench --runs 20
+#   term run task/native/bench.tree -- bench --commit
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/process/child
+  find start, name start-child
+  find read-line
+  find wait, name wait-child
+
+load @term/base/clock
+  find read-nanoseconds
+  find sleep
+
+load @term/base/date
+  find now-text
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find stat, name stat-path
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/text
+  find split
+  find contains, name text-contains
+  find substring
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/float
+  find round
+  find to-number
+  find to-decimal
+
+load @term/base/list
+  find list
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
+
+load ../lib/root
+  find parent-root-required
+
+load ./build
+  find cask-root
+  find cask-out
+  find assemble-bundle
+  find build-page
+  find build-app
+  find sign-bundle
+
+# Single measured run of the bench app in tenths of a millisecond
+form bench-sample
+  link ready-tenths, like number
+  link exit-tenths, like number
+
+task say-bench
+  take message, like text
+  like void
+  mark private
+
+  log(<bench  {message}>)
+
+task fail-bench
+  take message, like text
+  like void
+  mark private
+
+  error(<bench  {message}>)
+  log(<cask/bench: 0 pass, 1 fail>)
+  exit(1)
+
+task compare-nums
+  take a, like number
+  take b, like number
+  like ordering
+  mark private
+
+  back from-numbers(a, b)
+
+# Median of a non-empty list of integers (in tenths of a ms)
+task median-number
+  take values, like list, like number
+  like number
+  mark private
+
+  fork test, is-equal(values/length, 0)
+    hold
+      back 0
+  save sorted, list-sort(values, compare-nums)
+  save mid, divide(sorted/length, 2)
+  save rem, subtract(sorted/length, multiply(mid, 2))
+  fork test, is-equal(rem, 0)
+    hold
+      save a, sorted/{subtract(mid, 1)}
+      save b, sorted/{mid}
+      back divide(add(a, b), 2)
+  back sorted/{mid}
+
+# Format tenths of a unit as `<whole>.<frac>`
+task format-tenths
+  take tenths, like number
+  like text
+  mark private
+
+  save whole, divide(tenths, 10)
+  save frac, subtract(tenths, multiply(whole, 10))
+  fork test, is-below(frac, 0)
+    hold
+      save frac, multiply(frac, -1)
+  back <{whole}.{frac}>
+
+# Measure one run: process start to `ready` stdout line, and process start to exit (in 0.1 ms)
+task run-once
+  mark async
+  take exe, like text
+  like bench-sample
+  mark private
+
+  save started-ns, read-nanoseconds()
+  save ready-tenths, 0
+  save empty-args, make list
+  save handle, wait start-child(exe, empty-args)
+
+  save line-count, 0
+  walk test
+    hook test, is-below(line-count, 10000)
+    hook hold
+      save line, wait read-line(handle, <output>)
+      fork test, line/ended
+        hold
+          halt
+      fork test, and(is-equal(ready-tenths, 0), text-contains(line/line, <ready>))
+        hold
+          save elapsed-ns, subtract(read-nanoseconds(), started-ns)
+          save ready-tenths, divide(elapsed-ns, 100000)
+      save line-count, add(line-count, 1)
+
+  save done, wait wait-child(handle)
+  save total-ns, subtract(read-nanoseconds(), started-ns)
+  save exit-tenths, divide(total-ns, 100000)
+  fork test, is-unequal(done/code, 0)
+    hold
+      fail-bench(<the bench app exited {done/code}>)
+
+  back
+    make bench-sample
+      bind ready-tenths, ready-tenths
+      bind exit-tenths, exit-tenths
+
+# Maximum resident set size in bytes from `/usr/bin/time -l`
+task measure-memory
+  take exe, like text
+  like number
+  mark private
+
+  save args, make list
+  args/push(<-l>)
+  args/push(exe)
+  save ran, run-wait(</usr/bin/time>, args)
+  save stderr-text, bytes-to-text(ran/error)
+  save rss, 0
+  walk split(stderr-text, <\n>)
+    take line
+    fork test, text-contains(line, <maximum resident set size>)
+      hold
+        save trimmed, trim(line)
+        save parts, split(trimmed, < >)
+        fork test, is-above(parts/length, 0)
+          hold
+            fork
+              mark unsafe
+              save parsed, parse-integer(parts/0)
+              save rss, parsed
+            halt take
+              take problem
+              save rss, rss
+  back rss
+
+# Run hyperfine if installed on PATH and return its markdown table, else empty text
+task run-hyperfine
+  take exe, like text
+  take warmups, like number
+  take runs, like number
+  like text
+  mark private
+
+  save which-args, make list
+  which-args/push(<hyperfine>)
+  save found, run-wait(<which>, which-args)
+  fork test, is-unequal(found/code, 0)
+    hold
+      back <>
+
+  save hf-args, make list
+  hf-args/push(<--warmup>)
+  hf-args/push(<{warmups}>)
+  hf-args/push(<--runs>)
+  hf-args/push(<{runs}>)
+  hf-args/push(<--prepare>)
+  hf-args/push(<sleep 1>)
+  hf-args/push(<--export-markdown>)
+  hf-args/push(<->)
+  hf-args/push(exe)
+  save ran, run-wait(<hyperfine>, hf-args)
+  fork test, is-equal(ran/code, 0)
+    hold
+      back bytes-to-text(ran/output)
+  back <>
+
+task bench-command
+  mark async
+  take commit, like boolean
+  take runs, like number
+  like void
+
+  save run-count, runs
+  fork test, is-below(run-count, 1)
+    hold
+      save run-count, 10
+  save warmups, 3
+  save pause-ms, 1000
+
+  save out-dir, cask-out()
+  save cask-dir, cask-root()
+  save app-dir, path-join(cask-dir, <test/bench>)
+  make-folder(out-dir)
+
+  save bundle, assemble-bundle(<TermBench>, <surf.term.bench>, out-dir, <0.0.2>)
+  save page-dir, path-join(bundle/resources, <webview>)
+  save work-dir, path-join(out-dir, <work-bench>)
+
+  save entry-text, <import \{ boot \} from './app'\nboot()\n>
+  save page-bytes, build-page(path-join(app-dir, <page.term>), entry-text, page-dir, <Term bench>, path-join(work-dir, <page>))
+  fork test, is-below(page-bytes, 0)
+    hold
+      fail-bench(<could not bundle bench page>)
+
+  save driver, <boot("{page-dir}")>
+  save built-swift, wait build-app(path-join(app-dir, <main.term>), driver, bundle/exe, work-dir)
+  fork test, is-equal(built-swift, <>)
+    hold
+      fail-bench(<could not build bench app>)
+
+  sign-bundle(bundle/app)
+  say-bench(<assembled {bundle/app}>)
+
+  save binary-stat, stat-path(bundle/exe)
+  save js-stat, stat-path(path-join(page-dir, <app.js>))
+  save binary-bytes, binary-stat/size
+  save js-bytes, js-stat/size
+
+  save w, 0
+  walk test
+    hook test, is-below(w, warmups)
+    hook hold
+      save warm-sample, wait run-once(bundle/exe)
+      fork test, is-below(warm-sample/exit-tenths, 0)
+        hold
+          fail-bench(<negative warmup timing>)
+      wait sleep(pause-ms)
+      save w, add(w, 1)
+
+  save readies, make list
+  save exits, make list
+  save r, 0
+  walk test
+    hook test, is-below(r, run-count)
+    hook hold
+      save sample, wait run-once(bundle/exe)
+      readies/push(sample/ready-tenths)
+      exits/push(sample/exit-tenths)
+      wait sleep(pause-ms)
+      save r, add(r, 1)
+
+  save rss-bytes, measure-memory(bundle/exe)
+  save stats, run-hyperfine(bundle/exe, warmups, run-count)
+  save iso-date, substring(now-text(), 0, 10)
+
+  save binary-kb, to-number(round(divide(to-decimal(binary-bytes), 1024.0)))
+  save rss-tenths-mb, to-number(round(divide(multiply(to-decimal(rss-bytes), 10.0), 1048576.0)))
+  save med-exit, format-tenths(median-number(exits))
+  save med-ready, format-tenths(median-number(readies))
+  save rss-mb, format-tenths(rss-tenths-mb)
+
+  save table, make list
+  table/push(<| metric | value | budget |>)
+  table/push(<| --- | --- | --- |>)
+  table/push(<| binary size | {binary-kb} KB | under 2 MB |>)
+  table/push(<| javascript shipped | {js-bytes} bytes | under 10 KB interactive |>)
+  table/push(<| cold start to exit, median of {run-count} | {med-exit} ms | under 200 ms to interactive |>)
+  table/push(<| time to first paint, median of {run-count} | {med-ready} ms | under 120 ms |>)
+  table/push(<| max memory | {rss-mb} MB | under 60 MB |>)
+
+  log(list-join(table, <\n>))
+  fork test, is-unequal(stats, <>)
+    hold
+      log(stats)
+
+  save note-lines, make list
+  note-lines/push(<# Cask bench>)
+  note-lines/push(<>)
+  note-lines/push(<Taken by `term run task/native/bench.term -- bench` on {iso-date}, macOS, an unsigned>)
+  note-lines/push(<`.app` built with `swiftc -O`. {warmups} warmups, {run-count} runs, a one-second pause between runs. The budget>)
+  note-lines/push(<column is note/project/term/app/07-boot-and-size.md.>)
+  note-lines/push(<>)
+  walk table
+    take row
+    note-lines/push(row)
+  note-lines/push(<>)
+  fork test, is-unequal(stats, <>)
+    hold
+      note-lines/push(<hyperfine:>)
+      note-lines/push(<>)
+      note-lines/push(stats)
+      note-lines/push(<>)
+  note-lines/push(<The bench app is deck/native/test/bench: a page that exits through the bridge the moment it runs, so cold start>)
+  note-lines/push(<to exit spans the executable, the window, the WebView, the page, one bridge message and the native exit. Time>)
+  note-lines/push(<to first paint is process start to the `ready` line the cask prints from `on-ready`.>)
+  note-lines/push(<>)
+
+  fork test, commit
+    hold
+      save note-path, path-join(parent-root-required(), <note/project/term/cask/bench.md>)
+      fork test, not(write-path(note-path, list-join(note-lines, <\n>)))
+        hold
+          fail-bench(<could not write {note-path}>)
+      say-bench(<wrote {note-path}>)
+    miss
+      say-bench(<pass --commit to write the baseline to note/project/term/cask/bench.md>)
+
+  log(<cask/bench: 1 pass, 0 fail>)
+
+# Build and measure the macOS native cask bench app (reports by default; --commit writes bench.md)
+hook bench
+  # Write the baseline markdown table to note/project/term/cask/bench.md
+  take commit
+    like boolean
+    bind code false
+  # Number of timed runs after 3 warmups
+  take runs
+    like number
+    bind code 10
+  task bench-command

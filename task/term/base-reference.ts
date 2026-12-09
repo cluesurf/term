@@ -19,7 +19,7 @@ const commit = process.argv.includes('--commit')
 const skipped = new Set(['native', 'hold', 'proof', '.build', 'node_modules'])
 
 function walk(dir: string, into: string[] = []): string[] {
-  if (existsSync(join(dir, 'draft.tree'))) {
+  if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
     return into
   }
 
@@ -30,7 +30,7 @@ function walk(dir: string, into: string[] = []): string[] {
       if (!skipped.has(name)) {
         walk(path, into)
       }
-    } else if (name.endsWith('.tree') && name !== 'draft.tree') {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
       into.push(path)
     }
   }
@@ -191,7 +191,7 @@ for (const file of walk(code).sort()) {
     continue
   }
 
-  const module = relative(code, file).replace(/\.tree$/, '')
+  const module = relative(code, file).replace(/\.(?:term|tree)$/, '')
   const body = page(module, text)
 
   if (body) {

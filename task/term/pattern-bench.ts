@@ -343,7 +343,7 @@ for (const backend of BACKENDS) {
   let output: string
 
   try {
-    output = runProgram(backend, benchProgram(), join(TERM_ROOT, 'test/compile/pattern-bench.tree'))
+    output = runProgram(backend, benchProgram(), join(TERM_ROOT, 'test/compile/pattern-bench.term'))
   } catch (error) {
     failed++
     console.log(`FAIL  ${backend}: ${error instanceof Error ? error.message : String(error)}`)

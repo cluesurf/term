@@ -59,7 +59,7 @@ const SEED = join(TERM, 'deck/base')
 const NONE: Maybe<never> = { form: 'none' }
 const switches = switchesFromEnv()
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(SEED, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(SEED, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 const stdlibPackages = stdlibFound.form === 'some' ? stdlibFound.value : undefined
@@ -90,7 +90,7 @@ const resolver = (
 
   const base = resolvePath(dirname(from), path)
 
-  for (const file of [`${base}.tree`, join(base, 'base.tree')]) {
+  for (const file of [`${base}.term`, `${base}.tree`, join(base, 'base.term'), join(base, 'base.tree')]) {
     if (existsSync(file)) {
       return { form: 'some', value: { file, text: readFileSync(file, 'utf8') } }
     }
@@ -119,7 +119,7 @@ function walk(dir: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       walk(path, into)
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       into.push(path)
     }
   }
@@ -127,7 +127,7 @@ function walk(dir: string, into: string[] = []): string[] {
   return into
 }
 
-// the draft markers the build walk honors: `mark draft` (or the old `note draft`) in the file, `draft.tree` in an ancestor directory
+// the draft markers the build walk honors: `mark draft` (or the old `note draft`) in the file, `draft.term` in an ancestor directory
 const isDraft = (file: string, text: string): boolean => {
   if (/^(mark|note) draft$/m.test(text)) {
     return true
@@ -136,7 +136,7 @@ const isDraft = (file: string, text: string): boolean => {
   let dir = dirname(file)
 
   while (dir.startsWith(SEED)) {
-    if (existsSync(join(dir, 'draft.tree'))) {
+    if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
       return true
     }
 

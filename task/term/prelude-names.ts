@@ -57,7 +57,7 @@ function files(dir: string, out: string[], skipped: string[]): void {
     if (stat.isDirectory()) {
       files(full, out, skipped)
     } else if (EXTENSIONS.test(entry)) {
-      if (stat.size > BUNDLE_BYTES && !entry.endsWith('.tree')) {
+      if (stat.size > BUNDLE_BYTES && !entry.endsWith('.term') && !entry.endsWith('.tree')) {
         skipped.push(relative(REPO, full))
       } else {
         out.push(full)

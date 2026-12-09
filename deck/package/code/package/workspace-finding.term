@@ -1,0 +1,296 @@
+# The decks a project resolves from the folder it is in, rather than from a registry: the WORKSPACE, the project root a
+# folder is in, and the order a workspace's decks build in. Ported from deck/package/code/workspace.ts
+# (term-cli-in-term-0079): findWorkspaces, findProjectRoot, topologicalSort.
+#
+# A workspace is a folder holding a `deck.tree` and a `deck/` folder of member decks, each with its own `deck.tree`:
+# the Term repository is one, `deck/term/deck/term/` with `deck/base`, `deck/compiler` and the rest. Two places count:
+#
+#   1  the project's own `deck/` folder, when it is a workspace root (`term load` run at the top)
+#   2  the nearest workspace the project is a MEMBER of, found walking up (`term load` run inside `deck/interface`), so a
+#      member's `link` to a sibling installs the sibling's source, as it builds, and never fetches a version of it
+#      the registry may not even hold yet
+#
+# The project's own decks win over the enclosing workspace's on a name both hold. A member found here is still
+# resolved only when its `mark` satisfies the `link` (resolution.tree), so a sibling at the wrong version is fetched.
+#
+# The decisions:
+#   - a workspace is resolution.tree's `workspace-deck`, its manifest and the folder it lives in, where the original
+#     answered the manifest with a `dir` field spread over it
+#   - every mill read takes the grammars record last, so `find-workspaces` takes it
+#   - `find-project-root` answers a maybe where the original answered undefined
+#   - `topological-sort` takes the manifests by name and warns on a cycle on the error stream, as the original's
+#     `console.warn`
+#   - the disk, the paths and the console are reached through @term/base (item term-self-host-001-1512, where
+#     node:fs/promises, node:path and global:console were docked), so the search reads the same on every backend: a
+#     folder is listed by @term/base/file/blocking's `list`, its entries' kinds asked of each entry with links not
+#     followed (node's `readdir` with file types), a place is reached when that module's `exists` says so (node's
+#     `access`, which follows links too), a join is @term/base/path's (node's `path.join` for every path built here),
+#     a path is made absolute against the working directory by `resolve-path` (node's `path.resolve`), and the cycle
+#     warning is @term/base/console's `error`
+#   - where `access` refused inside a guard, the guard now raises when `exists` is false, so whatever else the guard
+#     held (the scan of the project's own `deck/`, a member's manifest read) is still caught as before
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find starts-with
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
+  find resolve-path
+
+load @term/base/environment
+  find directory, name working-directory
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find list, name list-folder
+  find path-entry
+
+load @term/base/console
+  find error, name console-error
+
+load ./manifest-shape
+  find deck-manifest
+
+load ./grammar-reading
+  find manifest-grammars
+
+load ./manifest-reading
+  find load-manifest
+
+load ./resolution
+  find workspace-deck
+
+task find-workspaces
+  take root, like text
+  take grammars, like manifest-grammars
+  like hash, like text, like workspace-deck
+
+  save workspaces, make hash
+  save enclosing, enclosing-workspace(root)
+
+  sift enclosing
+    case some
+      link parent
+      scan-for-decks(path-join(parent, <deck>), workspaces, grammars)
+    case none
+      save nothing, 0
+
+  save own, path-join(root, <deck>)
+
+  fork
+    mark unsafe
+    fork test, not(path-exists(own))
+      hold
+        halt <no deck folder at {own}>
+    scan-for-decks(own, workspaces, grammars)
+  halt take
+    # no `deck/` folder of its own
+    take unread
+    save nothing, 0
+
+  back workspaces
+
+# The nearest folder above `root` that holds a `deck.tree` and whose `deck/` folder contains `root`
+task enclosing-workspace
+  take root, like text
+  like maybe, like text
+  mark private
+
+  save current, resolve-path(working-directory(), root)
+
+  walk test
+    hook test, true
+    hook hold
+      save parent, path-directory(current)
+
+      fork test, is-equal(parent, current)
+        hold
+          back make none
+
+      fork test, is-equal(path-file-name(current), <deck>)
+        hold
+          # a `deck/` folder of something that is not a workspace: keep walking
+          fork test, has-manifest(parent)
+            hold
+              back make(some, parent)
+
+      save current, parent
+
+  back make none
+
+# whether a listed entry is a folder: its own kind, a link to a folder not followed, as a `Dirent`'s `isDirectory`
+task is-folder-entry
+  take entry, like path-entry
+  like boolean
+  mark private
+
+  sift entry/kind
+    case directory
+      back true
+    case file
+      back false
+    case link
+      back false
+    case other
+      back false
+
+# whether a place can be reached, as the original's `fs.access` in a try read it: a link is followed, so a link to
+# nothing cannot be reached
+task can-reach
+  take place, like text
+  like boolean
+  mark private
+
+  back path-exists(place)
+
+# whether a folder holds a manifest (`deck.term` preferred, `deck.tree` fallback)
+task has-manifest
+  take dir, like text
+  like boolean
+  mark private
+
+  back or(can-reach(path-join(dir, <deck.term>)), can-reach(path-join(dir, <deck.tree>)))
+
+task scan-for-decks
+  take dir, like text
+  take workspaces, like hash, like text, like workspace-deck
+  take grammars, like manifest-grammars
+  like void
+  mark private
+
+  save entries, list-folder(dir)
+
+  walk entries
+    take entry
+
+    fork test, not(is-folder-entry(entry))
+      hold
+        turn next
+
+    save entry-text, entry/name
+
+    fork test, or(is-equal(entry-text, <node_modules>), is-equal(entry-text, <link>))
+      hold
+        turn next
+
+    fork test, starts-with(entry-text, <.>)
+      hold
+        turn next
+
+    save sub-dir, path-join(dir, entry-text)
+
+    fork
+      mark unsafe
+      fork test, not(has-manifest(sub-dir))
+        hold
+          halt <no deck.term or deck.tree in {sub-dir}>
+      save manifest, load-manifest(sub-dir, grammars)
+      save full-name, full-name-of(manifest)
+      workspaces/set(full-name, make(workspace-deck, bind(manifest, manifest), bind(dir, make(some, sub-dir))))
+    halt take
+      # no deck.term or deck.tree, scan deeper
+      take unread
+      scan-for-decks(sub-dir, workspaces, grammars)
+
+# a deck's full name: `@host/name`, or the bare name when it has no host
+task full-name-of
+  take manifest, like deck-manifest
+  like text
+  mark private
+
+  fork test, not(is-equal(manifest/host, <>))
+    hold
+      back <@{manifest/host}/{manifest/name}>
+  back manifest/name
+
+task find-project-root
+  take dir, like text
+  like maybe, like text
+
+  save current, dir
+
+  walk test
+    hook test, true
+    hook hold
+      fork test, has-manifest(current)
+        hold
+          back make(some, current)
+
+      save parent, path-directory(current)
+
+      fork test, is-equal(parent, current)
+        hold
+          back make none
+
+      save current, parent
+
+  back make none
+
+task topological-sort
+  take workspaces, like hash, like text, like deck-manifest
+  like list, like text
+
+  save graph, make hash
+
+  walk workspaces/keys()
+    take name
+    save manifest, workspaces/get(name)
+    save deps, make list
+    walk manifest/link
+      take one
+      fork test, and(workspaces/has(one/name), not(deps/contains(one/name)))
+        hold
+          deps/push(one/name)
+    graph/set(name, deps)
+
+  save sorted, make list
+  save visited, make hash
+  save visiting, make hash
+
+  walk workspaces/keys()
+    take name
+    visit(name, graph, sorted, visited, visiting)
+
+  back sorted
+
+task visit
+  take name, like text
+  take graph, like hash, like text, like list, like text
+  take sorted, like list, like text
+  take visited, like hash, like text, like boolean
+  take visiting, like hash, like text, like boolean
+  like void
+  mark private
+
+  fork test, visited/has(name)
+    hold
+      back
+
+  fork test, visiting/has(name)
+    hold
+      console-error(<Circular dependency detected: {name}>)
+      back
+
+  visiting/set(name, true)
+
+  fork test, graph/has(name)
+    hold
+      save deps, graph/get(name)
+      walk deps
+        take dep
+        visit(dep, graph, sorted, visited, visiting)
+
+  visiting/remove(name)
+  visited/set(name, true)
+  sorted/push(name)

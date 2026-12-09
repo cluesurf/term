@@ -13,10 +13,10 @@ A fast, read-only recursive file and text search CLI written in pure Term, model
 
 ## Project layout
 
-- [`code/boot.tree`](./code/boot.tree) defines the CLI flags, exit codes, and output formatting.
-- [`code/matcher.tree`](./code/matcher.tree) implements regex and literal matching, context windows, and compile-time proofs.
-- [`code/walk.tree`](./code/walk.tree) handles recursive directory traversal, ignored folders, extension filtering, and binary detection.
-- [`test/seek.tree`](./test/seek.tree) tests matching modes, context lines, traversal, and exit codes.
+- [`code/boot.term`](./code/boot.term) defines the CLI flags, exit codes, and output formatting.
+- [`code/matcher.term`](./code/matcher.term) implements regex and literal matching, context windows, and compile-time proofs.
+- [`code/walk.term`](./code/walk.term) handles recursive directory traversal, ignored folders, extension filtering, and binary detection.
+- [`test/seek.term`](./test/seek.term) tests matching modes, context lines, traversal, and exit codes.
 
 ## Sample commands
 
@@ -39,19 +39,19 @@ Filter by case, extension, counts, matching file paths, context lines, or invert
 ```sh
 term run -- seek -i -c "options" code
 term run -- seek -l "boot" .
-term run -- seek --ext tree "back " code
-term run -- seek -C 2 "search-file" code/matcher.tree
-term run -- seek --invert --max 5 "load " code/boot.tree
+term run -- seek --ext term "back " code
+term run -- seek -C 2 "search-file" code/matcher.term
+term run -- seek --invert --max 5 "load " code/boot.term
 ```
 
 Check types, sandbox purity, formatting, linting, tests, proofs, and compile a native Rust binary:
 
 ```sh
-term check code/matcher.tree
-term check --sandbox pure code/matcher.tree
+term check code/matcher.term
+term check --sandbox pure code/matcher.term
 term format --check
 term lint
 term test
 term prove
-term build code/boot.tree --emit rust --compile
+term build code/boot.term --emit rust --compile
 ```

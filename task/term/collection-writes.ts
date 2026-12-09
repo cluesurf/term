@@ -27,7 +27,7 @@ const ROOTS: [string, string][] = [
 const SKIP = new Set(['node_modules', 'host', '.base', 'tmp', 'link', 'target', '.build'])
 
 function trees(dir: string, out: string[]): void {
-  if (!existsSync(dir) || existsSync(join(dir, 'draft.tree'))) {
+  if (!existsSync(dir) || existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
     return
   }
 
@@ -40,7 +40,7 @@ function trees(dir: string, out: string[]): void {
 
     if (lstatSync(full).isDirectory()) {
       trees(full, out)
-    } else if (name.endsWith('.tree') && name !== 'draft.tree') {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
       out.push(full)
     }
   }
