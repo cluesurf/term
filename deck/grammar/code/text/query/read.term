@@ -1,0 +1,691 @@
+# The SQL `query` reader: runs ./mine.term through the text grammar engine (deck/compiler/code/compile/mine-text.term)
+# from the baked copy in ./grammar.term and shapes the matched tree into `query-document` values.
+# Zero ad-hoc parsers.
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find trim
+  find to-upper-case
+  find substring
+  find char-count
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/compile/feed-compile
+  find read-feed-mine-grammar
+
+load @term/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./grammar
+  find query-grammar-text
+
+load ./form
+  find query-cte
+  find query-select-item
+  find query-table
+  find query-join
+  find query-order-item
+  find query-assignment
+  find query-value-row
+  find query-when
+  find query-statement
+  find query-expr
+  find query-problem
+  find query-document
+
+host query-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+# Build the text grammar engine for `./mine.term`.
+task query-engine
+  like mine-engine
+
+  save source
+    make token-source
+      bind file, <@term/grammar/text/query/mine.term>
+      bind text, query-grammar-text()
+  save parsed, parse(source)
+  save rules, read-feed-mine-grammar(parsed/tree)
+  back make-mine-engine(rules, make hash)
+
+task cached-query-engine
+  like mine-engine
+  mark private
+
+  fork test, query-engine-cache/has(<default>)
+    hold
+      back query-engine-cache/get(<default>)
+  save engine, query-engine()
+  query-engine-cache/set(<default>, engine)
+  back engine
+
+# Parse a SQL statement via the `query` mine mill.
+task parse-query
+  take source, like text
+  like query-document
+
+  save total, char-count(source)
+  save engine, cached-query-engine()
+  fork test, is-above(engine/refused/length, 0)
+    hold
+      back fail-query(source, 0, total, get(engine/refused, 0), <check @term/grammar/text/query/mine.term>)
+
+  fork test, is-equal(trim(source), <>)
+    hold
+      back fail-query(source, 0, total, <SQL query is empty>, <write a SQL statement such as `select * from users`>)
+
+  save outcome, run-mine(engine, <query>, source)
+  sift outcome/match
+    case none
+      back fail-query(source, outcome/at, total, <SQL query could not be parsed at position {outcome/at}>, <check SQL syntax around position {outcome/at}>)
+    case some
+      link root
+      save top, only-named(root, <top-statement>)
+      save stmt, shape-statement(source, get(top/children, 0))
+      back make(query-document, bind(ok, true), bind(source, source), bind(start, root/start), bind(end, root/end), bind(statement, make(some, stmt)), bind(problems, make list))
+
+# ---- helpers ----
+
+task fail-query
+  take source, like text
+  take at, like number
+  take total, like number
+  take message, like text
+  take hint, like text
+  like query-document
+  mark private
+
+  save problems, make list
+  push(problems, make(query-problem, bind(at, at), bind(message, message), bind(hint, hint)))
+  back make(query-document, bind(ok, false), bind(source, source), bind(start, 0), bind(end, total), bind(statement, make none), bind(problems, problems))
+
+task only-named
+  take match, like mine-match
+  take rule, like text
+  like mine-match
+  mark private
+
+  sift match-named(match, rule)
+    case some
+      back value
+    case none
+      back match
+
+task has-named
+  take match, like mine-match
+  take rule, like text
+  like boolean
+  mark private
+
+  sift match-named(match, rule)
+    case some
+      back true
+    case none
+      back false
+
+task non-space-children
+  take match, like mine-match
+  like list, like mine-match
+  mark private
+
+  save out, make list
+  walk match/children
+    take child
+    fork test, and(is-unequal(child/rule, <space>), is-unequal(child/rule, <gap>))
+      hold
+        push(out, child)
+  back out
+
+# ---- statement shaping ----
+
+task shape-statement
+  take source, like text
+  take match, like mine-match
+  like query-statement
+  mark private
+
+  save rule, match/rule
+
+  fork test, is-equal(rule, <with-statement>)
+    hold
+      save recursive, has-named(match, <kw-recursive>)
+      save ctes, make list
+      walk matches-named(match, <cte-item>)
+        take item
+        save cname, match-text(only-named(item, <ident>), source)
+        save cquery, shape-statement(source, only-named(item, <union-select>))
+        push(ctes, make(query-cte, bind(name, cname), bind(query, cquery)))
+      save children, non-space-children(match)
+      save last, get(children, subtract(children/length, 1))
+      save body, shape-statement(source, last)
+      back make(query-with, bind(recursive, recursive), bind(ctes, ctes), bind(body, body))
+
+  fork test, is-equal(rule, <union-select>)
+    hold
+      save selects, matches-named(match, <select-statement>)
+      save ops, matches-named(match, <union-op>)
+      save acc, shape-select(source, get(selects, 0))
+      save i, 1
+      walk test
+        hook test, is-below(i, selects/length)
+        hook hold
+          save op, get(ops, subtract(i, 1))
+          save is-all, has-named(op, <kw-all>)
+          save rhs, shape-select(source, get(selects, i))
+          save acc, make(query-union, bind(all, is-all), bind(left, acc), bind(right, rhs))
+          save i, add(i, 1)
+      back acc
+
+  fork test, is-equal(rule, <select-statement>)
+    hold
+      back shape-select(source, match)
+
+  fork test, is-equal(rule, <insert-statement>)
+    hold
+      save table-name, match-text(only-named(match, <qualified-ident>), source)
+      save cols, make list
+      sift match-named(match, <column-list>)
+        case some
+          link col-list
+          walk matches-named(col-list, <ident>)
+            take col
+            push(cols, match-text(col, source))
+        case none
+          save nothing, 0
+      save rows, make list
+      save src, make none
+      sift match-named(match, <values-source>)
+        case some
+          link vals
+          walk matches-named(vals, <value-tuple>)
+            take tup
+            save row-vals, shape-expr-list(source, only-named(tup, <expr-list>))
+            push(rows, make(query-value-row, bind(values, row-vals)))
+        case none
+          sift match-named(match, <union-select>)
+            case some
+              link sub
+              save sub-stmt, shape-statement(source, sub)
+              save src, make(some, sub-stmt)
+            case none
+              save nothing, 0
+      save ret, shape-returning(source, match)
+      back make(query-insert, bind(table, table-name), bind(columns, cols), bind(rows, rows), bind(source, src), bind(returning, ret))
+
+  fork test, is-equal(rule, <update-statement>)
+    hold
+      save tbl, shape-table(source, only-named(match, <named-table>))
+      save assigns, make list
+      walk matches-named(match, <assignment>)
+        take a
+        save col, match-text(only-named(a, <ident>), source)
+        save val, shape-expr(source, only-named(a, <expr>))
+        push(assigns, make(query-assignment, bind(column, col), bind(value, val)))
+      save where-expr, shape-where(source, match)
+      save ret, shape-returning(source, match)
+      back make(query-update, bind(table, tbl), bind(assignments, assigns), bind(where, where-expr), bind(returning, ret))
+
+  fork test, is-equal(rule, <delete-statement>)
+    hold
+      save tbl, shape-table(source, only-named(match, <named-table>))
+      save where-expr, shape-where(source, match)
+      save ret, shape-returning(source, match)
+      back make(query-delete, bind(table, tbl), bind(where, where-expr), bind(returning, ret))
+
+  back shape-select(source, match)
+
+task shape-select
+  take source, like text
+  take match, like mine-match
+  like query-statement
+  mark private
+
+  save distinct, has-named(match, <kw-distinct>)
+  save items, shape-select-list(source, only-named(match, <select-list>))
+  save from-tbl, make none
+  save joins, make list
+  sift match-named(match, <from-clause>)
+    case some
+      link from-match
+      save tbl-src, only-named(from-match, <table-source>)
+      save shaped-tbl, shape-table(source, get(tbl-src/children, 0))
+      save from-tbl, make(some, shaped-tbl)
+      walk matches-named(from-match, <join-clause>)
+        take jm
+        save kind, <INNER>
+        sift match-named(jm, <join-kind>)
+          case some
+            link jk
+            save kind, normalize-join-kind(match-text(jk, source))
+          case none
+            save kind, <INNER>
+        save jtbl-src, only-named(jm, <table-source>)
+        save jtbl, shape-table(source, get(jtbl-src/children, 0))
+        save jcond, make none
+        sift match-named(jm, <expr>)
+          case some
+            link cond-m
+            save shaped-jcond, shape-expr(source, cond-m)
+            save jcond, make(some, shaped-jcond)
+          case none
+            save jcond, make none
+        push(joins, make(query-join, bind(kind, kind), bind(table, jtbl), bind(condition, jcond)))
+    case none
+      save nothing, 0
+
+  save where-expr, shape-where(source, match)
+
+  save group-by, make list
+  sift match-named(match, <group-by-clause>)
+    case some
+      link gb
+      save group-by, shape-expr-list(source, only-named(gb, <expr-list>))
+    case none
+      save nothing, 0
+
+  save having-expr, make none
+  sift match-named(match, <having-clause>)
+    case some
+      link hv
+      save shaped-having, shape-expr(source, only-named(hv, <expr>))
+      save having-expr, make(some, shaped-having)
+    case none
+      save nothing, 0
+
+  save order-by, make list
+  sift match-named(match, <order-by-clause>)
+    case some
+      link ob
+      walk matches-named(ob, <order-item>)
+        take oi
+        save oexpr, shape-expr(source, only-named(oi, <expr>))
+        save dir, <ASC>
+        sift match-named(oi, <order-dir>)
+          case some
+            link dm
+            save dir, to-upper-case(trim(match-text(dm, source)))
+          case none
+            save dir, <ASC>
+        push(order-by, make(query-order-item, bind(expr, oexpr), bind(direction, dir)))
+    case none
+      save nothing, 0
+
+  save limit-expr, make none
+  sift match-named(match, <limit-clause>)
+    case some
+      link lm
+      save shaped-limit, shape-expr(source, only-named(lm, <expr>))
+      save limit-expr, make(some, shaped-limit)
+    case none
+      save nothing, 0
+
+  save offset-expr, make none
+  sift match-named(match, <offset-clause>)
+    case some
+      link om
+      save shaped-offset, shape-expr(source, only-named(om, <expr>))
+      save offset-expr, make(some, shaped-offset)
+    case none
+      save nothing, 0
+
+  back
+    make query-select
+      bind distinct, distinct
+      bind items, items
+      bind from, from-tbl
+      bind joins, joins
+      bind where, where-expr
+      bind group-by, group-by
+      bind having, having-expr
+      bind order-by, order-by
+      bind limit, limit-expr
+      bind offset, offset-expr
+
+task normalize-join-kind
+  take raw, like text
+  like text
+  mark private
+
+  save up, to-upper-case(trim(raw))
+  fork test, is-equal(up, <LEFT>)
+    hold
+      back <LEFT>
+  fork test, is-equal(up, <RIGHT>)
+    hold
+      back <RIGHT>
+  fork test, is-equal(up, <FULL>)
+    hold
+      back <FULL>
+  fork test, is-equal(up, <CROSS>)
+    hold
+      back <CROSS>
+  fork test, is-equal(up, <INNER>)
+    hold
+      back <INNER>
+  back up
+
+task shape-select-list
+  take source, like text
+  take match, like mine-match
+  like list, like query-select-item
+  mark private
+
+  save out, make list
+  walk matches-named(match, <select-item>)
+    take si
+    save inner, get(si/children, 0)
+    fork test, is-equal(inner/rule, <bare-star>)
+      hold
+        push(out, make(select-star, bind(table, make none)))
+      miss
+        fork test, is-equal(inner/rule, <table-star>)
+          hold
+            save tname, match-text(only-named(inner, <ident>), source)
+            push(out, make(select-star, bind(table, make(some, tname))))
+          miss
+            save ex, shape-expr(source, only-named(inner, <expr>))
+            save al, shape-alias(source, inner)
+            push(out, make(select-expr, bind(expr, ex), bind(alias, al)))
+  back out
+
+task shape-alias
+  take source, like text
+  take match, like mine-match
+  like maybe, like text
+  mark private
+
+  sift match-named(match, <alias-clause>)
+    case some
+      link ac
+      save inner, get(ac/children, 0)
+      fork test, is-equal(inner/rule, <explicit-alias>)
+        hold
+          save alias-text, match-text(only-named(inner, <ident>), source)
+          back make(some, alias-text)
+      save short-text, match-text(only-named(inner, <short-ident>), source)
+      back make(some, short-text)
+    case none
+      back make none
+
+task shape-table
+  take source, like text
+  take match, like mine-match
+  like query-table
+  mark private
+
+  fork test, is-equal(match/rule, <subquery-table>)
+    hold
+      save sub, shape-statement(source, only-named(match, <union-select>))
+      save al, shape-alias(source, match)
+      back make(table-subquery, bind(query, sub), bind(alias, al))
+  save name, match-text(only-named(match, <qualified-ident>), source)
+  save al, shape-alias(source, match)
+  back make(table-named, bind(name, name), bind(alias, al))
+
+task shape-where
+  take source, like text
+  take match, like mine-match
+  like maybe, like query-expr
+  mark private
+
+  sift match-named(match, <where-clause>)
+    case some
+      link wm
+      save cond, shape-expr(source, only-named(wm, <expr>))
+      back make(some, cond)
+    case none
+      back make none
+
+task shape-returning
+  take source, like text
+  take match, like mine-match
+  like list, like query-select-item
+  mark private
+
+  sift match-named(match, <returning-clause>)
+    case some
+      link rm
+      back shape-select-list(source, only-named(rm, <select-list>))
+    case none
+      back make list
+
+# ---- expression shaping ----
+
+task shape-expr-list
+  take source, like text
+  take match, like mine-match
+  like list, like query-expr
+  mark private
+
+  save out, make list
+  walk matches-named(match, <expr>)
+    take em
+    push(out, shape-expr(source, em))
+  back out
+
+task shape-expr
+  take source, like text
+  take match, like mine-match
+  like query-expr
+  mark private
+
+  save rule, match/rule
+
+  fork test, is-equal(rule, <expr>)
+    hold
+      back shape-expr(source, only-named(match, <or-expr>))
+
+  fork test, is-equal(rule, <or-expr>)
+    hold
+      save parts, matches-named(match, <and-expr>)
+      save acc, shape-expr(source, get(parts, 0))
+      save i, 1
+      walk test
+        hook test, is-below(i, parts/length)
+        hook hold
+          save acc, make(expr-binary, bind(operator, <OR>), bind(left, acc), bind(right, shape-expr(source, get(parts, i))))
+          save i, add(i, 1)
+      back acc
+
+  fork test, is-equal(rule, <and-expr>)
+    hold
+      save parts, matches-named(match, <not-expr>)
+      save acc, shape-expr(source, get(parts, 0))
+      save i, 1
+      walk test
+        hook test, is-below(i, parts/length)
+        hook hold
+          save acc, make(expr-binary, bind(operator, <AND>), bind(left, acc), bind(right, shape-expr(source, get(parts, i))))
+          save i, add(i, 1)
+      back acc
+
+  fork test, is-equal(rule, <not-expr>)
+    hold
+      back shape-expr(source, get(match/children, 0))
+
+  fork test, is-equal(rule, <negated-expr>)
+    hold
+      back make(expr-unary, bind(operator, <NOT>), bind(operand, shape-expr(source, only-named(match, <not-expr>))))
+
+  fork test, is-equal(rule, <predicate>)
+    hold
+      save left, shape-expr(source, only-named(match, <additive>))
+      sift match-named(match, <predicate-tail>)
+        case some
+          link tail-wrap
+          save tail, get(tail-wrap/children, 0)
+          fork test, is-equal(tail/rule, <is-null-tail>)
+            hold
+              back make(expr-is-null, bind(operand, left), bind(negated, has-named(tail, <kw-not>)))
+          fork test, is-equal(tail/rule, <between-tail>)
+            hold
+              save adds, matches-named(tail, <additive>)
+              back make(expr-between, bind(operand, left), bind(low, shape-expr(source, get(adds, 0))), bind(high, shape-expr(source, get(adds, 1))), bind(negated, has-named(tail, <kw-not>)))
+          fork test, is-equal(tail/rule, <in-tail>)
+            hold
+              save neg, has-named(tail, <kw-not>)
+              sift match-named(tail, <union-select>)
+                case some
+                  link sub
+                  back make(expr-in-subquery, bind(operand, left), bind(query, shape-statement(source, sub)), bind(negated, neg))
+                case none
+                  save items, shape-expr-list(source, only-named(tail, <expr-list>))
+                  back make(expr-in-list, bind(operand, left), bind(items, items), bind(negated, neg))
+          fork test, is-equal(tail/rule, <like-tail>)
+            hold
+              save op, <LIKE>
+              fork test, has-named(tail, <kw-ilike>)
+                hold
+                  save op, <ILIKE>
+              fork test, has-named(tail, <kw-not>)
+                hold
+                  save op, <NOT {op}>
+              back make(expr-binary, bind(operator, op), bind(left, left), bind(right, shape-expr(source, only-named(tail, <additive>))))
+          save op, trim(match-text(only-named(tail, <compare-op>), source))
+          back make(expr-binary, bind(operator, op), bind(left, left), bind(right, shape-expr(source, only-named(tail, <additive>))))
+        case none
+          back left
+
+  fork test, or(is-equal(rule, <additive>), is-equal(rule, <multiplicative>))
+    hold
+      save parts, non-space-children(match)
+      save acc, shape-expr(source, get(parts, 0))
+      save i, 1
+      walk test
+        hook test, is-below(add(i, 1), parts/length)
+        hook hold
+          save op, trim(match-text(get(parts, i), source))
+          save rhs, shape-expr(source, get(parts, add(i, 1)))
+          save acc, make(expr-binary, bind(operator, op), bind(left, acc), bind(right, rhs))
+          save i, add(i, 2)
+      back acc
+
+  fork test, or(is-equal(rule, <unary>), is-equal(rule, <primary>))
+    hold
+      back shape-expr(source, get(match/children, 0))
+
+  fork test, is-equal(rule, <signed-expr>)
+    hold
+      save raw, trim(match-text(match, source))
+      save op, substring(raw, 0, 1)
+      back make(expr-unary, bind(operator, op), bind(operand, shape-expr(source, only-named(match, <unary>))))
+
+  fork test, is-equal(rule, <interp>)
+    hold
+      save inner, only-named(match, <interp-body>)
+      back make(expr-interp, bind(expression, trim(match-text(inner, source))))
+
+  fork test, is-equal(rule, <case-expr>)
+    hold
+      save inner, get(match/children, 0)
+      save subject, make none
+      save fallback, make none
+      save top-exprs, matches-named(inner, <expr>)
+      fork test, is-equal(inner/rule, <simple-case>)
+        hold
+          save sub-expr, shape-expr(source, get(top-exprs, 0))
+          save subject, make(some, sub-expr)
+          fork test, is-above(top-exprs/length, 1)
+            hold
+              save fb1, shape-expr(source, get(top-exprs, 1))
+              save fallback, make(some, fb1)
+        miss
+          fork test, is-above(top-exprs/length, 0)
+            hold
+              save fb0, shape-expr(source, get(top-exprs, 0))
+              save fallback, make(some, fb0)
+      save branches, make list
+      walk matches-named(inner, <when-branch>)
+        take wb
+        save wexprs, matches-named(wb, <expr>)
+        push(branches, make(query-when, bind(condition, shape-expr(source, get(wexprs, 0))), bind(result, shape-expr(source, get(wexprs, 1)))))
+      back make(expr-case, bind(subject, subject), bind(branches, branches), bind(fallback, fallback))
+
+  fork test, is-equal(rule, <subquery-expr>)
+    hold
+      back make(expr-subquery, bind(query, shape-statement(source, only-named(match, <union-select>))))
+
+  fork test, is-equal(rule, <paren-expr>)
+    hold
+      back make(expr-group, bind(body, shape-expr(source, only-named(match, <expr>))))
+
+  fork test, is-equal(rule, <string-literal>)
+    hold
+      save raw, match-text(match, source)
+      save inner, substring(raw, 1, subtract(char-count(raw), 1))
+      back make(expr-string, bind(value, inner))
+
+  fork test, is-equal(rule, <number-literal>)
+    hold
+      back make(expr-number, bind(value, match-text(match, source)))
+
+  fork test, is-equal(rule, <bool-literal>)
+    hold
+      back make(expr-bool, bind(value, has-named(match, <kw-true>)))
+
+  fork test, is-equal(rule, <null-literal>)
+    hold
+      back make(expr-null, bind(dummy, true))
+
+  fork test, is-equal(rule, <param-literal>)
+    hold
+      back make(expr-param, bind(raw, match-text(match, source)))
+
+  fork test, is-equal(rule, <func-call>)
+    hold
+      save fname, match-text(only-named(match, <ident>), source)
+      save distinct, false
+      save args, make list
+      sift match-named(match, <func-args>)
+        case some
+          link fa
+          save inner, get(fa/children, 0)
+          fork test, is-equal(inner/rule, <bare-star>)
+            hold
+              push(args, make(expr-star, bind(dummy, true)))
+            miss
+              fork test, is-equal(inner/rule, <distinct-args>)
+                hold
+                  save distinct, true
+                  save args, shape-expr-list(source, only-named(inner, <expr-list>))
+                miss
+                  save args, shape-expr-list(source, inner)
+        case none
+          save nothing, 0
+      back make(expr-call, bind(name, fname), bind(distinct, distinct), bind(arguments, args))
+
+  fork test, is-equal(rule, <qualified-ident>)
+    hold
+      save parts, make list
+      walk matches-named(match, <ident>)
+        take id
+        push(parts, match-text(id, source))
+      back make(expr-ident, bind(parts, parts))
+
+  save fallback-parts, make list
+  push(fallback-parts, match-text(match, source))
+  back make(expr-ident, bind(parts, fallback-parts))

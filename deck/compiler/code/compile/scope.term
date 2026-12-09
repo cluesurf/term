@@ -70,6 +70,7 @@ load ../parser/token
   find raw-content
   find is-grammar-load
   find is-file-role
+  find is-catalog-scope
 
 load ../parser/tree
   find node
@@ -179,7 +180,8 @@ task expand-scopes
       bind tree, expanded
       bind diagnostics, pass/diagnostics
 
-# whether any group in these is headed `role` with a name under it, the one scope a file needs no load for
+# whether any node in these holds a `role` scope or a built-in grammar-literal scope (including inside text
+# interpolations)
 task holds-role
   take nodes, like list, like node
   like boolean
@@ -187,14 +189,54 @@ task holds-role
 
   walk nodes
     take one
+    sift one
+      case text
+        walk parts
+          take part
+          sift part
+            case interpolation
+              sift group
+                case some
+                  link held
+                  save single, make list
+                  push(single, held)
+                  fork test, holds-role(single)
+                    hold
+                      back true
+                case none
+                  save nothing, 0
+            miss
+              save nothing, 0
+      miss
+        save nothing, 0
     save kids, nodes-of(one)
-    fork test, and(is-equal(word-of-head(one), <role>), is-above(kids/length, 1))
+    save head, word-of-head(one)
+    fork test, and(is-equal(head, <role>), is-above(kids/length, 1))
+      hold
+        back true
+    fork test, and(is-catalog-scope(head), and(is-equal(kids/length, 2), is-scoped-text(get(kids, 1))))
       hold
         back true
     fork test, and(is-above(kids/length, 1), holds-role(kids))
       hold
         back true
   back false
+
+# whether a node is a `node/text` opened by a grammar scope (`scope` is `some(...)`)
+task is-scoped-text
+  take one, like node
+  like boolean
+  mark private
+
+  sift one
+    case text
+      sift scope
+        case some
+          back true
+        case none
+          back false
+    miss
+      back false
 
 # ---- grammar imports ----
 
@@ -287,7 +329,7 @@ task is-grammar
   like boolean
   mark private
 
-  back is-equal(name, <note>)
+  back or(is-equal(name, <note>), is-catalog-scope(name))
 
 task grammar-of
   take alias, like text
@@ -326,6 +368,12 @@ task expand
   like node
   mark private
 
+  sift one
+    case text
+      back expand-text-parts(pass, one, above)
+    miss
+      save nothing, 0
+
   save kids, nodes-of(one)
   fork test, is-equal(kids/length, 0)
     hold
@@ -352,6 +400,50 @@ task expand
     save k, add(k, 1)
   back regroup(one, out)
 
+# recursively expand any grammar scopes inside a text node's interpolation holes
+task expand-text-parts
+  take pass, like scope-pass
+  take one, like node
+  take above, like maybe, like span
+  like node
+  mark private
+
+  sift one
+    case text
+      save changed, false
+      save out, make list
+      walk parts
+        take part
+        sift part
+          case interpolation
+            sift group
+              case some
+                link held
+                save next-group, expand(pass, held, false, above)
+                save changed, true
+                save rebuilt
+                  make interpolation
+                    bind depth, depth
+                    bind group, make(some, next-group)
+                    bind call, call
+                push(out, rebuilt)
+              case none
+                push(out, part)
+          miss
+            push(out, part)
+      fork test, not(changed)
+        hold
+          back one
+      back
+        make text
+          bind parts, out
+          bind raw, raw
+          bind scope, scope
+          bind comments, comments
+          bind legacy-angle, legacy-angle
+    miss
+      back one
+
 # the grammar a group is a scope of, and the literal holding its text
 form scope-found
   link grammar, like text
@@ -373,7 +465,7 @@ task scope-of
   fork test, and(is-equal(head, <role>), is-group(get(kids, 1)))
     hold
       save named, word-of-head(get(kids, 1))
-      fork test, or(is-equal(named, <>), is-file-role(named))
+      fork test, or(is-equal(named, <>), and(is-file-role(named), is-unequal(named, <code>)))
         hold
           back make none
       fork test, and(is-equal(kids/length, 3), is-text(get(kids, 2)))
@@ -387,11 +479,19 @@ task scope-of
           back make(some, under)
       back make none
 
+  # explicit imported grammar alias takes priority (e.g. `find note, name math` resolves `math` to `note`)
   save grammar, grammar-named(pass, head)
   fork test, and(is-unequal(grammar, <>), and(is-equal(kids/length, 2), is-text(get(kids, 1))))
     hold
       save named-scope, found-of(grammar, get(kids, 1))
       back make(some, named-scope)
+
+  # built-in grammar-literal scopes (`text`, `glob`, `pattern`, `math`, `schedule`, `query`, and catalog
+  # paren forms): require `is-scoped-text` so legacy `text <...>` stays a `seed-text` group during Stage 1
+  fork test, and(is-catalog-scope(head), and(is-equal(kids/length, 2), is-scoped-text(get(kids, 1))))
+    hold
+      save builtin-scope, found-of(head, get(kids, 1))
+      back make(some, builtin-scope)
   back make none
 
 task found-of
@@ -418,8 +518,15 @@ task lower-scope
   save where, span-of-node(group)
   fork test, not(is-grammar(found/grammar))
     hold
-      refuse(pass, make(unknown-grammar), where, <`{found/grammar}` is no grammar the compiler has>, <the grammars are `note` (@term/grammar/text/note)>)
+      refuse(pass, make(unknown-grammar), where, <`{found/grammar}` is no grammar the compiler has>, <the grammars are `note` (@term/grammar/text/note), `text`, `glob`, `pattern`, `math`, `schedule`, `query`, embedded language roles (`typescript`, `javascript`, `rust`, `swift`, `kotlin`, `code`, `json`, `html`, `css`, `shell`), and the grammar-literal catalog>)
       back group
+
+  # built-in grammar literals and verbatim embedded language roles unwrap directly to their `node/text` child
+  # (keeping interpolations intact for `text`, `math`, `pattern`, `query`, `schedule`, and verbatim raw text for all
+  # embedded language roles and other catalog literals)
+  fork test, is-catalog-scope(found/grammar)
+    hold
+      back expand-text-parts(pass, found/text, make none)
 
   sift text-of(found/text)
     case none
@@ -1499,6 +1606,7 @@ task respan
           bind raw, raw
           bind scope, scope
           bind comments, comments
+          bind legacy-angle, legacy-angle
     case interpolation
       sift group
         case some

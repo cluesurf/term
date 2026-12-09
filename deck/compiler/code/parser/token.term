@@ -115,6 +115,13 @@ form scope-step
   link skip-to, like number
   link found, like list, like diagnostic
 
+# tokens and diagnostics produced by lexing an interpolated scope's body (`text` with `{...}`, or `math`/`pattern`
+# with `{{...}}`)
+form interpolated-lex
+  link tokens, like list, like token
+  link found, like list, like diagnostic
+  link interpolated, like boolean
+
 # the matchers each mode tries, in priority order, built once a run
 form mode-orders
   link plain, like list, like token-kind
@@ -161,6 +168,78 @@ task raw-content
       save at, add(at, 1)
   back from-runes(out)
 
+# a math scope's literal chunk for `unescape-text`: `\{` and `\}` pass through as `\{` and `\}` (so they unescape
+# to literal `{` and `}`), while every other backslash (`\^`, `\_`, `\\`, `\alpha`) is doubled so math syntax passes
+# through verbatim
+task math-raw-chunk
+  take content, like text
+  like text
+
+  save runes, to-runes(content)
+  save out, make list
+  save at, 0
+  walk test
+    hook test, is-below(at, runes/length)
+    hook hold
+      save one, get(runes, at)
+      fork test, and(is-equal(one, 92), is-below(add(at, 1), runes/length))
+        hold
+          save next, get(runes, add(at, 1))
+          fork test, or(is-equal(next, 123), is-equal(next, 125))
+            hold
+              push(out, 92)
+              push(out, next)
+              save at, add(at, 2)
+              turn next
+          push(out, 92)
+          push(out, 92)
+          save at, add(at, 1)
+          turn next
+      fork test, or(is-equal(one, 92), or(is-equal(one, 123), is-equal(one, 125)))
+        hold
+          push(out, 92)
+      push(out, one)
+      save at, add(at, 1)
+  back from-runes(out)
+
+# inverse of `math-raw-chunk` for formatting: undoubles `\\` to `\` while preserving `\{` and `\}` as written
+task math-raw-content
+  take chunk, like text
+  like text
+
+  save runes, to-runes(chunk)
+  save out, make list
+  save at, 0
+  walk test
+    hook test, is-below(at, runes/length)
+    hook hold
+      save one, get(runes, at)
+      fork test, and(is-equal(one, 92), and(is-below(add(at, 1), runes/length), is-equal(get(runes, add(at, 1)), 92)))
+        hold
+          push(out, 92)
+          save at, add(at, 2)
+          turn next
+      push(out, one)
+      save at, add(at, 1)
+  back from-runes(out)
+
+# whether a math scope body contains escaped braces `\{` or `\}`
+task has-escaped-brace
+  take content, like text
+  like boolean
+  mark private
+
+  save runes, to-runes(content)
+  save at, 0
+  walk test
+    hook test, is-below(add(at, 1), runes/length)
+    hook hold
+      fork test, and(is-equal(get(runes, at), 92), or(is-equal(get(runes, add(at, 1)), 123), is-equal(get(runes, add(at, 1)), 125)))
+        hold
+          back true
+      save at, add(at, 1)
+  back false
+
 # Diagnostics found while lexing, rather than the first one.
 #
 # A file with three mistakes should report three. Returning on the first means a person fixes one, runs again, and
@@ -198,6 +277,8 @@ task tokenize
   push(modes, make(plain))
   save text-opens, make list
   save text-depths, make list
+  # delimiter code point per open text frame: 60 (`<...>`) or 39 (`'...'`)
+  save text-delims, make list
 
   save line, 0
   save column, 0
@@ -234,15 +315,126 @@ task tokenize
         save mode, top-mode(modes)
         save one, get(runes, pos)
 
-        # inside a text literal, `\<` and `\>` are the escaped angles: emit the bare angle as content and do NOT touch
+        # inside an angle text literal (`<...>`), `\<` and `\>` are the escaped angles: emit the bare angle as content and do NOT touch
         # the depth balance, so an unbalanced one can be written at all. Depth-balancing alone cannot express `=>` or a
         # lone `<` in native source, because those never pair up. The backslash is consumed, so `\>` yields `>`.
-        fork test, and(is-literal(mode), and(is-equal(one, 92), is-angle(rune-at(runes, add(pos, 1)))))
+        fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 92), is-angle(rune-at(runes, add(pos, 1))))))
           hold
             push(list, token-of(make(text-chunk), line, column, add(column, 2), from-runes(runes/slice(add(pos, 1), add(pos, 2)))))
             save pos, add(pos, 2)
             save column, add(column, 2)
             turn next
+
+        # inside a single-quoted text literal (`'...'`): single-line only, `{expr}` interpolates, `\'` and full escapes
+        # stay in chunks for `unescape-text`, and `<`/`>` are ordinary text
+        fork test, and(is-literal(mode), is-equal(last-number(text-delims), 39))
+          hold
+            fork test, is-equal(one, 10)
+              hold
+                save at, position-of(line, column)
+                fork test, is-above(text-opens/length, 0)
+                  hold
+                    save at, get(text-opens, subtract(text-opens/length, 1))
+                save input
+                  make diagnostic-input
+                    bind file, source/file
+                    bind span, span-of(at/line, at/column, add(at/column, 1))
+                    bind message, make(some, <a single-quoted text literal `'...'` must close on the same line>)
+                    bind hint, make(some, <close it with `'`, or use a `text` block for multi-line text>)
+                push(found, diagnose(make(syntax-error), input))
+                push(list, token-of(make(close-angle), line, column, column, <'>))
+                fork test, is-above(modes/length, 0)
+                  hold
+                    modes/pop()
+                fork test, is-above(text-depths/length, 0)
+                  hold
+                    text-depths/pop()
+                fork test, is-above(text-opens/length, 0)
+                  hold
+                    text-opens/pop()
+                fork test, is-above(text-delims/length, 0)
+                  hold
+                    text-delims/pop()
+                turn next
+            fork test, is-equal(one, 39)
+              hold
+                push(list, token-of(make(close-angle), line, column, add(column, 1), <'>))
+                save pos, add(pos, 1)
+                save column, add(column, 1)
+                fork test, is-above(modes/length, 0)
+                  hold
+                    modes/pop()
+                fork test, is-above(text-depths/length, 0)
+                  hold
+                    text-depths/pop()
+                fork test, is-above(text-opens/length, 0)
+                  hold
+                    text-opens/pop()
+                fork test, is-above(text-delims/length, 0)
+                  hold
+                    text-delims/pop()
+                turn next
+            save qbrace, open-brace-size(runes, pos, true)
+            fork test, is-above(qbrace, 0)
+              hold
+                save btext, from-runes(runes/slice(pos, add(pos, qbrace)))
+                push(list, token-of(make(open-brace), line, column, add(column, qbrace), btext))
+                push(braces, btext)
+                push(modes, make(hole))
+                save pos, add(pos, qbrace)
+                save column, add(column, qbrace)
+                turn next
+            save qsize, quote-chunk-size(runes, pos)
+            fork test, is-above(qsize, 0)
+              hold
+                save qwidth, width-of(runes, pos, add(pos, qsize))
+                push(list, token-of(make(text-chunk), line, column, add(column, qwidth), from-runes(runes/slice(pos, add(pos, qsize)))))
+                save pos, add(pos, qsize)
+                save column, add(column, qwidth)
+                turn next
+
+        # a single-quoted text literal `'...'`, wherever a text literal may open
+        fork test, and(or(is-plain(mode), is-hole(mode)), is-equal(one, 39))
+          hold
+            push(list, token-of(make(open-angle), line, column, add(column, 1), <'>))
+            save pos, add(pos, 1)
+            save column, add(column, 1)
+            push(modes, make(literal))
+            push(text-depths, 0)
+            push(text-opens, position-of(line, column))
+            push(text-delims, 39)
+            turn next
+
+        # `$...$` math grammar-literal shorthand (single-line, non-empty, in valid value position): desugars to
+        # `math(...)` with single `{expr}` interpolation (`\{`/`\}` for literal set braces, other backslashes verbatim)
+        fork test, and(or(is-plain(mode), is-hole(mode)), and(is-equal(one, 36), opens-dollar(list, line-start)))
+          hold
+            save dclose, dollar-close(runes, add(pos, 1))
+            fork test, is-above(dclose, add(pos, 1))
+              hold
+                save inner, add(column, 1)
+                save shut, add(inner, width-of(runes, add(pos, 1), dclose))
+                save content-text, from-runes(runes/slice(add(pos, 1), dclose))
+                save lexed, lex-interpolated(content-text, line, inner, 0, source/file, orders, 1, true)
+                push(list, token-of(make(word), line, column, inner, <math>))
+                push(list, token-of(make(open-paren), line, inner, inner, <(>))
+                fork test, or(lexed/interpolated, has-escaped-brace(content-text))
+                  hold
+                    push(list, token-of(make(open-angle), line, inner, inner, <text-paren>))
+                    walk lexed/tokens
+                      take tok
+                      push(list, tok)
+                    walk lexed/found
+                      take err
+                      push(found, err)
+                  miss
+                    push(list, token-of(make(open-angle), line, inner, inner, <paren>))
+                    push(list, token-of(make(text-chunk), line, inner, shut, raw-chunk(content-text)))
+                push(list, token-of(make(close-angle), line, shut, shut, <>))
+                push(list, token-of(make(close-paren), line, shut, add(shut, 1), <)>))
+                save pos, add(dclose, 1)
+                save column, add(shut, 1)
+                turn next
 
         # A RAW TEXT LITERAL, `<<...>>`, wherever a text literal may open: its content is read exactly as written, up
         # to the `>>` that ends the first run of `>` on the same line, with no interpolation and no escape, so a
@@ -284,9 +476,9 @@ task tokenize
             save column, add(column, add(4, size))
             turn next
 
-        # inside a text literal with an unclosed `<`, the next `>` closes that nested bracket, not the literal: emit
+        # inside an angle text literal with an unclosed `<`, the next `>` closes that nested bracket, not the literal: emit
         # it as a literal chunk and rebalance, so `text <Hmac<Sha256>>` keeps the generic and ends only at the final `>`
-        fork test, and(is-literal(mode), and(is-equal(one, 62), is-above(last-number(text-depths), 0)))
+        fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 62), is-above(last-number(text-depths), 0))))
           hold
             push(list, token-of(make(text-chunk), line, column, add(column, 1), <\>>))
             save pos, add(pos, 1)
@@ -357,6 +549,7 @@ task tokenize
                 # where this literal opened, so an unclosed one can point at it: just past its `<`, where the column
                 # already stands, as the original recorded it
                 push(text-opens, position-of(line, column))
+                push(text-delims, 60)
               case close-angle
                 fork test, is-above(modes/length, 0)
                   hold
@@ -367,24 +560,27 @@ task tokenize
                 fork test, is-above(text-opens/length, 0)
                   hold
                     text-opens/pop()
+                fork test, is-above(text-delims/length, 0)
+                  hold
+                    text-delims/pop()
               # A comma is ORDINARY inside an interpolation. `{...}` and `{{...}}` hold a whole tree, not one name:
               # `{foo bar, baz}` and `{foo(bar,baz(bing boom))}` are both trees, read by the same rules as anywhere
               # else (a space nests, a comma pops one level).
               case text-chunk
-                # a chunk in a text literal may carry unescaped `<` (a generic / less-than); each deepens the bracket
+                # a chunk in an angle text literal may carry unescaped `<` (a generic / less-than); each deepens the bracket
                 # balance so its matching `>` is treated as content rather than the literal's terminator
-                fork test, and(is-literal(mode), is-above(text-depths/length, 0))
+                fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), is-above(text-depths/length, 0)))
                   hold
                     save text-depths/{subtract(text-depths/length, 1)}, add(last-number(text-depths), opens-in(read(text)))
               miss
                 save size, size
 
-            # A WORD MAY OPEN A GRAMMAR SCOPE: `role note, x + y`, or a name the file imported as a grammar, `note x + y`
-            # and `note(x + y)`. What `.tree` cannot tokenize (`+`, `^`, `=`) is never read as `.tree`: the scope's text
-            # goes over whole, as one literal, and the mill hands it to the grammar (scope-at)
-            fork test, and(is-word(hit-kind), is-plain(mode))
+            # A WORD MAY OPEN A GRAMMAR SCOPE: `role note, x + y`, a built-in grammar literal (`text`, `raw`, `glob`,
+            # `pattern`, `math`), or a name the file imported as a grammar (`note x + y`, `note(x + y)`). Inside an
+            # interpolation hole, only parenthesized scopes (`text(...)`, `math(...)`, ...) may open
+            fork test, and(is-word(hit-kind), or(is-plain(mode), is-hole(mode)))
               hold
-                save step, scope-at(runes, pos, column, line, list, line-start, grammars, lines, source/file)
+                save step, scope-at(runes, pos, column, line, list, line-start, grammars, lines, source/file, orders, is-hole(mode))
                 fork test, step/taken
                   hold
                     walk step/tokens
@@ -621,6 +817,8 @@ task kind-text
       back <comma>
     case open-paren
       back <open-paren>
+    case open-brace
+      back <open-brace>
     miss
       back <>
 
@@ -631,8 +829,64 @@ task is-word
 
   back is-equal(kind-text(kind), <word>)
 
-# whether a part may start at the token `at`: first on its line, or after a comma, an opening parenthesis or a space,
-# and never the name a `find` or a `load` names
+# core built-in grammar-literal scope openers that accept bare forms without `load`
+task is-builtin-scope
+  take name, like text
+  like boolean
+
+  back one-of-words(name, <text glob pattern math schedule query>)
+
+# extended catalog grammar literals that accept bare `name(...)` (paren form only, never at statement head, and
+# excluding names with active Stage 1 function/lean-arg calls like `binary`, `hex`, `path`, `span`, `bytes`,
+# `version`, `color`, `unit`, which remain available via explicit `role <name>`)
+task is-paren-catalog-scope
+  take name, like text
+  like boolean
+  mark private
+
+  back one-of-words(name, <rune octal hexadecimal decimal bits base64 money date time datetime instant period zone interval link email domain address network hardware identity versions>)
+
+# complete built-in grammar-literal catalog (every name accepted via `role <name>` and by `scope.term`), including
+# verbatim embedded language roles (`typescript`, `javascript`, `rust`, `swift`, `kotlin`, `code`, `json`, `html`,
+# `css`, `shell`) for `bind` host blocks and multi-language embedding
+task is-catalog-scope
+  take name, like text
+  like boolean
+
+  back one-of-words(name, <text glob pattern math schedule query path color rune binary octal hex hexadecimal decimal bits bytes base64 unit money date time datetime instant span period zone interval link email domain address network hardware identity version versions typescript javascript rust swift kotlin code json html css shell>)
+
+# minimum brace count that opens an interpolation inside a built-in scope:
+#   1 for `text` and `math` (`{expr}`), 2 for `pattern` / `query` / `schedule` (`{{expr}}`, keeping single `{...}`
+#   literal), 0 for verbatim embedded languages and all other catalog literals
+task scope-min-braces
+  take name, like text
+  like number
+  mark private
+
+  fork test, or(is-equal(name, <text>), is-equal(name, <math>))
+    hold
+      back 1
+  fork test, one-of-words(name, <pattern query schedule>)
+    hold
+      back 2
+  back 0
+
+# whether a word is in a space-separated list of words
+task one-of-words
+  take name, like text
+  take words, like text
+  like boolean
+  mark private
+
+  walk split(words, < >)
+    take one
+    fork test, is-equal(one, name)
+      hold
+        back true
+  back false
+
+# whether a part may start at the token `at`: first on its line, or after a comma, an opening parenthesis, an opening
+# brace, or a space, and never the name a `find` or a `load` names
 task opens-here
   take list, like list, like token
   take at, like number
@@ -644,7 +898,7 @@ task opens-here
     hold
       back true
   save before, kind-text(get(list, subtract(at, 1))/kind)
-  fork test, or(is-equal(before, <comma>), is-equal(before, <open-paren>))
+  fork test, or(is-equal(before, <comma>), or(is-equal(before, <open-paren>), is-equal(before, <open-brace>)))
     hold
       back true
   fork test, not(is-equal(before, <space>))
@@ -659,6 +913,239 @@ task opens-here
     hold
       back true
   back not(or(is-equal(word/text, <find>), is-equal(word/text, <load>)))
+
+# tighter opener check for bare built-in scopes (`text`, `glob`, `pattern`, `math`, `schedule`, `query`, and
+# paren-only catalog literals): never fires after declaration, type, or binding keywords (except `take <scope>(...)`,
+# so `take glob(**/*.(ts|js))` works cleanly), and for everything except `text`, never fires at statement head (first
+# non-whitespace token on a line) so statement-head calls like `schedule(server, doc, false)`, `link(deck, false)`,
+# and `time(<>, ...)` stay normal calls
+task opens-builtin-here
+  take list, like list, like token
+  take at, like number
+  take line-start, like number
+  take next, like number
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, not(opens-here(list, at, line-start))
+    hold
+      back false
+  fork test, is-equal(next, 44)
+    hold
+      back false
+  fork test, and(is-unequal(name, <text>), is-line-head(list, at, line-start))
+    hold
+      back false
+  fork test, is-maximum(at, line-start)
+    hold
+      back true
+  save before, kind-text(get(list, subtract(at, 1))/kind)
+  fork test, not(is-equal(before, <space>))
+    hold
+      back true
+  fork test, is-equal(subtract(at, 1), line-start)
+    hold
+      back true
+  save word, get(list, subtract(at, 2))
+  fork test, not(is-equal(kind-text(word/kind), <word>))
+    hold
+      back true
+  fork test, is-equal(word/text, <take>)
+    hold
+      back is-equal(next, 40)
+  back not(one-of-words(word/text, <like save link slot host bind find load form task case read loan move name site term hook role make walk pick sift>))
+
+# whether `$` at the current position opens a `$...$` math shorthand (start of line or after space/comma/paren/brace)
+task opens-dollar
+  take list, like list, like token
+  take line-start, like number
+  like boolean
+  mark private
+
+  fork test, is-maximum(list/length, line-start)
+    hold
+      back true
+  save before, kind-text(get(list, subtract(list/length, 1))/kind)
+  back or(is-equal(before, <space>), or(is-equal(before, <comma>), or(is-equal(before, <open-paren>), is-equal(before, <open-brace>))))
+
+# position of the matching closing `$` on the same line for `$...$` starting at `from`, or -1. Tracks `{...}`
+# interpolation holes so `$x^{f('$')}$` does not close on a `$` inside a hole
+task dollar-close
+  take runes, like list, like number
+  take from, like number
+  like number
+  mark private
+
+  save k, from
+  save holes, make list
+  save sub-delims, make list
+  save sub-angles, make list
+  walk test
+    hook test, is-below(k, runes/length)
+    hook hold
+      save one, get(runes, k)
+      fork test, is-equal(one, 10)
+        hold
+          back -1
+      fork test, is-equal(holes/length, 0)
+        hold
+          fork test, and(is-equal(one, 92), and(is-below(add(k, 1), runes/length), is-unequal(get(runes, add(k, 1)), 10)))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(one, 36)
+            hold
+              back k
+          fork test, is-equal(one, 123)
+            hold
+              save run, open-brace-size-from(runes, k, from, 1)
+              fork test, is-above(run, 0)
+                hold
+                  push(holes, run)
+                  push(sub-delims, 0)
+                  save k, add(k, run)
+                  turn next
+          save k, add(k, 1)
+          turn next
+      save sdelim, last-number(sub-delims)
+      fork test, is-equal(sdelim, 39)
+        hold
+          fork test, and(is-equal(one, 92), and(is-below(add(k, 1), runes/length), is-unequal(get(runes, add(k, 1)), 10)))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(one, 39)
+            hold
+              sub-delims/pop()
+              save k, add(k, 1)
+              turn next
+          save k, add(k, 1)
+          turn next
+      fork test, is-equal(sdelim, 60)
+        hold
+          fork test, and(is-equal(one, 92), is-angle(rune-at(runes, add(k, 1))))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(one, 60)
+            hold
+              save sub-angles/{subtract(sub-angles/length, 1)}, add(last-number(sub-angles), 1)
+              save k, add(k, 1)
+              turn next
+          fork test, is-equal(one, 62)
+            hold
+              fork test, is-above(last-number(sub-angles), 0)
+                hold
+                  save sub-angles/{subtract(sub-angles/length, 1)}, subtract(last-number(sub-angles), 1)
+                miss
+                  sub-delims/pop()
+                  sub-angles/pop()
+              save k, add(k, 1)
+              turn next
+          save k, add(k, 1)
+          turn next
+      # inside `{{...}}` expression hole
+      fork test, is-equal(one, 39)
+        hold
+          push(sub-delims, 39)
+          save k, add(k, 1)
+          turn next
+      fork test, and(is-equal(one, 60), is-equal(rune-at(runes, add(k, 1)), 60))
+        hold
+          save dend, double-close(runes, add(k, 2))
+          fork test, is-below(dend, 0)
+            hold
+              back -1
+          save k, add(dend, 2)
+          turn next
+      fork test, is-equal(one, 60)
+        hold
+          push(sub-delims, 60)
+          push(sub-angles, 0)
+          save k, add(k, 1)
+          turn next
+      fork test, is-equal(one, 123)
+        hold
+          save run, open-brace-size(runes, k, false)
+          fork test, is-above(run, 0)
+            hold
+              push(holes, run)
+              push(sub-delims, 0)
+              save k, add(k, run)
+              turn next
+      fork test, is-equal(one, 125)
+        hold
+          save crun, run-of(runes, k, 125)
+          save need, last-number(holes)
+          save take-run, crun
+          fork test, is-below(need, take-run)
+            hold
+              save take-run, need
+          holes/pop()
+          sub-delims/pop()
+          save k, add(k, take-run)
+          turn next
+      save k, add(k, 1)
+  back -1
+
+# Stage 1 guard: whether the slice `from..to` inside `text(...)` is a single legacy literal (`<...>`, `<<...>>`, or
+# `'...'`), so existing `text(<...>)` wrappers keep parsing as ordinary calls until Stage 2 codemod removes them
+task is-wrapped-literal-paren
+  take runes, like list, like number
+  take from, like number
+  take to, like number
+  like boolean
+  mark private
+
+  fork test, is-below(subtract(to, from), 2)
+    hold
+      back false
+  save first, get(runes, from)
+  fork test, and(is-equal(first, 60), is-equal(rune-at(runes, add(from, 1)), 60))
+    hold
+      save dend, double-close(runes, add(from, 2))
+      back is-equal(add(dend, 2), to)
+  fork test, is-equal(first, 60)
+    hold
+      save depth, 0
+      save k, add(from, 1)
+      walk test
+        hook test, is-below(k, to)
+        hook hold
+          save ch, get(runes, k)
+          fork test, and(is-equal(ch, 92), is-below(add(k, 1), to))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(ch, 60)
+            hold
+              save depth, add(depth, 1)
+          fork test, is-equal(ch, 62)
+            hold
+              fork test, is-equal(depth, 0)
+                hold
+                  back is-equal(add(k, 1), to)
+              save depth, subtract(depth, 1)
+          save k, add(k, 1)
+      back false
+  fork test, is-equal(first, 39)
+    hold
+      save k, add(from, 1)
+      walk test
+        hook test, is-below(k, to)
+        hook hold
+          save ch, get(runes, k)
+          fork test, and(is-equal(ch, 92), is-below(add(k, 1), to))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(ch, 39)
+            hold
+              back is-equal(add(k, 1), to)
+          save k, add(k, 1)
+      back false
+  back false
 
 # whether the word at `at` follows `role` and a space, where a part may start
 task is-scope-role
@@ -702,6 +1189,8 @@ task scope-at
   take grammars, like list, like text
   take lines, like list, like text
   take file, like text
+  take orders, like mode-orders
+  take in-hole, like boolean
   like scope-step
   mark private
 
@@ -711,48 +1200,68 @@ task scope-at
     hold
       back no-scope(at, column)
 
+  save next, rune-at(runes, at)
+  # inside `{...}` interpolation holes, only parenthesized scopes (`text(...)`, `math(...)`, ...) may open
+  fork test, and(in-hole, is-unequal(next, 40))
+    hold
+      back no-scope(at, column)
+
   save role, false
   save head, false
-  fork test, and(is-scope-role(list, word-at, line-start), not(is-file-role(name)))
+  save builtin, false
+  # `role code` is a file role ONLY at indent 0 (`role.term`), and a verbatim embedded-code scope when indented or
+  # inline inside code (checked below via `head` + `indent-width == 0`)
+  fork test, and(is-scope-role(list, word-at, line-start), or(not(is-file-role(name)), is-equal(name, <code>)))
     hold
       save role, true
       save head, is-line-head(list, subtract(word-at, 2), line-start)
+      save builtin, is-catalog-scope(name)
       # a `role` heading an UNINDENTED line is a role.tree's rule, whatever it names: `role special` there is a rule
       # (and a misspelled `role hots` is refused as one, by call/code/role-check.tree). A scope is inside code
       fork test, and(head, is-equal(indent-width(get(lines, line)), 0))
         hold
           back no-scope(at, column)
     miss
-      fork test, not(and(has-name(grammars, name), opens-here(list, word-at, line-start)))
+      fork test, and(has-name(grammars, name), opens-here(list, word-at, line-start))
         hold
-          back no-scope(at, column)
-      save head, is-line-head(list, word-at, line-start)
+          save head, is-line-head(list, word-at, line-start)
+        miss
+          save is-bare-core, is-builtin-scope(name)
+          save is-bare-paren, and(is-equal(next, 40), is-paren-catalog-scope(name))
+          fork test, not(and(or(is-bare-core, is-bare-paren), opens-builtin-here(list, word-at, line-start, next, name)))
+            hold
+              back no-scope(at, column)
+          save builtin, true
+          save head, is-line-head(list, word-at, line-start)
 
-  save next, rune-at(runes, at)
+  save min-braces, 0
+  fork test, builtin
+    hold
+      save min-braces, scope-min-braces(name)
   save end, subtract(runes/length, 1)
 
   fork test, is-equal(next, 40)
     hold
-      back paren-scope(runes, at, column, line, file)
+      back paren-scope(runes, at, column, line, file, orders, name, role, builtin, min-braces)
 
   # `role note, x + y`: a comma, the spaces after it, and the rest of the line
   fork test, and(role, is-equal(next, 44))
     hold
       save content-at, add(at, comma-size(runes, at))
-      fork test, or(is-minimum(content-at, end), is-equal(get(runes, content-at), 60))
+      fork test, or(is-minimum(content-at, end), or(is-equal(get(runes, content-at), 60), is-equal(get(runes, content-at), 39)))
         hold
           back no-scope(at, column)
       save content-column, add(column, width-of(runes, at, content-at))
       save separator, token-of(make(comma), line, column, content-column, from-runes(runes/slice(at, content-at)))
-      back line-scope(runes, content-at, content-column, line, separator)
+      back line-scope(runes, content-at, content-column, line, separator, file, orders, min-braces)
 
   fork test, is-equal(next, 32)
     hold
       save content-at, add(at, run-of(runes, at, 32))
       fork test, is-minimum(content-at, end)
         hold
-          back block-scope(runes, at, column, line, lines, or(role, head))
-      fork test, is-equal(get(runes, content-at), 60)
+          back block-scope(runes, at, column, line, lines, or(role, head), file, orders, min-braces)
+      fork test, or(is-equal(get(runes, content-at), 60), is-equal(get(runes, content-at), 39))
         hold
           back no-scope(at, column)
       # `role note x + y` is refused: a role's scope is the rest of the line after a COMMA, so a space after
@@ -762,11 +1271,11 @@ task scope-at
           back comma-wanted(runes, at, column, line, file, name)
       save content-column, add(column, width-of(runes, at, content-at))
       save separator, token-of(make(space), line, column, content-column, from-runes(runes/slice(at, content-at)))
-      back line-scope(runes, content-at, content-column, line, separator)
+      back line-scope(runes, content-at, content-column, line, separator, file, orders, min-braces)
 
   fork test, is-equal(next, 10)
     hold
-      back block-scope(runes, at, column, line, lines, or(role, head))
+      back block-scope(runes, at, column, line, lines, or(role, head), file, orders, min-braces)
   back no-scope(at, column)
 
 # `role note x + y`: refused at the space, and the rest of the line skipped, so it is reported once and the next line
@@ -831,6 +1340,24 @@ task scope-step-of
       bind skip-to, skip-to
       bind found, make list
 
+task scope-step-with-found
+  take tokens, like list, like token
+  take pos, like number
+  take column, like number
+  take skip-to, like number
+  take found, like list, like diagnostic
+  like scope-step
+  mark private
+
+  back
+    make scope-step
+      bind taken, true
+      bind tokens, tokens
+      bind pos, pos
+      bind column, column
+      bind skip-to, skip-to
+      bind found, found
+
 # the rest of the line from `content-at`, its trailing spaces left to the lexer
 task line-scope
   take runes, like list, like number
@@ -838,6 +1365,9 @@ task line-scope
   take content-column, like number
   take line, like number
   take separator, like token
+  take file, like text
+  take orders, like mode-orders
+  take min-braces, like number
   like scope-step
   mark private
 
@@ -847,44 +1377,181 @@ task line-scope
     hook hold
       save stop, subtract(stop, 1)
   save stop-column, add(content-column, width-of(runes, content-at, stop))
+  save content-text, from-runes(runes/slice(content-at, stop))
   save tokens, make list
   push(tokens, separator)
+  fork test, is-equal(min-braces, 1)
+    hold
+      save lexed, lex-interpolated(content-text, line, content-column, 0, file, orders, 1, false)
+      push(tokens, token-of(make(open-angle), line, content-column, content-column, <text-line>))
+      walk lexed/tokens
+        take tok
+        push(tokens, tok)
+      push(tokens, token-of(make(close-angle), line, stop-column, stop-column, <>))
+      back scope-step-with-found(tokens, stop, stop-column, 0, lexed/found)
+  fork test, is-equal(min-braces, 2)
+    hold
+      save lexed, lex-interpolated(content-text, line, content-column, 0, file, orders, 2, true)
+      fork test, lexed/interpolated
+        hold
+          push(tokens, token-of(make(open-angle), line, content-column, content-column, <double-line>))
+          walk lexed/tokens
+            take tok
+            push(tokens, tok)
+          push(tokens, token-of(make(close-angle), line, stop-column, stop-column, <>))
+          back scope-step-with-found(tokens, stop, stop-column, 0, lexed/found)
   push(tokens, token-of(make(open-angle), line, content-column, content-column, <line>))
-  push(tokens, token-of(make(text-chunk), line, content-column, stop-column, raw-chunk(from-runes(runes/slice(content-at, stop)))))
+  push(tokens, token-of(make(text-chunk), line, content-column, stop-column, raw-chunk(content-text)))
   push(tokens, token-of(make(close-angle), line, stop-column, stop-column, <>))
   back scope-step-of(tokens, stop, stop-column, 0)
 
-# `note(x + y)`: the text inside the balanced parentheses from `at`, which must close on this line
+# find the closing `)` matching `(` at `at` on the same line, tracking nested parens, escaped parens (`\(`/`\)` in
+# `text` and `pattern`), and interpolation holes (`{...}` for `min-braces == 1`, `{{...}}` for `min-braces == 2`)
+task find-paren-close
+  take runes, like list, like number
+  take at, like number
+  take min-braces, like number
+  take allow-escape, like boolean
+  like number
+  mark private
+
+  save depth, 0
+  save k, add(at, 1)
+  save holes, make list
+  save sub-delims, make list
+  save sub-angles, make list
+  walk test
+    hook test, is-below(k, runes/length)
+    hook hold
+      save one, get(runes, k)
+      fork test, is-equal(one, 10)
+        hold
+          back -1
+      fork test, is-equal(holes/length, 0)
+        hold
+          fork test, and(allow-escape, and(is-equal(one, 92), and(is-below(add(k, 1), runes/length), is-unequal(get(runes, add(k, 1)), 10))))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, and(is-above(min-braces, 0), is-equal(one, 123))
+            hold
+              save run, open-brace-size-from(runes, k, add(at, 1), min-braces)
+              fork test, is-above(run, 0)
+                hold
+                  push(holes, run)
+                  push(sub-delims, 0)
+                  save k, add(k, run)
+                  turn next
+          fork test, is-equal(one, 40)
+            hold
+              save depth, add(depth, 1)
+          fork test, is-equal(one, 41)
+            hold
+              fork test, is-equal(depth, 0)
+                hold
+                  back k
+              save depth, subtract(depth, 1)
+          save k, add(k, 1)
+          turn next
+      save sdelim, last-number(sub-delims)
+      fork test, is-equal(sdelim, 39)
+        hold
+          fork test, and(is-equal(one, 92), and(is-below(add(k, 1), runes/length), is-unequal(get(runes, add(k, 1)), 10)))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(one, 39)
+            hold
+              sub-delims/pop()
+              save k, add(k, 1)
+              turn next
+          save k, add(k, 1)
+          turn next
+      fork test, is-equal(sdelim, 60)
+        hold
+          fork test, and(is-equal(one, 92), is-angle(rune-at(runes, add(k, 1))))
+            hold
+              save k, add(k, 2)
+              turn next
+          fork test, is-equal(one, 60)
+            hold
+              save sub-angles/{subtract(sub-angles/length, 1)}, add(last-number(sub-angles), 1)
+              save k, add(k, 1)
+              turn next
+          fork test, is-equal(one, 62)
+            hold
+              fork test, is-above(last-number(sub-angles), 0)
+                hold
+                  save sub-angles/{subtract(sub-angles/length, 1)}, subtract(last-number(sub-angles), 1)
+                miss
+                  sub-delims/pop()
+                  sub-angles/pop()
+              save k, add(k, 1)
+              turn next
+          save k, add(k, 1)
+          turn next
+      # inside interpolation hole: quotes, angles, and nested braces are tracked so inner `)` never closes the scope
+      fork test, is-equal(one, 39)
+        hold
+          push(sub-delims, 39)
+          save k, add(k, 1)
+          turn next
+      fork test, and(is-equal(one, 60), is-equal(rune-at(runes, add(k, 1)), 60))
+        hold
+          save dend, double-close(runes, add(k, 2))
+          fork test, is-below(dend, 0)
+            hold
+              back -1
+          save k, add(dend, 2)
+          turn next
+      fork test, is-equal(one, 60)
+        hold
+          push(sub-delims, 60)
+          push(sub-angles, 0)
+          save k, add(k, 1)
+          turn next
+      fork test, is-equal(one, 123)
+        hold
+          save run, open-brace-size(runes, k, false)
+          fork test, is-above(run, 0)
+            hold
+              push(holes, run)
+              push(sub-delims, 0)
+              save k, add(k, run)
+              turn next
+      fork test, is-equal(one, 125)
+        hold
+          save crun, run-of(runes, k, 125)
+          save need, last-number(holes)
+          save take-run, crun
+          fork test, is-below(need, take-run)
+            hold
+              save take-run, need
+          holes/pop()
+          sub-delims/pop()
+          save k, add(k, take-run)
+          turn next
+      save k, add(k, 1)
+  back -1
+
+# `note(x + y)`, `text(Hello Wo(r)ld)`, `text()`, `glob(**/*.(ts|js))`, `pattern([a-z]+)`, `math(x^2 + 1)`:
+# the text inside the balanced parentheses from `at`, which must close on this line
 task paren-scope
   take runes, like list, like number
   take at, like number
   take column, like number
   take line, like number
   take file, like text
+  take orders, like mode-orders
+  take name, like text
+  take role, like boolean
+  take builtin, like boolean
+  take min-braces, like number
   like scope-step
   mark private
 
-  save depth, 0
-  save close, -1
-  save k, add(at, 1)
-  walk test
-    hook test, and(is-below(k, runes/length), is-below(close, 0))
-    hook hold
-      save one, get(runes, k)
-      fork test, is-equal(one, 10)
-        hold
-          halt
-      fork test, is-equal(one, 40)
-        hold
-          save depth, add(depth, 1)
-      fork test, is-equal(one, 41)
-        hold
-          fork test, is-equal(depth, 0)
-            hold
-              save close, k
-              halt
-          save depth, subtract(depth, 1)
-      save k, add(k, 1)
+  save allow-escape, or(is-equal(name, <text>), is-equal(name, <pattern>))
+  save close, find-paren-close(runes, at, min-braces, allow-escape)
 
   fork test, is-below(close, 0)
     hold
@@ -906,17 +1573,59 @@ task paren-scope
           bind skip-to, 0
           bind found, found
 
-  # `note()` is the empty call it always was
-  fork test, is-equal(close, add(at, 1))
+  # Stage 1 guard: `text(<...>)`, `text(<<...>>)`, `text('...')` stay ordinary calls until Stage 2 codemod
+  fork test, and(not(role), and(is-equal(name, <text>), is-wrapped-literal-paren(runes, add(at, 1), close)))
     hold
       back no-scope(at, column)
 
+  # empty `()`: built-in grammar literals (`text()`, `glob()`, `pattern()`, `math()`, `schedule()`, `query()`, ...)
+  # emit an empty text literal; imported `note()` stays the empty call it always was
+  fork test, is-equal(close, add(at, 1))
+    hold
+      fork test, not(builtin)
+        hold
+          back no-scope(at, column)
+      save inner, add(column, 1)
+      save tokens, make list
+      push(tokens, token-of(make(open-paren), line, column, inner, <(>))
+      fork test, is-equal(min-braces, 1)
+        hold
+          push(tokens, token-of(make(open-angle), line, inner, inner, <text-paren>))
+        miss
+          push(tokens, token-of(make(open-angle), line, inner, inner, <paren>))
+      push(tokens, token-of(make(close-angle), line, inner, inner, <>))
+      push(tokens, token-of(make(close-paren), line, inner, add(inner, 1), <)>))
+      back scope-step-of(tokens, add(close, 1), add(inner, 1), 0)
+
   save inner, add(column, 1)
   save shut, add(inner, width-of(runes, add(at, 1), close))
+  save content-text, from-runes(runes/slice(add(at, 1), close))
   save tokens, make list
   push(tokens, token-of(make(open-paren), line, column, inner, <(>))
+  fork test, is-equal(min-braces, 1)
+    hold
+      save lexed, lex-interpolated(content-text, line, inner, 0, file, orders, 1, false)
+      push(tokens, token-of(make(open-angle), line, inner, inner, <text-paren>))
+      walk lexed/tokens
+        take tok
+        push(tokens, tok)
+      push(tokens, token-of(make(close-angle), line, shut, shut, <>))
+      push(tokens, token-of(make(close-paren), line, shut, add(shut, 1), <)>))
+      back scope-step-with-found(tokens, add(close, 1), add(shut, 1), 0, lexed/found)
+  fork test, is-equal(min-braces, 2)
+    hold
+      save lexed, lex-interpolated(content-text, line, inner, 0, file, orders, 2, true)
+      fork test, lexed/interpolated
+        hold
+          push(tokens, token-of(make(open-angle), line, inner, inner, <double-paren>))
+          walk lexed/tokens
+            take tok
+            push(tokens, tok)
+          push(tokens, token-of(make(close-angle), line, shut, shut, <>))
+          push(tokens, token-of(make(close-paren), line, shut, add(shut, 1), <)>))
+          back scope-step-with-found(tokens, add(close, 1), add(shut, 1), 0, lexed/found)
   push(tokens, token-of(make(open-angle), line, inner, inner, <paren>))
-  push(tokens, token-of(make(text-chunk), line, inner, shut, raw-chunk(from-runes(runes/slice(add(at, 1), close)))))
+  push(tokens, token-of(make(text-chunk), line, inner, shut, raw-chunk(content-text)))
   push(tokens, token-of(make(close-angle), line, shut, shut, <>))
   push(tokens, token-of(make(close-paren), line, shut, add(shut, 1), <)>))
   back scope-step-of(tokens, add(close, 1), add(shut, 1), 0)
@@ -932,6 +1641,9 @@ task block-scope
   take line, like number
   take lines, like list, like text
   take may, like boolean
+  take file, like text
+  take orders, like mode-orders
+  take min-braces, like number
   like scope-step
   mark private
 
@@ -982,18 +1694,332 @@ task block-scope
   save tail, add(column, width-of(runes, at, end))
   save last-runes, to-runes(get(lines, last))
   save last-width, width-of(last-runes, 0, last-runes/length)
+  save joined, join(parts, <\n>)
   save tokens, make list
   push(tokens, token-of(make(space), line, column, tail, < >))
+  fork test, is-equal(min-braces, 1)
+    hold
+      save lexed, lex-interpolated(joined, add(line, 1), least, least, file, orders, 1, false)
+      push(tokens, token-of(make(open-angle), line, tail, tail, <text-block>))
+      walk lexed/tokens
+        take tok
+        push(tokens, tok)
+      push(tokens, token-of(make(close-angle), last, last-width, last-width, <>))
+      push(tokens, token-of(make(newline), last, last-width, add(last-width, 1), <\n>))
+      back scope-step-with-found(tokens, runes/length, tail, add(last, 1), lexed/found)
+  fork test, is-equal(min-braces, 2)
+    hold
+      save lexed, lex-interpolated(joined, add(line, 1), least, least, file, orders, 2, true)
+      fork test, lexed/interpolated
+        hold
+          push(tokens, token-of(make(open-angle), line, tail, tail, <double-block>))
+          walk lexed/tokens
+            take tok
+            push(tokens, tok)
+          push(tokens, token-of(make(close-angle), last, last-width, last-width, <>))
+          push(tokens, token-of(make(newline), last, last-width, add(last-width, 1), <\n>))
+          back scope-step-with-found(tokens, runes/length, tail, add(last, 1), lexed/found)
   push(tokens, token-of(make(open-angle), line, tail, tail, <block>))
   save chunk
     make token
       bind kind, make(text-chunk)
       bind span, span-across(add(line, 1), least, last, last-width)
-      bind text, raw-chunk(join(parts, <\n>))
+      bind text, raw-chunk(joined)
   push(tokens, chunk)
   push(tokens, token-of(make(close-angle), last, last-width, last-width, <>))
   push(tokens, token-of(make(newline), last, last-width, add(last-width, 1), <\n>))
   back scope-step-of(tokens, runes/length, tail, add(last, 1))
+
+# Lex the body of an interpolated grammar scope (`text` with `min-braces = 1`, `raw-chunks = false`; or `math` /
+# `pattern` with `min-braces = 2`, `raw-chunks = true`). Literal chunks preserve newlines and escapes; interpolation
+# holes run full Term `hole` tokenization including nested `'...'`, `<...>`, `<<...>>`, and calls
+task lex-interpolated
+  take content, like text
+  take start-line, like number
+  take start-col, like number
+  take line-indent, like number
+  take file, like text
+  take orders, like mode-orders
+  take min-braces, like number
+  take raw-chunks, like boolean
+  like interpolated-lex
+  mark private
+
+  save runes, to-runes(content)
+  save list, make list
+  save found, make list
+  save interpolated, false
+  save modes, make list
+  push(modes, make(literal))
+  save braces, make list
+  save text-opens, make list
+  save text-depths, make list
+  save text-delims, make list
+  push(text-delims, 0)
+  save cur-line, start-line
+  save cur-col, start-col
+  save pos, 0
+
+  walk test
+    hook test, is-below(pos, runes/length)
+    hook hold
+      save mode, top-mode(modes)
+      save one, get(runes, pos)
+
+      # outer interpolated scope body (`delim == 0`)
+      fork test, and(is-literal(mode), is-equal(last-number(text-delims), 0))
+        hold
+          save bsize, open-brace-size-min(runes, pos, min-braces)
+          fork test, is-above(bsize, 0)
+            hold
+              save btext, from-runes(runes/slice(pos, add(pos, bsize)))
+              push(list, token-of(make(open-brace), cur-line, cur-col, add(cur-col, bsize), btext))
+              push(braces, btext)
+              push(modes, make(hole))
+              save interpolated, true
+              save pos, add(pos, bsize)
+              save cur-col, add(cur-col, bsize)
+              turn next
+          save ssize, scope-chunk-size(runes, pos, min-braces, raw-chunks)
+          fork test, is-above(ssize, 0)
+            hold
+              save end-line, cur-line
+              save end-col, cur-col
+              save j, pos
+              save stop, add(pos, ssize)
+              walk test
+                hook test, is-below(j, stop)
+                hook hold
+                  save r, get(runes, j)
+                  fork test, is-equal(r, 10)
+                    hold
+                      save end-line, add(end-line, 1)
+                      save end-col, line-indent
+                    miss
+                      fork test, is-above(r, 65535)
+                        hold
+                          save end-col, add(end-col, 2)
+                        miss
+                          save end-col, add(end-col, 1)
+                  save j, add(j, 1)
+              save piece, from-runes(runes/slice(pos, stop))
+              fork test, raw-chunks
+                hold
+                  save piece, raw-chunk(piece)
+              save chunk-tok
+                make token
+                  bind kind, make(text-chunk)
+                  bind span, span-across(cur-line, cur-col, end-line, end-col)
+                  bind text, piece
+              push(list, chunk-tok)
+              save pos, stop
+              save cur-line, end-line
+              save cur-col, end-col
+              turn next
+
+      # nested single-quoted literal inside an interpolation hole
+      fork test, and(is-literal(mode), is-equal(last-number(text-delims), 39))
+        hold
+          fork test, is-equal(one, 10)
+            hold
+              save at, position-of(cur-line, cur-col)
+              fork test, is-above(text-opens/length, 0)
+                hold
+                  save at, get(text-opens, subtract(text-opens/length, 1))
+              save input
+                make diagnostic-input
+                  bind file, file
+                  bind span, span-of(at/line, at/column, add(at/column, 1))
+                  bind message, make(some, <a single-quoted text literal `'...'` must close on the same line>)
+                  bind hint, make(some, <close it with `'`, or use a `text` block for multi-line text>)
+              push(found, diagnose(make(syntax-error), input))
+              push(list, token-of(make(close-angle), cur-line, cur-col, cur-col, <'>))
+              modes/pop()
+              text-depths/pop()
+              text-opens/pop()
+              text-delims/pop()
+              turn next
+          fork test, is-equal(one, 39)
+            hold
+              push(list, token-of(make(close-angle), cur-line, cur-col, add(cur-col, 1), <'>))
+              save pos, add(pos, 1)
+              save cur-col, add(cur-col, 1)
+              modes/pop()
+              text-depths/pop()
+              text-opens/pop()
+              text-delims/pop()
+              turn next
+          save qbrace, open-brace-size(runes, pos, true)
+          fork test, is-above(qbrace, 0)
+            hold
+              save btext, from-runes(runes/slice(pos, add(pos, qbrace)))
+              push(list, token-of(make(open-brace), cur-line, cur-col, add(cur-col, qbrace), btext))
+              push(braces, btext)
+              push(modes, make(hole))
+              save pos, add(pos, qbrace)
+              save cur-col, add(cur-col, qbrace)
+              turn next
+          save qsize, quote-chunk-size(runes, pos)
+          fork test, is-above(qsize, 0)
+            hold
+              save qwidth, width-of(runes, pos, add(pos, qsize))
+              push(list, token-of(make(text-chunk), cur-line, cur-col, add(cur-col, qwidth), from-runes(runes/slice(pos, add(pos, qsize)))))
+              save pos, add(pos, qsize)
+              save cur-col, add(cur-col, qwidth)
+              turn next
+
+      # nested angle literal inside an interpolation hole
+      fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 92), is-angle(rune-at(runes, add(pos, 1))))))
+        hold
+          push(list, token-of(make(text-chunk), cur-line, cur-col, add(cur-col, 2), from-runes(runes/slice(add(pos, 1), add(pos, 2)))))
+          save pos, add(pos, 2)
+          save cur-col, add(cur-col, 2)
+          turn next
+
+      fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 62), is-above(last-number(text-depths), 0))))
+        hold
+          push(list, token-of(make(text-chunk), cur-line, cur-col, add(cur-col, 1), <\>>))
+          save pos, add(pos, 1)
+          save cur-col, add(cur-col, 1)
+          save text-depths/{subtract(text-depths/length, 1)}, subtract(last-number(text-depths), 1)
+          turn next
+
+      # single-quoted or raw angle literal opening inside an interpolation hole
+      fork test, and(is-hole(mode), is-equal(one, 39))
+        hold
+          push(list, token-of(make(open-angle), cur-line, cur-col, add(cur-col, 1), <'>))
+          save pos, add(pos, 1)
+          save cur-col, add(cur-col, 1)
+          push(modes, make(literal))
+          push(text-depths, 0)
+          push(text-opens, position-of(cur-line, cur-col))
+          push(text-delims, 39)
+          turn next
+
+      fork test, and(is-hole(mode), and(is-equal(one, 60), is-equal(rune-at(runes, add(pos, 1)), 60)))
+        hold
+          save rend, double-close(runes, add(pos, 2))
+          fork test, is-above(rend, -1)
+            hold
+              save rcontent, runes/slice(add(pos, 2), rend)
+              save rsize, width-of(runes, add(pos, 2), rend)
+              push(list, token-of(make(open-angle), cur-line, cur-col, add(cur-col, 2), <\<\<>))
+              fork test, is-above(rcontent/length, 0)
+                hold
+                  push(list, token-of(make(text-chunk), cur-line, add(cur-col, 2), add(cur-col, add(2, rsize)), raw-chunk(from-runes(rcontent))))
+              push(list, token-of(make(close-angle), cur-line, add(cur-col, add(2, rsize)), add(cur-col, add(4, rsize)), <\>\>>))
+              save pos, add(rend, 2)
+              save cur-col, add(cur-col, add(4, rsize))
+              turn next
+
+      save hit-kind, make(comma)
+      save hit-size, 0
+      walk kinds-of(mode, orders)
+        take kind
+        save size, match-size(kind, runes, pos, is-literal(mode))
+        fork test, is-above(size, 0)
+          hold
+            save hit-kind, kind
+            save hit-size, size
+            halt
+
+      fork test, is-above(hit-size, 0)
+        hold
+          save size, hit-size
+          save written, from-runes(runes/slice(pos, add(pos, size)))
+          fork test, and(is-close-brace(hit-kind), is-above(braces/length, 0))
+            hold
+              save opened, char-count-of(get(braces, subtract(braces/length, 1)))
+              fork test, is-below(opened, hit-size)
+                hold
+                  save size, opened
+              fork test, is-above(opened, hit-size)
+                hold
+                  save input
+                    make diagnostic-input
+                      bind file, file
+                      bind span, span-of(cur-line, cur-col, add(cur-col, hit-size))
+                      bind message, make(some, <this run of \} is shorter than the run of \{ that opened the interpolation>)
+                      bind hint, make(some, <close it with as many `\}` as opened it, or write `\\\{` for a literal brace>)
+                  push(found, diagnose(make(syntax-error), input))
+              save run, to-runes(written)
+              save written, from-runes(run/slice(0, size))
+          save width, width-of(runes, pos, add(pos, size))
+          push(list, token-of(hit-kind, cur-line, cur-col, add(cur-col, width), written))
+          save pos, add(pos, size)
+          save cur-col, add(cur-col, width)
+          sift hit-kind
+            case newline
+              save cur-line, add(cur-line, 1)
+              save cur-col, line-indent
+            case open-brace
+              push(braces, written)
+              push(modes, make(hole))
+            case close-brace
+              fork test, is-above(braces/length, 0)
+                hold
+                  braces/pop()
+              fork test, is-above(modes/length, 0)
+                hold
+                  modes/pop()
+            case open-angle
+              push(modes, make(literal))
+              push(text-depths, 0)
+              push(text-opens, position-of(cur-line, cur-col))
+              push(text-delims, 60)
+            case close-angle
+              fork test, is-above(modes/length, 0)
+                hold
+                  modes/pop()
+              fork test, is-above(text-depths/length, 0)
+                hold
+                  text-depths/pop()
+              fork test, is-above(text-opens/length, 0)
+                hold
+                  text-opens/pop()
+              fork test, is-above(text-delims/length, 0)
+                hold
+                  text-delims/pop()
+            case text-chunk
+              fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), is-above(text-depths/length, 0)))
+                hold
+                  save text-depths/{subtract(text-depths/length, 1)}, add(last-number(text-depths), opens-in(written))
+            miss
+              save size, size
+          turn next
+
+      save input
+        make diagnostic-input
+          bind file, file
+          bind span, span-of(cur-line, cur-col, add(cur-col, 1))
+      push(found, diagnose(make(syntax-error), input))
+      save cur-col, add(cur-col, width-of(runes, pos, add(pos, 1)))
+      save pos, add(pos, 1)
+
+  fork test, is-above(text-opens/length, 0)
+    hold
+      save at, get(text-opens, subtract(text-opens/length, 1))
+      save input
+        make diagnostic-input
+          bind file, file
+          bind span, span-of(at/line, at/column, add(at/column, 1))
+          bind message, make(some, <unclosed text literal inside interpolation>)
+      push(found, diagnose(make(syntax-error), input))
+
+  fork test, is-above(braces/length, 0)
+    hold
+      save input
+        make diagnostic-input
+          bind file, file
+          bind span, span-of(cur-line, cur-col, add(cur-col, 1))
+          bind message, make(some, <unclosed interpolation inside grammar scope>)
+      push(found, diagnose(make(syntax-error), input))
+
+  back
+    make interpolated-lex
+      bind tokens, list
+      bind found, found
+      bind interpolated, interpolated
 
 task span-across
   take from-line, like number
@@ -1153,6 +2179,142 @@ task open-brace-size
     hold
       back run
   back 0
+
+# brace opener check inside an interpolated scope with a minimum brace count:
+#   min-braces = 1 (`text`): `{name}` and standing-apart `{123}` open an interpolation
+#   min-braces = 2 (`math` / `pattern`): only `{{name}}` / `{{123}}` open an interpolation; single `{...}` stays literal
+task open-brace-size-min
+  take runes, like list, like number
+  take at, like number
+  take min-braces, like number
+  like number
+  mark private
+
+  save run, run-of(runes, at, 123)
+  fork test, is-below(run, min-braces)
+    hold
+      back 0
+  fork test, is-minimum(min-braces, 2)
+    hold
+      fork test, is-braced-number(runes, add(at, run))
+        hold
+          back run
+    miss
+      fork test, opens-number(runes, at, run, true)
+        hold
+          back run
+  save after, skip-spaces(runes, add(at, run))
+  fork test, and(is-below(after, runes/length), or(is-letter-code(get(runes, after)), is-equal(get(runes, after), 95)))
+    hold
+      back run
+  back 0
+
+# same check when scanning inside `runes` whose scope body starts at `origin` (for `find-paren-close`)
+task open-brace-size-from
+  take runes, like list, like number
+  take at, like number
+  take origin, like number
+  take min-braces, like number
+  like number
+  mark private
+
+  save run, run-of(runes, at, 123)
+  fork test, is-below(run, min-braces)
+    hold
+      back 0
+  fork test, is-minimum(min-braces, 2)
+    hold
+      fork test, is-braced-number(runes, add(at, run))
+        hold
+          back run
+    miss
+      save apart, is-equal(at, origin)
+      fork test, not(apart)
+        hold
+          save apart, stands-apart(runes, at)
+      fork test, and(apart, is-braced-number(runes, add(at, run)))
+        hold
+          back run
+  save after, skip-spaces(runes, add(at, run))
+  fork test, and(is-below(after, runes/length), or(is-letter-code(get(runes, after)), is-equal(get(runes, after), 95)))
+    hold
+      back run
+  back 0
+
+# chunk inside a single-quoted literal `'...'`: stops at unescaped `'`, `\n`, or an interpolation-opening `{`
+task quote-chunk-size
+  take runes, like list, like number
+  take at, like number
+  like number
+  mark private
+
+  save end, at
+  walk test
+    hook test, is-below(end, runes/length)
+    hook hold
+      save one, get(runes, end)
+      fork test, or(is-equal(one, 39), is-equal(one, 10))
+        hold
+          halt
+      fork test, is-equal(one, 92)
+        hold
+          save next, rune-at(runes, add(end, 1))
+          fork test, and(is-unequal(next, 10), is-chunk-escape(next))
+            hold
+              save end, add(end, 2)
+              turn next
+          save end, add(end, 1)
+          turn next
+      fork test, is-equal(one, 123)
+        hold
+          fork test, is-above(open-brace-size(runes, end, true), 0)
+            hold
+              halt
+          save end, add(end, run-of(runes, end, 123))
+          turn next
+      save end, add(end, 1)
+  back subtract(end, at)
+
+# chunk inside an interpolated scope body: stops only before an interpolation opener matching `min-braces`
+task scope-chunk-size
+  take runes, like list, like number
+  take at, like number
+  take min-braces, like number
+  take raw-chunks, like boolean
+  like number
+  mark private
+
+  save end, at
+  walk test
+    hook test, is-below(end, runes/length)
+    hook hold
+      save one, get(runes, end)
+      fork test, is-equal(one, 92)
+        hold
+          save next, rune-at(runes, add(end, 1))
+          fork test, raw-chunks
+            hold
+              fork test, is-equal(next, 123)
+                hold
+                  save end, add(end, 2)
+                  turn next
+              save end, add(end, 1)
+              turn next
+          fork test, is-chunk-escape(next)
+            hold
+              save end, add(end, 2)
+              turn next
+          save end, add(end, 1)
+          turn next
+      fork test, is-equal(one, 123)
+        hold
+          fork test, is-above(open-brace-size-min(runes, end, min-braces), 0)
+            hold
+              halt
+          save end, add(end, run-of(runes, end, 123))
+          turn next
+      save end, add(end, 1)
+  back subtract(end, at)
 
 # `/(?:\\\{[^\\]*\\\}|\\[{}<>\\]|[@~$%^&*'":.a-z0-9A-Z_\-?/])+/`: a bare name, which may carry ESCAPED BRACES. `{`
 # normally opens an interpolation, so a glob written bare (`@/book/**/\{code,view\}/**/*.tree`) escapes them. The
@@ -1323,8 +2485,8 @@ task stands-apart
   fork test, or(is-equal(before, 32), or(is-equal(before, 9), or(is-equal(before, 10), is-equal(before, 125))))
     hold
       back true
-  # the literal's own `<`, and not an escaped one inside it
-  fork test, is-equal(before, 60)
+  # the literal's own `<` or `'`, and not an escaped one inside it
+  fork test, or(is-equal(before, 60), is-equal(before, 39))
     hold
       fork test, is-equal(at, 1)
         hold
@@ -1546,7 +2708,7 @@ task is-base-letter
 
   back one-of-codes(code, <88 120 66 98 79 111 85 117>)
 
-# a name's own characters: `@~$%^&*'":.`, letters, digits, `_`, `-`, `?` and `/`
+# a name's own characters: `@~$%^&*":.`, letters, digits, `_`, `-`, `?` and `/` (`'` opens a text literal)
 task is-name-code
   take code, like number
   like boolean
@@ -1555,7 +2717,7 @@ task is-name-code
   fork test, or(is-letter-code(code), is-digit-code(code))
     hold
       back true
-  back one-of-codes(code, <64 126 36 37 94 38 42 39 34 58 46 95 45 63 47>)
+  back one-of-codes(code, <64 126 36 37 94 38 42 34 58 46 95 45 63 47>)
 
 # after a backslash in a name, the characters an escape may carry: `{}<>\`
 task is-escapable
@@ -1565,13 +2727,13 @@ task is-escapable
 
   back one-of-codes(code, <123 125 60 62 92>)
 
-# after a backslash in a chunk, the known escapes: `<>{}nrte\`
+# after a backslash in a chunk, the known escapes: `<>{}nrte\'"[]()0abvfu`
 task is-chunk-escape
   take code, like number
   like boolean
   mark private
 
-  back one-of-codes(code, <60 62 123 125 110 114 116 101 92>)
+  back one-of-codes(code, <60 62 123 125 110 114 116 101 92 39 34 91 93 40 41 48 97 98 118 102 117>)
 
 task is-angle
   take code, like number
