@@ -113,13 +113,25 @@ load @term/base/maybe
 
 load ../parser/diagnostic
   find diagnostic
+  find span
 
 load ../compile/node
   find statement
+  find expression
+  find proof
+  find statement-branch
+  find binary-op
+  find unary-op
+  find field-value
+  find function-param
+  find generic-param
   find binding
   find declared-param
   find declared-signature
   find type, name surface-type
+
+load ./axiom-ledger
+  find axiom-ledger-of
 
 load ../compile/templates
   find expand-templates
@@ -1477,6 +1489,26 @@ form lean-export-state
     like hash
       like text
       like boolean
+  link declared-axioms
+    like hash
+      like text
+      like boolean
+  link theorems
+    like hash
+      like text
+      like statement
+  link discharged
+    like hash
+      like text
+      like boolean
+  link theorem-names
+    like hash
+      like text
+      like boolean
+  link mutual-groups
+    like hash
+      like text
+      like list, like text
   link reaches
     like hash
       like text
@@ -1873,13 +1905,28 @@ task emit-body
                 hold
                   emit-array-eliminator(xs, name)
                 miss
-                  fork test
-                    and xs/proven/has(name)
-                      and(xs/st/definition/has(name), xs/data/function-type/has(name))
+                  fork test, xs/theorems/has(name)
                     hold
-                      emit-task(xs, name)
+                      emit-show-theorem(xs, name)
                     miss
-                      emit-axiom(xs, name)
+                      fork test, xs/mutual-groups/has(name)
+                        hold
+                          emit-mutual-group(xs, name)
+                          back true
+                        miss
+                          fork test
+                            and xs/proven/has(name)
+                              and(xs/st/definition/has(name), xs/data/function-type/has(name))
+                            hold
+                              emit-task(xs, name)
+                            miss
+                              # NEVER silently fall back to `axiom`: ONLY explicitly declared
+                              # `base true` axioms audited by `axiom-ledger.term` may emit `axiom`.
+                              fork test, xs/declared-axioms/has(name)
+                                hold
+                                  emit-axiom(xs, name)
+                                miss
+                                  refuse('{name} cannot be exported to Lean 4 without an axiom fallback (not a declared base axiom and has no kernel proof term)')
   push(xs/order, name)
   back true
 
@@ -2221,8 +2268,27 @@ task emit-projection
   xs/blocks/set name
     'def {head-name}{head-binders} : {result-text} :=\n  {body-text}'
 
+# pick a parameter whose type is an exported inductive form (for well-founded
+# `termination_by` fallback when structural `T.rec` cannot represent a self-call)
+task find-wf-measure
+  take xs, like lean-export-state
+  take outer, like list, like lean-binder
+
+  like text
+
+  mark private
+
+  walk outer
+    take binder
+    save head, const-name-of(spine(binder/domain)/head)
+    fork test, xs/cases/has(head)
+      hold
+        back binder/name
+  back ''
+
 # a task the kernel proved: its type, its value, and when it calls itself, the call
-# turned into `T.rec`
+# turned into `T.rec` (or `termination_by` only when structural `T.rec` declines
+# well-founded recursion on an inductive measure)
 task emit-task
   take xs, like lean-export-state
   take name, like text
@@ -2258,10 +2324,29 @@ task emit-task
       save binder, get(peeled/binders, k)
       save result, pi-term(binder/name, binder/domain, result)
   save written, named(lams/body, lams/bound, xs/counter)
+  save wf-measure, ''
 
   fork test, names-constant(written, name)
     hold
-      save written, recursion(xs, name, written, outer)
+      save rec-err, ''
+      fork
+        mark unsafe
+        save written, recursion(xs, name, written, outer)
+      halt take
+        take problem
+        save rec-err, problem/note
+      fork test, is-unequal(rec-err, '')
+        hold
+          fork test, starts-with(rec-err, 'lean-refuse:')
+            hold
+              save candidate, find-wf-measure(xs, outer)
+              fork test, is-unequal(candidate, '')
+                hold
+                  save wf-measure, candidate
+                miss
+                  halt '{rec-err}'
+            miss
+              halt '{rec-err}'
   save used, constants(written, make hash)
   save used, binder-domains-into(peeled/binders, used)
   save used, constants(peeled/rest, used)
@@ -2289,16 +2374,890 @@ task emit-task
   save result-text, print-in(xs, result)
   save body-text, print-in(xs, written)
 
-  xs/blocks/set name
-    'def {head-name}{head-binders} : {result-text} :=\n  {body-text}'
+  fork test, is-unequal(wf-measure, '')
+    hold
+      xs/blocks/set name
+        'def {head-name}{head-binders} : {result-text} :=\n  {body-text}\ntermination_by {wf-measure}'
+    miss
+      xs/blocks/set name
+        'def {head-name}{head-binders} : {result-text} :=\n  {body-text}'
 
-# a constant with no definition here: postulated, and reported
+# emit a proven mutual-recursion cycle as a single Lean 4 `mutual ... end` block
+task emit-mutual-group
+  take xs, like lean-export-state
+  take lead, like text
+
+  mark private
+
+  save members, xs/mutual-groups/get(lead)
+  save member-set, make hash
+
+  walk members
+    take m
+    member-set/set(m, true)
+  save pieces, make list
+  save all-used, make hash
+
+  walk members
+    take m
+    fork test
+      not(and(xs/proven/has(m), and(xs/st/definition/has(m), xs/data/function-type/has(m))))
+      hold
+        refuse('{m} in mutual recursion group cannot be exported cleanly')
+    save given, xs/data/function-type/get(m)
+    save value, quote(xs/st, 0, xs/st/definition/get(m))
+    save kept
+      make kept-term
+        bind type, given
+        bind value, value
+    xs/terms/set(m, kept)
+    save hints, make list
+    fork test, xs/param-hints/has(m)
+      hold
+        save hints, xs/param-hints/get(m)
+    save peeled, peel-pis(given, 9007199254740991, hints, xs/counter)
+    save lams, peel-lams(value, peeled/env)
+    save outer, peeled/binders/slice(0, lams/bound/length)
+    save result, peeled/rest
+    save k, peeled/binders/length
+    walk test
+      hook test, is-above(k, lams/bound/length)
+      hook hold
+        save k, subtract(k, 1)
+        save binder, get(peeled/binders, k)
+        save result, pi-term(binder/name, binder/domain, result)
+    save written, named(lams/body, lams/bound, xs/counter)
+    save used, constants(written, make hash)
+    save used, binder-domains-into(peeled/binders, used)
+    save used, constants(peeled/rest, used)
+    walk used/keys()
+      take u
+      fork test, not(member-set/has(u))
+        hold
+          all-used/set(u, true)
+    note-universes(xs, result)
+    walk outer
+      take one
+      note-universes(xs, one/domain)
+    save head-name, const-name(xs/spelling, m)
+    save head-binders, binder-text(xs, outer)
+    save result-text, print-in(xs, result)
+    save body-text, print-in(xs, written)
+    save wf, find-wf-measure(xs, outer)
+    fork test, is-unequal(wf, '')
+      hold
+        push(pieces, '  def {head-name}{head-binders} : {result-text} :=\n    {body-text}\n  termination_by {wf}')
+      miss
+        push(pieces, '  def {head-name}{head-binders} : {result-text} :=\n    {body-text}')
+  need-all(xs, lead, all-used)
+  save joined, join(pieces, '\n\n')
+  xs/blocks/set(lead, 'mutual\n{joined}\nend')
+  push(xs/order, lead)
+
+  walk members
+    take m
+    fork test, is-unequal(m, lead)
+      hold
+        xs/blocks/set(m, '')
+        push(xs/order, m)
+
+# ---- exporting `show` theorems discharged by `hold` as real Lean 4 `theorem`s ----
+task span-key
+  take s, like span
+
+  like text
+
+  mark private
+
+  back '{s/start/line}:{s/start/column}-{s/end/line}:{s/end/column}'
+
+form show-guard
+  link name, like text
+  link cond, like expression
+
+form extracted-hold
+  link found, like boolean
+  link guards, like list, like show-guard
+  link goal, like expression
+  link proof-steps, like list, like proof
+  link hold-span, like span
+
+task extract-show-hold
+  take body, like list, like statement
+  take fallback-span, like span
+
+  like extracted-hold
+
+  mark private
+
+  save dummy-expr, make expression/unit, bind span, fallback-span
+  save empty-guards, make list
+  save empty-proof, make list
+  save steps, make list
+
+  walk body
+    take one
+    sift one
+      case let
+        link mutable
+        fork test, mutable
+          hold
+            push(steps, one)
+      case return
+        save one, one
+      miss push(steps, one)
+  save guards, make list
+
+  walk test
+    hook test, is-equal(steps/length, 1)
+    hook hold
+      save only, get(steps, 0)
+      sift only
+        case hold
+          link expr
+          link proof
+          link span
+          back
+            make extracted-hold
+              bind found, true
+              bind guards, guards
+              bind goal, expr
+              bind proof-steps, proof
+              bind hold-span, span
+        case if
+          link branches
+          link otherwise
+          sift otherwise
+            case some
+              halt
+            case none
+              fork test, is-equal(branches/length, 1)
+                hold
+                  save br, get(branches, 0)
+                  save gname, br/name
+                  fork test, is-equal(gname, '')
+                    hold
+                      save gname, 'h'
+                  save g
+                    make show-guard
+                      bind name, gname
+                      bind cond, br/cond
+                  push(guards, g)
+                  save steps, br/body
+                miss
+                  halt
+        miss halt
+  back
+    make extracted-hold
+      bind found, false
+      bind guards, empty-guards
+      bind goal, dummy-expr
+      bind proof-steps, empty-proof
+      bind hold-span, fallback-span
+
+task surface-type-to-lean
+  take xs, like lean-export-state
+  take ty, like surface-type
+  take generic-map
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  sift ty
+    case number
+      back 'Int'
+    case boolean
+      back 'Bool'
+    case string
+      back 'String'
+    case unit
+      back 'Unit'
+    case named
+      link name
+      link args
+      fork test, generic-map/has(name)
+        hold
+          back generic-map/get(name)
+      fork test, is-equal(name, 'number')
+        hold
+          back 'Int'
+      fork test, is-equal(name, 'boolean')
+        hold
+          back 'Bool'
+      fork test, is-equal(name, 'string')
+        hold
+          back 'String'
+      fork test, is-equal(name, 'unit')
+        hold
+          back 'Unit'
+      fork test, not(or(xs/cases/has(name), xs/declared-axioms/has(name)))
+        hold
+          refuse('show theorem references unknown or unexportable type {name}')
+      used/set(name, true)
+      save head, const-name(xs/spelling, name)
+      fork test, is-equal(args/length, 0)
+        hold
+          back head
+      save parts, make list
+      push(parts, head)
+      walk args
+        take a
+        push(parts, '({surface-type-to-lean(xs, a, generic-map, used)})')
+      back '({join(parts, ' ')})'
+    miss refuse('show theorem parameter type cannot be exported cleanly to Lean 4')
+
+task resolve-ctor-key
+  take xs, like lean-export-state
+  take name, like text
+  take owner, like text
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(owner, '')
+    hold
+      save key, '{owner}__{name}'
+      fork test, xs/constructors/has(key)
+        hold
+          back key
+  fork test, contains(name, '/')
+    hold
+      save parts, split(name, '/')
+      fork test, is-equal(parts/length, 2)
+        hold
+          save key, '{get(parts, 0)}__{get(parts, 1)}'
+          fork test, xs/constructors/has(key)
+            hold
+              back key
+  fork test, xs/constructors/has(name)
+    hold
+      back name
+  save mk, 'make__{name}'
+
+  fork test, xs/constructors/has(mk)
+    hold
+      back mk
+  # unique variant match across constructors
+  save matched, ''
+  save count, 0
+
+  walk xs/constructors/keys()
+    take ck
+    save c, xs/constructors/get(ck)
+    fork test, is-equal(c/variant, name)
+      hold
+        save matched, ck
+        save count, add(count, 1)
+  fork test, is-equal(count, 1)
+    hold
+      back matched
+  back ''
+
+task expr-to-lean-val
+  take xs, like lean-export-state
+  take e, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  sift e
+    case integer
+      link value
+      link digits
+      fork test, is-unequal(digits, '')
+        hold
+          back '({digits} : Int)'
+      back '({value} : Int)'
+    case boolean
+      link value
+      fork test, value
+        hold
+          back 'true'
+      back 'false'
+    case string
+      link value
+      back '"{value}"'
+    case unit
+      back '()'
+    case variable
+      link name
+      fork test, param-map/has(name)
+        hold
+          back param-map/get(name)
+      fork test, xs/constructors/has(name)
+        hold
+          save c, xs/constructors/get(name)
+          used/set(c/owner, true)
+          back const-name(xs/spelling, name)
+      save ck, resolve-ctor-key(xs, name, '')
+      fork test, is-unequal(ck, '')
+        hold
+          save c, xs/constructors/get(ck)
+          used/set(c/owner, true)
+          back const-name(xs/spelling, ck)
+      used/set(name, true)
+      back const-name(xs/spelling, name)
+    case unary
+      link op
+      link operand
+      save inner, expr-to-lean-val(xs, operand, param-map, used)
+      sift op
+        case negate
+          back '(- {inner})'
+        case not
+          back '(! {inner})'
+    case binary
+      link op
+      link left
+      link right
+      save lt, expr-to-lean-val(xs, left, param-map, used)
+      save rt, expr-to-lean-val(xs, right, param-map, used)
+      sift op
+        case plus
+          back '({lt} + {rt})'
+        case minus
+          back '({lt} - {rt})'
+        case times
+          back '({lt} * {rt})'
+        case equal
+          back '({lt} == {rt})'
+        case unequal
+          back '({lt} != {rt})'
+        case below
+          back '({lt} < {rt})'
+        case at-most
+          back '({lt} <= {rt})'
+        case above
+          back '({lt} > {rt})'
+        case at-least
+          back '({lt} >= {rt})'
+        case both
+          back '({lt} && {rt})'
+        case either
+          back '({lt} || {rt})'
+        miss refuse('unsupported binary operator in show theorem expression')
+    case record
+      link name
+      link fields
+      link positional
+      link owner
+      save ck, resolve-ctor-key(xs, name, owner)
+      fork test, is-equal(ck, '')
+        hold
+          refuse('unknown constructor {name} in show theorem')
+      save c, xs/constructors/get(ck)
+      used/set(c/owner, true)
+      save parts, make list
+      push(parts, const-name(xs/spelling, ck))
+      save arity, form-arity(xs, c/owner)
+      save pi, 0
+      walk test
+        hook test, is-below(pi, arity)
+        hook hold
+          push(parts, '_')
+          save pi, add(pi, 1)
+      fork test, is-above(positional/length, 0)
+        hold
+          walk positional
+            take arg
+            push(parts, '({expr-to-lean-val(xs, arg, param-map, used)})')
+        miss
+          # order named fields to match constructor signature
+          save field-map, make hash
+          walk fields
+            take fv
+            field-map/set(fv/name, fv/value)
+          fork test, xs/data/variant-field-info/has(ck)
+            hold
+              walk xs/data/variant-field-info/get(ck)
+                take fi
+                fork test, field-map/has(fi/name)
+                  hold
+                    push(parts, '({expr-to-lean-val(xs, field-map/get(fi/name), param-map, used)})')
+                  miss
+                    refuse('missing field {fi/name} on constructor {ck} in show theorem')
+            miss
+              fork test, xs/data/record-fields/has(c/owner)
+                hold
+                  walk xs/data/record-fields/get(c/owner)
+                    take fname
+                    fork test, field-map/has(fname)
+                      hold
+                        push(parts, '({expr-to-lean-val(xs, field-map/get(fname), param-map, used)})')
+                      miss
+                        refuse('missing field {fname} on record {c/owner} in show theorem')
+                miss
+                  walk fields
+                    take fv
+                    push(parts, '({expr-to-lean-val(xs, fv/value, param-map, used)})')
+      fork test, is-equal(parts/length, 1)
+        hold
+          back get(parts, 0)
+      back '({join(parts, ' ')})'
+    case member
+      link target
+      link name
+      save tt, expr-to-lean-val(xs, target, param-map, used)
+      save proj-key, ''
+      sift target
+        case variable
+          link vname
+          # search projections matching `*__{name}` when target type is named
+          save matches, 0
+          walk xs/projections/keys()
+            take pk
+            fork test, ends-with(pk, '__{name}')
+              hold
+                save proj-key, pk
+                save matches, add(matches, 1)
+          fork test, is-unequal(matches, 1)
+            hold
+              save proj-key, ''
+        miss save proj-key, ''
+      fork test, is-equal(proj-key, '')
+        hold
+          refuse('member projection .{name} in show theorem could not be resolved uniquely')
+      used/set(proj-key, true)
+      back '({const-name(xs/spelling, proj-key)} {tt})'
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link fn-name
+          fork test, and(is-equal(fn-name, 'add'), is-equal(args/length, 2))
+            hold
+              fork test, not(or(xs/proven/has('add'), xs/declared-axioms/has('add')))
+                hold
+                  back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} + {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'subtract'), is-equal(args/length, 2))
+            hold
+              fork test, not(or(xs/proven/has('subtract'), xs/declared-axioms/has('subtract')))
+                hold
+                  back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} - {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'multiply'), is-equal(args/length, 2))
+            hold
+              fork test, not(or(xs/proven/has('multiply'), xs/declared-axioms/has('multiply')))
+                hold
+                  back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} * {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'negate'), is-equal(args/length, 1))
+            hold
+              fork test, not(or(xs/proven/has('negate'), xs/declared-axioms/has('negate')))
+                hold
+                  back '(- {expr-to-lean-val(xs, get(args, 0), param-map, used)})'
+          used/set(fn-name, true)
+          save parts, make list
+          push(parts, const-name(xs/spelling, fn-name))
+          walk args
+            take arg
+            push(parts, '({expr-to-lean-val(xs, arg, param-map, used)})')
+          fork test, is-equal(parts/length, 1)
+            hold
+              back get(parts, 0)
+          back '({join(parts, ' ')})'
+        miss refuse('indirect call in show theorem cannot be exported cleanly')
+    miss refuse('unsupported expression form in show theorem')
+
+task expr-to-lean-prop
+  take xs, like lean-export-state
+  take e, like expression
+  take param-map
+    like hash
+      like text
+      like text
+  take used
+    like hash
+      like text
+      like boolean
+
+  like text
+
+  mark private
+
+  sift e
+    case binary
+      link op
+      link left
+      link right
+      sift op
+        case equal
+          back '({expr-to-lean-val(xs, left, param-map, used)} = {expr-to-lean-val(xs, right, param-map, used)})'
+        case unequal
+          back '({expr-to-lean-val(xs, left, param-map, used)} ≠ {expr-to-lean-val(xs, right, param-map, used)})'
+        case below
+          back '({expr-to-lean-val(xs, left, param-map, used)} < {expr-to-lean-val(xs, right, param-map, used)})'
+        case at-most
+          back '({expr-to-lean-val(xs, left, param-map, used)} ≤ {expr-to-lean-val(xs, right, param-map, used)})'
+        case above
+          back '({expr-to-lean-val(xs, left, param-map, used)} > {expr-to-lean-val(xs, right, param-map, used)})'
+        case at-least
+          back '({expr-to-lean-val(xs, left, param-map, used)} ≥ {expr-to-lean-val(xs, right, param-map, used)})'
+        case both
+          back '({expr-to-lean-prop(xs, left, param-map, used)} ∧ {expr-to-lean-prop(xs, right, param-map, used)})'
+        case either
+          back '({expr-to-lean-prop(xs, left, param-map, used)} ∨ {expr-to-lean-prop(xs, right, param-map, used)})'
+        miss refuse('non-propositional binary operator in show theorem goal')
+    case unary
+      link op
+      link operand
+      sift op
+        case not
+          back '(¬ {expr-to-lean-prop(xs, operand, param-map, used)})'
+        miss refuse('non-propositional unary operator in show theorem goal')
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link fn-name
+          fork test, and(is-equal(fn-name, 'is-equal'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} = {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'is-unequal'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} ≠ {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'is-below'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} < {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'is-maximum'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} ≤ {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'is-above'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} > {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'is-minimum'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-val(xs, get(args, 0), param-map, used)} ≥ {expr-to-lean-val(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'and'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-prop(xs, get(args, 0), param-map, used)} ∧ {expr-to-lean-prop(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'or'), is-equal(args/length, 2))
+            hold
+              back '({expr-to-lean-prop(xs, get(args, 0), param-map, used)} ∨ {expr-to-lean-prop(xs, get(args, 1), param-map, used)})'
+          fork test, and(is-equal(fn-name, 'not'), is-equal(args/length, 1))
+            hold
+              back '(¬ {expr-to-lean-prop(xs, get(args, 0), param-map, used)})'
+          # proposition inductive type applied to arguments (e.g. `is-zero (nat/zero)`)
+          fork test, or(xs/cases/has(fn-name), or(xs/proven/has(fn-name), xs/declared-axioms/has(fn-name)))
+            hold
+              used/set(fn-name, true)
+              save parts, make list
+              push(parts, const-name(xs/spelling, fn-name))
+              walk args
+                take arg
+                push(parts, '({expr-to-lean-val(xs, arg, param-map, used)})')
+              fork test, is-equal(parts/length, 1)
+                hold
+                  back get(parts, 0)
+              back '({join(parts, ' ')})'
+          refuse('show theorem goal references unexportable proposition {fn-name}')
+        miss refuse('unsupported call in show theorem goal')
+    miss refuse('show theorem goal cannot be translated cleanly to a Lean 4 proposition')
+
+task collect-proof-cites
+  take steps, like list, like proof
+  take out, like list, like text
+  take seen
+    like hash
+      like text
+      like boolean
+
+  mark private
+
+  walk steps
+    take st
+    fork test, and(or(is-equal(st/head, 'cite'), is-equal(st/head, 'turn')), is-unequal(st/arg, ''))
+      hold
+        fork test, not(seen/has(st/arg))
+          hold
+            seen/set(st/arg, true)
+            push(out, st/arg)
+    collect-proof-cites(st/children, out, seen)
+
+task find-proof-step
+  take steps, like list, like proof
+  take head-name, like text
+
+  like maybe, like proof
+
+  mark private
+
+  walk steps
+    take st
+    fork test, is-equal(st/head, head-name)
+      hold
+        back make some, st
+  back make none
+
+task kernel-head-const
+  take given, like kernel-term
+
+  like text
+
+  mark private
+
+  sift given
+    case app
+      link fun
+      back kernel-head-const(fun)
+    case const
+      link cname
+      back cname
+    miss back ''
+
+task emit-show-theorem
+  take xs, like lean-export-state
+  take name, like text
+
+  mark private
+
+  save fn, xs/theorems/get(name)
+
+  sift fn
+    case function
+      link generics
+      link params
+      link body
+      link span
+      save extracted, extract-show-hold(body, span)
+      fork test, not(extracted/found)
+        hold
+          refuse('show theorem {name} has no single hold goal to export')
+      fork test, not(xs/discharged/has(span-key(extracted/hold-span)))
+        hold
+          refuse('the kernel did not discharge show theorem {name}')
+      save used, make hash
+      save generic-map, make hash
+      save param-map, make hash
+      save param-form, make hash
+      save binder-parts, make list
+      walk generics
+        take g
+        save gn, fresh(xs/counter, g/name)
+        generic-map/set(g/name, gn)
+        param-map/set(g/name, gn)
+        push(binder-parts, ' ({gn} : Type)')
+      walk params
+        take p
+        save pn, fresh(xs/counter, p/name)
+        param-map/set(p/name, pn)
+        sift p/type
+          case some
+            link pt
+            sift pt
+              case named
+                link tname
+                param-form/set(p/name, tname)
+              miss save p, p
+            save pt-text, surface-type-to-lean(xs, pt, generic-map, used)
+            push(binder-parts, ' ({pn} : {pt-text})')
+          case none
+            refuse('show theorem {name} parameter {p/name} has no explicit type')
+      save guard-names, make list
+      walk extracted/guards
+        take g
+        save gn, fresh(xs/counter, g/name)
+        push(guard-names, gn)
+        save gprop, expr-to-lean-prop(xs, g/cond, param-map, used)
+        push(binder-parts, ' ({gn} : {gprop})')
+      save goal-prop, expr-to-lean-prop(xs, extracted/goal, param-map, used)
+      # collect cited theorems and direct back proof expressions
+      save cited-names, make list
+      collect-proof-cites(extracted/proof-steps, cited-names, make hash)
+      save cited-lean, make list
+      walk cited-names
+        take cname
+        fork test, and(is-unequal(cname, 'ih'), not(param-map/has(cname)))
+          hold
+            # if it is a guard name, keep its lean name; otherwise require it as an exported claim/theorem
+            save matched-guard, false
+            walk extracted/guards
+              take g
+              take gi
+              fork test, is-equal(g/name, cname)
+                hold
+                  save matched-guard, true
+            fork test, not(matched-guard)
+              hold
+                used/set(cname, true)
+                push(cited-lean, const-name(xs/spelling, cname))
+      save proof-body, ''
+      # 1. Direct kernel proof term (`back <expr>`)
+      sift find-proof-step(extracted/proof-steps, 'back')
+        case some
+          link back-step
+          sift back-step/expr
+            case some
+              link be
+              save proof-body, expr-to-lean-val(xs, be, param-map, used)
+            case none
+              save proof-body, ''
+        case none
+          save proof-body, ''
+      # emit all referenced definitions/forms/cited theorems FIRST (zero silent axiom fallback!)
+      used/delete(name)
+      need-all(xs, name, used)
+      # build zero-axiom tactic proof when no direct `back` term was written
+      fork test, is-equal(proof-body, '')
+        hold
+          save unfold-defs, make list
+          walk used/keys()
+            take u
+            fork test
+              and xs/proven/has(u)
+                and(not(xs/cases/has(u)), and(not(xs/theorem-names/has(u)), not(xs/axioms/has(u))))
+              hold
+                push(unfold-defs, const-name(xs/spelling, u))
+          save dsimp-cmd, ''
+          fork test, is-above(unfold-defs/length, 0)
+            hold
+              save dsimp-cmd, 'try dsimp only [{join(unfold-defs, ', ')}] at *; '
+          save rw-items, make list
+          walk cited-lean
+            take cl
+            push(rw-items, cl)
+          walk guard-names
+            take gn
+            push(rw-items, gn)
+          save rev-items, make list
+          walk rw-items
+            take ri
+            push(rev-items, '← {ri}')
+          # check for `fold <var>` (structural induction)
+          sift find-proof-step(extracted/proof-steps, 'fold')
+            case some
+              link fold-step
+              save iv, fold-step/arg
+              fork test, and(is-unequal(iv, ''), param-map/has(iv))
+                hold
+                  save iv-lean, param-map/get(iv)
+                  save owner, ''
+                  fork test, param-form/has(iv)
+                    hold
+                      save owner, param-form/get(iv)
+                  fork test, and(is-unequal(owner, ''), xs/cases/has(owner))
+                    hold
+                      save arms, make list
+                      walk xs/cases/get(owner)
+                        take cinfo
+                        save ck, cinfo/key
+                        save fcount, 0
+                        save rec-count, 0
+                        fork test, xs/data/variant-field-info/has(ck)
+                          hold
+                            save flist, xs/data/variant-field-info/get(ck)
+                            save fcount, flist/length
+                            walk flist
+                              take fi
+                              sift fi/type
+                                case some
+                                  link ft
+                                  fork test, is-equal(kernel-head-const(ft), owner)
+                                    hold
+                                      save rec-count, add(rec-count, 1)
+                                case none
+                                  save fi, fi
+                        save arg-binders, make list
+                        save ai, 0
+                        walk test
+                          hook test, is-below(ai, fcount)
+                          hook hold
+                            push(arg-binders, '_')
+                            save ai, add(ai, 1)
+                        save ih-names, make list
+                        save ri, 0
+                        walk test
+                          hook test, is-below(ri, rec-count)
+                          hook hold
+                            save ihn, 'ih_{ri}'
+                            push(arg-binders, ihn)
+                            push(ih-names, ihn)
+                            save ri, add(ri, 1)
+                        save binder-str, ''
+                        fork test, is-above(arg-binders/length, 0)
+                          hold
+                            save binder-str, ' {join(arg-binders, ' ')}'
+                        save tac, ''
+                        fork test, is-equal(ih-names/length, 0)
+                          hold
+                            fork test, is-above(rw-items/length, 0)
+                              hold
+                                save tac, '{dsimp-cmd}first | rfl | (rw [{join(rw-items, ', ')}]; rfl) | (rw [{join(rev-items, ', ')}]; rfl)'
+                              miss
+                                save tac, '{dsimp-cmd}rfl'
+                          miss
+                            save ih-str, join(ih-names, ', ')
+                            fork test, is-above(rw-items/length, 0)
+                              hold
+                                save tac, '{dsimp-cmd}first | rfl | rw [{ih-str}] | (rw [{ih-str}]; rfl) | (rw [{join(rw-items, ', ')}, {ih-str}]; rfl)'
+                              miss
+                                save tac, '{dsimp-cmd}first | rfl | rw [{ih-str}] | (rw [{ih-str}]; rfl)'
+                        push(arms, '    | {quote-name(cinfo/variant)}{binder-str} => {tac}')
+                      save proof-body, 'by\n    induction {iv-lean} with\n{join(arms, '\n')}'
+            case none
+              save proof-body, ''
+          # check for `sift <var>` (case split)
+          fork test, is-equal(proof-body, '')
+            hold
+              sift find-proof-step(extracted/proof-steps, 'sift')
+                case some
+                  link sift-step
+                  save sv, sift-step/arg
+                  fork test, and(is-unequal(sv, ''), param-map/has(sv))
+                    hold
+                      save sv-lean, param-map/get(sv)
+                      fork test, is-above(rw-items/length, 0)
+                        hold
+                          save proof-body, 'by cases {sv-lean} <;> ({dsimp-cmd}first | rfl | (rw [{join(rw-items, ', ')}]; rfl) | (rw [{join(rev-items, ', ')}]; rfl))'
+                        miss
+                          save proof-body, 'by cases {sv-lean} <;> ({dsimp-cmd}rfl)'
+                case none
+                  save proof-body, ''
+          # general calm / cite / rewrite / arithmetic proof
+          fork test, is-equal(proof-body, '')
+            hold
+              fork test, is-above(rw-items/length, 0)
+                hold
+                  save rw-str, join(rw-items, ', ')
+                  save rev-str, join(rev-items, ', ')
+                  save proof-body, 'by {dsimp-cmd}first | rfl | (repeat (first | rw [{rw-str}] | rw [{rev-str}])); rfl | exact ‹_› | omega'
+                miss
+                  save proof-body, 'by {dsimp-cmd}first | rfl | omega'
+      save head-name, const-name(xs/spelling, name)
+      save head-binders, join(binder-parts, '')
+      xs/blocks/set name
+        'theorem {head-name}{head-binders} : {goal-prop} :=\n  {proof-body}'
+    miss refuse('show theorem {name} is not a function statement')
+
+# a constant explicitly declared as a `base true` axiom (audited by `axiom-ledger.term`):
+# never called as a silent fallback for unknown or unexportable definitions
 task emit-axiom
   take xs, like lean-export-state
   take name, like text
 
   mark private
 
+  fork test, not(xs/declared-axioms/has(name))
+    hold
+      refuse('{name} is not a declared base axiom; silent axiom fallback is forbidden')
   fork test, not(xs/signature/has(name))
     hold
       refuse('{name} is in no signature')
@@ -2783,6 +3742,7 @@ form lean-front
   link proven, like list, like text
   link declined, like list, like lean-refusal
   link diagnostics, like list, like text
+  link discharged, like list, like span
 
 # ---- THE FRONT END: the build's own steps up to the kernel, as the original's
 # `frontEnd` and the head of its
@@ -2919,7 +3879,7 @@ task lean-front-declared
     push(out, one)
   back out
 
-# every claim of the program in order, once each: a `rule` with no `show`
+# every claim and `show` theorem of the program in order, once each (excluding `base true` axioms)
 task lean-front-claims
   take program, like list, like statement
 
@@ -2934,7 +3894,9 @@ task lean-front-claims
     take one
     sift one
       case function
-        fork test, and(is-equal(claim, true), not(theorem))
+        fork test
+          and not(is-equal(axiom, true))
+            or(is-equal(claim, true), is-equal(theorem, true))
           hold
             fork test, not(seen/has(name))
               hold
@@ -3070,6 +4032,7 @@ task lean-front-with
       bind declined, declined
       bind diagnostics
         lean-front-messages(lean-front-as-diagnostics(report/diagnostics))
+      bind discharged, report/discharged
 
 # THE FRONT END for callers outside the compile driver (`check/lean-export.ts`),
 # with fresh prover, hold, switch and
@@ -3209,8 +4172,103 @@ task sorted-keys
     save out, placed
   back out
 
-# THE EXPORT: every claim the kernel proved, and everything it reaches, as Lean 4
-# source
+# detect mutual recursion cycles (size >= 2) among proven tasks with kernel definitions
+task detect-mutual-groups
+  take st, like judge-state
+  take data, like elaboration-data
+  take proven
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like list, like text
+
+  mark private
+
+  save adj, make hash
+  save names, make list
+
+  walk proven/keys()
+    take name
+    fork test, and(st/definition/has(name), data/function-type/has(name))
+      hold
+        push(names, name)
+        save quoted, quote(st, 0, st/definition/get(name))
+        save refs, make hash
+        save empty-env, make list
+        save cnt, new-names()
+        save named-val, named(quoted, empty-env, cnt)
+        save used, constants(named-val, make hash)
+        walk used/keys()
+          take u
+          fork test, and(is-unequal(u, name), proven/has(u))
+            hold
+              refs/set(u, true)
+        adj/set(name, refs)
+  save groups, make hash
+  save assigned, make hash
+
+  walk names
+    take start
+    fork test, assigned/has(start)
+      hold
+        turn next
+    # find all nodes reachable from `start`
+    save reach, make hash
+    save queue, make list
+    push(queue, start)
+    reach/set(start, true)
+    save head, 0
+    walk test
+      hook test, is-below(head, queue/length)
+      hook hold
+        save cur, get(queue, head)
+        save head, add(head, 1)
+        fork test, adj/has(cur)
+          hold
+            walk adj/get(cur)/keys()
+              take nxt
+              fork test, not(reach/has(nxt))
+                hold
+                  reach/set(nxt, true)
+                  push(queue, nxt)
+    # members of `start`'s SCC are nodes in `reach` that can also reach `start`
+    save scc, make list
+    walk reach/keys()
+      take cand
+      save back-reach, make hash
+      save bq, make list
+      push(bq, cand)
+      back-reach/set(cand, true)
+      save bh, 0
+      walk test
+        hook test, is-below(bh, bq/length)
+        hook hold
+          save cur, get(bq, bh)
+          save bh, add(bh, 1)
+          fork test, adj/has(cur)
+            hold
+              walk adj/get(cur)/keys()
+                take nxt
+                fork test, not(back-reach/has(nxt))
+                  hold
+                    back-reach/set(nxt, true)
+                    push(bq, nxt)
+      fork test, back-reach/has(start)
+        hold
+          push(scc, cand)
+    fork test, is-above(scc/length, 1)
+      hold
+        walk scc
+          take m
+          assigned/set(m, true)
+          groups/set(m, scc)
+  back groups
+
+# THE EXPORT: every claim and `show` theorem the kernel proved, and everything it reaches, as Lean 4
+# source (with zero silent axiom fallback)
 task export-lean
   take front, like lean-front
 
@@ -3305,27 +4363,49 @@ task export-lean
   walk front/proven
     take one
     proven/set(one, true)
+  # explicitly declared `base true` axioms audited by `axiom-ledger.term`
+  save declared-axioms, make hash
+  save ledger, axiom-ledger-of(front/program)
+
+  walk ledger/axioms
+    take ax
+    declared-axioms/set(ax/name, true)
+    declared-axioms/set(ax/written, true)
+  save theorems, make hash
+  save theorem-names, make hash
   save param-hints, make hash
 
   walk front/program
     take statement
     sift statement
       case function
-        link function-name
-        link function-params
-        link function-body
-        link function-result
-        link function-result-width
-        link function-generics
+        link name
+        link params
+        link generics
+        link axiom
+        link theorem
+        fork test, is-equal(axiom, true)
+          hold
+            declared-axioms/set(name, true)
+        fork test, and(is-equal(theorem, true), not(is-equal(axiom, true)))
+          hold
+            theorems/set(name, statement)
+            theorem-names/set(name, true)
         save hints, make list
-        walk function-generics
+        walk generics
           take generic
           push(hints, generic/name)
-        walk function-params
+        walk params
           take param
           push(hints, param/name)
-        param-hints/set(function-name, hints)
+        param-hints/set(name, hints)
       miss save nothing, 0
+  save discharged-map, make hash
+
+  walk front/discharged
+    take sp
+    discharged-map/set(span-key(sp), true)
+  save mutual-groups, detect-mutual-groups(front/st, data, proven)
   save spelling
     make lean-spelling
       bind cases, spelled
@@ -3349,12 +4429,21 @@ task export-lean
       bind order, make list
       bind refused, make hash
       bind axioms, make hash
+      bind declared-axioms, declared-axioms
+      bind theorems, theorems
+      bind discharged, discharged-map
+      bind theorem-names, theorem-names
+      bind mutual-groups, mutual-groups
       bind reaches, make hash
       bind visiting, make hash
       bind universes, make hash
       bind eliminator-cache, make hash
   walk front/claims
     take claim
+    fork test, theorems/has(claim)
+      hold
+        save wrote, emit(xs, claim)
+        turn next
     fork test, not(proven/has(claim))
       hold
         save why, ''
@@ -3384,7 +4473,7 @@ task export-lean
     take name
     fork test
       and xs/blocks/has(name)
-        and(not(xs/axioms/has(name)), or(claim-set/has(name), proven/has(name)))
+        and(not(xs/axioms/has(name)), or(claim-set/has(name), or(proven/has(name), theorem-names/has(name))))
       hold
         save entry
           make lean-entry
@@ -3421,8 +4510,11 @@ task export-lean
 
   walk xs/order
     take name
-    push(lines, xs/blocks/get(name))
-    push(lines, '')
+    save blk, xs/blocks/get(name)
+    fork test, is-unequal(blk, '')
+      hold
+        push(lines, blk)
+        push(lines, '')
   push(lines, 'end')
   push(lines, '')
 
@@ -3455,8 +4547,8 @@ task export-lean
       bind axioms, axioms
       bind terms, xs/terms
 
-# a planted twin: the same export with one definition's body replaced by another
-# term, written in the same names.
+# a planted twin: the same export with one definition's or theorem's body replaced by
+# another term, written in the same names.
 # Lean must refuse the file. The test plants a wrong proof this way
 task plant-lean
   take lean, like text
@@ -3468,6 +4560,10 @@ task plant-lean
   save head, 'def {lean-space()}.{quote-name(name)}'
   save start, index-of(lean, head)
 
+  fork test, is-below(start, 0)
+    hold
+      save thm-head, 'theorem {lean-space()}.{quote-name(name)}'
+      save start, index-of(lean, thm-head)
   fork test, is-below(start, 0)
     hold
       halt 'no definition of {name} to plant into'

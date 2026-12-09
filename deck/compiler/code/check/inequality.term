@@ -65,7 +65,19 @@ load @term/base/integer/big
   find big-integer
   find big-handle
   find big-from-number
+  find big-add
   find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load @term/base/float
+  find to-number
+  find truncate
+  find is-finite
+  find absolute, name float-absolute
 
 load ../compile/node
   find expression
@@ -78,6 +90,13 @@ load ../compile/node-json
 load ./certificate
   find linear
   find inequality
+  find refutation
+  find check-refutation
+  find gcd-certificate
+  find verify-gcd-certificate
+  find disequality-witness
+  find disequality-certificate
+  find verify-disequality-certificate
 
 load ./eliminate
   find at-least
@@ -2200,13 +2219,112 @@ task refuted-by-products
   save no-multipliers, texts()
   back products-prove(calls, given, minus-one, false, make(some, no-multipliers))
 
+# ---- exact BigInt GCD certificate builder (replayed by `certificate.term`) ----
+task is-safe-exact-float
+  take value, like float
+
+  like boolean
+
+  mark private
+
+  back
+    and is-finite(value)
+      and(is-equal(truncate(value), value), is-maximum(float-absolute(value), 9007199254740991.0))
+
+task big-abs-ineq
+  take v, like big-integer
+
+  like big-integer
+
+  mark private
+
+  fork test, is-below(big-compare(v, big-from-number(0)), 0)
+    hold
+      back big-negate(v)
+  back v
+
+task big-gcd-ineq
+  take a, like big-integer
+  take b, like big-integer
+
+  like big-integer
+
+  mark private
+
+  save x, big-abs-ineq(a)
+  save y, big-abs-ineq(b)
+  save zero, big-from-number(0)
+
+  walk test
+    hook test, is-unequal(big-compare(y, zero), 0)
+    hook hold
+      save r, big-remainder(x, y)
+      save x, y
+      save y, r
+  back x
+
+# Build a zero-trust GCD divisibility certificate proving `expr == 0` has no integer
+# solution (refuses any non-safe float without rounding).
+task gcd-certificate-of
+  take expr, like linear
+
+  like maybe, like gcd-certificate
+
+  fork test, not(is-safe-exact-float(expr/constant))
+    hold
+      back make none
+  save zero, big-from-number(0)
+  save one, big-from-number(1)
+  save terms, make hash
+  save g, zero
+
+  walk expr/terms/keys()
+    take v
+    save c, expr/terms/get(v)
+    fork test, not(is-safe-exact-float(c))
+      hold
+        back make none
+    fork test, is-unequal(c, 0.0)
+      hold
+        save bc, big-from-number(to-number(c))
+        save terms/{v}, bc
+        save g, big-gcd-ineq(g, bc)
+  # must have at least one variable and gcd > 1
+  fork test, or(is-equal(terms/keys()/length, 0), is-maximum(big-compare(g, one), 0))
+    hold
+      back make none
+  save k, big-from-number(to-number(expr/constant))
+  # Euclidean quotient and strictly positive remainder: k == g * q + r with 0 <= r < g
+  save q, big-divide(k, g)
+  save r, big-remainder(k, g)
+
+  fork test, is-below(big-compare(r, zero), 0)
+    hold
+      save q, big-subtract(q, one)
+      save r, big-add(r, g)
+  fork test, is-equal(big-compare(r, zero), 0)
+    hold
+      back make none
+  save quotients, make hash
+
+  walk terms/keys()
+    take v
+    save quotients/{v}, big-divide(terms/get(v), g)
+  save cert
+    make gcd-certificate
+      bind terms, terms
+      bind constant, k
+      bind divisor, g
+      bind quotients, quotients
+      bind const-quotient, q
+      bind const-remainder, r
+  back make some, cert
+
 # ---- integer contradiction ----
 # are the assumptions INTEGER-INCONSISTENT? A pair `a <= 0`, `-a <= 0` encodes `a ==
-# 0`, which by Bezout has no integer
-# solution when the gcd of its coefficients does not divide its constant: the branch
-# is unreachable and every goal in it
-# holds vacuously. A pure constant equation is contradictory exactly when the
-# constant is not zero
+# 0`, certified either by a replayable `gcd-certificate` (when gcd of coefficients
+# exceeds 1 and does not divide the constant) or by a replayable refutation of `[a, b]`
+# (for a nonzero constant equation). Never silently rounds non-safe floats.
 task integer-inconsistent
   take assumptions, like list, like inequality
 
@@ -2221,7 +2339,7 @@ task integer-inconsistent
     fork test, a/strict
       hold
         turn next
-    save equality, false
+    save paired, make none
     save j, 0
     walk assumptions
       take b
@@ -2229,34 +2347,37 @@ task integer-inconsistent
         and is-unequal(j, at)
           and(not(b/strict), negates-linear(a/linear, b/linear))
         hold
-          save equality, true
+          save paired, make some, b
           halt
       save j, add(j, 1)
-    fork test, not(equality)
-      hold
+    sift paired
+      case none
         turn next
-    save coefficients, floats()
-    walk a/linear/terms/values()
-      take c
-      save size, js-abs(c)
-      fork test, is-above(size, 0.000000000001)
-        hold
-          push(coefficients, js-round(size))
-    fork test, is-equal(coefficients/length, 0)
-      hold
-        fork test, is-above(js-abs(a/linear/constant), 0.000000001)
+      case some
+        link b
+        # pure constant equation: certify contradiction directly via `certificate.term`
+        save has-var, false
+        walk a/linear/terms/values()
+          take c
+          fork test, is-unequal(c, 0.0)
+            hold
+              save has-var, true
+        fork test, not(has-var)
           hold
-            back true
-        turn next
-    save divisor, 0.0
-    walk coefficients
-      take c
-      save divisor, greatest-common-divisor(divisor, c)
-    fork test
-      and is-above(divisor, 1.0)
-        is-unequal(js-remainder(js-round(a/linear/constant), divisor), 0.0)
-      hold
-        back true
+            save pair-sys, two-facts(a, b)
+            save der, refutation(pair-sys)
+            fork test, and(der/found, check-refutation(pair-sys, der/step))
+              hold
+                back true
+            turn next
+        sift gcd-certificate-of(a/linear)
+          case some
+            link cert
+            fork test, verify-gcd-certificate(cert)
+              hold
+                back true
+          case none
+            save nothing, 0
   back false
 
 # ---- goals ----
@@ -2713,10 +2834,9 @@ task goal-provable
           back make proven
       back make outside
 
-# a DISEQUALITY `L != R`: by STRICT SEPARATION (`L < R` everywhere, or `L > R`), or
-# by the integer gcd test, which finds
-# `L == R` has no integer solution when the shared factor of its coefficients does
-# not divide its constant
+# a DISEQUALITY `L != R`: certified through `certificate.term`'s independent
+# `verify-disequality-certificate` checker (strict separation `<` or `>`, equality
+# contradiction including bounded Omega splits, or exact BigInt GCD divisibility).
 task disequality-provable
   take state, like hold-state
   take calls, like hold-calls
@@ -2742,34 +2862,72 @@ task disequality-provable
           save all
             both-facts known
               signed-remainders(state, calls, known, one-fact(below(left, right)))
-          fork test
-            or proves-in(calls/provers/refine, all, below(left, right))
-              proves-in(calls/provers/refine, all, above(left, right))
-            hold
-              back make proven
           save diff, add-linear(left, scale-linear(right, -1.0))
-          save coefficients, floats()
-          walk diff/terms/values()
-            take c
-            save size, js-abs(c)
-            fork test, is-unequal(size, 0.0)
-              hold
-                push(coefficients, size)
-          fork test, is-equal(coefficients/length, 0)
+          save no-diseq, make list
+          # 1. strict separation `left < right` (facts ∧ (diff >= 0) UNSAT)
+          fork test, proves-in(calls/provers/refine, all, below(left, right))
             hold
-              fork test, is-unequal(diff/constant, 0.0)
+              save neg-diff, scale-linear(diff, -1.0)
+              save sys-below, both-facts(all, one-fact(make(inequality, bind(linear, neg-diff), bind(strict, false))))
+              save der-below, refutation(sys-below)
+              fork test, der-below/found
+                hold
+                  save cert
+                    make disequality-certificate
+                      bind facts, all
+                      bind diseq-facts, no-diseq
+                      bind target, diff
+                      bind witness, make(disequality-witness/diseq-below, bind(proof, der-below/step))
+                  fork test, verify-disequality-certificate(cert)
+                    hold
+                      back make proven
+          # 2. strict separation `left > right` (facts ∧ (diff <= 0) UNSAT)
+          fork test, proves-in(calls/provers/refine, all, above(left, right))
+            hold
+              save sys-above, both-facts(all, one-fact(make(inequality, bind(linear, diff), bind(strict, false))))
+              save der-above, refutation(sys-above)
+              fork test, der-above/found
+                hold
+                  save cert
+                    make disequality-certificate
+                      bind facts, all
+                      bind diseq-facts, no-diseq
+                      bind target, diff
+                      bind witness, make(disequality-witness/diseq-above, bind(proof, der-above/step))
+                  fork test, verify-disequality-certificate(cert)
+                    hold
+                      back make proven
+          # 3. equality contradiction (facts ∧ (diff <= 0) ∧ (-diff <= 0) UNSAT, covers constants & Omega splits)
+          save eq-sys
+            both-facts all
+              two-facts(at-most(left, right), at-least(left, right))
+          save der-eq, refutation(eq-sys)
+          fork test, der-eq/found
+            hold
+              save cert
+                make disequality-certificate
+                  bind facts, all
+                  bind diseq-facts, no-diseq
+                  bind target, diff
+                  bind witness, make(disequality-witness/diseq-eq-unsat, bind(proof, der-eq/step))
+              fork test, verify-disequality-certificate(cert)
                 hold
                   back make proven
-              back make unproven
-          save divisor, 0.0
-          walk coefficients
-            take c
-            save divisor, greatest-common-divisor(divisor, c)
-          fork test
-            and is-above(divisor, 1.0)
-              is-unequal(js-remainder(diff/constant, divisor), 0.0)
-            hold
-              back make proven
+          # 4. exact BigInt GCD divisibility witness (`diff == 0` has no integer solution)
+          sift gcd-certificate-of(diff)
+            case some
+              link gcert
+              save cert
+                make disequality-certificate
+                  bind facts, all
+                  bind diseq-facts, no-diseq
+                  bind target, diff
+                  bind witness, make(disequality-witness/diseq-gcd, bind(proof, gcert))
+              fork test, verify-disequality-certificate(cert)
+                hold
+                  back make proven
+            case none
+              save nothing, 0
           back make unproven
         case none
           back make outside

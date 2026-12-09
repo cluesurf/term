@@ -44,11 +44,17 @@ load ./judging
   find evaluate
   find quote
   find infer
+  find check
   find bind-context
   find neutral-var
   find normal-term
   find convertible-modulo
   find show-term
+
+load ./certificate
+  find induction-branch-witness
+  find induction-certificate
+  find verify-induction-certificate
 
 load ./elaborating-data
   find field-info
@@ -112,6 +118,7 @@ form induction-state
       take goal, like expression
       take facts, like list, like expression
       like boolean
+  link last-certificate, like maybe, like induction-certificate
 
 task new-induction-state
   take ts, like term-state
@@ -136,6 +143,7 @@ task new-induction-state
       bind no-span, no-span
       bind finite-types, make hash
       bind order-follows, order-follows
+      bind last-certificate, make none
 
 # ---- small readings ----
 task no-value
@@ -389,13 +397,139 @@ task try-infer
     save st/unfold-fuel, fuel
     meta-undo(st, metas)
 
-# ---- closing a case ----
-# close one induction case: the hypotheses and cited lemmas as directed rewrites, AC
-# normalization for an operator
-# proven both commutative and associative, convertibility modulo the hypotheses, the
-# truth table, the normal forms
-# when a generalized hypothesis needs a call computed first, and the ring
-task close-case
+# ---- kernel recursor signature inspection & constructor typechecking ----
+form recursor-signature
+  link type-name, like text
+  link eliminator-name, like text
+  link variants, like list, like text
+  link arities, like list, like number
+  link recursive-fields, like list, like list, like number
+
+task signature-has-name
+  take is, like induction-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  walk is/ts/data/signature
+    take entry
+    fork test, is-equal(entry/name, name)
+      hold
+        back true
+  back false
+
+task recursor-for
+  take is, like induction-state
+  take type-name, like text
+
+  like maybe, like recursor-signature
+
+  mark private
+
+  save data, is/ts/data
+
+  fork test, is-equal(data/variant-names/has(type-name), false)
+    hold
+      back make none
+  save variants, data/variant-names/get(type-name)
+  save elim-name, ''
+  save dep-name, 'matchDepProp__{type-name}'
+  save prop-name, 'matchProp__{type-name}'
+  save plain-name, 'match__{type-name}'
+
+  fork test, signature-has-name(is, dep-name)
+    hold
+      save elim-name, dep-name
+    miss
+      fork test, signature-has-name(is, prop-name)
+        hold
+          save elim-name, prop-name
+        miss
+          fork test, signature-has-name(is, plain-name)
+            hold
+              save elim-name, plain-name
+  fork test, is-equal(elim-name, '')
+    hold
+      back make none
+  save arities, make list
+  save rec-fields, make list
+
+  walk variants
+    take v
+    save ck, ctor-key(type-name, v)
+    fork test, not(signature-has-name(is, ck))
+      hold
+        back make none
+    save fields, variant-fields(is, ck)
+    push(arities, fields/length)
+    save recs, make list
+    walk fields
+      take f
+      take fi
+      sift f/type
+        case some
+          link ft
+          sift head-name(ft)
+            case some
+              link former
+              fork test, is-equal(former, type-name)
+                hold
+                  push(recs, fi)
+            case none
+              save f, f
+        case none
+          save f, f
+    push(rec-fields, recs)
+  save out
+    make recursor-signature
+      bind type-name, type-name
+      bind eliminator-name, elim-name
+      bind variants, variants
+      bind arities, arities
+      bind recursive-fields, rec-fields
+  back make some, out
+
+# verify a constructor application term checks cleanly in the kernel (fuel/meta safe)
+task kernel-check-ctor
+  take st, like judge-state
+  take ctx, like context
+  take term, like kernel-term
+  take expected, like kernel-value
+  take type-head, like text
+  take indexed, like boolean
+
+  like boolean
+
+  mark private
+
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    fork test, indexed
+      hold
+        save inferred, infer(st, ctx, term)
+        sift head-name(quote(st, ctx/level, inferred/type))
+          case some
+            link found
+            back is-equal(found, type-head)
+          case none
+            back false
+      miss
+        check(st, ctx, term, expected)
+        back true
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+# ---- closing a case (returning the exact closing rule name, or '' when unclosed) ----
+task close-case-rule
   take is, like induction-state
   take level, like number
   take env, like list, like kernel-value
@@ -406,7 +540,9 @@ task close-case
   take general, like list, like rewrite-rule
   take ctx, like maybe, like context
 
-  like boolean
+  like text
+
+  mark private
 
   save st, is/ts/st
   save commutative, make hash
@@ -497,7 +633,7 @@ task close-case
       save racf, ac-rewrite-fix(right-rewritten, ac, ac-rules, rules, 64)
       fork test, is-equal(show-term(lacf), show-term(racf))
         hold
-          back true
+          back 'ac'
   fork test
     convertible-modulo st
       level
@@ -505,7 +641,10 @@ task close-case
       evaluate(st, env, right-rewritten)
       hypotheses
     hold
-      back true
+      fork test, is-above(rules/length, 0)
+        hold
+          back 'rewrite'
+      back 'convertible'
   save flat, flat-pairs(hypotheses)
 
   sift ctx
@@ -521,7 +660,7 @@ task close-case
           flat
           hypotheses/length
         hold
-          back true
+          back 'truth-table'
     case none
       save flat, flat
   fork test, is-above(general/length, 0)
@@ -537,8 +676,8 @@ task close-case
           general
           ctx
         hold
-          back true
-  back
+          back 'rewrite'
+  fork test
     ring-case st
       is/truncating
       is/no-span
@@ -547,6 +686,27 @@ task close-case
       case-right
       flat
       cited-rules(is, cited)
+    hold
+      back 'ring'
+  back ''
+
+task close-case
+  take is, like induction-state
+  take level, like number
+  take env, like list, like kernel-value
+  take case-left, like kernel-value
+  take case-right, like kernel-value
+  take hypotheses, like list, like list, like kernel-value
+  take cited, like list, like text
+  take general, like list, like rewrite-rule
+  take ctx, like maybe, like context
+
+  like boolean
+
+  back
+    is-unequal
+      close-case-rule(is, level, env, case-left, case-right, hypotheses, cited, general, ctx)
+      ''
 
 # AND ON THE NORMAL FORMS: every call that can run is run, the case and the
 # hypotheses alike, so a generalized
@@ -775,8 +935,24 @@ task without-at
         push(out, one)
   back out
 
+form split-close-result
+  link closed, like boolean
+  link rule, like text
+  link sub-certificate, like maybe, like induction-certificate
+
+task unclosed-split
+  like split-close-result
+
+  mark private
+
+  back
+    make split-close-result
+      bind closed, false
+      bind rule, ''
+      bind sub-certificate, make none
+
 # close a case, splitting on a constructor's FIELDS when it does not reduce, bounded
-# by `depth`
+# by `depth`, returning the exact closing rule and nested induction certificate when split
 task close-with-splits
   take is, like induction-state
   take ig, like induction-goal
@@ -793,7 +969,7 @@ task close-with-splits
   take refine, like maybe, like index-refine
   take ordered, like number
 
-  like boolean
+  like split-close-result
 
   mark private
 
@@ -810,25 +986,25 @@ task close-with-splits
       link found
       save lt, found
     case none
-      back false
+      back unclosed-split()
   sift sides/right
     case some
       link found
       save rt, found
     case none
-      back false
+      back unclosed-split()
   save env, split-env(is, ig, ctx, subst, refine)
   save gih, general
 
   fork test, is-unequal(ctx/level, ih-level)
     hold
       save gih, make list
-  save closed, false
+  save rule, ''
 
   sift ig/op
     case equal
-      save closed
-        close-case is
+      save rule
+        close-case-rule is
           ctx/level
           ctx/env
           evaluate(st, env, lt)
@@ -850,7 +1026,7 @@ task close-with-splits
           miss
             push(equal-hyps, get(pair, 0))
             push(equal-hyps, get(pair, 1))
-      save closed
+      fork test
         order-case st
           is/truncating
           is/no-span
@@ -862,79 +1038,122 @@ task close-with-splits
           equal-hyps
           cited-rules(is, ig/cited)
           is/order-follows
-  fork test, closed
+        hold
+          save rule, 'order'
+  fork test, is-unequal(rule, '')
     hold
-      back true
+      back
+        make split-close-result
+          bind closed, true
+          bind rule, rule
+          bind sub-certificate, make none
   fork test, is-maximum(depth, 0)
     hold
-      back false
+      back unclosed-split()
   walk splittable
     take target
     take si
     save rest, without-at(splittable, si)
-    fork test, is-equal(data/variant-names/has(target/enum-name), false)
-      hold
+    sift recursor-for(is, target/enum-name)
+      case none
         turn next
-    save all-closed, true
-    walk data/variant-names/get(target/enum-name)
-      take target-variant
-      save sub-fields
-        variant-fields(is, ctor-key(target/enum-name, target-variant))
-      save inner, ctx
-      save sub-levels, make list
-      walk sub-fields
-        take f
-        push(sub-levels, inner/level)
-        save inner
-          bind-context inner
-            'many'
-            evaluate(st, inner/env, field-type(f/type))
-            f/name
-      save subst2, make hash
-      walk subst/keys()
-        take key
-        subst2/set(key, subst/get(key))
-      save made
-        make recipe
-          bind variant, target-variant
-          bind enum-name, target/enum-name
-          bind field-levels, sub-levels
-      subst2/set(target/level, made)
-      save new-split, make list
-      walk rest
-        take one
-        push(new-split, one)
-      walk sub-fields
-        take f
-        take j
-        sift head-name(field-type(f/type))
-          case some
-            link former
-            fork test, data/variant-names/has(former)
+      case some
+        link sub-rec
+        save all-closed, true
+        save sub-branches, make list
+        save sub-has-base, false
+        save sub-vi, 0
+        walk sub-rec/variants
+          take target-variant
+          save sub-ck, ctor-key(target/enum-name, target-variant)
+          save sub-fields, variant-fields(is, sub-ck)
+          save sub-recs, get(sub-rec/recursive-fields, sub-vi)
+          fork test, is-equal(sub-recs/length, 0)
+            hold
+              save sub-has-base, true
+          save inner, ctx
+          save sub-levels, make list
+          walk sub-fields
+            take f
+            push(sub-levels, inner/level)
+            save inner
+              bind-context inner
+                'many'
+                evaluate(st, inner/env, field-type(f/type))
+                f/name
+          save subst2, make hash
+          walk subst/keys()
+            take key
+            subst2/set(key, subst/get(key))
+          save made
+            make recipe
+              bind variant, target-variant
+              bind enum-name, target/enum-name
+              bind field-levels, sub-levels
+          subst2/set(target/level, made)
+          save new-split, make list
+          walk rest
+            take one
+            push(new-split, one)
+          walk sub-fields
+            take f
+            take j
+            sift head-name(field-type(f/type))
+              case some
+                link former
+                fork test, data/variant-names/has(former)
+                  hold
+                    save split
+                      make split-target
+                        bind level, get(sub-levels, j)
+                        bind enum-name, former
+                    push(new-split, split)
+              case none
+                save f, f
+          save no-general, make list
+          save res
+            close-with-splits(is, ig, inner, subst2, new-split, hyps, subtract(depth, 1), no-general, -1, refine, ordered)
+          fork test, not(res/closed)
+            hold
+              save all-closed, false
+              halt
+          save br-wit
+            make induction-branch-witness
+              bind variant, target-variant
+              bind ctor-key, sub-ck
+              bind field-count, sub-fields/length
+              bind recursive-fields, sub-recs
+              bind ih-count, 0
+              bind closed-by, res/rule
+              bind kernel-checked, true
+              bind sub-certificate, res/sub-certificate
+          push(sub-branches, br-wit)
+          save sub-vi, add(sub-vi, 1)
+        fork test, all-closed
+          hold
+            save sub-cert
+              make induction-certificate
+                bind type-name, target/enum-name
+                bind eliminator-name, sub-rec/eliminator-name
+                bind expected-variants, sub-rec/variants
+                bind expected-arities, sub-rec/arities
+                bind expected-recursive, sub-rec/recursive-fields
+                bind induct-var, 'field_{target/level}'
+                bind has-base-case, sub-has-base
+                bind branches, sub-branches
+            fork test, verify-induction-certificate(sub-cert)
               hold
-                save split
-                  make split-target
-                    bind level, get(sub-levels, j)
-                    bind enum-name, former
-                push(new-split, split)
-          case none
-            save f, f
-      save no-general, make list
-      fork test
-        is-equal
-          close-with-splits(is, ig, inner, subst2, new-split, hyps, subtract(depth, 1), no-general, -1, refine, ordered)
-          false
-        hold
-          save all-closed, false
-          halt
-    fork test, all-closed
-      hold
-        back true
-  back false
+                back
+                  make split-close-result
+                    bind closed, true
+                    bind rule, 'sub-split'
+                    bind sub-certificate, make some, sub-cert
+  back unclosed-split()
 
 # STRUCTURAL INDUCTION over an inductive self-type: `fold <var>`, one case per
-# constructor, the hypothesis at each
-# recursive field. False (never a raise) outside its fragment
+# constructor, the hypothesis at each recursive field. Produces an explicit
+# kernel-checked recursor witness (`induction-certificate`) verified by
+# `certificate.term` before succeeding. False (never a raise) outside its fragment.
 task structural-induction
   take is, like induction-state
   take goal-left, like expression
@@ -985,6 +1204,7 @@ task structural-induction
           scope
           ctx
           var-level
+          induct-var
           cited
           assumptions
   back attempt-boolean(st, step)
@@ -1000,6 +1220,7 @@ task structural-cases
       like number
   take ctx, like context
   take var-level, like number
+  take induct-var, like text
   take cited, like list, like text
   take assumptions, like list, like expression-pair
 
@@ -1024,10 +1245,22 @@ task structural-cases
       save type-head, found
     case none
       back false
-  fork test, is-equal(data/variant-names/has(type-head), false)
-    hold
+  # require a valid kernel recursor & constructor signature for `type-head`
+  save rec-sig
+    make recursor-signature
+      bind type-name, ''
+      bind eliminator-name, ''
+      bind variants, make list
+      bind arities, make list
+      bind recursive-fields, make list
+
+  sift recursor-for(is, type-head)
+    case none
       back false
-  save variants, data/variant-names/get(type-head)
+    case some
+      link found
+      save rec-sig, found
+  save variants, rec-sig/variants
 
   fork test, is-equal(variants/length, 0)
     hold
@@ -1060,10 +1293,16 @@ task structural-cases
               link idx
               save index-refine-level, subtract(subtract(ctx/level, idx), 1)
             miss save spine, spine
+  save is-indexed, is-above(index-count, 0)
+  save branches, make list
+  save has-base, false
+  save vi, 0
+
   walk variants
     take variant
     save is/cs/fold-case, make some, variant
-    save fields, variant-fields(is, ctor-key(type-head, variant))
+    save ck, ctor-key(type-head, variant)
+    save fields, variant-fields(is, ck)
     save k, fields/length
     save inner, ctx
     save field-type-values, make list
@@ -1098,7 +1337,7 @@ task structural-cases
         take one
         push(fresh, one)
       save field-values, fresh
-    save cons-term, constant(ctor-key(type-head, variant))
+    save cons-term, constant(ck)
     walk witnesses-at(is, ig, inner/level)
       take w
       save cons-term, apply-term(cons-term, w)
@@ -1106,6 +1345,11 @@ task structural-cases
       take field
       take j
       save cons-term, apply-term(cons-term, variable(subtract(subtract(k, 1), j)))
+    # kernel-check the constructor witness term against the inductive's type signature!
+    save ctor-ok, kernel-check-ctor(st, inner, cons-term, type-value, type-head, is-indexed)
+    fork test, not(ctor-ok)
+      hold
+        back false
     save cons-value, evaluate(st, inner/env, cons-term)
     save sides, elaborate-goal-sides(is/ts, goal-left, goal-right, scope, inner)
     save left-term, type-zero()
@@ -1128,8 +1372,7 @@ task structural-cases
     save refine, make none
     fork test, is-minimum(index-refine-level, 0)
       hold
-        save key, ctor-key(type-head, variant)
-        fork test, data/variant-index-expr/has(key)
+        fork test, data/variant-index-expr/has(ck)
           hold
             save field-scope, make hash
             walk scope/keys()
@@ -1141,7 +1384,7 @@ task structural-cases
               field-scope/set(field/name, add(ctx/level, j))
             sift
               expr is/ts
-                data/variant-index-expr/get(key)
+                data/variant-index-expr/get(ck)
                 field-scope
                 inner
                 no-value()
@@ -1167,6 +1410,7 @@ task structural-cases
     save case-right, evaluate(st, case-env, right-term)
     # the induction hypotheses, at each RECURSIVE field
     save hypotheses, make list
+    save rec-indices, make list
     walk fields
       take field
       take j
@@ -1175,6 +1419,7 @@ task structural-cases
           link former
           fork test, is-equal(former, type-head)
             hold
+              push(rec-indices, j)
               save ih-env, copied-values(inner/env)
               save ih-env/{subject}, get(inner/env, subtract(subtract(k, 1), j))
               fork test, is-minimum(index-refine-level, 0)
@@ -1191,6 +1436,10 @@ task structural-cases
                 pair-of(evaluate(st, ih-env, left-term), evaluate(st, ih-env, right-term))
         case none
           save field, field
+    save ih-count, hypotheses/length
+    fork test, is-equal(rec-indices/length, 0)
+      hold
+        save has-base, true
     # the path's assumptions specialized to the case; one equating distinct
     # constructors makes the case vacuous
     save assumption-pairs, make list
@@ -1215,6 +1464,18 @@ task structural-cases
           save vacuous, vacuous
     fork test, vacuous
       hold
+        save vac-br
+          make induction-branch-witness
+            bind variant, variant
+            bind ctor-key, ck
+            bind field-count, k
+            bind recursive-fields, rec-indices
+            bind ih-count, 0
+            bind closed-by, 'absurd'
+            bind kernel-checked, true
+            bind sub-certificate, make none
+        push(branches, vac-br)
+        save vi, add(vi, 1)
         turn next
     save ordered, hypotheses/length
     walk assumption-pairs
@@ -1278,12 +1539,37 @@ task structural-cases
         bind field-levels, field-levels
     save subst, make hash
     subst/set(var-level, first)
-    fork test
-      is-equal
-        close-with-splits(is, ig, inner, subst, splittable, hypotheses, 2, general, inner/level, refine, ordered)
-        false
+    save res
+      close-with-splits(is, ig, inner, subst, splittable, hypotheses, 2, general, inner/level, refine, ordered)
+    fork test, not(res/closed)
       hold
         back false
+    save br-wit
+      make induction-branch-witness
+        bind variant, variant
+        bind ctor-key, ck
+        bind field-count, k
+        bind recursive-fields, rec-indices
+        bind ih-count, ih-count
+        bind closed-by, res/rule
+        bind kernel-checked, true
+        bind sub-certificate, res/sub-certificate
+    push(branches, br-wit)
+    save vi, add(vi, 1)
+  save cert
+    make induction-certificate
+      bind type-name, type-head
+      bind eliminator-name, rec-sig/eliminator-name
+      bind expected-variants, rec-sig/variants
+      bind expected-arities, rec-sig/arities
+      bind expected-recursive, rec-sig/recursive-fields
+      bind induct-var, induct-var
+      bind has-base-case, has-base
+      bind branches, branches
+  fork test, not(verify-induction-certificate(cert))
+    hold
+      back false
+  save is/last-certificate, make some, cert
   back true
 
 # ---- simultaneous induction ----
@@ -1377,12 +1663,12 @@ task is-recursive-choice
   back make none
 
 # discharge one combination: every variable at its chosen constructor, the diagonal
-# hypothesis, the assumptions
+# hypothesis, the assumptions — returning the exact closing rule (or '' when unclosed)
 task discharge-leaf
   take mu, like multi
   take ctx, like context
 
-  like boolean
+  like text
 
   mark private
 
@@ -1428,13 +1714,13 @@ task discharge-leaf
       link found
       save left-term, found
     case none
-      back false
+      back ''
   sift sides/right
     case some
       link found
       save right-term, found
     case none
-      back false
+      back ''
   save case-left, evaluate(st, case-env, left-term)
   save case-right, evaluate(st, case-env, right-term)
   save hypotheses, make list
@@ -1468,7 +1754,7 @@ task discharge-leaf
             save rv, evaluate(st, case-env, rt)
             fork test, equation-absurd(st, is/ts/data, ctx, lt, lv, rv)
               hold
-                back true
+                back 'absurd'
             push(hypotheses, pair-of(lv, rv))
           case none
             save a, a
@@ -1477,7 +1763,7 @@ task discharge-leaf
   save no-general, make list
 
   back
-    close-case is
+    close-case-rule is
       ctx/level
       ctx/env
       case-left
@@ -1487,26 +1773,57 @@ task discharge-leaf
       no-general
       make(some, ctx)
 
-# pick a constructor for variable `i`, its fields bound, and go on to the next
+# pick a constructor for variable `i`, its fields bound, and go on to the next,
+# building an explicit nested induction certificate verified against the recursor signature
 task pick
   take mu, like multi
   take i, like number
   take ctx, like context
 
-  like boolean
+  like split-close-result
 
   mark private
 
   fork test, is-equal(i, mu/pending/length)
     hold
-      back discharge-leaf(mu, ctx)
+      save rule, discharge-leaf(mu, ctx)
+      fork test, is-equal(rule, '')
+        hold
+          back unclosed-split()
+      back
+        make split-close-result
+          bind closed, true
+          bind rule, rule
+          bind sub-certificate, make none
   save is, mu/is
   save st, is/ts/st
   save info, get(mu/pending, i)
+  save rec-sig
+    make recursor-signature
+      bind type-name, ''
+      bind eliminator-name, ''
+      bind variants, make list
+      bind arities, make list
+      bind recursive-fields, make list
 
-  walk info/variants
+  sift recursor-for(is, info/enum-name)
+    case none
+      back unclosed-split()
+    case some
+      link found
+      save rec-sig, found
+  save branches, make list
+  save has-base, false
+  save vi, 0
+
+  walk rec-sig/variants
     take variant
-    save fields, variant-fields(is, ctor-key(info/enum-name, variant))
+    save ck, ctor-key(info/enum-name, variant)
+    save fields, variant-fields(is, ck)
+    save rec-indices, get(rec-sig/recursive-fields, vi)
+    fork test, is-equal(rec-indices/length, 0)
+      hold
+        save has-base, true
     save inner, ctx
     save field-levels, make list
     walk fields
@@ -1545,13 +1862,46 @@ task pick
                   push(mu/pending, more)
                   save added, add(added, 1)
             miss save field, field
-    save ok, pick(mu, add(i, 1), inner)
+    save res, pick(mu, add(i, 1), inner)
     save mu/pending, kept-first(mu/pending, subtract(mu/pending/length, added))
     save mu/chosen, kept-chosen(mu/chosen, subtract(mu/chosen/length, 1))
-    fork test, is-equal(ok, false)
+    fork test, not(res/closed)
       hold
-        back false
-  back true
+        back unclosed-split()
+    save ih-cnt, 0
+    fork test, is-above(rec-indices/length, 0)
+      hold
+        save ih-cnt, 1
+    save br-wit
+      make induction-branch-witness
+        bind variant, variant
+        bind ctor-key, ck
+        bind field-count, fields/length
+        bind recursive-fields, rec-indices
+        bind ih-count, ih-cnt
+        bind closed-by, res/rule
+        bind kernel-checked, true
+        bind sub-certificate, res/sub-certificate
+    push(branches, br-wit)
+    save vi, add(vi, 1)
+  save cert
+    make induction-certificate
+      bind type-name, info/enum-name
+      bind eliminator-name, rec-sig/eliminator-name
+      bind expected-variants, rec-sig/variants
+      bind expected-arities, rec-sig/arities
+      bind expected-recursive, rec-sig/recursive-fields
+      bind induct-var, 'var_{info/level}'
+      bind has-base-case, has-base
+      bind branches, branches
+  fork test, not(verify-induction-certificate(cert))
+    hold
+      back unclosed-split()
+  back
+    make split-close-result
+      bind closed, true
+      bind rule, 'sub-split'
+      bind sub-certificate, make some, cert
 
 task kept-first
   take items, like list, like pending
@@ -1669,5 +2019,18 @@ task multi-induction
           bind deep, deep
           bind chosen, no-chosen
           bind pending, pending
-      back pick(mu, 0, ctx)
+      save res, pick(mu, 0, ctx)
+      fork test, not(res/closed)
+        hold
+          back false
+      sift res/sub-certificate
+        case some
+          link cert
+          fork test, not(verify-induction-certificate(cert))
+            hold
+              back false
+          save is/last-certificate, make some, cert
+          back true
+        case none
+          back is-equal(pending/length, 0)
   back attempt-boolean(st, step)
