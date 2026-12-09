@@ -25,6 +25,7 @@ load @term/base/maybe
 
 load @term/base/text
   find split
+  find replace-all
 
 load ../parser/diagnostic
   find span
@@ -66,6 +67,251 @@ task is-html-tag
       hold
         back true
   back false
+
+# Tags excluded from static <template> HTML lowering: SVG elements require XML namespace parsing, table elements
+# trigger implicit <tbody> insertion in browser HTML parsers (which would diverge from SSR virtual DOM), and raw-text
+# elements (script/style/textarea/title/iframe) have special HTML parser tokenization rules.
+host static-unsafe-tag-words, <svg path circle rect line polyline polygon g defs use symbol ellipse tspan script style textarea title iframe table tbody thead tfoot tr td th colgroup col caption>
+
+host static-void-tag-words, <area base br col embed hr img input link meta param source track wbr>
+
+task is-static-unsafe-tag
+  take name, like text
+  like boolean
+  mark private
+
+  walk split(static-unsafe-tag-words, < >)
+    take one
+    fork test, is-equal(one, name)
+      hold
+        back true
+  back false
+
+task is-static-void-tag
+  take name, like text
+  like boolean
+  mark private
+
+  walk split(static-void-tag-words, < >)
+    take one
+    fork test, is-equal(one, name)
+      hold
+        back true
+  back false
+
+task is-string-expr
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift expr
+    case string
+      back true
+    miss
+      back false
+
+task string-expr-value
+  take expr, like expression
+  like text
+  mark private
+
+  sift expr
+    case string
+      back value
+    miss
+      back <>
+
+task is-static-node
+  take node, like view-node
+  take state, like lowering
+  take allow-ref, like boolean
+  like boolean
+  mark private
+
+  sift node
+    case text
+      back true
+    case element
+      fork test, and(is-component(state, name), not(forced))
+        hold
+          back false
+      fork test, is-static-unsafe-tag(name)
+        hold
+          back false
+      fork test, and(not(allow-ref), is-unequal(ref, <>))
+        hold
+          back false
+      walk attributes
+        take attr
+        fork test, or(attr/event, not(is-string-expr(attr/value)))
+          hold
+            back false
+      walk props
+        take prop
+        fork test, not(is-string-expr(prop/value))
+          hold
+            back false
+      walk children
+        take child
+        fork test, not(is-static-node(child, state, false))
+          hold
+            back false
+      back true
+    miss
+      back false
+
+task count-static-nodes
+  take node, like view-node
+  like number
+  mark private
+
+  sift node
+    case text
+      back 1
+    case element
+      save total, 1
+      walk children
+        take child
+        save total, add(total, count-static-nodes(child))
+      back total
+    miss
+      back 0
+
+# True when `node` is a pure-static HTML element subtree with >= 2 nodes (no dynamic reads, no events, no fork/walk,
+# no child components, no child refs) so cloning a cached <template> beats individual createElement/append calls.
+task is-static-subtree
+  take node, like view-node
+  take state, like lowering
+  like boolean
+
+  sift node
+    case element
+      fork test, not(is-static-node(node, state, true))
+        hold
+          back false
+      back is-minimum(count-static-nodes(node), 2)
+    miss
+      back false
+
+task escape-static-text
+  take raw, like text
+  like text
+  mark private
+
+  save s1, replace-all(raw, <&>, <&amp;>)
+  save s2, replace-all(s1, <\<>, <&lt;>)
+  back replace-all(s2, <\>>, <&gt;>)
+
+task escape-static-attr
+  take raw, like text
+  like text
+  mark private
+
+  save s1, replace-all(raw, <&>, <&amp;>)
+  save s2, replace-all(s1, <">, <&quot;>)
+  save s3, replace-all(s2, <\<>, <&lt;>)
+  back replace-all(s3, <\>>, <&gt;>)
+
+task serialize-static-subtree
+  take node, like view-node
+  like text
+
+  sift node
+    case text
+      back escape-static-text(value)
+    case element
+      save attrs, <>
+      walk attributes
+        take attr
+        save v, escape-static-attr(string-expr-value(attr/value))
+        save attrs, <{attrs} {attr/name}="{v}">
+      walk props
+        take prop
+        save v, escape-static-attr(string-expr-value(prop/value))
+        save attrs, <{attrs} {prop/name}="{v}">
+      save open, <\<{name}{attrs}\>>
+      fork test, is-static-void-tag(name)
+        hold
+          back open
+      save inner, <>
+      walk children
+        take child
+        save piece, serialize-static-subtree(child)
+        save inner, <{inner}{piece}>
+      back <{open}{inner}\</{name}\>>
+    miss
+      back <>
+
+# Extract an explicit `key` expression from a walk's single HTML root element (e.g. `bind key, read item/id`), if any,
+# so `case walk` lowers to O(N) keyed reconciliation (`names/each-keyed`) while unkeyed walks stay on `names/each`.
+task walk-key-of
+  take body, like list, like view-node
+  take state, like lowering
+  like maybe, like expression
+  mark private
+
+  fork test, is-unequal(body/length, 1)
+    hold
+      back make none
+  save only, get(body, 0)
+  sift only
+    case element
+      fork test, and(is-component(state, name), not(forced))
+        hold
+          back make none
+      walk props
+        take prop
+        fork test, is-equal(prop/name, <key>)
+          hold
+            save key-expr, prop/value
+            back make(some, key-expr)
+      walk attributes
+        take attr
+        fork test, and(not(attr/event), is-equal(attr/name, <key>))
+          hold
+            save key-expr, attr/value
+            back make(some, key-expr)
+      back make none
+    miss
+      back make none
+
+task strip-walk-key
+  take body, like list, like view-node
+  like list, like view-node
+  mark private
+
+  save out, make list
+  fork test, is-unequal(body/length, 1)
+    hold
+      back body
+  save only, get(body, 0)
+  sift only
+    case element
+      save clean-props, make list
+      walk props
+        take prop
+        fork test, is-unequal(prop/name, <key>)
+          hold
+            push(clean-props, prop)
+      save clean-attrs, make list
+      walk attributes
+        take attr
+        fork test, or(attr/event, is-unequal(attr/name, <key>))
+          hold
+            push(clean-attrs, attr)
+      save rebuilt
+        make view-node/element
+          bind name, name
+          bind attributes, clean-attrs
+          bind props, clean-props
+          bind children, children
+          bind ref, ref
+          bind forced, forced
+          bind span, span
+      push(out, rebuilt)
+      back out
+    miss
+      back body
 
 # a component: its input params (after the leading `host`), their types, and whether its body has a `slot`
 form component
@@ -539,6 +785,11 @@ task build-node
           push(out/items, let-of(made-ref, call-of(names/element, one-arg(text-of(<seed-part>, at)), at), at))
           push(out/items, statement-of(component-call(node, made-ref, state), at))
           back made-ref
+      fork test, is-static-subtree(node, state)
+        hold
+          save static-html, serialize-static-subtree(node)
+          push(out/items, let-of(made-ref, call-of(names/element, one-arg(text-of(static-html, at)), at), at))
+          back made-ref
       push(out/items, let-of(made-ref, call-of(names/element, one-arg(text-of(name, at)), at), at))
       walk attributes
         take attribute
@@ -734,15 +985,37 @@ task attach
         push(else-body, other)
       push(out/items, statement-of(call-of(names/show, four(variable-of(parent, at), getter(condition, at), thunk(then-body, state), thunk(else-body, state)), at), at))
     case walk
-      # render-each(parent, () => iterable, (item) => view)
+      # render-each-keyed(parent, () => iterable, (item) => key, (item) => view) when a key prop is specified,
+      # otherwise render-each(parent, () => iterable, (item) => view)
       save item-param
         make closure-param
           bind name, item
           bind type, walk-item-type(iterable, span, state)
       save item-params, make list
       push(item-params, item-param)
-      save item-body, fragment-thunk(item-params, body, state)
-      push(out/items, statement-of(call-of(names/each, three(variable-of(parent, at), getter(iterable, at), item-body), at), at))
+      save walk-key, walk-key-of(body, state)
+      sift walk-key
+        case some
+          link key-expr
+          save key-param
+            make closure-param
+              bind name, item
+              bind type, walk-item-type(iterable, span, state)
+          save key-params, make list
+          push(key-params, key-param)
+          save key-body, make list
+          push(key-body, return-of(key-expr, at))
+          save key-fn
+            make expression/closure
+              bind params, key-params
+              bind body, key-body
+              bind span, at
+          save clean-body, strip-walk-key(body)
+          save keyed-item-body, fragment-thunk(item-params, clean-body, state)
+          push(out/items, statement-of(call-of(names/each-keyed, four(variable-of(parent, at), getter(iterable, at), key-fn, keyed-item-body), at), at))
+        case none
+          save item-body, fragment-thunk(item-params, body, state)
+          push(out/items, statement-of(call-of(names/each, three(variable-of(parent, at), getter(iterable, at), item-body), at), at))
     case slot
       # the slot outlet renders the caller's children into `parent`: children(parent)
       push(out/items, statement-of(call-of(<children>, one-arg(variable-of(parent, at)), at), at))

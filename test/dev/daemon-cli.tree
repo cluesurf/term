@@ -1,0 +1,412 @@
+note <warm compile-daemon CLI integration: discovery file, version/root validation, TERM_NO_DAEMON opt-out, warm check and build RPCs, dead-port fail-open, and cleanup on stop>
+
+load ../support/temp
+  find temp-folder
+
+load @term/base/environment
+  find variable, name variable-of
+  find has-variable
+  find set-variable
+  find remove-variable
+
+load @term/base/file
+  find write, name write-file
+
+load @term/base/file/blocking
+  find exists, name file-exists
+  find read, name read-file
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find make-object
+  find set-field
+  find get-field
+  find from-text
+  find from-number
+  find is-object
+  find is-text
+  find is-boolean
+  find as-text
+  find as-boolean
+
+load @term/base/network/http
+  find fetch, name http-fetch
+
+load @term/base/path
+  find directory, name path-directory
+
+load @term/base/random
+  find integer, name draw-integer
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/cli/work/serve/compile-daemon
+  find start-daemon
+  find stop-daemon
+  find daemon-info-path
+
+load @term/cli/work/serve/daemon-client
+  find daemon-disabled
+  find read-daemon-info
+  find daemon-check-file
+  find daemon-check-file-at
+  find daemon-build-project
+  find daemon-build-project-at
+
+load @term/cli/work/tool/show-command
+  find term-version
+
+load @term/compiler/parser/diagnostic
+  find severity
+
+host probe-deck, <deck @probe/daemon-cli\n  mark \<0.0.1\>\n>
+host clean-source, <task add-one\n  take n, like number\n  like number\n  back add(n, 1)\n>
+host broken-source, <task bad-add\n  take n, like number\n  like number\n  back \<not-a-number\>\n>
+
+form cli-daemon-options
+  link root, like text
+  link port, like number
+  link env, like text
+  link idle-ms, like number
+
+task write-raw-info
+  take root, like text
+  take text, like text
+  like void
+  mark private
+
+  save info-path, daemon-info-path(root)
+  make-folder(path-directory(info-path))
+  write-file(info-path, text)
+
+task make-info-json
+  take port, like number
+  take pid, like number
+  take version, like text
+  take root, like text
+  like text
+  mark private
+
+  save obj, make-object()
+  save obj, set-field(obj, <port>, from-number(to-decimal(port)))
+  save obj, set-field(obj, <pid>, from-number(to-decimal(pid)))
+  save obj, set-field(obj, <version>, from-text(version))
+  save obj, set-field(obj, <root>, from-text(root))
+  back json-stringify(obj)
+
+task restore-no-daemon
+  take had, like boolean
+  take kept, like text
+  like void
+  mark private
+
+  fork test, had
+    hold
+      set-variable(<TERM_NO_DAEMON>, kept)
+    miss
+      remove-variable(<TERM_NO_DAEMON>)
+
+# ---- unit tests: discovery file validation & env toggle ----
+
+test <read-daemon-info returns none when daemon.json is missing>
+  host project, temp-folder(<term-dcli-miss->)
+  host found, read-daemon-info(project)
+  save missing, false
+  sift found
+    case none
+      save missing, true
+    case some
+      save missing, false
+  want hold, missing
+
+test <read-daemon-info returns none on corrupt JSON>
+  host project, temp-folder(<term-dcli-badjson->)
+  write-raw-info(project, <\{not valid json>)
+  host found, read-daemon-info(project)
+  save missing, false
+  sift found
+    case none
+      save missing, true
+    case some
+      save missing, false
+  want hold, missing
+
+test <read-daemon-info returns none on version mismatch>
+  host project, temp-folder(<term-dcli-ver->)
+  write-raw-info(project, make-info-json(5299, 12345, <0.0.0-mismatch>, project))
+  host found, read-daemon-info(project)
+  save missing, false
+  sift found
+    case none
+      save missing, true
+    case some
+      save missing, false
+  want hold, missing
+
+test <read-daemon-info returns none on root mismatch>
+  host project, temp-folder(<term-dcli-root->)
+  write-raw-info(project, make-info-json(5299, 12345, term-version(), </some/other/project>))
+  host found, read-daemon-info(project)
+  save missing, false
+  sift found
+    case none
+      save missing, true
+    case some
+      save missing, false
+  want hold, missing
+
+test <read-daemon-info returns some when port, pid, version, and root match>
+  host project, temp-folder(<term-dcli-ok->)
+  host version, term-version()
+  write-raw-info(project, make-info-json(5312, 4242, version, project))
+  host found, read-daemon-info(project)
+  save matched, false
+  save got-port, 0
+  save got-pid, 0
+  sift found
+    case some
+      link info
+      save matched, and(is-equal(info/version, version), is-equal(info/root, project))
+      save got-port, info/port
+      save got-pid, info/pid
+    case none
+      save matched, false
+  want hold, matched
+  want hold, is-equal(got-port, 5312)
+  want hold, is-equal(got-pid, 4242)
+
+test <daemon-disabled respects TERM_NO_DAEMON>
+  host had, has-variable(<TERM_NO_DAEMON>)
+  host kept, variable-of(<TERM_NO_DAEMON>)
+  remove-variable(<TERM_NO_DAEMON>)
+  save when-unset, daemon-disabled()
+  set-variable(<TERM_NO_DAEMON>, <1>)
+  save when-one, daemon-disabled()
+  set-variable(<TERM_NO_DAEMON>, <true>)
+  save when-true, daemon-disabled()
+  set-variable(<TERM_NO_DAEMON>, <0>)
+  save when-zero, daemon-disabled()
+  restore-no-daemon(had, kept)
+  want hold, not(when-unset)
+  want hold, when-one
+  want hold, when-true
+  want hold, not(when-zero)
+
+# ---- integration test: live loopback daemon lifecycle, warm check, warm build, fail-open ----
+
+form cli-daemon-seen
+  mark shared
+  link made, like boolean
+  link info-exists, like boolean
+  link info-matched, like boolean
+  link info-port-eq, like boolean
+  link health-ok, like boolean
+  link health-version-eq, like boolean
+  link clean-hit, like boolean
+  link clean-ok, like boolean
+  link clean-diag-count, like number
+  link bad-hit, like boolean
+  link bad-ok, like boolean
+  link bad-has-error, like boolean
+  link bad-has-message, like boolean
+  link optout-skipped, like boolean
+  link build-first-hit, like boolean
+  link build-first-ok, like boolean
+  link build-first-compiled, like number
+  link build-warm-hit, like boolean
+  link build-warm-ok, like boolean
+  link build-warm-reused, like number
+  link info-removed, like boolean
+  link dead-check-none, like boolean
+  link dead-build-none, like boolean
+
+host seen-state, make(cli-daemon-seen, bind(made, false), bind(info-exists, false), bind(info-matched, false), bind(info-port-eq, false), bind(health-ok, false), bind(health-version-eq, false), bind(clean-hit, false), bind(clean-ok, false), bind(clean-diag-count, -1), bind(bad-hit, false), bind(bad-ok, true), bind(bad-has-error, false), bind(bad-has-message, false), bind(optout-skipped, false), bind(build-first-hit, false), bind(build-first-ok, false), bind(build-first-compiled, 0), bind(build-warm-hit, false), bind(build-warm-ok, false), bind(build-warm-reused, 0), bind(info-removed, false), bind(dead-check-none, false), bind(dead-build-none, false))
+
+task run-daemon-cli-session
+  like cli-daemon-seen
+  mark async
+
+  fork test, seen-state/made
+    hold
+      back seen-state
+  save seen-state/made, true
+
+  host had-cache, has-variable(<TERM_CACHE_HOME>)
+  host kept-cache, variable-of(<TERM_CACHE_HOME>)
+  host had-no-daemon, has-variable(<TERM_NO_DAEMON>)
+  host kept-no-daemon, variable-of(<TERM_NO_DAEMON>)
+
+  host cache-home, temp-folder(<term-dcli-cache->)
+  set-variable(<TERM_CACHE_HOME>, cache-home)
+  remove-variable(<TERM_NO_DAEMON>)
+
+  host project, temp-folder(<term-dcli-proj->)
+  make-folder(<{project}/code>)
+  write-file(<{project}/deck.tree>, probe-deck)
+  host clean-file, <{project}/code/clean.tree>
+  host bad-file, <{project}/code/broken.tree>
+  write-file(clean-file, clean-source)
+
+  host port, draw-integer(24000, 32000)
+  host active, start-daemon(make(cli-daemon-options, bind(root, project), bind(port, port), bind(env, <node>), bind(idle-ms, 0)))
+
+  # 1. discovery file written and readable
+  host info-file, daemon-info-path(project)
+  save seen-state/info-exists, file-exists(info-file)
+  sift read-daemon-info(project)
+    case some
+      link info
+      save seen-state/info-matched, is-equal(info/version, term-version())
+      save seen-state/info-port-eq, is-equal(info/port, active/port)
+    case none
+      save seen-state/info-matched, false
+
+  # 2. loopback GET /health
+  host health-res, http-fetch(<http://127.0.0.1:{active/port}/health>)
+  host health-json, json-parse(health-res/body)
+  fork test, json-is-object(health-json)
+    hold
+      save raw-ok, get-field(health-json, <ok>)
+      fork test, is-boolean(raw-ok)
+        hold
+          save seen-state/health-ok, as-boolean(raw-ok)
+      save raw-ver, get-field(health-json, <version>)
+      fork test, is-text(raw-ver)
+        hold
+          save seen-state/health-version-eq, is-equal(as-text(raw-ver), term-version())
+
+  # 3. warm check on clean file
+  sift daemon-check-file(project, clean-file)
+    case some
+      link res
+      save seen-state/clean-hit, true
+      save seen-state/clean-ok, res/ok
+      save seen-state/clean-diag-count, res/diagnostics/length
+    case none
+      save seen-state/clean-hit, false
+
+  # 4. warm build on clean project (cold then warm)
+  sift daemon-build-project(project)
+    case some
+      link first-build
+      save seen-state/build-first-hit, true
+      save seen-state/build-first-ok, first-build/ok
+      save seen-state/build-first-compiled, first-build/compiled
+    case none
+      save seen-state/build-first-hit, false
+
+  sift daemon-build-project(project)
+    case some
+      link warm-build
+      save seen-state/build-warm-hit, true
+      save seen-state/build-warm-ok, warm-build/ok
+      save seen-state/build-warm-reused, warm-build/reused
+    case none
+      save seen-state/build-warm-hit, false
+
+  # 5. warm check on erroneous file returns structured error diagnostics
+  write-file(bad-file, broken-source)
+  sift daemon-check-file(project, bad-file)
+    case some
+      link res
+      save seen-state/bad-hit, true
+      save seen-state/bad-ok, res/ok
+      walk res/diagnostics
+        take d
+        sift d/severity
+          case error
+            save seen-state/bad-has-error, true
+          case warning
+            turn next
+          case info
+            turn next
+        fork test, text-contains(d/message, <expected>)
+          hold
+            save seen-state/bad-has-message, true
+    case none
+      save seen-state/bad-hit, false
+
+  # 6. TERM_NO_DAEMON=1 opts out even while daemon is running
+  set-variable(<TERM_NO_DAEMON>, <1>)
+  sift daemon-check-file(project, clean-file)
+    case none
+      save seen-state/optout-skipped, true
+    case some
+      save seen-state/optout-skipped, false
+  remove-variable(<TERM_NO_DAEMON>)
+
+  # 7. stop-daemon removes daemon.json and dead port fails open cleanly
+  host stopped-port, active/port
+  stop-daemon(active)
+  save seen-state/info-removed, not(file-exists(info-file))
+
+  sift daemon-check-file-at(stopped-port, clean-file, 1000)
+    case none
+      save seen-state/dead-check-none, true
+    case some
+      save seen-state/dead-check-none, false
+
+  sift daemon-build-project-at(stopped-port, 1000)
+    case none
+      save seen-state/dead-build-none, true
+    case some
+      save seen-state/dead-build-none, false
+
+  fork test, had-cache
+    hold
+      set-variable(<TERM_CACHE_HOME>, kept-cache)
+    miss
+      remove-variable(<TERM_CACHE_HOME>)
+  restore-no-daemon(had-no-daemon, kept-no-daemon)
+  back seen-state
+
+test <start-daemon writes discovery file with loopback port and matching version>
+  host seen, run-daemon-cli-session()
+  want hold, seen/info-exists
+  want hold, seen/info-matched
+  want hold, seen/info-port-eq
+
+test <loopback GET /health reports ok and matching compiler version>
+  host seen, run-daemon-cli-session()
+  want hold, seen/health-ok
+  want hold, seen/health-version-eq
+
+test <daemon-check-file succeeds cleanly on a valid file>
+  host seen, run-daemon-cli-session()
+  want hold, seen/clean-hit
+  want hold, seen/clean-ok
+  want hold, is-equal(seen/clean-diag-count, 0)
+
+test <daemon-check-file returns structured error diagnostics on an erroneous file>
+  host seen, run-daemon-cli-session()
+  want hold, seen/bad-hit
+  want hold, not(seen/bad-ok)
+  want hold, seen/bad-has-error
+  want hold, seen/bad-has-message
+
+test <daemon-check-file returns none when TERM_NO_DAEMON is set>
+  host seen, run-daemon-cli-session()
+  want hold, seen/optout-skipped
+
+test <daemon-build-project runs a warm incremental build and reuses units on second build>
+  host seen, run-daemon-cli-session()
+  want hold, seen/build-first-hit
+  want hold, seen/build-first-ok
+  want hold, is-above(seen/build-first-compiled, 0)
+  want hold, seen/build-warm-hit
+  want hold, seen/build-warm-ok
+  want hold, is-above(seen/build-warm-reused, 0)
+
+test <stop-daemon cleans up daemon.json and dead port fails open cleanly>
+  host seen, run-daemon-cli-session()
+  want hold, seen/info-removed
+  want hold, seen/dead-check-none
+  want hold, seen/dead-build-none
