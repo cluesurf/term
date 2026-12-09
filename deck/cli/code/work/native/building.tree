@@ -910,10 +910,10 @@ task build-native-typed
           save source-dir, path-join(project, <src>)
           make-folder(source-dir)
           save listed, join(lean-crates(crates), <\n>)
-          # panic = "unwind", as every Term rust build (item 1979): the job runtime carries a raise out of a job's
-          # work by unwinding (runtime/job.rs), and under "abort" the first raise inside a job ended the program.
-          # opt-level = "s", lto = "thin", codegen-units = 1, and strip = "symbols" keep release binaries compact.
-          write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, <unwind>))
+          # panic = "abort" drops unwinding tables across the binary: jobs and defects propagate cooperatively via
+          # typed `Result` without `catch_unwind`. `opt-level = "s"`, `lto = "thin"`, `codegen-units = 1`, and
+          # `strip = "symbols"` keep release binaries compact.
+          write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, <abort>))
           write-text(path-join(source-dir, <main.rs>), full)
           pin-cargo-project(project)
           fork test, emit-only
@@ -963,6 +963,8 @@ task build-native-typed
       args/push(<--edition>)
       args/push(<2021>)
       args/push(<-O>)
+      args/push(<-C>)
+      args/push(<panic=abort>)
       args/push(<-A>)
       args/push(<warnings>)
       fork test, is-unequal(triple, <>)
@@ -1324,6 +1326,8 @@ task build-through-rust
       bind name, field-text(input, <name>, <>)
       bind build, field-boolean(input, <build>)
       bind entry, field-text(input, <entry>, <>)
+      bind wasm-target, field-text(input, <wasm-target>, <>)
+      bind wasm-mode, field-text(input, <wasm-mode>, <>)
   back build-through-rust-typed(asked)
 
 task build-through-rust-typed
@@ -1335,6 +1339,7 @@ task build-through-rust-typed
       back refused-build(<rustc is not installed, which both llvm and wasm are built through>)
 
   save target, input/target
+  save is-wasm, is-wasm-target-name(target)
   save given, input/source
   save entry, <>
   sift entry-of(<rust>, given, named-entry(input/entry))
@@ -1343,9 +1348,33 @@ task build-through-rust-typed
     case some
       save entry, value
 
+  save wasm-target, <>
+  save wasm-bare, false
+  save wasmtime-bin, <>
+  fork test, is-wasm
+    hold
+      save root, sysroot()
+      save wasmtime-bin, wasmtime-executable()
+      save picked
+        select-wasm-target
+          resolve-requested-wasm-target(target, input/wasm-target)
+          resolve-requested-wasm-mode(input/wasm-mode)
+          has-rust-target(root, <wasm32-wasip2>)
+          has-rust-target(root, <wasm32-wasip1>)
+          has-rust-target(root, <wasm32-unknown-unknown>)
+          is-unequal(wasmtime-bin, <>)
+      fork test, not(picked/ok)
+        hold
+          back refused-build(picked/reason)
+      save wasm-target, picked/target
+      save wasm-bare, picked/bare
+
   save toml, cargo-toml-text()
-  save main, native-main(<rust>, given, entry, is-unequal(target, <wasm>))
+  save main, native-main(<rust>, given, entry, not(is-wasm))
   save source, <{given}\n{main}\n>
+  fork test, wasm-bare
+    hold
+      save source, bare-wasm-entry-source(given, main)
   save crates, crates-named(source, toml)
 
   save folder, input/folder
@@ -1356,12 +1385,6 @@ task build-through-rust-typed
   # crate-using programs build through Cargo reusing shared CARGO_TARGET_DIR
   fork test, is-above(crates/length, 0)
     hold
-      fork test, is-equal(target, <wasm>)
-        hold
-          save libdir, path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), <wasm32-wasip1>), <lib>)
-          fork test, not(path-exists(libdir))
-            hold
-              back refused-build(<the wasm32-wasip1 target is not installed: rustup target add wasm32-wasip1>)
       fork test, not(have(<cargo>))
         hold
           save names, crate-names(crates)
@@ -1372,26 +1395,31 @@ task build-through-rust-typed
       save source-dir, path-join(project, <src>)
       make-folder(source-dir)
       save listed, join(lean-crates(crates), <\n>)
-      save panic-mode, <unwind>
+      save panic-mode, <abort>
       save lto-mode, <thin>
-      fork test, is-equal(target, <wasm>)
+      save crate-kind, <bin>
+      fork test, wasm-bare
         hold
-          save panic-mode, <abort>
+          save crate-kind, <cdylib>
       fork test, is-equal(target, <llvm>)
         hold
           save lto-mode, <false>
-      write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, panic-mode, lto-mode))
-      write-text(path-join(source-dir, <main.rs>), source)
+      write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, panic-mode, lto-mode, crate-kind))
+      fork test, wasm-bare
+        hold
+          write-text(path-join(source-dir, <lib.rs>), source)
+        miss
+          write-text(path-join(source-dir, <main.rs>), source)
       pin-cargo-project(project)
       save target-dir, shared-cargo-target-dir()
 
-      fork test, is-equal(target, <wasm>)
+      fork test, is-wasm
         hold
           save wasm-args, make list
           wasm-args/push(<build>)
           wasm-args/push(<--release>)
           wasm-args/push(<--target>)
-          wasm-args/push(<wasm32-wasip1>)
+          wasm-args/push(wasm-target)
           wasm-args/push(<--target-dir>)
           wasm-args/push(target-dir)
           fork test, cargo-flag-enabled(<TERM_CARGO_LOCKED>)
@@ -1402,19 +1430,17 @@ task build-through-rust-typed
           fork test, is-unequal(failed, <>)
             hold
               back refused-build(failed)
-          save built-wasm, path-join(path-join(path-join(target-dir, <wasm32-wasip1>), <release>), <{binary}.wasm>)
+          save wasm-stem, binary
+          fork test, wasm-bare
+            hold
+              save wasm-stem, replace-all(binary, <->, <_>)
+          save built-wasm, path-join(path-join(path-join(target-dir, wasm-target), <release>), <{wasm-stem}.wasm>)
           fork test, not(path-exists(built-wasm))
             hold
               back refused-build(<cargo did not produce {built-wasm}>)
           save module, <{stem}.wasm>
           copy-path(built-wasm, module)
-          save runner, <{stem}.mjs>
-          write-text(runner, <import \{ readFileSync \} from 'node:fs'\nimport \{ WASI \} from 'node:wasi'\nconst wasi = new WASI(\{ version: 'preview1', args: [], env: \{\}, returnOnExit: true \})\nconst \{ instance \} = await WebAssembly.instantiate(readFileSync(new URL('./{name}.wasm', import.meta.url)), wasi.getImportObject())\nprocess.exitCode = wasi.start(instance)\n>)
-          save command, make list
-          command/push(node-executable())
-          command/push(<--no-warnings>)
-          command/push(runner)
-          back built-ok(command, module)
+          back finish-wasm-build(stem, name, module, wasm-target, wasmtime-bin)
 
       # llvm with crates: emit LLVM IR and link through `cargo rustc --release -- -A warnings --emit=llvm-ir,link`
       save llvm-args, make list
@@ -1462,21 +1488,23 @@ task build-through-rust-typed
   save rust-file, <{stem}.rs>
   write-text(rust-file, source)
 
-  fork test, is-equal(target, <wasm>)
+  fork test, is-wasm
     hold
-      save libdir, path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), <wasm32-wasip1>), <lib>)
-      fork test, not(path-exists(libdir))
-        hold
-          back refused-build(<the wasm32-wasip1 target is not installed: rustup target add wasm32-wasip1>)
       save module, <{stem}.wasm>
       save args, make list
       args/push(<--edition>)
       args/push(<2021>)
       args/push(<-O>)
+      args/push(<-C>)
+      args/push(<panic=abort>)
       args/push(<-A>)
       args/push(<warnings>)
+      fork test, wasm-bare
+        hold
+          args/push(<--crate-type>)
+          args/push(<cdylib>)
       args/push(<--target>)
-      args/push(<wasm32-wasip1>)
+      args/push(wasm-target)
       args/push(<-o>)
       args/push(module)
       args/push(rust-file)
@@ -1484,14 +1512,7 @@ task build-through-rust-typed
       fork test, is-unequal(failed, <>)
         hold
           back refused-build(failed)
-      # node runs it under its own WASI, the program's stdout and exit code its own
-      save runner, <{stem}.mjs>
-      write-text(runner, <import \{ readFileSync \} from 'node:fs'\nimport \{ WASI \} from 'node:wasi'\nconst wasi = new WASI(\{ version: 'preview1', args: [], env: \{\}, returnOnExit: true \})\nconst \{ instance \} = await WebAssembly.instantiate(readFileSync(new URL('./{name}.wasm', import.meta.url)), wasi.getImportObject())\nprocess.exitCode = wasi.start(instance)\n>)
-      save command, make list
-      command/push(node-executable())
-      command/push(<--no-warnings>)
-      command/push(runner)
-      back built-ok(command, module)
+      back finish-wasm-build(stem, name, module, wasm-target, wasmtime-bin)
 
   # llvm: the IR, always; built only when asked
   save ir, <{stem}.ll>

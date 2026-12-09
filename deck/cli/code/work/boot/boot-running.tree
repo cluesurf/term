@@ -1457,6 +1457,89 @@ task node-run-args
     words/push(word)
   back words
 
+# whether `term run` requested OS or WASM sandbox confinement
+task is-boot-sandboxed
+  take input, like boot-ask
+  like boolean
+  mark private
+
+  fork test, is-unequal(parse-sandbox-mode(input/sandbox), <off>)
+    hold
+      back true
+  back or(is-above(input/allow-read/length, 0), or(is-above(input/allow-write/length, 0), input/allow-net))
+
+# build the `os-sandbox-policy` for a sandboxed `term run` invocation, granting only explicit user
+# roots plus the minimal bundle/runtime paths needed to load the compiled script
+task boot-sandbox-policy
+  take input, like boot-ask
+  take run-path, like text
+  take work-dir, like text
+  take node-bin, like text
+  like os-sandbox-policy
+  mark private
+
+  save mode, parse-sandbox-mode(input/sandbox)
+  fork test, is-equal(mode, <off>)
+    hold
+      save mode, <auto>
+
+  save reads, make list
+  walk input/allow-read
+    take one, like text
+    reads/push(resolve-path(input/root, one))
+  fork test, is-unequal(run-path, <>)
+    hold
+      save bundle-dir, path-directory(run-path)
+      reads/push(bundle-dir)
+      save mods-link, path-join(bundle-dir, <node_modules>)
+      fork test, path-exists(mods-link)
+        hold
+          fork
+            mark unsafe
+            reads/push(resolve-real(mods-link))
+          halt take
+            take problem
+            fork test, is-unequal(problem/note, <>)
+              hold
+                save reads, reads
+  fork test, and(is-unequal(node-bin, <>), is-unequal(node-bin, <node>))
+    hold
+      save node-prefix, path-directory(path-directory(node-bin))
+      fork test, is-unequal(node-prefix, <>)
+        hold
+          reads/push(node-prefix)
+
+  save writes, make list
+  walk input/allow-write
+    take one, like text
+    writes/push(resolve-path(input/root, one))
+
+  save pol, default-os-sandbox-policy(mode)
+  save pol, os-sandbox-policy-with-roots(pol, reads, writes)
+  save pol, os-sandbox-policy-with-network(pol, input/allow-net)
+  back
+    make os-sandbox-policy
+      bind mode, pol/mode
+      bind read-roots, pol/read-roots
+      bind write-roots, pol/write-roots
+      bind allow-net, pol/allow-net
+      bind allow-env, pol/allow-env
+      bind timeout-ms, pol/timeout-ms
+      bind max-memory-mb, pol/max-memory-mb
+      bind work-dir, work-dir
+      bind max-output-bytes, pol/max-output-bytes
+
+task resolve-node-executable
+  like text
+  mark async
+  mark private
+
+  save found, find-tool(<node>)
+  fork test, is-unequal(found, <>)
+    hold
+      back found
+  back <node>
+
 # spawn the server or script child cross-backend over @term/base/process/child (`keep-input` inherits stdin and pipes
 # stdout/stderr), forwarding `run/input/args` (`-- args`) and streaming its output lines through `follow-server-child`
 task boot-spawn-server
@@ -1471,7 +1554,19 @@ task boot-spawn-server
       bind run-path, run-path
       bind program-args, run/input/args
       bind node-options, env-variable(<NODE_OPTIONS>)
-  save proc, start-child(<node>, words, bind(directory, run/server-cwd), bind(keep-input, true))
+  save spawn-exe, <node>
+  save spawn-args, words
+  fork test, is-boot-sandboxed(run/input)
+    hold
+      save node-bin, resolve-node-executable()
+      save pol, boot-sandbox-policy(run/input, run-path, run/server-cwd, node-bin)
+      save cmd, prepare-os-sandbox-launch(node-bin, words, pol)
+      fork test, not(cmd/ok)
+        hold
+          halt <{cmd/error}>
+      save spawn-exe, cmd/executable
+      save spawn-args, cmd/args
+  save proc, start-child(spawn-exe, spawn-args, bind(directory, run/server-cwd), bind(keep-input, true))
   save status, json-object()
   save run/child, status
   save run/process, make(some, proc)
@@ -1706,7 +1801,7 @@ task call-boot
             hold
               facts/push(<--out>)
           open-typed-run(make(run-opening, bind(verb, <boot>), bind(root, input/root), bind(facts, facts), bind(counts, no-tallies())))
-      save asked, make(boot-ask, bind(root, input/root), bind(mode, input/mode), bind(entry, entry), bind(env, input/env), bind(port, input/port), bind(remote, input/remote), bind(remote-token, input/remote-token), bind(args, input/args), bind(out, input/out))
+      save asked, make(boot-ask, bind(root, input/root), bind(mode, input/mode), bind(entry, entry), bind(env, input/env), bind(port, input/port), bind(remote, input/remote), bind(remote-token, input/remote-token), bind(args, input/args), bind(out, input/out), bind(sandbox, input/sandbox), bind(allow-read, input/allow-read), bind(allow-write, input/allow-write), bind(allow-net, input/allow-net))
       fork
         mark unsafe
         boot-entry(asked, owned)
@@ -1731,6 +1826,25 @@ task boot-entry
       save there, path-exists(entry)
   fork test, there
     hold
+      # Direct WebAssembly execution via `--sandbox=wasm` on a `.wasm` entry
+      fork test, and(is-equal(parse-sandbox-mode(input/sandbox), <wasm>), ends-with(entry, <.wasm>))
+        hold
+          fork test, owned
+            hold
+              close-typed-run(make(run-closing, bind(verdict, <wasm sandbox>), bind(counts, no-tallies()), bind(silent, true)))
+          save pol, boot-sandbox-policy(input, <>, cwd, <>)
+          save wres, run-sandboxed-wasm(entry, pol, input/args)
+          fork test, is-unequal(wres/stdout, <>)
+            hold
+              print-data-out(wres/stdout)
+          fork test, is-unequal(wres/stderr, <>)
+            hold
+              print-raw-error(wres/stderr)
+          fork test, and(not(wres/ok), and(is-unequal(wres/error, <>), is-equal(wres/stderr, <>)))
+            hold
+              print-raw-error(<{wres/error}\n>)
+          end-boot(wres/exit-code)
+          back
       boot-found
         bind input, input
         bind owned, owned
@@ -1795,7 +1909,7 @@ task boot-found
       save script-home, script-cache-dir(entry)
       save cache-root, script-home
   # fast path for repeat `term run` / `term boot` on unchanged files: skip resolver, build graph, bundler, and port probe
-  fork test, and(is-equal(input/out, <>), and(is-equal(input/remote, <>), and(is-equal(env, <node>), not(boot-merged-forced()))))
+  fork test, and(not(is-boot-sandboxed(input)), and(is-equal(input/out, <>), and(is-equal(input/remote, <>), and(is-equal(env, <node>), not(boot-merged-forced())))))
     hold
       sift read-boot-latest(boot-latest-path-for(project-root, script-home), entry, env, boot-current-mode())
         case some
@@ -1962,6 +2076,21 @@ task run-command-line
       bind run-path, run-path
       bind program-args, run/input/args
       bind node-options, env-variable(<NODE_OPTIONS>)
+  fork test, is-boot-sandboxed(run/input)
+    hold
+      fork test, is-equal(parse-sandbox-mode(run/input/sandbox), <wasm>)
+        hold
+          print-raw-error(<--sandbox=wasm requires a .wasm module (compile with `term build --emit wasm <file.tree>` or use `--sandbox=os` for OS-level confinement)\n>)
+          end-boot(2)
+          back
+      save node-bin, resolve-node-executable()
+      save pol, boot-sandbox-policy(run/input, run-path, run/input/root, node-bin)
+      save sb-res, run-os-sandboxed-attached(node-bin, words, pol)
+      fork test, and(not(sb-res/ok), is-unequal(sb-res/error, <>))
+        hold
+          print-raw-error(<{sb-res/error}\n>)
+      end-boot(sb-res/exit-code)
+      back
   save code, run-on-terminal(<node>, words, run/input/root)
   end-boot(code)
 
