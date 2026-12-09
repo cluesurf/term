@@ -571,25 +571,23 @@ module.exports = grammar({
     path_expression: $ => choice(
       // Bare root route: `/`
       '/',
-      // Absolute route path: `/users`, `/users/{id}`
-      prec.left(2, seq(
+      // Absolute route path: `/users`, `/api/todos/:id`
+      prec.right(4, seq(
         '/',
         $._path_segment,
-        repeat(seq(token.immediate('/'), $._path_segment)),
+        repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
-      // Relative path: `./grid`, `../code/grid`
-      prec.left(2, seq(
+      // Relative path: `./grid`, `./code/boot`, `../code/grid`
+      prec.right(4, seq(
         choice('./', '../'),
-        optional(seq(
-          $._path_segment,
-          repeat(seq(token.immediate('/'), $._path_segment)),
-        )),
+        $._path_segment,
+        repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
       // Scoped package path: `@term/base/list`, `@scope/pkg`
-      prec.left(2, seq(
+      prec.right(4, seq(
         '@',
         $._path_segment,
-        repeat(seq(token.immediate('/'), $._path_segment)),
+        repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
       // Member / slash path: `grid/cells`, `compute-stats(x)/alive`, `text-depths/{idx}`
       prec.left(2, seq(

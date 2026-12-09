@@ -282,23 +282,43 @@ bool tree_sitter_tree_external_scanner_scan(
     return false;
   }
 
-  /* 2. Handle INDENT / DEDENT at the start of a line or at EOF. */
+  /* 2. Handle INDENT / DEDENT at the start of a line, after a comment line, or at EOF. */
   if ((valid_symbols[INDENT] || valid_symbols[DEDENT]) &&
-      (lexer->get_column(lexer) == 0 || lexer->eof(lexer))) {
+      (lexer->get_column(lexer) == 0 ||
+       lexer->lookahead == '\n' ||
+       lexer->lookahead == '\r' ||
+       lexer->eof(lexer))) {
     lexer->mark_end(lexer);
 
+    /* Skip any trailing newline from a preceding comment plus any blank lines,
+       measuring the indentation of the next non-blank line. */
     uint16_t indent_length = 0;
-    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
-      if (lexer->lookahead == '\t') {
-        indent_length = (uint16_t)(indent_length + 2);
-      } else {
-        indent_length++;
+    for (;;) {
+      indent_length = 0;
+      while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+        if (lexer->lookahead == '\t') {
+          indent_length = (uint16_t)(indent_length + 2);
+        } else {
+          indent_length++;
+        }
+        skip(lexer);
       }
-      skip(lexer);
+      if (lexer->lookahead == '\r') {
+        skip(lexer);
+        if (lexer->lookahead == '\n') {
+          skip(lexer);
+        }
+        continue;
+      }
+      if (lexer->lookahead == '\n') {
+        skip(lexer);
+        continue;
+      }
+      break;
     }
 
-    /* Blank lines and comment-only lines never change indentation depth. */
-    if (lexer->lookahead == '\n' || lexer->lookahead == '\r' || lexer->lookahead == '#') {
+    /* Comment-only lines never change indentation depth; let extras consume the comment. */
+    if (lexer->lookahead == '#') {
       return false;
     }
 
