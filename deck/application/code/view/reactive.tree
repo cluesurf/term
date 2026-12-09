@@ -8,6 +8,20 @@ load @term/base/list
   find get
   find is-empty
 
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/exception
+  find exception
+  find failure
+
+load @term/base/task
+  find handle
+  find spawn
+
 load ../report
   find report-raise
 
@@ -63,6 +77,69 @@ host owners
   like list
     like owner
 
+# a recorded dependency on a computed node at the version seen during the consumer's last run
+form dep-record
+  mark shared
+  link node, like computed-node
+  link version, like number
+
+# non-generic push-pull graph node shared by a typed `computed t`. Tracks dirty/check states, value version for
+# equality cutoff, upstream computed dependencies, and downstream computed/effect subscribers.
+form computed-node
+  mark shared
+  link id, like number
+  link dirty, like boolean
+  link check, like boolean
+  link computing, like boolean
+  link version, like number
+  link invalidator, like effect
+  link recompute
+    like task
+      like boolean
+      halt exception
+  link dep-computeds
+    like list
+      like dep-record
+  link downstream-computeds
+    like list
+      like computed-node
+  link downstream-effects
+    like list
+      like effect
+
+# a lazy memoized derived signal with push-pull dirty marking and equality cutoff
+form computed
+  mark shared
+  head t
+  link node, like computed-node
+  link cached
+    like maybe t
+
+# typed async lifecycle state for `resource t`
+form resource-state
+  head t
+  case loading
+  case ready
+    link value, like t
+  case failed
+    link error, like text
+
+# an async reactive data source with monotonic request-token stale-response protection
+form resource
+  mark shared
+  head t
+  link state
+    like signal
+      like resource-state t
+  link fetcher
+    like task
+      mark async
+      like t
+  link token, like number
+  link pending
+    like maybe
+      like handle boolean
+
 # batching defers effect runs until a batch completes (one update pass for many writes); pausing suppresses tracking
 # so an untracked read does not subscribe the running effect. One mutable cell holds both flags plus the deferred queue,
 # and the number the next effect made takes as its id. `mark shared`, as signal and effect: on Rust a host of a value
@@ -71,19 +148,40 @@ host owners
 form react-flags
   mark shared
   link batching, like boolean
+  link batch-depth, like number
   link paused, like boolean
   link queue
     like list
       like effect
   link next-id, like number
+  link computeds
+    like hash
+      like number
+      like computed-node
+  link effect-deps
+    like hash
+      like number
+      like list
+        like dep-record
+  link direct-dirty
+    like hash
+      like number
+      like boolean
 
 host flags
   make react-flags
     bind batching, false
+    bind batch-depth, 0
     bind paused, false
     bind queue
       make list
     bind next-id, 0
+    bind computeds
+      make hash
+    bind effect-deps
+      make hash
+    bind direct-dirty
+      make hash
 
 # `like signal t`, never a bare `like signal`: a bare generic form in a signature is seeded ONE fresh variable that is
 # not one of the task's generics, so every call shares it and the first call to bind it decides it for the whole
@@ -121,23 +219,50 @@ task write-signal
     make list
   # a write is always one update pass. In a batch its effects join the batch's queue. Outside one it is a batch of its
   # own: its effects are queued and flushed before the write returns, so an effect a flushed memo writes to joins the
-  # queue and runs once, after every memo of the pass. Running each effect at once, as until 2026-12-02, let a diamond
-  # (a read by two memos, both read by one effect) run the effect between the two memos, with one of them stale
-  # (item term-self-host-001-2139)
+  # queue and runs once, after every memo of the pass. Computed observers are marked dirty in the push phase and
+  # lazily pulled when read or when verifying queued downstream effects.
   fork test
     hook test
       read flags/batching
     hook hold
-      call queue-effects
-        bind effects, read subscribers
+      call notify-subscribers
+        bind subscribers, read subscribers
     hook miss
       save flags/batching, true
-      call queue-effects
-        bind effects, read subscribers
+      save flags/batch-depth
+        call add
+          read flags/batch-depth
+          code 1
+      call notify-subscribers
+        bind subscribers, read subscribers
       call flush-effects
-      save flags/batching, false
+      save flags/batch-depth
+        call subtract
+          read flags/batch-depth
+          code 1
+      fork test
+        hook test
+          call is-equal
+            read flags/batch-depth
+            code 0
+        hook hold
+          save flags/batching, false
 
-# queue each effect for the batch's flush, once however many writes reach it
+# queue one effect for the batch's flush, deduplicated via `queued`
+task queue-effect
+  take observer, like effect
+  fork test
+    hook test
+      call is-equal
+        read observer/queued
+        false
+    hook hold
+      save observer/queued, true
+      call push
+        bind list, read flags/queue
+        bind item, read observer
+
+# queue each effect for the batch's flush, once however many writes reach it (marks direct-dirty for signal writes)
 task queue-effects
   take effects
     like list
@@ -145,16 +270,426 @@ task queue-effects
   walk list, read effects
     hook next
       take site, name observer
+      call flags/direct-dirty/set
+        read observer/id
+        true
+      call queue-effect
+        bind observer, read observer
+
+# push phase for a signal write: mark computed subscribers dirty (without recomputing yet) and queue user effects
+task notify-subscribers
+  take subscribers
+    like list
+      like effect
+  walk list, read subscribers
+    hook next
+      take site, name observer
       fork test
         hook test
-          read observer/queued
+          call flags/computeds/has
+            read observer/id
         hook hold
-          save skip, code 0
+          save node
+            call flags/computeds/get
+              read observer/id
+          call mark-computed-dirty
+            bind node, read node
         hook miss
-          save observer/queued, true
+          call flags/direct-dirty/set
+            read observer/id
+            true
+          call queue-effect
+            bind observer, read observer
+
+# mark a computed node dirty (a direct signal it read changed) and propagate `check` to downstream computeds/effects
+task mark-computed-dirty
+  take node, like computed-node
+  save already-notified
+    meet or
+      read node/dirty
+      read node/check
+  save node/dirty, true
+  fork test
+    hook test
+      call is-equal
+        read already-notified
+        false
+    hook hold
+      call propagate-computed-check
+        bind node, read node
+
+# propagate `check` down computed edges and queue downstream effects (without setting `direct-dirty`)
+task propagate-computed-check
+  take node, like computed-node
+  walk list, read node/downstream-computeds
+    hook next
+      take site, name child
+      fork test
+        hook test
+          meet and
+            call is-equal
+              read child/dirty
+              false
+            call is-equal
+              read child/check
+              false
+        hook hold
+          save child/check, true
+          call propagate-computed-check
+            bind node, read child
+  walk list, read node/downstream-effects
+    hook next
+      take site, name observer
+      call queue-effect
+        bind observer, read observer
+
+# remove `effect` from the `downstream-effects` lists of its previously tracked computeds
+task detach-effect-computeds
+  take target, like effect
+  fork test
+    hook test
+      call flags/effect-deps/has
+        read target/id
+    hook hold
+      save old-deps
+        call flags/effect-deps/get
+          read target/id
+      walk list, read old-deps
+        hook next
+          take site, name dep
+          save kept
+            make list
+          walk list, read dep/node/downstream-effects
+            hook next
+              take site, name sub
+              fork test
+                hook test
+                  call is-unequal
+                    read sub/id
+                    read target/id
+                hook hold
+                  call push
+                    bind list, read kept
+                    bind item, read sub
+          save dep/node/downstream-effects, read kept
+      call flags/effect-deps/delete
+        read target/id
+
+# remove `node` from the `downstream-computeds` lists of its previously tracked upstream computeds
+task detach-computed-deps
+  take node, like computed-node
+  walk list, read node/dep-computeds
+    hook next
+      take site, name dep
+      save kept
+        make list
+      walk list, read dep/node/downstream-computeds
+        hook next
+          take site, name sub
+          fork test
+            hook test
+              call is-unequal
+                read sub/id
+                read node/id
+            hook hold
+              call push
+                bind list, read kept
+                bind item, read sub
+      save dep/node/downstream-computeds, read kept
+  save node/dep-computeds
+    make list
+
+# check whether a queued effect actually needs to re-run: true if any directly-read signal changed, or if pulling
+# any tracked computed dependency produced a new version (equality cutoff skips unchanged computeds)
+task should-run-effect
+  take target, like effect
+  like boolean
+  fork test
+    hook test
+      call flags/direct-dirty/has
+        read target/id
+    hook hold
+      call flags/direct-dirty/delete
+        read target/id
+      send back, true
+  fork test
+    hook test
+      call flags/effect-deps/has
+        read target/id
+    hook hold
+      save deps
+        call flags/effect-deps/get
+          read target/id
+      save changed, false
+      walk list, read deps
+        hook next
+          take site, name dep
+          fork test
+            hook test
+              call is-equal
+                read changed
+                false
+            hook hold
+              call ensure-computed
+                bind node, read dep/node
+              fork test
+                hook test
+                  call is-unequal
+                    read dep/node/version
+                    read dep/version
+                hook hold
+                  save changed, true
+      send back, read changed
+  send back, true
+
+# extract the specific message from a caught exception (`thing` for `failure`, else `note`)
+task exception-message
+  take problem, like exception
+  like text
+  sift problem
+    case failure
+      fork test
+        hook test
+          call is-above
+            read problem/link/thing/length
+            code 0
+        hook hold
+          send back, read problem/link/thing
+      send back, read problem/note
+    miss
+      send back, read problem/note
+
+# pull phase for a computed node: verify upstream versions if `check`, recompute only if actually dirty,
+# and bump `version` only when the new value differs from the cached one (equality cutoff)
+task ensure-computed
+  take node, like computed-node
+  fork test
+    hook test
+      read node/computing
+    hook hold
+      halt failure
+        bind thing, text <circular computed dependency>
+  fork test
+    hook test
+      meet and
+        call is-equal
+          read node/dirty
+          false
+        call is-equal
+          read node/check
+          false
+    hook hold
+      send back
+  fork test
+    hook test
+      call is-equal
+        read node/dirty
+        false
+    hook hold
+      save any-changed, false
+      walk list, read node/dep-computeds
+        hook next
+          take site, name dep
+          fork test
+            hook test
+              call is-equal
+                read any-changed
+                false
+            hook hold
+              call ensure-computed
+                bind node, read dep/node
+              fork test
+                hook test
+                  call is-unequal
+                    read dep/node/version
+                    read dep/version
+                hook hold
+                  save any-changed, true
+      fork test
+        hook test
+          call is-equal
+            read any-changed
+            false
+        hook hold
+          save node/check, false
+          send back
+      save node/dirty, true
+  call detach-computed-deps
+    bind node, read node
+  save node/dirty, false
+  save node/check, false
+  save node/computing, true
+  save was-paused, read flags/paused
+  save flags/paused, false
+  call push
+    bind list, read running
+    bind item, read node/invalidator
+  save did-fail, false
+  save fail-note, text <>
+  fork
+    mark unsafe
+    save changed, call node/recompute
+    fork test
+      hook test
+        read changed
+      hook hold
+        save node/version
+          call add
+            read node/version
+            code 1
+  halt take
+    take problem
+    save did-fail, true
+    save fail-note
+      call exception-message
+        bind problem, read problem
+    save node/dirty, true
+  call pop
+    bind list, read running
+  save flags/paused, read was-paused
+  save node/computing, false
+  fork test
+    hook test
+      read did-fail
+    hook hold
+      halt failure
+        bind thing, read fail-note
+
+# subscribe the currently running consumer (effect or outer computed) to `node` at its current version
+task track-computed
+  take node, like computed-node
+  fork test
+    hook test
+      read flags/paused
+    hook hold
+      send back
+  fork test
+    hook test
+      call is-empty, read running
+    hook hold
+      send back
+  save index
+    call subtract
+      read running/length
+      code 1
+  save current
+    call get
+      read running
+      read index
+  fork test
+    hook test
+      call flags/computeds/has
+        read current/id
+    hook hold
+      save outer
+        call flags/computeds/get
+          read current/id
+      save has-down, false
+      walk list, read node/downstream-computeds
+        hook next
+          take site, name sub
+          fork test
+            hook test
+              call is-equal
+                read sub/id
+                read outer/id
+            hook hold
+              save has-down, true
+      fork test
+        hook test
+          call is-equal
+            read has-down
+            false
+        hook hold
           call push
-            bind list, read flags/queue
-            bind item, read observer
+            bind list, read node/downstream-computeds
+            bind item, read outer
+      save has-dep, false
+      walk list, read outer/dep-computeds
+        hook next
+          take site, name rec
+          fork test
+            hook test
+              call is-equal
+                read rec/node/id
+                read node/id
+            hook hold
+              save rec/version, read node/version
+              save has-dep, true
+      fork test
+        hook test
+          call is-equal
+            read has-dep
+            false
+        hook hold
+          call push
+            bind list, read outer/dep-computeds
+            bind item
+              make dep-record
+                bind node, read node
+                bind version, read node/version
+    hook miss
+      save has-eff, false
+      walk list, read node/downstream-effects
+        hook next
+          take site, name sub
+          fork test
+            hook test
+              call is-equal
+                read sub/id
+                read current/id
+            hook hold
+              save has-eff, true
+      fork test
+        hook test
+          call is-equal
+            read has-eff
+            false
+        hook hold
+          call push
+            bind list, read node/downstream-effects
+            bind item, read current
+      fork test
+        hook test
+          call is-equal
+            call flags/effect-deps/has
+              read current/id
+            false
+        hook hold
+          save fresh-deps
+            like list
+              like dep-record
+            make list
+          call flags/effect-deps/set
+            read current/id
+            read fresh-deps
+      save eff-deps
+        call flags/effect-deps/get
+          read current/id
+      save has-rec, false
+      walk list, read eff-deps
+        hook next
+          take site, name rec
+          fork test
+            hook test
+              call is-equal
+                read rec/node/id
+                read node/id
+            hook hold
+              save rec/version, read node/version
+              save has-rec, true
+      fork test
+        hook test
+          call is-equal
+            read has-rec
+            false
+        hook hold
+          call push
+            bind list, read eff-deps
+            bind item
+              make dep-record
+                bind node, read node
+                bind version, read node/version
 
 # run the queued effects in order, walking the queue as it grows (batching stays on, so an effect a flushed effect
 # writes to joins it), then empty it
@@ -171,8 +706,19 @@ task flush-effects
           read flags/queue
           read at
       save effect/queued, false
-      call run-effect
-        bind effect, read effect
+      fork test
+        hook test
+          read effect/live
+        hook hold
+          fork test
+            hook test
+              call should-run-effect
+                bind target, read effect
+            hook hold
+              call detach-effect-computeds
+                bind target, read effect
+              call run-effect
+                bind effect, read effect
       save at
         call add
           read at
@@ -198,10 +744,10 @@ task make-effect
   # register the effect to the innermost open scope, if any, so it can be disposed with that scope
   fork test
     hook test
-      call is-empty, read owners
+      call is-equal
+        call is-empty, read owners
+        false
     hook hold
-      save skip, code 0
-    hook miss
       # the list's `get`, POSITIONAL: a labelled `bind self` is checked against a top-level `get` (the HTTP
       # client's), where a positional call is dispatched on the list it is given
       save top
@@ -225,10 +771,10 @@ task on-cleanup
       halt exception
   fork test
     hook test
-      call is-empty, read owners
+      call is-equal
+        call is-empty, read owners
+        false
     hook hold
-      save skip, code 0
-    hook miss
       save top
         call get
           read owners
@@ -269,8 +815,6 @@ task run-effect
       call pop
         bind list, read running
       save flags/paused, read was-paused
-    hook miss
-      save skip, code 0
 
 # open a new ownership scope and return its handle; effects and cleanups created until it closes register to it
 task open-scope
@@ -299,6 +843,10 @@ task dispose-scope
     hook next
       take site, name member
       save member/live, false
+      call detach-effect-computeds
+        bind target, read member
+      call flags/direct-dirty/delete
+        read member/id
   # a cleanup that raises is reported, and the cleanups after it still run
   walk list, read scope/cleanups
     hook next
@@ -367,16 +915,16 @@ task track
   take signal, like signal t
   fork test
     hook test
-      read flags/paused
+      call is-equal
+        read flags/paused
+        false
     hook hold
-      save skip, code 0
-    hook miss
       fork test
         hook test
-          call is-empty, read running
+          call is-equal
+            call is-empty, read running
+            false
         hook hold
-          save skip, code 0
-        hook miss
           save index
             call subtract
               read running/length
@@ -398,10 +946,10 @@ task track
                   save known, true
           fork test
             hook test
-              read known
+              call is-equal
+                read known
+                false
             hook hold
-              save skip, code 0
-            hook miss
               call push
                 bind list, read signal/observers
                 bind item, read current
@@ -413,16 +961,48 @@ task track
 # queue. A batch inside another leaves its writes to the outer one's flush.
 task batch
   take body, like task
+  save flags/batch-depth
+    call add
+      read flags/batch-depth
+      code 1
+  save flags/batching, true
+  save did-fail, false
+  save fail-note, text <>
+  fork
+    mark unsafe
+    call body
+  halt take
+    take problem
+    save did-fail, true
+    save fail-note
+      call exception-message
+        bind problem, read problem
   fork test
     hook test
-      read flags/batching
+      call is-equal
+        read flags/batch-depth
+        code 1
     hook hold
-      call body
-    hook miss
-      save flags/batching, true
-      call body
-      call flush-effects
+      fork test
+        hook test
+          call is-equal
+            read did-fail
+            false
+        hook hold
+          call flush-effects
+      save flags/batch-depth, code 0
       save flags/batching, false
+    hook miss
+      save flags/batch-depth
+        call subtract
+          read flags/batch-depth
+          code 1
+  fork test
+    hook test
+      read did-fail
+    hook hold
+      halt failure
+        bind thing, read fail-note
 
 # read signals in `body` without subscribing the running effect to them (Solid untrack). The pause is put back as it
 # was, so an `untrack` inside another leaves the outer one paused. An effect made in `body` still tracks its own reads
@@ -446,3 +1026,244 @@ task on-mount
   save flags/paused, true
   call body
   save flags/paused, read was-paused
+
+# create a lazy memoized derived signal (`computed t`) with push-pull dirty propagation and equality cutoff.
+# Does not evaluate `compute` until `read-computed` is first called, only recomputes when an upstream dependency
+# actually changes, and only propagates downstream when the newly computed value differs from the cached value.
+task make-computed
+  head t
+  take compute
+    like task
+      like t
+  like computed t
+  save id, read flags/next-id
+  save flags/next-id
+    call add
+      read flags/next-id
+      code 1
+  save invalidator
+    make effect
+      bind run
+        task computed-invalidator-noop
+          read id
+      bind live, true
+      bind queued, false
+      bind id, read id
+  save node
+    make computed-node
+      bind id, read id
+      bind dirty, true
+      bind check, false
+      bind computing, false
+      bind version, code 0
+      bind invalidator, read invalidator
+      bind recompute
+        task computed-recompute-placeholder
+          like boolean
+          send back, false
+      bind dep-computeds
+        make list
+      bind downstream-computeds
+        make list
+      bind downstream-effects
+        make list
+  save comp
+    make computed
+      bind node, read node
+      bind cached
+        make none
+  save node/recompute
+    task computed-recompute-body
+      like boolean
+      save next, call compute
+      save prev-box, read comp/cached
+      sift prev-box
+        case some
+          link prev
+          fork test
+            hook test
+              call is-equal
+                read prev
+                read next
+            hook hold
+              send back, false
+          save comp/cached
+            make some
+              bind value, read next
+          send back, true
+        case none
+          save comp/cached
+            make some
+              bind value, read next
+          send back, true
+  call flags/computeds/set
+    read id
+    read node
+  send back, read comp
+
+# lazily pull the latest value of a `computed t`, subscribing the active effect or outer computed to its version
+task read-computed
+  head t
+  take self, like computed t
+  like t
+  call ensure-computed
+    bind node, read self/node
+  call track-computed
+    bind node, read self/node
+  save held, read self/cached
+  sift held
+    case some
+      link value
+      send back, read value
+    case none
+      halt failure
+        bind thing, text <computed value not initialized>
+
+# create an async reactive resource (`resource t`) and kick off its initial fetch. Its state signal transitions
+# between `loading`, `ready`, and `failed`, with monotonic token guards against stale in-flight completions.
+task make-resource
+  head t
+  take fetcher
+    like task
+      mark async
+      like t
+  like resource t
+  save initial
+    like resource-state t
+    make loading
+  save state-sig
+    call make-signal
+      bind value, read initial
+  save res
+    make resource
+      bind state, read state-sig
+      bind fetcher, read fetcher
+      bind token, code 0
+      bind pending
+        make none
+  call reload-resource
+    bind self, read res
+  send back, read res
+
+# trigger a fresh fetch for `resource t`, cancelling any previous in-flight handle and bumping the request token
+# so an older resolution can never overwrite a newer result
+task reload-resource
+  head t
+  take self, like resource t
+  save request-id
+    call add
+      read self/token
+      code 1
+  save self/token, read request-id
+  save prior, read self/pending
+  sift prior
+    case some
+      link job
+      call job/cancel
+    case none
+      read request-id
+  save loading-state
+    like resource-state t
+    make loading
+  call write-signal
+    bind self, read self/state
+    bind value, read loading-state
+  save job
+    call spawn
+      task run-resource-fetch
+        mark async
+        like boolean
+        save did-fail, false
+        save fail-note, text <>
+        save fetched-box
+          like maybe t
+          make none
+        fork
+          mark unsafe
+          save fetched
+            call self/fetcher
+              wait true
+          save fetched-box
+            make some
+              bind value, read fetched
+        halt take
+          take problem
+          save did-fail, true
+          save fail-note
+            call exception-message
+              bind problem, read problem
+        fork test
+          hook test
+            call is-equal
+              read self/token
+              read request-id
+          hook hold
+            fork
+              mark unsafe
+              fork test
+                hook test
+                  read did-fail
+                hook hold
+                  save failed-state
+                    like resource-state t
+                    make failed
+                      bind error, read fail-note
+                  call write-signal
+                    bind self, read self/state
+                    bind value, read failed-state
+                hook miss
+                  sift fetched-box
+                    case some
+                      link val
+                      save ready-state
+                        like resource-state t
+                        make ready
+                          bind value, read val
+                      call write-signal
+                        bind self, read self/state
+                        bind value, read ready-state
+                    case none
+                      save empty-err
+                        like resource-state t
+                        make failed
+                          bind error, text <resource fetcher returned no value>
+                      call write-signal
+                        bind self, read self/state
+                        bind value, read empty-err
+            halt take
+              take update-problem
+              call report-raise
+                text <resource>
+                read update-problem
+        send back, true
+  save self/pending
+    make some
+      bind value, read job
+
+# read the current `resource-state t` reactively, subscribing the active effect or computed
+task read-resource
+  head t
+  take self, like resource t
+  like resource-state t
+  send back
+    call read-signal
+      bind self, read self/state
+
+# await the currently active fetch of a `resource t`, ignoring cancellation from a superseding reload
+task wait-resource
+  head t
+  take self, like resource t
+  mark async
+  save active, read self/pending
+  sift active
+    case some
+      link job
+      fork
+        mark unsafe
+        call job/wait
+          wait true
+      halt take
+        take problem
+        read problem
+    case none
+      read self/token

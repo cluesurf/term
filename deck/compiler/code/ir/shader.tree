@@ -1,0 +1,2427 @@
+# Typed Shader IR: a single typed, validated intermediate representation for GPU shaders that
+# lowers cleanly into WebGPU WGSL (`compile/wgsl.tree`) and WebGL2 / Vulkan GLSL (`compile/glsl.tree`).
+#
+# Enforces GPU-safety invariants fail-closed at compile time:
+#   - no string literals or `text` types
+#   - no dynamic heap allocations (`make list`, `make hash`, closures)
+#   - no direct or mutual recursion
+#   - no duplicate `@group/@binding` or `@location` slots
+#   - canonical mapping of Term math and texture calls to portable Shader IR operations
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find char-at
+  find char-code-at
+  find char-count
+  find contains
+  find index-of
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-upper-case
+
+load ../parser/diagnostic
+  find position, name source-position
+  find span
+
+load ../compile/node
+  find assign-op
+  find binary-op
+  find expression
+  find expression-span
+  find expression-type
+  find field-value
+  find form-field
+  find function-param
+  find statement
+  find statement-branch
+  find statement-span
+  find type
+  find unary-op
+  find value-branch
+
+load ./monomorphize
+  find monomorphize
+
+# ---- Shader IR types ----
+
+form shader-type
+  case f32
+  case i32
+  case u32
+  case bool
+  case void-type
+  case vec2
+  case vec3
+  case vec4
+  case ivec2
+  case ivec3
+  case ivec4
+  case uvec2
+  case uvec3
+  case uvec4
+  case mat2
+  case mat3
+  case mat4
+  case texture-2d
+  case sampler
+  case array
+    link element, like shader-type
+    link size
+      like maybe, like number
+      need false
+  case struct
+    link name, like text
+
+# ---- stages, bindings, IO, and structs ----
+
+form shader-stage
+  case vertex
+  case fragment
+  case compute
+    link workgroup-x, like number
+    link workgroup-y, like number
+    link workgroup-z, like number
+
+form shader-binding-kind
+  mark text
+  case uniform, text <uniform>
+  case storage-read, text <storage-read>
+  case storage-read-write, text <storage-read-write>
+  case texture, text <texture>
+  case sampler, text <sampler>
+
+form shader-binding
+  link name, like text
+  link kind, like shader-binding-kind
+  link group, like number
+  link binding, like number
+  link value-type, like shader-type
+  link span, like span
+
+form shader-builtin
+  mark text
+  case clip-position, text <position>
+  case vertex-index, text <vertex-index>
+  case instance-index, text <instance-index>
+  case frag-coord, text <frag-coord>
+  case global-invocation-id, text <global-invocation-id>
+  case local-invocation-id, text <local-invocation-id>
+  case workgroup-id, text <workgroup-id>
+
+form shader-io-direction
+  mark text
+  case input, text <input>
+  case output, text <output>
+
+form shader-io-slot
+  case location
+    link index, like number
+  case builtin
+    link name, like shader-builtin
+
+form shader-io
+  link name, like text
+  link value-type, like shader-type
+  link direction, like shader-io-direction
+  link slot, like shader-io-slot
+  link span, like span
+
+form shader-struct-field
+  link name, like text
+  link value-type, like shader-type
+  link slot
+    like maybe, like shader-io-slot
+    need false
+
+form shader-struct
+  link name, like text
+  link fields, like list, like shader-struct-field
+  link span, like span
+
+form shader-param
+  link name, like text
+  link value-type, like shader-type
+  link slot
+    like maybe, like shader-io-slot
+    need false
+  link span, like span
+
+# ---- canonical shader operations, expressions, and statements ----
+
+form shader-op
+  mark text
+  case sin, text <sin>
+  case cos, text <cos>
+  case tan, text <tan>
+  case sqrt, text <sqrt>
+  case abs, text <abs>
+  case min, text <min>
+  case max, text <max>
+  case clamp, text <clamp>
+  case mix, text <mix>
+  case dot, text <dot>
+  case cross, text <cross>
+  case normalize, text <normalize>
+  case length, text <length>
+  case pow, text <pow>
+  case exp, text <exp>
+  case log, text <log>
+  case floor, text <floor>
+  case ceil, text <ceil>
+  case fract, text <fract>
+  case step-edge, text <step>
+  case smoothstep, text <smoothstep>
+  case texture-sample, text <texture-sample>
+
+form shader-expr
+  case int-lit
+    link value, like number
+    link unsigned, like boolean
+    link span, like span
+  case float-lit
+    link value, like float
+    link span, like span
+  case bool-lit
+    link value, like boolean
+    link span, like span
+  case var-ref
+    link name, like text
+    link span, like span
+  case unary
+    link op, like unary-op
+    link operand, like shader-expr
+    link span, like span
+  case binary
+    link op, like binary-op
+    link left, like shader-expr
+    link right, like shader-expr
+    link span, like span
+  case field
+    link target, like shader-expr
+    link name, like text
+    link span, like span
+  case index
+    link target, like shader-expr
+    link index, like shader-expr
+    link span, like span
+  case construct
+    link value-type, like shader-type
+    link args, like list, like shader-expr
+    link span, like span
+  case builtin-call
+    link op, like shader-op
+    link args, like list, like shader-expr
+    link span, like span
+  case fn-call
+    link name, like text
+    link args, like list, like shader-expr
+    link span, like span
+  case select
+    link cond, like shader-expr
+    link then-val, like shader-expr
+    link else-val, like shader-expr
+    link span, like span
+  case invalid
+    link reason, like text
+    link span, like span
+
+form shader-branch
+  link cond, like shader-expr
+  link body, like list, like shader-stmt
+
+form shader-stmt
+  case var-decl
+    link name, like text
+    link mutable, like boolean
+    link value-type
+      like maybe, like shader-type
+      need false
+    link init, like shader-expr
+    link span, like span
+  case assign
+    link target, like shader-expr
+    link op, like assign-op
+    link value, like shader-expr
+    link span, like span
+  case expr-stmt
+    link expr, like shader-expr
+    link span, like span
+  case return-stmt
+    link value
+      like maybe, like shader-expr
+      need false
+    link span, like span
+  case if-stmt
+    link branches, like list, like shader-branch
+    link otherwise
+      like maybe, like list, like shader-stmt
+      need false
+    link span, like span
+  case while-stmt
+    link cond, like shader-expr
+    link body, like list, like shader-stmt
+    link span, like span
+  case break-stmt
+    link span, like span
+  case continue-stmt
+    link span, like span
+
+form shader-function
+  link name, like text
+  link stage
+    like maybe, like shader-stage
+    need false
+  link params, like list, like shader-param
+  link inputs, like list, like shader-io
+  link outputs, like list, like shader-io
+  link return-type, like shader-type
+  link return-slot
+    like maybe, like shader-io-slot
+    need false
+  link body, like list, like shader-stmt
+  link span, like span
+
+form shader-diagnostic
+  link code, like text
+  link message, like text
+  link hint, like text
+  link span, like span
+
+form shader-module
+  link structs, like list, like shader-struct
+  link bindings, like list, like shader-binding
+  link functions, like list, like shader-function
+  link entrypoints, like list, like shader-function
+  link diagnostics, like list, like shader-diagnostic
+
+# ---- shared utilities for IR and emitters ----
+
+task shader-span-zero
+  like span
+
+  save p
+    make source-position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, p
+      bind end, p
+      bind file, make none
+
+task shader-snake
+  take name, like text
+  like text
+
+  back replace-all(name, <->, <_>)
+
+task shader-pascal
+  take name, like text
+  like text
+
+  save parts, split(replace-all(name, <_>, <->), <->)
+  save out, make list
+  walk parts
+    take part
+    fork test, is-above(char-count(part), 0)
+      hold
+        save first, to-upper-case(char-at(part, 0))
+        save rest, substring(part, 1, char-count(part))
+        push(out, <{first}{rest}>)
+  back join(out, <>)
+
+task shader-float-text
+  take value, like float
+  like text
+
+  save shown, <{value}>
+  save whole, contains(shown, <e+>)
+  save no-dot, not(contains(shown, <.>))
+  save no-exp, not(contains(shown, <e>))
+  save no-nan, not(contains(shown, <N>))
+  save no-inf, not(contains(shown, <I>))
+  fork test, and(and(no-dot, no-exp), and(no-nan, no-inf))
+    hold
+      save whole, true
+  fork test, whole
+    hold
+      back <{shown}.0>
+  back shown
+
+task find-shader-struct
+  take module, like shader-module
+  take name, like text
+  like maybe, like shader-struct
+
+  walk module/structs
+    take one
+    fork test, is-equal(one/name, name)
+      hold
+        back make(some, one)
+  back make none
+
+task is-builtin-shader-type-name
+  take name, like text
+  like boolean
+
+  fork test, or(or(is-equal(name, <f32>), is-equal(name, <i32>)), or(is-equal(name, <u32>), is-equal(name, <bool>)))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <float>), is-equal(name, <int>)), or(is-equal(name, <uint>), is-equal(name, <void>)))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <vec2>), is-equal(name, <vec3>)), is-equal(name, <vec4>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <vec2f>), is-equal(name, <vec3f>)), is-equal(name, <vec4f>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <ivec2>), is-equal(name, <ivec3>)), is-equal(name, <ivec4>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <vec2i>), is-equal(name, <vec3i>)), is-equal(name, <vec4i>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <uvec2>), is-equal(name, <uvec3>)), is-equal(name, <uvec4>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <vec2u>), is-equal(name, <vec3u>)), is-equal(name, <vec4u>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <mat2>), is-equal(name, <mat3>)), is-equal(name, <mat4>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <mat2x2>), is-equal(name, <mat3x3>)), is-equal(name, <mat4x4>))
+    hold
+      back true
+  fork test, or(or(is-equal(name, <texture-2d>), is-equal(name, <texture2d>)), or(is-equal(name, <sampler2d>), is-equal(name, <sampler>)))
+    hold
+      back true
+  back false
+
+# ---- lowering state & helpers ----
+
+form shader-lower-state
+  mark shared
+  link structs, like list, like shader-struct
+  link diagnostics, like list, like shader-diagnostic
+
+form shader-validate-state
+  mark shared
+  link diagnostics, like list, like shader-diagnostic
+
+form text-bag
+  mark shared
+  link items, like list, like text
+
+task push-lower-diag
+  take state, like shader-lower-state
+  take code, like text
+  take message, like text
+  take hint, like text
+  take at, like span
+  mark private
+
+  save item
+    make shader-diagnostic
+      bind code, code
+      bind message, message
+      bind hint, hint
+      bind span, at
+  push(state/diagnostics, item)
+
+task push-val-diag
+  take state, like shader-validate-state
+  take code, like text
+  take message, like text
+  take hint, like text
+  take at, like span
+  mark private
+
+  save item
+    make shader-diagnostic
+      bind code, code
+      bind message, message
+      bind hint, hint
+      bind span, at
+  push(state/diagnostics, item)
+
+task has-text-item
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take one
+    fork test, is-equal(one, target)
+      hold
+        back true
+  back false
+
+task parse-nonneg-int
+  take raw, like text
+  like maybe, like number
+  mark private
+
+  save len, char-count(raw)
+  fork test, is-equal(len, 0)
+    hold
+      back make none
+  save acc, 0
+  save i, 0
+  walk test
+    hook test, is-below(i, len)
+    hook hold
+      save code, char-code-at(raw, i)
+      fork test, or(is-below(code, 48), is-above(code, 57))
+        hold
+          back make none
+      save acc, add(multiply(acc, 10), subtract(code, 48))
+      save i, add(i, 1)
+  back make(some, acc)
+
+task builtin-from-name
+  take name, like text
+  like maybe, like shader-builtin
+  mark private
+
+  fork test, or(is-equal(name, <position>), is-equal(name, <clip-position>))
+    hold
+      back make(some, make clip-position)
+  fork test, is-equal(name, <clip-pos>)
+    hold
+      back make(some, make clip-position)
+  fork test, or(is-equal(name, <vertex-index>), is-equal(name, <vertex_index>))
+    hold
+      back make(some, make vertex-index)
+  fork test, or(is-equal(name, <instance-index>), is-equal(name, <instance_index>))
+    hold
+      back make(some, make instance-index)
+  fork test, or(is-equal(name, <frag-coord>), is-equal(name, <frag_coord>))
+    hold
+      back make(some, make frag-coord)
+  fork test, or(is-equal(name, <global-invocation-id>), is-equal(name, <global_invocation_id>))
+    hold
+      back make(some, make global-invocation-id)
+  fork test, or(is-equal(name, <local-invocation-id>), is-equal(name, <local_invocation_id>))
+    hold
+      back make(some, make local-invocation-id)
+  fork test, or(is-equal(name, <workgroup-id>), is-equal(name, <workgroup_id>))
+    hold
+      back make(some, make workgroup-id)
+  back make none
+
+task parse-slot-nick
+  take nick, like text
+  like maybe, like shader-io-slot
+  mark private
+
+  fork test, is-equal(nick, <>)
+    hold
+      back make none
+  save clean, nick
+  fork test, starts-with(clean, <@>)
+    hold
+      save clean, substring(clean, 1, char-count(clean))
+  fork test, starts-with(clean, <location:>)
+    hold
+      save num-text, substring(clean, 9, char-count(clean))
+      sift parse-nonneg-int(num-text)
+        case some
+          link idx
+          back make(some, make(location, bind(index, idx)))
+        case none
+          back make none
+  fork test, starts-with(clean, <location(>)
+    hold
+      save close-at, index-of(clean, <)>)
+      fork test, is-above(close-at, 9)
+        hold
+          save num-text, substring(clean, 9, close-at)
+          sift parse-nonneg-int(num-text)
+            case some
+              link idx
+              back make(some, make(location, bind(index, idx)))
+            case none
+              back make none
+      back make none
+  fork test, starts-with(clean, <builtin:>)
+    hold
+      save b-name, substring(clean, 8, char-count(clean))
+      sift builtin-from-name(b-name)
+        case some
+          link b
+          back make(some, make(builtin, bind(name, b)))
+        case none
+          back make none
+  fork test, starts-with(clean, <builtin(>)
+    hold
+      save close-at, index-of(clean, <)>)
+      fork test, is-above(close-at, 8)
+        hold
+          save b-name, substring(clean, 8, close-at)
+          sift builtin-from-name(b-name)
+            case some
+              link b
+              back make(some, make(builtin, bind(name, b)))
+            case none
+              back make none
+      back make none
+  sift builtin-from-name(clean)
+    case some
+      link b
+      back make(some, make(builtin, bind(name, b)))
+    case none
+      back make none
+
+task is-io-struct-name
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, or(is-equal(name, <vertex-in>), is-equal(name, <vertex-input>))
+    hold
+      back true
+  fork test, or(is-equal(name, <vertex-out>), is-equal(name, <vertex-output>))
+    hold
+      back true
+  fork test, or(is-equal(name, <fragment-in>), is-equal(name, <fragment-input>))
+    hold
+      back true
+  fork test, or(is-equal(name, <fragment-out>), is-equal(name, <fragment-output>))
+    hold
+      back true
+  back false
+
+# ---- type lowering ----
+
+task shader-type-from-name
+  take name, like text
+  like maybe, like shader-type
+  mark private
+
+  fork test, or(is-equal(name, <f32>), is-equal(name, <float>))
+    hold
+      back make(some, make f32)
+  fork test, or(is-equal(name, <i32>), is-equal(name, <int>))
+    hold
+      back make(some, make i32)
+  fork test, or(is-equal(name, <u32>), is-equal(name, <uint>))
+    hold
+      back make(some, make u32)
+  fork test, or(is-equal(name, <bool>), is-equal(name, <boolean>))
+    hold
+      back make(some, make bool)
+  fork test, or(is-equal(name, <void>), is-equal(name, <unit>))
+    hold
+      back make(some, make void-type)
+  fork test, or(is-equal(name, <vec2>), is-equal(name, <vec2f>))
+    hold
+      back make(some, make vec2)
+  fork test, or(is-equal(name, <vec3>), is-equal(name, <vec3f>))
+    hold
+      back make(some, make vec3)
+  fork test, or(is-equal(name, <vec4>), is-equal(name, <vec4f>))
+    hold
+      back make(some, make vec4)
+  fork test, or(is-equal(name, <ivec2>), is-equal(name, <vec2i>))
+    hold
+      back make(some, make ivec2)
+  fork test, or(is-equal(name, <ivec3>), is-equal(name, <vec3i>))
+    hold
+      back make(some, make ivec3)
+  fork test, or(is-equal(name, <ivec4>), is-equal(name, <vec4i>))
+    hold
+      back make(some, make ivec4)
+  fork test, or(is-equal(name, <uvec2>), is-equal(name, <vec2u>))
+    hold
+      back make(some, make uvec2)
+  fork test, or(is-equal(name, <uvec3>), is-equal(name, <vec3u>))
+    hold
+      back make(some, make uvec3)
+  fork test, or(is-equal(name, <uvec4>), is-equal(name, <vec4u>))
+    hold
+      back make(some, make uvec4)
+  fork test, or(is-equal(name, <mat2>), is-equal(name, <mat2x2>))
+    hold
+      back make(some, make mat2)
+  fork test, or(is-equal(name, <mat3>), is-equal(name, <mat3x3>))
+    hold
+      back make(some, make mat3)
+  fork test, or(is-equal(name, <mat4>), is-equal(name, <mat4x4>))
+    hold
+      back make(some, make mat4)
+  fork test, or(or(is-equal(name, <texture-2d>), is-equal(name, <texture2d>)), is-equal(name, <sampler2d>))
+    hold
+      back make(some, make texture-2d)
+  fork test, is-equal(name, <sampler>)
+    hold
+      back make(some, make sampler)
+  back make none
+
+task lower-type
+  take state, like shader-lower-state
+  take given, like type
+  take at, like span
+  like shader-type
+  mark private
+  mark roam
+
+  sift given
+    case float
+      back make f32
+    case number
+      link width
+      fork test, or(or(is-equal(width, <u32>), is-equal(width, <u16>)), is-equal(width, <u8>))
+        hold
+          back make u32
+      fork test, or(is-equal(width, <f32>), is-equal(width, <f64>))
+        hold
+          back make f32
+      back make i32
+    case boolean
+      back make bool
+    case unit
+      back make void-type
+    case string
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-string-forbidden>
+        bind message, <String or text types are not allowed inside GPU shaders.>
+        bind hint, <Replace text with a numeric shader type (f32, i32, u32, vec2..vec4, or mat2..mat4).>
+        bind at, at
+      back make i32
+    case map
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <Dynamic hash maps are not allowed inside GPU shaders.>
+        bind hint, <Replace hash maps with a fixed shader struct or a uniform/storage buffer binding.>
+        bind at, at
+      back make i32
+    case bytes
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <Dynamic byte buffers are not allowed inside GPU shaders.>
+        bind hint, <Bind a typed storage buffer of u32 or f32 elements instead.>
+        bind at, at
+      back make u32
+    case array
+      link element
+      save lowered, lower-type(state, element, at)
+      back
+        make array
+          bind element, lowered
+          bind size, make none
+    case named
+      link name
+      link args
+      fork test, or(is-equal(name, <text>), is-equal(name, <string>))
+        hold
+          call push-lower-diag
+            bind state, state
+            bind code, <shader-string-forbidden>
+            bind message, <String or text types are not allowed inside GPU shaders.>
+            bind hint, <Replace text with a numeric shader type (f32, i32, u32, vec2..vec4, or mat2..mat4).>
+            bind at, at
+          back make i32
+      fork test, or(is-equal(name, <hash>), is-equal(name, <map>))
+        hold
+          call push-lower-diag
+            bind state, state
+            bind code, <shader-heap-forbidden>
+            bind message, <Dynamic hash maps are not allowed inside GPU shaders.>
+            bind hint, <Replace hash maps with a fixed shader struct or a uniform/storage buffer binding.>
+            bind at, at
+          back make i32
+      fork test, or(is-equal(name, <array>), is-equal(name, <list>))
+        hold
+          save elem-types, make list
+          walk args
+            take one
+            push(elem-types, one)
+          fork test, is-above(elem-types/length, 0)
+            hold
+              save lowered, lower-type(state, get(elem-types, 0), at)
+              back
+                make array
+                  bind element, lowered
+                  bind size, make none
+          back
+            make array
+              bind element, make f32
+              bind size, make none
+      sift shader-type-from-name(name)
+        case some
+          link known
+          back known
+        case none
+          back
+            make struct
+              bind name, name
+    case function
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <First-class function values are not allowed inside GPU shaders.>
+        bind hint, <Call helper functions directly by name instead of passing closures.>
+        bind at, at
+      back make void-type
+    case dynamic
+      back make f32
+    case unknown
+      back make f32
+    case variable
+      back make f32
+
+task lower-maybe-type
+  take state, like shader-lower-state
+  take given, like maybe, like type
+  take fallback, like shader-type
+  take at, like span
+  like shader-type
+  mark private
+
+  sift given
+    case some
+      link inner
+      back lower-type(state, inner, at)
+    case none
+      back fallback
+
+# ---- canonical op lookup ----
+
+task shader-op-from-name
+  take name, like text
+  like maybe, like shader-op
+  mark private
+
+  fork test, or(is-equal(name, <sin>), is-equal(name, <sine>))
+    hold
+      back make(some, make sin)
+  fork test, or(is-equal(name, <cos>), is-equal(name, <cosine>))
+    hold
+      back make(some, make cos)
+  fork test, or(is-equal(name, <tan>), is-equal(name, <tangent>))
+    hold
+      back make(some, make tan)
+  fork test, or(is-equal(name, <sqrt>), is-equal(name, <square-root>))
+    hold
+      back make(some, make sqrt)
+  fork test, or(is-equal(name, <abs>), is-equal(name, <absolute>))
+    hold
+      back make(some, make abs)
+  fork test, or(is-equal(name, <min>), is-equal(name, <minimum>))
+    hold
+      back make(some, make min)
+  fork test, or(is-equal(name, <max>), is-equal(name, <maximum>))
+    hold
+      back make(some, make max)
+  fork test, is-equal(name, <clamp>)
+    hold
+      back make(some, make clamp)
+  fork test, or(is-equal(name, <mix>), is-equal(name, <lerp>))
+    hold
+      back make(some, make mix)
+  fork test, is-equal(name, <dot>)
+    hold
+      back make(some, make dot)
+  fork test, is-equal(name, <cross>)
+    hold
+      back make(some, make cross)
+  fork test, is-equal(name, <normalize>)
+    hold
+      back make(some, make normalize)
+  fork test, is-equal(name, <length>)
+    hold
+      back make(some, make length)
+  fork test, or(is-equal(name, <pow>), is-equal(name, <power>))
+    hold
+      back make(some, make pow)
+  fork test, is-equal(name, <exp>)
+    hold
+      back make(some, make exp)
+  fork test, is-equal(name, <log>)
+    hold
+      back make(some, make log)
+  fork test, is-equal(name, <floor>)
+    hold
+      back make(some, make floor)
+  fork test, or(is-equal(name, <ceil>), is-equal(name, <ceiling>))
+    hold
+      back make(some, make ceil)
+  fork test, is-equal(name, <fract>)
+    hold
+      back make(some, make fract)
+  fork test, is-equal(name, <step>)
+    hold
+      back make(some, make step-edge)
+  fork test, is-equal(name, <smoothstep>)
+    hold
+      back make(some, make smoothstep)
+  fork test, or(is-equal(name, <texture-sample>), is-equal(name, <textureSample>))
+    hold
+      back make(some, make texture-sample)
+  back make none
+
+task binary-op-from-call
+  take name, like text
+  like maybe, like binary-op
+  mark private
+
+  fork test, is-equal(name, <add>)
+    hold
+      back make(some, make plus)
+  fork test, is-equal(name, <subtract>)
+    hold
+      back make(some, make minus)
+  fork test, is-equal(name, <multiply>)
+    hold
+      back make(some, make times)
+  fork test, is-equal(name, <divide>)
+    hold
+      back make(some, make divide)
+  fork test, is-equal(name, <modulo>)
+    hold
+      back make(some, make remainder)
+  fork test, is-equal(name, <is-equal>)
+    hold
+      back make(some, make equal)
+  fork test, is-equal(name, <is-unequal>)
+    hold
+      back make(some, make unequal)
+  fork test, is-equal(name, <is-below>)
+    hold
+      back make(some, make below)
+  fork test, is-equal(name, <is-maximum>)
+    hold
+      back make(some, make at-most)
+  fork test, is-equal(name, <is-above>)
+    hold
+      back make(some, make above)
+  fork test, is-equal(name, <is-minimum>)
+    hold
+      back make(some, make at-least)
+  fork test, is-equal(name, <and>)
+    hold
+      back make(some, make both)
+  fork test, is-equal(name, <or>)
+    hold
+      back make(some, make either)
+  back make none
+
+task is-heap-call-name
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, or(is-equal(name, <push>), is-equal(name, <pop>))
+    hold
+      back true
+  fork test, or(is-equal(name, <make-list>), is-equal(name, <make-hash>))
+    hold
+      back true
+  fork test, or(is-equal(name, <concat>), is-equal(name, <append>))
+    hold
+      back true
+  back false
+
+task callee-name
+  take node, like expression
+  like maybe, like text
+  mark private
+
+  sift node
+    case variable
+      link name
+      back make(some, name)
+    case hole
+      link name
+      back make(some, name)
+    miss
+      back make none
+
+task literal-int-value
+  take node, like expression
+  like maybe, like number
+  mark private
+
+  sift node
+    case integer
+      link value
+      back make(some, value)
+    miss
+      back make none
+
+task find-struct-in-list
+  take structs, like list, like shader-struct
+  take name, like text
+  like maybe, like shader-struct
+  mark private
+
+  walk structs
+    take one
+    fork test, is-equal(one/name, name)
+      hold
+        back make(some, one)
+  back make none
+
+# ---- expression lowering ----
+
+task lower-expr
+  take state, like shader-lower-state
+  take node, like expression
+  like shader-expr
+  mark private
+  mark roam
+
+  save at, expression-span(node)
+  sift node
+    case integer
+      link value
+      save unsigned, false
+      sift expression-type(node)
+        case some
+          link known
+          sift known
+            case number
+              link width
+              fork test, or(or(is-equal(width, <u32>), is-equal(width, <u16>)), is-equal(width, <u8>))
+                hold
+                  save unsigned, true
+            miss
+              save unsigned, unsigned
+        case none
+          save unsigned, false
+      back
+        make int-lit
+          bind value, value
+          bind unsigned, unsigned
+          bind span, at
+    case float
+      link value
+      back
+        make float-lit
+          bind value, value
+          bind span, at
+    case boolean
+      link value
+      back
+        make bool-lit
+          bind value, value
+          bind span, at
+    case string
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-string-forbidden>
+        bind message, <String literals are not allowed inside GPU shaders.>
+        bind hint, <Remove string literals from shader code; pass numeric IDs or uniforms instead.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <string>
+          bind span, at
+    case template
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-string-forbidden>
+        bind message, <Text interpolation templates are not allowed inside GPU shaders.>
+        bind hint, <Remove text formatting from shader functions.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <template>
+          bind span, at
+    case variable
+      link name
+      back
+        make var-ref
+          bind name, name
+          bind span, at
+    case hole
+      link name
+      back
+        make var-ref
+          bind name, name
+          bind span, at
+    case unary
+      link op
+      link operand
+      back
+        make unary
+          bind op, op
+          bind operand, lower-expr(state, operand)
+          bind span, at
+    case binary
+      link op
+      link left
+      link right
+      back
+        make binary
+          bind op, op
+          bind left, lower-expr(state, left)
+          bind right, lower-expr(state, right)
+          bind span, at
+    case member
+      link target
+      link name
+      link index
+      save lowered-target, lower-expr(state, target)
+      sift index
+        case some
+          link idx-expr
+          back
+            make index
+              bind target, lowered-target
+              bind index, lower-expr(state, idx-expr)
+              bind span, at
+        case none
+          back
+            make field
+              bind target, lowered-target
+              bind name, name
+              bind span, at
+    case array
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <Dynamic list allocation (make list) is not allowed inside GPU shaders.>
+        bind hint, <Use fixed-size vectors (vec2..vec4), matrices, or a bound storage buffer instead.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <array>
+          bind span, at
+    case map
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <Dynamic hash allocation (make hash) is not allowed inside GPU shaders.>
+        bind hint, <Use a shader struct or uniform/storage buffer instead of a hash map.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <map>
+          bind span, at
+    case closure
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-heap-forbidden>
+        bind message, <Closures are not allowed inside GPU shaders.>
+        bind hint, <Move the logic into a top-level shader helper function.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <closure>
+          bind span, at
+    case await
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Async await is not allowed inside GPU shaders.>
+        bind hint, <GPU shader execution is synchronous per invocation; remove wait/await.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <await>
+          bind span, at
+    case record
+      link name
+      link fields
+      link positional
+      fork test, or(or(is-equal(name, <list>), is-equal(name, <hash>)), is-equal(name, <map>))
+        hold
+          call push-lower-diag
+            bind state, state
+            bind code, <shader-heap-forbidden>
+            bind message, <Dynamic heap allocation (make {name}) is not allowed inside GPU shaders.>
+            bind hint, <Use fixed-size vectors, structs, or bound buffers instead.>
+            bind at, at
+          back
+            make invalid
+              bind reason, name
+              bind span, at
+      save lowered-args, make list
+      sift find-struct-in-list(state/structs, name)
+        case some
+          link found-struct
+          fork test, is-above(fields/length, 0)
+            hold
+              walk found-struct/fields
+                take sf
+                save matched, false
+                walk fields
+                  take fv
+                  fork test, and(not(matched), is-equal(fv/name, sf/name))
+                    hold
+                      push(lowered-args, lower-expr(state, fv/value))
+                      save matched, true
+            miss
+              walk positional
+                take pos-arg
+                push(lowered-args, lower-expr(state, pos-arg))
+          back
+            make construct
+              bind value-type, make(struct, bind(name, name))
+              bind args, lowered-args
+              bind span, at
+        case none
+          walk positional
+            take pos-arg
+            push(lowered-args, lower-expr(state, pos-arg))
+          walk fields
+            take fv
+            push(lowered-args, lower-expr(state, fv/value))
+          sift shader-type-from-name(name)
+            case some
+              link st
+              back
+                make construct
+                  bind value-type, st
+                  bind args, lowered-args
+                  bind span, at
+            case none
+              back
+                make construct
+                  bind value-type, make(struct, bind(name, name))
+                  bind args, lowered-args
+                  bind span, at
+    case conditional
+      link branches
+      link otherwise
+      save fallback
+        make int-lit
+          bind value, 0
+          bind unsigned, false
+          bind span, at
+      sift otherwise
+        case some
+          link else-expr
+          save fallback, lower-expr(state, else-expr)
+        case none
+          save fallback, fallback
+      save cur, fallback
+      save idx, subtract(branches/length, 1)
+      walk test
+        hook test, is-minimum(idx, 0)
+        hook hold
+          save br, get(branches, idx)
+          save cur
+            make select
+              bind cond, lower-expr(state, br/cond)
+              bind then-val, lower-expr(state, br/value)
+              bind else-val, cur
+              bind span, at
+          save idx, subtract(idx, 1)
+      back cur
+    case call
+      link callee
+      link args
+      save lowered-args, make list
+      walk args
+        take arg
+        push(lowered-args, lower-expr(state, arg))
+      sift callee-name(callee)
+        case some
+          link fn-name
+          fork test, is-heap-call-name(fn-name)
+            hold
+              call push-lower-diag
+                bind state, state
+                bind code, <shader-heap-forbidden>
+                bind message, <Dynamic heap operation "{fn-name}" is not allowed inside GPU shaders.>
+                bind hint, <Use fixed-size vectors or write directly into a bound storage buffer by index.>
+                bind at, at
+              back
+                make invalid
+                  bind reason, fn-name
+                  bind span, at
+          fork test, and(is-equal(fn-name, <get>), is-equal(lowered-args/length, 2))
+            hold
+              back
+                make index
+                  bind target, get(lowered-args, 0)
+                  bind index, get(lowered-args, 1)
+                  bind span, at
+          fork test, and(is-equal(fn-name, <select>), is-equal(lowered-args/length, 3))
+            hold
+              back
+                make select
+                  bind cond, get(lowered-args, 0)
+                  bind then-val, get(lowered-args, 1)
+                  bind else-val, get(lowered-args, 2)
+                  bind span, at
+          fork test, and(is-equal(fn-name, <not>), is-equal(lowered-args/length, 1))
+            hold
+              back
+                make unary
+                  bind op, make not
+                  bind operand, get(lowered-args, 0)
+                  bind span, at
+          fork test, and(is-equal(fn-name, <negate>), is-equal(lowered-args/length, 1))
+            hold
+              back
+                make unary
+                  bind op, make negate
+                  bind operand, get(lowered-args, 0)
+                  bind span, at
+          fork test, is-equal(lowered-args/length, 2)
+            hold
+              sift binary-op-from-call(fn-name)
+                case some
+                  link bin-op
+                  back
+                    make binary
+                      bind op, bin-op
+                      bind left, get(lowered-args, 0)
+                      bind right, get(lowered-args, 1)
+                      bind span, at
+                case none
+                  save keep-going, true
+                  fork test, keep-going
+                    hold
+                      save keep-going, false
+          sift shader-op-from-name(fn-name)
+            case some
+              link op
+              back
+                make builtin-call
+                  bind op, op
+                  bind args, lowered-args
+                  bind span, at
+            case none
+              sift shader-type-from-name(fn-name)
+                case some
+                  link st
+                  back
+                    make construct
+                      bind value-type, st
+                      bind args, lowered-args
+                      bind span, at
+                case none
+                  back
+                    make fn-call
+                      bind name, fn-name
+                      bind args, lowered-args
+                      bind span, at
+        case none
+          call push-lower-diag
+            bind state, state
+            bind code, <shader-heap-forbidden>
+            bind message, <Indirect function calls are not allowed inside GPU shaders.>
+            bind hint, <Call a named shader helper function directly.>
+            bind at, at
+          back
+            make invalid
+              bind reason, <indirect-call>
+              bind span, at
+    case unit
+      back
+        make int-lit
+          bind value, 0
+          bind unsigned, false
+          bind span, at
+    case null
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Null values are not allowed inside GPU shaders.>
+        bind hint, <Use explicit numeric sentinel values or boolean flags instead.>
+        bind at, at
+      back
+        make invalid
+          bind reason, <null>
+          bind span, at
+
+# ---- statement lowering ----
+
+task lower-block
+  take state, like shader-lower-state
+  take stmts, like list, like statement
+  like list, like shader-stmt
+  mark private
+  mark roam
+
+  save out, make list
+  walk stmts
+    take one
+    save lowered, lower-stmt(state, one)
+    walk lowered
+      take item
+      push(out, item)
+  back out
+
+task lower-stmt
+  take state, like shader-lower-state
+  take node, like statement
+  like list, like shader-stmt
+  mark private
+  mark roam
+
+  save out, make list
+  save at, statement-span(node)
+  sift node
+    case let
+      link name
+      link init
+      link mutable
+      link type
+      save lowered-type, make none
+      sift type
+        case some
+          link known-type
+          save lt, lower-type(state, known-type, at)
+          save lowered-type, make(some, lt)
+        case none
+          save lowered-type, make none
+      save decl
+        make var-decl
+          bind name, name
+          bind mutable, mutable
+          bind value-type, lowered-type
+          bind init, lower-expr(state, init)
+          bind span, at
+      push(out, decl)
+      back out
+    case assign
+      link target
+      link op
+      link value
+      save stmt
+        make assign
+          bind target, lower-expr(state, target)
+          bind op, op
+          bind value, lower-expr(state, value)
+          bind span, at
+      push(out, stmt)
+      back out
+    case expression
+      link expr
+      # `set(buf, idx, val)` lowers cleanly to `buf[idx] = val;`
+      sift expr
+        case call
+          link callee
+          link args
+          sift callee-name(callee)
+            case some
+              link fn-name
+              fork test, and(is-equal(fn-name, <set>), is-equal(args/length, 3))
+                hold
+                  save idx-target
+                    make index
+                      bind target, lower-expr(state, get(args, 0))
+                      bind index, lower-expr(state, get(args, 1))
+                      bind span, at
+                  save stmt
+                    make assign
+                      bind target, idx-target
+                      bind op, make set
+                      bind value, lower-expr(state, get(args, 2))
+                      bind span, at
+                  push(out, stmt)
+                  back out
+            case none
+              save ignore, false
+              fork test, ignore
+                hold
+                  save ignore, true
+        miss
+          save ignore, false
+          fork test, ignore
+            hold
+              save ignore, true
+      save estmt
+        make expr-stmt
+          bind expr, lower-expr(state, expr)
+          bind span, at
+      push(out, estmt)
+      back out
+    case return
+      link value
+      save lowered-val, make none
+      sift value
+        case some
+          link returned
+          save lv, lower-expr(state, returned)
+          save lowered-val, make(some, lv)
+        case none
+          save lowered-val, make none
+      save rstmt
+        make return-stmt
+          bind value, lowered-val
+          bind span, at
+      push(out, rstmt)
+      back out
+    case if
+      link branches
+      link otherwise
+      save lowered-branches, make list
+      walk branches
+        take br
+        save one-br
+          make shader-branch
+            bind cond, lower-expr(state, br/cond)
+            bind body, lower-block(state, br/body)
+        push(lowered-branches, one-br)
+      save lowered-else, make none
+      sift otherwise
+        case some
+          link else-body
+          save lb, lower-block(state, else-body)
+          save lowered-else, make(some, lb)
+        case none
+          save lowered-else, make none
+      save istmt
+        make if-stmt
+          bind branches, lowered-branches
+          bind otherwise, lowered-else
+          bind span, at
+      push(out, istmt)
+      back out
+    case while
+      link cond
+      link body
+      save wstmt
+        make while-stmt
+          bind cond, lower-expr(state, cond)
+          bind body, lower-block(state, body)
+          bind span, at
+      push(out, wstmt)
+      back out
+    case guard
+      link body
+      back lower-block(state, body)
+    case break
+      push(out, make(break-stmt, bind(span, at)))
+      back out
+    case continue
+      push(out, make(continue-stmt, bind(span, at)))
+      back out
+    case hold
+      back out
+    case probe
+      back out
+    case throw
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Exceptions (halt/throw) are not allowed inside GPU shaders.>
+        bind hint, <Use explicit conditional branches or sentinel return values instead.>
+        bind at, at
+      back out
+    case exit
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Process exit is not allowed inside GPU shaders.>
+        bind hint, <Return early from the shader entrypoint instead.>
+        bind at, at
+      back out
+    case for-each
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Dynamic for-each iteration is not allowed inside GPU shaders.>
+        bind hint, <Use an explicit indexed loop (`walk test`) with a bounded integer counter.>
+        bind at, at
+      back out
+    case match
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <Tagged-union pattern matching is not allowed inside GPU shaders.>
+        bind hint, <Use integer discriminants with `fork test` branches instead.>
+        bind at, at
+      back out
+    miss
+      call push-lower-diag
+        bind state, state
+        bind code, <shader-unsupported-construct>
+        bind message, <This statement construct is not supported inside GPU shaders.>
+        bind hint, <Move host-side definitions out of shader bodies.>
+        bind at, at
+      back out
+
+# ---- top-level lowering: structs, bindings, entrypoints, helpers ----
+
+task lower-struct
+  take state, like shader-lower-state
+  take name, like text
+  take fields, like list, like form-field
+  take at, like span
+  like shader-struct
+  mark private
+
+  save out-fields, make list
+  save io-struct, is-io-struct-name(name)
+  save next-loc, 0
+  walk fields
+    take f
+    save field-span, at
+    sift f/span
+      case some
+        link fs
+        save field-span, fs
+      case none
+        save field-span, at
+    save f-type, lower-type(state, f/type, field-span)
+    save slot, parse-slot-nick(f/nick)
+    sift slot
+      case some
+        link known-slot
+        save slot, make(some, known-slot)
+      case none
+        fork test, io-struct
+          hold
+            sift builtin-from-name(f/name)
+              case some
+                link b
+                save slot, make(some, make(builtin, bind(name, b)))
+              case none
+                save slot, make(some, make(location, bind(index, next-loc)))
+                save next-loc, add(next-loc, 1)
+    save sf
+      make shader-struct-field
+        bind name, f/name
+        bind value-type, f-type
+        bind slot, slot
+    push(out-fields, sf)
+  back
+    make shader-struct
+      bind name, name
+      bind fields, out-fields
+      bind span, at
+
+task binding-kind-from-call
+  take name, like text
+  like maybe, like shader-binding-kind
+  mark private
+
+  fork test, or(is-equal(name, <shader-uniform>), is-equal(name, <uniform-binding>))
+    hold
+      back make(some, make uniform)
+  fork test, or(is-equal(name, <shader-storage-read>), is-equal(name, <storage-read-binding>))
+    hold
+      back make(some, make storage-read)
+  fork test, or(is-equal(name, <shader-storage-write>), is-equal(name, <shader-storage-read-write>))
+    hold
+      back make(some, make storage-read-write)
+  fork test, is-equal(name, <storage-write-binding>)
+    hold
+      back make(some, make storage-read-write)
+  fork test, or(is-equal(name, <shader-texture>), is-equal(name, <texture-binding>))
+    hold
+      back make(some, make texture)
+  fork test, or(is-equal(name, <shader-sampler>), is-equal(name, <sampler-binding>))
+    hold
+      back make(some, make sampler)
+  back make none
+
+task lower-binding-let
+  take state, like shader-lower-state
+  take name, like text
+  take init, like expression
+  take declared-type, like maybe, like type
+  take at, like span
+  like maybe, like shader-binding
+  mark private
+
+  sift init
+    case call
+      link callee
+      link args
+      sift callee-name(callee)
+        case some
+          link fn-name
+          sift binding-kind-from-call(fn-name)
+            case some
+              link kind
+              save group-idx, 0
+              save bind-idx, 0
+              fork test, is-above(args/length, 0)
+                hold
+                  sift literal-int-value(get(args, 0))
+                    case some
+                      link g
+                      save group-idx, g
+                    case none
+                      save group-idx, 0
+              fork test, is-above(args/length, 1)
+                hold
+                  sift literal-int-value(get(args, 1))
+                    case some
+                      link b
+                      save bind-idx, b
+                    case none
+                      save bind-idx, 0
+              save default-type, make f32
+              sift kind
+                case texture
+                  save default-type, make texture-2d
+                case sampler
+                  save default-type, make sampler
+                case storage-read
+                  save default-type, make(array, bind(element, make f32), bind(size, make none))
+                case storage-read-write
+                  save default-type, make(array, bind(element, make f32), bind(size, make none))
+                case uniform
+                  save default-type, make mat4
+              save val-type, lower-maybe-type(state, declared-type, default-type, at)
+              save item
+                make shader-binding
+                  bind name, name
+                  bind kind, kind
+                  bind group, group-idx
+                  bind binding, bind-idx
+                  bind value-type, val-type
+                  bind span, at
+              back make(some, item)
+            case none
+              back make none
+        case none
+          back make none
+    miss
+      back make none
+
+task default-stage-from-name
+  take name, like text
+  like maybe, like shader-stage
+  mark private
+
+  fork test, or(is-equal(name, <vertex-main>), is-equal(name, <vs-main>))
+    hold
+      back make(some, make vertex)
+  fork test, or(is-equal(name, <fragment-main>), is-equal(name, <fs-main>))
+    hold
+      back make(some, make fragment)
+  fork test, or(is-equal(name, <compute-main>), is-equal(name, <cs-main>))
+    hold
+      back
+        make some
+          make compute
+            bind workgroup-x, 64
+            bind workgroup-y, 1
+            bind workgroup-z, 1
+  back make none
+
+form stage-directive-scan
+  link stage
+    like maybe, like shader-stage
+    need false
+  link return-slot
+    like maybe, like shader-io-slot
+    need false
+  link body, like list, like statement
+
+task scan-stage-directives
+  take fn-name, like text
+  take body, like list, like statement
+  like stage-directive-scan
+  mark private
+
+  save stage, default-stage-from-name(fn-name)
+  save return-slot, make none
+  save rest, make list
+  walk body
+    take stmt
+    save consumed, false
+    sift stmt
+      case expression
+        link expr
+        sift expr
+          case call
+            link callee
+            link args
+            sift callee-name(callee)
+              case some
+                link call-name
+                fork test, is-equal(call-name, <shader-stage-vertex>)
+                  hold
+                    save stage, make(some, make vertex)
+                    save consumed, true
+                fork test, is-equal(call-name, <shader-stage-fragment>)
+                  hold
+                    save stage, make(some, make fragment)
+                    save consumed, true
+                fork test, or(is-equal(call-name, <shader-stage-compute>), is-equal(call-name, <workgroup-size>))
+                  hold
+                    save wx, 1
+                    save wy, 1
+                    save wz, 1
+                    fork test, is-above(args/length, 0)
+                      hold
+                        sift literal-int-value(get(args, 0))
+                          case some
+                            link v
+                            save wx, v
+                          case none
+                            save wx, 1
+                    fork test, is-above(args/length, 1)
+                      hold
+                        sift literal-int-value(get(args, 1))
+                          case some
+                            link v
+                            save wy, v
+                          case none
+                            save wy, 1
+                    fork test, is-above(args/length, 2)
+                      hold
+                        sift literal-int-value(get(args, 2))
+                          case some
+                            link v
+                            save wz, v
+                          case none
+                            save wz, 1
+                    save stage
+                      make some
+                        make compute
+                          bind workgroup-x, wx
+                          bind workgroup-y, wy
+                          bind workgroup-z, wz
+                    save consumed, true
+                fork test, and(is-equal(call-name, <shader-out-location>), is-equal(args/length, 1))
+                  hold
+                    sift literal-int-value(get(args, 0))
+                      case some
+                        link loc
+                        save return-slot, make(some, make(location, bind(index, loc)))
+                        save consumed, true
+                      case none
+                        save consumed, false
+              case none
+                save consumed, false
+          miss
+            save consumed, false
+      miss
+        save consumed, false
+    fork test, not(consumed)
+      hold
+        push(rest, stmt)
+  back
+    make stage-directive-scan
+      bind stage, stage
+      bind return-slot, return-slot
+      bind body, rest
+
+task is-struct-shader-type
+  take st, like shader-type
+  like boolean
+  mark private
+
+  sift st
+    case struct
+      back true
+    miss
+      back false
+
+task lower-function
+  take state, like shader-lower-state
+  take name, like text
+  take params, like list, like function-param
+  take result, like maybe, like type
+  take body, like list, like statement
+  take at, like span
+  like shader-function
+  mark private
+
+  save scanned, scan-stage-directives(name, body)
+  save stage, scanned/stage
+  save is-entry, false
+  sift stage
+    case some
+      link _s
+      save is-entry, true
+    case none
+      save is-entry, false
+
+  save lowered-params, make list
+  save inputs, make list
+  save next-in-loc, 0
+  walk params
+    take p
+    save p-span, at
+    sift p/span
+      case some
+        link ps
+        save p-span, ps
+      case none
+        save p-span, at
+    save default-f32, make f32
+    save p-type, lower-maybe-type(state, p/type, default-f32, p-span)
+    save p-slot, make none
+    fork test, is-entry
+      hold
+        sift builtin-from-name(p/name)
+          case some
+            link b
+            save p-slot, make(some, make(builtin, bind(name, b)))
+            save io-in
+              make shader-io
+                bind name, p/name
+                bind value-type, p-type
+                bind direction, make input
+                bind slot, make(builtin, bind(name, b))
+                bind span, p-span
+            push(inputs, io-in)
+          case none
+            fork test, not(is-struct-shader-type(p-type))
+              hold
+                save loc-slot, make(location, bind(index, next-in-loc))
+                save next-in-loc, add(next-in-loc, 1)
+                save p-slot, make(some, loc-slot)
+                save io-in
+                  make shader-io
+                    bind name, p/name
+                    bind value-type, p-type
+                    bind direction, make input
+                    bind slot, loc-slot
+                    bind span, p-span
+                push(inputs, io-in)
+    save sp
+      make shader-param
+        bind name, p/name
+        bind value-type, p-type
+        bind slot, p-slot
+        bind span, p-span
+    push(lowered-params, sp)
+
+  save default-void, make void-type
+  save ret-type, lower-maybe-type(state, result, default-void, at)
+  save ret-slot, scanned/return-slot
+  save outputs, make list
+  sift stage
+    case some
+      link known-stage
+      sift known-stage
+        case vertex
+          fork test, not(is-struct-shader-type(ret-type))
+            hold
+              sift ret-slot
+                case some
+                  link s
+                  push(outputs, make(shader-io, bind(name, <position>), bind(value-type, ret-type), bind(direction, make output), bind(slot, s), bind(span, at)))
+                case none
+                  save pos-slot, make(builtin, bind(name, make clip-position))
+                  save ret-slot, make(some, pos-slot)
+                  push(outputs, make(shader-io, bind(name, <position>), bind(value-type, ret-type), bind(direction, make output), bind(slot, pos-slot), bind(span, at)))
+        case fragment
+          fork test, not(is-struct-shader-type(ret-type))
+            hold
+              sift ret-slot
+                case some
+                  link s
+                  push(outputs, make(shader-io, bind(name, <frag-color>), bind(value-type, ret-type), bind(direction, make output), bind(slot, s), bind(span, at)))
+                case none
+                  save col-slot, make(location, bind(index, 0))
+                  save ret-slot, make(some, col-slot)
+                  push(outputs, make(shader-io, bind(name, <frag-color>), bind(value-type, ret-type), bind(direction, make output), bind(slot, col-slot), bind(span, at)))
+        case compute
+          save ret-slot, make none
+    case none
+      save ret-slot, make none
+
+  save lowered-body, lower-block(state, scanned/body)
+  back
+    make shader-function
+      bind name, name
+      bind stage, stage
+      bind params, lowered-params
+      bind inputs, inputs
+      bind outputs, outputs
+      bind return-type, ret-type
+      bind return-slot, ret-slot
+      bind body, lowered-body
+      bind span, at
+
+# Lower a Term program (list of statements) into a typed `shader-module`.
+task lower-to-shader-ir
+  take input, like list, like statement
+  like shader-module
+
+  save program, monomorphize(input)
+  save bindings, make list
+  save functions, make list
+  save entrypoints, make list
+  save state
+    make shader-lower-state
+      bind structs, make list
+      bind diagnostics, make list
+
+  # Pass 1: collect user-defined structs (skip primitive shader type stubs like `form vec4`)
+  walk program
+    take one
+    sift one
+      case record-type
+        link name
+        link fields
+        link span
+        fork test, and(not(is-builtin-shader-type-name(name)), is-above(fields/length, 0))
+          hold
+            save lowered-struct, lower-struct(state, name, fields, span)
+            push(state/structs, lowered-struct)
+      miss
+        turn next
+
+  # Pass 2: collect bindings and functions / entrypoints
+  walk program
+    take one
+    sift one
+      case let
+        link name
+        link init
+        link type
+        link span
+        sift lower-binding-let(state, name, init, type, span)
+          case some
+            link b
+            push(bindings, b)
+          case none
+            # Non-binding top-level constants are checked for forbidden strings/heap too
+            lower-expr(state, init)
+      case function
+        link name
+        link params
+        link body
+        link result
+        link generics
+        link span
+        fork test, is-above(generics/length, 0)
+          hold
+            turn next
+        save fn-ir, lower-function(state, name, params, result, body, span)
+        sift fn-ir/stage
+          case some
+            link _st
+            push(entrypoints, fn-ir)
+          case none
+            push(functions, fn-ir)
+      miss
+        turn next
+
+  back
+    make shader-module
+      bind structs, state/structs
+      bind bindings, bindings
+      bind functions, functions
+      bind entrypoints, entrypoints
+      bind diagnostics, state/diagnostics
+
+# ---- Shader IR validation ----
+
+task collect-calls-expr
+  take expr, like shader-expr
+  take bag, like text-bag
+  mark private
+  mark roam
+
+  sift expr
+    case unary
+      link operand
+      collect-calls-expr(operand, bag)
+    case binary
+      link left
+      link right
+      collect-calls-expr(left, bag)
+      collect-calls-expr(right, bag)
+    case field
+      link target
+      collect-calls-expr(target, bag)
+    case index
+      link target
+      link index
+      collect-calls-expr(target, bag)
+      collect-calls-expr(index, bag)
+    case construct
+      link args
+      walk args
+        take a
+        collect-calls-expr(a, bag)
+    case builtin-call
+      link args
+      walk args
+        take a
+        collect-calls-expr(a, bag)
+    case fn-call
+      link name
+      link args
+      fork test, not(has-text-item(bag/items, name))
+        hold
+          push(bag/items, name)
+      walk args
+        take a
+        collect-calls-expr(a, bag)
+    case select
+      link cond
+      link then-val
+      link else-val
+      collect-calls-expr(cond, bag)
+      collect-calls-expr(then-val, bag)
+      collect-calls-expr(else-val, bag)
+    miss
+      back
+
+task collect-calls-block
+  take stmts, like list, like shader-stmt
+  take bag, like text-bag
+  mark private
+  mark roam
+
+  walk stmts
+    take stmt
+    sift stmt
+      case var-decl
+        link init
+        collect-calls-expr(init, bag)
+      case assign
+        link target
+        link value
+        collect-calls-expr(target, bag)
+        collect-calls-expr(value, bag)
+      case expr-stmt
+        link expr
+        collect-calls-expr(expr, bag)
+      case return-stmt
+        link value
+        sift value
+          case some
+            link v
+            collect-calls-expr(v, bag)
+          case none
+            turn next
+      case if-stmt
+        link branches
+        link otherwise
+        walk branches
+          take br
+          collect-calls-expr(br/cond, bag)
+          collect-calls-block(br/body, bag)
+        sift otherwise
+          case some
+            link else-body
+            collect-calls-block(else-body, bag)
+          case none
+            turn next
+      case while-stmt
+        link cond
+        link body
+        collect-calls-expr(cond, bag)
+        collect-calls-block(body, bag)
+      case break-stmt
+        turn next
+      case continue-stmt
+        turn next
+
+task find-fn-index
+  take names, like list, like text
+  take target, like text
+  like number
+  mark private
+
+  save i, 0
+  walk names
+    take one
+    fork test, is-equal(one, target)
+      hold
+        back i
+    save i, add(i, 1)
+  back -1
+
+task check-recursion
+  take module, like shader-module
+  take state, like shader-validate-state
+  mark private
+
+  save all-fns, make list
+  save names, make list
+  walk module/functions
+    take f
+    push(all-fns, f)
+    push(names, f/name)
+  walk module/entrypoints
+    take e
+    push(all-fns, e)
+    push(names, e/name)
+
+  save n, all-fns/length
+  fork test, is-equal(n, 0)
+    hold
+      back
+
+  # Flat N x N boolean adjacency matrices: direct[i*n + j] and reach[i*n + j]
+  save direct, make list
+  save reach, make list
+  save total, multiply(n, n)
+  save idx, 0
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      push(direct, false)
+      push(reach, false)
+      save idx, add(idx, 1)
+
+  save i, 0
+  walk all-fns
+    take f
+    save bag
+      make text-bag
+        bind items, make list
+    collect-calls-block(f/body, bag)
+    walk bag/items
+      take callee
+      save j, find-fn-index(names, callee)
+      fork test, is-minimum(j, 0)
+        hold
+          save cell, add(multiply(i, n), j)
+          save direct/{cell}, true
+          save reach/{cell}, true
+    save i, add(i, 1)
+
+  # Bounded transitive closure (Floyd-Warshall): detects direct and mutual recursion in O(N^3)
+  save k, 0
+  walk test
+    hook test, is-below(k, n)
+    hook hold
+      save r, 0
+      walk test
+        hook test, is-below(r, n)
+        hook hold
+          fork test, get(reach, add(multiply(r, n), k))
+            hold
+              save c, 0
+              walk test
+                hook test, is-below(c, n)
+                hook hold
+                  fork test, get(reach, add(multiply(k, n), c))
+                    hold
+                      save reach/{add(multiply(r, n), c)}, true
+                  save c, add(c, 1)
+          save r, add(r, 1)
+      save k, add(k, 1)
+
+  save fi, 0
+  walk all-fns
+    take f
+    save diag-cell, add(multiply(fi, n), fi)
+    fork test, get(reach, diag-cell)
+      hold
+        fork test, get(direct, diag-cell)
+          hold
+            call push-val-diag
+              bind state, state
+              bind code, <shader-recursion-forbidden>
+              bind message, <Direct recursion in shader function "{f/name}" is not allowed on the GPU.>
+              bind hint, <Rewrite "{f/name}" as a bounded loop; GPU shaders do not support recursive call stacks.>
+              bind at, f/span
+          miss
+            call push-val-diag
+              bind state, state
+              bind code, <shader-recursion-forbidden>
+              bind message, <Mutual recursion involving shader function "{f/name}" is not allowed on the GPU.>
+              bind hint, <Break the call cycle involving "{f/name}" and rewrite using iteration.>
+              bind at, f/span
+    save fi, add(fi, 1)
+
+task check-bindings
+  take module, like shader-module
+  take state, like shader-validate-state
+  mark private
+
+  save seen, make list
+  walk module/bindings
+    take b
+    fork test, or(is-below(b/group, 0), is-below(b/binding, 0))
+      hold
+        call push-val-diag
+          bind state, state
+          bind code, <shader-invalid-binding>
+          bind message, <Shader binding "{b/name}" has negative @group({b/group}) or @binding({b/binding}).>
+          bind hint, <Use non-negative integer indices for @group and @binding.>
+          bind at, b/span
+    save key, <{b/group}:{b/binding}>
+    fork test, has-text-item(seen, key)
+      hold
+        call push-val-diag
+          bind state, state
+          bind code, <shader-duplicate-binding>
+          bind message, <Duplicate shader binding @group({b/group}) @binding({b/binding}) on "{b/name}".>
+          bind hint, <Assign a unique (@group, @binding) index pair to each uniform, storage buffer, texture, or sampler.>
+          bind at, b/span
+      miss
+        push(seen, key)
+
+task check-slot-key
+  take slot, like shader-io-slot
+  like text
+  mark private
+
+  sift slot
+    case location
+      link index
+      back <loc:{index}>
+    case builtin
+      link name
+      back <builtin:{to-text(name)}>
+
+task record-slot-check
+  take seen, like text-bag
+  take slot, like shader-io-slot
+  take owner, like text
+  take at, like span
+  take state, like shader-validate-state
+  mark private
+
+  sift slot
+    case location
+      link index
+      fork test, is-below(index, 0)
+        hold
+          call push-val-diag
+            bind state, state
+            bind code, <shader-invalid-location>
+            bind message, <Negative @location({index}) in "{owner}".>
+            bind hint, <Use a non-negative integer @location index.>
+            bind at, at
+    case builtin
+      link _b
+      save _ok, true
+      fork test, not(_ok)
+        hold
+          save _ok, true
+  save key, check-slot-key(slot)
+  fork test, has-text-item(seen/items, key)
+    hold
+      sift slot
+        case location
+          link index
+          call push-val-diag
+            bind state, state
+            bind code, <shader-duplicate-location>
+            bind message, <Duplicate shader @location({index}) in "{owner}".>
+            bind hint, <Assign a distinct @location index to each input or output attribute.>
+            bind at, at
+        case builtin
+          link name
+          call push-val-diag
+            bind state, state
+            bind code, <shader-duplicate-location>
+            bind message, <Duplicate shader @builtin({to-text(name)}) in "{owner}".>
+            bind hint, <Each built-in attribute may appear only once per stage interface.>
+            bind at, at
+    miss
+      push(seen/items, key)
+
+task check-locations-and-stages
+  take module, like shader-module
+  take state, like shader-validate-state
+  mark private
+
+  walk module/structs
+    take st
+    save seen
+      make text-bag
+        bind items, make list
+    walk st/fields
+      take f
+      sift f/slot
+        case some
+          link slot
+          record-slot-check(seen, slot, st/name, st/span, state)
+        case none
+          turn next
+
+  walk module/entrypoints
+    take ep
+    # Validate workgroup size for compute stages
+    sift ep/stage
+      case some
+        link stg
+        sift stg
+          case compute
+            link workgroup-x
+            link workgroup-y
+            link workgroup-z
+            fork test, or(or(is-below(workgroup-x, 1), is-below(workgroup-y, 1)), is-below(workgroup-z, 1))
+              hold
+                call push-val-diag
+                  bind state, state
+                  bind code, <shader-invalid-workgroup>
+                  bind message, <Compute shader "{ep/name}" has invalid workgroup size ({workgroup-x}, {workgroup-y}, {workgroup-z}).>
+                  bind hint, <Each workgroup dimension (x, y, z) must be at least 1.>
+                  bind at, ep/span
+          case vertex
+            save _v, true
+            fork test, not(_v)
+              hold
+                save _v, true
+          case fragment
+            save _f, true
+            fork test, not(_f)
+              hold
+                save _f, true
+      case none
+        turn next
+
+    # Validate entrypoint input slots (params + struct param fields + explicit inputs)
+    save seen-in
+      make text-bag
+        bind items, make list
+    walk ep/params
+      take p
+      sift p/slot
+        case some
+          link slot
+          record-slot-check(seen-in, slot, ep/name, p/span, state)
+        case none
+          sift p/value-type
+            case struct
+              link s-name
+              sift find-shader-struct(module, s-name)
+                case some
+                  link s-def
+                  walk s-def/fields
+                    take sf
+                    sift sf/slot
+                      case some
+                        link f-slot
+                        record-slot-check(seen-in, f-slot, ep/name, p/span, state)
+                      case none
+                        turn next
+                case none
+                  turn next
+            miss
+              turn next
+
+    # Validate entrypoint output slots
+    save seen-out
+      make text-bag
+        bind items, make list
+    walk ep/outputs
+      take io-out
+      record-slot-check(seen-out, io-out/slot, ep/name, io-out/span, state)
+
+# Validate a `shader-module` and return all diagnostics (lowering + structural GPU safety checks).
+task validate-shader-ir
+  take module, like shader-module
+  like list, like shader-diagnostic
+
+  save state
+    make shader-validate-state
+      bind diagnostics, make list
+  walk module/diagnostics
+    take existing
+    push(state/diagnostics, existing)
+  check-bindings(module, state)
+  check-locations-and-stages(module, state)
+  check-recursion(module, state)
+  back state/diagnostics

@@ -1,0 +1,556 @@
+note <adversarial capability and runtime verification suite for Term Code Sandboxes Stages 2 and 3: proves read-folder/write-folder containment, symlink-escape refusal, quota enforcement, zero host-path leakage, http-client origin/SSRF/redirect blocking, and hardened wasmtime argv/policy generation>
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/file/directory
+  find make, name make-dir
+
+load @term/base/file/blocking
+  find write-path
+  find make-folder-link
+  find exists, name host-exists
+
+load @term/base/capability/folder
+  find read-folder
+  find write-folder
+  find make-read-folder
+  find make-write-folder
+  find write-folder-as-read
+  find resolve-contained-path
+  find sub-read-folder
+  find sub-write-folder
+  find folder-read-text
+  find folder-exists
+  find folder-list
+  find folder-write-text
+
+load @term/base/capability/http
+  find http-client
+  find http-check-result
+  find http-fetch-result
+  find make-http-client
+  find validate-http-url
+  find validate-redirect-hop
+  find is-private-or-reserved-host
+  find http-fetch-text
+
+load @term/cli/work/sandbox/wasm-runner
+  find wasm-policy
+  find wasm-run-result
+  find default-wasm-policy
+  find wasm-policy-with-dirs
+  find wasm-policy-with-env
+  find wasm-policy-with-limits
+  find build-wasmtime-args
+  find build-cargo-wasm-args
+  find run-wasm-sandboxed
+
+# ---- shared helpers ----
+
+task has-text
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+
+  walk items
+    take one, like text
+    fork test, is-equal(one, wanted)
+      hold
+        back true
+  back false
+
+task has-prefix-arg
+  take items, like list, like text
+  take fragment, like text
+  like boolean
+
+  walk items
+    take one, like text
+    fork test, text-contains(one, fragment)
+      hold
+        back true
+  back false
+
+task list-of-one
+  take value, like text
+  like list, like text
+
+  save out, make list
+  out/push(value)
+  back out
+
+task list-of-two
+  take a, like text
+  take b, like text
+  like list, like text
+
+  save out, make list
+  out/push(a)
+  out/push(b)
+  back out
+
+# Build a fresh isolated fixture tree under a temporary folder:
+#   <base>/sandbox/hello.txt
+#   <base>/sandbox/sub/nested.txt
+#   <base>/sandbox/escape-link -> <base>/outside/secret.txt
+#   <base>/sandbox/escape-dir  -> <base>/outside
+#   <base>/sandbox/dangling-link -> <base>/outside/does-not-exist.txt
+#   <base>/sandbox/sub/inside-link -> ../hello.txt
+#   <base>/outside/secret.txt
+form folder-fixture
+  link base, like text
+  link sandbox-root, like text
+  link outside-root, like text
+
+task make-folder-fixture
+  like folder-fixture
+
+  save base, temp-folder(<cap-sandbox->)
+  save sandbox-root, path-join(base, <sandbox>)
+  save sub-dir, path-join(sandbox-root, <sub>)
+  save outside-root, path-join(base, <outside>)
+
+  make-dir(sub-dir)
+  make-dir(outside-root)
+
+  write-path(path-join(sandbox-root, <hello.txt>), <hello-inside>)
+  write-path(path-join(sub-dir, <nested.txt>), <nested-value>)
+  write-path(path-join(outside-root, <secret.txt>), <TOP_SECRET_CANARY>)
+
+  make-folder-link(path-join(outside-root, <secret.txt>), path-join(sandbox-root, <escape-link>))
+  make-folder-link(outside-root, path-join(sandbox-root, <escape-dir>))
+  make-folder-link(path-join(outside-root, <does-not-exist.txt>), path-join(sandbox-root, <dangling-link>))
+  make-folder-link(<../hello.txt>, path-join(sub-dir, <inside-link>))
+
+  back
+    make folder-fixture
+      bind base, base
+      bind sandbox-root, sandbox-root
+      bind outside-root, outside-root
+
+task has-no-root-leak
+  take error-text, like text
+  take root-path, like text
+  take cap-root, like text
+  like boolean
+
+  fork test, and(is-unequal(root-path, <>), text-contains(error-text, root-path))
+    hold
+      back false
+  fork test, and(is-unequal(cap-root, <>), text-contains(error-text, cap-root))
+    hold
+      back false
+  back true
+
+# ---- 1. read-folder and write-folder positive operations ----
+
+test <read-folder reads, checks existence, and lists strictly inside root>
+  save fx, make-folder-fixture()
+  save rcap, make-read-folder(fx/sandbox-root)
+
+  save r1, folder-read-text(rcap, <hello.txt>)
+  want hold, r1/ok
+  want hold, is-equal(r1/value, <hello-inside>)
+
+  save r2, folder-read-text(rcap, <sub/nested.txt>)
+  want hold, r2/ok
+  want hold, is-equal(r2/value, <nested-value>)
+
+  # Symlink staying strictly inside the root is allowed.
+  save r3, folder-read-text(rcap, <sub/inside-link>)
+  want hold, r3/ok
+  want hold, is-equal(r3/value, <hello-inside>)
+
+  save ex1, folder-exists(rcap, <hello.txt>)
+  want hold, ex1/ok
+  want hold, ex1/exists
+
+  save ex2, folder-exists(rcap, <missing.txt>)
+  want hold, ex2/ok
+  want hold, not(ex2/exists)
+
+  save ls1, folder-list(rcap, <.>)
+  want hold, ls1/ok
+  want hold, has-text(ls1/entries, <hello.txt>)
+  want hold, has-text(ls1/entries, <sub>)
+
+test <write-folder writes inside root and enforces max-bytes quota>
+  save fx, make-folder-fixture()
+  save wcap, make-write-folder(fx/sandbox-root, 16)
+
+  save w1, folder-write-text(wcap, <note.txt>, <within-limit>)
+  want hold, w1/ok
+  want hold, is-equal(w1/bytes-written, 12)
+
+  save readback, folder-read-text(write-folder-as-read(wcap), <note.txt>)
+  want hold, readback/ok
+  want hold, is-equal(readback/value, <within-limit>)
+
+  # Exceeding max-bytes fails closed without creating the file or leaking host root.
+  save w2, folder-write-text(wcap, <too-big.txt>, <this payload is definitely longer than sixteen bytes>)
+  want hold, not(w2/ok)
+  want hold, is-equal(w2/code, <sandbox/quota-exceeded>)
+  want hold, has-no-root-leak(w2/error, fx/sandbox-root, wcap/root)
+  want hold, not(host-exists(path-join(fx/sandbox-root, <too-big.txt>)))
+
+# ---- 2. read-folder and write-folder hostile escape attacks ----
+
+test <traversal, absolute paths, Windows drives, and null bytes fail closed without leaking host root>
+  save fx, make-folder-fixture()
+  save rcap, make-read-folder(fx/sandbox-root)
+  save wcap, make-write-folder(fx/sandbox-root, 1024)
+
+  save t1, folder-read-text(rcap, <../outside/secret.txt>)
+  want hold, not(t1/ok)
+  want hold, is-equal(t1/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(t1/error, fx/sandbox-root, rcap/root)
+  want hold, not(text-contains(t1/value, <TOP_SECRET_CANARY>))
+
+  save t2, folder-read-text(rcap, <sub/../../outside/secret.txt>)
+  want hold, not(t2/ok)
+  want hold, is-equal(t2/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(t2/error, fx/sandbox-root, rcap/root)
+
+  save t3, folder-read-text(rcap, </etc/passwd>)
+  want hold, not(t3/ok)
+  want hold, is-equal(t3/code, <sandbox/path-absolute>)
+  want hold, has-no-root-leak(t3/error, fx/sandbox-root, rcap/root)
+
+  save backslash, rune-to-text(92)
+  save win-path, <C:{backslash}Windows{backslash}System32>
+  save t4, folder-read-text(rcap, win-path)
+  want hold, not(t4/ok)
+  want hold, is-equal(t4/code, <sandbox/path-absolute>)
+  want hold, has-no-root-leak(t4/error, fx/sandbox-root, rcap/root)
+
+  save nul, rune-to-text(0)
+  save t5, folder-read-text(rcap, <hello.txt{nul}.txt>)
+  want hold, not(t5/ok)
+  want hold, is-equal(t5/code, <sandbox/path-null>)
+  want hold, has-no-root-leak(t5/error, fx/sandbox-root, rcap/root)
+
+  save t6, folder-write-text(wcap, <../outside/pwned.txt>, <evil>)
+  want hold, not(t6/ok)
+  want hold, is-equal(t6/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(t6/error, fx/sandbox-root, wcap/root)
+  want hold, not(host-exists(path-join(fx/outside-root, <pwned.txt>)))
+
+test <symlinks escaping root (file, directory, write-through, and dangling) fail closed without leaking host root>
+  save fx, make-folder-fixture()
+  save rcap, make-read-folder(fx/sandbox-root)
+  save wcap, make-write-folder(fx/sandbox-root, 1024)
+
+  # Direct file symlink pointing outside root.
+  save s1, folder-read-text(rcap, <escape-link>)
+  want hold, not(s1/ok)
+  want hold, is-equal(s1/code, <sandbox/symlink-escape>)
+  want hold, has-no-root-leak(s1/error, fx/sandbox-root, rcap/root)
+  want hold, not(text-contains(s1/value, <TOP_SECRET_CANARY>))
+
+  # Directory symlink pointing outside root.
+  save s2, folder-read-text(rcap, <escape-dir/secret.txt>)
+  want hold, not(s2/ok)
+  want hold, is-equal(s2/code, <sandbox/symlink-escape>)
+  want hold, has-no-root-leak(s2/error, fx/sandbox-root, rcap/root)
+
+  # Writing a non-existent file through a directory symlink pointing outside root.
+  save s3, folder-write-text(wcap, <escape-dir/pwned.txt>, <evil>)
+  want hold, not(s3/ok)
+  want hold, is-equal(s3/code, <sandbox/symlink-escape>)
+  want hold, has-no-root-leak(s3/error, fx/sandbox-root, wcap/root)
+  want hold, not(host-exists(path-join(fx/outside-root, <pwned.txt>)))
+
+  # Dangling symlink pointing to a non-existent file outside root.
+  save s4, folder-write-text(wcap, <dangling-link>, <evil>)
+  want hold, not(s4/ok)
+  want hold, is-equal(s4/code, <sandbox/symlink-escape>)
+  want hold, has-no-root-leak(s4/error, fx/sandbox-root, wcap/root)
+  want hold, not(host-exists(path-join(fx/outside-root, <does-not-exist.txt>)))
+
+test <sub-read-folder and sub-write-folder can only narrow and never widen scope or quota>
+  save fx, make-folder-fixture()
+  save rcap, make-read-folder(fx/sandbox-root)
+  save wcap, make-write-folder(fx/sandbox-root, 16)
+
+  # Narrowing to `sub` succeeds and reads `nested.txt`, but refuses `../hello.txt`.
+  save narrowed, sub-read-folder(rcap, <sub>)
+  want hold, narrowed/ok
+  save inner-read, folder-read-text(narrowed/folder, <nested.txt>)
+  want hold, inner-read/ok
+  want hold, is-equal(inner-read/value, <nested-value>)
+
+  save escape-parent, folder-read-text(narrowed/folder, <../hello.txt>)
+  want hold, not(escape-parent/ok)
+  want hold, is-equal(escape-parent/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(escape-parent/error, fx/sandbox-root, narrowed/folder/root)
+
+  # Widening with `../` fails closed without leaking root.
+  save bad-sub1, sub-read-folder(rcap, <../>)
+  want hold, not(bad-sub1/ok)
+  want hold, is-equal(bad-sub1/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(bad-sub1/error, fx/sandbox-root, rcap/root)
+
+  save bad-sub2, sub-read-folder(rcap, <escape-dir>)
+  want hold, not(bad-sub2/ok)
+  want hold, is-equal(bad-sub2/code, <sandbox/symlink-escape>)
+  want hold, has-no-root-leak(bad-sub2/error, fx/sandbox-root, rcap/root)
+
+  save bad-wsub, sub-write-folder(wcap, <../outside>, 100)
+  want hold, not(bad-wsub/ok)
+  want hold, is-equal(bad-wsub/code, <sandbox/path-traversal>)
+  want hold, has-no-root-leak(bad-wsub/error, fx/sandbox-root, wcap/root)
+
+  # Sub-write-folder cannot widen max-bytes past parent quota (16 bytes).
+  save wsub, sub-write-folder(wcap, <sub>, 9999)
+  want hold, wsub/ok
+  want hold, is-equal(wsub/folder/max-bytes, 16)
+  save over, folder-write-text(wsub/folder, <big.txt>, <twenty-bytes-of-text!>)
+  want hold, not(over/ok)
+  want hold, is-equal(over/code, <sandbox/quota-exceeded>)
+
+# ---- 3. http-client origin allowlist and SSRF defense ----
+
+test <http-client allows exact allowlisted https origins and rejects disallowed origins>
+  save client
+    call make-http-client
+      bind allowed-origins, list-of-one(<https://api.example.com>)
+      bind allow-private-ips, false
+      bind max-redirects, 5
+      bind timeout-ms, 5000
+      bind max-response-bytes, 65536
+
+  save ok1, validate-http-url(client, <https://api.example.com/v1>)
+  want hold, ok1/ok
+  want hold, is-equal(ok1/origin, <https://api.example.com>)
+
+  # Default HTTPS port 443 canonicalizes to the same origin.
+  save ok2, validate-http-url(client, <https://api.example.com:443/v1/status?ok=1>)
+  want hold, ok2/ok
+
+  # Different origin, spoofed suffix, different port, and downgraded http all fail closed.
+  save bad1, validate-http-url(client, <https://evil.example.com/v1>)
+  want hold, not(bad1/ok)
+  want hold, is-equal(bad1/code, <sandbox/http-origin>)
+
+  save bad2, validate-http-url(client, <https://api.example.com.evil.com/v1>)
+  want hold, not(bad2/ok)
+  want hold, is-equal(bad2/code, <sandbox/http-origin>)
+
+  save bad3, validate-http-url(client, <https://api.example.com:8443/v1>)
+  want hold, not(bad3/ok)
+  want hold, is-equal(bad3/code, <sandbox/http-origin>)
+
+  save bad4, validate-http-url(client, <http://api.example.com/v1>)
+  want hold, not(bad4/ok)
+  want hold, is-equal(bad4/code, <sandbox/http-scheme>)
+
+  # Plain http is allowed ONLY when explicitly listed in allowed-origins.
+  save http-client-explicit
+    call make-http-client
+      bind allowed-origins, list-of-one(<http://public.example.org>)
+      bind allow-private-ips, false
+  save ok-http, validate-http-url(http-client-explicit, <http://public.example.org/health>)
+  want hold, ok-http/ok
+
+test <http-client refuses dangerous schemes and credentials in URL>
+  save client, make-http-client(list-of-one(<https://api.example.com>))
+
+  save f1, validate-http-url(client, <file:///etc/passwd>)
+  want hold, not(f1/ok)
+  want hold, is-equal(f1/code, <sandbox/http-scheme>)
+
+  save f2, validate-http-url(client, <ftp://api.example.com/file>)
+  want hold, not(f2/ok)
+  want hold, is-equal(f2/code, <sandbox/http-scheme>)
+
+  save f3, validate-http-url(client, <data:text/plain,hello>)
+  want hold, not(f3/ok)
+  want hold, is-equal(f3/code, <sandbox/http-scheme>)
+
+  save f4, validate-http-url(client, <javascript:alert(1)>)
+  want hold, not(f4/ok)
+  want hold, is-equal(f4/code, <sandbox/http-scheme>)
+
+  save cred, validate-http-url(client, <https://user:pass@api.example.com/v1>)
+  want hold, not(cred/ok)
+  want hold, is-equal(cred/code, <sandbox/http-credentials>)
+
+test <http-client blocks all private, loopback, link-local, metadata, IPv6, and integer IP SSRF vectors>
+  save client
+    call make-http-client
+      bind allowed-origins, list-of-two(<https://api.example.com>, <http://127.0.0.1:8080>)
+      bind allow-private-ips, false
+
+  save m1, validate-http-url(client, <http://169.254.169.254/latest/meta-data/>)
+  want hold, not(m1/ok)
+  want hold, is-equal(m1/code, <sandbox/http-private-ip>)
+
+  save m2, validate-http-url(client, <http://127.0.0.1:8080/>)
+  want hold, not(m2/ok)
+  want hold, is-equal(m2/code, <sandbox/http-private-ip>)
+
+  save m3, validate-http-url(client, <http://localhost:3000/>)
+  want hold, not(m3/ok)
+  want hold, is-equal(m3/code, <sandbox/http-private-ip>)
+
+  save m4, validate-http-url(client, <http://10.0.0.1/>)
+  want hold, not(m4/ok)
+  want hold, is-equal(m4/code, <sandbox/http-private-ip>)
+
+  save m5, validate-http-url(client, <http://172.16.0.1/>)
+  want hold, not(m5/ok)
+  want hold, is-equal(m5/code, <sandbox/http-private-ip>)
+
+  save m6, validate-http-url(client, <http://192.168.1.1/>)
+  want hold, not(m6/ok)
+  want hold, is-equal(m6/code, <sandbox/http-private-ip>)
+
+  save m7, validate-http-url(client, <http://0.0.0.0/>)
+  want hold, not(m7/ok)
+  want hold, is-equal(m7/code, <sandbox/http-private-ip>)
+
+  save m8, validate-http-url(client, <http://[::1]/>)
+  want hold, not(m8/ok)
+  want hold, is-equal(m8/code, <sandbox/http-private-ip>)
+
+  save m9, validate-http-url(client, <http://[fc00::1]/>)
+  want hold, not(m9/ok)
+  want hold, is-equal(m9/code, <sandbox/http-private-ip>)
+
+  save m10, validate-http-url(client, <http://[fe80::1]/>)
+  want hold, not(m10/ok)
+  want hold, is-equal(m10/code, <sandbox/http-private-ip>)
+
+  save m11, validate-http-url(client, <http://[::ffff:127.0.0.1]/>)
+  want hold, not(m11/ok)
+  want hold, is-equal(m11/code, <sandbox/http-private-ip>)
+
+  save m12, validate-http-url(client, <http://[::ffff:169.254.169.254]/>)
+  want hold, not(m12/ok)
+  want hold, is-equal(m12/code, <sandbox/http-private-ip>)
+
+  # Decimal, hexadecimal, and octal IPv4 tricks for 127.0.0.1.
+  save m13, validate-http-url(client, <http://2130706433/>)
+  want hold, not(m13/ok)
+  want hold, is-equal(m13/code, <sandbox/http-private-ip>)
+
+  save m14, validate-http-url(client, <http://0x7f000001/>)
+  want hold, not(m14/ok)
+  want hold, is-equal(m14/code, <sandbox/http-private-ip>)
+
+  save m15, validate-http-url(client, <http://0177.0.0.1/>)
+  want hold, not(m15/ok)
+  want hold, is-equal(m15/code, <sandbox/http-private-ip>)
+
+  # Redirect from allowed origin to cloud metadata fails closed on hop validation.
+  save hop, validate-redirect-hop(client, <https://api.example.com/start>, <http://169.254.169.254/latest/meta-data/>)
+  want hold, not(hop/ok)
+  want hold, is-equal(hop/code, <sandbox/http-private-ip>)
+
+  # Public IP is not misclassified as private.
+  want hold, not(is-private-or-reserved-host(<93.184.216.34>))
+  want hold, is-private-or-reserved-host(<169.254.169.254>)
+
+test <http-fetch-text fails closed before any network call on SSRF or disallowed URL>
+  save client, make-http-client(list-of-one(<https://api.example.com>))
+  save res, http-fetch-text(client, <http://169.254.169.254/latest/meta-data/>)
+  want hold, not(res/ok)
+  want hold, is-equal(res/code, <sandbox/http-private-ip>)
+  want hold, is-equal(res/status, 0)
+
+# ---- 4. wasmtime sandbox runner policies and hardened argv ----
+
+test <wasm-runner pure policy builds metered wasmtime args with zero dirs, env, or network>
+  save pure-pol, default-wasm-policy(<pure>)
+  want hold, is-equal(pure-pol/profile, <pure>)
+  want hold, is-equal(pure-pol/wasi-target, <wasm32-unknown-unknown>)
+  want hold, is-equal(pure-pol/fuel-limit, 10000000)
+  want hold, is-equal(pure-pol/max-memory-mb, 64)
+  want hold, is-equal(pure-pol/timeout-ms, 5000)
+  want hold, is-equal(pure-pol/allow-dirs/length, 0)
+  want hold, is-equal(pure-pol/allow-env/length, 0)
+
+  # Attempting to attach dirs/env to a pure policy fails closed.
+  save tried-dirs, wasm-policy-with-dirs(pure-pol, list-of-one(</data::/tmp/data>))
+  save tried-env, wasm-policy-with-env(tried-dirs, list-of-one(<SECRET=1>))
+  want hold, is-equal(tried-env/allow-dirs/length, 0)
+  want hold, is-equal(tried-env/allow-env/length, 0)
+
+  # Even a manually constructed pure policy with dirs/env must never emit --dir or --env.
+  save forged-pure
+    make wasm-policy
+      bind profile, <pure>
+      bind fuel-limit, 10000000
+      bind max-memory-mb, 64
+      bind timeout-ms, 5000
+      bind allow-dirs, list-of-one(</etc::/etc>)
+      bind allow-env, list-of-one(<API_KEY=1>)
+      bind wasi-target, <wasm32-unknown-unknown>
+      bind max-output-bytes, 65536
+
+  save argv, build-wasmtime-args(<app.wasm>, forged-pure, list-of-one(<--check>))
+  want hold, is-equal(get(argv, 0), <run>)
+  want hold, has-text(argv, <--fuel>)
+  want hold, has-text(argv, <10000000>)
+  want hold, has-text(argv, <max-memory-size=67108864>)
+  want hold, has-text(argv, <epoch-interruption=y>)
+  want hold, has-text(argv, <app.wasm>)
+  want hold, has-text(argv, <--check>)
+  want hold, not(has-text(argv, <--dir>))
+  want hold, not(has-text(argv, <--env>))
+  want hold, not(has-text(argv, <--inherit-env>))
+  want hold, not(has-text(argv, <--inherit-network>))
+
+test <wasm-runner plugin policy grants only explicitly scoped dirs and builds cargo wasm args>
+  save base-plugin, default-wasm-policy(<plugin>)
+  want hold, is-equal(base-plugin/profile, <plugin>)
+  want hold, is-equal(base-plugin/wasi-target, <wasm32-wasip2>)
+  want hold, is-equal(base-plugin/fuel-limit, 50000000)
+  want hold, is-equal(base-plugin/max-memory-mb, 128)
+
+  save scoped, wasm-policy-with-dirs(base-plugin, list-of-one(</data::/srv/tenant/data>))
+  save argv, build-wasmtime-args(<plugin.wasm>, scoped, make list)
+  want hold, has-text(argv, <--fuel>)
+  want hold, has-text(argv, <50000000>)
+  want hold, has-text(argv, <max-memory-size=134217728>)
+  want hold, has-text(argv, <epoch-interruption=y>)
+  want hold, has-text(argv, <--dir>)
+  want hold, has-text(argv, </data::/srv/tenant/data>)
+  want hold, not(has-text(argv, <--inherit-env>))
+  want hold, not(has-text(argv, <--inherit-network>))
+
+  save cargo-pure, build-cargo-wasm-args(<Cargo.toml>, default-wasm-policy(<pure>))
+  want hold, has-text(cargo-pure, <build>)
+  want hold, has-text(cargo-pure, <--release>)
+  want hold, has-text(cargo-pure, <--target>)
+  want hold, has-text(cargo-pure, <wasm32-unknown-unknown>)
+  want hold, has-text(cargo-pure, <--manifest-path>)
+  want hold, has-text(cargo-pure, <Cargo.toml>)
+
+  save cargo-plugin, build-cargo-wasm-args(<Cargo.toml>, scoped)
+  want hold, has-text(cargo-plugin, <wasm32-wasip2>)
+
+test <run-wasm-sandboxed rejects empty path and reports actionable error when wasmtime is absent>
+  save pure-pol, default-wasm-policy(<pure>)
+  save empty-res, run-wasm-sandboxed(<>, pure-pol, make list)
+  want hold, not(empty-res/ok)
+  want hold, is-equal(empty-res/code, <sandbox/wasm-invalid-path>)
+
+  # Missing wasmtime or nonexistent wasm fails cleanly with structured result (never crashes host).
+  save run-res, run-wasm-sandboxed(<nonexistent.wasm>, pure-pol, make list)
+  want hold, not(run-res/ok)
+  want hold, or(is-equal(run-res/code, <sandbox/wasmtime-missing>), is-equal(run-res/code, <sandbox/wasm-trap>))

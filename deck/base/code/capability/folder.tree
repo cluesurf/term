@@ -1,0 +1,637 @@
+# Object-capability filesystem handles: `read-folder` and `write-folder`.
+#
+# Both handles pin every filesystem operation to one canonical directory root with fail-closed
+# containment: absolute paths, Windows drive paths, null bytes, `..` traversal escaping the root,
+# sibling-prefix confusion, symlinks resolving outside the root, and dangling or cyclic symlinks
+# are all refused. Error messages never expose the raw host root path.
+
+mark unstable
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find split
+  find char-count
+  find char-code-at
+  find replace-all
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
+  find is-absolute, name path-is-absolute
+  find resolve-path, name path-resolve
+
+load @term/base/environment
+  find directory, name current-directory
+
+load @term/base/file/blocking
+  find read, name blocking-read
+  find exists, name blocking-exists
+  find list, name blocking-dir-list
+  find resolve-real, name blocking-real
+  find path-kind, name blocking-path-kind
+  find write-path, name blocking-write
+  find path-entry
+  find entry-kind
+
+# ---- capability forms ----
+
+# Read-only capability pinned to one directory root.
+form read-folder
+  link root, like text
+
+# Read/write capability pinned to one directory root with an optional UTF-8 byte quota
+# per write (`max-bytes < 0` means no byte limit).
+form write-folder
+  link root, like text
+  link max-bytes, like number
+
+# ---- outcome forms ----
+
+form folder-path-result
+  link ok, like boolean
+  link path, like text
+  link code, like text
+  link error, like text
+
+form folder-text-result
+  link ok, like boolean
+  link value, like text
+  link code, like text
+  link error, like text
+
+form folder-exists-result
+  link ok, like boolean
+  link exists, like boolean
+  link code, like text
+  link error, like text
+
+form folder-list-result
+  link ok, like boolean
+  link entries, like list, like text
+  link code, like text
+  link error, like text
+
+form folder-write-result
+  link ok, like boolean
+  link bytes-written, like number
+  link code, like text
+  link error, like text
+
+form read-folder-result
+  link ok, like boolean
+  link folder, like read-folder
+  link code, like text
+  link error, like text
+
+form write-folder-result
+  link ok, like boolean
+  link folder, like write-folder
+  link code, like text
+  link error, like text
+
+# ---- private path and symlink helpers ----
+
+task has-null-byte
+  take value, like text
+  like boolean
+  mark private
+
+  save runes, to-runes(value)
+  walk runes
+    take code-point, like number
+    fork test, is-equal(code-point, 0)
+      hold
+        back true
+  back false
+
+task is-ascii-letter
+  take code-point, like number
+  like boolean
+  mark private
+
+  save upper, and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+  save lower, and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+  back or(upper, lower)
+
+task has-windows-drive
+  take value, like text
+  like boolean
+  mark private
+
+  fork test, is-below(char-count(value), 2)
+    hold
+      back false
+  save first, char-code-at(value, 0)
+  save second, char-code-at(value, 1)
+  back and(is-ascii-letter(first), is-equal(second, 58))
+
+task strip-trailing-slash
+  take value, like text
+  like text
+  mark private
+
+  save out, value
+  save steps, char-count(out)
+  walk test
+    down steps
+    hook test, and(is-above(steps, 0), and(is-above(char-count(out), 1), ends-with(out, </>)))
+    hook hold
+      save out, substring(out, 0, subtract(char-count(out), 1))
+      save steps, subtract(steps, 1)
+  back out
+
+task resolve-absolute-path
+  take target, like text
+  like text
+  mark private
+
+  save clean, replace-all(target, rune-to-text(92), </>)
+  fork test, starts-with(clean, </>)
+    hold
+      back strip-trailing-slash(path-resolve(</>, clean))
+  save cwd, replace-all(current-directory(), rune-to-text(92), </>)
+  back strip-trailing-slash(path-resolve(cwd, clean))
+
+task real-or-empty
+  take target, like text
+  like text
+  mark private
+
+  fork
+    mark unsafe
+    save resolved, blocking-real(target)
+    back strip-trailing-slash(replace-all(resolved, rune-to-text(92), </>))
+  halt take
+    take problem
+    back <>
+
+task kind-name-or-empty
+  take target, like text
+  like text
+  mark private
+
+  fork
+    mark unsafe
+    save kind, blocking-path-kind(target)
+    sift kind
+      case file
+        back <file>
+      case directory
+        back <directory>
+      case link
+        back <link>
+      case other
+        back <other>
+  halt take
+    take problem
+    back <>
+
+# Resolve the canonical real path of `target` by resolving its longest existing ancestor
+# via `blocking-real` and reattaching any non-existing trailing segments.
+task safe-real-path
+  take target, like text
+  like text
+  mark private
+
+  save full, resolve-absolute-path(target)
+  save current, full
+  save tail, <>
+  save steps, 512
+  walk test
+    down steps
+    hook test, is-above(steps, 0)
+    hook hold
+      save steps, subtract(steps, 1)
+      save resolved, real-or-empty(current)
+      fork test, is-unequal(resolved, <>)
+        hold
+          fork test, is-equal(tail, <>)
+            hold
+              back resolved
+          back strip-trailing-slash(path-join(resolved, tail))
+      save parent, strip-trailing-slash(path-directory(current))
+      fork test, is-equal(parent, current)
+        hold
+          back full
+      save leaf, path-file-name(current)
+      fork test, is-equal(tail, <>)
+        hold
+          save tail, leaf
+        miss
+          save tail, path-join(leaf, tail)
+      save current, parent
+  back full
+
+# Strict prefix containment on canonical normalized paths. Prevents sibling-prefix confusion
+# (`/tmp/box-secret` is never contained in `/tmp/box`).
+task is-strictly-contained
+  take candidate, like text
+  take canonical-root, like text
+  like boolean
+  mark private
+
+  save norm-candidate, strip-trailing-slash(candidate)
+  save norm-root, strip-trailing-slash(canonical-root)
+  fork test, is-equal(norm-candidate, norm-root)
+    hold
+      back true
+  fork test, is-equal(norm-root, </>)
+    hold
+      back starts-with(norm-candidate, </>)
+  back starts-with(norm-candidate, <{norm-root}/>)
+
+task path-error
+  take code, like text
+  take message, like text
+  like folder-path-result
+  mark private
+
+  back
+    make folder-path-result
+      bind ok, false
+      bind path, <>
+      bind code, code
+      bind error, message
+
+task join-direct
+  take base, like text
+  take segment, like text
+  like text
+  mark private
+
+  fork test, is-equal(base, </>)
+    hold
+      back </{segment}>
+  back <{base}/{segment}>
+
+# ---- public constructors and containment ----
+
+# Build a read-only folder capability pinned to the canonical path of `root`.
+task make-read-folder
+  take root, like text
+  like read-folder
+
+  save canonical, <>
+  fork test, is-unequal(root, <>)
+    hold
+      save canonical, safe-real-path(root)
+  back
+    make read-folder
+      bind root, canonical
+
+# Build a read/write folder capability pinned to the canonical path of `root`.
+# `max-bytes` limits UTF-8 bytes per write (`-1` for unlimited).
+task make-write-folder
+  take root, like text
+  take max-bytes, like(number), fall -1
+  like write-folder
+
+  save canonical, <>
+  fork test, is-unequal(root, <>)
+    hold
+      save canonical, safe-real-path(root)
+  back
+    make write-folder
+      bind root, canonical
+      bind max-bytes, max-bytes
+
+# Attenuate a `write-folder` down to a read-only `read-folder` over the same root.
+task write-folder-as-read
+  take cap, like write-folder
+  like read-folder
+
+  back
+    make read-folder
+      bind root, cap/root
+
+# Fail-closed path containment check. Rejects null bytes, absolute paths, Windows drive
+# prefixes, `..` traversal escaping `root`, symlinks pointing outside `realpath(root)`,
+# and dangling or cyclic symlinks. Never includes `root` in error messages.
+task resolve-contained-path
+  take root, like text
+  take rel-path, like text
+  like folder-path-result
+
+  fork test, or(is-equal(root, <>), has-null-byte(root))
+    hold
+      back path-error(<sandbox/path-invalid>, <invalid folder boundary>)
+
+  fork test, has-null-byte(rel-path)
+    hold
+      back path-error(<sandbox/path-null>, <path contains null byte>)
+
+  save backslash, rune-to-text(92)
+  fork test, or(starts-with(rel-path, </>), or(starts-with(rel-path, backslash), or(path-is-absolute(rel-path), has-windows-drive(rel-path))))
+    hold
+      back path-error(<sandbox/path-absolute>, <absolute path is not allowed>)
+
+  save canonical-root, safe-real-path(root)
+  fork test, is-equal(canonical-root, <>)
+    hold
+      back path-error(<sandbox/path-invalid>, <invalid folder boundary>)
+
+  save normalized-rel, replace-all(rel-path, backslash, </>)
+  save raw-segments, split(normalized-rel, </>)
+
+  # First pass: lexical depth must never drop below zero.
+  save depth, 0
+  walk raw-segments
+    take seg, like text
+    fork test, or(is-equal(seg, <>), is-equal(seg, <.>))
+      hold
+        turn next
+    fork test, is-equal(seg, <..>)
+      hold
+        fork test, is-equal(depth, 0)
+          hold
+            back path-error(<sandbox/path-traversal>, <path escapes folder boundary>)
+        save depth, subtract(depth, 1)
+      miss
+        save depth, add(depth, 1)
+
+  # Second pass: walk each component from `canonical-root` resolving any symlink component
+  # before subsequent `..` or child lookups so symlink-then-parent tricks cannot escape.
+  save cursor, canonical-root
+  walk raw-segments
+    take seg, like text
+    fork test, or(is-equal(seg, <>), is-equal(seg, <.>))
+      hold
+        turn next
+    fork test, is-equal(seg, <..>)
+      hold
+        save cursor, strip-trailing-slash(path-directory(cursor))
+        fork test, not(is-strictly-contained(cursor, canonical-root))
+          hold
+            back path-error(<sandbox/path-traversal>, <path escapes folder boundary>)
+      miss
+        save cursor, join-direct(cursor, seg)
+        save kind, kind-name-or-empty(cursor)
+        fork test, is-equal(kind, <link>)
+          hold
+            save real-step, real-or-empty(cursor)
+            fork test, is-equal(real-step, <>)
+              hold
+                back path-error(<sandbox/symlink-escape>, <symlink escapes folder boundary>)
+            fork test, not(is-strictly-contained(real-step, canonical-root))
+              hold
+                back path-error(<sandbox/symlink-escape>, <symlink escapes folder boundary>)
+            save cursor, real-step
+
+  # Final canonical resolution via nearest existing ancestor.
+  save final-real, safe-real-path(cursor)
+  fork test, not(is-strictly-contained(final-real, canonical-root))
+    hold
+      back path-error(<sandbox/symlink-escape>, <symlink escapes folder boundary>)
+
+  save final-kind, kind-name-or-empty(final-real)
+  fork test, and(is-equal(final-kind, <link>), is-equal(real-or-empty(final-real), <>))
+    hold
+      back path-error(<sandbox/symlink-escape>, <symlink escapes folder boundary>)
+
+  back
+    make folder-path-result
+      bind ok, true
+      bind path, final-real
+      bind code, <ok>
+      bind error, <>
+
+# ---- capability attenuation ----
+
+# Narrow a `read-folder` capability to a strictly contained subdirectory. Never widens.
+task sub-read-folder
+  take cap, like read-folder
+  take subdir, like text
+  like read-folder-result
+
+  save checked, resolve-contained-path(cap/root, subdir)
+  fork test, not(checked/ok)
+    hold
+      back
+        make read-folder-result
+          bind ok, false
+          bind folder, make(read-folder, bind(root, <>))
+          bind code, checked/code
+          bind error, checked/error
+
+  save kind, kind-name-or-empty(checked/path)
+  fork test, and(is-unequal(kind, <>), is-unequal(kind, <directory>))
+    hold
+      back
+        make read-folder-result
+          bind ok, false
+          bind folder, make(read-folder, bind(root, <>))
+          bind code, <sandbox/not-directory>
+          bind error, <target is not a directory>
+
+  back
+    make read-folder-result
+      bind ok, true
+      bind folder, make(read-folder, bind(root, checked/path))
+      bind code, <ok>
+      bind error, <>
+
+# Narrow a `write-folder` capability to a strictly contained subdirectory. Never widens
+# the directory scope and never raises `max-bytes` above the parent capability's limit.
+task sub-write-folder
+  take cap, like write-folder
+  take subdir, like text
+  take max-bytes, like(number), fall -1
+  like write-folder-result
+
+  save checked, resolve-contained-path(cap/root, subdir)
+  fork test, not(checked/ok)
+    hold
+      back
+        make write-folder-result
+          bind ok, false
+          bind folder, make(write-folder, bind(root, <>), bind(max-bytes, 0))
+          bind code, checked/code
+          bind error, checked/error
+
+  save kind, kind-name-or-empty(checked/path)
+  fork test, and(is-unequal(kind, <>), is-unequal(kind, <directory>))
+    hold
+      back
+        make write-folder-result
+          bind ok, false
+          bind folder, make(write-folder, bind(root, <>), bind(max-bytes, 0))
+          bind code, <sandbox/not-directory>
+          bind error, <target is not a directory>
+
+  save effective-limit, max-bytes
+  fork test, is-minimum(cap/max-bytes, 0)
+    hold
+      fork test, or(is-below(max-bytes, 0), is-above(max-bytes, cap/max-bytes))
+        hold
+          save effective-limit, cap/max-bytes
+
+  back
+    make write-folder-result
+      bind ok, true
+      bind folder, make(write-folder, bind(root, checked/path), bind(max-bytes, effective-limit))
+      bind code, <ok>
+      bind error, <>
+
+# ---- scoped operations ----
+
+# Read a UTF-8 text file strictly inside `cap`. Refuses any escape without leaking host paths.
+task folder-read-text
+  take cap, like read-folder
+  take rel, like text
+  like folder-text-result
+
+  save checked, resolve-contained-path(cap/root, rel)
+  fork test, not(checked/ok)
+    hold
+      back
+        make folder-text-result
+          bind ok, false
+          bind value, <>
+          bind code, checked/code
+          bind error, checked/error
+
+  fork
+    mark unsafe
+    save content, blocking-read(checked/path)
+    back
+      make folder-text-result
+        bind ok, true
+        bind value, content
+        bind code, <ok>
+        bind error, <>
+  halt take
+    take problem
+    fork test, not(blocking-exists(checked/path))
+      hold
+        back
+          make folder-text-result
+            bind ok, false
+            bind value, <>
+            bind code, <sandbox/not-found>
+            bind error, <file not found>
+    back
+      make folder-text-result
+        bind ok, false
+        bind value, <>
+        bind code, <sandbox/io-error>
+        bind error, <unable to read file>
+
+# Check whether a path strictly inside `cap` exists. Escaping paths fail closed.
+task folder-exists
+  take cap, like read-folder
+  take rel, like text
+  like folder-exists-result
+
+  save checked, resolve-contained-path(cap/root, rel)
+  fork test, not(checked/ok)
+    hold
+      back
+        make folder-exists-result
+          bind ok, false
+          bind exists, false
+          bind code, checked/code
+          bind error, checked/error
+
+  back
+    make folder-exists-result
+      bind ok, true
+      bind exists, blocking-exists(checked/path)
+      bind code, <ok>
+      bind error, <>
+
+# List entry names in a directory strictly inside `cap`.
+task folder-list
+  take cap, like read-folder
+  take rel, like(text), fall <.>
+  like folder-list-result
+
+  save checked, resolve-contained-path(cap/root, rel)
+  fork test, not(checked/ok)
+    hold
+      back
+        make folder-list-result
+          bind ok, false
+          bind entries, make list
+          bind code, checked/code
+          bind error, checked/error
+
+  fork
+    mark unsafe
+    save raw-entries, blocking-dir-list(checked/path)
+    save names, make list
+    walk raw-entries
+      take entry, like path-entry
+      names/push(entry/name)
+    back
+      make folder-list-result
+        bind ok, true
+        bind entries, names
+        bind code, <ok>
+        bind error, <>
+  halt take
+    take problem
+    back
+      make folder-list-result
+        bind ok, false
+        bind entries, make list
+        bind code, <sandbox/io-error>
+        bind error, <unable to list folder>
+
+# Write UTF-8 text to a file strictly inside `cap`, enforcing `cap/max-bytes` when non-negative.
+task folder-write-text
+  take cap, like write-folder
+  take rel, like text
+  take content, like text
+  like folder-write-result
+
+  save checked, resolve-contained-path(cap/root, rel)
+  fork test, not(checked/ok)
+    hold
+      back
+        make folder-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, checked/code
+          bind error, checked/error
+
+  save byte-size, bytes-length(bytes-from-text(content))
+  fork test, and(is-minimum(cap/max-bytes, 0), is-above(byte-size, cap/max-bytes))
+    hold
+      back
+        make folder-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, <sandbox/quota-exceeded>
+          bind error, <write exceeds folder byte quota>
+
+  save wrote, blocking-write(checked/path, content)
+  fork test, not(wrote)
+    hold
+      back
+        make folder-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, <sandbox/io-error>
+          bind error, <unable to write file>
+
+  back
+    make folder-write-result
+      bind ok, true
+      bind bytes-written, byte-size
+      bind code, <ok>
+      bind error, <>

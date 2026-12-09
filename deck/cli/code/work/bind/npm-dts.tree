@@ -1,0 +1,1330 @@
+# `term bind npm <pkg>`: generate typed Term `.tree` FFI bindings from any npm package's `.d.ts` declarations.
+#
+# Uses TypeScript's own compiler API (`typescript` via `dock load`) to parse `.d.ts` source into a real TypeScript
+# AST (`ts.createSourceFile`), then translates interfaces, type aliases, string literal unions, discriminated unions,
+# sync/async functions, classes, and constants into clean, idiomatic, type-checkable Term `form` and `bind`
+# declarations.
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find char-count
+  find char-at
+  find char-code-at
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find starts-with
+  find ends-with
+  find contains
+  find index-of
+  find replace-all
+  find split
+  find trim
+
+load @term/base/path
+  find resolve-path
+  find directory
+
+load @term/base/file/blocking
+  find read, name read-whole
+  find exists, name path-exists
+  find write-path
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find field-text
+  find field-boolean
+  find is-array
+  find is-object
+  find is-text
+  find array-size
+  find array-item
+  find as-text
+
+dock load
+  load <typescript>, name ts
+  load <node:fs>, name node-fs
+
+# ---- public result forms ----
+
+form bind-result
+  link tree-text, like text
+  link form-count, like number
+  link task-count, like number
+  link warnings, like list, like text
+
+form bind-package-result
+  link package-name, like text
+  link dts-path, like text
+  link out-path, like text
+  link tree-text, like text
+  link form-count, like number
+  link task-count, like number
+  link warnings, like list, like text
+
+# ---- internal emitter state ----
+
+form emit-state
+  mark shared
+  link pkg-name, like text
+  link dock-alias, like text
+  link dock-ident, like text
+  link uses-list, like boolean
+  link uses-maybe, like boolean
+  link uses-hash, like boolean
+  link form-count, like number
+  link task-count, like number
+  link warnings, like list, like text
+  link lines, like list, like text
+  link declared-types, like hash, like text, like text
+  link declared-arities, like hash, like text, like number
+  link type-aliases, like hash, like text, like dynamic
+  link emitted-forms, like hash, like text, like boolean
+  link emitted-binds, like hash, like text, like boolean
+
+form mapped-type
+  link term-text, like text
+  link is-maybe, like boolean
+  link is-async, like boolean
+
+# ---- host bindings: TypeScript AST extraction & sync mkdir ----
+
+# Parse `.d.ts` source via TypeScript's own `ts.createSourceFile` and serialize exported (or ambient global)
+# declarations into a clean JSON document for pure Term translation.
+bind ts-extract-dts
+  take compiler, like dynamic
+  take file-name, like text
+  take source-text, like text
+  like text
+  case node
+    text <<((rawTs, fileName, sourceText) => { const ts = rawTs && (rawTs.default ?? rawTs); if (!ts || typeof ts.createSourceFile !== "function") { return JSON.stringify({ error: "typescript package is required to parse .d.ts files; install typescript in your project", warnings: [], decls: [] }); } const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS); const warnings = []; for (const d of (sf.parseDiagnostics || [])) { warnings.push(ts.flattenDiagnosticMessageText(d.messageText, " ")); } const hasMod = (node, kind) => Boolean(node.modifiers && node.modifiers.some((m) => m.kind === kind)); const isExported = (node) => hasMod(node, ts.SyntaxKind.ExportKeyword); const hasAnyExport = sf.statements.some((s) => isExported(s) || ts.isExportAssignment(s) || ts.isExportDeclaration(s)); const propName = (n) => { if (!n) return ""; if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNumericLiteral(n)) return n.text; return n.getText(sf).replace(/^['"]|['"]$/g, ""); }; const entityName = (n) => { if (!n) return ""; if (ts.isIdentifier(n)) return n.text; if (ts.isQualifiedName(n)) return entityName(n.left) + "." + n.right.text; return n.getText(sf); }; const serType = (t) => { if (!t) return { kind: "dynamic" }; if (ts.isParenthesizedTypeNode(t)) return serType(t.type); if (ts.isTypeOperatorNode(t)) return serType(t.type); switch (t.kind) { case ts.SyntaxKind.StringKeyword: return { kind: "string" }; case ts.SyntaxKind.NumberKeyword: case ts.SyntaxKind.BigIntKeyword: return { kind: "number" }; case ts.SyntaxKind.BooleanKeyword: return { kind: "boolean" }; case ts.SyntaxKind.VoidKeyword: case ts.SyntaxKind.NeverKeyword: return { kind: "void" }; case ts.SyntaxKind.UndefinedKeyword: case ts.SyntaxKind.NullKeyword: return { kind: "nullish" }; case ts.SyntaxKind.AnyKeyword: case ts.SyntaxKind.UnknownKeyword: case ts.SyntaxKind.ObjectKeyword: case ts.SyntaxKind.SymbolKeyword: return { kind: "dynamic" }; } if (ts.isLiteralTypeNode(t)) { const l = t.literal; if (ts.isStringLiteral(l)) return { kind: "string-literal", value: l.text }; if (ts.isNumericLiteral(l) || ts.isPrefixUnaryExpression(l)) return { kind: "number" }; if (l.kind === ts.SyntaxKind.TrueKeyword || l.kind === ts.SyntaxKind.FalseKeyword) return { kind: "boolean" }; if (l.kind === ts.SyntaxKind.NullKeyword) return { kind: "nullish" }; return { kind: "dynamic" }; } if (ts.isArrayTypeNode(t)) return { kind: "array", element: serType(t.elementType) }; if (ts.isUnionTypeNode(t)) return { kind: "union", members: t.types.map(serType) }; if (ts.isTypeReferenceNode(t)) return { kind: "ref", name: entityName(t.typeName), args: (t.typeArguments || []).map(serType) }; if (ts.isFunctionTypeNode(t)) return { kind: "function", params: t.parameters.map(serParam), returnType: serType(t.type) }; if (ts.isTypeLiteralNode(t)) return { kind: "object" }; return { kind: "dynamic" }; }; const serParam = (p, idx) => ({ name: ts.isIdentifier(p.name) ? p.name.text : ("arg" + idx), optional: Boolean(p.questionToken || p.initializer), rest: Boolean(p.dotDotDotToken), type: serType(p.type) }); const serTypeParams = (tps) => (tps || []).map((tp) => tp.name.text); const collectMembers = (members) => { const fields = []; const methods = []; for (const m of (members || [])) { if (ts.isPropertySignature(m) || ts.isPropertyDeclaration(m)) { const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword); const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword); const n = propName(m.name); if (!isPrivate && !isStatic && n && !n.startsWith("#")) { fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) }); } } else if (ts.isMethodSignature(m) || ts.isMethodDeclaration(m)) { const isPrivate = hasMod(m, ts.SyntaxKind.PrivateKeyword) || hasMod(m, ts.SyntaxKind.ProtectedKeyword); const isStatic = hasMod(m, ts.SyntaxKind.StaticKeyword); const n = propName(m.name); if (!isPrivate && n && !n.startsWith("#")) { methods.push({ name: n, isStatic, typeParams: serTypeParams(m.typeParameters), params: m.parameters.map(serParam), returnType: serType(m.type) }); } } } return { fields, methods }; }; const detectDiscriminatedUnion = (types) => { if (!types.length || !types.every((u) => ts.isTypeLiteralNode(u))) return null; const maps = types.map((u) => { const litProps = new Map(); for (const m of u.members) { if (ts.isPropertySignature(m) && !m.questionToken && m.type && ts.isLiteralTypeNode(m.type) && ts.isStringLiteral(m.type.literal)) { litProps.set(propName(m.name), m.type.literal.text); } } return litProps; }); for (const key of maps[0].keys()) { const tags = new Set(); let ok = true; for (const mp of maps) { if (!mp.has(key)) { ok = false; break; } const tag = mp.get(key); if (tags.has(tag)) { ok = false; break; } tags.add(tag); } if (ok) { const cases = types.map((u, idx) => { const fields = []; for (const m of u.members) { if (ts.isPropertySignature(m)) { const n = propName(m.name); if (n && n !== key) { fields.push({ name: n, optional: Boolean(m.questionToken), type: serType(m.type) }); } } } return { tag: maps[idx].get(key), fields }; }); return { tagField: key, cases }; } } return null; }; const decls = []; const visitList = (stmts, forceExport) => { for (const st of stmts) { const take = forceExport || !hasAnyExport || isExported(st); if (ts.isModuleDeclaration(st) && st.body && ts.isModuleBlock(st.body)) { if (take || hasMod(st, ts.SyntaxKind.DeclareKeyword)) { visitList(st.body.statements, true); } continue; } if (!take) continue; if (ts.isInterfaceDeclaration(st)) { const mem = collectMembers(st.members); decls.push({ kind: "interface", name: st.name.text, typeParams: serTypeParams(st.typeParameters), fields: mem.fields, methods: mem.methods }); } else if (ts.isTypeAliasDeclaration(st)) { const name = st.name.text; const tps = serTypeParams(st.typeParameters); const rhs = ts.isParenthesizedTypeNode(st.type) ? st.type.type : st.type; if (ts.isTypeLiteralNode(rhs)) { const mem = collectMembers(rhs.members); decls.push({ kind: "interface", name, typeParams: tps, fields: mem.fields, methods: mem.methods }); } else if (ts.isUnionTypeNode(rhs)) { const allStr = rhs.types.length > 0 && rhs.types.every((u) => ts.isLiteralTypeNode(u) && ts.isStringLiteral(u.literal)); if (allStr) { decls.push({ kind: "string-union", name, values: rhs.types.map((u) => u.literal.text) }); } else { const disc = detectDiscriminatedUnion(rhs.types); if (disc) { decls.push({ kind: "tagged-union", name, typeParams: tps, tagField: disc.tagField, cases: disc.cases }); } else { decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) }); } } } else { decls.push({ kind: "alias", name, typeParams: tps, type: serType(rhs) }); } } else if (ts.isFunctionDeclaration(st) && st.name) { decls.push({ kind: "function", name: st.name.text, typeParams: serTypeParams(st.typeParameters), params: st.parameters.map(serParam), returnType: serType(st.type) }); } else if (ts.isClassDeclaration(st) && st.name) { const mem = collectMembers(st.members); let hasConstructor = false; let ctorParams = []; for (const m of st.members) { if (ts.isConstructorDeclaration(m)) { hasConstructor = true; ctorParams = m.parameters.map(serParam); break; } } decls.push({ kind: "class", name: st.name.text, typeParams: serTypeParams(st.typeParameters), hasConstructor, ctorParams, fields: mem.fields, methods: mem.methods }); } else if (ts.isVariableStatement(st)) { for (const v of st.declarationList.declarations) { if (ts.isIdentifier(v.name)) { decls.push({ kind: "const", name: v.name.text, type: serType(v.type) }); } } } } }; visitList(sf.statements, false); return JSON.stringify({ error: "", warnings, decls }); })($compiler, $file-name, $source-text)>>
+  case browser
+    text <<((rawTs, fileName, sourceText) => { const ts = rawTs && (rawTs.default ?? rawTs); if (!ts || typeof ts.createSourceFile !== "function") { return JSON.stringify({ error: "typescript package is required to parse .d.ts files; install typescript in your project", warnings: [], decls: [] }); } const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS); return JSON.stringify({ error: "", warnings: [], decls: [] }); })($compiler, $file-name, $source-text)>>
+  case rust
+    text <<r#"{"error":"term bind npm requires the Node/TypeScript runtime","warnings":[],"decls":[]}"#.to_string()>>
+  case swift
+    text <<"{\"error\":\"term bind npm requires the Node/TypeScript runtime\",\"warnings\":[],\"decls\":[]}">>
+  case kotlin
+    text <<"{\"error\":\"term bind npm requires the Node/TypeScript runtime\",\"warnings\":[],\"decls\":[]}">>
+
+bind ensure-folder
+  take fs-mod, like dynamic
+  take dir-path, like text
+  like boolean
+  case node
+    text <<((fs, p) => { try { fs.mkdirSync(p, { recursive: true }); return true; } catch { return false; } })($fs-mod, $dir-path)>>
+  case browser
+    text <false>
+  case rust
+    text <<std::fs::create_dir_all($dir-path).is_ok()>>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
+# ---- naming & keyword escaping ----
+
+task list-has-text
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take one
+    fork test, is-equal(one, target)
+      hold
+        back true
+  back false
+
+host term-reserved-words, split(<form task bind load find dock link case head take like mark note need fall make read save call send back fork test hold miss walk hook sift halt turn next host deck book tree fuse mine mint site term code true false void wait view look rule roll suit mask wear bear kink beam slot tell lace zone want skip base self>, < >)
+
+host term-member-reserved, split(<form task bind load find dock link case head take like mark need fall make read save call send back fork test hold miss walk hook sift halt turn next true false void wait self>, < >)
+
+host term-builtin-types, split(<text number integer float size boolean bytes void dynamic list maybe hash type>, < >)
+
+task is-upper-ascii
+  take ch, like text
+  like boolean
+  mark private
+
+  save c, char-code-at(ch, 0)
+  back and(is-minimum(c, 65), is-maximum(c, 90))
+
+task is-lower-ascii
+  take ch, like text
+  like boolean
+  mark private
+
+  save c, char-code-at(ch, 0)
+  back and(is-minimum(c, 97), is-maximum(c, 122))
+
+task is-digit-ascii
+  take ch, like text
+  like boolean
+  mark private
+
+  save c, char-code-at(ch, 0)
+  back and(is-minimum(c, 48), is-maximum(c, 57))
+
+task is-alnum-ascii
+  take ch, like text
+  like boolean
+  mark private
+
+  back or(or(is-upper-ascii(ch), is-lower-ascii(ch)), is-digit-ascii(ch))
+
+# Pick the first unused name among `base`, `base-2`, `base-3`, ...
+task pick-unique-name
+  take used, like hash, like text, like boolean
+  take base, like text
+  like text
+  mark private
+
+  fork test, not(used/has(base))
+    hold
+      back base
+  save suffix, 2
+  walk test
+    hook test, is-below(suffix, 1000)
+    hook hold
+      save cand, <{base}-{suffix}>
+      fork test, not(used/has(cand))
+        hold
+          back cand
+      save suffix, add(suffix, 1)
+  back <{base}-1000>
+
+# Convert camelCase, PascalCase, HTTPServer, snake_case, or scoped names into clean kebab-case.
+task to-kebab
+  take raw, like text
+  like text
+
+  save size, char-count(raw)
+  save out, <>
+  save prev-dash, true
+  save i, 0
+  walk test
+    hook test, is-below(i, size)
+    hook hold
+      save ch, char-at(raw, i)
+      fork test, is-alnum-ascii(ch)
+        hold
+          fork test, is-upper-ascii(ch)
+            hold
+              save need-dash, false
+              fork test, and(not(prev-dash), is-above(i, 0))
+                hold
+                  save prev, char-at(raw, subtract(i, 1))
+                  fork test, or(is-lower-ascii(prev), is-digit-ascii(prev))
+                    hold
+                      save need-dash, true
+                    miss
+                      fork test, and(is-upper-ascii(prev), is-below(add(i, 1), size))
+                        hold
+                          fork test, is-lower-ascii(char-at(raw, add(i, 1)))
+                            hold
+                              save need-dash, true
+              fork test, need-dash
+                hold
+                  save out, <{out}->
+              save out, <{out}{to-lower-case(ch)}>
+              save prev-dash, false
+            miss
+              save out, <{out}{ch}>
+              save prev-dash, false
+        miss
+          fork test, not(prev-dash)
+            hold
+              save out, <{out}->
+              save prev-dash, true
+      save i, add(i, 1)
+  save out-len, char-count(out)
+  fork test, and(is-above(out-len, 0), ends-with(out, <->))
+    hold
+      save out, substring(out, 0, subtract(out-len, 1))
+  back out
+
+# Convert a kebab-case Term identifier to camelCase (matching ts-assemble's `to-camel` dock binding).
+task kebab-to-camel
+  take raw, like text
+  like text
+  mark private
+
+  save size, char-count(raw)
+  save out, <>
+  save upper-next, false
+  save i, 0
+  walk test
+    hook test, is-below(i, size)
+    hook hold
+      save ch, char-at(raw, i)
+      fork test, or(is-equal(ch, <->), is-equal(ch, <_>))
+        hold
+          save upper-next, true
+        miss
+          fork test, upper-next
+            hold
+              save out, <{out}{to-upper-case(ch)}>
+              save upper-next, false
+            miss
+              save out, <{out}{ch}>
+      save i, add(i, 1)
+  back out
+
+# Package slug from an npm package name (`@webgpu/types` -> `webgpu-types`, `zod` -> `zod`).
+task package-slug
+  take pkg-name, like text
+  like text
+  mark private
+
+  save clean, pkg-name
+  fork test, starts-with(clean, <@>)
+    hold
+      save clean, substring(clean, 1)
+  save slug, to-kebab(clean)
+  fork test, is-equal(slug, <>)
+    hold
+      back <package>
+  fork test, is-digit-ascii(char-at(slug, 0))
+    hold
+      back <pkg-{slug}>
+  back slug
+
+# Sanitize a kebab name for a specific role (`form`, `bind`, `field`, `param`, `case`, `head`).
+task safe-term-name
+  take raw, like text
+  take role, like text
+  like text
+  mark private
+
+  save base, to-kebab(raw)
+  fork test, is-equal(base, <>)
+    hold
+      save base, <item>
+  fork test, is-digit-ascii(char-at(base, 0))
+    hold
+      save base, <{role}-{base}>
+  fork test, is-equal(role, <form>)
+    hold
+      fork test, or(list-has-text(term-reserved-words, base), list-has-text(term-builtin-types, base))
+        hold
+          back <{base}-form>
+      back base
+  fork test, is-equal(role, <bind>)
+    hold
+      fork test, or(list-has-text(term-reserved-words, base), list-has-text(term-builtin-types, base))
+        hold
+          back <{base}-fn>
+      back base
+  fork test, is-equal(role, <case>)
+    hold
+      fork test, or(list-has-text(term-reserved-words, base), or(is-equal(base, <some>), is-equal(base, <none>)))
+        hold
+          back <{base}-case>
+      back base
+  fork test, is-equal(role, <head>)
+    hold
+      fork test, or(list-has-text(term-reserved-words, base), list-has-text(term-builtin-types, base))
+        hold
+          back <{base}-type>
+      back base
+  fork test, list-has-text(term-member-reserved, base)
+    hold
+      back <{base}-value>
+  back base
+
+# Format a raw host text expression cleanly inside `text <...>` or `text <<...>>`.
+task host-text-line
+  take expr, like text
+  like text
+  mark private
+
+  save needs-raw, or(or(contains(expr, <\{>), contains(expr, <\}>)), or(contains(expr, <\<>) , contains(expr, <\>>)))
+  fork test, needs-raw
+    hold
+      back <    text \<\<{expr}\>\>>
+  back <    text \<{expr}\>>
+
+# Quote an arbitrary JS property access on a receiver (`obj.foo` or `obj["foo-bar"]`).
+task js-member-access
+  take receiver, like text
+  take prop, like text
+  like text
+  mark private
+
+  save size, char-count(prop)
+  save valid, is-above(size, 0)
+  fork test, valid
+    hold
+      save first, char-at(prop, 0)
+      fork test, not(or(or(is-upper-ascii(first), is-lower-ascii(first)), or(is-equal(first, <_>), is-equal(first, <$>))))
+        hold
+          save valid, false
+      save i, 1
+      walk test
+        hook test, is-below(i, size)
+        hook hold
+          save ch, char-at(prop, i)
+          fork test, not(or(is-alnum-ascii(ch), or(is-equal(ch, <_>), is-equal(ch, <$>))))
+            hold
+              save valid, false
+          save i, add(i, 1)
+  fork test, valid
+    hold
+      back <{receiver}.{prop}>
+  save escaped, replace-all(prop, <">, <\\">)
+  back <{receiver}["{escaped}"]>
+
+# ---- JSON helper reads ----
+
+task json-text-list
+  take arr, like dynamic
+  like list, like text
+  mark private
+
+  save out, make list
+  fork test, not(is-array(arr))
+    hold
+      back out
+  save count, array-size(arr)
+  save i, 0
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      save item, array-item(arr, i)
+      fork test, is-text(item)
+        hold
+          out/push(as-text(item))
+      save i, add(i, 1)
+  back out
+
+# ---- type translation (TS AST JSON -> Term type text) ----
+
+task is-nullish-node
+  take node, like dynamic
+  like boolean
+  mark private
+
+  fork test, not(is-object(node))
+    hold
+      back false
+  back is-equal(field-text(node, <kind>), <nullish>)
+
+task map-ts-type
+  take state, like emit-state
+  take node, like dynamic
+  take type-params, like hash, like text, like text
+  take allow-async, like boolean
+  take fuel, like number
+  like mapped-type
+  mark private
+  mark roam
+
+  fork test, is-below(fuel, 1)
+    hold
+      back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+    miss
+      fork test, not(is-object(node))
+        hold
+          back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+      save kind, field-text(node, <kind>)
+      fork test, or(is-equal(kind, <string>), is-equal(kind, <string-literal>))
+        hold
+          back make(mapped-type, bind(term-text, <like text>), bind(is-maybe, false), bind(is-async, false))
+      fork test, is-equal(kind, <number>)
+        hold
+          back make(mapped-type, bind(term-text, <like number>), bind(is-maybe, false), bind(is-async, false))
+      fork test, is-equal(kind, <boolean>)
+        hold
+          back make(mapped-type, bind(term-text, <like boolean>), bind(is-maybe, false), bind(is-async, false))
+      fork test, is-equal(kind, <void>)
+        hold
+          back make(mapped-type, bind(term-text, <like void>), bind(is-maybe, false), bind(is-async, false))
+      fork test, or(is-equal(kind, <nullish>), or(is-equal(kind, <dynamic>), or(is-equal(kind, <object>), is-equal(kind, <function>))))
+        hold
+          back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+      fork test, is-equal(kind, <array>)
+        hold
+          save state/uses-list, true
+          save elem, map-ts-type(state, get-field(node, <element>), type-params, false, subtract(fuel, 1))
+          back make(mapped-type, bind(term-text, <like list, {elem/term-text}>), bind(is-maybe, false), bind(is-async, false))
+
+      fork test, is-equal(kind, <union>)
+        hold
+          save members, get-field(node, <members>)
+          save non-null, make list
+          save has-null, false
+          fork test, is-array(members)
+            hold
+              save count, array-size(members)
+              save i, 0
+              walk test
+                hook test, is-below(i, count)
+                hook hold
+                  save m, array-item(members, i)
+                  fork test, is-nullish-node(m)
+                    hold
+                      save has-null, true
+                    miss
+                      non-null/push(m)
+                  save i, add(i, 1)
+          fork test, and(has-null, is-equal(non-null/length, 1))
+            hold
+              save inner, map-ts-type(state, get(non-null, 0), type-params, false, subtract(fuel, 1))
+              fork test, inner/is-maybe
+                hold
+                  back inner
+              save state/uses-maybe, true
+              back make(mapped-type, bind(term-text, <like maybe, {inner/term-text}>), bind(is-maybe, true), bind(is-async, false))
+          back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+      fork test, is-equal(kind, <ref>)
+        hold
+          save raw-name, field-text(node, <name>)
+          save args-raw, get-field(node, <args>)
+          save arg-count, 0
+          fork test, is-array(args-raw)
+            hold
+              save arg-count, array-size(args-raw)
+
+          # Promise<T> in return position unwraps to `mark async` + `like T`.
+          fork test, or(is-equal(raw-name, <Promise>), is-equal(raw-name, <PromiseLike>))
+            hold
+              fork test, allow-async
+                hold
+                  fork test, is-above(arg-count, 0)
+                    hold
+                      save inner, map-ts-type(state, array-item(args-raw, 0), type-params, false, subtract(fuel, 1))
+                      back make(mapped-type, bind(term-text, inner/term-text), bind(is-maybe, inner/is-maybe), bind(is-async, true))
+                  back make(mapped-type, bind(term-text, <like void>), bind(is-maybe, false), bind(is-async, true))
+              back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+          # Array<T>, ReadonlyArray<T>, Set<T>, ReadonlySet<T> -> `like list, like T`
+          fork test, or(or(is-equal(raw-name, <Array>), is-equal(raw-name, <ReadonlyArray>)), or(is-equal(raw-name, <Set>), is-equal(raw-name, <ReadonlySet>)))
+            hold
+              save state/uses-list, true
+              fork test, is-above(arg-count, 0)
+                hold
+                  save elem, map-ts-type(state, array-item(args-raw, 0), type-params, false, subtract(fuel, 1))
+                  back make(mapped-type, bind(term-text, <like list, {elem/term-text}>), bind(is-maybe, false), bind(is-async, false))
+              back make(mapped-type, bind(term-text, <like list, like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+          # Record<K, V>, Map<K, V>, ReadonlyMap<K, V> -> `like hash, like K, like V`
+          fork test, or(is-equal(raw-name, <Record>), or(is-equal(raw-name, <Map>), is-equal(raw-name, <ReadonlyMap>)))
+            hold
+              save state/uses-hash, true
+              save k-text, <like text>
+              save v-text, <like dynamic>
+              fork test, is-above(arg-count, 0)
+                hold
+                  save k-mapped, map-ts-type(state, array-item(args-raw, 0), type-params, false, subtract(fuel, 1))
+                  save k-text, k-mapped/term-text
+              fork test, is-above(arg-count, 1)
+                hold
+                  save v-mapped, map-ts-type(state, array-item(args-raw, 1), type-params, false, subtract(fuel, 1))
+                  save v-text, v-mapped/term-text
+              back make(mapped-type, bind(term-text, <like hash, {k-text}, {v-text}>), bind(is-maybe, false), bind(is-async, false))
+
+          # Byte buffers -> `like bytes`
+          fork test, or(is-equal(raw-name, <Uint8Array>), or(is-equal(raw-name, <ArrayBuffer>), is-equal(raw-name, <Buffer>)))
+            hold
+              back make(mapped-type, bind(term-text, <like bytes>), bind(is-maybe, false), bind(is-async, false))
+
+          # Partial<T>, Required<T>, Readonly<T> -> resolve inner T
+          fork test, or(is-equal(raw-name, <Partial>), or(is-equal(raw-name, <Required>), is-equal(raw-name, <Readonly>)))
+            hold
+              fork test, is-above(arg-count, 0)
+                hold
+                  back map-ts-type(state, array-item(args-raw, 0), type-params, false, subtract(fuel, 1))
+              back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+          # Type parameter in current scope (`head t`)
+          fork test, type-params/has(raw-name)
+            hold
+              save tp-name, type-params/get(raw-name)
+              back make(mapped-type, bind(term-text, <like {tp-name}>), bind(is-maybe, false), bind(is-async, false))
+
+          # Transparent local type alias (`type UserId = string`)
+          fork test, state/type-aliases/has(raw-name)
+            hold
+              back map-ts-type(state, state/type-aliases/get(raw-name), type-params, allow-async, subtract(fuel, 1))
+
+          # Locally declared interface / class / union form
+          fork test, state/declared-types/has(raw-name)
+            hold
+              save form-name, state/declared-types/get(raw-name)
+              save arity, 0
+              fork test, state/declared-arities/has(raw-name)
+                hold
+                  save arity, state/declared-arities/get(raw-name)
+              fork test, is-equal(arity, 0)
+                hold
+                  back make(mapped-type, bind(term-text, <like {form-name}>), bind(is-maybe, false), bind(is-async, false))
+              save parts, make list
+              parts/push(<like {form-name}>)
+              save i, 0
+              walk test
+                hook test, is-below(i, arity)
+                hook hold
+                  fork test, is-below(i, arg-count)
+                    hold
+                      save arg-mapped, map-ts-type(state, array-item(args-raw, i), type-params, false, subtract(fuel, 1))
+                      parts/push(arg-mapped/term-text)
+                    miss
+                      parts/push(<like dynamic>)
+                  save i, add(i, 1)
+              back make(mapped-type, bind(term-text, join(parts, <, >)), bind(is-maybe, false), bind(is-async, false))
+
+          # External / ambient type not declared in this `.d.ts`: fall back cleanly to `dynamic` with a warning.
+          save warn, <Mapped external type {raw-name} to dynamic>
+          fork test, not(list-has-text(state/warnings, warn))
+            hold
+              state/warnings/push(warn)
+          back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+  back make(mapped-type, bind(term-text, <like dynamic>), bind(is-maybe, false), bind(is-async, false))
+
+# Wrap a field or parameter type in `like maybe, ...` when optional, without double-wrapping.
+task wrap-optional-type
+  take state, like emit-state
+  take mapped, like mapped-type
+  take optional, like boolean
+  like mapped-type
+  mark private
+
+  fork test, or(not(optional), mapped/is-maybe)
+    hold
+      back mapped
+  save state/uses-maybe, true
+  back make(mapped-type, bind(term-text, <like maybe, {mapped/term-text}>), bind(is-maybe, true), bind(is-async, false))
+
+# ---- type-param scope builder ----
+
+task build-type-param-scope
+  take state, like emit-state
+  take raw-params, like list, like text
+  like hash, like text, like text
+  mark private
+
+  save scope, make hash
+  save used, make hash
+  walk raw-params
+    take raw
+    save safe, safe-term-name(raw, <head>)
+    save candidate, pick-unique-name(used, safe)
+    used/set(candidate, true)
+    scope/set(raw, candidate)
+    state/lines/push(<  head {candidate}>)
+  back scope
+
+# ---- declaration emitters ----
+
+task emit-fields
+  take state, like emit-state
+  take fields-arr, like dynamic
+  take type-params, like hash, like text, like text
+  take indent, like text
+  like void
+  mark private
+
+  fork test, not(is-array(fields-arr))
+    hold
+      back
+  save seen, make hash
+  save count, array-size(fields-arr)
+  save i, 0
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      save f, array-item(fields-arr, i)
+      save raw-name, field-text(f, <name>)
+      save optional, field-boolean(f, <optional>)
+      save safe, safe-term-name(raw-name, <field>)
+      fork test, not(seen/has(safe))
+        hold
+          seen/set(safe, true)
+          save base-type, map-ts-type(state, get-field(f, <type>), type-params, false, 16)
+          save final-type, wrap-optional-type(state, base-type, optional)
+          fork test, optional
+            hold
+              state/lines/push(<{indent}link {safe}>)
+              state/lines/push(<{indent}  {final-type/term-text}>)
+              state/lines/push(<{indent}  need false>)
+            miss
+              state/lines/push(<{indent}link {safe}, {final-type/term-text}>)
+      save i, add(i, 1)
+
+task emit-bind-signature
+  take state, like emit-state
+  take bind-name, like text
+  take raw-type-params, like list, like text
+  take self-type, like text
+  take params-arr, like dynamic
+  take return-node, like dynamic
+  take call-prefix, like text
+  take is-ctor, like boolean
+  like void
+  mark private
+
+  fork test, or(state/emitted-binds/has(bind-name), state/emitted-forms/has(bind-name))
+    hold
+      save warn, <Skipped duplicate bind {bind-name}>
+      fork test, not(list-has-text(state/warnings, warn))
+        hold
+          state/warnings/push(warn)
+      back
+  state/emitted-binds/set(bind-name, true)
+  save state/task-count, add(state/task-count, 1)
+
+  state/lines/push(<bind {bind-name}>)
+  save tp-scope, build-type-param-scope(state, raw-type-params)
+
+  save ret-mapped, map-ts-type(state, return-node, tp-scope, true, 16)
+  fork test, ret-mapped/is-async
+    hold
+      state/lines/push(<  mark async>)
+
+  save used-params, make hash
+  fork test, is-unequal(self-type, <>)
+    hold
+      used-params/set(<self>, true)
+      state/lines/push(<  take self, {self-type}>)
+
+  save js-args, make list
+  fork test, is-array(params-arr)
+    hold
+      save p-count, array-size(params-arr)
+      save i, 0
+      walk test
+        hook test, is-below(i, p-count)
+        hook hold
+          save p, array-item(params-arr, i)
+          save raw-p, field-text(p, <name>)
+          save opt-p, field-boolean(p, <optional>)
+          save rest-p, field-boolean(p, <rest>)
+          save safe-p, safe-term-name(raw-p, <param>)
+          save cand-p, pick-unique-name(used-params, safe-p)
+          used-params/set(cand-p, true)
+          save mapped-p, map-ts-type(state, get-field(p, <type>), tp-scope, false, 16)
+          save final-p, wrap-optional-type(state, mapped-p, opt-p)
+          state/lines/push(<  take {cand-p}, {final-p/term-text}>)
+          fork test, rest-p
+            hold
+              js-args/push(<...${cand-p}>)
+            miss
+              fork test, final-p/is-maybe
+                hold
+                  js-args/push(<(${cand-p}.form === "some" ? ${cand-p}.value : undefined)>)
+                miss
+                  js-args/push(<${cand-p}>)
+          save i, add(i, 1)
+
+  state/lines/push(<  {ret-mapped/term-text}>)
+  state/lines/push(<  case node>)
+
+  save arg-str, join(js-args, <, >)
+  save call-expr, <{call-prefix}({arg-str})>
+  fork test, is-ctor
+    hold
+      save call-expr, <new {call-prefix}({arg-str})>
+  fork test, ret-mapped/is-maybe
+    hold
+      fork test, ret-mapped/is-async
+        hold
+          save call-expr, <{call-expr}.then((__v) =\> __v == null ? \{ form: "none" \} : \{ form: "some", value: __v \})>
+        miss
+          save call-expr, <((__v) =\> __v == null ? \{ form: "none" \} : \{ form: "some", value: __v \})({call-expr})>
+  state/lines/push(host-text-line(call-expr))
+  state/lines/push(<>)
+
+task emit-interface-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save form-name, safe-term-name(raw-name, <form>)
+  fork test, state/emitted-forms/has(form-name)
+    hold
+      back
+  state/emitted-forms/set(form-name, true)
+  save state/form-count, add(state/form-count, 1)
+
+  save raw-tps, json-text-list(get-field(decl, <typeParams>))
+  save methods, get-field(decl, <methods>)
+  save has-methods, and(is-array(methods), is-above(array-size(methods), 0))
+
+  state/lines/push(<form {form-name}>)
+  fork test, has-methods
+    hold
+      state/lines/push(<  mark shared>)
+  save tp-scope, build-type-param-scope(state, raw-tps)
+  emit-fields(state, get-field(decl, <fields>), tp-scope, <  >)
+  state/lines/push(<>)
+
+  fork test, has-methods
+    hold
+      save self-parts, make list
+      self-parts/push(<like {form-name}>)
+      walk raw-tps
+        take raw-tp
+        self-parts/push(<like {tp-scope/get(raw-tp)}>)
+      save self-type, join(self-parts, <, >)
+      save m-count, array-size(methods)
+      save i, 0
+      walk test
+        hook test, is-below(i, m-count)
+        hook hold
+          save m, array-item(methods, i)
+          save m-name, field-text(m, <name>)
+          save m-kebab, to-kebab(m-name)
+          save bind-name, safe-term-name(<{form-name}-{m-kebab}>, <bind>)
+          save all-tps, make list
+          walk raw-tps
+            take one-tp
+            all-tps/push(one-tp)
+          walk json-text-list(get-field(m, <typeParams>))
+            take one-tp
+            fork test, not(list-has-text(all-tps, one-tp))
+              hold
+                all-tps/push(one-tp)
+          emit-bind-signature(state, bind-name, all-tps, self-type, get-field(m, <params>), get-field(m, <returnType>), js-member-access(<$self>, m-name), false)
+          save i, add(i, 1)
+
+task emit-string-union-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save form-name, safe-term-name(raw-name, <form>)
+  fork test, state/emitted-forms/has(form-name)
+    hold
+      back
+  state/emitted-forms/set(form-name, true)
+  save state/form-count, add(state/form-count, 1)
+
+  state/lines/push(<form {form-name}>)
+  state/lines/push(<  mark text>)
+  save values, json-text-list(get-field(decl, <values>))
+  save seen-cases, make hash
+  walk values
+    take raw-val
+    save case-name, safe-term-name(raw-val, <case>)
+    save cand, pick-unique-name(seen-cases, case-name)
+    seen-cases/set(cand, true)
+    fork test, is-equal(cand, raw-val)
+      hold
+        state/lines/push(<  case {cand}>)
+      miss
+        save needs-raw, or(or(contains(raw-val, <\{>), contains(raw-val, <\}>)), or(contains(raw-val, <\<>) , contains(raw-val, <\>>)))
+        fork test, needs-raw
+          hold
+            state/lines/push(<  case {cand}, text \<\<{raw-val}\>\>>)
+          miss
+            state/lines/push(<  case {cand}, text \<{raw-val}\>>)
+  state/lines/push(<>)
+
+task emit-tagged-union-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save form-name, safe-term-name(raw-name, <form>)
+  fork test, state/emitted-forms/has(form-name)
+    hold
+      back
+  state/emitted-forms/set(form-name, true)
+  save state/form-count, add(state/form-count, 1)
+
+  save raw-tps, json-text-list(get-field(decl, <typeParams>))
+  save raw-tag, field-text(decl, <tagField>)
+  save safe-tag, safe-term-name(raw-tag, <field>)
+
+  state/lines/push(<form {form-name}>)
+  save tp-scope, build-type-param-scope(state, raw-tps)
+  state/lines/push(<  mark tag, name {safe-tag}>)
+
+  save cases, get-field(decl, <cases>)
+  save seen-cases, make hash
+  fork test, is-array(cases)
+    hold
+      save c-count, array-size(cases)
+      save i, 0
+      walk test
+        hook test, is-below(i, c-count)
+        hook hold
+          save c, array-item(cases, i)
+          save raw-tag-val, field-text(c, <tag>)
+          save case-name, safe-term-name(raw-tag-val, <case>)
+          save cand, pick-unique-name(seen-cases, case-name)
+          seen-cases/set(cand, true)
+          state/lines/push(<  case {cand}>)
+          emit-fields(state, get-field(c, <fields>), tp-scope, <    >)
+          save i, add(i, 1)
+  state/lines/push(<>)
+
+task emit-function-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save bind-name, safe-term-name(raw-name, <bind>)
+  save raw-tps, json-text-list(get-field(decl, <typeParams>))
+  save call-prefix, js-member-access(state/dock-ident, raw-name)
+  emit-bind-signature(state, bind-name, raw-tps, <>, get-field(decl, <params>), get-field(decl, <returnType>), call-prefix, false)
+
+task emit-class-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save form-name, safe-term-name(raw-name, <form>)
+  fork test, state/emitted-forms/has(form-name)
+    hold
+      back
+  state/emitted-forms/set(form-name, true)
+  save state/form-count, add(state/form-count, 1)
+
+  save raw-tps, json-text-list(get-field(decl, <typeParams>))
+  state/lines/push(<form {form-name}>)
+  state/lines/push(<  mark shared>)
+  save tp-scope, build-type-param-scope(state, raw-tps)
+  emit-fields(state, get-field(decl, <fields>), tp-scope, <  >)
+  state/lines/push(<>)
+
+  # Constructor -> `bind make-<class>`
+  save class-ref, js-member-access(state/dock-ident, raw-name)
+  save self-parts, make list
+  self-parts/push(<like {form-name}>)
+  walk raw-tps
+    take raw-tp
+    self-parts/push(<like {tp-scope/get(raw-tp)}>)
+  save self-type, join(self-parts, <, >)
+
+  save ctor-bind-name, safe-term-name(<make-{form-name}>, <bind>)
+  save ctor-params, get-field(decl, <ctorParams>)
+  emit-class-constructor(state, ctor-bind-name, raw-tps, self-type, ctor-params, class-ref)
+
+  # Methods -> `bind <class>-<method>`
+  save methods, get-field(decl, <methods>)
+  fork test, is-array(methods)
+    hold
+      save m-count, array-size(methods)
+      save i, 0
+      walk test
+        hook test, is-below(i, m-count)
+        hook hold
+          save m, array-item(methods, i)
+          save m-name, field-text(m, <name>)
+          save is-static, field-boolean(m, <isStatic>)
+          save m-kebab, to-kebab(m-name)
+          save bind-name, safe-term-name(<{form-name}-{m-kebab}>, <bind>)
+          save all-tps, make list
+          walk raw-tps
+            take one-tp
+            all-tps/push(one-tp)
+          walk json-text-list(get-field(m, <typeParams>))
+            take one-tp
+            fork test, not(list-has-text(all-tps, one-tp))
+              hold
+                all-tps/push(one-tp)
+          fork test, is-static
+            hold
+              emit-bind-signature(state, bind-name, all-tps, <>, get-field(m, <params>), get-field(m, <returnType>), js-member-access(class-ref, m-name), false)
+            miss
+              emit-bind-signature(state, bind-name, all-tps, self-type, get-field(m, <params>), get-field(m, <returnType>), js-member-access(<$self>, m-name), false)
+          save i, add(i, 1)
+
+task emit-class-constructor
+  take state, like emit-state
+  take bind-name, like text
+  take raw-type-params, like list, like text
+  take self-type, like text
+  take params-arr, like dynamic
+  take class-ref, like text
+  like void
+  mark private
+
+  fork test, or(state/emitted-binds/has(bind-name), state/emitted-forms/has(bind-name))
+    hold
+      back
+  state/emitted-binds/set(bind-name, true)
+  save state/task-count, add(state/task-count, 1)
+
+  state/lines/push(<bind {bind-name}>)
+  save tp-scope, build-type-param-scope(state, raw-type-params)
+
+  save used-params, make hash
+  save js-args, make list
+  fork test, is-array(params-arr)
+    hold
+      save p-count, array-size(params-arr)
+      save i, 0
+      walk test
+        hook test, is-below(i, p-count)
+        hook hold
+          save p, array-item(params-arr, i)
+          save raw-p, field-text(p, <name>)
+          save opt-p, field-boolean(p, <optional>)
+          save rest-p, field-boolean(p, <rest>)
+          save safe-p, safe-term-name(raw-p, <param>)
+          save cand-p, pick-unique-name(used-params, safe-p)
+          used-params/set(cand-p, true)
+          save mapped-p, map-ts-type(state, get-field(p, <type>), tp-scope, false, 16)
+          save final-p, wrap-optional-type(state, mapped-p, opt-p)
+          state/lines/push(<  take {cand-p}, {final-p/term-text}>)
+          fork test, rest-p
+            hold
+              js-args/push(<...${cand-p}>)
+            miss
+              fork test, final-p/is-maybe
+                hold
+                  js-args/push(<(${cand-p}.form === "some" ? ${cand-p}.value : undefined)>)
+                miss
+                  js-args/push(<${cand-p}>)
+          save i, add(i, 1)
+
+  state/lines/push(<  {self-type}>)
+  state/lines/push(<  case node>)
+  state/lines/push(host-text-line(<new {class-ref}({join(js-args, <, >)})>))
+  state/lines/push(<>)
+
+task emit-const-decl
+  take state, like emit-state
+  take decl, like dynamic
+  like void
+  mark private
+
+  save raw-name, field-text(decl, <name>)
+  save bind-name, safe-term-name(raw-name, <bind>)
+  fork test, or(state/emitted-binds/has(bind-name), state/emitted-forms/has(bind-name))
+    hold
+      back
+  state/emitted-binds/set(bind-name, true)
+  save state/task-count, add(state/task-count, 1)
+
+  save empty-scope, make hash
+  save mapped, map-ts-type(state, get-field(decl, <type>), empty-scope, false, 16)
+  state/lines/push(<bind {bind-name}>)
+  state/lines/push(<  {mapped/term-text}>)
+  state/lines/push(<  case node>)
+  state/lines/push(host-text-line(js-member-access(state/dock-ident, raw-name)))
+  state/lines/push(<>)
+
+# ---- public generator ----
+
+task generate-npm-bindings
+  take pkg-name, like text
+  take dts-text, like text
+  like bind-result
+
+  save slug, package-slug(pkg-name)
+  save dock-alias, <npm-{slug}>
+  save dock-ident, kebab-to-camel(dock-alias)
+  save raw-json, ts-extract-dts(ts, <{slug}.d.ts>, dts-text)
+  save parsed, json-parse(raw-json)
+
+  save err, field-text(parsed, <error>)
+  fork test, is-unequal(err, <>)
+    hold
+      halt <{err}>
+
+  save warnings, json-text-list(get-field(parsed, <warnings>))
+  save state
+    make emit-state
+      bind pkg-name, pkg-name
+      bind dock-alias, dock-alias
+      bind dock-ident, dock-ident
+      bind uses-list, false
+      bind uses-maybe, false
+      bind uses-hash, false
+      bind form-count, 0
+      bind task-count, 0
+      bind warnings, warnings
+      bind lines, make list
+      bind declared-types, make hash
+      bind declared-arities, make hash
+      bind type-aliases, make hash
+      bind emitted-forms, make hash
+      bind emitted-binds, make hash
+
+  save decls, get-field(parsed, <decls>)
+  save decl-count, 0
+  fork test, is-array(decls)
+    hold
+      save decl-count, array-size(decls)
+
+  # Pass 1: register all locally declared forms and transparent type aliases.
+  save i, 0
+  walk test
+    hook test, is-below(i, decl-count)
+    hook hold
+      save d, array-item(decls, i)
+      save kind, field-text(d, <kind>)
+      save raw-name, field-text(d, <name>)
+      fork test, or(is-equal(kind, <interface>), or(is-equal(kind, <class>), or(is-equal(kind, <string-union>), is-equal(kind, <tagged-union>))))
+        hold
+          fork test, not(state/declared-types/has(raw-name))
+            hold
+              state/declared-types/set(raw-name, safe-term-name(raw-name, <form>))
+              save tps, json-text-list(get-field(d, <typeParams>))
+              state/declared-arities/set(raw-name, tps/length)
+      fork test, is-equal(kind, <alias>)
+        hold
+          state/type-aliases/set(raw-name, get-field(d, <type>))
+      save i, add(i, 1)
+
+  # Pass 2: emit forms first, then binds, so all form definitions are readable at the top.
+  save j, 0
+  walk test
+    hook test, is-below(j, decl-count)
+    hook hold
+      save d, array-item(decls, j)
+      save kind, field-text(d, <kind>)
+      fork test, is-equal(kind, <interface>)
+        hold
+          emit-interface-decl(state, d)
+      fork test, is-equal(kind, <string-union>)
+        hold
+          emit-string-union-decl(state, d)
+      fork test, is-equal(kind, <tagged-union>)
+        hold
+          emit-tagged-union-decl(state, d)
+      fork test, is-equal(kind, <class>)
+        hold
+          emit-class-decl(state, d)
+      save j, add(j, 1)
+
+  save k, 0
+  walk test
+    hook test, is-below(k, decl-count)
+    hook hold
+      save d, array-item(decls, k)
+      save kind, field-text(d, <kind>)
+      fork test, is-equal(kind, <function>)
+        hold
+          emit-function-decl(state, d)
+      fork test, is-equal(kind, <const>)
+        hold
+          emit-const-decl(state, d)
+      save k, add(k, 1)
+
+  # Assemble header + dock load + minimal @term/base loads + body.
+  save out-lines, make list
+  out-lines/push(<# Generated by term bind npm {pkg-name}>)
+  out-lines/push(<>)
+  out-lines/push(<dock load>)
+  out-lines/push(<  load \<{pkg-name}\>, name {dock-alias}>)
+  out-lines/push(<>)
+
+  fork test, state/uses-list
+    hold
+      out-lines/push(<load @term/base/list>)
+      out-lines/push(<  find list>)
+      out-lines/push(<>)
+
+  fork test, state/uses-maybe
+    hold
+      out-lines/push(<load @term/base/maybe>)
+      out-lines/push(<  find maybe>)
+      out-lines/push(<>)
+
+  fork test, state/uses-hash
+    hold
+      out-lines/push(<load @term/base/hash>)
+      out-lines/push(<  find hash>)
+      out-lines/push(<>)
+
+  walk state/lines
+    take ln
+    out-lines/push(ln)
+
+  save tree-text, <{trim(join(out-lines, <\n>))}\n>
+  back make(bind-result, bind(tree-text, tree-text), bind(form-count, state/form-count), bind(task-count, state/task-count), bind(warnings, state/warnings))
+
+# ---- npm package .d.ts path resolution ----
+
+task first-types-in-exports
+  take exports-node, like dynamic
+  like text
+  mark private
+
+  fork test, not(is-object(exports-node))
+    hold
+      back <>
+  save dot, get-field(exports-node, <.>)
+  save target, exports-node
+  fork test, is-object(dot)
+    hold
+      save target, dot
+  save direct, field-text(target, <types>)
+  fork test, is-unequal(direct, <>)
+    hold
+      back direct
+  save imp, get-field(target, <import>)
+  fork test, is-object(imp)
+    hold
+      save imp-types, field-text(imp, <types>)
+      fork test, is-unequal(imp-types, <>)
+        hold
+          back imp-types
+  save node-exp, get-field(target, <node>)
+  fork test, is-object(node-exp)
+    hold
+      save node-types, field-text(node-exp, <types>)
+      fork test, is-unequal(node-types, <>)
+        hold
+          back node-types
+  save def-exp, get-field(target, <default>)
+  fork test, is-object(def-exp)
+    hold
+      save def-types, field-text(def-exp, <types>)
+      fork test, is-unequal(def-types, <>)
+        hold
+          back def-types
+  back <>
+
+task dts-in-package-dir
+  take pkg-dir, like text
+  like maybe, like text
+  mark private
+
+  save pkg-json-path, resolve-path(pkg-dir, <package.json>)
+  fork test, path-exists(pkg-json-path)
+    hold
+      save parsed, json-parse(read-whole(pkg-json-path))
+      fork test, is-object(parsed)
+        hold
+          save exp-types, first-types-in-exports(get-field(parsed, <exports>))
+          fork test, is-unequal(exp-types, <>)
+            hold
+              save cand, resolve-path(pkg-dir, exp-types)
+              fork test, path-exists(cand)
+                hold
+                  back make(some, cand)
+          save types-field, field-text(parsed, <types>)
+          fork test, is-unequal(types-field, <>)
+            hold
+              save cand, resolve-path(pkg-dir, types-field)
+              fork test, path-exists(cand)
+                hold
+                  back make(some, cand)
+          save typings-field, field-text(parsed, <typings>)
+          fork test, is-unequal(typings-field, <>)
+            hold
+              save cand, resolve-path(pkg-dir, typings-field)
+              fork test, path-exists(cand)
+                hold
+                  back make(some, cand)
+          save main-field, field-text(parsed, <main>)
+          fork test, is-unequal(main-field, <>)
+            hold
+              save dts-rel, replace-all(replace-all(replace-all(main-field, <.cjs>, <.d.ts>), <.mjs>, <.d.ts>), <.js>, <.d.ts>)
+              fork test, ends-with(dts-rel, <.d.ts>)
+                hold
+                  save cand, resolve-path(pkg-dir, dts-rel)
+                  fork test, path-exists(cand)
+                    hold
+                      back make(some, cand)
+
+  save fallback-index, resolve-path(pkg-dir, <index.d.ts>)
+  fork test, path-exists(fallback-index)
+    hold
+      back make(some, fallback-index)
+  back make none
+
+task at-types-package-name
+  take pkg-name, like text
+  like text
+  mark private
+
+  fork test, starts-with(pkg-name, <@>)
+    hold
+      save rest, substring(pkg-name, 1)
+      save slash, index-of(rest, </>)
+      fork test, is-above(slash, 0)
+        hold
+          save scope, substring(rest, 0, slash)
+          save name, substring(rest, add(slash, 1))
+          back <@types/{scope}__{name}>
+  back <@types/{pkg-name}>
+
+task resolve-npm-dts-path
+  take project-root, like text
+  take pkg-name, like text
+  like maybe, like text
+
+  save direct-dir, resolve-path(project-root, <node_modules/{pkg-name}>)
+  sift dts-in-package-dir(direct-dir)
+    case some
+      link found
+      back make(some, found)
+    case none
+      save types-pkg, at-types-package-name(pkg-name)
+      save types-dir, resolve-path(project-root, <node_modules/{types-pkg}>)
+      back dts-in-package-dir(types-dir)
+
+# ---- package bind entry point ----
+
+task bind-npm-package
+  take project-root, like text
+  take pkg-name, like text
+  take out-path
+    like maybe, like text
+    fall make none
+  like bind-package-result
+
+  save dts-path, <>
+  sift resolve-npm-dts-path(project-root, pkg-name)
+    case some
+      link found
+      save dts-path, found
+    case none
+      halt <No .d.ts type declarations found for npm package {pkg-name} under {project-root}/node_modules>
+
+  save dts-text, read-whole(dts-path)
+  save gen, generate-npm-bindings(pkg-name, dts-text)
+
+  save target-path, resolve-path(project-root, <code/bind/{package-slug(pkg-name)}.tree>)
+  sift out-path
+    case some
+      link given
+      save target-path, resolve-path(project-root, given)
+    case none
+      save target-path, target-path
+
+  save parent-dir, directory(target-path)
+  fork test, is-unequal(parent-dir, <>)
+    hold
+      ensure-folder(node-fs, parent-dir)
+
+  fork test, not(write-path(target-path, gen/tree-text))
+    hold
+      halt <Could not write generated bindings to {target-path}>
+
+  back make(bind-package-result, bind(package-name, pkg-name), bind(dts-path, dts-path), bind(out-path, target-path), bind(tree-text, gen/tree-text), bind(form-count, gen/form-count), bind(task-count, gen/task-count), bind(warnings, gen/warnings))

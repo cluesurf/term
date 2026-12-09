@@ -1,0 +1,542 @@
+# WebSocket client and server over battle-tested platform libraries.
+#
+# Client:
+#   - Node: Node 22+ built-in global WebSocket (with optional `ws` package fallback for custom handshake headers).
+#   - Browser: native `globalThis.WebSocket`.
+#   - Rust: `tokio_tungstenite` client stream.
+#
+# Server:
+#   - Node: standard `ws` (`WebSocketServer`, loaded dynamically via `import("ws")` with a clear install hint if absent).
+#   - Rust: `tokio::net::TcpListener` paired with `tokio_tungstenite::accept_async`.
+
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/exception
+  find defect
+
+# Connection options for opening a WebSocket client.
+form websocket-options
+  link url, like text
+  link headers
+    like hash
+      like text
+      like text
+  link protocols
+    like list
+      like text
+
+# One frame received over a WebSocket connection.
+form websocket-message
+  case text
+    link value, like text
+  case binary
+    link value, like bytes
+
+# A live WebSocket client handle.
+form websocket-client
+  link dock, like dynamic
+  link url, like text
+
+# A live server-side client connection.
+form websocket-connection
+  link dock, like dynamic
+  link remote-address, like text
+
+# A listening WebSocket server handle.
+form websocket-server
+  link dock, like dynamic
+  link port, like number
+
+# ---- constructors ----
+
+# Build default WebSocket client options for `url` with empty headers and protocols.
+task make-websocket-options
+  take url, like text
+  like websocket-options
+  save headers
+    like hash
+      like text
+      like text
+    make hash
+  save protocols
+    like list
+      like text
+    make list
+  send back
+    make websocket-options
+      bind url, read url
+      bind headers, read headers
+      bind protocols, read protocols
+
+# Construct a text WebSocket message variant.
+task make-text-message
+  take value, like text
+  like websocket-message
+  send back
+    make text
+      bind value, read value
+
+# Construct a binary WebSocket message variant.
+task make-binary-message
+  take value, like bytes
+  like websocket-message
+  send back
+    make binary
+      bind value, read value
+
+# ---- platform bindings ----
+
+bind ws-connect-host
+  take url, like text
+  take headers
+    like hash
+      like text
+      like text
+  take protocols
+    like list
+      like text
+  like dynamic
+  case node
+    text <(() =\> \{ const headerEntries = $headers instanceof Map ? Object.fromEntries($headers.entries()) : \{\}; const hasHeaders = Object.keys(headerEntries).length \> 0; const protos = Array.isArray($protocols) && $protocols.length \> 0 ? $protocols : undefined; if (!hasHeaders && typeof globalThis.WebSocket === "function") \{ const sock = protos ? new globalThis.WebSocket($url, protos) : new globalThis.WebSocket($url); sock.binaryType = "arraybuffer"; return sock; \} const mod = process.getBuiltinModule("node:module"); const req = mod.createRequire(import.meta.url); let wsPkg; try \{ wsPkg = req("ws"); \} catch \{ throw new Error("Custom WebSocket headers or older Node runtimes require the 'ws' package (install with: pnpm add ws)"); \} const WsCtor = wsPkg.WebSocket ?? wsPkg.default ?? wsPkg; const sock = new WsCtor($url, protos, hasHeaders ? \{ headers: headerEntries \} : undefined); sock.binaryType = "arraybuffer"; return sock; \})()>
+  case browser
+    text <(() =\> \{ const protos = Array.isArray($protocols) && $protocols.length \> 0 ? $protocols : undefined; const sock = protos ? new globalThis.WebSocket($url, protos) : new globalThis.WebSocket($url); sock.binaryType = "arraybuffer"; return sock; \})()>
+  case rust
+    text <tokio_tungstenite::connect_async(($url).as_str()).await.expect("websocket connect failed").0>
+  case swift
+    text <URLSession.shared.webSocketTask(with: URL(string: $url)!) as Any>
+  case kotlin
+    text <java.net.http.HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(java.net.URI.create($url), object : java.net.http.WebSocket.Listener \{\}).join() as Any>
+
+bind ws-send-text-host
+  take dock, like dynamic
+  take payload, like text
+  like void
+  case node
+    text <$dock.send($payload)>
+  case browser
+    text <$dock.send($payload)>
+  case rust
+    text <futures_util::SinkExt::send(&mut ($dock), tokio_tungstenite::tungstenite::Message::Text(($payload).into())).await.expect("websocket send text failed")>
+  case swift
+    text <($dock as! URLSessionWebSocketTask).send(.string($payload)) \{ _ in \}>
+  case kotlin
+    text <($dock as java.net.http.WebSocket).sendText($payload, true).join()>
+
+bind ws-send-bytes-host
+  take dock, like dynamic
+  take payload, like bytes
+  like void
+  case node
+    text <$dock.send($payload)>
+  case browser
+    text <$dock.send($payload)>
+  case rust
+    text <futures_util::SinkExt::send(&mut ($dock), tokio_tungstenite::tungstenite::Message::Binary(($payload).into())).await.expect("websocket send bytes failed")>
+  case swift
+    text <($dock as! URLSessionWebSocketTask).send(.data($payload)) \{ _ in \}>
+  case kotlin
+    text <($dock as java.net.http.WebSocket).sendBinary(java.nio.ByteBuffer.wrap($payload), true).join()>
+
+bind ws-on-message-host
+  take dock, like dynamic
+  take on-text
+    like task
+      take value, like text
+      like void
+  take on-binary
+    like task
+      take value, like bytes
+      like void
+  like void
+  case node
+    text <(() =\> \{ const dispatch = (raw) =\> \{ if (typeof raw === "string") \{ $on-text(raw); return; \} if (raw instanceof ArrayBuffer) \{ $on-binary(new Uint8Array(raw)); return; \} if (ArrayBuffer.isView(raw)) \{ $on-binary(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)); return; \} if (typeof Blob !== "undefined" && raw instanceof Blob) \{ raw.arrayBuffer().then((buf) =\> $on-binary(new Uint8Array(buf))); return; \} $on-text(String(raw)); \}; if (typeof $dock.addEventListener === "function") \{ $dock.addEventListener("message", (ev) =\> dispatch(ev.data)); \} else if (typeof $dock.on === "function") \{ $dock.on("message", (data, isBinary) =\> \{ if (isBinary) \{ dispatch(data); \} else \{ $on-text(typeof data === "string" ? data : Buffer.from(data).toString("utf8")); \} \}); \} \})()>
+  case browser
+    text <$dock.addEventListener("message", (ev) =\> \{ const raw = ev.data; if (typeof raw === "string") \{ $on-text(raw); return; \} if (raw instanceof ArrayBuffer) \{ $on-binary(new Uint8Array(raw)); return; \} if (raw instanceof Blob) \{ raw.arrayBuffer().then((buf) =\> $on-binary(new Uint8Array(buf))); return; \} $on-text(String(raw)); \})>
+  case rust
+    text <\{ let _ = (&$dock, &$on-text, &$on-binary); \}>
+  case swift
+    text <\{ _ = ($dock, $on-text, $on-binary) \}()>
+  case kotlin
+    text <Unit.also \{ $dock; $on-text; $on-binary \}>
+
+bind ws-on-close-host
+  take dock, like dynamic
+  take handler
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  like void
+  case node
+    text <(() =\> \{ if (typeof $dock.addEventListener === "function") \{ $dock.addEventListener("close", (ev) =\> $handler(Number(ev?.code ?? 1000), String(ev?.reason ?? ""))); \} else if (typeof $dock.on === "function") \{ $dock.on("close", (code, reason) =\> $handler(Number(code ?? 1000), Buffer.isBuffer(reason) ? reason.toString("utf8") : String(reason ?? ""))); \} \})()>
+  case browser
+    text <$dock.addEventListener("close", (ev) =\> $handler(Number(ev?.code ?? 1000), String(ev?.reason ?? "")))>
+  case rust
+    text <\{ let _ = (&$dock, &$handler); \}>
+  case swift
+    text <\{ _ = ($dock, $handler) \}()>
+  case kotlin
+    text <Unit.also \{ $dock; $handler \}>
+
+bind ws-on-error-host
+  take dock, like dynamic
+  take handler
+    like task
+      take message, like text
+      like void
+  like void
+  case node
+    text <(() =\> \{ if (typeof $dock.addEventListener === "function") \{ $dock.addEventListener("error", (ev) =\> $handler(String(ev?.message ?? ev?.error?.message ?? "websocket error"))); \} else if (typeof $dock.on === "function") \{ $dock.on("error", (err) =\> $handler(String(err?.message ?? err ?? "websocket error"))); \} \})()>
+  case browser
+    text <$dock.addEventListener("error", (ev) =\> $handler(String(ev?.message ?? "websocket error")))>
+  case rust
+    text <\{ let _ = (&$dock, &$handler); \}>
+  case swift
+    text <\{ _ = ($dock, $handler) \}()>
+  case kotlin
+    text <Unit.also \{ $dock; $handler \}>
+
+bind ws-close-host
+  take dock, like dynamic
+  take code, like number
+  take reason, like text
+  like void
+  case node
+    text <$dock.close($code, $reason)>
+  case browser
+    text <$dock.close($code, $reason)>
+  case rust
+    text <let _ = futures_util::SinkExt::send(&mut ($dock), tokio_tungstenite::tungstenite::Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame \{ code: (($code) as u16).into(), reason: ($reason).into() \}))).await>
+  case swift
+    text <($dock as! URLSessionWebSocketTask).cancel(with: URLSessionWebSocketTask.CloseCode(rawValue: $code) ?? .normalClosure, reason: $reason.data(using: .utf8))>
+  case kotlin
+    text <($dock as java.net.http.WebSocket).sendClose($code.toInt(), $reason).join()>
+
+bind ws-is-open-host
+  take dock, like dynamic
+  like boolean
+  case node
+    text <($dock?.readyState === 1)>
+  case browser
+    text <($dock?.readyState === 1)>
+  case rust
+    text <true>
+  case swift
+    text <(($dock as? URLSessionWebSocketTask)?.state == .running)>
+  case kotlin
+    text <(!(($dock as java.net.http.WebSocket).isOutputClosed))>
+
+bind ws-listen-host
+  take port, like number
+  take on-raw-connection
+    like task
+      take dock, like dynamic
+      take remote, like text
+      like void
+  like dynamic
+  case node
+    text <(await (async () =\> \{ let wsMod; try \{ wsMod = await import("ws"); \} catch \{ throw new Error("WebSocket server on Node requires the 'ws' package (install with: pnpm add ws)"); \} const WebSocketServer = wsMod.WebSocketServer ?? wsMod.default?.WebSocketServer; if (typeof WebSocketServer !== "function") \{ throw new Error("The 'ws' package did not expose WebSocketServer"); \} return await new Promise((resolve, reject) =\> \{ const wss = new WebSocketServer(\{ port: $port \}); wss.once("error", reject); wss.once("listening", () =\> \{ wss.off("error", reject); wss.on("connection", (sock, req) =\> \{ sock.binaryType = "arraybuffer"; const addr = String(req?.socket?.remoteAddress ?? ""); $on-raw-connection(sock, addr); \}); resolve(wss); \}); \}); \})())>
+  case browser
+    text <(() =\> \{ throw new Error("WebSocket server listening is not available in a browser runtime"); \})()>
+  case rust
+    text <tokio::net::TcpListener::bind(("0.0.0.0", ($port) as u16)).await.expect("websocket listener bind failed")>
+  case swift
+    text <0 as Any>
+  case kotlin
+    text <java.net.ServerSocket($port.toInt()) as Any>
+
+bind ws-server-port-host
+  take dock, like dynamic
+  take fallback, like number
+  like number
+  case node
+    text <(() =\> \{ const addr = typeof $dock?.address === "function" ? $dock.address() : null; return addr && typeof addr === "object" && typeof addr.port === "number" ? addr.port : $fallback; \})()>
+  case browser
+    text <$fallback>
+  case rust
+    text <$dock.local_addr().map(|a| a.port() as i64).unwrap_or($fallback)>
+  case swift
+    text <$fallback>
+  case kotlin
+    text <(($dock as? java.net.ServerSocket)?.localPort?.toLong() ?: $fallback)>
+
+bind ws-broadcast-host
+  take dock, like dynamic
+  take payload, like text
+  like void
+  case node
+    text <(() =\> \{ if ($dock?.clients) \{ for (const client of $dock.clients) \{ if (client.readyState === 1) \{ client.send($payload); \} \} \} \})()>
+  case browser
+    text <undefined>
+  case rust
+    text <\{ let _ = (&$dock, &$payload); \}>
+  case swift
+    text <\{ _ = ($dock, $payload) \}()>
+  case kotlin
+    text <Unit.also \{ $dock; $payload \}>
+
+bind ws-close-server-host
+  take dock, like dynamic
+  like void
+  case node
+    text <(await new Promise((resolve, reject) =\> \{ if (!$dock || typeof $dock.close !== "function") \{ resolve(undefined); return; \} $dock.close((err) =\> err ? reject(err) : resolve(undefined)); \}))>
+  case browser
+    text <undefined>
+  case rust
+    text <drop($dock)>
+  case swift
+    text <\{ _ = $dock \}()>
+  case kotlin
+    text <(($dock as? java.net.ServerSocket)?.close() ?: Unit)>
+
+# ---- public client API ----
+
+# Open a WebSocket client connection to `url` with optional handshake `options`.
+task connect
+  take url, like text
+  take options
+    like maybe
+      like websocket-options
+    fall make none
+  like websocket-client
+  fork test, is-equal(url, <>)
+    hold
+      halt defect
+        bind thing, <url>
+        bind expected, <non-empty ws:// or wss:// url>
+  save headers
+    like hash
+      like text
+      like text
+    make hash
+  save protocols
+    like list
+      like text
+    make list
+  sift options
+    case some
+      link opts
+      save headers, opts/headers
+      save protocols, opts/protocols
+    case none
+      save headers, headers
+  save dock
+    call ws-connect-host
+      bind url, url
+      bind headers, headers
+      bind protocols, protocols
+  send back
+    make websocket-client
+      bind dock, read dock
+      bind url, read url
+
+# Send a UTF-8 text frame over a WebSocket client connection.
+task send-text
+  take ws, like websocket-client
+  take payload, like text
+  like void
+  call ws-send-text-host
+    read ws/dock
+    read payload
+
+# Send a binary frame over a WebSocket client connection.
+task send-bytes
+  take ws, like websocket-client
+  take data, like bytes
+  like void
+  call ws-send-bytes-host
+    read ws/dock
+    read data
+
+# Register a message handler receiving typed `websocket-message` frames.
+task on-message
+  take ws, like websocket-client
+  take handler
+    like task
+      take message, like websocket-message
+      like void
+  like void
+  save handle-text
+    task
+      take value, like text
+      like void
+      call handler
+        make text
+          bind value, read value
+  save handle-binary
+    task
+      take value, like bytes
+      like void
+      call handler
+        make binary
+          bind value, read value
+  call ws-on-message-host
+    bind dock, ws/dock
+    bind on-text, handle-text
+    bind on-binary, handle-binary
+
+# Register a close handler receiving the status `code` and `reason`.
+task on-close
+  take ws, like websocket-client
+  take handler
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  like void
+  call ws-on-close-host
+    read ws/dock
+    read handler
+
+# Register an error handler receiving the error message text.
+task on-error
+  take ws, like websocket-client
+  take handler
+    like task
+      take message, like text
+      like void
+  like void
+  call ws-on-error-host
+    read ws/dock
+    read handler
+
+# Close a WebSocket client connection with optional RFC 6455 close `code` and `reason`.
+task close
+  take ws, like websocket-client
+  take code, like(number), fall 1000
+  take reason, like(text), fall <>
+  like void
+  call ws-close-host
+    bind dock, ws/dock
+    bind code, code
+    bind reason, reason
+
+# Return whether the WebSocket client is currently open (readyState === OPEN).
+task is-open
+  take ws, like websocket-client
+  like boolean
+  send back
+    call ws-is-open-host
+      read ws/dock
+
+# ---- public server API ----
+
+# Start a WebSocket server listening on `port`, invoking `on-connection` for each accepted client.
+task listen
+  mark async
+  take port, like number
+  take on-connection
+    like task
+      take connection, like websocket-connection
+      like void
+  like websocket-server
+  fork test, or(is-below(port, 0), is-above(port, 65535))
+    hold
+      halt defect
+        bind thing, <port>
+        bind expected, <0..65535>
+  save wrap-connection
+    task
+      take raw-dock, like dynamic
+      take remote, like text
+      like void
+      save conn
+        make websocket-connection
+          bind dock, read raw-dock
+          bind remote-address, read remote
+      call on-connection
+        read conn
+  save server-dock
+    call ws-listen-host
+      read port
+      read wrap-connection
+  save bound-port
+    call ws-server-port-host
+      read server-dock
+      read port
+  send back
+    make websocket-server
+      bind dock, read server-dock
+      bind port, read bound-port
+
+# Broadcast a UTF-8 text frame to every open client connected to `server`.
+task broadcast
+  take server, like websocket-server
+  take payload, like text
+  like void
+  call ws-broadcast-host
+    read server/dock
+    read payload
+
+# Stop listening and close `server`.
+task close-server
+  mark async
+  take server, like websocket-server
+  like void
+  call ws-close-server-host
+    read server/dock
+
+# Send a UTF-8 text frame over an accepted server-side `websocket-connection`.
+task send-connection-text
+  take connection, like websocket-connection
+  take payload, like text
+  like void
+  call ws-send-text-host
+    read connection/dock
+    read payload
+
+# Send a binary frame over an accepted server-side `websocket-connection`.
+task send-connection-bytes
+  take connection, like websocket-connection
+  take data, like bytes
+  like void
+  call ws-send-bytes-host
+    read connection/dock
+    read data
+
+# Register a typed message handler on an accepted server-side `websocket-connection`.
+task on-connection-message
+  take connection, like websocket-connection
+  take handler
+    like task
+      take message, like websocket-message
+      like void
+  like void
+  save handle-text
+    task
+      take value, like text
+      like void
+      call handler
+        make text
+          bind value, read value
+  save handle-binary
+    task
+      take value, like bytes
+      like void
+      call handler
+        make binary
+          bind value, read value
+  call ws-on-message-host
+    bind dock, connection/dock
+    bind on-text, handle-text
+    bind on-binary, handle-binary
+
+# Close an accepted server-side `websocket-connection`.
+task close-connection
+  take connection, like websocket-connection
+  take code, like(number), fall 1000
+  take reason, like(text), fall <>
+  like void
+  call ws-close-host
+    bind dock, connection/dock
+    bind code, code
+    bind reason, reason

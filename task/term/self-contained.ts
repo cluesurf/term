@@ -256,6 +256,9 @@ function ignoredDir(relative: string): boolean {
   if (parts.length === 1 && ['host', 'hold', 'link'].includes(name)) {
     return true
   }
+  if (relative === 'deck/language-server/make') {
+    return true
+  }
   if (name !== 'host') {
     return false
   }
@@ -283,6 +286,9 @@ function walk(root: string, dir: string, into: string[], skip: (relative: string
       if (!skip(relative)) {
         walk(root, at, into, skip)
       }
+    } else if (entry.name === '.git') {
+      // a git worktree uses a `.git` file pointing to its parent repo; never scan it as repository content
+      continue
     } else if (entry.isSymbolicLink() && skip(relative)) {
       // a link where the repository ignores a folder (a node_modules linked in) is that folder, and ignored
       continue

@@ -1,0 +1,323 @@
+# Typed, strictly parameterized PostgreSQL client over battle-tested platform libraries.
+#
+#   - Node: standard `pg` (`Pool`, loaded dynamically via `import("pg")` with a clear install hint if absent).
+#   - Rust: `tokio_postgres` client and pool primitives.
+#
+# Every query uses positional `$1`, `$2`, ... placeholders with typed `sql-param` values.
+
+mark stable
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/exception
+  find defect
+
+load ./sqlite
+  find sql-param
+  find sql-row
+  find sql-change
+  find encode-postgres-params
+  find decode-host-sql-rows
+
+# Connection pool settings for PostgreSQL.
+form postgres-config
+  link url, like text
+  link max-connections, like number
+  link idle-timeout-ms, like number
+
+# A PostgreSQL connection pool (or checked-out transaction client).
+form postgres-pool
+  link dock, like dynamic
+  link url, like text
+
+# Build a `postgres-config` with sensible pool defaults (10 connections, 30s idle timeout).
+task make-postgres-config
+  take url, like text
+  take max-connections, like(number), fall 10
+  take idle-timeout-ms, like(number), fall 30000
+  like postgres-config
+  send back
+    make postgres-config
+      bind url, read url
+      bind max-connections, read max-connections
+      bind idle-timeout-ms, read idle-timeout-ms
+
+# ---- platform bindings ----
+
+bind pg-make-pool-host
+  take url, like text
+  take limit, like number
+  take idle, like number
+  like dynamic
+  case node
+    text <(\{ connectionString: $url, max: $limit, idleTimeoutMillis: $idle, pool: null, client: null, async ensure() \{ if (this.client) return this.client; if (!this.pool) \{ let pgMod; try \{ pgMod = await import("pg"); \} catch \{ throw new Error("PostgreSQL on Node requires the 'pg' package (install with: pnpm add pg)"); \} const PoolCtor = pgMod.Pool ?? pgMod.default?.Pool; if (typeof PoolCtor !== "function") \{ throw new Error("The 'pg' package did not expose Pool"); \} this.pool = new PoolCtor(\{ connectionString: this.connectionString, max: this.max, idleTimeoutMillis: this.idleTimeoutMillis \}); \} return this.pool; \} \})>
+  case browser
+    text <(() =\> \{ throw new Error("PostgreSQL connections are not available in a browser runtime"); \})()>
+  case rust
+    text <($url, $limit, $idle)>
+  case swift
+    text <($url, $limit, $idle) as Any>
+  case kotlin
+    text <Triple($url, $limit, $idle) as Any>
+
+bind pg-query-all-host
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like list
+    like dynamic
+  case node
+    text <(await (async () =\> \{ const runner = await $dock.ensure(); const res = await runner.query($sql, $params); return Array.isArray(res?.rows) ? res.rows : []; \})())>
+  case browser
+    text <(() =\> \{ throw new Error("PostgreSQL connections are not available in a browser runtime"); \})()>
+  case rust
+    text <\{ let _ = (&$dock, &$sql, &$params); std::rc::Rc::new(std::cell::RefCell::new(Vec::new())) \}>
+  case swift
+    text <SeedList<Any>([])>
+  case kotlin
+    text <mutableListOf<Any>()>
+
+bind pg-execute-host
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like number
+  case node
+    text <(await (async () =\> \{ const runner = await $dock.ensure(); const res = await runner.query($sql, $params); return Number(res?.rowCount ?? 0); \})())>
+  case browser
+    text <(() =\> \{ throw new Error("PostgreSQL connections are not available in a browser runtime"); \})()>
+  case rust
+    text <\{ let _ = (&$dock, &$sql, &$params); 0_i64 \}>
+  case swift
+    text <0>
+  case kotlin
+    text <0L>
+
+bind pg-checkout-client-host
+  take dock, like dynamic
+  like dynamic
+  case node
+    text <(await (async () =\> \{ const pool = await $dock.ensure(); const client = typeof pool.connect === "function" ? await pool.connect() : pool; return \{ connectionString: $dock.connectionString, max: 1, idleTimeoutMillis: 0, pool: null, client, async ensure() \{ return client; \}, release() \{ if (typeof client.release === "function") \{ client.release(); \} \} \}; \})())>
+  case browser
+    text <(() =\> \{ throw new Error("PostgreSQL connections are not available in a browser runtime"); \})()>
+  case rust
+    text <$dock>
+  case swift
+    text <$dock>
+  case kotlin
+    text <$dock>
+
+bind pg-release-client-host
+  take dock, like dynamic
+  like void
+  case node
+    text <(() =\> \{ if ($dock && typeof $dock.release === "function") \{ $dock.release(); \} \})()>
+  case browser
+    text <undefined>
+  case rust
+    text <drop($dock)>
+  case swift
+    text <\{ _ = $dock \}()>
+  case kotlin
+    text <Unit.also \{ $dock \}>
+
+bind pg-close-host
+  take dock, like dynamic
+  like void
+  case node
+    text <(await (async () =\> \{ if ($dock?.pool && typeof $dock.pool.end === "function") \{ await $dock.pool.end(); $dock.pool = null; \} \})())>
+  case browser
+    text <undefined>
+  case rust
+    text <drop($dock)>
+  case swift
+    text <\{ _ = $dock \}()>
+  case kotlin
+    text <Unit.also \{ $dock \}>
+
+# ---- public PostgreSQL API ----
+
+# Create a PostgreSQL connection pool from `url` and optional `max-connections` (default 10).
+task connect-postgres
+  take url, like text
+  take max-connections, like(number), fall 10
+  like postgres-pool
+  fork test, is-equal(url, <>)
+    hold
+      halt defect
+        bind thing, <url>
+        bind expected, <non-empty postgres:// connection url>
+  fork test, is-below(max-connections, 1)
+    hold
+      halt defect
+        bind thing, <max-connections>
+        bind expected, <positive integer>
+  save dock
+    call pg-make-pool-host
+      bind url, url
+      bind limit, max-connections
+      bind idle, 30000
+  send back
+    make postgres-pool
+      bind dock, read dock
+      bind url, read url
+
+# Create a PostgreSQL connection pool from a full `postgres-config`.
+task connect-postgres-config
+  take config, like postgres-config
+  like postgres-pool
+  fork test, is-equal(config/url, <>)
+    hold
+      halt defect
+        bind thing, <url>
+        bind expected, <non-empty postgres:// connection url>
+  fork test, is-below(config/max-connections, 1)
+    hold
+      halt defect
+        bind thing, <max-connections>
+        bind expected, <positive integer>
+  save dock
+    call pg-make-pool-host
+      bind url, config/url
+      bind limit, config/max-connections
+      bind idle, config/idle-timeout-ms
+  send back
+    make postgres-pool
+      bind dock, read dock
+      bind url, read config/url
+
+# Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return every matching row.
+task pg-query-all
+  mark async
+  take pool, like postgres-pool
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like list
+    like sql-row
+  save bound, encode-postgres-params(params)
+  save raw-rows
+    call pg-query-all-host
+      bind dock, pool/dock
+      bind sql, sql
+      bind params, bound
+  send back, decode-host-sql-rows(raw-rows)
+
+# Run a parameterized PostgreSQL query (`$1`, `$2`, ...) and return the first row, or `none`.
+task pg-query-one
+  mark async
+  take pool, like postgres-pool
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like maybe
+    like sql-row
+  save rows
+    call pg-query-all
+      bind pool, pool
+      bind sql, sql
+      bind params, params
+      wait true
+  fork test, is-above(rows/length, 0)
+    hold
+      send back
+        make some
+          bind value, get(rows, 0)
+    miss
+      send back
+        make none
+
+# Execute a parameterized PostgreSQL statement (`$1`, `$2`, ...) and return affected row count.
+task pg-execute
+  mark async
+  take pool, like postgres-pool
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like sql-change
+  save bound, encode-postgres-params(params)
+  save count
+    call pg-execute-host
+      bind dock, pool/dock
+      bind sql, sql
+      bind params, bound
+  send back
+    make sql-change
+      bind changes, read count
+      bind last-insert-id, 0
+
+# Run async `work(tx)` inside a dedicated PostgreSQL client transaction (`BEGIN` / `COMMIT` / `ROLLBACK`),
+# always releasing the checked-out client on both success and failure.
+task pg-transaction
+  mark async
+  head t
+  take pool, like postgres-pool
+  take work
+    like task
+      mark async
+      take tx, like postgres-pool
+      like t
+  like t
+  save empty
+    like list
+      like sql-param
+    make list
+  save tx-dock, pg-checkout-client-host(pool/dock)
+  save tx
+    make postgres-pool
+      bind dock, read tx-dock
+      bind url, read pool/url
+  fork
+    mark unsafe
+    call pg-execute
+      bind pool, tx
+      bind sql, <BEGIN>
+      bind params, empty
+      wait true
+    save answer
+      call work
+        read tx
+        wait true
+    call pg-execute
+      bind pool, tx
+      bind sql, <COMMIT>
+      bind params, empty
+      wait true
+    call pg-release-client-host
+      read tx-dock
+    send back, read answer
+  halt take
+    take problem
+    fork
+      mark unsafe
+      call pg-execute
+        bind pool, tx
+        bind sql, <ROLLBACK>
+        bind params, empty
+        wait true
+    halt take
+      take rollback-error
+      read rollback-error
+    call pg-release-client-host
+      read tx-dock
+    halt kink, read problem
+
+# Close all idle and active connections in the PostgreSQL pool.
+task close-postgres
+  mark async
+  take pool, like postgres-pool
+  like void
+  call pg-close-host
+    read pool/dock

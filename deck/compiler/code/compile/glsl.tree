@@ -1,0 +1,1359 @@
+# The GLSL backend: emit validated Typed Shader IR (`ir/shader.tree`) to GLSL ES 3.00 (WebGL2)
+# and GLSL 450 (Vulkan / OpenGL) from the exact same Term shader source as WGSL.
+#
+# Supports:
+#   - `"es300"`: `#version 300 es` + `precision highp float;` for WebGL2 vertex & fragment shaders
+#     (fails closed with an actionable diagnostic on compute shaders or storage buffers)
+#   - `"450"`: `#version 450` for Vulkan / OpenGL vertex, fragment, and compute shaders
+#     (`layout(local_size_x = ..., local_size_y = ..., local_size_z = ...) in;`,
+#     `gl_GlobalInvocationID`, `layout(std430, binding = B) buffer ...`)
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find char-count
+  find contains
+  find replace-all
+
+load ../parser/diagnostic
+  find span
+
+load ./node
+  find assign-op
+  find binary-op
+  find statement
+  find to-text, name op-text
+  find unary-op
+
+load ./code-format
+  find format-emitted-code
+
+load ../ir/shader
+  find find-shader-struct
+  find lower-to-shader-ir
+  find shader-binding
+  find shader-binding-kind
+  find shader-branch
+  find shader-builtin
+  find shader-diagnostic
+  find shader-expr
+  find shader-float-text
+  find shader-function
+  find shader-io-slot
+  find shader-module
+  find shader-op
+  find shader-param
+  find shader-pascal
+  find shader-snake
+  find shader-span-zero
+  find shader-stage
+  find shader-stmt
+  find shader-struct
+  find shader-struct-field
+  find shader-type
+  find validate-shader-ir
+
+# ---- public result forms ----
+
+form glsl-stage-output
+  link name, like text
+  link stage, like text
+  link code, like text
+
+form glsl-result
+  link ok, like boolean
+  link profile, like text
+  link vertex
+    like maybe, like text
+    need false
+  link fragment
+    like maybe, like text
+    need false
+  link compute
+    like maybe, like text
+    need false
+  link stages, like list, like glsl-stage-output
+  link code, like text
+  link diagnostics, like list, like shader-diagnostic
+
+# ---- internal helpers & type environment ----
+
+form glsl-var-entry
+  link name, like text
+  link value-type, like shader-type
+
+form glsl-emit-ctx
+  mark shared
+  link module, like shader-module
+  link profile, like text
+  link stage-kind, like text
+  link return-type, like shader-type
+  link is-entrypoint, like boolean
+  link locals, like list, like glsl-var-entry
+
+task glsl-pad
+  take depth, like number
+  like text
+  mark private
+
+  save out, <>
+  save i, 0
+  walk test
+    hook test, is-below(i, depth)
+    hook hold
+      save out, <{out}  >
+      save i, add(i, 1)
+  back out
+
+task glsl-ident
+  take name, like text
+  like text
+  mark private
+
+  save s, shader-snake(name)
+  fork test, is-equal(s, <input>)
+    hold
+      back <in_val>
+  fork test, is-equal(s, <output>)
+    hold
+      back <out_val>
+  fork test, is-equal(s, <in>)
+    hold
+      back <in_var>
+  fork test, is-equal(s, <out>)
+    hold
+      back <out_var>
+  fork test, is-equal(s, <sample>)
+    hold
+      back <sample_val>
+  fork test, is-equal(s, <filter>)
+    hold
+      back <filter_val>
+  fork test, is-equal(s, <common>)
+    hold
+      back <common_val>
+  fork test, is-equal(s, <buffer>)
+    hold
+      back <buffer_val>
+  fork test, is-equal(s, <uniform>)
+    hold
+      back <uniform_val>
+  fork test, is-equal(s, <varying>)
+    hold
+      back <varying_val>
+  fork test, is-equal(s, <attribute>)
+    hold
+      back <attribute_val>
+  fork test, is-equal(s, <layout>)
+    hold
+      back <layout_val>
+  fork test, is-equal(s, <smooth>)
+    hold
+      back <smooth_val>
+  fork test, is-equal(s, <flat>)
+    hold
+      back <flat_val>
+  fork test, is-equal(s, <centroid>)
+    hold
+      back <centroid_val>
+  back s
+
+task glsl-type
+  take st, like shader-type
+  like text
+  mark private
+  mark roam
+
+  sift st
+    case f32
+      back <float>
+    case i32
+      back <int>
+    case u32
+      back <uint>
+    case bool
+      back <bool>
+    case void-type
+      back <void>
+    case vec2
+      back <vec2>
+    case vec3
+      back <vec3>
+    case vec4
+      back <vec4>
+    case ivec2
+      back <ivec2>
+    case ivec3
+      back <ivec3>
+    case ivec4
+      back <ivec4>
+    case uvec2
+      back <uvec2>
+    case uvec3
+      back <uvec3>
+    case uvec4
+      back <uvec4>
+    case mat2
+      back <mat2>
+    case mat3
+      back <mat3>
+    case mat4
+      back <mat4>
+    case texture-2d
+      back <sampler2D>
+    case sampler
+      back <sampler>
+    case array
+      link element
+      back glsl-type(element)
+    case struct
+      link name
+      back shader-pascal(name)
+
+task glsl-unary-text
+  take op, like unary-op
+  like text
+  mark private
+
+  sift op
+    case negate
+      back <->
+    case not
+      back <!>
+
+task glsl-op-name
+  take op, like shader-op
+  like text
+  mark private
+
+  sift op
+    case sin
+      back <sin>
+    case cos
+      back <cos>
+    case tan
+      back <tan>
+    case sqrt
+      back <sqrt>
+    case abs
+      back <abs>
+    case min
+      back <min>
+    case max
+      back <max>
+    case clamp
+      back <clamp>
+    case mix
+      back <mix>
+    case dot
+      back <dot>
+    case cross
+      back <cross>
+    case normalize
+      back <normalize>
+    case length
+      back <length>
+    case pow
+      back <pow>
+    case exp
+      back <exp>
+    case log
+      back <log>
+    case floor
+      back <floor>
+    case ceil
+      back <ceil>
+    case fract
+      back <fract>
+    case step-edge
+      back <step>
+    case smoothstep
+      back <smoothstep>
+    case texture-sample
+      back <texture>
+
+task glsl-builtin-var
+  take b, like shader-builtin
+  take val-type, like shader-type
+  like text
+  mark private
+
+  sift b
+    case clip-position
+      back <gl_Position>
+    case vertex-index
+      sift val-type
+        case u32
+          back <uint(gl_VertexID)>
+        miss
+          back <gl_VertexID>
+    case instance-index
+      sift val-type
+        case u32
+          back <uint(gl_InstanceID)>
+        miss
+          back <gl_InstanceID>
+    case frag-coord
+      back <gl_FragCoord>
+    case global-invocation-id
+      back <gl_GlobalInvocationID>
+    case local-invocation-id
+      back <gl_LocalInvocationID>
+    case workgroup-id
+      back <gl_WorkGroupID>
+
+# ---- lightweight type inference for GLSL local declarations ----
+
+task register-local-type
+  take ctx, like glsl-emit-ctx
+  take name, like text
+  take vt, like shader-type
+  mark private
+
+  save entry
+    make glsl-var-entry
+      bind name, name
+      bind value-type, vt
+  push(ctx/locals, entry)
+
+task lookup-var-type
+  take ctx, like glsl-emit-ctx
+  take name, like text
+  like maybe, like shader-type
+  mark private
+
+  save idx, subtract(ctx/locals/length, 1)
+  walk test
+    hook test, is-minimum(idx, 0)
+    hook hold
+      save e, get(ctx/locals, idx)
+      fork test, is-equal(e/name, name)
+        hold
+          back make(some, e/value-type)
+      save idx, subtract(idx, 1)
+  walk ctx/module/bindings
+    take b
+    fork test, is-equal(b/name, name)
+      hold
+        back make(some, b/value-type)
+  back make none
+
+task lookup-helper-return
+  take module, like shader-module
+  take name, like text
+  like maybe, like shader-type
+  mark private
+
+  walk module/functions
+    take fn
+    fork test, is-equal(fn/name, name)
+      hold
+        back make(some, fn/return-type)
+  back make none
+
+task is-comparison-op
+  take op, like binary-op
+  like boolean
+  mark private
+
+  sift op
+    case equal
+      back true
+    case unequal
+      back true
+    case below
+      back true
+    case at-most
+      back true
+    case above
+      back true
+    case at-least
+      back true
+    case both
+      back true
+    case either
+      back true
+    miss
+      back false
+
+task scalar-of-vector
+  take st, like shader-type
+  like shader-type
+  mark private
+
+  sift st
+    case ivec2
+      back make i32
+    case ivec3
+      back make i32
+    case ivec4
+      back make i32
+    case uvec2
+      back make u32
+    case uvec3
+      back make u32
+    case uvec4
+      back make u32
+    case i32
+      back make i32
+    case u32
+      back make u32
+    miss
+      back make f32
+
+task swizzle-type
+  take base, like shader-type
+  take field-name, like text
+  like shader-type
+  mark private
+
+  save len, char-count(field-name)
+  save elem, scalar-of-vector(base)
+  fork test, is-equal(len, 1)
+    hold
+      back elem
+  fork test, is-equal(len, 2)
+    hold
+      sift elem
+        case i32
+          back make ivec2
+        case u32
+          back make uvec2
+        miss
+          back make vec2
+  fork test, is-equal(len, 3)
+    hold
+      sift elem
+        case i32
+          back make ivec3
+        case u32
+          back make uvec3
+        miss
+          back make vec3
+  fork test, is-equal(len, 4)
+    hold
+      sift elem
+        case i32
+          back make ivec4
+        case u32
+          back make uvec4
+        miss
+          back make vec4
+  back make f32
+
+task infer-glsl-expr-type
+  take ctx, like glsl-emit-ctx
+  take expr, like shader-expr
+  like shader-type
+  mark private
+  mark roam
+
+  sift expr
+    case int-lit
+      link unsigned
+      fork test, unsigned
+        hold
+          back make u32
+      back make i32
+    case float-lit
+      back make f32
+    case bool-lit
+      back make bool
+    case var-ref
+      link name
+      sift lookup-var-type(ctx, name)
+        case some
+          link known
+          back known
+        case none
+          back make f32
+    case unary
+      link op
+      link operand
+      sift op
+        case not
+          back make bool
+        case negate
+          back infer-glsl-expr-type(ctx, operand)
+    case binary
+      link op
+      link left
+      link right
+      fork test, is-comparison-op(op)
+        hold
+          back make bool
+      save lt, infer-glsl-expr-type(ctx, left)
+      save rt, infer-glsl-expr-type(ctx, right)
+      sift lt
+        case mat4
+          sift rt
+            case vec4
+              back make vec4
+            miss
+              back make mat4
+        case mat3
+          sift rt
+            case vec3
+              back make vec3
+            miss
+              back make mat3
+        case mat2
+          sift rt
+            case vec2
+              back make vec2
+            miss
+              back make mat2
+        case f32
+          back rt
+        miss
+          back lt
+    case field
+      link target
+      link name
+      save tt, infer-glsl-expr-type(ctx, target)
+      sift tt
+        case struct
+          link s-name
+          sift find-shader-struct(ctx/module, s-name)
+            case some
+              link s-def
+              walk s-def/fields
+                take f
+                fork test, is-equal(f/name, name)
+                  hold
+                    back f/value-type
+              back make f32
+            case none
+              back make f32
+        miss
+          back swizzle-type(tt, name)
+    case index
+      link target
+      save tt, infer-glsl-expr-type(ctx, target)
+      sift tt
+        case array
+          link element
+          back element
+        miss
+          back scalar-of-vector(tt)
+    case construct
+      link value-type
+      back value-type
+    case builtin-call
+      link op
+      link args
+      sift op
+        case texture-sample
+          back make vec4
+        case dot
+          back make f32
+        case length
+          back make f32
+        case cross
+          back make vec3
+        miss
+          fork test, is-above(args/length, 0)
+            hold
+              back infer-glsl-expr-type(ctx, get(args, 0))
+          back make f32
+    case fn-call
+      link name
+      sift lookup-helper-return(ctx/module, name)
+        case some
+          link rt
+          back rt
+        case none
+          back make f32
+    case select
+      link then-val
+      back infer-glsl-expr-type(ctx, then-val)
+    case invalid
+      back make i32
+
+# ---- expression & statement emission ----
+
+task glsl-expr
+  take ctx, like glsl-emit-ctx
+  take expr, like shader-expr
+  like text
+  mark private
+  mark roam
+
+  sift expr
+    case int-lit
+      link value
+      link unsigned
+      fork test, unsigned
+        hold
+          back <{value}u>
+      back <{value}>
+    case float-lit
+      link value
+      back shader-float-text(value)
+    case bool-lit
+      link value
+      fork test, value
+        hold
+          back <true>
+      back <false>
+    case var-ref
+      link name
+      back glsl-ident(name)
+    case unary
+      link op
+      link operand
+      back <{glsl-unary-text(op)}{glsl-expr(ctx, operand)}>
+    case binary
+      link op
+      link left
+      link right
+      back <({glsl-expr(ctx, left)} {op-text(op)} {glsl-expr(ctx, right)})>
+    case field
+      link target
+      link name
+      back <{glsl-expr(ctx, target)}.{glsl-ident(name)}>
+    case index
+      link target
+      link index
+      back <{glsl-expr(ctx, target)}[{glsl-expr(ctx, index)}]>
+    case construct
+      link value-type
+      link args
+      save parts, make list
+      walk args
+        take arg
+        push(parts, glsl-expr(ctx, arg))
+      back <{glsl-type(value-type)}({join(parts, <, >)})>
+    case builtin-call
+      link op
+      link args
+      sift op
+        case texture-sample
+          # GLSL uses combined sampler2D: `texture(tex, uv)` drops the separate WGSL sampler arg
+          fork test, is-minimum(args/length, 3)
+            hold
+              save tex-arg, glsl-expr(ctx, get(args, 0))
+              save uv-arg, glsl-expr(ctx, get(args, 2))
+              back <texture({tex-arg}, {uv-arg})>
+          save parts, make list
+          walk args
+            take arg
+            push(parts, glsl-expr(ctx, arg))
+          back <texture({join(parts, <, >)})>
+        miss
+          save parts, make list
+          walk args
+            take arg
+            push(parts, glsl-expr(ctx, arg))
+          back <{glsl-op-name(op)}({join(parts, <, >)})>
+    case fn-call
+      link name
+      link args
+      save parts, make list
+      walk args
+        take arg
+        push(parts, glsl-expr(ctx, arg))
+      back <{glsl-ident(name)}({join(parts, <, >)})>
+    case select
+      link cond
+      link then-val
+      link else-val
+      back <(({glsl-expr(ctx, cond)}) ? ({glsl-expr(ctx, then-val)}) : ({glsl-expr(ctx, else-val)}))>
+    case invalid
+      link reason
+      back <0 /* invalid shader expr: {reason} */>
+
+task is-position-slot
+  take slot, like maybe, like shader-io-slot
+  like boolean
+  mark private
+
+  sift slot
+    case some
+      link s
+      sift s
+        case builtin
+          link name
+          sift name
+            case clip-position
+              back true
+            miss
+              back false
+        case location
+          back false
+    case none
+      back false
+
+task emit-entry-return
+  take ctx, like glsl-emit-ctx
+  take ret-expr, like shader-expr
+  take depth, like number
+  like text
+  mark private
+
+  save indent, glsl-pad(depth)
+  save val-text, glsl-expr(ctx, ret-expr)
+  fork test, is-equal(ctx/stage-kind, <vertex>)
+    hold
+      sift ctx/return-type
+        case struct
+          link s-name
+          sift find-shader-struct(ctx/module, s-name)
+            case some
+              link s-def
+              save lines, make list
+              push(lines, <{glsl-type(ctx/return-type)} _out = {val-text};>)
+              walk s-def/fields
+                take f
+                save f-ident, glsl-ident(f/name)
+                fork test, is-position-slot(f/slot)
+                  hold
+                    push(lines, <{indent}gl_Position = _out.{f-ident};>)
+                  miss
+                    push(lines, <{indent}{f-ident} = _out.{f-ident};>)
+              push(lines, <{indent}return;>)
+              back join(lines, <\n>)
+            case none
+              back <gl_Position = {val-text};\n{indent}return;>
+        miss
+          back <gl_Position = {val-text};\n{indent}return;>
+  fork test, is-equal(ctx/stage-kind, <fragment>)
+    hold
+      sift ctx/return-type
+        case struct
+          link s-name
+          sift find-shader-struct(ctx/module, s-name)
+            case some
+              link s-def
+              save lines, make list
+              push(lines, <{glsl-type(ctx/return-type)} _out = {val-text};>)
+              walk s-def/fields
+                take f
+                save f-ident, glsl-ident(f/name)
+                push(lines, <{indent}{f-ident} = _out.{f-ident};>)
+              push(lines, <{indent}return;>)
+              back join(lines, <\n>)
+            case none
+              back <frag_color = {val-text};\n{indent}return;>
+        miss
+          back <frag_color = {val-text};\n{indent}return;>
+  back <return;>
+
+task glsl-block
+  take ctx, like glsl-emit-ctx
+  take stmts, like list, like shader-stmt
+  take depth, like number
+  like text
+  mark private
+  mark roam
+
+  save lines, make list
+  walk stmts
+    take stmt
+    save line, <{glsl-pad(depth)}{glsl-stmt(ctx, stmt, depth)}>
+    push(lines, line)
+  back join(lines, <\n>)
+
+task glsl-stmt
+  take ctx, like glsl-emit-ctx
+  take stmt, like shader-stmt
+  take depth, like number
+  like text
+  mark private
+  mark roam
+
+  save indent, glsl-pad(depth)
+  sift stmt
+    case var-decl
+      link name
+      link value-type
+      link init
+      save resolved, make f32
+      sift value-type
+        case some
+          link vt
+          save resolved, vt
+        case none
+          save resolved, infer-glsl-expr-type(ctx, init)
+      register-local-type(ctx, name, resolved)
+      back <{glsl-type(resolved)} {glsl-ident(name)} = {glsl-expr(ctx, init)};>
+    case assign
+      link target
+      link op
+      link value
+      back <{glsl-expr(ctx, target)} {op-text(op)} {glsl-expr(ctx, value)};>
+    case expr-stmt
+      link expr
+      back <{glsl-expr(ctx, expr)};>
+    case return-stmt
+      link value
+      fork test, ctx/is-entrypoint
+        hold
+          sift value
+            case some
+              link v
+              back emit-entry-return(ctx, v, depth)
+            case none
+              back <return;>
+      sift value
+        case some
+          link v
+          back <return {glsl-expr(ctx, v)};>
+        case none
+          back <return;>
+    case if-stmt
+      link branches
+      link otherwise
+      save out, <>
+      walk branches
+        take br
+        take index
+        save cond-text, glsl-expr(ctx, br/cond)
+        save inner, glsl-block(ctx, br/body, add(depth, 1))
+        save joiner, <>
+        fork test, is-above(index, 0)
+          hold
+            save joiner, < else >
+        save out, <{out}{joiner}if ({cond-text}) \{\n{inner}\n{indent}\}>
+      sift otherwise
+        case some
+          link else-body
+          save inner, glsl-block(ctx, else-body, add(depth, 1))
+          save out, <{out} else \{\n{inner}\n{indent}\}>
+        case none
+          save out, out
+      back out
+    case while-stmt
+      link cond
+      link body
+      save cond-text, glsl-expr(ctx, cond)
+      save inner, glsl-block(ctx, body, add(depth, 1))
+      back <while ({cond-text}) \{\n{inner}\n{indent}\}>
+    case break-stmt
+      back <break;>
+    case continue-stmt
+      back <continue;>
+
+# ---- declarations: structs, uniforms, storage buffers, samplers, IO, functions ----
+
+task emit-glsl-struct
+  take st, like shader-struct
+  like text
+  mark private
+
+  save lines, make list
+  push(lines, <struct {shader-pascal(st/name)} \{>)
+  walk st/fields
+    take f
+    push(lines, <  {glsl-type(f/value-type)} {glsl-ident(f/name)};>)
+  push(lines, <\};>)
+  back join(lines, <\n>)
+
+task emit-glsl-binding
+  take module, like shader-module
+  take b, like shader-binding
+  take profile, like text
+  like text
+  mark private
+
+  save b-ident, glsl-ident(b/name)
+  save block-name, shader-pascal(b/name)
+  save is-450, is-equal(profile, <450>)
+  save set-prefix, <>
+  fork test, and(is-450, is-above(b/group, 0))
+    hold
+      save set-prefix, <set = {b/group}, >
+
+  sift b/kind
+    case uniform
+      sift b/value-type
+        case struct
+          link s-name
+          sift find-shader-struct(module, s-name)
+            case some
+              link s-def
+              save lines, make list
+              fork test, is-450
+                hold
+                  push(lines, <layout(std140, {set-prefix}binding = {b/binding}) uniform {shader-pascal(s-name)}Block \{>)
+                miss
+                  push(lines, <layout(std140) uniform {shader-pascal(s-name)}Block \{>)
+              walk s-def/fields
+                take f
+                push(lines, <  {glsl-type(f/value-type)} {glsl-ident(f/name)};>)
+              push(lines, <\} {b-ident};>)
+              back join(lines, <\n>)
+            case none
+              back <uniform {glsl-type(b/value-type)} {b-ident};>
+        miss
+          fork test, is-450
+            hold
+              back <layout({set-prefix}binding = {b/binding}) uniform {glsl-type(b/value-type)} {b-ident};>
+          back <uniform {glsl-type(b/value-type)} {b-ident};>
+    case texture
+      fork test, is-450
+        hold
+          back <layout({set-prefix}binding = {b/binding}) uniform sampler2D {b-ident};>
+      back <uniform sampler2D {b-ident};>
+    case sampler
+      # Combined into `sampler2D` in GLSL
+      back <>
+    case storage-read
+      sift b/value-type
+        case array
+          link element
+          save lines, make list
+          push(lines, <layout(std430, {set-prefix}binding = {b/binding}) readonly buffer {block-name}Buffer \{>)
+          push(lines, <  {glsl-type(element)} {b-ident}[];>)
+          push(lines, <\};>)
+          back join(lines, <\n>)
+        case struct
+          link s-name
+          sift find-shader-struct(module, s-name)
+            case some
+              link s-def
+              save lines, make list
+              push(lines, <layout(std430, {set-prefix}binding = {b/binding}) readonly buffer {block-name}Buffer \{>)
+              walk s-def/fields
+                take f
+                push(lines, <  {glsl-type(f/value-type)} {glsl-ident(f/name)};>)
+              push(lines, <\} {b-ident};>)
+              back join(lines, <\n>)
+            case none
+              back <layout(std430, {set-prefix}binding = {b/binding}) readonly buffer {block-name}Buffer \{ {glsl-type(b/value-type)} {b-ident}; \};>
+        miss
+          back <layout(std430, {set-prefix}binding = {b/binding}) readonly buffer {block-name}Buffer \{ {glsl-type(b/value-type)} {b-ident}; \};>
+    case storage-read-write
+      sift b/value-type
+        case array
+          link element
+          save lines, make list
+          push(lines, <layout(std430, {set-prefix}binding = {b/binding}) buffer {block-name}Buffer \{>)
+          push(lines, <  {glsl-type(element)} {b-ident}[];>)
+          push(lines, <\};>)
+          back join(lines, <\n>)
+        case struct
+          link s-name
+          sift find-shader-struct(module, s-name)
+            case some
+              link s-def
+              save lines, make list
+              push(lines, <layout(std430, {set-prefix}binding = {b/binding}) buffer {block-name}Buffer \{>)
+              walk s-def/fields
+                take f
+                push(lines, <  {glsl-type(f/value-type)} {glsl-ident(f/name)};>)
+              push(lines, <\} {b-ident};>)
+              back join(lines, <\n>)
+            case none
+              back <layout(std430, {set-prefix}binding = {b/binding}) buffer {block-name}Buffer \{ {glsl-type(b/value-type)} {b-ident}; \};>
+        miss
+          back <layout(std430, {set-prefix}binding = {b/binding}) buffer {block-name}Buffer \{ {glsl-type(b/value-type)} {b-ident}; \};>
+
+task emit-glsl-helper
+  take module, like shader-module
+  take profile, like text
+  take fn, like shader-function
+  like text
+  mark private
+
+  save ctx
+    make glsl-emit-ctx
+      bind module, module
+      bind profile, profile
+      bind stage-kind, <helper>
+      bind return-type, fn/return-type
+      bind is-entrypoint, false
+      bind locals, make list
+
+  save param-parts, make list
+  walk fn/params
+    take p
+    register-local-type(ctx, p/name, p/value-type)
+    push(param-parts, <{glsl-type(p/value-type)} {glsl-ident(p/name)}>)
+
+  save sig, <{glsl-type(fn/return-type)} {glsl-ident(fn/name)}({join(param-parts, <, >)}) \{>
+  save body, glsl-block(ctx, fn/body, 1)
+  fork test, is-equal(body, <>)
+    hold
+      back <{sig}\n\}>
+  back <{sig}\n{body}\n\}>
+
+task is-uniform-struct
+  take module, like shader-module
+  take struct-name, like text
+  like boolean
+  mark private
+
+  walk module/bindings
+    take b
+    sift b/kind
+      case uniform
+        sift b/value-type
+          case struct
+            link s-name
+            fork test, is-equal(s-name, struct-name)
+              hold
+                back true
+          miss
+            turn next
+      miss
+        turn next
+  back false
+
+task emit-glsl-stage
+  take module, like shader-module
+  take ep, like shader-function
+  take stg, like shader-stage
+  take profile, like text
+  like glsl-stage-output
+  mark private
+
+  save stage-name, <vertex>
+  save compute-layout, <>
+  sift stg
+    case vertex
+      save stage-name, <vertex>
+    case fragment
+      save stage-name, <fragment>
+    case compute
+      link workgroup-x
+      link workgroup-y
+      link workgroup-z
+      save stage-name, <compute>
+      save compute-layout, <layout(local_size_x = {workgroup-x}, local_size_y = {workgroup-y}, local_size_z = {workgroup-z}) in;>
+
+  save sections, make list
+  fork test, is-equal(profile, <es300>)
+    hold
+      push(sections, <#version 300 es\nprecision highp float;\nprecision highp int;>)
+    miss
+      push(sections, <#version 450>)
+
+  fork test, is-unequal(compute-layout, <>)
+    hold
+      push(sections, compute-layout)
+
+  # Emit structs that are constructed/passed as value types (skip structs emitted purely as uniform blocks)
+  walk module/structs
+    take st
+    fork test, not(is-uniform-struct(module, st/name))
+      hold
+        push(sections, emit-glsl-struct(st))
+
+  # Emit stage resource bindings
+  save bind-lines, make list
+  walk module/bindings
+    take b
+    save emitted-b, emit-glsl-binding(module, b, profile)
+    fork test, is-unequal(emitted-b, <>)
+      hold
+        push(bind-lines, emitted-b)
+  fork test, is-above(bind-lines/length, 0)
+    hold
+      push(sections, join(bind-lines, <\n>))
+
+  # Emit stage IO declarations & gather prologue lines for `void main()`
+  save io-lines, make list
+  save prologue-lines, make list
+  save ctx
+    make glsl-emit-ctx
+      bind module, module
+      bind profile, profile
+      bind stage-kind, stage-name
+      bind return-type, ep/return-type
+      bind is-entrypoint, true
+      bind locals, make list
+
+  walk ep/params
+    take p
+    register-local-type(ctx, p/name, p/value-type)
+    sift p/slot
+      case some
+        link slot
+        sift slot
+          case location
+            link idx
+            push(io-lines, <layout(location = {idx}) in {glsl-type(p/value-type)} {glsl-ident(p/name)};>)
+          case builtin
+            link b-name
+            push(prologue-lines, <  {glsl-type(p/value-type)} {glsl-ident(p/name)} = {glsl-builtin-var(b-name, p/value-type)};>)
+      case none
+        sift p/value-type
+          case struct
+            link s-name
+            sift find-shader-struct(module, s-name)
+              case some
+                link s-def
+                save ctor-args, make list
+                walk s-def/fields
+                  take sf
+                  save f-ident, glsl-ident(sf/name)
+                  sift sf/slot
+                    case some
+                      link f-slot
+                      sift f-slot
+                        case location
+                          link idx
+                          push(io-lines, <layout(location = {idx}) in {glsl-type(sf/value-type)} {f-ident};>)
+                          push(ctor-args, f-ident)
+                        case builtin
+                          link b-name
+                          fork test, is-equal(stage-name, <fragment>)
+                            hold
+                              push(ctor-args, <gl_FragCoord>)
+                            miss
+                              push(ctor-args, glsl-builtin-var(b-name, sf/value-type))
+                    case none
+                      push(ctor-args, f-ident)
+                push(prologue-lines, <  {shader-pascal(s-name)} {glsl-ident(p/name)} = {shader-pascal(s-name)}({join(ctor-args, <, >)});>)
+              case none
+                turn next
+          miss
+            turn next
+
+  # Stage outputs
+  fork test, is-equal(stage-name, <vertex>)
+    hold
+      sift ep/return-type
+        case struct
+          link s-name
+          sift find-shader-struct(module, s-name)
+            case some
+              link s-def
+              walk s-def/fields
+                take sf
+                sift sf/slot
+                  case some
+                    link f-slot
+                    sift f-slot
+                      case location
+                        link idx
+                        push(io-lines, <layout(location = {idx}) out {glsl-type(sf/value-type)} {glsl-ident(sf/name)};>)
+                      case builtin
+                        turn next
+                  case none
+                    turn next
+            case none
+              save _noop, true
+              fork test, not(_noop)
+                hold
+                  save _noop, true
+        miss
+          save _noop, true
+          fork test, not(_noop)
+            hold
+              save _noop, true
+
+  fork test, is-equal(stage-name, <fragment>)
+    hold
+      sift ep/return-type
+        case struct
+          link s-name
+          sift find-shader-struct(module, s-name)
+            case some
+              link s-def
+              walk s-def/fields
+                take sf
+                sift sf/slot
+                  case some
+                    link f-slot
+                    sift f-slot
+                      case location
+                        link idx
+                        push(io-lines, <layout(location = {idx}) out {glsl-type(sf/value-type)} {glsl-ident(sf/name)};>)
+                      case builtin
+                        turn next
+                  case none
+                    turn next
+            case none
+              push(io-lines, <layout(location = 0) out vec4 frag_color;>)
+        case void-type
+          save _noop, true
+          fork test, not(_noop)
+            hold
+              save _noop, true
+        miss
+          save out-loc, 0
+          sift ep/return-slot
+            case some
+              link rslot
+              sift rslot
+                case location
+                  link idx
+                  save out-loc, idx
+                case builtin
+                  save out-loc, 0
+            case none
+              save out-loc, 0
+          push(io-lines, <layout(location = {out-loc}) out {glsl-type(ep/return-type)} frag_color;>)
+
+  fork test, is-above(io-lines/length, 0)
+    hold
+      push(sections, join(io-lines, <\n>))
+
+  # Helper functions
+  walk module/functions
+    take fn
+    push(sections, emit-glsl-helper(module, profile, fn))
+
+  # Entrypoint `void main()`
+  save main-lines, make list
+  push(main-lines, <void main() \{>)
+  walk prologue-lines
+    take pl
+    push(main-lines, pl)
+  save body-text, glsl-block(ctx, ep/body, 1)
+  fork test, is-unequal(body-text, <>)
+    hold
+      push(main-lines, body-text)
+  push(main-lines, <\}>)
+  push(sections, join(main-lines, <\n>))
+
+  save raw, join(sections, <\n\n>)
+  save formatted, format-emitted-code(raw, 96, false)
+  back
+    make glsl-stage-output
+      bind name, ep/name
+      bind stage, stage-name
+      bind code, <{formatted}\n>
+
+# ---- public entrypoints ----
+
+# Emit GLSL ES 3.00 (`"es300"`) or GLSL 450 (`"450"`) from a typed `shader-module`.
+task emit-glsl-from-shader-ir
+  take module, like shader-module
+  take profile, like text
+  like glsl-result
+
+  save diags, validate-shader-ir(module)
+
+  fork test, and(is-unequal(profile, <es300>), is-unequal(profile, <450>))
+    hold
+      save bad-prof
+        make shader-diagnostic
+          bind code, <shader-unknown-glsl-profile>
+          bind message, <Unknown GLSL profile "{profile}". Expected "es300" or "450".>
+          bind hint, <Pass "es300" for WebGL2 or "450" for Vulkan and desktop OpenGL.>
+          bind span, shader-span-zero()
+      push(diags, bad-prof)
+
+  # Profile-specific checks for WebGL2 (`es300`)
+  fork test, is-equal(profile, <es300>)
+    hold
+      walk module/entrypoints
+        take ep
+        sift ep/stage
+          case some
+            link stg
+            sift stg
+              case compute
+                save err
+                  make shader-diagnostic
+                    bind code, <shader-compute-es300-unsupported>
+                    bind message, <Compute shader "{ep/name}" is not supported in GLSL ES 3.00 (WebGL2).>
+                    bind hint, <Target WGSL (WebGPU) or GLSL "450" (Vulkan/OpenGL) for compute shaders, or rewrite as a fragment pass for WebGL2.>
+                    bind span, ep/span
+                push(diags, err)
+              case vertex
+                turn next
+              case fragment
+                turn next
+          case none
+            turn next
+      walk module/bindings
+        take b
+        sift b/kind
+          case storage-read
+            save err
+              make shader-diagnostic
+                bind code, <shader-storage-es300-unsupported>
+                bind message, <Storage buffer binding "{b/name}" is not supported in GLSL ES 3.00 (WebGL2).>
+                bind hint, <Use uniform blocks or textures on WebGL2, or target WGSL / GLSL "450".>
+                bind span, b/span
+            push(diags, err)
+          case storage-read-write
+            save err
+              make shader-diagnostic
+                bind code, <shader-storage-es300-unsupported>
+                bind message, <Storage buffer binding "{b/name}" is not supported in GLSL ES 3.00 (WebGL2).>
+                bind hint, <Use uniform blocks or textures on WebGL2, or target WGSL / GLSL "450".>
+                bind span, b/span
+            push(diags, err)
+          miss
+            turn next
+
+  fork test, is-above(diags/length, 0)
+    hold
+      back
+        make glsl-result
+          bind ok, false
+          bind profile, profile
+          bind vertex, make none
+          bind fragment, make none
+          bind compute, make none
+          bind stages, make list
+          bind code, <>
+          bind diagnostics, diags
+
+  save stages, make list
+  save vertex-code, make none
+  save fragment-code, make none
+  save compute-code, make none
+
+  walk module/entrypoints
+    take ep
+    sift ep/stage
+      case some
+        link stg
+        save out-stage, emit-glsl-stage(module, ep, stg, profile)
+        push(stages, out-stage)
+        sift stg
+          case vertex
+            save v-text, out-stage/code
+            save vertex-code, make(some, v-text)
+          case fragment
+            save f-text, out-stage/code
+            save fragment-code, make(some, f-text)
+          case compute
+            save c-text, out-stage/code
+            save compute-code, make(some, c-text)
+      case none
+        turn next
+
+  save combined, <>
+  fork test, is-equal(stages/length, 1)
+    hold
+      save single, get(stages, 0)
+      save combined, single/code
+    miss
+      save blocks, make list
+      walk stages
+        take st
+        push(blocks, <// ---- stage: {st/stage} ({st/name}) ----\n{st/code}>)
+      save combined, join(blocks, <\n>)
+
+  back
+    make glsl-result
+      bind ok, true
+      bind profile, profile
+      bind vertex, vertex-code
+      bind fragment, fragment-code
+      bind compute, compute-code
+      bind stages, stages
+      bind code, combined
+      bind diagnostics, diags
+
+# Convenience entrypoint mirroring `emit-wgsl`: lower a Term program into Shader IR and emit GLSL.
+task emit-glsl
+  take input, like list, like statement
+  take profile, like text
+  like glsl-result
+
+  save module, lower-to-shader-ir(input)
+  back emit-glsl-from-shader-ir(module, profile)

@@ -24,6 +24,7 @@ load @term/base/list
   find list
   find contains
   find get
+  find join
 
 load @term/base/maybe
   find maybe
@@ -45,6 +46,7 @@ load ../compile/node
   find binding
   find expression
   find expression-span
+  find expression-type
   find match-case
   find statement
   find statement-span
@@ -63,6 +65,8 @@ load ./purity
   find statement-written
   find local-names
   find everything
+  find purity
+  find read-only-list-methods
 
 form totality-report
   link errors, like list, like diagnostic
@@ -1252,20 +1256,50 @@ task locally-bound
     case none
       back false
 
-# is `subject/field` a structural descent (decisions 114 and 117)? Read in the subject's own form when it is a parameter whose
-# declared type names a form declaring the field, else in every form declaring a field of that name. A field no form
-# of the program declares (a list's, a text's) is read as before
-task field-descends
+# the declared form name of an expression's checked type, `<>` when unknown or not a named form
+task expr-form-name
+  take e, like expression
+  like text
+  mark private
+
+  sift expression-type(e)
+    case some
+      link ty
+      sift ty
+        case named
+          link type-name
+          back type-name
+        miss
+          back <>
+    case none
+      back <>
+
+# is `target/field` a structural descent (decisions 114 and 117)? Read in the target's own form when it is a parameter
+# or typed expression naming a form declaring the field, else in every form declaring a field of that name. A field no
+# form of the program declares (a list's, a text's) is read as before
+task member-field-descends
   take frame, like frame
-  take subject, like text
+  take target, like expression
   take field, like text
   like boolean
   mark private
 
-  fork test, frame/param-forms/has(subject)
+  sift target
+    case variable
+      link target-name
+      fork test, frame/param-forms/has(target-name)
+        hold
+          save form-name, frame/param-forms/get(target-name)
+          save own, <f {form-name} {field}>
+          fork test, frame/descends/has(own)
+            hold
+              back frame/descends/get(own)
+    miss
+      save nothing, 0
+  save inferred, expr-form-name(target)
+  fork test, is-unequal(inferred, <>)
     hold
-      save form-name, frame/param-forms/get(subject)
-      save own, <f {form-name} {field}>
+      save own, <f {inferred} {field}>
       fork test, frame/descends/has(own)
         hold
           back frame/descends/get(own)
@@ -1274,6 +1308,77 @@ task field-descends
     hold
       back frame/descends/get(any)
   back true
+
+# the root variable of a static member chain `v/f1/.../fk` whose every field is a structural descent, or `v` for a
+# plain variable; `<>` if any step is non-descending, dynamically indexed, or not rooted in a variable
+task descending-chain-root
+  take frame, like frame
+  take e, like expression
+  like text
+  mark private
+
+  sift e
+    case variable
+      link name
+      back name
+    case member
+      link target
+      link name
+      link index
+      sift index
+        case some
+          back <>
+        case none
+          fork test, not(member-field-descends(frame, target, name))
+            hold
+              back <>
+          back descending-chain-root(frame, target)
+    miss
+      back <>
+
+# whether a bare-variable iterable has a non-dynamic element type (a `list<dynamic>` could hold itself at run time)
+task iterable-value-safe
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      link ty
+      sift ty
+        case array
+          link element
+          sift element
+            case dynamic
+              back false
+            case unknown
+              back false
+            miss
+              back true
+        case named
+          link type-name
+          link args
+          fork test, is-equal(type-name, <list>)
+            hold
+              fork test, is-equal(args/length, 0)
+                hold
+                  back false
+              sift get(args, 0)
+                case dynamic
+                  back false
+                case unknown
+                  back false
+                miss
+                  back true
+          back true
+        case dynamic
+          back false
+        case unknown
+          back false
+        miss
+          back true
+    case none
+      back true
 
 # is the field `field` of the case `label`, bound by an arm of a match on `subject`, a structural descent (decision
 # 114)? Read in the subject's own form when it is a parameter whose declared type names a form with that case, else in
@@ -1457,16 +1562,34 @@ task visit-statement
       forget(frame, statement-written(node))
     case for-each
       visit-expression(out, frame, iterable, frame/path)
+      save written, block-written(body)
       save bound, make list
       push(bound, item)
       fork test, is-unequal(index, <>)
         hold
           push(bound, index)
-      walk block-written(body)
-        take written
-        push(bound, written)
-      walk-calls(out, body, members-without(frame/members, bound), without(frame/path, bound), hidden-with(frame/hidden, bound))
-      forget(frame, block-written(body))
+      walk written
+        take name
+        push(bound, name)
+      save body-members, rebound-members(out, frame/members, bound)
+      # an element of a list parameter or of a descending member chain (`element/children`) is structurally smaller
+      # than its root, unless the loop body rewrites `item` or the root itself
+      fork test, not(or(contains(written, item), contains(written, everything())))
+        hold
+          save iter-root, descending-chain-root(frame, iterable)
+          fork test, and(is-unequal(iter-root, <>), not(contains(written, iter-root)))
+            hold
+              save iter-ok, true
+              sift iterable
+                case variable
+                  save iter-ok, iterable-value-safe(iterable)
+                miss
+                  save nothing, 0
+              fork test, iter-ok
+                hold
+                  save body-members/{item}, hidden-subject(out, frame, iter-root)
+      walk-calls(out, body, body-members, without(frame/path, bound), hidden-with(frame/hidden, bound))
+      forget(frame, written)
     case if
       save failed, make list
       walk branches
@@ -1578,12 +1701,16 @@ task strictly-decreases
         hold
           back true
     case member
-      sift target
-        case variable
-          link target-name
-          back and(and(is-equal(target-name, param), not(param-hidden(frame, param))), field-descends(frame, target-name, name))
-        miss
-          back false
+      save root, descending-chain-root(frame, arg)
+      fork test, is-unequal(root, <>)
+        hold
+          fork test, and(is-equal(root, param), not(param-hidden(frame, param)))
+            hold
+              back true
+          fork test, member-of-param(frame/members, root, param)
+            hold
+              back true
+      back false
     case call
       sift callee
         case variable
@@ -1846,9 +1973,12 @@ form verdicts
   link self-calls, like hash, like text, like number
   # the tasks not shown to end that sit in a cycle with other tasks, for the warning's reason
   link grouped, like hash, like text, like boolean
+  # the tasks not shown to end because of an unverified `while` loop, for the warning's reason
+  link unbounded-loop, like hash, like text, like boolean
 
 form program-calls
   mark shared
+  link program, like list, like statement
   link functions, like hash, like text, like statement
   link order, like list, like text
   link edges, like hash, like text, like list, like text
@@ -1867,6 +1997,11 @@ form program-calls
   link component, like hash, like text, like text
   link cyclic, like hash, like text, like boolean
   link flow-forms, like hash, like text, like boolean
+  # lazily filled by `ensure-purity` only when a `while` loop uses a member-chain bound
+  link purity-loaded, like boolean
+  link pure-set, like hash, like text, like boolean
+  link impure-set, like hash, like text, like boolean
+  link pure-writes, like hash, like text, like list, like number
 
 task add-text
   take values, like list, like text
@@ -2112,6 +2247,7 @@ task program-calls-of
 
   save known
     make program-calls
+      bind program, program
       bind functions, make hash
       bind order, make list
       bind edges, make hash
@@ -2123,6 +2259,10 @@ task program-calls-of
       bind component, make hash
       bind cyclic, make hash
       bind flow-forms, make hash
+      bind purity-loaded, false
+      bind pure-set, make hash
+      bind impure-set, make hash
+      bind pure-writes, make hash
   save variant-fields, make hash
   save descends, make hash
   save form-names, make hash
@@ -2302,6 +2442,7 @@ task termination-verdict
   save ends, make hash
   save self-calls, make hash
   save grouped, make hash
+  save unbounded-loop, make hash
   walk known/order
     take name
     save one, known/functions/get(name)
@@ -2310,17 +2451,22 @@ task termination-verdict
     push(own, name)
     save self, calls-to(found, own)
     save self-calls/{name}, self/length
-    save ending, verdict-of(known, name, one, self, proves)
+    save has-unbounded, function-has-unbounded-while(one, known)
+    save ending, verdict-of(known, name, one, self, has-unbounded, proves)
     save ends/{name}, ending
     fork test, not(ending)
       hold
         save grouped/{name}, is-above(scc-of(known, name)/length, 1)
+        fork test, has-unbounded
+          hold
+            save unbounded-loop/{name}, true
   back
     make verdicts
       bind names, known/order
       bind ends, ends
       bind self-calls, self-calls
       bind grouped, grouped
+      bind unbounded-loop, unbounded-loop
 
 task stub-ends
   take one, like statement
@@ -2342,95 +2488,121 @@ task stub-ends
     miss
       back make none
 
-# whether a task body contains any `while` loop without a `down` termination measure (an unbounded loop can diverge even
-# when the task itself is non-recursive or structurally decreasing on its recursive calls)
-task expr-has-unbounded-while
-  take e, like expression
+# enclosing-task scope carried through `while` loop termination checks
+form loop-scope
+  link known, like program-calls
+  link locals, like hash, like text, like boolean
+  link fresh, like hash, like text, like boolean
+
+# lazily compute program purity once per program, only when a `while` loop has a member-chain bound
+task ensure-purity
+  take known, like program-calls
+  like void
+  mark private
+
+  fork test, known/purity-loaded
+    hold
+      back
+  save info, purity(known/program)
+  save known/pure-set, text-set(info/pure)
+  save known/impure-set, text-set(info/impure)
+  save known/pure-writes, info/writes
+  save known/purity-loaded, true
+
+# a freshly constructed list or hash (`make list`, `make hash`, literal) that no other binding can alias
+task is-fresh-container
+  take value, like expression
   like boolean
+  mark private
+
+  sift value
+    case array
+      back true
+    case map
+      back true
+    case record
+      link name
+      link fields
+      back and(or(is-equal(name, <list>), is-equal(name, <hash>)), is-equal(fields/length, 0))
+    miss
+      back false
+
+task scan-fresh-expr
+  take e, like expression
+  take bound, like hash, like text, like boolean
+  take spoiled, like hash, like text, like boolean
+  like void
   mark private
 
   sift e
     case closure
+      link params
       link body
-      back stmts-has-unbounded-while(body)
+      walk params
+        take param
+        save spoiled/{param/name}, true
+      scan-fresh-stmts(body, bound, spoiled)
     case call
       link callee
       link args
-      fork test, expr-has-unbounded-while(callee)
-        hold
-          back true
+      scan-fresh-expr(callee, bound, spoiled)
       walk args
         take a
-        fork test, expr-has-unbounded-while(a)
-          hold
-            back true
-      back false
+        scan-fresh-expr(a, bound, spoiled)
     case binary
       link left
       link right
-      back or(expr-has-unbounded-while(left), expr-has-unbounded-while(right))
+      scan-fresh-expr(left, bound, spoiled)
+      scan-fresh-expr(right, bound, spoiled)
     case unary
       link operand
-      back expr-has-unbounded-while(operand)
+      scan-fresh-expr(operand, bound, spoiled)
     case conditional
       link branches
       link otherwise
       walk branches
         take br
-        fork test, or(expr-has-unbounded-while(br/cond), expr-has-unbounded-while(br/value))
-          hold
-            back true
+        scan-fresh-expr(br/cond, bound, spoiled)
+        scan-fresh-expr(br/value, bound, spoiled)
       sift otherwise
         case some
           link ov
-          back expr-has-unbounded-while(ov)
+          scan-fresh-expr(ov, bound, spoiled)
         case none
-          back false
+          save nothing, 0
     case record
       link fields
       link positional
       walk fields
         take f
-        fork test, expr-has-unbounded-while(f/value)
-          hold
-            back true
+        scan-fresh-expr(f/value, bound, spoiled)
       walk positional
         take p
-        fork test, expr-has-unbounded-while(p)
-          hold
-            back true
-      back false
+        scan-fresh-expr(p, bound, spoiled)
     case array
       link items
       walk items
         take it
-        fork test, expr-has-unbounded-while(it)
-          hold
-            back true
-      back false
+        scan-fresh-expr(it, bound, spoiled)
     case map
       link entries
       walk entries
         take entry
-        fork test, or(expr-has-unbounded-while(entry/key), expr-has-unbounded-while(entry/value))
-          hold
-            back true
-      back false
+        scan-fresh-expr(entry/key, bound, spoiled)
+        scan-fresh-expr(entry/value, bound, spoiled)
     case member
       link target
       link index
-      fork test, expr-has-unbounded-while(target)
-        hold
-          back true
+      scan-fresh-expr(target, bound, spoiled)
       sift index
         case some
           link ix
-          back expr-has-unbounded-while(ix)
+          scan-fresh-expr(ix, bound, spoiled)
         case none
-          back false
+          save nothing, 0
     case await
       link expr
-      back expr-has-unbounded-while(expr)
+      scan-fresh-expr(expr, bound, spoiled)
     case template
       link parts
       walk parts
@@ -2438,7 +2610,785 @@ task expr-has-unbounded-while
         sift part
           case value
             link value
-            fork test, expr-has-unbounded-while(value)
+            scan-fresh-expr(value, bound, spoiled)
+          case chunk
+            turn next
+    miss
+      save nothing, 0
+
+task scan-fresh-stmts
+  take stmts, like list, like statement
+  take bound, like hash, like text, like boolean
+  take spoiled, like hash, like text, like boolean
+  like void
+  mark private
+
+  walk stmts
+    take s
+    sift s
+      case let
+        link name
+        link init
+        scan-fresh-expr(init, bound, spoiled)
+        fork test, is-fresh-container(init)
+          hold
+            save bound/{name}, true
+          miss
+            save spoiled/{name}, true
+      case assign
+        link target
+        link op
+        link value
+        scan-fresh-expr(target, bound, spoiled)
+        scan-fresh-expr(value, bound, spoiled)
+        sift target
+          case variable
+            link vname
+            save is-plain-set, false
+            sift op
+              case set
+                save is-plain-set, true
+              miss
+                save is-plain-set, false
+            fork test, and(is-plain-set, is-fresh-container(value))
+              hold
+                save bound/{vname}, true
+              miss
+                save spoiled/{vname}, true
+          miss
+            save nothing, 0
+      case expression
+        link expr
+        scan-fresh-expr(expr, bound, spoiled)
+      case return
+        link value
+        sift value
+          case some
+            link rv
+            scan-fresh-expr(rv, bound, spoiled)
+          case none
+            save nothing, 0
+      case throw
+        link value
+        scan-fresh-expr(value, bound, spoiled)
+      case hold
+        link expr
+        scan-fresh-expr(expr, bound, spoiled)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take br
+          scan-fresh-expr(br/cond, bound, spoiled)
+          scan-fresh-stmts(br/body, bound, spoiled)
+        sift otherwise
+          case some
+            link ob
+            scan-fresh-stmts(ob, bound, spoiled)
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link body
+        scan-fresh-expr(cond, bound, spoiled)
+        scan-fresh-stmts(body, bound, spoiled)
+      case for-each
+        link item
+        link index
+        link iterable
+        link body
+        scan-fresh-expr(iterable, bound, spoiled)
+        save spoiled/{item}, true
+        fork test, is-unequal(index, <>)
+          hold
+            save spoiled/{index}, true
+        scan-fresh-stmts(body, bound, spoiled)
+      case match
+        link subject
+        link cases
+        link otherwise
+        scan-fresh-expr(subject, bound, spoiled)
+        walk cases
+          take arm
+          walk arm/binds
+            take b
+            save spoiled/{b}, true
+          scan-fresh-stmts(arm/body, bound, spoiled)
+        sift otherwise
+          case some
+            link ob
+            scan-fresh-stmts(ob, bound, spoiled)
+          case none
+            save nothing, 0
+      case guard
+        link body
+        link catch
+        scan-fresh-stmts(body, bound, spoiled)
+        sift catch
+          case some
+            link clause
+            save spoiled/{clause/name}, true
+            scan-fresh-stmts(clause/body, bound, spoiled)
+          case none
+            save nothing, 0
+      case function
+        link params
+        link body
+        walk params
+          take param
+          save spoiled/{param/name}, true
+        scan-fresh-stmts(body, bound, spoiled)
+      miss
+        turn next
+
+# locals bound exclusively to fresh list/hash containers inside `one` (cannot alias any parameter or outer container)
+task fresh-local-containers
+  take one, like statement
+  like hash, like text, like boolean
+  mark private
+
+  save bound, make hash
+  save spoiled, make hash
+  sift one
+    case function
+      link params
+      link body
+      walk params
+        take param
+        save spoiled/{param/name}, true
+      scan-fresh-stmts(body, bound, spoiled)
+    miss
+      save nothing, 0
+  save out, make hash
+  walk bound/keys()
+    take name
+    fork test, not(spoiled/has(name))
+      hold
+        save out/{name}, true
+  back out
+
+task make-loop-scope
+  take one, like statement
+  take known, like program-calls
+  like loop-scope
+  mark private
+
+  back
+    make loop-scope
+      bind known, known
+      bind locals, text-set(local-names(one))
+      bind fresh, fresh-local-containers(one)
+
+task loop-scope-with-params
+  take scope, like loop-scope
+  take names, like list, like text
+  like loop-scope
+  mark private
+
+  save next-locals, make hash
+  walk scope/locals/keys()
+    take k
+    save next-locals/{k}, true
+  walk names
+    take name
+    save next-locals/{name}, true
+  back
+    make loop-scope
+      bind known, scope/known
+      bind locals, next-locals
+      bind fresh, scope/fresh
+
+# the root variable of a static bound expression: `<>` for an integer literal, `v` for a variable `v` or static
+# member chain `v/a/b` (with no dynamic index); `none` for any other expression
+task static-bound-root
+  take e, like expression
+  like maybe, like text
+  mark private
+
+  sift e
+    case integer
+      back make(some, <>)
+    case variable
+      link name
+      back make(some, name)
+    case member
+      link target
+      link index
+      sift index
+        case some
+          back make none
+        case none
+          sift static-bound-root(target)
+            case some
+              link root
+              fork test, is-equal(root, <>)
+                hold
+                  back make none
+              back make(some, root)
+            case none
+              back make none
+    miss
+      back make none
+
+task is-member-expr
+  take e, like expression
+  like boolean
+  mark private
+
+  sift e
+    case member
+      back true
+    miss
+      back false
+
+# whether `stmts` contains a `continue` targeting the enclosing loop (skipping its trailing counter step)
+task stmts-has-outer-continue
+  take stmts, like list, like statement
+  take loop-label, like text
+  take depth, like number
+  like boolean
+  mark private
+
+  walk stmts
+    take s
+    sift s
+      case continue
+        link label
+        fork test, is-equal(label, <>)
+          hold
+            fork test, is-equal(depth, 0)
+              hold
+                back true
+          miss
+            fork test, and(is-unequal(loop-label, <>), is-equal(label, loop-label))
+              hold
+                back true
+      case while
+        link body
+        fork test, stmts-has-outer-continue(body, loop-label, add(depth, 1))
+          hold
+            back true
+      case for-each
+        link body
+        fork test, stmts-has-outer-continue(body, loop-label, add(depth, 1))
+          hold
+            back true
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take br
+          fork test, stmts-has-outer-continue(br/body, loop-label, depth)
+            hold
+              back true
+        sift otherwise
+          case some
+            link ob
+            fork test, stmts-has-outer-continue(ob, loop-label, depth)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link cases
+        link otherwise
+        walk cases
+          take arm
+          fork test, stmts-has-outer-continue(arm/body, loop-label, depth)
+            hold
+              back true
+        sift otherwise
+          case some
+            link ob
+            fork test, stmts-has-outer-continue(ob, loop-label, depth)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        link body
+        link catch
+        fork test, stmts-has-outer-continue(body, loop-label, depth)
+          hold
+            back true
+        sift catch
+          case some
+            link clause
+            fork test, stmts-has-outer-continue(clause/body, loop-label, depth)
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss
+        turn next
+  back false
+
+task is-collection-or-scalar
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      link ty
+      sift ty
+        case array
+          back true
+        case map
+          back true
+        case number
+          back true
+        case float
+          back true
+        case boolean
+          back true
+        case string
+          back true
+        case unit
+          back true
+        case named
+          link type-name
+          back or(is-equal(type-name, <list>), is-equal(type-name, <hash>))
+        miss
+          back false
+    case none
+      back false
+
+task read-only-methods
+  like list, like text
+  mark private
+
+  save out, read-only-list-methods()
+  push(out, <at>)
+  push(out, <has>)
+  push(out, <keys>)
+  push(out, <values>)
+  push(out, <entries>)
+  back out
+
+task container-write-methods
+  like list, like text
+  mark private
+
+  save out, make list
+  push(out, <push>)
+  push(out, <pop>)
+  push(out, <set>)
+  push(out, <delete>)
+  push(out, <unshift>)
+  push(out, <shift>)
+  push(out, <splice>)
+  push(out, <clear>)
+  back out
+
+# whether evaluating `e` cannot mutate `bound-root` or any value aliased by `bound-root`: pure calls, intrinsics,
+# read-only collection/scalar methods, and writes confined strictly to fresh local containers distinct from `bound-root`
+task expr-keeps-bound
+  take e, like expression
+  take bound-root, like text
+  take scope, like loop-scope
+  like boolean
+  mark private
+
+  sift e
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+    case null
+      back true
+    case variable
+      back true
+    case closure
+      back true
+    case await
+      back false
+    case binary
+      link left
+      link right
+      back and(expr-keeps-bound(left, bound-root, scope), expr-keeps-bound(right, bound-root, scope))
+    case unary
+      link operand
+      back expr-keeps-bound(operand, bound-root, scope)
+    case member
+      link target
+      link index
+      fork test, not(expr-keeps-bound(target, bound-root, scope))
+        hold
+          back false
+      sift index
+        case some
+          link ix
+          back expr-keeps-bound(ix, bound-root, scope)
+        case none
+          back true
+    case array
+      link items
+      walk items
+        take it
+        fork test, not(expr-keeps-bound(it, bound-root, scope))
+          hold
+            back false
+      back true
+    case map
+      link entries
+      walk entries
+        take entry
+        fork test, not(and(expr-keeps-bound(entry/key, bound-root, scope), expr-keeps-bound(entry/value, bound-root, scope)))
+          hold
+            back false
+      back true
+    case record
+      link fields
+      link positional
+      walk fields
+        take f
+        fork test, not(expr-keeps-bound(f/value, bound-root, scope))
+          hold
+            back false
+      walk positional
+        take p
+        fork test, not(expr-keeps-bound(p, bound-root, scope))
+          hold
+            back false
+      back true
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take br
+        fork test, not(and(expr-keeps-bound(br/cond, bound-root, scope), expr-keeps-bound(br/value, bound-root, scope)))
+          hold
+            back false
+      sift otherwise
+        case some
+          link ov
+          back expr-keeps-bound(ov, bound-root, scope)
+        case none
+          back true
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link value
+            fork test, not(expr-keeps-bound(value, bound-root, scope))
+              hold
+                back false
+          case chunk
+            turn next
+      back true
+    case call
+      link callee
+      link args
+      walk args
+        take a
+        fork test, not(expr-keeps-bound(a, bound-root, scope))
+          hold
+            back false
+      sift callee
+        case variable
+          link fn-name
+          fork test, scope/known/functions/has(fn-name)
+            hold
+              fork test, scope/known/pure-set/has(fn-name)
+                hold
+                  back true
+              fork test, scope/known/impure-set/has(fn-name)
+                hold
+                  back false
+              walk scope/known/pure-writes/get-or-default(fn-name, make list)
+                take wi
+                fork test, is-minimum(wi, args/length)
+                  hold
+                    back false
+                sift get(args, wi)
+                  case variable
+                    link arg-name
+                    fork test, not(and(is-unequal(arg-name, bound-root), scope/fresh/has(arg-name)))
+                      hold
+                        back false
+                  miss
+                    back false
+              back true
+            miss
+              # not a declared task: a local/param holds an unknown closure, anything else is a pure intrinsic
+              back not(scope/locals/has(fn-name))
+        case member
+          link target
+          link name
+          link index
+          fork test, not(expr-keeps-bound(target, bound-root, scope))
+            hold
+              back false
+          sift index
+            case some
+              back false
+            case none
+              save nothing, 0
+          fork test, and(is-collection-or-scalar(target), contains(read-only-methods(), name))
+            hold
+              back true
+          sift target
+            case variable
+              link rname
+              back and(and(is-unequal(rname, bound-root), scope/fresh/has(rname)), contains(container-write-methods(), name))
+            miss
+              back false
+        miss
+          back false
+    miss
+      back false
+
+task stmts-keep-bound
+  take stmts, like list, like statement
+  take bound-root, like text
+  take scope, like loop-scope
+  like boolean
+  mark private
+
+  walk stmts
+    take s
+    sift s
+      case native
+        back false
+      case let
+        link init
+        fork test, not(expr-keeps-bound(init, bound-root, scope))
+          hold
+            back false
+      case assign
+        link target
+        link value
+        fork test, not(and(expr-keeps-bound(target, bound-root, scope), expr-keeps-bound(value, bound-root, scope)))
+          hold
+            back false
+        sift target
+          case member
+            link mtarget
+            sift mtarget
+              case variable
+                link rname
+                fork test, not(and(is-unequal(rname, bound-root), scope/fresh/has(rname)))
+                  hold
+                    back false
+              miss
+                back false
+          miss
+            save nothing, 0
+      case expression
+        link expr
+        fork test, not(expr-keeps-bound(expr, bound-root, scope))
+          hold
+            back false
+      case return
+        link value
+        sift value
+          case some
+            link rv
+            fork test, not(expr-keeps-bound(rv, bound-root, scope))
+              hold
+                back false
+          case none
+            save nothing, 0
+      case throw
+        link value
+        fork test, not(expr-keeps-bound(value, bound-root, scope))
+          hold
+            back false
+      case hold
+        link expr
+        fork test, not(expr-keeps-bound(expr, bound-root, scope))
+          hold
+            back false
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take br
+          fork test, not(and(expr-keeps-bound(br/cond, bound-root, scope), stmts-keep-bound(br/body, bound-root, scope)))
+            hold
+              back false
+        sift otherwise
+          case some
+            link ob
+            fork test, not(stmts-keep-bound(ob, bound-root, scope))
+              hold
+                back false
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link body
+        fork test, not(and(expr-keeps-bound(cond, bound-root, scope), stmts-keep-bound(body, bound-root, scope)))
+          hold
+            back false
+      case for-each
+        link iterable
+        link body
+        fork test, not(and(expr-keeps-bound(iterable, bound-root, scope), stmts-keep-bound(body, bound-root, scope)))
+          hold
+            back false
+      case match
+        link subject
+        link cases
+        link otherwise
+        fork test, not(expr-keeps-bound(subject, bound-root, scope))
+          hold
+            back false
+        walk cases
+          take arm
+          fork test, not(stmts-keep-bound(arm/body, bound-root, scope))
+            hold
+              back false
+        sift otherwise
+          case some
+            link ob
+            fork test, not(stmts-keep-bound(ob, bound-root, scope))
+              hold
+                back false
+          case none
+            save nothing, 0
+      case guard
+        link body
+        link catch
+        fork test, not(stmts-keep-bound(body, bound-root, scope))
+          hold
+            back false
+        sift catch
+          case some
+            link clause
+            fork test, not(stmts-keep-bound(clause/body, bound-root, scope))
+              hold
+                back false
+          case none
+            save nothing, 0
+      case break
+        turn next
+      case continue
+        turn next
+      case exit
+        turn next
+      case debug
+        turn next
+      case probe
+        turn next
+      case function
+        turn next
+      miss
+        back false
+  back true
+
+# whether a task body contains any `while` loop without a `down` termination measure (an unbounded loop can diverge even
+# when the task itself is non-recursive or structurally decreasing on its recursive calls)
+task expr-has-unbounded-while
+  take e, like expression
+  take scope, like loop-scope
+  like boolean
+  mark private
+
+  sift e
+    case closure
+      link params
+      link body
+      save cnames, make list
+      walk params
+        take param
+        push(cnames, param/name)
+      back stmts-has-unbounded-while(body, loop-scope-with-params(scope, cnames))
+    case call
+      link callee
+      link args
+      fork test, expr-has-unbounded-while(callee, scope)
+        hold
+          back true
+      walk args
+        take a
+        fork test, expr-has-unbounded-while(a, scope)
+          hold
+            back true
+      back false
+    case binary
+      link left
+      link right
+      back or(expr-has-unbounded-while(left, scope), expr-has-unbounded-while(right, scope))
+    case unary
+      link operand
+      back expr-has-unbounded-while(operand, scope)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take br
+        fork test, or(expr-has-unbounded-while(br/cond, scope), expr-has-unbounded-while(br/value, scope))
+          hold
+            back true
+      sift otherwise
+        case some
+          link ov
+          back expr-has-unbounded-while(ov, scope)
+        case none
+          back false
+    case record
+      link fields
+      link positional
+      walk fields
+        take f
+        fork test, expr-has-unbounded-while(f/value, scope)
+          hold
+            back true
+      walk positional
+        take p
+        fork test, expr-has-unbounded-while(p, scope)
+          hold
+            back true
+      back false
+    case array
+      link items
+      walk items
+        take it
+        fork test, expr-has-unbounded-while(it, scope)
+          hold
+            back true
+      back false
+    case map
+      link entries
+      walk entries
+        take entry
+        fork test, or(expr-has-unbounded-while(entry/key, scope), expr-has-unbounded-while(entry/value, scope))
+          hold
+            back true
+      back false
+    case member
+      link target
+      link index
+      fork test, expr-has-unbounded-while(target, scope)
+        hold
+          back true
+      sift index
+        case some
+          link ix
+          back expr-has-unbounded-while(ix, scope)
+        case none
+          back false
+    case await
+      link expr
+      back expr-has-unbounded-while(expr, scope)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link value
+            fork test, expr-has-unbounded-while(value, scope)
               hold
                 back true
           case chunk
@@ -2447,13 +3397,17 @@ task expr-has-unbounded-while
     miss
       back false
 
-# whether a `while` loop without `down` is a finite counted loop (as `walk size` lowers to):
+# whether a `while` loop without `down` is a finite counted loop (as `walk size` lowers to, or a standard index loop):
 # `counter < bound` (or `<=`) with final statement `counter = counter + k` (`k > 0`), or
 # `counter > bound` (or `>=`) with `counter = counter + k` (`k < 0`) / `counter = counter - k` (`k > 0`),
-# where neither `counter` nor any variable `bound` is written in the preceding body statements
+# or a conjunction `A && B` where at least one conjunct is such a finite counted loop,
+# where no `continue` skips the trailing step, neither `counter` nor `bound` is written in the prefix, and for a
+# member-chain bound (`items/length`, `grid/height`, `left/cells/length`) the prefix cannot mutate the bound's root
 task is-counted-while
   take cond, like expression
   take body, like list, like statement
+  take loop-label, like text
+  take scope, like loop-scope
   like boolean
   mark private
 
@@ -2463,12 +3417,15 @@ task is-counted-while
   save dir, 0
   save counter, <>
   save bound-var, <>
+  save member-bound, false
   sift cond
     case binary
       link op
       link left
       link right
       sift op
+        case both
+          back or(is-counted-while(left, body, loop-label, scope), is-counted-while(right, body, loop-label, scope))
         case below
           save dir, 1
         case at-most
@@ -2485,16 +3442,15 @@ task is-counted-while
           save counter, name
         miss
           back false
-      sift right
-        case integer
-          save bound-var, <>
-        case variable
-          link name
-          fork test, is-equal(name, counter)
+      sift static-bound-root(right)
+        case some
+          link root
+          fork test, and(is-unequal(root, <>), is-equal(root, counter))
             hold
               back false
-          save bound-var, name
-        miss
+          save bound-var, root
+          save member-bound, is-member-expr(right)
+        case none
           back false
     miss
       back false
@@ -2578,6 +3534,9 @@ task is-counted-while
     hook hold
       push(prefix, get(body, idx))
       save idx, add(idx, 1)
+  fork test, stmts-has-outer-continue(prefix, loop-label, 0)
+    hold
+      back false
   save written, block-written(prefix)
   fork test, or(contains(written, everything()), contains(written, counter))
     hold
@@ -2585,10 +3544,15 @@ task is-counted-while
   fork test, and(is-unequal(bound-var, <>), contains(written, bound-var))
     hold
       back false
+  fork test, member-bound
+    hold
+      ensure-purity(scope/known)
+      back stmts-keep-bound(prefix, bound-var, scope)
   back true
 
 task stmts-has-unbounded-while
   take stmts, like list, like statement
+  take scope, like loop-scope
   like boolean
   mark private
 
@@ -2599,16 +3563,20 @@ task stmts-has-unbounded-while
         link cond
         link down
         link body
+        link label
+        fork test, expr-has-unbounded-while(cond, scope)
+          hold
+            back true
         sift down
           case none
-            fork test, not(is-counted-while(cond, body))
+            fork test, not(is-counted-while(cond, body, label, scope))
               hold
                 back true
-            fork test, stmts-has-unbounded-while(body)
+            fork test, stmts-has-unbounded-while(body, scope)
               hold
                 back true
           case some
-            fork test, stmts-has-unbounded-while(body)
+            fork test, stmts-has-unbounded-while(body, scope)
               hold
                 back true
       case if
@@ -2616,13 +3584,13 @@ task stmts-has-unbounded-while
         link otherwise
         walk branches
           take br
-          fork test, or(expr-has-unbounded-while(br/cond), stmts-has-unbounded-while(br/body))
+          fork test, or(expr-has-unbounded-while(br/cond, scope), stmts-has-unbounded-while(br/body, scope))
             hold
               back true
         sift otherwise
           case some
             link ob
-            fork test, stmts-has-unbounded-while(ob)
+            fork test, stmts-has-unbounded-while(ob, scope)
               hold
                 back true
           case none
@@ -2631,18 +3599,18 @@ task stmts-has-unbounded-while
         link subject
         link cases
         link otherwise
-        fork test, expr-has-unbounded-while(subject)
+        fork test, expr-has-unbounded-while(subject, scope)
           hold
             back true
         walk cases
           take arm
-          fork test, stmts-has-unbounded-while(arm/body)
+          fork test, stmts-has-unbounded-while(arm/body, scope)
             hold
               back true
         sift otherwise
           case some
             link ob
-            fork test, stmts-has-unbounded-while(ob)
+            fork test, stmts-has-unbounded-while(ob, scope)
               hold
                 back true
           case none
@@ -2650,37 +3618,37 @@ task stmts-has-unbounded-while
       case for-each
         link iterable
         link body
-        fork test, or(expr-has-unbounded-while(iterable), stmts-has-unbounded-while(body))
+        fork test, or(expr-has-unbounded-while(iterable, scope), stmts-has-unbounded-while(body, scope))
           hold
             back true
       case guard
         link body
         link catch
-        fork test, stmts-has-unbounded-while(body)
+        fork test, stmts-has-unbounded-while(body, scope)
           hold
             back true
         sift catch
           case some
             link clause
-            fork test, stmts-has-unbounded-while(clause/body)
+            fork test, stmts-has-unbounded-while(clause/body, scope)
               hold
                 back true
           case none
             save nothing, 0
       case let
         link init
-        fork test, expr-has-unbounded-while(init)
+        fork test, expr-has-unbounded-while(init, scope)
           hold
             back true
       case assign
         link target
         link value
-        fork test, or(expr-has-unbounded-while(target), expr-has-unbounded-while(value))
+        fork test, or(expr-has-unbounded-while(target, scope), expr-has-unbounded-while(value, scope))
           hold
             back true
       case expression
         link expr
-        fork test, expr-has-unbounded-while(expr)
+        fork test, expr-has-unbounded-while(expr, scope)
           hold
             back true
       case return
@@ -2688,19 +3656,19 @@ task stmts-has-unbounded-while
         sift value
           case some
             link rv
-            fork test, expr-has-unbounded-while(rv)
+            fork test, expr-has-unbounded-while(rv, scope)
               hold
                 back true
           case none
             save nothing, 0
       case throw
         link value
-        fork test, expr-has-unbounded-while(value)
+        fork test, expr-has-unbounded-while(value, scope)
           hold
             back true
       case function
         link body
-        fork test, stmts-has-unbounded-while(body)
+        fork test, stmts-has-unbounded-while(body, make-loop-scope(s, scope/known))
           hold
             back true
       miss
@@ -2709,13 +3677,14 @@ task stmts-has-unbounded-while
 
 task function-has-unbounded-while
   take one, like statement
+  take known, like program-calls
   like boolean
   mark private
 
   sift one
     case function
       link body
-      back stmts-has-unbounded-while(body)
+      back stmts-has-unbounded-while(body, make-loop-scope(one, known))
     miss
       back false
 
@@ -2724,6 +3693,7 @@ task verdict-of
   take name, like text
   take one, like statement
   take self, like list, like call-at
+  take has-unbounded, like boolean
   take proves
     like task
       take assumptions, like list, like inequality
@@ -2746,7 +3716,7 @@ task verdict-of
     case none
       save nothing, 0
   # any `while` loop without a `down` termination measure can diverge regardless of recursion
-  fork test, function-has-unbounded-while(one)
+  fork test, has-unbounded
     hold
       back false
   # not recursive: trivially terminating
@@ -3746,6 +4716,17 @@ task terminating-functions
         push(out, name)
   back out
 
+task is-roam-function
+  take one, like statement
+  like boolean
+  mark private
+
+  sift one
+    case function
+      back is-equal(roam, true)
+    miss
+      back false
+
 task termination-warnings
   take program, like list, like statement
   take file, like text
@@ -3758,6 +4739,7 @@ task termination-warnings
 
   # positivity's warnings (the non-positive forms no proof reaches), then termination's
   save warnings, positivity-warnings(program, file)
+  save known, program-calls-of(program)
   save verdict, termination-verdict(program, proves)
   save by-name, make hash
   walk program
@@ -3773,6 +4755,11 @@ task termination-warnings
       hold
         turn next
     save one, by-name/get(name)
+    # a task explicitly marked `mark roam` runs without a termination proof on purpose (still excluded from
+    # `terminating-functions` so the kernel never unfolds it)
+    fork test, is-roam-function(one)
+      hold
+        turn next
     save at-span, statement-span(one)
     # each module reports its own. A task merged in from another file carries that file's span
     sift at-span/file
@@ -3784,14 +4771,32 @@ task termination-warnings
       case none
         save nothing, 0
     save reason, <"{name}" calls itself without an argument that provably decreases>
-    fork test, or(is-equal(verdict/self-calls/get(name), 0), verdict/grouped/get-or-default(name, false))
+    save hint, <pass a structurally smaller value or decreasing counter (e.g. `subtract(n, 1)` with a base case), or add `mark roam` if unbounded recursion is intended>
+    fork test, verdict/unbounded-loop/get-or-default(name, false)
       hold
-        save reason, <"{name}" is part of a mutual-recursion cycle whose termination is not verified>
+        save reason, <"{name}" contains a loop whose termination bound could not be verified>
+        save hint, <step the loop counter monotonically toward a fixed bound (e.g. `is-below i, limit` with `save i, add(i, 1)`), use `walk list`, or add `mark roam` if the loop is intentionally unbounded>
+      miss
+        fork test, or(is-equal(verdict/self-calls/get(name), 0), verdict/grouped/get-or-default(name, false))
+          hold
+            save group, scc-of(known, name)
+            fork test, is-above(group/length, 1)
+              hold
+                save cycle-parts, make list
+                walk group
+                  take member
+                  push(cycle-parts, <"{member}">)
+                push(cycle-parts, <"{name}">)
+                save reason, <"{name}" is part of a mutual-recursion cycle ({join(cycle-parts, < -\> >)}) whose termination is not verified>
+              miss
+                save reason, <"{name}" is part of a mutual-recursion cycle whose termination is not verified>
+            save hint, <have every recursive call in the cycle decrease a shared argument or counter toward a base case, or add `mark roam` on tasks meant to run without a termination proof>
     save input
       make diagnostic-input
         bind file, file
         bind span, at-span
         bind message, make(some, reason)
+        bind hint, make(some, hint)
     save kind, make non-terminating
     push(warnings, diagnose(kind, input))
   back warnings

@@ -1,0 +1,2932 @@
+# Proof-Driven Overflow and Bounds Elision: a sound, backend-agnostic pass over the checked AST that all four
+# backends (TypeScript, Rust, Swift, Kotlin) query in O(1) by source span to strip runtime overflow checks,
+# bounds checks, and zero-divisor checks ONLY when mathematically proved safe.
+#
+# Design:
+#   - Closed integer intervals [lo, hi] over the IEEE-754 exact safe integer range [-9007199254740991, 9007199254740991],
+#     which sits strictly inside 64-bit signed integers on every native backend (Rust i64, Swift Int64, Kotlin Long).
+#   - Flow-sensitive branch narrowing across `if` / `else`, early-return guards, short-circuit `and` / `or`,
+#     `while` loop fixpoints with widening, `for-each` loop indices, function `have` preconditions, `hold` assertions,
+#     and width / natural refinements.
+#   - Relational list-bounds facts (`var + margin < list/length`, length aliases `n = xs/length`, and `@len:xs` lower
+#     bounds) proving `0 <= idx < xs/length` for `xs/{i}`, `xs/0`, `get(xs, i)`, and `xs/get(i)`.
+#   - Strictly fail-closed on mutations (`save x, ...` widens `x`; mutating or unknown calls on `xs` invalidate all
+#     bounds for `xs`), span collisions (if two operations of the same kind share a `(file, line, col)` and either is
+#     unsafe, that key is never elided), and unnarrowed inputs.
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find index-of
+
+load @term/base/float
+  find to-decimal
+  find truncate
+  find is-not-a-number
+  find is-finite
+
+load ../parser/diagnostic
+  find span
+
+load ./node
+  find expression
+  find statement
+  find type
+  find expression-type
+  find expression-span
+  find function-param
+  find statement-branch
+  find value-branch
+  find match-case
+  find catch-clause
+  find field-value
+  find map-entry
+  find template-part
+
+load ./lowered-members
+  find list-length-tasks
+
+# ---- public forms and query API ----
+
+form elision-facts
+  link safe-arith-keys, like hash, like text, like boolean
+  link safe-index-keys, like hash, like text, like boolean
+  link safe-div-keys, like hash, like text, like boolean
+  link elided-arith-count, like number
+  link elided-index-count, like number
+  link elided-div-count, like number
+  link proven-functions, like hash, like text, like boolean
+
+task span-key
+  take file, like text
+  take line, like number
+  take col, like number
+  like text
+
+  back <{file}:{line}:{col}>
+
+task span-key-of
+  take at, like span
+  like text
+
+  save file, <>
+  sift at/file
+    case some
+      link written
+      save file, written
+    case none
+      save file, <>
+  back span-key(bind(file, file), bind(line, at/start/line), bind(col, at/start/column))
+
+task is-arith-elided
+  take facts, like elision-facts
+  take at, like span
+  like boolean
+
+  save key, span-key-of(at)
+  back facts/safe-arith-keys/get-or-default(key, false)
+
+task is-index-elided
+  take facts, like elision-facts
+  take at, like span
+  like boolean
+
+  save key, span-key-of(at)
+  back facts/safe-index-keys/get-or-default(key, false)
+
+task is-div-elided
+  take facts, like elision-facts
+  take at, like span
+  like boolean
+
+  save key, span-key-of(at)
+  back facts/safe-div-keys/get-or-default(key, false)
+
+task is-function-proven-overflow-free
+  take facts, like elision-facts
+  take fn-name, like text
+  like boolean
+
+  back facts/proven-functions/get-or-default(fn-name, false)
+
+task plural-word
+  take count, like number
+  take singular, like text
+  take plural, like text
+  like text
+  mark private
+
+  fork test, is-equal(count, 1)
+    hold
+      back singular
+  back plural
+
+task format-elision-summary
+  take facts, like elision-facts
+  like text
+
+  save arith-word, plural-word(bind(count, facts/elided-arith-count), bind(singular, <overflow check>), bind(plural, <overflow checks>))
+  save index-word, plural-word(bind(count, facts/elided-index-count), bind(singular, <bounds check>), bind(plural, <bounds checks>))
+  save div-word, plural-word(bind(count, facts/elided-div-count), bind(singular, <divisor check>), bind(plural, <divisor checks>))
+  back <elided {facts/elided-arith-count} {arith-word}, {facts/elided-index-count} {index-word}, {facts/elided-div-count} {div-word}>
+
+# ---- safe integer constants ----
+
+task noop
+  mark private
+
+  back
+
+task safe-max
+  like float
+  mark private
+
+  back 9007199254740991.0
+
+task safe-min
+  like float
+  mark private
+
+  back -9007199254740991.0
+
+task pos-inf
+  like float
+  mark private
+
+  back divide(1.0, 0.0)
+
+task neg-inf
+  like float
+  mark private
+
+  back subtract(0.0, pos-inf())
+
+task min-float
+  take a, like float
+  take b, like float
+  like float
+  mark private
+
+  fork test, is-below(b, a)
+    hold
+      back b
+  back a
+
+task max-float
+  take a, like float
+  take b, like float
+  like float
+  mark private
+
+  fork test, is-above(b, a)
+    hold
+      back b
+  back a
+
+task abs-float
+  take a, like float
+  like float
+  mark private
+
+  fork test, is-below(a, 0.0)
+    hold
+      back subtract(0.0, a)
+  back a
+
+# ---- closed integer intervals ----
+
+form interval
+  case empty
+  case unknown
+  case range
+    link lo, like float
+    link hi, like float
+
+task make-range
+  take lo, like float
+  take hi, like float
+  like interval
+  mark private
+
+  fork test, or(is-not-a-number(lo), is-not-a-number(hi))
+    hold
+      back make unknown
+  fork test, is-above(lo, hi)
+    hold
+      back make empty
+  save low, lo
+  fork test, is-below(low, safe-min())
+    hold
+      save low, neg-inf()
+  save high, hi
+  fork test, is-above(high, safe-max())
+    hold
+      save high, pos-inf()
+  fork test, and(is-equal(low, neg-inf()), is-equal(high, pos-inf()))
+    hold
+      back make unknown
+  back
+    make range
+      bind lo, low
+      bind hi, high
+
+task point-range
+  take value, like float
+  like interval
+  mark private
+
+  back make-range(value, value)
+
+task nonneg-range
+  like interval
+  mark private
+
+  back make-range(0.0, pos-inf())
+
+task is-empty-interval
+  take iv, like interval
+  like boolean
+  mark private
+
+  sift iv
+    case empty
+      back true
+    miss
+      back false
+
+task is-safe-interval
+  take iv, like interval
+  like boolean
+  mark private
+
+  sift iv
+    case range
+      link lo
+      link hi
+      fork test, and(is-finite(lo), is-finite(hi))
+        hold
+          back and(and(is-minimum(lo, safe-min()), is-maximum(hi, safe-max())), is-maximum(lo, hi))
+      back false
+    miss
+      back false
+
+task excludes-zero
+  take iv, like interval
+  like boolean
+  mark private
+
+  sift iv
+    case range
+      link lo
+      link hi
+      back or(is-above(lo, 0.0), is-below(hi, 0.0))
+    miss
+      back false
+
+task may-be-minus-one
+  take iv, like interval
+  like boolean
+  mark private
+
+  sift iv
+    case range
+      link lo
+      link hi
+      back and(is-maximum(lo, -1.0), is-minimum(hi, -1.0))
+    case empty
+      back false
+    case unknown
+      back true
+
+task join-interval
+  take a, like interval
+  take b, like interval
+  like interval
+  mark private
+
+  sift a
+    case empty
+      back b
+    case unknown
+      sift b
+        case empty
+          back a
+        miss
+          back make unknown
+    case range
+      link a-lo
+      link a-hi
+      sift b
+        case empty
+          back a
+        case unknown
+          back make unknown
+        case range
+          link b-lo
+          link b-hi
+          back make-range(min-float(a-lo, b-lo), max-float(a-hi, b-hi))
+
+task equal-interval
+  take a, like interval
+  take b, like interval
+  like boolean
+  mark private
+
+  sift a
+    case empty
+      back is-empty-interval(b)
+    case unknown
+      sift b
+        case unknown
+          back true
+        miss
+          back false
+    case range
+      link a-lo
+      link a-hi
+      sift b
+        case range
+          link b-lo
+          link b-hi
+          back and(is-equal(a-lo, b-lo), is-equal(a-hi, b-hi))
+        miss
+          back false
+
+task widen-interval
+  take before, like interval
+  take after, like interval
+  like interval
+  mark private
+
+  sift before
+    case range
+      link b-lo
+      link b-hi
+      sift after
+        case range
+          link a-lo
+          link a-hi
+          save lo, a-lo
+          fork test, is-below(a-lo, b-lo)
+            hold
+              save lo, neg-inf()
+          save hi, a-hi
+          fork test, is-above(a-hi, b-hi)
+            hold
+              save hi, pos-inf()
+          back make-range(lo, hi)
+        miss
+          back after
+    miss
+      back after
+
+task safe-mul
+  take x, like float
+  take y, like float
+  like float
+  mark private
+
+  fork test, or(is-equal(x, 0.0), is-equal(y, 0.0))
+    hold
+      back 0.0
+  back multiply(x, y)
+
+task safe-div-corner
+  take x, like float
+  take y, like float
+  like float
+  mark private
+
+  fork test, is-equal(x, 0.0)
+    hold
+      back 0.0
+  fork test, and(is-finite(x), not(is-finite(y)))
+    hold
+      back 0.0
+  save q, divide(x, y)
+  fork test, is-finite(q)
+    hold
+      back truncate(q)
+  back q
+
+task interval-negate
+  take iv, like interval
+  like interval
+  mark private
+
+  sift iv
+    case empty
+      back make empty
+    case unknown
+      back make unknown
+    case range
+      link lo
+      link hi
+      back make-range(subtract(0.0, hi), subtract(0.0, lo))
+
+task interval-arith
+  take op, like text
+  take a, like interval
+  take b, like interval
+  like interval
+  mark private
+
+  # modulo by a divisor excluding zero has magnitude strictly below |divisor| regardless of dividend
+  fork test, is-equal(op, <%>)
+    hold
+      sift b
+        case range
+          link d-lo
+          link d-hi
+          fork test, or(is-above(d-lo, 0.0), is-below(d-hi, 0.0))
+            hold
+              fork test, and(is-finite(d-lo), is-finite(d-hi))
+                hold
+                  save m, subtract(max-float(abs-float(d-lo), abs-float(d-hi)), 1.0)
+                  sift a
+                    case empty
+                      back make empty
+                    case range
+                      link n-lo
+                      link n-hi
+                      fork test, is-minimum(n-lo, 0.0)
+                        hold
+                          back make-range(0.0, min-float(n-hi, m))
+                      fork test, is-maximum(n-hi, 0.0)
+                        hold
+                          back make-range(max-float(n-lo, subtract(0.0, m)), 0.0)
+                      back make-range(subtract(0.0, m), m)
+                    case unknown
+                      back make-range(subtract(0.0, m), m)
+        miss
+          noop()
+      back make unknown
+
+  sift a
+    case empty
+      back make empty
+    case unknown
+      sift b
+        case empty
+          back make empty
+        miss
+          back make unknown
+    case range
+      link a-lo
+      link a-hi
+      sift b
+        case empty
+          back make empty
+        case unknown
+          back make unknown
+        case range
+          link b-lo
+          link b-hi
+          fork test, is-equal(op, <+>)
+            hold
+              back make-range(add(a-lo, b-lo), add(a-hi, b-hi))
+          fork test, is-equal(op, <->)
+            hold
+              back make-range(subtract(a-lo, b-hi), subtract(a-hi, b-lo))
+          fork test, is-equal(op, <*>)
+            hold
+              save c1, safe-mul(a-lo, b-lo)
+              save c2, safe-mul(a-lo, b-hi)
+              save c3, safe-mul(a-hi, b-lo)
+              save c4, safe-mul(a-hi, b-hi)
+              back make-range(min-float(min-float(c1, c2), min-float(c3, c4)), max-float(max-float(c1, c2), max-float(c3, c4)))
+          fork test, is-equal(op, </>)
+            hold
+              fork test, and(is-maximum(b-lo, 0.0), is-minimum(b-hi, 0.0))
+                hold
+                  back make unknown
+              save q1, safe-div-corner(a-lo, b-lo)
+              save q2, safe-div-corner(a-lo, b-hi)
+              save q3, safe-div-corner(a-hi, b-lo)
+              save q4, safe-div-corner(a-hi, b-hi)
+              back make-range(min-float(min-float(q1, q2), min-float(q3, q4)), max-float(max-float(q1, q2), max-float(q3, q4)))
+          back make unknown
+
+task narrow-interval
+  take iv, like interval
+  take op, like text
+  take bound, like interval
+  like interval
+  mark private
+
+  sift iv
+    case empty
+      back make empty
+    miss
+      noop()
+  save b-lo, 0.0
+  save b-hi, 0.0
+  sift bound
+    case range
+      link given-lo
+      link given-hi
+      save b-lo, given-lo
+      save b-hi, given-hi
+    miss
+      back iv
+  save lo, neg-inf()
+  save hi, pos-inf()
+  sift iv
+    case range
+      link v-lo
+      link v-hi
+      save lo, v-lo
+      save hi, v-hi
+    miss
+      noop()
+
+  fork test, is-equal(op, <\<>)
+    hold
+      save hi, min-float(hi, subtract(b-hi, 1.0))
+  fork test, is-equal(op, <\<=>)
+    hold
+      save hi, min-float(hi, b-hi)
+  fork test, is-equal(op, <\>>)
+    hold
+      save lo, max-float(lo, add(b-lo, 1.0))
+  fork test, is-equal(op, <\>=>)
+    hold
+      save lo, max-float(lo, b-lo)
+  fork test, is-equal(op, <==>)
+    hold
+      save lo, max-float(lo, b-lo)
+      save hi, min-float(hi, b-hi)
+  fork test, is-equal(op, <!=>)
+    hold
+      fork test, and(is-equal(b-lo, b-hi), is-equal(lo, b-lo))
+        hold
+          save lo, add(lo, 1.0)
+        miss
+          fork test, and(is-equal(b-lo, b-hi), is-equal(hi, b-hi))
+            hold
+              save hi, subtract(hi, 1.0)
+
+  fork test, is-above(lo, hi)
+    hold
+      back make empty
+  back make-range(lo, hi)
+
+task width-interval
+  take width, like text
+  like interval
+  mark private
+
+  fork test, is-equal(width, <u8>)
+    hold
+      back make-range(0.0, 255.0)
+  fork test, is-equal(width, <u16>)
+    hold
+      back make-range(0.0, 65535.0)
+  fork test, is-equal(width, <u32>)
+    hold
+      back make-range(0.0, 4294967295.0)
+  fork test, is-equal(width, <u64>)
+    hold
+      back nonneg-range()
+  fork test, is-equal(width, <i8>)
+    hold
+      back make-range(-128.0, 127.0)
+  fork test, is-equal(width, <i16>)
+    hold
+      back make-range(-32768.0, 32767.0)
+  fork test, is-equal(width, <i32>)
+    hold
+      back make-range(-2147483648.0, 2147483647.0)
+  back make unknown
+
+# ---- flow environment and relational bounds ----
+
+form flow-env
+  mark shared
+  link reachable, like boolean
+  link intervals, like hash, like text, like interval
+  link below-length, like hash, like text, like number
+  link length-aliases, like hash, like text, like text
+
+task empty-env
+  like flow-env
+  mark private
+
+  back
+    make flow-env
+      bind reachable, true
+      bind intervals, make hash
+      bind below-length, make hash
+      bind length-aliases, make hash
+
+task unreachable-env
+  like flow-env
+  mark private
+
+  back
+    make flow-env
+      bind reachable, false
+      bind intervals, make hash
+      bind below-length, make hash
+      bind length-aliases, make hash
+
+task clone-env
+  take env, like flow-env
+  like flow-env
+  mark private
+
+  save ivs, make hash
+  walk env/intervals/keys()
+    take k
+    save ivs/{k}, env/intervals/get(k)
+  save below, make hash
+  walk env/below-length/keys()
+    take k
+    save below/{k}, env/below-length/get(k)
+  save aliases, make hash
+  walk env/length-aliases/keys()
+    take k
+    save aliases/{k}, env/length-aliases/get(k)
+  back
+    make flow-env
+      bind reachable, env/reachable
+      bind intervals, ivs
+      bind below-length, below
+      bind length-aliases, aliases
+
+task len-key
+  take list-key, like text
+  like text
+  mark private
+
+  back <@len:{list-key}>
+
+task below-key
+  take var-name, like text
+  take list-key, like text
+  like text
+  mark private
+
+  back <{var-name}|{list-key}>
+
+task default-interval-for
+  take key, like text
+  like interval
+  mark private
+
+  fork test, starts-with(key, <@len:>)
+    hold
+      back nonneg-range()
+  back make unknown
+
+task lookup-interval
+  take env, like flow-env
+  take key, like text
+  like interval
+  mark private
+
+  fork test, env/intervals/has(key)
+    hold
+      back env/intervals/get(key)
+  back default-interval-for(key)
+
+task set-interval
+  take env, like flow-env
+  take key, like text
+  take iv, like interval
+  mark private
+
+  sift iv
+    case empty
+      save env/reachable, false
+      save env/intervals/{key}, iv
+    case unknown
+      fork test, starts-with(key, <@len:>)
+        hold
+          save env/intervals/{key}, nonneg-range()
+        miss
+          env/intervals/delete(key)
+    case range
+      save env/intervals/{key}, iv
+
+task record-below
+  take env, like flow-env
+  take var-name, like text
+  take list-key, like text
+  take margin, like number
+  mark private
+
+  save key, below-key(var-name, list-key)
+  fork test, env/below-length/has(key)
+    hold
+      save prev, env/below-length/get(key)
+      fork test, is-above(margin, prev)
+        hold
+          save env/below-length/{key}, margin
+    miss
+      save env/below-length/{key}, margin
+
+task invalidate-var
+  take env, like flow-env
+  take name, like text
+  mark private
+
+  env/intervals/delete(name)
+  env/length-aliases/delete(name)
+  save prefix, <{name}|>
+  save drop-keys, make list
+  walk env/below-length/keys()
+    take k
+    fork test, starts-with(k, prefix)
+      hold
+        push(drop-keys, k)
+  walk drop-keys
+    take k
+    env/below-length/delete(k)
+
+task invalidate-list
+  take env, like flow-env
+  take list-key, like text
+  mark private
+
+  fork test, is-equal(list-key, <>)
+    hold
+      back
+  save len-prefix, len-key(list-key)
+  save len-sub, <{len-prefix}/>
+  save drop-ivs, make list
+  walk env/intervals/keys()
+    take k
+    fork test, or(is-equal(k, len-prefix), starts-with(k, len-sub))
+      hold
+        push(drop-ivs, k)
+  walk drop-ivs
+    take k
+    env/intervals/delete(k)
+
+  save suffix, <|{list-key}>
+  save sub-mid, <|{list-key}/>
+  save drop-below, make list
+  walk env/below-length/keys()
+    take k
+    fork test, or(ends-with(k, suffix), is-minimum(index-of(k, sub-mid), 0))
+      hold
+        push(drop-below, k)
+  walk drop-below
+    take k
+    env/below-length/delete(k)
+
+  save drop-aliases, make list
+  save sub-list, <{list-key}/>
+  walk env/length-aliases/keys()
+    take k
+    save target, env/length-aliases/get(k)
+    fork test, or(is-equal(target, list-key), starts-with(target, sub-list))
+      hold
+        push(drop-aliases, k)
+  walk drop-aliases
+    take k
+    env/length-aliases/delete(k)
+
+task shift-below-from
+  take env, like flow-env
+  take target-name, like text
+  take source-name, like text
+  take delta, like number
+  mark private
+
+  save src-prefix, <{source-name}|>
+  save copied, make hash
+  walk env/below-length/keys()
+    take k
+    fork test, starts-with(k, src-prefix)
+      hold
+        save rest, substring(k, src-prefix/length)
+        save shifted, subtract(env/below-length/get(k), delta)
+        save copied/{rest}, shifted
+  invalidate-var(env, target-name)
+  walk copied/keys()
+    take list-key
+    record-below(bind(env, env), bind(var-name, target-name), bind(list-key, list-key), bind(margin, copied/get(list-key)))
+
+task join-env
+  take a, like flow-env
+  take b, like flow-env
+  like flow-env
+  mark private
+
+  fork test, not(a/reachable)
+    hold
+      back clone-env(b)
+  fork test, not(b/reachable)
+    hold
+      back clone-env(a)
+
+  save out, empty-env()
+  walk a/intervals/keys()
+    take k
+    fork test, b/intervals/has(k)
+      hold
+        save joined, join-interval(a/intervals/get(k), b/intervals/get(k))
+        set-interval(bind(env, out), bind(key, k), bind(iv, joined))
+      miss
+        fork test, starts-with(k, <@len:>)
+          hold
+            save joined, join-interval(a/intervals/get(k), nonneg-range())
+            set-interval(bind(env, out), bind(key, k), bind(iv, joined))
+  walk a/below-length/keys()
+    take k
+    fork test, b/below-length/has(k)
+      hold
+        save ma, a/below-length/get(k)
+        save mb, b/below-length/get(k)
+        fork test, is-below(mb, ma)
+          hold
+            save out/below-length/{k}, mb
+          miss
+            save out/below-length/{k}, ma
+  walk a/length-aliases/keys()
+    take k
+    fork test, and(b/length-aliases/has(k), is-equal(a/length-aliases/get(k), b/length-aliases/get(k)))
+      hold
+        save out/length-aliases/{k}, a/length-aliases/get(k)
+  back out
+
+task widen-env
+  take before, like flow-env
+  take after, like flow-env
+  like flow-env
+  mark private
+
+  fork test, not(before/reachable)
+    hold
+      back clone-env(after)
+  fork test, not(after/reachable)
+    hold
+      back clone-env(before)
+
+  save out, empty-env()
+  walk before/intervals/keys()
+    take k
+    fork test, after/intervals/has(k)
+      hold
+        save widened, widen-interval(before/intervals/get(k), after/intervals/get(k))
+        set-interval(bind(env, out), bind(key, k), bind(iv, widened))
+      miss
+        fork test, starts-with(k, <@len:>)
+          hold
+            save widened, widen-interval(before/intervals/get(k), nonneg-range())
+            set-interval(bind(env, out), bind(key, k), bind(iv, widened))
+  walk before/below-length/keys()
+    take k
+    fork test, after/below-length/has(k)
+      hold
+        save mb, before/below-length/get(k)
+        save ma, after/below-length/get(k)
+        fork test, is-minimum(ma, mb)
+          hold
+            save out/below-length/{k}, mb
+  walk before/length-aliases/keys()
+    take k
+    fork test, and(after/length-aliases/has(k), is-equal(before/length-aliases/get(k), after/length-aliases/get(k)))
+      hold
+        save out/length-aliases/{k}, before/length-aliases/get(k)
+  back out
+
+task env-equal
+  take a, like flow-env
+  take b, like flow-env
+  like boolean
+  mark private
+
+  fork test, is-unequal(a/reachable, b/reachable)
+    hold
+      back false
+  save a-iv-keys, a/intervals/keys()
+  save b-iv-keys, b/intervals/keys()
+  fork test, is-unequal(a-iv-keys/length, b-iv-keys/length)
+    hold
+      back false
+  walk a-iv-keys
+    take k
+    fork test, not(b/intervals/has(k))
+      hold
+        back false
+    fork test, not(equal-interval(a/intervals/get(k), b/intervals/get(k)))
+      hold
+        back false
+  save a-bl-keys, a/below-length/keys()
+  save b-bl-keys, b/below-length/keys()
+  fork test, is-unequal(a-bl-keys/length, b-bl-keys/length)
+    hold
+      back false
+  walk a-bl-keys
+    take k
+    fork test, not(b/below-length/has(k))
+      hold
+        back false
+    fork test, is-unequal(a/below-length/get(k), b/below-length/get(k))
+      hold
+        back false
+  back true
+
+# ---- AST shape helpers ----
+
+task type-kind-of
+  take given, like maybe, like type
+  like text
+  mark private
+
+  sift given
+    case some
+      link known
+      back known/kind
+    case none
+      back <>
+
+task expr-kind
+  take e, like expression
+  like text
+  mark private
+
+  back type-kind-of(expression-type(e))
+
+task is-text-expr
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      link known
+      sift known
+        case string
+          back true
+        case named
+          back is-equal(name, <text>)
+        miss
+          back false
+    case none
+      back false
+
+task is-list-target
+  take e, like expression
+  like boolean
+  mark private
+
+  save kind, expr-kind(e)
+  fork test, is-equal(kind, <array>)
+    hold
+      back true
+  fork test, or(is-equal(kind, <map>), or(is-equal(kind, <string>), is-equal(kind, <named>)))
+    hold
+      back false
+  fork test, is-equal(kind, <>)
+    hold
+      back true
+  back false
+
+task is-int-arith
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case binary
+      save op-text, to-text(op)
+      fork test, not(or(or(is-equal(op-text, <+>), is-equal(op-text, <->)), or(or(is-equal(op-text, <*>), is-equal(op-text, </>)), is-equal(op-text, <%>))))
+        hold
+          back false
+      save node-kind, expr-kind(node)
+      save left-kind, expr-kind(left)
+      save right-kind, expr-kind(right)
+      fork test, or(is-equal(node-kind, <float>), or(is-equal(left-kind, <float>), is-equal(right-kind, <float>)))
+        hold
+          back false
+      fork test, or(is-equal(node-kind, <string>), or(is-equal(left-kind, <string>), is-equal(right-kind, <string>)))
+        hold
+          back false
+      fork test, or(is-equal(node-kind, <number>), and(is-equal(left-kind, <number>), is-equal(right-kind, <number>)))
+        hold
+          back true
+      back and(is-equal(node-kind, <>), and(is-unequal(left-kind, <float>), is-unequal(right-kind, <float>)))
+    miss
+      back false
+
+task is-int-unary
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case unary
+      fork test, is-unequal(to-text(op), <->)
+        hold
+          back false
+      save node-kind, expr-kind(node)
+      save op-kind, expr-kind(operand)
+      fork test, or(is-equal(node-kind, <float>), is-equal(op-kind, <float>))
+        hold
+          back false
+      back or(is-equal(node-kind, <number>), or(is-equal(op-kind, <number>), is-equal(node-kind, <>)))
+    miss
+      back false
+
+task is-digits
+  take value, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(value, <>)
+    hold
+      back false
+  walk split(value, <>)
+    take ch
+    fork test, not(contains(split(<0123456789>, <>), ch))
+      hold
+        back false
+  back true
+
+task digit-value
+  take ch, like text
+  like float
+  mark private
+
+  fork test, is-equal(ch, <0>)
+    hold
+      back 0.0
+  fork test, is-equal(ch, <1>)
+    hold
+      back 1.0
+  fork test, is-equal(ch, <2>)
+    hold
+      back 2.0
+  fork test, is-equal(ch, <3>)
+    hold
+      back 3.0
+  fork test, is-equal(ch, <4>)
+    hold
+      back 4.0
+  fork test, is-equal(ch, <5>)
+    hold
+      back 5.0
+  fork test, is-equal(ch, <6>)
+    hold
+      back 6.0
+  fork test, is-equal(ch, <7>)
+    hold
+      back 7.0
+  fork test, is-equal(ch, <8>)
+    hold
+      back 8.0
+  back 9.0
+
+task parse-digits-float
+  take value, like text
+  like float
+  mark private
+
+  save acc, 0.0
+  walk split(value, <>)
+    take ch
+    save acc, add(multiply(acc, 10.0), digit-value(ch))
+  back acc
+
+task variable-name-of
+  take e, like expression
+  like text
+  mark private
+
+  sift e
+    case variable
+      back name
+    miss
+      back <>
+
+task index-segment-key
+  take at, like expression
+  take inner, like text
+  like text
+  mark private
+
+  sift at
+    case integer
+      fork test, is-unequal(digits, <>)
+        hold
+          back <>
+      back <{inner}/\{{value}\}>
+    case variable
+      back <{inner}/\{{name}\}>
+    miss
+      back <>
+
+task list-key-of
+  take e, like expression
+  like text
+  mark private
+
+  sift e
+    case variable
+      back name
+    case member
+      save inner, list-key-of(target)
+      fork test, is-equal(inner, <>)
+        hold
+          back <>
+      sift index
+        case none
+          fork test, is-digits(name)
+            hold
+              back <{inner}/\{{name}\}>
+          back <{inner}/{name}>
+        case some
+          link at
+          back index-segment-key(at, inner)
+    miss
+      back <>
+
+task is-length-fn-name
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, contains(list-length-tasks(), name)
+    hold
+      back true
+  back or(is-equal(name, <length>), or(is-equal(name, <size>), is-equal(name, <count>)))
+
+task call-length-target
+  take callee, like expression
+  take args, like list, like expression
+  like text
+  mark private
+
+  sift callee
+    case variable
+      fork test, and(is-length-fn-name(name), is-equal(args/length, 1))
+        hold
+          save arg0, get(args, 0)
+          fork test, not(is-text-expr(arg0))
+            hold
+              back list-key-of(arg0)
+      back <>
+    case member
+      sift index
+        case none
+          fork test, and(is-equal(args/length, 0), and(is-length-fn-name(name), not(is-text-expr(target))))
+            hold
+              back list-key-of(target)
+          back <>
+        case some
+          back <>
+    miss
+      back <>
+
+task length-target-of
+  take e, like expression
+  like text
+  mark private
+
+  sift e
+    case member
+      sift index
+        case none
+          fork test, and(is-equal(name, <length>), not(is-text-expr(target)))
+            hold
+              back list-key-of(target)
+          back <>
+        case some
+          back <>
+    case call
+      back call-length-target(callee, args)
+    miss
+      back <>
+
+task const-int-of
+  take e, like expression
+  like maybe, like number
+  mark private
+
+  sift e
+    case integer
+      fork test, is-unequal(digits, <>)
+        hold
+          back make none
+      back make(some, value)
+    case unary
+      fork test, is-equal(to-text(op), <->)
+        hold
+          sift const-int-of(operand)
+            case some
+              link inner
+              save neg, subtract(0, inner)
+              back make(some, neg)
+            case none
+              back make none
+      back make none
+    miss
+      back make none
+
+form linear-var
+  link name, like text
+  link offset, like number
+
+task linear-var-binary
+  take op-text, like text
+  take left, like expression
+  take right, like expression
+  like maybe, like linear-var
+  mark private
+
+  fork test, is-equal(op-text, <+>)
+    hold
+      save left-var, variable-name-of(left)
+      fork test, is-unequal(left-var, <>)
+        hold
+          sift const-int-of(right)
+            case some
+              link c
+              save out
+                make linear-var
+                  bind name, left-var
+                  bind offset, c
+              back make(some, out)
+            case none
+              noop()
+      save right-var, variable-name-of(right)
+      fork test, is-unequal(right-var, <>)
+        hold
+          sift const-int-of(left)
+            case some
+              link c
+              save out
+                make linear-var
+                  bind name, right-var
+                  bind offset, c
+              back make(some, out)
+            case none
+              noop()
+      back make none
+  fork test, is-equal(op-text, <->)
+    hold
+      save left-var, variable-name-of(left)
+      fork test, is-unequal(left-var, <>)
+        hold
+          sift const-int-of(right)
+            case some
+              link c
+              save out
+                make linear-var
+                  bind name, left-var
+                  bind offset, subtract(0, c)
+              back make(some, out)
+            case none
+              noop()
+      back make none
+  back make none
+
+task extract-linear-var
+  take e, like expression
+  like maybe, like linear-var
+  mark private
+
+  sift e
+    case variable
+      save out
+        make linear-var
+          bind name, name
+          bind offset, 0
+      back make(some, out)
+    case binary
+      back linear-var-binary(bind(op-text, to-text(op)), bind(left, left), bind(right, right))
+    miss
+      back make none
+
+form length-ref
+  link list-key, like text
+  link offset, like number
+
+task base-length-list
+  take env, like flow-env
+  take e, like expression
+  like text
+  mark private
+
+  save direct, length-target-of(e)
+  fork test, is-unequal(direct, <>)
+    hold
+      back direct
+  save vname, variable-name-of(e)
+  fork test, and(is-unequal(vname, <>), env/length-aliases/has(vname))
+    hold
+      back env/length-aliases/get(vname)
+  back <>
+
+task extract-length-ref
+  take env, like flow-env
+  take e, like expression
+  like maybe, like length-ref
+  mark private
+
+  save direct, base-length-list(env, e)
+  fork test, is-unequal(direct, <>)
+    hold
+      save out
+        make length-ref
+          bind list-key, direct
+          bind offset, 0
+      back make(some, out)
+  sift e
+    case binary
+      save op-text, to-text(op)
+      fork test, is-equal(op-text, <+>)
+        hold
+          save left-list, base-length-list(env, left)
+          fork test, is-unequal(left-list, <>)
+            hold
+              sift const-int-of(right)
+                case some
+                  link c
+                  save out
+                    make length-ref
+                      bind list-key, left-list
+                      bind offset, c
+                  back make(some, out)
+                case none
+                  noop()
+          save right-list, base-length-list(env, right)
+          fork test, is-unequal(right-list, <>)
+            hold
+              sift const-int-of(left)
+                case some
+                  link c
+                  save out
+                    make length-ref
+                      bind list-key, right-list
+                      bind offset, c
+                  back make(some, out)
+                case none
+                  noop()
+          back make none
+      fork test, is-equal(op-text, <->)
+        hold
+          save left-list, base-length-list(env, left)
+          fork test, is-unequal(left-list, <>)
+            hold
+              sift const-int-of(right)
+                case some
+                  link c
+                  save out
+                    make length-ref
+                      bind list-key, left-list
+                      bind offset, subtract(0, c)
+                  back make(some, out)
+                case none
+                  noop()
+          back make none
+      back make none
+    miss
+      back make none
+
+task is-read-only-list-fn
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, is-length-fn-name(name)
+    hold
+      back true
+  walk split(<get list_get at list_at contains includes index-of indexOf last-index-of lastIndexOf join slice concat map filter some every reduce find-index findIndex to-reversed toReversed>, < >)
+    take one
+    fork test, is-equal(one, name)
+      hold
+        back true
+  back false
+
+task is-index-read-fn
+  take name, like text
+  like boolean
+  mark private
+
+  back or(or(is-equal(name, <get>), is-equal(name, <list_get>)), or(is-equal(name, <at>), is-equal(name, <list_at>)))
+
+task is-index-write-fn
+  take name, like text
+  like boolean
+  mark private
+
+  back or(is-equal(name, <set>), is-equal(name, <list_set>))
+
+# ---- bounds proof query ----
+
+task is-index-proven-safe
+  take env, like flow-env
+  take list-key, like text
+  take idx-expr, like maybe, like expression
+  take idx-iv, like interval
+  like boolean
+  mark private
+
+  fork test, is-equal(list-key, <>)
+    hold
+      back false
+  # must prove 0 <= idx
+  save idx-lo, neg-inf()
+  save idx-hi, pos-inf()
+  sift idx-iv
+    case range
+      link given-lo
+      link given-hi
+      save idx-lo, given-lo
+      save idx-hi, given-hi
+    miss
+      back false
+  fork test, is-below(idx-lo, 0.0)
+    hold
+      back false
+
+  # 1. check concrete / interval upper bound against @len:<list-key> lower bound
+  save len-iv, lookup-interval(env, len-key(list-key))
+  sift len-iv
+    case range
+      link len-lo
+      link len-hi
+      fork test, and(is-finite(idx-hi), is-below(idx-hi, len-lo))
+        hold
+          back true
+    miss
+      noop()
+
+  # 2. check relational upper bound: var + margin < list/length with idx = var + offset and margin >= offset
+  sift idx-expr
+    case some
+      link expr
+      sift extract-linear-var(expr)
+        case some
+          link lv
+          save bk, below-key(lv/name, list-key)
+          fork test, env/below-length/has(bk)
+            hold
+              save margin, env/below-length/get(bk)
+              fork test, is-minimum(margin, lv/offset)
+                hold
+                  back true
+        case none
+          noop()
+    case none
+      noop()
+
+  back false
+
+# ---- collector state ----
+
+form elision-collector
+  mark shared
+  link safe-arith, like hash, like text, like boolean
+  link unsafe-arith, like hash, like text, like boolean
+  link safe-index, like hash, like text, like boolean
+  link unsafe-index, like hash, like text, like boolean
+  link safe-div, like hash, like text, like boolean
+  link unsafe-div, like hash, like text, like boolean
+  link proven-functions, like hash, like text, like boolean
+  link fn-unsafe-arith, like boolean
+  link recording, like boolean
+  link break-envs, like list, like flow-env
+  link continue-envs, like list, like flow-env
+  link top-consts, like hash, like text, like interval
+
+task new-collector
+  like elision-collector
+  mark private
+
+  back
+    make elision-collector
+      bind safe-arith, make hash
+      bind unsafe-arith, make hash
+      bind safe-index, make hash
+      bind unsafe-index, make hash
+      bind safe-div, make hash
+      bind unsafe-div, make hash
+      bind proven-functions, make hash
+      bind fn-unsafe-arith, false
+      bind recording, true
+      bind break-envs, make list
+      bind continue-envs, make list
+      bind top-consts, make hash
+
+task record-arith
+  take col, like elision-collector
+  take at, like span
+  take safe, like boolean
+  mark private
+
+  fork test, not(col/recording)
+    hold
+      back
+  save key, span-key-of(at)
+  fork test, safe
+    hold
+      fork test, not(col/unsafe-arith/has(key))
+        hold
+          save col/safe-arith/{key}, true
+    miss
+      save col/unsafe-arith/{key}, true
+      save col/fn-unsafe-arith, true
+
+task record-div
+  take col, like elision-collector
+  take at, like span
+  take safe, like boolean
+  mark private
+
+  fork test, not(col/recording)
+    hold
+      back
+  save key, span-key-of(at)
+  fork test, safe
+    hold
+      fork test, not(col/unsafe-div/has(key))
+        hold
+          save col/safe-div/{key}, true
+    miss
+      save col/unsafe-div/{key}, true
+      save col/fn-unsafe-arith, true
+
+task record-index
+  take col, like elision-collector
+  take at, like span
+  take safe, like boolean
+  mark private
+
+  fork test, not(col/recording)
+    hold
+      back
+  save key, span-key-of(at)
+  fork test, safe
+    hold
+      fork test, not(col/unsafe-index/has(key))
+        hold
+          save col/safe-index/{key}, true
+    miss
+      save col/unsafe-index/{key}, true
+
+# ---- pure interval evaluation (no recording, no side effects, for narrowing) ----
+
+task peek-interval
+  take env, like flow-env
+  take e, like expression
+  like interval
+  mark private
+
+  sift e
+    case integer
+      fork test, is-unequal(digits, <>)
+        hold
+          back make unknown
+      back point-range(to-decimal(value))
+    case variable
+      back lookup-interval(env, name)
+    case unary
+      fork test, is-equal(to-text(op), <->)
+        hold
+          back interval-negate(peek-interval(env, operand))
+      back make unknown
+    case binary
+      save op-text, to-text(op)
+      fork test, or(or(is-equal(op-text, <+>), is-equal(op-text, <->)), or(or(is-equal(op-text, <*>), is-equal(op-text, </>)), is-equal(op-text, <%>)))
+        hold
+          back interval-arith(bind(op, op-text), bind(a, peek-interval(env, left)), bind(b, peek-interval(env, right)))
+      back make unknown
+    case member
+      save lkey, length-target-of(e)
+      fork test, is-unequal(lkey, <>)
+        hold
+          back lookup-interval(env, len-key(lkey))
+      back make unknown
+    case call
+      save lkey, length-target-of(e)
+      fork test, is-unequal(lkey, <>)
+        hold
+          back lookup-interval(env, len-key(lkey))
+      back make unknown
+    miss
+      back make unknown
+
+# ---- condition narrowing ----
+
+task negate-compare-op
+  take op, like text
+  like text
+  mark private
+
+  fork test, is-equal(op, <\<>)
+    hold
+      back <\>=>
+  fork test, is-equal(op, <\<=>)
+    hold
+      back <\>>
+  fork test, is-equal(op, <\>>)
+    hold
+      back <\<=>
+  fork test, is-equal(op, <\>=>)
+    hold
+      back <\<>
+  fork test, is-equal(op, <==>)
+    hold
+      back <!=>
+  fork test, is-equal(op, <!=>)
+    hold
+      back <==>
+  back <>
+
+task flip-compare-op
+  take op, like text
+  like text
+  mark private
+
+  fork test, is-equal(op, <\<>)
+    hold
+      back <\>>
+  fork test, is-equal(op, <\<=>)
+    hold
+      back <\>=>
+  fork test, is-equal(op, <\>>)
+    hold
+      back <\<>
+  fork test, is-equal(op, <\>=>)
+    hold
+      back <\<=>
+  back op
+
+task is-compare-op
+  take op, like text
+  like boolean
+  mark private
+
+  back or(or(is-equal(op, <\<>), is-equal(op, <\<=>)), or(or(is-equal(op, <\>>), is-equal(op, <\>=>)), or(is-equal(op, <==>), is-equal(op, <!=>))))
+
+task narrow-subject-interval
+  take env, like flow-env
+  take subject, like expression
+  take op, like text
+  take bound, like interval
+  mark private
+
+  # plain variable
+  save vname, variable-name-of(subject)
+  fork test, is-unequal(vname, <>)
+    hold
+      save cur, lookup-interval(env, vname)
+      save narrowed, narrow-interval(bind(iv, cur), bind(op, op), bind(bound, bound))
+      set-interval(bind(env, env), bind(key, vname), bind(iv, narrowed))
+      # if vname aliases a list length, narrow @len:<list> too
+      fork test, env/length-aliases/has(vname)
+        hold
+          save lk, len-key(env/length-aliases/get(vname))
+          save lcur, lookup-interval(env, lk)
+          save lnarrowed, narrow-interval(bind(iv, lcur), bind(op, op), bind(bound, bound))
+          set-interval(bind(env, env), bind(key, lk), bind(iv, lnarrowed))
+      back
+
+  # list length expression (`xs/length`, `length(xs)`)
+  save ltarget, length-target-of(subject)
+  fork test, is-unequal(ltarget, <>)
+    hold
+      save lk, len-key(ltarget)
+      save cur, lookup-interval(env, lk)
+      save narrowed, narrow-interval(bind(iv, cur), bind(op, op), bind(bound, bound))
+      set-interval(bind(env, env), bind(key, lk), bind(iv, narrowed))
+      back
+
+  # linear shift `var + c op bound` -> `var op (bound - c)`
+  sift extract-linear-var(subject)
+    case some
+      link lv
+      fork test, is-unequal(lv/offset, 0)
+        hold
+          save shift, point-range(to-decimal(lv/offset))
+          save shifted-bound, interval-arith(bind(op, <->), bind(a, bound), bind(b, shift))
+          save cur, lookup-interval(env, lv/name)
+          save narrowed, narrow-interval(bind(iv, cur), bind(op, op), bind(bound, shifted-bound))
+          set-interval(bind(env, env), bind(key, lv/name), bind(iv, narrowed))
+    case none
+      noop()
+
+task apply-length-relation
+  take env, like flow-env
+  take lhs, like expression
+  take op, like text
+  take rhs, like expression
+  mark private
+
+  # check `var + c1 < list/length + c2`, `<=`, or `==`
+  sift extract-linear-var(lhs)
+    case some
+      link lv
+      sift extract-length-ref(env, rhs)
+        case some
+          link lr
+          fork test, is-equal(op, <\<>)
+            hold
+              record-below(bind(env, env), bind(var-name, lv/name), bind(list-key, lr/list-key), bind(margin, subtract(lv/offset, lr/offset)))
+          fork test, or(is-equal(op, <\<=>), is-equal(op, <==>))
+            hold
+              record-below(bind(env, env), bind(var-name, lv/name), bind(list-key, lr/list-key), bind(margin, subtract(subtract(lv/offset, lr/offset), 1)))
+        case none
+          noop()
+    case none
+      noop()
+
+task narrow-env
+  take env, like flow-env
+  take cond, like expression
+  take truth, like boolean
+  like flow-env
+  mark private
+
+  fork test, not(env/reachable)
+    hold
+      back clone-env(env)
+  sift cond
+    case boolean
+      fork test, is-unequal(value, truth)
+        hold
+          back unreachable-env()
+      back clone-env(env)
+    case unary
+      fork test, is-equal(to-text(op), <!>)
+        hold
+          back narrow-env(bind(env, env), bind(cond, operand), bind(truth, not(truth)))
+      back clone-env(env)
+    case binary
+      save op-text, to-text(op)
+      fork test, is-equal(op-text, <&&>)
+        hold
+          fork test, truth
+            hold
+              save first, narrow-env(bind(env, env), bind(cond, left), bind(truth, true))
+              back narrow-env(bind(env, first), bind(cond, right), bind(truth, true))
+            miss
+              save left-f, narrow-env(bind(env, env), bind(cond, left), bind(truth, false))
+              save right-f, narrow-env(bind(env, env), bind(cond, right), bind(truth, false))
+              back join-env(left-f, right-f)
+      fork test, is-equal(op-text, <||>)
+        hold
+          fork test, truth
+            hold
+              save left-t, narrow-env(bind(env, env), bind(cond, left), bind(truth, true))
+              save right-t, narrow-env(bind(env, env), bind(cond, right), bind(truth, true))
+              back join-env(left-t, right-t)
+            miss
+              save first, narrow-env(bind(env, env), bind(cond, left), bind(truth, false))
+              back narrow-env(bind(env, first), bind(cond, right), bind(truth, false))
+      fork test, is-compare-op(op-text)
+        hold
+          save eff-op, op-text
+          fork test, not(truth)
+            hold
+              save eff-op, negate-compare-op(op-text)
+          save out, clone-env(env)
+          save left-iv, peek-interval(out, left)
+          save right-iv, peek-interval(out, right)
+          narrow-subject-interval(bind(env, out), bind(subject, left), bind(op, eff-op), bind(bound, right-iv))
+          narrow-subject-interval(bind(env, out), bind(subject, right), bind(op, flip-compare-op(eff-op)), bind(bound, left-iv))
+          apply-length-relation(bind(env, out), bind(lhs, left), bind(op, eff-op), bind(rhs, right))
+          apply-length-relation(bind(env, out), bind(lhs, right), bind(op, flip-compare-op(eff-op)), bind(rhs, left))
+          back out
+      back clone-env(env)
+    miss
+      back clone-env(env)
+
+# ---- mutation pre-scan (sound loop and guard invalidation) ----
+
+form block-writes
+  mark shared
+  link vars, like hash, like text, like boolean
+  link lists, like hash, like text, like boolean
+
+task new-block-writes
+  like block-writes
+  mark private
+
+  back
+    make block-writes
+      bind vars, make hash
+      bind lists, make hash
+
+task scan-writes-call
+  take writes, like block-writes
+  take callee, like expression
+  take args, like list, like expression
+  mark private
+  mark roam
+
+  sift callee
+    case member
+      scan-writes-expr(writes, target)
+      fork test, not(is-read-only-list-fn(name))
+        hold
+          save lk, list-key-of(target)
+          fork test, is-unequal(lk, <>)
+            hold
+              save writes/lists/{lk}, true
+    case variable
+      fork test, not(is-read-only-list-fn(name))
+        hold
+          walk args
+            take arg
+            save lk, list-key-of(arg)
+            fork test, is-unequal(lk, <>)
+              hold
+                save writes/lists/{lk}, true
+    miss
+      scan-writes-expr(writes, callee)
+  walk args
+    take arg
+    scan-writes-expr(writes, arg)
+
+task scan-writes-expr
+  take writes, like block-writes
+  take e, like expression
+  mark private
+  mark roam
+
+  sift e
+    case unary
+      scan-writes-expr(writes, operand)
+    case binary
+      scan-writes-expr(writes, left)
+      scan-writes-expr(writes, right)
+    case member
+      scan-writes-expr(writes, target)
+      sift index
+        case some
+          link idx
+          scan-writes-expr(writes, idx)
+        case none
+          noop()
+    case call
+      scan-writes-call(bind(writes, writes), bind(callee, callee), bind(args, args))
+    case array
+      walk items
+        take item
+        scan-writes-expr(writes, item)
+    case map
+      walk entries
+        take entry
+        scan-writes-expr(writes, entry/key)
+        scan-writes-expr(writes, entry/value)
+    case record
+      walk fields
+        take field
+        scan-writes-expr(writes, field/value)
+      walk positional
+        take item
+        scan-writes-expr(writes, item)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            scan-writes-expr(writes, inner)
+          case chunk
+            noop()
+    case await
+      scan-writes-expr(writes, expr)
+    case conditional
+      walk branches
+        take br
+        scan-writes-expr(writes, br/cond)
+        scan-writes-expr(writes, br/value)
+      sift otherwise
+        case some
+          link alt
+          scan-writes-expr(writes, alt)
+        case none
+          noop()
+    case closure
+      scan-writes-block(writes, body)
+    miss
+      noop()
+
+task scan-writes-stmt
+  take writes, like block-writes
+  take s, like statement
+  mark private
+  mark roam
+
+  sift s
+    case let
+      save writes/vars/{name}, true
+      scan-writes-expr(writes, init)
+    case assign
+      save vname, variable-name-of(target)
+      fork test, is-unequal(vname, <>)
+        hold
+          save writes/vars/{vname}, true
+          save writes/lists/{vname}, true
+        miss
+          scan-writes-expr(writes, target)
+      scan-writes-expr(writes, value)
+    case expression
+      scan-writes-expr(writes, expr)
+    case if
+      walk branches
+        take br
+        scan-writes-expr(writes, br/cond)
+        scan-writes-block(writes, br/body)
+      sift otherwise
+        case some
+          link alt
+          scan-writes-block(writes, alt)
+        case none
+          noop()
+    case while
+      scan-writes-expr(writes, cond)
+      scan-writes-block(writes, body)
+    case for-each
+      scan-writes-expr(writes, iterable)
+      save writes/vars/{item}, true
+      fork test, is-unequal(index, <>)
+        hold
+          save writes/vars/{index}, true
+      scan-writes-block(writes, body)
+    case match
+      scan-writes-expr(writes, subject)
+      walk cases
+        take arm
+        walk arm/binds
+          take bname
+          save writes/vars/{bname}, true
+        scan-writes-block(writes, arm/body)
+      sift otherwise
+        case some
+          link alt
+          scan-writes-block(writes, alt)
+        case none
+          noop()
+    case guard
+      scan-writes-block(writes, body)
+      sift catch
+        case some
+          link clause
+          fork test, is-unequal(clause/name, <>)
+            hold
+              save writes/vars/{clause/name}, true
+          scan-writes-block(writes, clause/body)
+        case none
+          noop()
+    case return
+      sift value
+        case some
+          link inner
+          scan-writes-expr(writes, inner)
+        case none
+          noop()
+    case throw
+      scan-writes-expr(writes, value)
+    miss
+      noop()
+
+task scan-writes-block
+  take writes, like block-writes
+  take body, like list, like statement
+  mark private
+  mark roam
+
+  walk body
+    take s
+    scan-writes-stmt(writes, s)
+
+# ---- expression evaluation and elision recording ----
+
+task eval-call
+  take col, like elision-collector
+  take env, like flow-env
+  take callee, like expression
+  take args, like list, like expression
+  take call-span, like span
+  like interval
+  mark private
+  mark roam
+
+  # 1. method-style calls `xs/get(i)`, `xs/at(i)`, `xs/set(i, v)`, `xs/pop()`, `xs/push(v)`
+  sift callee
+    case member
+      eval-expr(bind(col, col), bind(env, env), bind(e, target))
+      save arg-ivs, make list
+      walk args
+        take arg
+        push(arg-ivs, eval-expr(bind(col, col), bind(env, env), bind(e, arg)))
+      fork test, and(is-list-target(target), and(or(is-index-read-fn(name), is-index-write-fn(name)), is-minimum(args/length, 1)))
+        hold
+          save lk, list-key-of(target)
+          save idx-expr, get(args, 0)
+          save idx-iv, get(arg-ivs, 0)
+          save safe, is-index-proven-safe(bind(env, env), bind(list-key, lk), bind(idx-expr, make(some, idx-expr)), bind(idx-iv, idx-iv))
+          record-index(bind(col, col), bind(at, call-span), bind(safe, safe))
+          back make unknown
+      fork test, and(is-length-fn-name(name), and(is-equal(args/length, 0), not(is-text-expr(target))))
+        hold
+          save lk, list-key-of(target)
+          fork test, is-unequal(lk, <>)
+            hold
+              back lookup-interval(env, len-key(lk))
+          back nonneg-range()
+      fork test, not(is-read-only-list-fn(name))
+        hold
+          invalidate-list(env, list-key-of(target))
+      back make unknown
+    case variable
+      save arg-ivs, make list
+      walk args
+        take arg
+        push(arg-ivs, eval-expr(bind(col, col), bind(env, env), bind(e, arg)))
+      fork test, and(is-length-fn-name(name), is-equal(args/length, 1))
+        hold
+          save arg0, get(args, 0)
+          fork test, not(is-text-expr(arg0))
+            hold
+              save lk, list-key-of(arg0)
+              fork test, is-unequal(lk, <>)
+                hold
+                  back lookup-interval(env, len-key(lk))
+              back nonneg-range()
+          back nonneg-range()
+      fork test, and(or(is-index-read-fn(name), is-index-write-fn(name)), is-minimum(args/length, 2))
+        hold
+          save list-arg, get(args, 0)
+          fork test, is-list-target(list-arg)
+            hold
+              save lk, list-key-of(list-arg)
+              save idx-expr, get(args, 1)
+              save idx-iv, get(arg-ivs, 1)
+              save safe, is-index-proven-safe(bind(env, env), bind(list-key, lk), bind(idx-expr, make(some, idx-expr)), bind(idx-iv, idx-iv))
+              record-index(bind(col, col), bind(at, call-span), bind(safe, safe))
+          back make unknown
+      fork test, not(is-read-only-list-fn(name))
+        hold
+          walk args
+            take arg
+            save lk, list-key-of(arg)
+            fork test, is-unequal(lk, <>)
+              hold
+                invalidate-list(env, lk)
+      back make unknown
+    miss
+      eval-expr(bind(col, col), bind(env, env), bind(e, callee))
+      walk args
+        take arg
+        eval-expr(bind(col, col), bind(env, env), bind(e, arg))
+        save lk, list-key-of(arg)
+        fork test, is-unequal(lk, <>)
+          hold
+            invalidate-list(env, lk)
+      back make unknown
+
+task eval-expr
+  take col, like elision-collector
+  take env, like flow-env
+  take e, like expression
+  like interval
+  mark private
+  mark roam
+
+  sift e
+    case integer
+      fork test, is-unequal(digits, <>)
+        hold
+          back make unknown
+      back point-range(to-decimal(value))
+    case variable
+      back lookup-interval(env, name)
+    case unary
+      save ov, eval-expr(bind(col, col), bind(env, env), bind(e, operand))
+      fork test, is-int-unary(e)
+        hold
+          save res, interval-negate(ov)
+          record-arith(bind(col, col), bind(at, span), bind(safe, is-safe-interval(res)))
+          back res
+      back make unknown
+    case binary
+      save op-text, to-text(op)
+      fork test, is-equal(op-text, <&&>)
+        hold
+          eval-expr(bind(col, col), bind(env, env), bind(e, left))
+          save rhs-env, narrow-env(bind(env, env), bind(cond, left), bind(truth, true))
+          fork test, rhs-env/reachable
+            hold
+              eval-expr(bind(col, col), bind(env, rhs-env), bind(e, right))
+          back make unknown
+      fork test, is-equal(op-text, <||>)
+        hold
+          eval-expr(bind(col, col), bind(env, env), bind(e, left))
+          save rhs-env, narrow-env(bind(env, env), bind(cond, left), bind(truth, false))
+          fork test, rhs-env/reachable
+            hold
+              eval-expr(bind(col, col), bind(env, rhs-env), bind(e, right))
+          back make unknown
+      save lv, eval-expr(bind(col, col), bind(env, env), bind(e, left))
+      save rv, eval-expr(bind(col, col), bind(env, env), bind(e, right))
+      fork test, is-int-arith(e)
+        hold
+          save res, interval-arith(bind(op, op-text), bind(a, lv), bind(b, rv))
+          fork test, or(is-equal(op-text, </>), is-equal(op-text, <%>))
+            hold
+              save div-safe, excludes-zero(rv)
+              record-div(bind(col, col), bind(at, span), bind(safe, div-safe))
+              # on 64-bit native backends, i64::MIN / -1 and i64::MIN % -1 trap on overflow
+              save min-div-safe, or(is-safe-interval(lv), not(may-be-minus-one(rv)))
+              save arith-safe, and(and(div-safe, is-safe-interval(res)), min-div-safe)
+              record-arith(bind(col, col), bind(at, span), bind(safe, arith-safe))
+              back res
+          record-arith(bind(col, col), bind(at, span), bind(safe, is-safe-interval(res)))
+          back res
+      back make unknown
+    case member
+      eval-expr(bind(col, col), bind(env, env), bind(e, target))
+      sift index
+        case some
+          link idx-expr
+          save idx-iv, eval-expr(bind(col, col), bind(env, env), bind(e, idx-expr))
+          fork test, is-list-target(target)
+            hold
+              save lk, list-key-of(target)
+              save safe, is-index-proven-safe(bind(env, env), bind(list-key, lk), bind(idx-expr, make(some, idx-expr)), bind(idx-iv, idx-iv))
+              record-index(bind(col, col), bind(at, span), bind(safe, safe))
+          back make unknown
+        case none
+          fork test, and(is-digits(name), is-list-target(target))
+            hold
+              save k, parse-digits-float(name)
+              save idx-iv, point-range(k)
+              save lk, list-key-of(target)
+              save safe, is-index-proven-safe(bind(env, env), bind(list-key, lk), bind(idx-expr, make none), bind(idx-iv, idx-iv))
+              record-index(bind(col, col), bind(at, span), bind(safe, safe))
+              back make unknown
+          fork test, and(is-equal(name, <length>), not(is-text-expr(target)))
+            hold
+              save lk, list-key-of(target)
+              fork test, is-unequal(lk, <>)
+                hold
+                  back lookup-interval(env, len-key(lk))
+              back nonneg-range()
+          back make unknown
+    case call
+      back eval-call(bind(col, col), bind(env, env), bind(callee, callee), bind(args, args), bind(call-span, span))
+    case array
+      walk items
+        take item
+        eval-expr(bind(col, col), bind(env, env), bind(e, item))
+      back make unknown
+    case map
+      walk entries
+        take entry
+        eval-expr(bind(col, col), bind(env, env), bind(e, entry/key))
+        eval-expr(bind(col, col), bind(env, env), bind(e, entry/value))
+      back make unknown
+    case record
+      walk fields
+        take field
+        eval-expr(bind(col, col), bind(env, env), bind(e, field/value))
+      walk positional
+        take item
+        eval-expr(bind(col, col), bind(env, env), bind(e, item))
+      back make unknown
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            eval-expr(bind(col, col), bind(env, env), bind(e, inner))
+          case chunk
+            noop()
+      back make unknown
+    case await
+      eval-expr(bind(col, col), bind(env, env), bind(e, expr))
+      back make unknown
+    case conditional
+      save cur, clone-env(env)
+      save acc, make empty
+      walk branches
+        take br
+        fork test, not(cur/reachable)
+          hold
+            halt
+        eval-expr(bind(col, col), bind(env, cur), bind(e, br/cond))
+        save then-env, narrow-env(bind(env, cur), bind(cond, br/cond), bind(truth, true))
+        fork test, then-env/reachable
+          hold
+            save bv, eval-expr(bind(col, col), bind(env, then-env), bind(e, br/value))
+            save acc, join-interval(acc, bv)
+        save cur, narrow-env(bind(env, cur), bind(cond, br/cond), bind(truth, false))
+      sift otherwise
+        case some
+          link alt
+          fork test, cur/reachable
+            hold
+              save av, eval-expr(bind(col, col), bind(env, cur), bind(e, alt))
+              save acc, join-interval(acc, av)
+        case none
+          noop()
+      sift acc
+        case empty
+          back make unknown
+        miss
+          back acc
+    case closure
+      save closure-env, empty-env()
+      walk col/top-consts/keys()
+        take k
+        save closure-env/intervals/{k}, col/top-consts/get(k)
+      walk params
+        take param
+        invalidate-var(closure-env, param/name)
+      walk-block(bind(col, col), bind(env, closure-env), bind(body, body))
+      back make unknown
+    miss
+      back make unknown
+
+# ---- statement walker ----
+
+task bind-value-facts
+  take env, like flow-env
+  take name, like text
+  take rhs, like expression
+  take rhs-iv, like interval
+  mark private
+
+  # check if rhs is a linear shift of a variable (including `x = x + 1` or `j = i - 1`)
+  sift extract-linear-var(rhs)
+    case some
+      link lv
+      shift-below-from(bind(env, env), bind(target-name, name), bind(source-name, lv/name), bind(delta, lv/offset))
+    case none
+      invalidate-var(env, name)
+
+  # invalidate `name` as a list before setting any fresh array length
+  invalidate-list(env, name)
+
+  # record length alias (`n = xs/length` or `n = length(xs)`)
+  save ltarget, length-target-of(rhs)
+  fork test, is-unequal(ltarget, <>)
+    hold
+      save env/length-aliases/{name}, ltarget
+      set-interval(bind(env, env), bind(key, name), bind(iv, lookup-interval(env, len-key(ltarget))))
+      back
+
+  # record literal list length (`xs = [a, b, c]` or `make list`)
+  sift rhs
+    case array
+      set-interval(bind(env, env), bind(key, len-key(name)), bind(iv, point-range(to-decimal(items/length))))
+    case record
+      link rec-name
+      link rec-fields
+      link rec-span
+      link rec-type
+      link rec-positional
+      fork test, and(is-equal(rec-name, <list>), is-equal(rec-fields/length, 0))
+        hold
+          set-interval(bind(env, env), bind(key, len-key(name)), bind(iv, point-range(to-decimal(rec-positional/length))))
+    miss
+      noop()
+
+  set-interval(bind(env, env), bind(key, name), bind(iv, rhs-iv))
+
+task assign-arith-op
+  take op-text, like text
+  like text
+  mark private
+
+  fork test, is-equal(op-text, <+=>)
+    hold
+      back <+>
+  fork test, is-equal(op-text, <-=>)
+    hold
+      back <->
+  fork test, is-equal(op-text, <*=>)
+    hold
+      back <*>
+  fork test, is-equal(op-text, </=>)
+    hold
+      back </>
+  back <>
+
+task join-env-list
+  take envs, like list, like flow-env
+  like flow-env
+  mark private
+
+  fork test, is-equal(envs/length, 0)
+    hold
+      back unreachable-env()
+  save acc, clone-env(get(envs, 0))
+  walk envs
+    take item
+    take idx
+    fork test, is-above(idx, 0)
+      hold
+        save acc, join-env(acc, item)
+  back acc
+
+task walk-statement
+  take col, like elision-collector
+  take env, like flow-env
+  take s, like statement
+  like flow-env
+  mark private
+  mark roam
+
+  fork test, not(env/reachable)
+    hold
+      back env
+
+  sift s
+    case let
+      save rhs-iv, eval-expr(bind(col, col), bind(env, env), bind(e, init))
+      bind-value-facts(bind(env, env), bind(name, name), bind(rhs, init), bind(rhs-iv, rhs-iv))
+      back env
+    case assign
+      save op-text, to-text(op)
+      save target-var, variable-name-of(target)
+      fork test, is-equal(op-text, <=>)
+        hold
+          # if assigning into a list slot (`xs/{i} = v` or `xs/0 = v`), check its bounds too
+          fork test, is-equal(target-var, <>)
+            hold
+              eval-expr(bind(col, col), bind(env, env), bind(e, target))
+          save rhs-iv, eval-expr(bind(col, col), bind(env, env), bind(e, value))
+          fork test, is-unequal(target-var, <>)
+            hold
+              bind-value-facts(bind(env, env), bind(name, target-var), bind(rhs, value), bind(rhs-iv, rhs-iv))
+          back env
+      # compound assignment (`+=`, `-=`, `*=`, `/=`)
+      save arith-op, assign-arith-op(op-text)
+      save rhs-iv, eval-expr(bind(col, col), bind(env, env), bind(e, value))
+      fork test, is-unequal(target-var, <>)
+        hold
+          save cur-iv, lookup-interval(env, target-var)
+          save res-iv, interval-arith(bind(op, arith-op), bind(a, cur-iv), bind(b, rhs-iv))
+          fork test, is-equal(arith-op, </>)
+            hold
+              save div-safe, excludes-zero(rhs-iv)
+              record-div(bind(col, col), bind(at, span), bind(safe, div-safe))
+              record-arith(bind(col, col), bind(at, span), bind(safe, and(div-safe, is-safe-interval(res-iv))))
+            miss
+              record-arith(bind(col, col), bind(at, span), bind(safe, is-safe-interval(res-iv)))
+          # preserve below-length shift for `i += c` / `i -= c`
+          sift const-int-of(value)
+            case some
+              link c
+              fork test, is-equal(arith-op, <+>)
+                hold
+                  shift-below-from(bind(env, env), bind(target-name, target-var), bind(source-name, target-var), bind(delta, c))
+                miss
+                  fork test, is-equal(arith-op, <->)
+                    hold
+                      shift-below-from(bind(env, env), bind(target-name, target-var), bind(source-name, target-var), bind(delta, subtract(0, c)))
+                    miss
+                      invalidate-var(env, target-var)
+            case none
+              invalidate-var(env, target-var)
+          set-interval(bind(env, env), bind(key, target-var), bind(iv, res-iv))
+          back env
+      eval-expr(bind(col, col), bind(env, env), bind(e, target))
+      back env
+    case expression
+      eval-expr(bind(col, col), bind(env, env), bind(e, expr))
+      back env
+    case if
+      save cur, clone-env(env)
+      save exiting, make list
+      walk branches
+        take br
+        fork test, not(cur/reachable)
+          hold
+            halt
+        eval-expr(bind(col, col), bind(env, cur), bind(e, br/cond))
+        save then-env, narrow-env(bind(env, cur), bind(cond, br/cond), bind(truth, true))
+        fork test, then-env/reachable
+          hold
+            save after-then, walk-block(bind(col, col), bind(env, then-env), bind(body, br/body))
+            fork test, after-then/reachable
+              hold
+                push(exiting, after-then)
+        save cur, narrow-env(bind(env, cur), bind(cond, br/cond), bind(truth, false))
+      sift otherwise
+        case some
+          link alt
+          fork test, cur/reachable
+            hold
+              save after-else, walk-block(bind(col, col), bind(env, cur), bind(body, alt))
+              fork test, after-else/reachable
+                hold
+                  push(exiting, after-else)
+        case none
+          fork test, cur/reachable
+            hold
+              push(exiting, cur)
+      back join-env-list(exiting)
+    case while
+      link cond
+      link body
+      link while-span
+      link loop-invs
+      save writes, new-block-writes()
+      scan-writes-block(writes, body)
+
+      # build initial loop header invariant: invalidate lists mutated in body and stale relational links on mutated vars
+      save base-entry, clone-env(env)
+      walk writes/lists/keys()
+        take lk
+        invalidate-list(base-entry, lk)
+      walk writes/vars/keys()
+        take vk
+        base-entry/length-aliases/delete(vk)
+        save prefix, <{vk}|>
+        save drop-keys, make list
+        walk base-entry/below-length/keys()
+          take bk
+          fork test, starts-with(bk, prefix)
+            hold
+              push(drop-keys, bk)
+        walk drop-keys
+          take bk
+          base-entry/below-length/delete(bk)
+
+      # fixpoint iteration with widening (recording suppressed)
+      save prev-recording, col/recording
+      save prev-breaks, col/break-envs
+      save prev-continues, col/continue-envs
+      save col/recording, false
+      save inv, clone-env(base-entry)
+      save converged, false
+      save iter, 0
+      walk test
+        hook test, is-below(iter, 8)
+        hook hold
+          save col/break-envs, make list
+          save col/continue-envs, make list
+          save body-in, narrow-env(bind(env, inv), bind(cond, cond), bind(truth, true))
+          walk loop-invs
+            take inv-expr
+            save body-in, narrow-env(bind(env, body-in), bind(cond, inv-expr), bind(truth, true))
+          fork test, not(body-in/reachable)
+            hold
+              save converged, true
+              halt
+          save body-out, walk-block(bind(col, col), bind(env, body-in), bind(body, body))
+          save back-edges, make list
+          push(back-edges, base-entry)
+          fork test, body-out/reachable
+            hold
+              push(back-edges, body-out)
+          walk col/continue-envs
+            take ce
+            fork test, ce/reachable
+              hold
+                push(back-edges, ce)
+          save joined, join-env-list(back-edges)
+          save next-inv, joined
+          fork test, is-minimum(iter, 4)
+            hold
+              save next-inv, widen-env(inv, joined)
+          fork test, env-equal(inv, next-inv)
+            hold
+              save converged, true
+              halt
+          save inv, next-inv
+          save iter, add(iter, 1)
+
+      # fail-closed if fixpoint did not converge: widen every variable written in body to unknown
+      fork test, not(converged)
+        hold
+          walk writes/vars/keys()
+            take vk
+            invalidate-var(inv, vk)
+          walk writes/lists/keys()
+            take lk
+            invalidate-list(inv, lk)
+
+      # final recording pass with converged sound invariant
+      save col/recording, prev-recording
+      save col/break-envs, make list
+      save col/continue-envs, make list
+      eval-expr(bind(col, col), bind(env, inv), bind(e, cond))
+      save final-in, narrow-env(bind(env, inv), bind(cond, cond), bind(truth, true))
+      walk loop-invs
+        take inv-expr
+        save final-in, narrow-env(bind(env, final-in), bind(cond, inv-expr), bind(truth, true))
+      fork test, final-in/reachable
+        hold
+          walk-block(bind(col, col), bind(env, final-in), bind(body, body))
+      save loop-breaks, col/break-envs
+      save col/break-envs, prev-breaks
+      save col/continue-envs, prev-continues
+
+      # post-loop env: loop exit (not cond) joined with all breaks
+      save exits, make list
+      save normal-exit, narrow-env(bind(env, inv), bind(cond, cond), bind(truth, false))
+      fork test, normal-exit/reachable
+        hold
+          push(exits, normal-exit)
+      walk loop-breaks
+        take be
+        fork test, be/reachable
+          hold
+            push(exits, be)
+      back join-env-list(exits)
+    case for-each
+      link item
+      link index
+      link iterable
+      link body
+      link fe-span
+      link loop-invs
+      eval-expr(bind(col, col), bind(env, env), bind(e, iterable))
+      save iter-list, list-key-of(iterable)
+      save writes, new-block-writes()
+      scan-writes-block(writes, body)
+      save iter-mutated, and(is-unequal(iter-list, <>), writes/lists/has(iter-list))
+
+      save base-entry, clone-env(env)
+      walk writes/lists/keys()
+        take lk
+        invalidate-list(base-entry, lk)
+      walk writes/vars/keys()
+        take vk
+        base-entry/length-aliases/delete(vk)
+        save prefix, <{vk}|>
+        save drop-keys, make list
+        walk base-entry/below-length/keys()
+          take bk
+          fork test, starts-with(bk, prefix)
+            hold
+              push(drop-keys, bk)
+        walk drop-keys
+          take bk
+          base-entry/below-length/delete(bk)
+
+      save prev-recording, col/recording
+      save prev-breaks, col/break-envs
+      save prev-continues, col/continue-envs
+      save col/recording, false
+      save inv, clone-env(base-entry)
+      save converged, false
+      save iter, 0
+      walk test
+        hook test, is-below(iter, 8)
+        hook hold
+          save col/break-envs, make list
+          save col/continue-envs, make list
+          save body-in, clone-env(inv)
+          invalidate-var(body-in, item)
+          fork test, is-unequal(index, <>)
+            hold
+              invalidate-var(body-in, index)
+              save idx-hi, pos-inf()
+              fork test, and(is-unequal(iter-list, <>), not(iter-mutated))
+                hold
+                  sift lookup-interval(body-in, len-key(iter-list))
+                    case range
+                      link l-lo
+                      link l-hi
+                      fork test, is-finite(l-hi)
+                        hold
+                          save idx-hi, subtract(l-hi, 1.0)
+                    miss
+                      noop()
+                  record-below(bind(env, body-in), bind(var-name, index), bind(list-key, iter-list), bind(margin, 0))
+              set-interval(bind(env, body-in), bind(key, index), bind(iv, make-range(0.0, idx-hi)))
+          walk loop-invs
+            take inv-expr
+            save body-in, narrow-env(bind(env, body-in), bind(cond, inv-expr), bind(truth, true))
+          save body-out, walk-block(bind(col, col), bind(env, body-in), bind(body, body))
+          save back-edges, make list
+          push(back-edges, base-entry)
+          fork test, body-out/reachable
+            hold
+              push(back-edges, body-out)
+          walk col/continue-envs
+            take ce
+            fork test, ce/reachable
+              hold
+                push(back-edges, ce)
+          save joined, join-env-list(back-edges)
+          save next-inv, joined
+          fork test, is-minimum(iter, 4)
+            hold
+              save next-inv, widen-env(inv, joined)
+          fork test, env-equal(inv, next-inv)
+            hold
+              save converged, true
+              halt
+          save inv, next-inv
+          save iter, add(iter, 1)
+
+      fork test, not(converged)
+        hold
+          walk writes/vars/keys()
+            take vk
+            invalidate-var(inv, vk)
+          walk writes/lists/keys()
+            take lk
+            invalidate-list(inv, lk)
+
+      # final recording pass
+      save col/recording, prev-recording
+      save col/break-envs, make list
+      save col/continue-envs, make list
+      save final-in, clone-env(inv)
+      invalidate-var(final-in, item)
+      fork test, is-unequal(index, <>)
+        hold
+          invalidate-var(final-in, index)
+          save idx-hi, pos-inf()
+          fork test, and(is-unequal(iter-list, <>), not(iter-mutated))
+            hold
+              sift lookup-interval(final-in, len-key(iter-list))
+                case range
+                  link l-lo
+                  link l-hi
+                  fork test, is-finite(l-hi)
+                    hold
+                      save idx-hi, subtract(l-hi, 1.0)
+                miss
+                  noop()
+              record-below(bind(env, final-in), bind(var-name, index), bind(list-key, iter-list), bind(margin, 0))
+          set-interval(bind(env, final-in), bind(key, index), bind(iv, make-range(0.0, idx-hi)))
+      walk loop-invs
+        take inv-expr
+        save final-in, narrow-env(bind(env, final-in), bind(cond, inv-expr), bind(truth, true))
+      walk-block(bind(col, col), bind(env, final-in), bind(body, body))
+      save loop-breaks, col/break-envs
+      save col/break-envs, prev-breaks
+      save col/continue-envs, prev-continues
+
+      save exits, make list
+      push(exits, inv)
+      walk loop-breaks
+        take be
+        fork test, be/reachable
+          hold
+            push(exits, be)
+      save post, join-env-list(exits)
+      invalidate-var(post, item)
+      fork test, is-unequal(index, <>)
+        hold
+          invalidate-var(post, index)
+      back post
+    case match
+      eval-expr(bind(col, col), bind(env, env), bind(e, subject))
+      save exiting, make list
+      walk cases
+        take arm
+        save arm-env, clone-env(env)
+        walk arm/binds
+          take bname
+          invalidate-var(arm-env, bname)
+        save after-arm, walk-block(bind(col, col), bind(env, arm-env), bind(body, arm/body))
+        fork test, after-arm/reachable
+          hold
+            push(exiting, after-arm)
+      sift otherwise
+        case some
+          link alt
+          save after-else, walk-block(bind(col, col), bind(env, clone-env(env)), bind(body, alt))
+          fork test, after-else/reachable
+            hold
+              push(exiting, after-else)
+        case none
+          fork test, not(closed)
+            hold
+              push(exiting, clone-env(env))
+      back join-env-list(exiting)
+    case guard
+      save writes, new-block-writes()
+      scan-writes-block(writes, body)
+      save after-body, walk-block(bind(col, col), bind(env, clone-env(env)), bind(body, body))
+      sift catch
+        case some
+          link clause
+          save catch-env, clone-env(env)
+          walk writes/vars/keys()
+            take vk
+            invalidate-var(catch-env, vk)
+          walk writes/lists/keys()
+            take lk
+            invalidate-list(catch-env, lk)
+          fork test, is-unequal(clause/name, <>)
+            hold
+              invalidate-var(catch-env, clause/name)
+          save after-catch, walk-block(bind(col, col), bind(env, catch-env), bind(body, clause/body))
+          back join-env(after-body, after-catch)
+        case none
+          back after-body
+    case return
+      sift value
+        case some
+          link inner
+          eval-expr(bind(col, col), bind(env, env), bind(e, inner))
+        case none
+          noop()
+      back unreachable-env()
+    case throw
+      eval-expr(bind(col, col), bind(env, env), bind(e, value))
+      back unreachable-env()
+    case exit
+      back unreachable-env()
+    case break
+      push(col/break-envs, clone-env(env))
+      back unreachable-env()
+    case continue
+      push(col/continue-envs, clone-env(env))
+      back unreachable-env()
+    case hold
+      # verified assertion: narrow following statements without counting spec-only expressions as runtime elisions
+      back narrow-env(bind(env, env), bind(cond, expr), bind(truth, true))
+    case function
+      analyze-function(col, s)
+      back env
+    miss
+      back env
+
+task walk-block
+  take col, like elision-collector
+  take env, like flow-env
+  take body, like list, like statement
+  like flow-env
+  mark private
+  mark roam
+
+  save cur, env
+  walk body
+    take stmt
+    fork test, not(cur/reachable)
+      hold
+        halt
+    save cur, walk-statement(bind(col, col), bind(env, cur), bind(s, stmt))
+  back cur
+
+# ---- function analysis ----
+
+task param-initial-interval
+  take param, like function-param
+  like interval
+  mark private
+
+  save iv, make unknown
+  fork test, is-unequal(param/width, <>)
+    hold
+      save iv, width-interval(param/width)
+    miss
+      sift param/type
+        case some
+          link ptype
+          sift ptype
+            case number
+              fork test, is-unequal(width, <>)
+                hold
+                  save iv, width-interval(width)
+            miss
+              noop()
+        case none
+          noop()
+  sift param/refine
+    case some
+      link ref
+      fork test, is-equal(to-text(ref), <natural>)
+        hold
+          save iv, narrow-interval(bind(iv, iv), bind(op, <\>=>), bind(bound, point-range(0.0)))
+    case none
+      noop()
+  back iv
+
+task analyze-function
+  take col, like elision-collector
+  take fn-stmt, like statement
+  mark private
+  mark roam
+
+  sift fn-stmt
+    case function
+      fork test, stub
+        hold
+          back
+      save prev-unsafe, col/fn-unsafe-arith
+      save col/fn-unsafe-arith, false
+
+      save fn-env, empty-env()
+      # seed top-level immutable constants, shadowed by parameters below
+      walk col/top-consts/keys()
+        take k
+        save fn-env/intervals/{k}, col/top-consts/get(k)
+
+      walk params
+        take param
+        invalidate-var(fn-env, param/name)
+        invalidate-list(fn-env, param/name)
+        save piv, param-initial-interval(param)
+        set-interval(bind(env, fn-env), bind(key, param/name), bind(iv, piv))
+        sift param/type
+          case some
+            link ptype
+            sift ptype
+              case array
+                set-interval(bind(env, fn-env), bind(key, len-key(param/name)), bind(iv, nonneg-range()))
+              miss
+                noop()
+          case none
+            noop()
+
+      # apply function `have` preconditions
+      walk have
+        take precond
+        save fn-env, narrow-env(bind(env, fn-env), bind(cond, precond), bind(truth, true))
+
+      walk-block(bind(col, col), bind(env, fn-env), bind(body, body))
+
+      fork test, not(col/fn-unsafe-arith)
+        hold
+          save col/proven-functions/{name}, true
+      save col/fn-unsafe-arith, prev-unsafe
+    miss
+      noop()
+
+# ---- entry point ----
+
+task compute-elision-facts
+  take program, like list, like statement
+  like elision-facts
+
+  save col, new-collector()
+
+  # 1. collect immutable top-level integer constants so functions may use them safely
+  save const-env, empty-env()
+  walk program
+    take stmt
+    sift stmt
+      case let
+        fork test, not(mutable)
+          hold
+            save iv, peek-interval(const-env, init)
+            fork test, is-safe-interval(iv)
+              hold
+                save col/top-consts/{name}, iv
+                save const-env/intervals/{name}, iv
+      miss
+        noop()
+
+  # 2. walk top-level statements and every function declaration
+  save top-env, empty-env()
+  walk-block(bind(col, col), bind(env, top-env), bind(body, program))
+
+  # 3. finalize fail-closed sets (drop any key with an unsafe collision at the same span)
+  save final-arith, make hash
+  save arith-count, 0
+  walk col/safe-arith/keys()
+    take k
+    fork test, not(col/unsafe-arith/has(k))
+      hold
+        save final-arith/{k}, true
+        save arith-count, add(arith-count, 1)
+
+  save final-index, make hash
+  save index-count, 0
+  walk col/safe-index/keys()
+    take k
+    fork test, not(col/unsafe-index/has(k))
+      hold
+        save final-index/{k}, true
+        save index-count, add(index-count, 1)
+
+  save final-div, make hash
+  save div-count, 0
+  walk col/safe-div/keys()
+    take k
+    fork test, not(col/unsafe-div/has(k))
+      hold
+        save final-div/{k}, true
+        save div-count, add(div-count, 1)
+
+  back
+    make elision-facts
+      bind safe-arith-keys, final-arith
+      bind safe-index-keys, final-index
+      bind safe-div-keys, final-div
+      bind elided-arith-count, arith-count
+      bind elided-index-count, index-count
+      bind elided-div-count, div-count
+      bind proven-functions, col/proven-functions
