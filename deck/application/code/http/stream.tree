@@ -1,0 +1,241 @@
+# Uniform Server-Sent Events (WHATWG EventSource) formatting and response helpers working identically across
+# Node, Cloudflare Workers, and Rust. Handles multi-line data framing, optional event name, event id, retry
+# interval, heartbeat comments, and injection-safe header field sanitization.
+
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find set
+
+load @term/base/text
+  find split
+  find replace-all
+  find char-count
+
+load ./http
+  find response
+
+# One Server-Sent Event frame.
+form sse-event
+  link event
+    like maybe
+      like text
+    fall make none
+  link data, like text
+  link id
+    like maybe
+      like text
+    fall make none
+  link retry
+    like maybe
+      like number
+    fall make none
+
+# Construct an `sse-event` with required `data` and optional `event`, `id`, and `retry` milliseconds.
+task make-sse-event
+  take data, like text
+  take event
+    like maybe
+      like text
+    fall make none
+  take id
+    like maybe
+      like text
+    fall make none
+  take retry
+    like maybe
+      like number
+    fall make none
+  like sse-event
+  send back
+    make sse-event
+      bind event, read event
+      bind data, read data
+      bind id, read id
+      bind retry, read retry
+
+# Strip CR and LF characters from single-line SSE fields (`event`, `id`) to prevent frame injection.
+task sanitize-sse-line
+  mark private
+  take value, like text
+  like text
+  save no-cr
+    call replace-all
+      read value
+      text <\r>
+      text <>
+  send back
+    call replace-all
+      read no-cr
+      text <\n>
+      text <>
+
+# Format one `sse-event` according to the WHATWG Server-Sent Events wire grammar.
+task format-sse
+  take item, like sse-event
+  like text
+  save out, text <>
+  sift item/event
+    case some
+      link raw-event
+      save clean-event
+        call sanitize-sse-line
+          read raw-event
+      fork test
+        hook test
+          call is-above
+            call char-count
+              read clean-event
+            code 0
+        hook hold
+          save out, text <{out}event: {clean-event}\n>
+    case none
+      code 0
+  sift item/id
+    case some
+      link raw-id
+      save clean-id
+        call sanitize-sse-line
+          read raw-id
+      fork test
+        hook test
+          call is-above
+            call char-count
+              read clean-id
+            code 0
+        hook hold
+          save out, text <{out}id: {clean-id}\n>
+    case none
+      code 0
+  sift item/retry
+    case some
+      link retry-ms
+      fork test
+        hook test
+          call is-minimum
+            read retry-ms
+            code 0
+        hook hold
+          save out, text <{out}retry: {retry-ms}\n>
+    case none
+      code 0
+  save normalized-crlf
+    call replace-all
+      read item/data
+      text <\r\n>
+      text <\n>
+  save normalized
+    call replace-all
+      read normalized-crlf
+      text <\r>
+      text <\n>
+  save lines
+    call split
+      read normalized
+      text <\n>
+  walk list, read lines
+    hook next
+      take site, name line
+      save out, text <{out}data: {line}\n>
+  send back, text <{out}\n>
+
+# Format an SSE heartbeat/comment frame (`: <line>\n\n`).
+task format-sse-comment
+  take comment, like text
+  like text
+  save normalized-crlf
+    call replace-all
+      read comment
+      text <\r\n>
+      text <\n>
+  save normalized
+    call replace-all
+      read normalized-crlf
+      text <\r>
+      text <\n>
+  save lines
+    call split
+      read normalized
+      text <\n>
+  save out, text <>
+  walk list, read lines
+    hook next
+      take site, name line
+      save out, text <{out}: {line}\n>
+  send back, text <{out}\n>
+
+# Format a list of `sse-event` frames into a single wire payload.
+task format-sse-stream
+  take events
+    like list
+      like sse-event
+  like text
+  save out, text <>
+  walk list, read events
+    hook next
+      take site, name item
+      save frame
+        call format-sse
+          read item
+      save out, text <{out}{frame}>
+  send back, read out
+
+# Standard HTTP headers for Server-Sent Events responses across Node, Cloudflare, and Rust.
+task sse-headers
+  like hash
+    like text
+    like text
+  save headers
+    make hash
+  call set
+    read headers
+    text <Content-Type>
+    text <text/event-stream; charset=utf-8>
+  call set
+    read headers
+    text <Cache-Control>
+    text <no-cache, no-transform>
+  call set
+    read headers
+    text <Connection>
+    text <keep-alive>
+  call set
+    read headers
+    text <X-Accel-Buffering>
+    text <no>
+  send back, read headers
+
+# Build a uniform HTTP `response` carrying formatted Server-Sent Events with standard SSE headers.
+task sse-response
+  take events
+    like list
+      like sse-event
+  take status, like(u16), fall 200
+  like response
+  send back
+    make response
+      bind status, read status
+      bind body
+        call format-sse-stream
+          read events
+      bind headers
+        call sse-headers
+
+# Build a uniform HTTP `response` from pre-formatted SSE frame text (e.g. events interleaved with comments).
+task sse-chunk-response
+  take body, like text
+  take status, like(u16), fall 200
+  like response
+  send back
+    make response
+      bind status, read status
+      bind body, read body
+      bind headers
+        call sse-headers

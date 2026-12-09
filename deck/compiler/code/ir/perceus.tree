@@ -2,8 +2,9 @@
 # functional-but-in-place reuse (FBIP). Values do not alias; the compiler inserts exact dup/drop operations from a
 # static last-use analysis, and when a uniquely-owned allocation is freed right before an allocation of the same shape,
 # it is reused in place instead of freed-and-reallocated. This ties to the kernel's linearity (a `1` multiplicity is a
-# uniquely-owned value). See note/project/term/archive/computation/plans/05-ir.md and design/readme.md. Browser-safe. This is
-# the analysis on a straight-line MIR; lowering full control flow onto it is the next step.
+# uniquely-owned value). See note/project/term/archive/computation/plans/05-ir.md and design/readme.md. Browser-safe.
+# Handles straight-line MIR and structured control flow (`if`/`else`, `match`/`case`, `while`, `for-each`, nested loops,
+# early returns, variable redefinitions, and recursive FBIP reuse across blocks).
 #
 # Ported from ir/perceus.ts (self-hosting, 2026-10-04). The value and the instruction are unions tagged on `kind` and
 # `op`, as the original declared them, so ir/mir-lower.ts and the tests build them unchanged. Three shapes changed:
@@ -64,6 +65,12 @@ form inst
   case match
     link subject, like text
     link arms, like list, like list, like inst
+  # a collection iteration loop: `iterable` stays live across iterations (and is dropped after the loop if dead there),
+  # while `item` is bound fresh each iteration (dropped at body entry if heap-owned and unused in the body)
+  case for-each
+    link item, like text
+    link iterable, like text
+    link body, like list, like inst
 
 # a block after the backward pass, and the names live at its entry
 form block-pass
@@ -149,6 +156,8 @@ task reads
       back none
     case match
       back none
+    case for-each
+      back none
 
 # the name a `let` binds, `<>` for any other instruction
 task let-name
@@ -170,6 +179,8 @@ task let-name
       back <>
     case match
       back <>
+    case for-each
+      back <>
 
 # the name a `drop` drops, `<>` for any other instruction
 task drop-name
@@ -190,6 +201,8 @@ task drop-name
     case while
       back <>
     case match
+      back <>
+    case for-each
       back <>
 
 # how many fields a `let x = make ...` builds, -1 for any other instruction
@@ -219,6 +232,8 @@ task make-arity
     case while
       back -1
     case match
+      back -1
+    case for-each
       back -1
 
 # a `let x = make ...` that reuses the cell of `cell`
@@ -257,12 +272,81 @@ task with-reuse
       back i
     case match
       back i
+    case for-each
+      back i
 
-# run Perceus over a straight-line function body. `params` are the owned inputs
+# whether a block holds any structured control flow
+task has-control-flow
+  take body, like list, like inst
+  like boolean
+  mark private
+
+  walk body
+    take i
+    sift i
+      case if
+        back true
+      case while
+        back true
+      case match
+        back true
+      case for-each
+        back true
+      case let
+        save nothing, 0
+      case return
+        save nothing, 0
+      case dup
+        save nothing, 0
+      case drop
+        save nothing, 0
+  back false
+
+# collect record construction arities across a block and all nested control-flow blocks
+task collect-arities
+  take body, like list, like inst
+  take arity
+    like hash, like text
+      like number
+  like void
+  mark private
+
+  walk body
+    take i
+    host n, make-arity(i)
+    fork test, is-minimum(n, 0)
+      hold
+        set(arity, let-name(i), n)
+    sift i
+      case if
+        collect-arities(then, arity)
+        collect-arities(else, arity)
+      case while
+        collect-arities(body, arity)
+      case for-each
+        collect-arities(body, arity)
+      case match
+        walk arms
+          take arm
+          collect-arities(arm, arity)
+      case let
+        save nothing, 0
+      case return
+        save nothing, 0
+      case dup
+        save nothing, 0
+      case drop
+        save nothing, 0
+
+# run Perceus over a function body (straight-line or structured CFG). `params` are the owned inputs
 task perceus
   take params, like list, like text
   take body, like list, like inst
   like list, like inst
+
+  fork test, has-control-flow(body)
+    hold
+      back perceus-control(params, body)
 
   # last-use index of each variable (the point where its owned reference is consumed)
   save last-use, make hash
@@ -309,8 +393,8 @@ task perceus
     save at, add(at, 1)
   back reuse-cells(out, arity)
 
-# FBIP: a `drop x` of a record immediately followed by a `let y = make(...)` of the same arity reuses x's cell. The
-# original's private `reuse`, named for what it does since `reuse` is also the `make` value's field
+# FBIP: a `drop x` of a record (or any `drop x` inside an adjacent run of pure drops) immediately before a
+# `let y = make(...)` of the same arity reuses x's cell, recursing through every structured control-flow block
 task reuse-cells
   take insts, like list, like inst
   take arity
@@ -324,25 +408,101 @@ task reuse-cells
     hook test, is-below(at, insts/length)
     hook hold
       host here, get(insts, at)
-      host dropped, drop-name(here)
-      save fused, false
-      fork test, and(is-unequal(dropped, <>), has(arity, dropped))
+      host first-dropped, drop-name(here)
+      fork test, is-unequal(first-dropped, <>)
         hold
-          fork test, is-below(add(at, 1), insts/length)
+          # gather the maximal contiguous run of pure `drop` instructions starting at `at`
+          save run-end, at
+          walk test
+            hook test, and(is-below(run-end, insts/length), is-unequal(drop-name(get(insts, run-end)), <>))
+            hook hold
+              save run-end, add(run-end, 1)
+          save matched-idx, -1
+          fork test, is-below(run-end, insts/length)
             hold
-              save next, get(insts, add(at, 1))
-              fork test, is-equal(make-arity(next), get-or-default(arity, dropped, -2))
+              save target, get(insts, run-end)
+              save target-arity, make-arity(target)
+              fork test, is-minimum(target-arity, 0)
                 hold
-                  # reuse the dropped cell for the new construction; the drop is subsumed by the reuse
-                  push(out, with-reuse(next, dropped))
-                  save fused, true
-      fork test, fused
-        hold
-          save at, add(at, 2)
+                  save scan, at
+                  walk test
+                    hook test, and(is-below(scan, run-end), is-below(matched-idx, 0))
+                    hook hold
+                      save candidate, drop-name(get(insts, scan))
+                      fork test, and(has(arity, candidate), is-equal(get-or-default(arity, candidate, -2), target-arity))
+                        hold
+                          save matched-idx, scan
+                      save scan, add(scan, 1)
+          fork test, is-minimum(matched-idx, 0)
+            hold
+              save emit-idx, at
+              walk test
+                hook test, is-below(emit-idx, run-end)
+                hook hold
+                  fork test, is-unequal(emit-idx, matched-idx)
+                    hold
+                      push(out, get(insts, emit-idx))
+                  save emit-idx, add(emit-idx, 1)
+              save reused-name, drop-name(get(insts, matched-idx))
+              push(out, with-reuse(get(insts, run-end), reused-name))
+              save at, add(run-end, 1)
+            miss
+              save emit-idx, at
+              walk test
+                hook test, is-below(emit-idx, run-end)
+                hook hold
+                  push(out, get(insts, emit-idx))
+                  save emit-idx, add(emit-idx, 1)
+              save at, run-end
         miss
-          push(out, here)
+          push(out, reuse-nested(here, arity))
           save at, add(at, 1)
   back out
+
+# recurse FBIP cell reuse into child blocks of structured control-flow instructions
+task reuse-nested
+  take i, like inst
+  take arity
+    like hash, like text
+      like number
+  like inst
+  mark private
+
+  sift i
+    case if
+      back
+        make if
+          bind cond, cond
+          bind then, reuse-cells(then, arity)
+          bind else, reuse-cells(else, arity)
+    case while
+      back
+        make while
+          bind cond, cond
+          bind body, reuse-cells(body, arity)
+    case for-each
+      back
+        make for-each
+          bind item, item
+          bind iterable, iterable
+          bind body, reuse-cells(body, arity)
+    case match
+      save reused-arms, make list
+      walk arms
+        take arm
+        push(reused-arms, reuse-cells(arm, arity))
+      back
+        make match
+          bind subject, subject
+          bind arms, reused-arms
+    case let
+      back i
+    case return
+      back i
+    case dup
+      back i
+    case drop
+      back i
 
 # Perceus over control flow, every name reference-counted: the original's `perceusControl(params, body)`
 task perceus-control
@@ -363,9 +523,8 @@ task perceus-control-heap
 
   back control(params, body, heap, false)
 
-# A backward liveness pass that inserts dup/drop through `if` branches with balanced ownership. A value owned at the
-# branch is consumed on every path: if one branch uses it (consuming at last use) and the other does not, a `drop` is
-# inserted in the other branch so neither leaks nor double-frees. Conditions are treated as copyable (no RC)
+# A backward liveness pass that inserts dup/drop through structured control flow (`if`, `match`, `while`, `for-each`)
+# with balanced ownership and recursive FBIP cell reuse. Conditions and match subjects are treated as copyable (no RC)
 task control
   take params, like list, like text
   take body, like list, like inst
@@ -373,6 +532,8 @@ task control
   take every, like boolean
   like list, like inst
 
+  save arity, make hash
+  collect-arities(body, arity)
   save none, make list
   host pass, process-block(body, none, heap, every)
   # an owned parameter never used on any path is dropped at entry
@@ -385,7 +546,7 @@ task control
   walk pass/insts
     take i
     push(out, i)
-  back out
+  back reuse-cells(out, arity)
 
 task is-heap
   take name, like text
@@ -441,6 +602,20 @@ task union
     save out, add-name(out, v)
   back out
 
+# push `items` onto `reversed` in reverse order so they appear in forward order once `reversed` is flipped
+task push-reversed-forward
+  take reversed, like list, like inst
+  take items, like list, like inst
+  like void
+  mark private
+
+  save k, subtract(items/length, 1)
+  walk test
+    hook test, is-minimum(k, 0)
+    hook hold
+      push(reversed, get(items, k))
+      save k, subtract(k, 1)
+
 # One instruction of the backward pass, with what is live after it. Answers the instructions to put in the REVERSED
 # block, in the order the original pushed them, and what is live before it
 task process-one
@@ -470,32 +645,104 @@ task process-one
               save live-header, grown
       # the final pass with the converged header-live set, consulting the same heap filter so scalars stay uncounted
       host final, process-block(body, union(live-header, live), heap, every)
+      # a value owned at the loop header that the body overwrites without reading (or drops via early return) must be
+      # dropped at body entry so the old reference is never leaked
+      save new-body, make list
+      walk live-header
+        take v
+        fork test, is-equal(contains(final/live, v), false)
+          hold
+            push(new-body, make-drop(v))
+      walk final/insts
+        take one
+        push(new-body, one)
       # a value owned through the loop but dead after it keeps its original owned reference past the last iteration,
       # dropped right after the loop
+      save exit-drops, make list
       walk live-header
         take v
         fork test, contains(live, v)
           miss
-            push(reversed, make-drop(v))
+            push(exit-drops, make-drop(v))
+      push-reversed-forward(reversed, exit-drops)
       push reversed
         make while
           bind cond, cond
-          bind body, final/insts
-      save next, copy(live)
+          bind body, new-body
+      save next, union(live, live-header)
+      back
+        make block-pass
+          bind insts, reversed
+          bind live, next
+    case for-each
+      # `iterable` must remain live across all iterations when heap-owned; `item` is bound fresh each iteration
+      save live-header, copy(live)
+      fork test, is-heap(iterable, heap, every)
+        hold
+          save live-header, add-name(live-header, iterable)
+      save settled, false
+      walk test
+        hook test, is-equal(settled, false)
+        hook hold
+          host body-exit, remove-name(union(live-header, live), item)
+          host inner, process-block(body, body-exit, heap, every)
+          host carried, remove-name(inner/live, item)
+          host grown, union(live-header, carried)
+          fork test, is-equal(grown/length, live-header/length)
+            hold
+              save settled, true
+            miss
+              save live-header, grown
+      host final-exit, remove-name(union(live-header, live), item)
+      host final, process-block(body, final-exit, heap, every)
+      save new-body, make list
+      # an owned `item` never consumed by the loop body is dropped at body entry each turn
+      fork test, and(is-heap(item, heap, every), is-equal(contains(final/live, item), false))
+        hold
+          push(new-body, make-drop(item))
+      # any header-live value killed without reading in the body is dropped at body entry
       walk live-header
         take v
-        save next, add-name(next, v)
+        fork test, and(is-unequal(v, item), is-equal(contains(final/live, v), false))
+          hold
+            push(new-body, make-drop(v))
+      walk final/insts
+        take one
+        push(new-body, one)
+      save exit-drops, make list
+      walk live-header
+        take v
+        fork test, contains(live, v)
+          miss
+            push(exit-drops, make-drop(v))
+      push-reversed-forward(reversed, exit-drops)
+      push reversed
+        make for-each
+          bind item, item
+          bind iterable, iterable
+          bind body, new-body
+      save next, union(live, live-header)
       back
         make block-pass
           bind insts, reversed
           bind live, next
     case match
+      fork test, is-equal(arms/length, 0)
+        hold
+          push reversed
+            make match
+              bind subject, subject
+              bind arms, make list
+          back
+            make block-pass
+              bind insts, reversed
+              bind live, copy(live)
       save results, make list
       walk arms
         take arm
         push(results, process-block(arm, live, heap, every))
-      # the union of what every arm consumes: each arm must leave the same names owned, so an arm that does not
-      # consume one of these (and where it is not live after the match) drops it
+      # the union of what every arm needs on entry (including fallthrough values from `live`): every arm must start
+      # from the exact same owned set, so any arm that does not consume a value live in a sibling arm drops it at entry
       save consumed, make list
       walk results
         take r
@@ -506,9 +753,7 @@ task process-one
         save arm, make list
         walk consumed
           take v
-          fork test
-            and is-equal(contains(r/live, v), false)
-              is-equal(contains(live, v), false)
+          fork test, is-equal(contains(r/live, v), false)
             hold
               push(arm, make-drop(v))
         walk r/insts
@@ -519,24 +764,19 @@ task process-one
         make match
           bind subject, subject
           bind arms, new-arms
-      save next, copy(live)
-      walk results
-        take r
-        save next, union(next, r/live)
       back
         make block-pass
           bind insts, reversed
-          bind live, next
+          bind live, consumed
     case if
       host left, process-block(then, live, heap, every)
       host right, process-block(else, live, heap, every)
-      # a variable owned at the if but consumed in only one branch must be dropped in the other
+      # a variable owned at the `if` (live on one arm, including fallthrough or early-return asymmetry) must be
+      # dropped at entry of the other arm so both paths are balanced
       save new-then, make list
       walk right/live
         take v
-        fork test
-          and is-equal(contains(left/live, v), false)
-            is-equal(contains(live, v), false)
+        fork test, is-equal(contains(left/live, v), false)
           hold
             push(new-then, make-drop(v))
       walk left/insts
@@ -545,9 +785,7 @@ task process-one
       save new-else, make list
       walk left/live
         take v
-        fork test
-          and is-equal(contains(right/live, v), false)
-            is-equal(contains(live, v), false)
+        fork test, is-equal(contains(right/live, v), false)
           hold
             push(new-else, make-drop(v))
       walk right/insts
@@ -558,7 +796,7 @@ task process-one
           bind cond, cond
           bind then, new-then
           bind else, new-else
-      save next, union(union(live, left/live), right/live)
+      save next, union(left/live, right/live)
       back
         make block-pass
           bind insts, reversed
@@ -566,11 +804,33 @@ task process-one
     case let
       back process-straight(i, live, heap, every)
     case return
-      back process-straight(i, live, heap, every)
+      back process-return(i, heap, every)
     case dup
       back process-straight(i, live, heap, every)
     case drop
       back process-straight(i, live, heap, every)
+
+# a `return` exits the function immediately: nothing after it is reachable, so its post-live set is empty and the
+# returned value's single owned reference transfers out with zero dup
+task process-return
+  take i, like inst
+  take heap, like list, like text
+  take every, like boolean
+  like block-pass
+  mark private
+
+  save reversed, make list
+  push(reversed, i)
+  save next, make list
+  walk reads(i)
+    take v
+    fork test, is-heap(v, heap, every)
+      hold
+        save next, add-name(next, v)
+  back
+    make block-pass
+      bind insts, reversed
+      bind live, next
 
 # a straight-line instruction of the backward pass
 task process-straight
@@ -594,10 +854,10 @@ task process-straight
   save dups, make list
   walk counted
     take v
-    # references needed here: `count` consumed, plus one to survive if the value is live after; the original
-    # supplies one, so the remainder are dup'd
+    # references needed here: `count` consumed, plus one to survive if the OLD binding is still live after `i`
+    # (when `v == def`, `live` refers to the NEW binding defined by `i`, so the old value is killed, not kept)
     save need, subtract(get-or-default(counts, v, 0), 1)
-    fork test, contains(live, v)
+    fork test, and(contains(live, v), is-unequal(v, def))
       hold
         save need, add(need, 1)
     save k, 0
@@ -615,9 +875,7 @@ task process-straight
         hold
           push(reversed, make-drop(def))
   push(reversed, i)
-  walk dups
-    take d
-    push(reversed, d)
+  push-reversed-forward(reversed, dups)
   save next, live
   fork test, is-unequal(def, <>)
     hold
@@ -649,6 +907,8 @@ task show-inst
       back <if {cond} \{ {show-block(then, <; >)} \} else \{ {show-block(else, <; >)} \}>
     case while
       back <while {cond} \{ {show-block(body, <; >)} \}>
+    case for-each
+      back <for-each {item} in {iterable} \{ {show-block(body, <; >)} \}>
     case match
       save shown, make list
       walk arms

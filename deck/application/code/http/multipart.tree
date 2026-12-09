@@ -1,0 +1,814 @@
+# Uniform `multipart/form-data` (RFC 7578) parser working identically across Node, Cloudflare Workers, and Rust.
+# Extracts boundary parameters safely, handles both CRLF and LF delimiters, preserves exact part body contents,
+# and parses `Content-Disposition` `name` and optional `filename` fields alongside lower-cased part headers.
+
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find push
+  find get
+  find length
+
+load @term/base/hash
+  find hash
+  find set
+  find get-or-default
+
+load @term/base/text
+  find split
+  find trim
+  find index-of
+  find substring
+  find char-count
+  find char-at
+  find starts-with
+  find ends-with
+  find to-lower-case
+
+load @term/base/bytes
+  find from-text
+
+load ./http
+  find request
+  find get-header
+
+# One decoded part from a `multipart/form-data` payload.
+form multipart-part
+  link name, like text
+  link filename
+    like maybe
+      like text
+  link content-type, like text
+  link headers
+    like hash
+      like text
+      like text
+  link text, like text
+  link bytes, like bytes
+
+# Remove surrounding double quotes and unescape `\"` and `\\` inside a header parameter value.
+task unquote-param
+  mark private
+  take raw, like text
+  like text
+  save trimmed
+    call trim
+      read raw
+  save len
+    call char-count
+      read trimmed
+  fork test
+    hook test
+      call and
+        call is-minimum
+          read len
+          code 2
+        call and
+          call starts-with
+            read trimmed
+            text <">
+          call ends-with
+            read trimmed
+            text <">
+    hook hold
+      save inner
+        call substring
+          read trimmed
+          code 1
+          call subtract
+            read len
+            code 1
+      save out, text <>
+      save inner-len
+        call char-count
+          read inner
+      save idx, code 0
+      save escaped, false
+      walk test
+        hook test
+          call is-below
+            read idx
+            read inner-len
+        hook hold
+          save ch
+            call char-at
+              read inner
+              read idx
+          fork test
+            hook test
+              read escaped
+            hook hold
+              save out, text <{out}{ch}>
+              save escaped, false
+            hook test
+              call and
+                call is-equal
+                  read ch
+                  text <\\>
+                call is-below
+                  call add
+                    read idx
+                    code 1
+                  read inner-len
+            hook hold
+              save escaped, true
+            hook miss
+              save out, text <{out}{ch}>
+          save idx
+            call add
+              read idx
+              code 1
+      send back, read out
+  send back, read trimmed
+
+# Check whether a boundary string satisfies RFC 2046 length (1..=70) and contains no CR/LF characters.
+task is-valid-boundary
+  mark private
+  take value, like text
+  like boolean
+  save len
+    call char-count
+      read value
+  fork test
+    hook test
+      call or
+        call is-below
+          read len
+          code 1
+        call is-above
+          read len
+          code 70
+    hook hold
+      send back, false
+  fork test
+    hook test
+      call or
+        call is-minimum
+          call index-of
+            read value
+            text <\r>
+            code 0
+          code 0
+        call is-minimum
+          call index-of
+            read value
+            text <\n>
+            code 0
+          code 0
+    hook hold
+      send back, false
+  send back, true
+
+# Extract the `boundary` parameter from a `Content-Type: multipart/...; boundary=...` header.
+task extract-boundary
+  take content-type, like text
+  like maybe
+    like text
+  save segments
+    call split
+      read content-type
+      text <;>
+  fork test
+    hook test
+      call is-equal
+        call length
+          read segments
+        code 0
+    hook hold
+      send back
+        make none
+  save media
+    call to-lower-case
+      call trim
+        call get
+          read segments
+          code 0
+  fork test
+    hook test
+      call not
+        call starts-with
+          read media
+          text <multipart/>
+    hook hold
+      send back
+        make none
+  save count
+    call length
+      read segments
+  save idx, code 1
+  walk test
+    hook test
+      call is-below
+        read idx
+        read count
+    hook hold
+      save segment
+        call trim
+          call get
+            read segments
+            read idx
+      save eq
+        call index-of
+          read segment
+          text <=>
+          code 0
+      fork test
+        hook test
+          call is-above
+            read eq
+            code 0
+        hook hold
+          save param-name
+            call to-lower-case
+              call trim
+                call substring
+                  read segment
+                  code 0
+                  read eq
+          fork test
+            hook test
+              call is-equal
+                read param-name
+                text <boundary>
+            hook hold
+              save raw-val
+                call substring
+                  read segment
+                  call add
+                    read eq
+                    code 1
+              save candidate
+                call unquote-param
+                  read raw-val
+              fork test
+                hook test
+                  call is-valid-boundary
+                    read candidate
+                hook hold
+                  send back
+                    make some
+                      bind value, read candidate
+                hook miss
+                  send back
+                    make none
+      save idx
+        call add
+          read idx
+          code 1
+  send back
+    make none
+
+# Parse semicolon-delimited parameters from a `Content-Disposition` header value (respecting quoted semicolons).
+task parse-disposition-params
+  mark private
+  take header-value, like text
+  like hash
+    like text
+    like text
+  save out
+    make hash
+  save len
+    call char-count
+      read header-value
+  save start, code 0
+  save idx, code 0
+  save in-quotes, false
+  save escaped, false
+  save chunks
+    like list
+      like text
+    make list
+  walk test
+    hook test
+      call is-below
+        read idx
+        read len
+    hook hold
+      save ch
+        call char-at
+          read header-value
+          read idx
+      fork test
+        hook test
+          read escaped
+        hook hold
+          save escaped, false
+        hook test
+          call and
+            read in-quotes
+            call is-equal
+              read ch
+              text <\\>
+        hook hold
+          save escaped, true
+        hook test
+          call is-equal
+            read ch
+            text <">
+        hook hold
+          save in-quotes
+            call not
+              read in-quotes
+        hook test
+          call and
+            call not
+              read in-quotes
+            call is-equal
+              read ch
+              text <;>
+        hook hold
+          call push
+            bind list, read chunks
+            bind item
+              call substring
+                read header-value
+                read start
+                read idx
+          save start
+            call add
+              read idx
+              code 1
+      save idx
+        call add
+          read idx
+          code 1
+  call push
+    bind list, read chunks
+    bind item
+      call substring
+        read header-value
+        read start
+        read len
+  save chunk-count
+    call length
+      read chunks
+  save c, code 1
+  walk test
+    hook test
+      call is-below
+        read c
+        read chunk-count
+    hook hold
+      save piece
+        call trim
+          call get
+            read chunks
+            read c
+      save eq
+        call index-of
+          read piece
+          text <=>
+          code 0
+      fork test
+        hook test
+          call is-above
+            read eq
+            code 0
+        hook hold
+          save key
+            call to-lower-case
+              call trim
+                call substring
+                  read piece
+                  code 0
+                  read eq
+          save val
+            call unquote-param
+              call substring
+                read piece
+                call add
+                  read eq
+                  code 1
+          call set
+            read out
+            read key
+            read val
+      save c
+        call add
+          read c
+          code 1
+  send back, read out
+
+# Parse one raw multipart section (`headers\r\n\r\nbody` or `headers\n\nbody`) into a `multipart-part`.
+task parse-single-part
+  mark private
+  take raw-part, like text
+  like maybe
+    like multipart-part
+  save crlf-sep
+    call index-of
+      read raw-part
+      text <\r\n\r\n>
+      code 0
+  save lf-sep
+    call index-of
+      read raw-part
+      text <\n\n>
+      code 0
+  save sep-idx, code -1
+  save sep-len, code 0
+  fork test
+    hook test
+      call and
+        call is-minimum
+          read crlf-sep
+          code 0
+        call or
+          call is-below
+            read lf-sep
+            code 0
+          call is-below
+            read crlf-sep
+            read lf-sep
+    hook hold
+      save sep-idx, read crlf-sep
+      save sep-len, code 4
+    hook test
+      call is-minimum
+        read lf-sep
+        code 0
+    hook hold
+      save sep-idx, read lf-sep
+      save sep-len, code 2
+  fork test
+    hook test
+      call is-below
+        read sep-idx
+        code 0
+    hook hold
+      send back
+        make none
+  save header-block
+    call substring
+      read raw-part
+      code 0
+      read sep-idx
+  save body-text
+    call substring
+      read raw-part
+      call add
+        read sep-idx
+        read sep-len
+  save part-headers
+    make hash
+  save header-lines
+    call split
+      read header-block
+      text <\n>
+  walk list, read header-lines
+    hook next
+      take site, name line
+      save clean-line, read line
+      fork test
+        hook test
+          call ends-with
+            read clean-line
+            text <\r>
+        hook hold
+          save clean-line
+            call substring
+              read clean-line
+              code 0
+              call subtract
+                call char-count
+                  read clean-line
+                code 1
+      save colon
+        call index-of
+          read clean-line
+          text <:>
+          code 0
+      fork test
+        hook test
+          call is-above
+            read colon
+            code 0
+        hook hold
+          save h-name
+            call to-lower-case
+              call trim
+                call substring
+                  read clean-line
+                  code 0
+                  read colon
+          save h-val
+            call trim
+              call substring
+                read clean-line
+                call add
+                  read colon
+                  code 1
+          call set
+            read part-headers
+            read h-name
+            read h-val
+  save disposition
+    call get-or-default
+      read part-headers
+      text <content-disposition>
+      text <>
+  save disp-params
+    call parse-disposition-params
+      read disposition
+  save field-name
+    call get-or-default
+      read disp-params
+      text <name>
+      text <>
+  save file-name
+    like maybe
+      like text
+    make none
+  fork test
+    hook test
+      call disp-params/has
+        text <filename>
+    hook hold
+      save file-name
+        make some
+          bind value
+            call get-or-default
+              read disp-params
+              text <filename>
+              text <>
+  save part-type
+    call get-or-default
+      read part-headers
+      text <content-type>
+      text <text/plain>
+  send back
+    make some
+      bind value
+        make multipart-part
+          bind name, read field-name
+          bind filename, read file-name
+          bind content-type, read part-type
+          bind headers, read part-headers
+          bind text, read body-text
+          bind bytes
+            call from-text
+              read body-text
+
+# Parse a `multipart/form-data` body using its `Content-Type` header. Returns an empty list on malformed input.
+task parse-multipart
+  take content-type, like text
+  take body, like text
+  like list
+    like multipart-part
+  save out
+    like list
+      like multipart-part
+    make list
+  save maybe-boundary
+    call extract-boundary
+      read content-type
+  save boundary, text <>
+  fork case, read maybe-boundary
+    case some
+      save boundary, read maybe-boundary/value
+    case none
+      send back, read out
+  save delimiter, text <--{boundary}>
+  save delim-len
+    call char-count
+      read delimiter
+  save body-len
+    call char-count
+      read body
+  save first-pos, code -1
+  fork test
+    hook test
+      call starts-with
+        read body
+        read delimiter
+    hook hold
+      save first-pos, code 0
+    hook miss
+      save lf-marker, text <\n{delimiter}>
+      save found-lf
+        call index-of
+          read body
+          read lf-marker
+          code 0
+      fork test
+        hook test
+          call is-minimum
+            read found-lf
+            code 0
+        hook hold
+          save first-pos
+            call add
+              read found-lf
+              code 1
+  fork test
+    hook test
+      call is-below
+        read first-pos
+        code 0
+    hook hold
+      send back, read out
+  save cursor
+    call add
+      read first-pos
+      read delim-len
+  save next-marker, text <\n{delimiter}>
+  save steps, code 0
+  walk test
+    hook test
+      call is-below
+        read steps
+        read body-len
+    hook hold
+      fork test
+        hook test
+          call is-minimum
+            read cursor
+            read body-len
+        hook hold
+          send back, read out
+      save steps
+        call add
+          read steps
+          code 1
+      # closing delimiter `--<boundary>--` ends the payload
+      fork test
+        hook test
+          call and
+            call is-minimum
+              call subtract
+                read body-len
+                read cursor
+              code 2
+            call is-equal
+              call substring
+                read body
+                read cursor
+                call add
+                  read cursor
+                  code 2
+              text <-->
+        hook hold
+          send back, read out
+      # advance past the single line break following `--<boundary>`
+      fork test
+        hook test
+          call and
+            call is-minimum
+              call subtract
+                read body-len
+                read cursor
+              code 2
+            call is-equal
+              call substring
+                read body
+                read cursor
+                call add
+                  read cursor
+                  code 2
+              text <\r\n>
+        hook hold
+          save cursor
+            call add
+              read cursor
+              code 2
+        hook test
+          call is-equal
+            call char-at
+              read body
+              read cursor
+            text <\n>
+        hook hold
+          save cursor
+            call add
+              read cursor
+              code 1
+        hook miss
+          send back, read out
+      save next-lf
+        call index-of
+          read body
+          read next-marker
+          read cursor
+      fork test
+        hook test
+          call is-below
+            read next-lf
+            code 0
+        hook hold
+          send back, read out
+      save part-end, read next-lf
+      fork test
+        hook test
+          call and
+            call is-above
+              read part-end
+              read cursor
+            call is-equal
+              call char-at
+                read body
+                call subtract
+                  read part-end
+                  code 1
+              text <\r>
+        hook hold
+          save part-end
+            call subtract
+              read part-end
+              code 1
+      save raw-part
+        call substring
+          read body
+          read cursor
+          read part-end
+      save parsed
+        call parse-single-part
+          read raw-part
+      fork case, read parsed
+        case some
+          call push
+            bind list, read out
+            bind item, read parsed/value
+        case none
+          code 0
+      save cursor
+        call add
+          call add
+            read next-lf
+            code 1
+          read delim-len
+  send back, read out
+
+# Parse multipart parts directly from a Term HTTP `request`.
+task parse-multipart-request
+  take req, like request
+  like list
+    like multipart-part
+  save maybe-ct
+    call get-header
+      read req
+      text <content-type>
+  fork case, read maybe-ct
+    case some
+      send back
+        call parse-multipart
+          read maybe-ct/value
+          read req/body
+    case none
+      save empty
+        like list
+          like multipart-part
+        make list
+      send back, read empty
+
+# Return the first multipart part matching `name`, or `none`.
+task find-part
+  take parts
+    like list
+      like multipart-part
+  take name, like text
+  like maybe
+    like multipart-part
+  walk list, read parts
+    hook next
+      take site, name part
+      fork test
+        hook test
+          call is-equal
+            read part/name
+            read name
+        hook hold
+          send back
+            make some
+              bind value, read part
+  send back
+    make none
+
+# Return all multipart parts matching `name` in wire order.
+task find-parts
+  take parts
+    like list
+      like multipart-part
+  take name, like text
+  like list
+    like multipart-part
+  save out
+    like list
+      like multipart-part
+    make list
+  walk list, read parts
+    hook next
+      take site, name part
+      fork test
+        hook test
+          call is-equal
+            read part/name
+            read name
+        hook hold
+          call push
+            bind list, read out
+            bind item, read part
+  send back, read out

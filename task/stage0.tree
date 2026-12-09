@@ -2,13 +2,15 @@
 # 001-finish-self-host). Ported from task/stage0.ts (item term-self-host-001-1229, decision 140 section 4), run on
 # stage0 by the fixed launcher:
 #
-#   node task/launch.mjs stage0 show    the pin, whether its bundle is installed, whether the working tree's compile
-#                                       closure would bundle to it, and each name the closure lists with whether the
-#                                       installed bundle exports it (exit 1 when the pinned bundle is missing or lacks
-#                                       one). `pnpm run stage0:show`
-#   node task/launch.mjs stage0 pin     bundle the working tree's compile closure and pin it (the explicit re-pin, the
-#                                       one thing that changes stage0). Every port compiles once more on the next
-#                                       make:port. `pnpm run stage0:pin`
+#   node task/launch.mjs stage0 show    the pin, whether its bundle or native binary is installed, whether the working
+#                                       tree matches it, and (for JS pins) each name the closure exports (exit 1 when
+#                                       missing or incomplete). `pnpm run stage0:show`
+#   node task/launch.mjs stage0 pin     bundle the working tree's compile closure and pin it (legacy JS stage0).
+#                                       `pnpm run stage0:pin`
+#   node task/launch.mjs stage0 pin --native [--bin <path>]
+#                                       pin a native `term` binary (`kind: "native"`, platform-aware under
+#                                       `~/.base/@term/code/stage0/<id>/term`), defaulting to `host/native/term(.exe)`.
+#                                       `pnpm run stage0:pin -- --native`
 #   node task/launch.mjs stage0 names   every name the closure lists, one a line, in its order (task/term/release-user.ts)
 #   node task/launch.mjs stage0 bundle <out>  bundle the working tree's compile closure to <out> without pinning
 #                                       (used by port-build --stage-check)
@@ -43,6 +45,34 @@ bind second-argument
   like text
   case node
     text <<(process.argv[3] ?? "")>>
+
+bind extra-arguments
+  like list, like text
+  case node
+    text <<process.argv.slice(3)>>
+
+bind host-platform
+  like text
+  case node
+    text <<`${process.platform}-${process.arch}`>>
+
+bind native-binary-name
+  like text
+  case node
+    text <<(process.platform === "win32" ? "term.exe" : "term")>>
+
+bind resolve-from
+  take base, like text
+  take given, like text
+  like text
+  case node
+    text <<process.getBuiltinModule("node:path").resolve($base, $given)>>
+
+bind make-executable
+  take path, like text
+  like void
+  case node
+    text <<void (process.platform !== "win32" && process.getBuiltinModule("node:fs").chmodSync($path, 0o755))>>
 
 bind parent-folder
   take path, like text
@@ -202,6 +232,52 @@ bind is-function
   case node
     text <<(typeof $value[$key] === "function")>>
 
+bind pin-kind
+  take pin, like dynamic
+  like text
+  case node
+    text <<(typeof $pin?.kind === "string" ? $pin.kind : "js")>>
+
+bind pin-native-id
+  take pin, like dynamic
+  take platform, like text
+  like text
+  case node
+    text <<String($pin?.platforms?.[$platform]?.id ?? $pin?.id ?? "")>>
+
+bind pin-native-binary
+  take pin, like dynamic
+  take platform, like text
+  take fallback, like text
+  like text
+  case node
+    text <<String($pin?.platforms?.[$platform]?.binary ?? $pin?.binary ?? $fallback)>>
+
+bind pin-js-fallback
+  take pin, like dynamic
+  like text
+  case node
+    text <<(typeof $pin?.js_id === "string" ? $pin.js_id : "")>>
+
+bind native-pin-json
+  take existing, like text
+  take id, like text
+  take platform, like text
+  take binary, like text
+  take bytes, like number
+  take pinned, like text
+  take head, like text
+  like text
+  case node
+    text <<(() => { let prev_ = {}; try { if ($existing) prev_ = JSON.parse($existing) } catch {} const plats_ = prev_ && typeof prev_.platforms === "object" && prev_.platforms ? { ...prev_.platforms } : {}; plats_[$platform] = { id: $id, binary: $binary, bytes: $bytes }; const jsId_ = typeof prev_?.js_id === "string" ? prev_.js_id : (prev_?.kind !== "native" && typeof prev_?.id === "string" ? prev_.id : ""); const rec_ = { kind: "native", id: $id, platform: $platform, binary: $binary, bytes: $bytes, pinned: $pinned, head: $head }; if (jsId_) rec_.js_id = jsId_; rec_.platforms = plats_; return JSON.stringify(rec_, null, 2) })()>>
+
+bind native-source-json
+  take pin, like text
+  take origin, like text
+  like text
+  case node
+    text <<JSON.stringify({ ...JSON.parse($pin), origin: $origin }, null, 2)>>
+
 # ---- the pin ----
 
 task pin-file
@@ -271,7 +347,111 @@ task pin
   say(<  source  HEAD {head}, deck/compiler digest {made-digest}>)
   back true
 
+# pin a native `term` binary (`kind: "native"`, platform-aware under `~/.base/@term/code/stage0/<id>/term`). False when missing
+task pin-native
+  take bin-override, like text
+  like boolean
+
+  save root, working-directory()
+  save binary, native-binary-name()
+  save platform, host-platform()
+  save source-bin, join-two(join-two(join-two(root, <host>), <native>), binary)
+  fork test, is-unequal(bin-override, <>)
+    hold
+      save source-bin, resolve-from(root, bin-override)
+  fork test, not(is-file(source-bin))
+    hold
+      say-error(<stage0: native binary not found at {source-bin} (build it with pnpm make:native or pass --bin \<path\>)>)
+      back false
+
+  save bytes, file-bytes(source-bin)
+  save size, byte-count(bytes)
+  save id, sha-of(bytes)
+  save dir, stage0-folder(id)
+  save file, join-two(dir, binary)
+  save head, head-of(root)
+  save target, pin-file(root)
+  save existing, <>
+  fork test, is-file(target)
+    hold
+      save existing, file-text(target)
+  save record, native-pin-json(existing, id, platform, binary, size, clock-text(), head)
+
+  # a stage0 already stored under this id is these bytes (the id is their hash): never written over
+  fork test, is-file(file)
+    hold
+      fork test, is-unequal(sha-of(file-bytes(file)), id)
+        hold
+          say-error(<stage0: {file} exists and is not the native binary its name says: left as it is>)
+          back false
+    miss
+      make-folder(dir)
+      save part, <{file}.{process-id()}>
+      write-data(part, bytes)
+      make-executable(part)
+      rename-file(part, file)
+      write-data(join-two(dir, <source.json>), <{native-source-json(record, shown-path(root, source-bin))}\n>)
+
+  save staged, <{target}.{process-id()}>
+  write-data(staged, <{record}\n>)
+  rename-file(staged, target)
+  say(<stage0: pinned native {id} ({platform})>)
+  say(<  binary  {file} ({size} bytes)>)
+  say(<  source  HEAD {head}, from {shown-path(root, source-bin)}>)
+  back true
+
 # ---- the show ----
+
+# inspect a native stage0 pin (`kind: "native"`): installed binary hash, working tree native binary, and optional JS fallback
+task show-native
+  take root, like text
+  take pinned, like dynamic
+  like boolean
+
+  save platform, host-platform()
+  save id, pin-native-id(pinned, platform)
+  save binary, pin-native-binary(pinned, platform, native-binary-name())
+  save file, join-two(stage0-folder(id), binary)
+  save installed, false
+  fork test, is-file(file)
+    hold
+      save installed, is-equal(sha-of(file-bytes(file)), id)
+
+  save when, pin-field(pinned, <pinned>)
+  save head, pin-field(pinned, <head>)
+  say(<stage0: pinned native {id} ({platform}, {when}, HEAD {head})>)
+  save state, <MISSING>
+  fork test, installed
+    hold
+      save state, <installed>
+  save where, shown-path(root, file)
+  say(<  binary  {state} at {where}>)
+
+  save local-bin, join-two(join-two(join-two(root, <host>), <native>), binary)
+  fork test, is-file(local-bin)
+    hold
+      save now, sha-of(file-bytes(local-bin))
+      fork test, is-equal(now, id)
+        hold
+          say(<  working tree host/native/{binary} matches the pin>)
+        miss
+          say(<  working tree host/native/{binary} differs ({now})>)
+    miss
+      say(<  working tree host/native/{binary} not built yet>)
+
+  save js-fallback, pin-js-fallback(pinned)
+  fork test, is-unequal(js-fallback, <>)
+    hold
+      save js-file, join-two(stage0-folder(js-fallback), <compile.mjs>)
+      save js-state, <MISSING>
+      fork test, is-file(js-file)
+        hold
+          fork test, is-equal(sha-of(file-bytes(js-file)), js-fallback)
+            hold
+              save js-state, <installed>
+      say(<  js fallback {js-fallback} ({js-state})>)
+
+  back installed
 
 # the pin, the bundle, the working tree, and each name the closure lists. False when the pinned bundle is missing or
 # lacks a name
@@ -286,6 +466,9 @@ task show
       say(<stage0: no pin. Pin one: pnpm --dir {root} run stage0:pin>)
       back false
   save pinned, parse-pin(file-text(target))
+  fork test, is-equal(pin-kind(pinned), <native>)
+    hold
+      back show-native(root, pinned)
   save id, pin-field(pinned, <id>)
   save file, join-two(stage0-folder(id), <compile.mjs>)
   save installed, false
@@ -376,9 +559,42 @@ task start
   save verb, verb-given()
   fork test, is-equal(verb, <pin>)
     hold
-      fork test, not(pin())
+      save use-native, false
+      save bin-path, <>
+      save expect-bin, false
+      save bad-arg, <>
+      walk extra-arguments()
+        take arg
+        fork test, expect-bin
+          hold
+            save bin-path, arg
+            save expect-bin, false
+          miss
+            fork test, is-equal(arg, <--native>)
+              hold
+                save use-native, true
+              miss
+                fork test, is-equal(arg, <--bin>)
+                  hold
+                    save expect-bin, true
+                  miss
+                    fork test, is-unequal(arg, <-->)
+                      hold
+                        save bad-arg, arg
+      fork test, or(expect-bin, is-unequal(bad-arg, <>))
         hold
-          set-exit(1)
+          say-error(<usage: node task/launch.mjs stage0 show|pin [--native [--bin path]]|names|bundle path>)
+          set-exit(2)
+        miss
+          fork test, use-native
+            hold
+              fork test, not(pin-native(bin-path))
+                hold
+                  set-exit(1)
+            miss
+              fork test, not(pin())
+                hold
+                  set-exit(1)
     miss
       fork test, or(is-equal(verb, <show>), is-equal(verb, <>))
         hold
@@ -395,14 +611,14 @@ task start
                   save out, second-argument()
                   fork test, is-equal(out, <>)
                     hold
-                      say-error(<usage: node task/launch.mjs stage0 show|pin|names|bundle path>)
+                      say-error(<usage: node task/launch.mjs stage0 show|pin [--native [--bin path]]|names|bundle path>)
                       set-exit(2)
                     miss
                       fork test, not(write-bundle(out))
                         hold
                           set-exit(1)
                 miss
-                  say-error(<usage: node task/launch.mjs stage0 show|pin|names|bundle path>)
+                  say-error(<usage: node task/launch.mjs stage0 show|pin [--native [--bin path]]|names|bundle path>)
                   set-exit(2)
 
 tick start
