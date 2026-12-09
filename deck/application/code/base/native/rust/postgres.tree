@@ -1,18 +1,50 @@
-
-# Rust database impl: SQLite-backed through rusqlite (with SQLite built in), conforming to the abstract API in ../../postgres.
-# Docks the `<global:sqlite>` runtime shim, so a Term app on Linux or Windows keeps its data in a file of its own with
-# no server anywhere. `connect` takes the file path (an empty text is an in-memory database). Parameters are `?`
-# placeholders, and the node impl's `$1` spelling is rewritten to them by the shim so one query text serves both.
-# Internal: reached only through the public `base/postgres` API.
+# Rust database impl: SQLite-backed through rusqlite (with SQLite built in), conforming to the uniform database API in
+# ../../postgres and matching `native/node/postgres`'s full typed surface (`connect`, `query`, `run`, `field`,
+# `field-maybe`, `field-number`, `field-boolean`, `with-transaction`, `release`). Docks the `<global:sqlite>` runtime
+# shim so a Term app keeps its data locally with zero external server, rewriting `$1`, `$2`, ... placeholders to `?`.
 
 dock load
   load <global:sqlite>, name sqlite
+
+load @term/base/maybe
+  find maybe
 
 # the opaque result row, declared here rather than loaded from ../postgres: names are program-global, and loading the
 # abstract module brings its bare `like list` signatures into the same program as these, where they unify with
 # them and turn every list back into an inference variable
 form row
   link handle
+
+bind rust-row-has
+  take row, like row
+  take name, like text
+  like boolean
+  case rust
+    text <($row).handle.downcast_ref::\<std::collections::HashMap\<String, String\>\>().is_some_and(|m| m.contains_key(($name).as_str()))>
+
+bind rust-row-is-number
+  take value, like text
+  like boolean
+  case rust
+    text <\{ let t = ($value).trim(); !t.is_empty() && t.parse::\<f64\>().is_ok_and(|n| n.is_finite()) \}>
+
+bind rust-row-parse-number
+  take value, like text
+  like number
+  case rust
+    text <\{ let t = ($value).trim(); t.parse::\<i64\>().unwrap_or_else(|_| t.parse::\<f64\>().map(|f| f as i64).unwrap_or(0_i64)) \}>
+
+bind rust-row-is-boolean
+  take value, like text
+  like boolean
+  case rust
+    text <matches!(($value).trim().to_ascii_lowercase().as_str(), "true" | "false" | "t" | "f" | "1" | "0")>
+
+bind rust-row-parse-boolean
+  take value, like text
+  like boolean
+  case rust
+    text <matches!(($value).trim().to_ascii_lowercase().as_str(), "true" | "t" | "1")>
 
 task connect
   take url, like text
@@ -53,8 +85,139 @@ task field
       read row
       read name
 
+# NULL-safe / missing-safe text decoder matching `native/node/postgres`.
+task field-maybe
+  take row, like row
+  take name, like text
+  like maybe
+    like text
+  mark async
+  fork test
+    hook test
+      call not
+        call rust-row-has
+          read row
+          read name
+    hook hold
+      send back
+        make none
+  save value
+    call sqlite/field
+      read row
+      read name
+  send back
+    make some
+      bind value, read value
+
+# NULL-safe numeric decoder matching `native/node/postgres`.
+task field-number
+  take row, like row
+  take name, like text
+  like maybe
+    like number
+  mark async
+  fork test
+    hook test
+      call not
+        call rust-row-has
+          read row
+          read name
+    hook hold
+      send back
+        make none
+  save value
+    call sqlite/field
+      read row
+      read name
+  fork test
+    hook test
+      call not
+        call rust-row-is-number
+          read value
+    hook hold
+      send back
+        make none
+  save decoded
+    call rust-row-parse-number
+      read value
+  send back
+    make some
+      bind value, read decoded
+
+# NULL-safe boolean decoder (`true`/`false`/`t`/`f`/`1`/`0`) matching `native/node/postgres`.
+task field-boolean
+  take row, like row
+  take name, like text
+  like maybe
+    like boolean
+  mark async
+  fork test
+    hook test
+      call not
+        call rust-row-has
+          read row
+          read name
+    hook hold
+      send back
+        make none
+  save value
+    call sqlite/field
+      read row
+      read name
+  fork test
+    hook test
+      call not
+        call rust-row-is-boolean
+          read value
+    hook hold
+      send back
+        make none
+  save decoded
+    call rust-row-parse-boolean
+      read value
+  send back
+    make some
+      bind value, read decoded
+
+# Run async `work` inside a SQLite transaction (`BEGIN` / `COMMIT` / `ROLLBACK`) matching `native/node/postgres`.
+task with-transaction
+  mark async
+  head t
+  take work
+    like task
+      mark async
+      like t
+  like t
+  save empty
+    like list
+      like unknown
+    make list
+  call sqlite/run
+    text <BEGIN>
+    read empty
+  fork
+    mark unsafe
+    save answer
+      call work
+        wait true
+    call sqlite/run
+      text <COMMIT>
+      read empty
+    send back, read answer
+  halt take
+    take problem
+    fork
+      mark unsafe
+      call sqlite/run
+        text <ROLLBACK>
+        read empty
+    halt take
+      take rollback-error
+      read rollback-error
+    halt kink, read problem
+
 # a row here is a plain value, so there is nothing to let go (native-dom-0029: `release` frees a row in a cask's page)
 task release
   take row, like row
   mark async
-  save skip, code 0
+  read row
