@@ -1,4 +1,9 @@
-# RFC 6265 HTTP cookies: safe parsing, header-injection-checked formatting, and multi-value `Set-Cookie` response helpers.
+# RFC 6265 / RFC 6265bis HTTP cookies: safe parsing, header-injection-checked formatting, and multi-value `Set-Cookie`
+# response helpers. Pure-Term protocol layer differentially verified against `hono/utils/cookie` and Web `Headers`;
+# platform-native wrappers (`hono/utils/cookie` on Node/Cloudflare, `cookie` crate on Rust) are tracked in
+# `note/practices/security.md`.
+
+mark draft
 
 load @term/base/maybe
   find maybe
@@ -17,6 +22,7 @@ load @term/base/text
   find char-count
   find starts-with
   find ends-with
+  find to-lower-case
 
 load @term/base/text/unicode
   find to-runes
@@ -178,7 +184,52 @@ task is-valid-cookie-name
           send back, false
   send back, true
 
-# Whether `value` is free of CR, LF, semicolon, and ASCII control characters that could inject headers or attributes.
+# Whether `name` is a non-empty relaxed cookie name safe for incoming `Cookie` header parsing (rejects whitespace,
+# ASCII control chars, DEL, non-ASCII, `"`, `;`, and `=`, matching Hono's `relaxedCookieNameRegEx`).
+task is-relaxed-cookie-name
+  mark private
+  take name, like text
+  like boolean
+  save runes
+    call to-runes
+      read name
+  fork test
+    hook test
+      call is-equal
+        read runes/length
+        code 0
+    hook hold
+      send back, false
+  walk list, read runes
+    hook next
+      take site, name rune
+      fork test
+        hook test
+          call or
+            call is-below
+              read rune
+              code 33
+            call or
+              call is-above
+                read rune
+                code 126
+              call or
+                call is-equal
+                  read rune
+                  code 34
+                call or
+                  call is-equal
+                    read rune
+                    code 59
+                  call is-equal
+                    read rune
+                    code 61
+        hook hold
+          send back, false
+  send back, true
+
+# Whether `value` is free of CR, LF, semicolon, ASCII control characters, DEL, and non-ASCII characters that could
+# inject headers/attributes or fail HTTP ByteString serialization.
 task is-valid-cookie-value
   take value, like text
   like boolean
@@ -197,12 +248,77 @@ task is-valid-cookie-value
               call is-equal
                 read rune
                 code 59
-              call is-equal
+              call is-above
                 read rune
-                code 127
+                code 126
         hook hold
           send back, false
   send back, true
+
+# Whether `domain` is free of whitespace, CR/LF, semicolon, ASCII control chars, DEL, and non-ASCII.
+task is-valid-cookie-domain
+  mark private
+  take domain, like text
+  like boolean
+  walk list
+    call to-runes
+      read domain
+    hook next
+      take site, name rune
+      fork test
+        hook test
+          call or
+            call is-below
+              read rune
+              code 33
+            call or
+              call is-equal
+                read rune
+                code 59
+              call is-above
+                read rune
+                code 126
+        hook hold
+          send back, false
+  send back, true
+
+# Validate and normalize `SameSite` (`Strict`, `Lax`, `None`, or empty `""`), halting on any unknown value.
+task normalize-same-site
+  mark private
+  take raw, like text
+  like text
+  fork test
+    hook test
+      call is-equal
+        read raw
+        text <>
+    hook hold
+      send back, text <>
+  save lower
+    call to-lower-case
+      read raw
+  fork test
+    hook test
+      call is-equal
+        read lower
+        text <strict>
+    hook hold
+      send back, text <Strict>
+    hook test
+      call is-equal
+        read lower
+        text <lax>
+    hook hold
+      send back, text <Lax>
+    hook test
+      call is-equal
+        read lower
+        text <none>
+    hook hold
+      send back, text <None>
+  halt defect
+    bind thing, text <cookie-same-site>
+    bind expected, text <SameSite must be Strict, Lax, None, or empty>
 
 # Percent-decode a single cookie value (without turning `+` into a space).
 task decode-cookie-value
@@ -268,9 +384,9 @@ task parse-cookies
             read eq
       fork test
         hook test
-          call is-equal
-            read name
-            text <>
+          call not
+            call is-relaxed-cookie-name
+              read name
         hook hold
           turn next
       fork test
@@ -381,12 +497,12 @@ task format-cookie
   fork test
     hook test
       call not
-        call is-valid-cookie-value
+        call is-valid-cookie-domain
           read options/domain
     hook hold
       halt defect
         bind thing, text <cookie-domain>
-        bind expected, text <cookie domain without CR, LF, semicolon, or control characters>
+        bind expected, text <cookie domain without whitespace, CR, LF, semicolon, control, or non-ASCII characters>
   fork test
     hook test
       call not
@@ -396,6 +512,56 @@ task format-cookie
       halt defect
         bind thing, text <cookie-same-site>
         bind expected, text <SameSite attribute without CR, LF, semicolon, or control characters>
+  save normalized-same-site
+    call normalize-same-site
+      read options/same-site
+  fork test
+    hook test
+      call and
+        call is-equal
+          read normalized-same-site
+          text <None>
+        call not
+          read options/secure
+    hook hold
+      halt defect
+        bind thing, text <cookie-same-site>
+        bind expected, text <SameSite=None cookies require Secure=true>
+  save lower-name
+    call to-lower-case
+      read name
+  fork test
+    hook test
+      call and
+        call starts-with
+          read lower-name
+          text <__secure->
+        call not
+          read options/secure
+    hook hold
+      halt defect
+        bind thing, text <cookie-prefix>
+        bind expected, text <__Secure- cookies require Secure=true>
+  fork test
+    hook test
+      call and
+        call starts-with
+          read lower-name
+          text <__host->
+        call or
+          call not
+            read options/secure
+          call or
+            call is-unequal
+              read options/path
+              text </>
+            call is-unequal
+              read options/domain
+              text <>
+    hook hold
+      halt defect
+        bind thing, text <cookie-prefix>
+        bind expected, text <__Host- cookies require Secure=true, Path=/, and no Domain>
   save out, text <{name}={value}>
   fork test
     hook test
@@ -431,10 +597,10 @@ task format-cookie
   fork test
     hook test
       call is-unequal
-        read options/same-site
+        read normalized-same-site
         text <>
     hook hold
-      save out, text <{out}; SameSite={options/same-site}>
+      save out, text <{out}; SameSite={normalized-same-site}>
   send back, read out
 
 # Append a `Set-Cookie` header to `res` via `extra-headers` so multiple cookies never overwrite one another.

@@ -79,6 +79,7 @@ Read only the spec needed for the task at hand:
 | [interop.md](./interop.md)           | Host platform FFI (`dock load`, `dock type`, `bind` native blocks)                                                        |
 | [testing.md](./testing.md)           | `test` blocks, `want hold`/`miss`/`snapshot`, property laws, controls, `term fuzz`, `term benchmark`                      |
 | [style-guide.md](./style-guide.md)   | Idiomatic Term style: declarative DSLs, project layout, whitespace grouping, focused tests, clear human naming            |
+| [practices/security.md](./practices/security.md) | Security engineering rules, reference Rust/TS oracles, and mandatory differential permutation matrices |
 | [cli.md](./cli.md)                   | Term 3.0.0 commands, hidden aliases, global flags, exit codes, manifests, `term teach`                                    |
 
 Complete runnable reference apps in this repository ([case/](../case/readme.md)):
