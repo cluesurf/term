@@ -1,6 +1,6 @@
 # Term Syntax Specification
 
-Every `.tree` file parses with one indentation-tree parser that knows no language keywords. Dialects (`code`, `host`, `view`, `site`, `call`, `mill`, `book`) interpret the parsed tree through `mine`/`mint` grammars.
+Every `.term` file parses with one indentation-tree parser that knows no language keywords. Dialects (`code`, `host`, `view`, `site`, `call`, `mill`, `book`) interpret the parsed tree through `mine`/`mint` grammars.
 
 ## Tree layout rules
 
@@ -10,9 +10,9 @@ Three rules turn characters into a tree:
 2. **A comma** pops up one level so the next item becomes a sibling of the item before it. A comma never pops past the head of the line or out of parentheses `(...)`.
 3. **2-space indentation** makes an indented line a child of the line above it.
 
-Literals (`<...>`, `42`) and closed calls `f(a, b)` open no depth level, so a comma after one stays at the same depth.
+Literals (`'...'`, `42`) and closed calls `f(a, b)` open no depth level, so a comma after one stays at the same depth.
 
-```tree
+```term
 # These two forms parse to the exact same tree:
 save x, add(a, b)
 
@@ -31,12 +31,12 @@ Comments start with `#` (full-line or trailing after two spaces).
 Term has one AST with two spellings:
 
 - **Concise spelling** omits words unambiguous by position (`text`, `code`, `read`, `call`, `send back`, `meet`, `hook`).
-- **`mark concise`** (enabled per glob in `role.tree`) adds named-label call/record shorthands and `list T` type shorthands.
+- **`mark concise`** (enabled per glob in `role.term`) adds named-label call/record shorthands and `list T` type shorthands.
 - **Base spelling** writes every tree node head explicitly and works inside any file, even under `mark concise`.
 
 | Concise | Base longhand | Notes |
 | --- | --- | --- |
-| `<hello>` | `text <hello>` | Text literal |
+| `'hello'` | `text 'hello'` | Single-quoted text literal |
 | `42` | `code 42` | Number literal |
 | `x`, `p/x` | `read x`, `read p/x` | Variable or field read |
 | `add(a, b)` | `call add, read(a), read b` | Task call |
@@ -49,41 +49,104 @@ Term has one AST with two spellings:
 | `hold`, `miss` | `hook hold`, `hook miss` | Arm heads (`hook test` stays explicit) |
 | `walk xs` + `take x` | `walk list, read xs` + `hook next` + `take site, name x` | List iteration |
 
-### Labels under `mark concise`
+### Labels and Zsh-style globs in `role.term`
 
-Enable `mark concise` in `role.tree`:
+Enable `mark concise` and match file paths with Zsh-style globs in `role.term`:
 
-```tree
+```term
+role book
+  take '@/book/**/*.term'
+    miss '@/book/**/(code|view)/**/*.term'
+
 role code
   mark concise
-  take @/code/**/*.tree
-  take @/test/**/*.tree
+  take '@/code/**/*.term'
+  take '@/book/**/(code|view)/**/*.term'
+  take '@/test/**/*.term'
 ```
+
+Zsh-style glob operators supported in `role.term` and `glob(...)`:
+
+- `*` matches zero or more non-slash characters within a path segment
+- `**` matches across path segments; `**/` matches zero or more directory levels
+- `?` matches one non-slash character
+- `[abc]`, `[a-z]`, `[!abc]` match (or exclude) a single non-slash character class
+- `(foo|bar)` matches alternatives and nests recursively `(a|(b|c))`, with wildcards inside `(*test|spec*)` and optional postfix quantifiers `?`, `*`, `+`
+- Backslash escapes (`\*`, `\?`, `\(`, `\)`, `\|`, `\[`, `\]`, `\+`, `\\`) match metacharacters literally
+- Curly braces `{` and `}` are plain literal characters in globs (not alternation), so they never conflict with Term interpolation
 
 | Under `mark concise` | Base equivalent | Rule |
 | --- | --- | --- |
 | `gap height(3), width 4` | `call gap` with `bind height, 3` and `bind width, 4` | Parameter label |
-| `tags <a>, <b>` | `bind tags` with indented `make list, <a>, <b>` | Multi-value label into `list T` field |
+| `tags 'a', 'b'` | `bind tags` with indented `make list, 'a', 'b'` | Multi-value label into `list T` field |
 | `loud` | `bind loud, true` | Bare word sets boolean param unless local exists |
 | `point x(0), y 0` | `make point` with `bind x, 0` and `bind y, 0` | Form name as head constructs record |
 | `list text` | `like list, like text` | Type shorthand in `link`/`take`/`like` |
 
 Built-in value head words (`term`, `text`, `code`, `read`, `make`, `bind`, `link`, `wait`, `hook`) are recognized first even under `mark concise`. To reference a variable or field named `text`, write `read text` or `bind text, <val>`.
 
-## Literals and interpolation
+## Literals, text scopes, and interpolation
 
 | Syntax | Meaning | Type |
 | --- | --- | --- |
-| `<hello>` | Text literal (lines inside join with single space) | `text` |
-| `<<raw {text}>>` | Raw text (no escapes, no interpolation) | `text` |
-| `{name}`, `{p/x}`, `{add(a, 1)}` | Interpolation inside `<...>` (`{` before letter or whole int + `}`) | interpolated |
-| `42`, `-7`, `0x1f`, `0b1010`, `0o17`, `0u0041` | Whole integers (decimal, hex, binary, octal, codepoint) | `number` |
+| `'hello'` | Single-quoted text literal (escapes and `{expr}` interpolation) | `text` |
+| `text Hello World` | Inline text scope to end of line (escapes and interpolation) | `text` |
+| `text(Hello Wo(r)ld)` | Balanced-paren text scope (inner parens stay verbatim, escapes and interpolation) | `text` |
+| `text` / `role text` + indented block | Multi-line dedented text block preserving blank lines and interpolation | `text` |
+| `role typescript` / `role rust` / `role code` | Verbatim embedded-language block or `role code(...)` (zero escapes, zero interpolation) | `text` |
+| `{name}`, `{p/x}`, `{add(a, 1)}` | Interpolation inside text (`{` before letter or whole int + `}`) | interpolated |
+| `42`, `-7`, `0x1f`, `0b1010`, `0o17`, `0u03bb` | Whole integers (decimal, hex, binary, octal, Unicode scalar codepoint) | `number` |
 | `1.5`, `-3.5` | IEEE-754 64-bit float | `float` |
 | `true`, `false` | Booleans | `boolean` |
 | `void` | Unit / no value | `void` |
 | `term <word>` | Literal symbol word (used in grammars/templates) | `term` |
 
-Text escapes inside `<...>`: `\<`, `\>`, `\{`, `\}`, `\n`, `\r`, `\t`, `\e` (ESC), `\\`. Literal JSON like `<{"a":1}>` needs no escape because `"` starts no interpolation. A bare count like `{3}` interpolates as `3`, so write `\{3\}` or `<<[0-9]{3}>>` in regex patterns.
+### Escape sequences
+
+Inside `'...'`, `text ...`, `text(...)`, and indented `text` / `role text` blocks:
+
+| Escape | Meaning |
+| --- | --- |
+| `\0` | Null (U+0000) |
+| `\a` | Alert / bell (U+0007) |
+| `\b` | Backspace (U+0008) |
+| `\t` | Horizontal tab (U+0009) |
+| `\n` | Line feed (U+000A) |
+| `\v` | Vertical tab (U+000B) |
+| `\f` | Form feed (U+000C) |
+| `\r` | Carriage return (U+000D) |
+| `\e` | Escape (U+001B) |
+| `\\`, `\'`, `\"`, `\[`, `\]`, `\(`, `\)`, `\{`, `\}` | Literal punctuation character |
+| `\u(hhhh)` | Unicode scalar value in hex (e.g. `\u(03bb)` for `λ`, `\u(1f600)` for `😀`) |
+| `\x(hh)` | Hex code point (e.g. `\x(41)` for `A`, `\x(1234)`) |
+
+Literal JSON like `'{"a":1}'` needs no escape because `"` starts no interpolation. A bare whole number like `{3}` interpolates as `3`, so write `\{3\}` inside single-quoted text or use `pattern(...)` for regex quantifiers like `[0-9]{3}`.
+
+### Verbatim blocks
+
+Use `role typescript`, `role rust`, or `role code` (indented block or balanced `role code(...)`) when embedding host code with quotes, braces, or backslashes verbatim:
+
+```term
+bind read-dir-list
+  take fs-mod, like dynamic
+  take dir, like text
+  like list, like text
+  case node
+    role typescript
+      ((fs_, dir_) => { try { return fs_.readdirSync(dir_).map((x) => String(x)); } catch { return []; } })($fs-mod, $dir)
+```
+
+### Grammar literals
+
+Grammar literals delegate parsing to declarative `mine`/`mint` mills under `@term/grammar/text/*`:
+
+| Syntax | Grammar | Notes |
+| --- | --- | --- |
+| `math(x^2 + 2x + 1)` or `$x^2$` | `@term/grammar/text/math` | Math notation, Unicode symbols (`α`, `β`), `{expr}` interpolation, `\{...\}` set braces |
+| `pattern([0-9]{2,4})` | `@term/grammar/text/pattern` | Regular expression preserving numeric quantifiers `{n}` / `{n,m}` alongside `{expr}` interpolation |
+| `glob(**/*.(ts|js))` | `@term/grammar/text/glob` | Zsh-style path glob |
+| `query(select * from users where id = {{user-id}})` | `@term/grammar/text/query` | Structured query literal |
+| `schedule(0 9 * * 1-5)` | `@term/grammar/text/schedule` | Cron schedule literal |
 
 There is no `decimal` literal or `like decimal` type. Exact base-10 arithmetic uses `big-decimal` from `@term/base/decimal`.
 
@@ -91,7 +154,7 @@ There is no `decimal` literal or `like decimal` type. Exact base-10 arithmetic u
 
 ### Forms (records and tagged unions)
 
-```tree
+```term
 form status
   case open
   case done
@@ -100,16 +163,16 @@ form user
   mark hide
   mark sole
   link name, like text
-  link role, like text, fall <member>
+  link role, like text, fall 'member'
   link age, like number, need false
   task greet
     take self
     like text
-    back <hi, {self/name}>
+    back 'hi, {self/name}'
 ```
 
 - `link` declares named fields (constructed via `make <form>` + `bind <field>, <val>`). `slot` declares positional fields (`make point, 3, 4`).
-- `case` defines sum-type variants. Construct by variant name (`make open`, `make circle, bind radius, 2`), never `make status`. A single-type `case full` / `like text` uses field name `value` (accepts positional `make full, <hi>` or `bind value, <hi>`).
+- `case` defines sum-type variants. Construct by variant name (`make open`, `make circle, bind radius, 2`), never `make status`. A single-type `case full` / `like text` uses field name `value` (accepts positional `make full, 'hi'` or `bind value, 'hi'`).
 - Variant tag field defaults to `form` (`u/form`), overridable via `mark tag, name kind`.
 - `like <parent>` extends a form (`bind` pins inherited fields, `link` adds new ones).
 - Methods are `task` blocks indented inside `form` with `take self` as the first input. Call via `greet(u)` or `call u/greet`.
@@ -117,7 +180,7 @@ form user
 
 ### Tasks, calls, and pipelines
 
-```tree
+```term
 task step-up
   take value, like number
   take step, like number, fall 1
@@ -151,12 +214,12 @@ task pipeline
 
 ### Pattern matching (`sift`)
 
-```tree
+```term
 sift item/state
   case open
-    back <[ ] {item/title}>
+    back '[ ] {item/title}'
   case done
-    back <[x] {item/title}>
+    back '[x] {item/title}'
 ```
 
 - Exhaustive on variant forms, `unknown`/`dynamic` (must include `miss`), and caught exceptions. `text` (`case foo`) and `boolean` (`case true`) do not enforce exhaustiveness checks.
@@ -166,16 +229,16 @@ sift item/state
 
 ### Branching (`fork test`)
 
-```tree
+```term
 fork test
   hook test, is-minimum score, 90
   hold
-    back <A>
+    back 'A'
   hook test, is-minimum score, 80
   hold
-    back <B>
+    back 'B'
   miss
-    back <C>
+    back 'C'
 ```
 
 - Single-condition form: `fork test, <bool-expr>` followed by `hold` and optional `miss`. Condition must have type `boolean`.
@@ -184,7 +247,7 @@ fork test
 
 ### Loops (`walk`)
 
-```tree
+```term
 walk items
   take value
   take index
@@ -203,14 +266,14 @@ walk items
 
 ### Exceptions (`halt`, `mark unsafe`, `halt take`)
 
-```tree
+```term
 load @term/base/exception
   find excess
 
 form port-excess
   like excess
-    bind note, <Port out of range>
-    bind thing, <port>
+    bind note, 'Port out of range'
+    bind thing, 'port'
 
 task parse-port
   take raw, like number
@@ -249,13 +312,13 @@ task safe-port
 ### Modules (`load`, `find`, `bear`)
 
 - `load @term/base/list` with indented `find length` and `find get, name list-get` (never `find X as Y`).
-- Module path lookup order for `./foo` or `@scope/pkg/foo`: `code/foo.tree`, `code/foo/base.tree`, `code/foo/note.tree`, then same at package root (override with `base <root-subdir>` under `load`).
+- Module path lookup order for `./foo` or `@scope/pkg/foo`: `code/foo.term`, `code/foo/base.term`, `code/foo/note.term`, then same at package root (override with `base <root-subdir>` under `load`).
 - `bear ./sub` re-exports `./sub`'s public symbols.
 - `mark private` restricts tasks to their declaring file (and package `test/` files).
 
 ### Compile-time templates (`tree`, `fuse`)
 
-```tree
+```term
 tree is-tag
   take name, like name
   take tag, like number
@@ -287,7 +350,7 @@ All Term identifiers, files, and directories use `kebab-case` (`term lint` check
 ## Top 15 syntax gotchas
 
 1. **Comma inside nested calls**: `add double n, 1` parses as `add(double(n, 1))`. Write `add(double(n), 1)` or stack children.
-2. **`add` on text fails**: `add(a, b)` is numeric/mask-only. Concatenate text with `<{a}{b}>`.
+2. **`add` on text fails**: `add(a, b)` is numeric/mask-only. Concatenate text with `'{a}{b}'`.
 3. **Import alias uses `name`, not `as`**: `find get as x` fails. Write `find get, name x`.
 4. **`save` does not shadow**: `save x, 2` inside `hold`/`miss`/`walk` overwrites an outer `save x`. Use a new name for a branch-local variable.
 5. **`sift` `link` typo trap**: if all `link` lines match fields, it filters fields. If even one `link` misspells a field name, Term silently treats ALL `link` lines as positional renames.
