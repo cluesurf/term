@@ -1,0 +1,2130 @@
+# AUTOMATIC MILL GRAMMAR ANALYZER: statically analyzes any declarative `mine` text
+# grammar (`feed-rule` map +
+# `mine-first` map) with zero manual annotations, classifying every rule into its
+# lowest-complexity sound tier:
+#
+# regular acyclic lexical/character subgraph (128-bit ASCII bitsets + prefix tries,
+# zero memo, O(n))
+# ll1 recursive or structured grammar with pairwise disjoint FIRST sets on every
+# `any` (O(1) dispatch)
+# llk-factored overlapping FIRST sets explained by shared literal/rule prefixes
+# (left-factorable without re-scan)
+# pratt chained binary operator precedence tower (`level_i -> level_{i+1} (op
+# level_{i+1})*`)
+# packrat-selective arbitrary backtracking / overlapping recursion with selective
+# SCC packrat memoization
+#
+# Also computes:
+#   - Tarjan strongly connected components (SCCs) and direct/mutual recursion flags
+# - Selective packrat memo-necessity set (`memo-set`): ONLY rules reachable from a
+# speculative (non-disjoint) `any`
+# AND either recursive or entered from multiple speculative paths, excluding trivial
+# leaf helpers
+#   - Automatic leaf/trivial-rule elision set (`elide-set`)
+# - 128-bit ASCII bitsets (four 32-bit unsigned lanes + 64-bit lo/hi hex masks +
+# non-ASCII overflow intervals)
+# - Deterministic longest-match literal prefix tries for any `any` of 4+ literal
+# branches
+# - Compile-time soundness diagnostics (nullable repetition loops, direct and mutual
+# unguarded left-recursion)
+#
+# Browser-safe, pure Term.
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+  find contains, name list-contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+  find from-numbers
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/float
+  find to-number
+
+load @term/base/text
+  find starts-with
+  find substring
+  find char-count
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load ./feed-compile
+  find feed-rule
+
+load ./mine-text
+  find mine-engine
+  find mine-first
+
+# ---- public data forms ----
+# sorted, merged inclusive Unicode code-point interval `[low, high]`
+form code-interval
+  link low, like number
+  link high, like number
+
+# 128-bit ASCII bitset represented as four exact 32-bit unsigned lanes (safe on JS
+# 53-bit doubles and 64-bit native
+# targets alike), plus canonical 64-bit `lo-hex` (`0..63`) and `hi-hex` (`64..127`)
+# masks and sorted overflow intervals
+# for code points `>= 128`
+form ascii-bitset
+  link w0, like number
+  link w1, like number
+  link w2, like number
+  link w3, like number
+  link lo-hex, like text
+  link hi-hex, like text
+  link has-ascii, like boolean
+  link overflow, like list, like code-interval
+
+# one transition in a deterministic literal prefix trie
+form trie-edge
+  link code, like number
+  link next, like number
+
+# one node in a deterministic literal prefix trie
+form trie-node
+  mark shared
+  link id, like number
+  link edges, like list, like trie-edge
+  link accept, like boolean
+  link literal, like text
+  link branch-index, like number
+
+# a compiled deterministic longest-match prefix trie for an `any` of 4+ literals
+form literal-trie
+  link rule-name, like text
+  link nodes, like list, like trie-node
+  link count, like number
+
+# branches of an `any` that share a common literal or leading-rule prefix
+# (left-factorable)
+form prefix-factor-group
+  link rule-name, like text
+  link prefix, like text
+  link branch-indices, like list, like number
+
+# one level in an operator precedence tower (`level_i -> level_{i+1} (op_i
+# level_{i+1})*`)
+form precedence-level
+  link rule-name, like text
+  link operand-rule, like text
+  link operator-rule, like text
+  link binding-power, like number
+  link right-associative, like boolean
+
+# a detected multi-level operator precedence chain eligible for Pratt /
+# precedence-climbing lowering
+form precedence-chain
+  link entry-rule, like text
+  link atom-rule, like text
+  link levels, like list, like precedence-level
+
+# compile-time soundness diagnostic (nullable repetition loop or unguarded
+# left-recursion)
+form grammar-diagnostic
+  link severity, like text
+  link kind, like text
+  link rule-name, like text
+  link message, like text
+
+# full static analysis for one grammar rule
+form rule-analysis
+  link name, like text
+  link tier, like text
+  link scc-id, like number
+  link recursive, like boolean
+  link nullable, like boolean
+  link memo, like boolean
+  link auto-elide, like boolean
+  link disjoint-choices, like boolean
+  link has-speculative-choice, like boolean
+  link has-prefix-overlap, like boolean
+  link in-degree, like number
+  link callees, like list, like text
+  link bitset, like ascii-bitset
+
+# whole-grammar optimization plan returned by `analyze-grammar`
+form grammar-plan
+  link overall-tier, like text
+  link rule-order, like list, like text
+  link rules
+    like hash
+      like text
+      like rule-analysis
+  link sccs, like list, like list, like text
+  link memo-set, like list, like text
+  link elide-set, like list, like text
+  link tries, like list, like literal-trie
+  link factored-groups, like list, like prefix-factor-group
+  link precedence-chains, like list, like precedence-chain
+  link diagnostics, like list, like grammar-diagnostic
+  link regular-count, like number
+  link ll1-count, like number
+  link llk-factored-count, like number
+  link pratt-count, like number
+  link packrat-count, like number
+
+# ---- internal working records ----
+form tarjan-state
+  mark shared
+  link index-counter, like number
+  link indices
+    like hash
+      like text
+      like number
+  link lowlinks
+    like hash
+      like text
+      like number
+  link on-stack
+    like hash
+      like text
+      like boolean
+  link stack, like list, like text
+  link sccs, like list, like list, like text
+
+form rule-scan-flags
+  mark shared
+  link disjoint-choices, like boolean
+  link has-speculative, like boolean
+  link has-prefix-overlap, like boolean
+  link tries, like list, like literal-trie
+  link factored-groups, like list, like prefix-factor-group
+  link spec-branches, like list, like feed-rule
+
+form level-candidate
+  link rule-name, like text
+  link operand-rule, like text
+  link operator-rule, like text
+  link right-associative, like boolean
+
+form text-collector
+  mark shared
+  link items, like list, like text
+
+form diag-collector
+  mark shared
+  link items, like list, like grammar-diagnostic
+
+# ---- interval and 128-bit ASCII bitset primitives ----
+task compare-intervals
+  take a, like code-interval
+  take b, like code-interval
+
+  like ordering
+
+  mark private
+
+  back from-numbers(a/low, b/low)
+
+task compare-trie-edges
+  take a, like trie-edge
+  take b, like trie-edge
+
+  like ordering
+
+  mark private
+
+  back from-numbers(a/code, b/code)
+
+# Sort and merge inclusive `[low, high]` interval pairs.
+task merge-intervals
+  take lows, like list, like number
+  take highs, like list, like number
+
+  like list, like code-interval
+
+  save pairs, make list
+  save k, 0
+
+  walk lows
+    take lo
+    pairs/push
+      make(code-interval, bind(low, lo), bind high, get(highs, k))
+    save k, add(k, 1)
+  save sorted, sort(pairs, compare-intervals)
+  save out, make list
+
+  walk sorted
+    take pair
+    fork test, is-above(out/length, 0)
+      hold
+        save last-idx, subtract(out/length, 1)
+        save last, get(out, last-idx)
+        fork test, is-maximum(pair/low, add(last/high, 1))
+          hold
+            save next-high, last/high
+            fork test, is-above(pair/high, next-high)
+              hold
+                save next-high, pair/high
+            out/set last-idx
+              make(code-interval, bind(low, last/low), bind high, next-high)
+          miss
+            out/push(pair)
+      miss
+        out/push(pair)
+  back out
+
+# Merge a `mine-first`'s interval lists into sorted non-overlapping `code-interval`
+# values.
+task merged-first-intervals
+  take first, like mine-first
+
+  like list, like code-interval
+
+  back merge-intervals(first/low, first/high)
+
+# True when two sorted merged interval lists share at least one Unicode code point.
+task intervals-overlap
+  take a, like list, like code-interval
+  take b, like list, like code-interval
+
+  like boolean
+
+  save i, 0
+  save j, 0
+
+  walk test
+    hook test, and(is-below(i, a/length), is-below(j, b/length))
+    hook hold
+      save ia, get(a, i)
+      save ib, get(b, j)
+      save lo, ia/low
+      fork test, is-above(ib/low, lo)
+        hold
+          save lo, ib/low
+      save hi, ia/high
+      fork test, is-below(ib/high, hi)
+        hold
+          save hi, ib/high
+      fork test, is-maximum(lo, hi)
+        hold
+          back true
+      fork test, is-below(ia/high, ib/high)
+        hold
+          save i, add(i, 1)
+        miss
+          save j, add(j, 1)
+  back false
+
+task hex-nibble
+  take n, like number
+
+  like text
+
+  mark private
+
+  save digits, '0123456789abcdef'
+  back substring(digits, n, add(n, 1))
+
+task format-u32-hex
+  take word, like number
+
+  like text
+
+  mark private
+
+  save out, make list
+  save shift, 28
+
+  walk test
+    hook test, is-minimum(shift, 0)
+    hook hold
+      save nib, bitwise-and(unsigned-shift-right(word, shift), 15)
+      out/push(hex-nibble(nib))
+      save shift, subtract(shift, 4)
+  back join(out, '')
+
+# Build a 128-bit ASCII bitset (4x32-bit exact lanes + 64-bit lo/hi hex masks) plus
+# non-ASCII overflow intervals.
+task build-ascii-bitset
+  take intervals, like list, like code-interval
+
+  like ascii-bitset
+
+  save w0, 0
+  save w1, 0
+  save w2, 0
+  save w3, 0
+  save has-ascii, false
+  save overflow, make list
+
+  walk intervals
+    take iv
+    save a-lo, iv/low
+    fork test, is-below(a-lo, 0)
+      hold
+        save a-lo, 0
+    save a-hi, iv/high
+    fork test, is-above(a-hi, 127)
+      hold
+        save a-hi, 127
+    fork test, is-maximum(a-lo, a-hi)
+      hold
+        save has-ascii, true
+        save c, a-lo
+        walk test
+          hook test, is-maximum(c, a-hi)
+          hook hold
+            fork test, is-below(c, 32)
+              hold
+                save w0, bitwise-or(w0, shift-left(1, c))
+              miss
+                fork test, is-below(c, 64)
+                  hold
+                    save w1, bitwise-or(w1, shift-left(1, subtract(c, 32)))
+                  miss
+                    fork test, is-below(c, 96)
+                      hold
+                        save w2, bitwise-or(w2, shift-left(1, subtract(c, 64)))
+                      miss
+                        save w3, bitwise-or(w3, shift-left(1, subtract(c, 96)))
+            save c, add(c, 1)
+    fork test, is-minimum(iv/high, 128)
+      hold
+        save o-lo, iv/low
+        fork test, is-below(o-lo, 128)
+          hold
+            save o-lo, 128
+        overflow/push
+          make(code-interval, bind(low, o-lo), bind high, iv/high)
+  save lo-hex, '0x{format-u32-hex(w1)}{format-u32-hex(w0)}'
+  save hi-hex, '0x{format-u32-hex(w3)}{format-u32-hex(w2)}'
+
+  back
+    make ascii-bitset
+      bind w0, w0
+      bind w1, w1
+      bind w2, w2
+      bind w3, w3
+      bind lo-hex, lo-hex
+      bind hi-hex, hi-hex
+      bind has-ascii, has-ascii
+      bind overflow, overflow
+
+# Test whether Unicode code point `code` is in `bs` in O(1) for ASCII and O(log k)
+# for overflow intervals.
+task in-ascii-bitset
+  take bs, like ascii-bitset
+  take code, like number
+
+  like boolean
+
+  fork test, is-below(code, 0)
+    hold
+      back false
+  fork test, is-below(code, 32)
+    hold
+      back is-unequal(bitwise-and(bs/w0, shift-left(1, code)), 0)
+  fork test, is-below(code, 64)
+    hold
+      back is-unequal(bitwise-and(bs/w1, shift-left(1, subtract(code, 32))), 0)
+  fork test, is-below(code, 96)
+    hold
+      back is-unequal(bitwise-and(bs/w2, shift-left(1, subtract(code, 64))), 0)
+  fork test, is-below(code, 128)
+    hold
+      back is-unequal(bitwise-and(bs/w3, shift-left(1, subtract(code, 96))), 0)
+  # binary search over sorted non-ASCII overflow intervals
+  save lo, 0
+  save hi, subtract(bs/overflow/length, 1)
+
+  walk test
+    hook test, is-maximum(lo, hi)
+    hook hold
+      save mid, add(lo, divide(subtract(hi, lo), 2))
+      save iv, get(bs/overflow, mid)
+      fork test, is-below(code, iv/low)
+        hold
+          save hi, subtract(mid, 1)
+        miss
+          fork test, is-above(code, iv/high)
+            hold
+              save lo, add(mid, 1)
+            miss
+              back true
+  back false
+
+# ---- deterministic literal prefix trie ----
+task make-empty-trie-node
+  take id, like number
+
+  like trie-node
+
+  mark private
+
+  back
+    make trie-node
+      bind id, id
+      bind edges, make list
+      bind accept, false
+      bind literal, ''
+      bind branch-index, -1
+
+task find-trie-edge
+  take edges, like list, like trie-edge
+  take code, like number
+
+  like number
+
+  mark private
+
+  walk edges
+    take edge
+    fork test, is-equal(edge/code, code)
+      hold
+        back edge/next
+  back -1
+
+# Build a deterministic prefix trie over a list of literal strings.
+task build-literal-trie
+  take rule-name, like text
+  take literals, like list, like text
+
+  like literal-trie
+
+  save nodes, make list
+  nodes/push(make-empty-trie-node(0))
+  save branch-idx, 0
+
+  walk literals
+    take lit
+    save runes, to-runes(lit)
+    save cur, 0
+    walk runes
+      take code
+      save node, get(nodes, cur)
+      save next-id, find-trie-edge(node/edges, code)
+      fork test, is-below(next-id, 0)
+        hold
+          save next-id, nodes/length
+          nodes/push(make-empty-trie-node(next-id))
+          node/edges/push
+            make(trie-edge, bind(code, code), bind next, next-id)
+      save cur, next-id
+    save end-node, get(nodes, cur)
+    fork test, not(end-node/accept)
+      hold
+        save end-node/accept, true
+        save end-node/literal, lit
+        save end-node/branch-index, branch-idx
+    save branch-idx, add(branch-idx, 1)
+  # keep edges sorted by code point for deterministic codegen and lookup
+  walk nodes
+    take node
+    save sorted-edges, sort(node/edges, compare-trie-edges)
+    save node/edges, sorted-edges
+  back
+    make literal-trie
+      bind rule-name, rule-name
+      bind nodes, nodes
+      bind count, literals/length
+
+# Execute a longest-match walk of `trie` over `runes` starting at `at`. Returns end
+# index or -1.
+task match-literal-trie
+  take trie, like literal-trie
+  take runes, like list, like number
+  take at, like number
+
+  like number
+
+  save cur, 0
+  save pos, at
+  save best, -1
+  save start-node, get(trie/nodes, 0)
+
+  fork test, start-node/accept
+    hold
+      save best, pos
+  walk test
+    hook test, is-below(pos, runes/length)
+    hook hold
+      save node, get(trie/nodes, cur)
+      save next-id, find-trie-edge(node/edges, get(runes, pos))
+      fork test, is-below(next-id, 0)
+        hold
+          halt
+      save cur, next-id
+      save pos, add(pos, 1)
+      save next-node, get(trie/nodes, cur)
+      fork test, next-node/accept
+        hold
+          save best, pos
+  back best
+
+# Extract literal strings from an `any`'s branches when every branch is a pure
+# `text` or `char` with no `send`,
+# and when longest-match semantics match ordered PEG choice (no earlier branch is a
+# strict prefix of a later branch).
+task extract-literal-branches
+  take branches, like list, like feed-rule
+
+  like list, like text
+
+  save out, make list
+
+  fork test, is-below(branches/length, 4)
+    hold
+      back out
+  walk branches
+    take branch
+    sift branch
+      case text
+        link rlit
+        link rsend
+        sift rsend
+          case some
+            back make list
+          case none
+            out/push(rlit)
+      case char
+        link rlit
+        link rsend
+        sift rsend
+          case some
+            back make list
+          case none
+            save one, make list
+            one/push(to-number(rlit))
+            out/push(from-runes(one))
+      miss back make list
+  # verify longest-match safety: no earlier branch may be a strict prefix of a later
+  # branch
+  save i, 0
+  walk out
+    take earlier
+    save j, add(i, 1)
+    walk test
+      hook test, is-below(j, out/length)
+      hook hold
+        save later, get(out, j)
+        fork test
+          and is-below(char-count(earlier), char-count(later))
+            starts-with(later, earlier)
+          hold
+            back make list
+        save j, add(j, 1)
+    save i, add(i, 1)
+  back out
+
+# ---- nullability, FIRST sets, and disjoint-FIRST classification ----
+task first-code-of
+  take text-val, like text
+
+  like number
+
+  mark private
+
+  save runes, to-runes(text-val)
+
+  fork test, is-equal(runes/length, 0)
+    hold
+      back -1
+  back get(runes, 0)
+
+task is-rule-nullable
+  take rule, like feed-rule
+  take nullable
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift rule
+    case list
+      back true
+    case maybe
+      back true
+    case not
+      back true
+    case send
+      back true
+    case until
+      back true
+    case char
+      back false
+    case range
+      back false
+    case text
+      link rlit
+      link rsend
+      back is-equal(rlit, '')
+    case form
+      link rname
+      link rsend
+      link rargs
+      fork test, nullable/has(rname)
+        hold
+          back nullable/get(rname)
+      back false
+    case span
+      link rchildren
+      link rsend
+      back is-seq-nullable(rchildren, nullable)
+    case mark
+      link rwidth
+      link rchildren
+      link rsend
+      fork test, is-maximum(to-number(rwidth), 0)
+        hold
+          back true
+      back is-seq-nullable(rchildren, nullable)
+    case any
+      link rchildren
+      link rsend
+      walk rchildren
+        take child
+        fork test, is-rule-nullable(child, nullable)
+          hold
+            back true
+      back false
+    miss back false
+
+task is-seq-nullable
+  take seq, like list, like feed-rule
+  take nullable
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  walk seq
+    take item
+    fork test, not(is-rule-nullable(item, nullable))
+      hold
+        back false
+  back true
+
+# Compute fixed-point nullability for every rule in `rules`.
+task compute-nullable
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take order, like list, like text
+
+  like hash
+    like text
+    like boolean
+
+  save nullable, make hash
+
+  walk order
+    take name
+    nullable/set(name, false)
+  save changed, true
+  save rounds, 0
+  save limit, add(order/length, 2)
+
+  walk test
+    hook test, and(changed, is-below(rounds, limit))
+    hook hold
+      save changed, false
+      walk order
+        take name
+        fork test, not(nullable/get(name))
+          hold
+            fork test, is-seq-nullable(rules/get(name), nullable)
+              hold
+                nullable/set(name, true)
+                save changed, true
+      save rounds, add(rounds, 1)
+  back nullable
+
+task open-mine-first
+  like mine-first
+
+  mark private
+
+  back
+    make mine-first
+      bind open, true
+      bind low, make list
+      bind high, make list
+
+task singleton-mine-first
+  take lo, like number
+  take hi, like number
+
+  like mine-first
+
+  mark private
+
+  save lows, make list
+  save highs, make list
+  lows/push(lo)
+  highs/push(hi)
+
+  back
+    make mine-first
+      bind open, false
+      bind low, lows
+      bind high, highs
+
+# Compute exact FIRST intervals for any individual `feed-rule` branch expression.
+task first-of-branch
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take firsts
+    like hash
+      like text
+      like mine-first
+  take nullable
+    like hash
+      like text
+      like boolean
+  take branch, like feed-rule
+
+  like mine-first
+
+  sift branch
+    case char
+      link rlit
+      link rsend
+      save c, to-number(rlit)
+      back singleton-mine-first(c, c)
+    case text
+      link rlit
+      link rsend
+      save c, first-code-of(rlit)
+      fork test, is-below(c, 0)
+        hold
+          back open-mine-first()
+      back singleton-mine-first(c, c)
+    case range
+      link rbase
+      link rhead
+      back singleton-mine-first(first-code-of(rbase), first-code-of(rhead))
+    case form
+      link rname
+      link rsend
+      link rargs
+      fork test, firsts/has(rname)
+        hold
+          save f, firsts/get(rname)
+          fork test, and(nullable/has(rname), nullable/get(rname))
+            hold
+              back open-mine-first()
+          back f
+      back open-mine-first()
+    case span
+      link rchildren
+      link rsend
+      back first-of-seq(rules, firsts, nullable, rchildren)
+    case mark
+      link rwidth
+      link rchildren
+      link rsend
+      fork test, is-above(to-number(rwidth), 0)
+        hold
+          back first-of-seq(rules, firsts, nullable, rchildren)
+      back open-mine-first()
+    case any
+      link rchildren
+      link rsend
+      save lows, make list
+      save highs, make list
+      walk rchildren
+        take child
+        save inner, first-of-branch(rules, firsts, nullable, child)
+        fork test, inner/open
+          hold
+            back open-mine-first()
+        walk inner/low
+          take l
+          lows/push(l)
+        walk inner/high
+          take h
+          highs/push(h)
+      back
+        make mine-first
+          bind open, false
+          bind low, lows
+          bind high, highs
+    miss back open-mine-first()
+
+task first-of-seq
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take firsts
+    like hash
+      like text
+      like mine-first
+  take nullable
+    like hash
+      like text
+      like boolean
+  take seq, like list, like feed-rule
+
+  like mine-first
+
+  mark private
+
+  save lows, make list
+  save highs, make list
+
+  walk seq
+    take item
+    save inner, first-of-branch(rules, firsts, nullable, item)
+    fork test, inner/open
+      hold
+        back open-mine-first()
+    walk inner/low
+      take l
+      lows/push(l)
+    walk inner/high
+      take h
+      highs/push(h)
+    fork test, not(is-rule-nullable(item, nullable))
+      hold
+        back
+          make mine-first
+            bind open, false
+            bind low, lows
+            bind high, highs
+  back open-mine-first()
+
+# True when every branch of an `any` has a closed FIRST set and all branch FIRST
+# interval sets are pairwise disjoint.
+task all-disjoint-first
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take firsts
+    like hash
+      like text
+      like mine-first
+  take nullable
+    like hash
+      like text
+      like boolean
+  take branches, like list, like feed-rule
+
+  like boolean
+
+  fork test, is-maximum(branches/length, 1)
+    hold
+      back true
+  save branch-ivs, make list
+
+  walk branches
+    take branch
+    save f, first-of-branch(rules, firsts, nullable, branch)
+    fork test, f/open
+      hold
+        back false
+    save ivs, merged-first-intervals(f)
+    fork test, is-equal(ivs/length, 0)
+      hold
+        back false
+    branch-ivs/push(ivs)
+  save i, 0
+
+  walk branch-ivs
+    take iv-i
+    save j, add(i, 1)
+    walk test
+      hook test, is-below(j, branch-ivs/length)
+      hook hold
+        fork test, intervals-overlap(iv-i, get(branch-ivs, j))
+          hold
+            back false
+        save j, add(j, 1)
+    save i, add(i, 1)
+  back true
+
+# ---- common-prefix left-factoring detection ----
+task branch-leading-key
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take branch, like feed-rule
+
+  like text
+
+  mark private
+
+  sift branch
+    case text
+      link rlit
+      link rsend
+      back 'lit:{rlit}'
+    case char
+      link rlit
+      link rsend
+      save one, make list
+      one/push(to-number(rlit))
+      back 'lit:{from-runes(one)}'
+    case form
+      link rname
+      link rsend
+      link rargs
+      fork test, rules/has(rname)
+        hold
+          save body, rules/get(rname)
+          fork test, is-above(body/length, 0)
+            hold
+              save head, get(body, 0)
+              sift head
+                case form
+                  link hname
+                  link hsend
+                  link hargs
+                  back 'form:{hname}'
+                case text
+                  link hlit
+                  link hsend
+                  back 'lit:{hlit}'
+                case char
+                  link hlit
+                  link hsend
+                  save one, make list
+                  one/push(to-number(hlit))
+                  back 'lit:{from-runes(one)}'
+                miss back ''
+      back ''
+    miss back ''
+
+task shared-prefix-of
+  take a, like text
+  take b, like text
+
+  like text
+
+  mark private
+
+  fork test, or(is-equal(a, ''), is-equal(b, ''))
+    hold
+      back ''
+  fork test, and(starts-with(a, 'form:'), is-equal(a, b))
+    hold
+      back a
+  fork test, and(starts-with(a, 'lit:'), starts-with(b, 'lit:'))
+    hold
+      save ra, to-runes(substring(a, 4))
+      save rb, to-runes(substring(b, 4))
+      save common, make list
+      save k, 0
+      walk test
+        hook test, and(is-below(k, ra/length), is-below(k, rb/length))
+        hook hold
+          fork test, is-unequal(get(ra, k), get(rb, k))
+            hold
+              halt
+          common/push(get(ra, k))
+          save k, add(k, 1)
+      fork test, is-above(common/length, 0)
+        hold
+          back from-runes(common)
+  back ''
+
+# Detect groups of `any` branches sharing a leading literal or rule prefix eligible
+# for left-factoring.
+task detect-prefix-groups
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take rule-name, like text
+  take branches, like list, like feed-rule
+
+  like list, like prefix-factor-group
+
+  save keys, make list
+
+  walk branches
+    take branch
+    keys/push(branch-leading-key(rules, branch))
+  save groups, make list
+  save seen-prefixes, make list
+  save i, 0
+
+  walk keys
+    take ki
+    save j, add(i, 1)
+    walk test
+      hook test, is-below(j, keys/length)
+      hook hold
+        save pfx, shared-prefix-of(ki, get(keys, j))
+        fork test, and(is-unequal(pfx, ''), not(list-contains(seen-prefixes, pfx)))
+          hold
+            seen-prefixes/push(pfx)
+            save idxs, make list
+            save m, 0
+            walk keys
+              take km
+              fork test, is-unequal(shared-prefix-of(ki, km), '')
+                hold
+                  save mp, shared-prefix-of(ki, km)
+                  fork test, or(is-equal(mp, pfx), starts-with(mp, pfx))
+                    hold
+                      idxs/push(m)
+              save m, add(m, 1)
+            fork test, is-minimum(idxs/length, 2)
+              hold
+                groups/push
+                  make(prefix-factor-group, bind(rule-name, rule-name), bind(prefix, pfx), bind branch-indices, idxs)
+        save j, add(j, 1)
+    save i, add(i, 1)
+  back groups
+
+# ---- call graph and Tarjan SCCs ----
+task collect-callees-rule
+  take rule, like feed-rule
+  take out, like text-collector
+
+  like void
+
+  mark private
+
+  sift rule
+    case form
+      link rname
+      link rsend
+      link rargs
+      fork test, not(list-contains(out/items, rname))
+        hold
+          out/items/push(rname)
+    case list
+      link rchildren
+      link rcount
+      collect-callees-seq(rchildren, out)
+    case any
+      link rchildren
+      link rsend
+      collect-callees-seq(rchildren, out)
+    case maybe
+      link rtest
+      link rchildren
+      link rsend
+      collect-callees-seq(rchildren, out)
+    case mark
+      link rwidth
+      link rchildren
+      link rsend
+      collect-callees-seq(rchildren, out)
+    case span
+      link rchildren
+      link rsend
+      collect-callees-seq(rchildren, out)
+    miss save nothing, 0
+
+task collect-callees-seq
+  take seq, like list, like feed-rule
+  take out, like text-collector
+
+  like void
+
+  mark private
+
+  walk seq
+    take item
+    collect-callees-rule(item, out)
+
+task tarjan-visit
+  take v, like text
+  take graph
+    like hash
+      like text
+      like list, like text
+  take state, like tarjan-state
+
+  like void
+
+  mark private
+
+  save idx, state/index-counter
+  save state/index-counter, add(idx, 1)
+  state/indices/set(v, idx)
+  state/lowlinks/set(v, idx)
+  state/stack/push(v)
+  state/on-stack/set(v, true)
+
+  fork test, graph/has(v)
+    hold
+      walk graph/get(v)
+        take w
+        fork test, not(graph/has(w))
+          hold
+            turn next
+        fork test, not(state/indices/has(w))
+          hold
+            tarjan-visit(w, graph, state)
+            save vl, state/lowlinks/get(v)
+            save wl, state/lowlinks/get(w)
+            fork test, is-below(wl, vl)
+              hold
+                state/lowlinks/set(v, wl)
+          miss
+            fork test, and(state/on-stack/has(w), state/on-stack/get(w))
+              hold
+                save vl, state/lowlinks/get(v)
+                save wi, state/indices/get(w)
+                fork test, is-below(wi, vl)
+                  hold
+                    state/lowlinks/set(v, wi)
+  fork test, is-equal(state/lowlinks/get(v), state/indices/get(v))
+    hold
+      save comp, make list
+      walk test
+        hook test, is-above(state/stack/length, 0)
+        hook hold
+          save w, state/stack/pop()
+          state/on-stack/set(w, false)
+          comp/push(w)
+          fork test, is-equal(w, v)
+            hold
+              halt
+      state/sccs/push(comp)
+
+task compute-sccs
+  take graph
+    like hash
+      like text
+      like list, like text
+  take order, like list, like text
+
+  like list, like list, like text
+
+  mark private
+
+  save state
+    make tarjan-state
+      bind index-counter, 0
+      bind indices, make hash
+      bind lowlinks, make hash
+      bind on-stack, make hash
+      bind stack, make list
+      bind sccs, make list
+  walk order
+    take name
+    fork test, not(state/indices/has(name))
+      hold
+        tarjan-visit(name, graph, state)
+  back state/sccs
+
+# ---- precedence-tower detection (Pratt / precedence climbing) ----
+task is-whitespace-ref
+  take rule, like feed-rule
+
+  like boolean
+
+  mark private
+
+  sift rule
+    case form
+      link rname
+      link rsend
+      link rargs
+      back
+        or is-equal(rname, 'space')
+          or(is-equal(rname, 'ws'), or(is-equal(rname, 'gap'), or(is-equal(rname, 'spaces'), is-equal(rname, 'opt-space'))))
+    miss back false
+
+task strip-whitespace-refs
+  take seq, like list, like feed-rule
+
+  like list, like feed-rule
+
+  mark private
+
+  save out, make list
+
+  walk seq
+    take item
+    fork test, not(is-whitespace-ref(item))
+      hold
+        out/push(item)
+  back out
+
+task form-name-of
+  take rule, like feed-rule
+
+  like text
+
+  mark private
+
+  sift rule
+    case form
+      link rname
+      link rsend
+      link rargs
+      back rname
+    miss back ''
+
+task is-operator-item
+  take rule, like feed-rule
+
+  like boolean
+
+  mark private
+
+  sift rule
+    case form
+      back true
+    case char
+      back true
+    case text
+      back true
+    case any
+      back true
+    miss back false
+
+task detect-level-candidate
+  take name, like text
+  take body, like list, like feed-rule
+
+  like maybe, like level-candidate
+
+  mark private
+
+  save core, strip-whitespace-refs(body)
+
+  fork test, is-unequal(core/length, 2)
+    hold
+      back make none
+  save first-name, form-name-of(get(core, 0))
+
+  fork test, or(is-equal(first-name, ''), is-equal(first-name, name))
+    hold
+      back make none
+  save tail, get(core, 1)
+
+  sift tail
+    case list
+      link rchildren
+      link rcount
+      save inner, strip-whitespace-refs(rchildren)
+      fork test, is-unequal(inner/length, 2)
+        hold
+          back make none
+      save op-item, get(inner, 0)
+      save rhs-name, form-name-of(get(inner, 1))
+      fork test, and(is-operator-item(op-item), is-equal(rhs-name, first-name))
+        hold
+          back
+            make some
+              make level-candidate
+                bind rule-name, name
+                bind operand-rule, first-name
+                bind operator-rule, form-name-of(op-item)
+                bind right-associative, false
+      back make none
+    case maybe
+      link rtest
+      link rchildren
+      link rsend
+      save inner, strip-whitespace-refs(rchildren)
+      fork test, is-unequal(inner/length, 2)
+        hold
+          back make none
+      save op-item, get(inner, 0)
+      save rhs-name, form-name-of(get(inner, 1))
+      fork test
+        and is-operator-item(op-item)
+          or(is-equal(rhs-name, name), is-equal(rhs-name, first-name))
+        hold
+          back
+            make some
+              make level-candidate
+                bind rule-name, name
+                bind operand-rule, first-name
+                bind operator-rule, form-name-of(op-item)
+                bind right-associative, true
+      back make none
+    miss back make none
+
+# Detect multi-level binary operator precedence chains (`level_0 -> level_1 -> ...
+# -> atom`) eligible for Pratt lowering.
+task detect-precedence-chains
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take order, like list, like text
+
+  like list, like precedence-chain
+
+  save candidates, make hash
+  save is-operand-target, make hash
+
+  walk order
+    take name
+    sift detect-level-candidate(name, rules/get(name))
+      case some
+        link cand
+        candidates/set(name, cand)
+        is-operand-target/set(cand/operand-rule, true)
+      case none
+        save nothing, 0
+  save chains, make list
+
+  walk order
+    take name
+    fork test, not(candidates/has(name))
+      hold
+        turn next
+    # start chains at top-most entry rules (not referenced as another level's
+    # operand)
+    fork test, is-operand-target/has(name)
+      hold
+        turn next
+    save walked, make list
+    save visited, make list
+    save cur, name
+    walk test
+      hook test, and(candidates/has(cur), not(list-contains(visited, cur)))
+      hook hold
+        visited/push(cur)
+        save cand, candidates/get(cur)
+        walked/push(cand)
+        save cur, cand/operand-rule
+    fork test, is-minimum(walked/length, 2)
+      hold
+        save levels, make list
+        save bp, 1
+        walk walked
+          take cand
+          levels/push
+            make(precedence-level, bind(rule-name, cand/rule-name), bind(operand-rule, cand/operand-rule), bind(operator-rule, cand/operator-rule), bind(binding-power, bp), bind right-associative, cand/right-associative)
+          save bp, add(bp, 1)
+        chains/push
+          make(precedence-chain, bind(entry-rule, name), bind(atom-rule, cur), bind levels, levels)
+  back chains
+
+# ---- compile-time soundness checks ----
+task check-nullable-loops-seq
+  take owner, like text
+  take seq, like list, like feed-rule
+  take nullable
+    like hash
+      like text
+      like boolean
+  take diags, like diag-collector
+
+  like void
+
+  mark private
+
+  walk seq
+    take item
+    sift item
+      case list
+        link rchildren
+        link rcount
+        fork test, is-seq-nullable(rchildren, nullable)
+          hold
+            diags/items/push
+              make(grammar-diagnostic, bind(severity, 'error'), bind(kind, 'nullable-loop'), bind(rule-name, owner), bind message, '`{owner}` contains a `mine list` whose body can match empty input (non-terminating loop)')
+        check-nullable-loops-seq(owner, rchildren, nullable, diags)
+      case any
+        link rchildren
+        link rsend
+        check-nullable-loops-seq(owner, rchildren, nullable, diags)
+      case maybe
+        link rtest
+        link rchildren
+        link rsend
+        check-nullable-loops-seq(owner, rchildren, nullable, diags)
+      case mark
+        link rwidth
+        link rchildren
+        link rsend
+        check-nullable-loops-seq(owner, rchildren, nullable, diags)
+      case span
+        link rchildren
+        link rsend
+        check-nullable-loops-seq(owner, rchildren, nullable, diags)
+      miss save nothing, 0
+
+task collect-left-corners-rule
+  take rule, like feed-rule
+  take nullable
+    like hash
+      like text
+      like boolean
+  take out, like text-collector
+
+  like void
+
+  mark private
+
+  sift rule
+    case form
+      link rname
+      link rsend
+      link rargs
+      fork test, not(list-contains(out/items, rname))
+        hold
+          out/items/push(rname)
+    case any
+      link rchildren
+      link rsend
+      walk rchildren
+        take child
+        collect-left-corners-rule(child, nullable, out)
+    case list
+      link rchildren
+      link rcount
+      collect-left-corners-seq(rchildren, nullable, out)
+    case maybe
+      link rtest
+      link rchildren
+      link rsend
+      collect-left-corners-seq(rchildren, nullable, out)
+    case mark
+      link rwidth
+      link rchildren
+      link rsend
+      fork test, is-above(to-number(rwidth), 0)
+        hold
+          collect-left-corners-seq(rchildren, nullable, out)
+    case span
+      link rchildren
+      link rsend
+      collect-left-corners-seq(rchildren, nullable, out)
+    miss save nothing, 0
+
+task collect-left-corners-seq
+  take seq, like list, like feed-rule
+  take nullable
+    like hash
+      like text
+      like boolean
+  take out, like text-collector
+
+  like void
+
+  mark private
+
+  walk seq
+    take item
+    collect-left-corners-rule(item, nullable, out)
+    fork test, not(is-rule-nullable(item, nullable))
+      hold
+        halt
+
+task check-left-recursion
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take order, like list, like text
+  take nullable
+    like hash
+      like text
+      like boolean
+  take diags, like diag-collector
+
+  like void
+
+  mark private
+
+  save left-edges, make hash
+
+  walk order
+    take name
+    save edges, make text-collector, bind items, make list
+    collect-left-corners-seq(rules/get(name), nullable, edges)
+    left-edges/set(name, edges/items)
+  walk order
+    take name
+    save direct, left-edges/get(name)
+    fork test, list-contains(direct, name)
+      hold
+        diags/items/push
+          make(grammar-diagnostic, bind(severity, 'error'), bind(kind, 'direct-left-recursion'), bind(rule-name, name), bind message, '`{name}` has unguarded direct left-recursion (cannot terminate in PEG without Pratt rewrite)')
+      miss
+        # BFS through left-corner graph to detect mutual left-recursion
+        save queue, make list
+        save seen, make list
+        walk direct
+          take nxt
+          queue/push(nxt)
+          seen/push(nxt)
+        save qi, 0
+        save found, false
+        walk test
+          hook test, and(is-below(qi, queue/length), not(found))
+          hook hold
+            save cur, get(queue, qi)
+            save qi, add(qi, 1)
+            fork test, left-edges/has(cur)
+              hold
+                walk left-edges/get(cur)
+                  take nxt
+                  fork test, is-equal(nxt, name)
+                    hold
+                      save found, true
+                      halt
+                  fork test, not(list-contains(seen, nxt))
+                    hold
+                      seen/push(nxt)
+                      queue/push(nxt)
+        fork test, found
+          hold
+            diags/items/push
+              make(grammar-diagnostic, bind(severity, 'error'), bind(kind, 'mutual-left-recursion'), bind(rule-name, name), bind message, '`{name}` participates in an unguarded mutual left-recursion cycle')
+
+# ---- scanning `any` choices inside each rule ----
+task scan-rule-choices
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take firsts
+    like hash
+      like text
+      like mine-first
+  take nullable
+    like hash
+      like text
+      like boolean
+  take owner, like text
+  take seq, like list, like feed-rule
+  take flags, like rule-scan-flags
+
+  like void
+
+  mark private
+
+  walk seq
+    take item
+    sift item
+      case any
+        link rchildren
+        link rsend
+        save lits, extract-literal-branches(rchildren)
+        fork test, is-minimum(lits/length, 4)
+          hold
+            flags/tries/push(build-literal-trie(owner, lits))
+          miss
+            save is-disjoint, all-disjoint-first(rules, firsts, nullable, rchildren)
+            fork test, not(is-disjoint)
+              hold
+                save flags/disjoint-choices, false
+                save pgroups, detect-prefix-groups(rules, owner, rchildren)
+                fork test, is-above(pgroups/length, 0)
+                  hold
+                    save flags/has-prefix-overlap, true
+                    walk pgroups
+                      take pg
+                      flags/factored-groups/push(pg)
+                save flags/has-speculative, true
+                walk rchildren
+                  take child
+                  flags/spec-branches/push(child)
+        scan-rule-choices(rules, firsts, nullable, owner, rchildren, flags)
+      case list
+        link rchildren
+        link rcount
+        scan-rule-choices(rules, firsts, nullable, owner, rchildren, flags)
+      case maybe
+        link rtest
+        link rchildren
+        link rsend
+        scan-rule-choices(rules, firsts, nullable, owner, rchildren, flags)
+      case mark
+        link rwidth
+        link rchildren
+        link rsend
+        scan-rule-choices(rules, firsts, nullable, owner, rchildren, flags)
+      case span
+        link rchildren
+        link rsend
+        scan-rule-choices(rules, firsts, nullable, owner, rchildren, flags)
+      miss save nothing, 0
+
+# ---- automatic leaf / trivial-rule elision detection ----
+task has-send-in-seq
+  take seq, like list, like feed-rule
+
+  like boolean
+
+  mark private
+
+  walk seq
+    take item
+    sift item
+      case send
+        back true
+      case span
+        back true
+      case form
+        link rname
+        link rsend
+        link rargs
+        sift rsend
+          case some
+            back true
+          case none
+            save nothing, 0
+      case char
+        link rlit
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            save nothing, 0
+      case text
+        link rlit
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            save nothing, 0
+      case until
+        link rterm
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            save nothing, 0
+      case any
+        link rchildren
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            fork test, has-send-in-seq(rchildren)
+              hold
+                back true
+      case maybe
+        link rtest
+        link rchildren
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            fork test, has-send-in-seq(rchildren)
+              hold
+                back true
+      case mark
+        link rwidth
+        link rchildren
+        link rsend
+        sift rsend
+          case some
+            back true
+          case none
+            fork test, has-send-in-seq(rchildren)
+              hold
+                back true
+      case list
+        link rchildren
+        link rcount
+        fork test, has-send-in-seq(rchildren)
+          hold
+            back true
+      miss save nothing, 0
+  back false
+
+task is-pure-char-class-seq
+  take seq, like list, like feed-rule
+  take trivial-set
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(seq/length, 0)
+    hold
+      back false
+  walk seq
+    take item
+    sift item
+      case char
+        save nothing, 0
+      case range
+        save nothing, 0
+      case not
+        save nothing, 0
+      case form
+        link rname
+        link rsend
+        link rargs
+        fork test, not(and(trivial-set/has(rname), trivial-set/get(rname)))
+          hold
+            back false
+      case any
+        link rchildren
+        link rsend
+        fork test, not(is-pure-char-class-seq(rchildren, trivial-set))
+          hold
+            back false
+      miss back false
+  back true
+
+# ---- reachability helper for selective packrat memoization ----
+task reachable-from-branch
+  take branch, like feed-rule
+  take graph
+    like hash
+      like text
+      like list, like text
+
+  like list, like text
+
+  mark private
+
+  save seeds, make text-collector, bind items, make list
+  collect-callees-rule(branch, seeds)
+  save seen, make list
+  save queue, make list
+
+  walk seeds/items
+    take s
+    fork test, not(list-contains(seen, s))
+      hold
+        seen/push(s)
+        queue/push(s)
+  save qi, 0
+
+  walk test
+    hook test, is-below(qi, queue/length)
+    hook hold
+      save cur, get(queue, qi)
+      save qi, add(qi, 1)
+      fork test, graph/has(cur)
+        hold
+          walk graph/get(cur)
+            take nxt
+            fork test, not(list-contains(seen, nxt))
+              hold
+                seen/push(nxt)
+                queue/push(nxt)
+  back seen
+
+task tier-rank
+  take tier, like text
+
+  like number
+
+  mark private
+
+  fork test, is-equal(tier, 'regular')
+    hold
+      back 0
+  fork test, is-equal(tier, 'll1')
+    hold
+      back 1
+  fork test, is-equal(tier, 'llk-factored')
+    hold
+      back 2
+  fork test, is-equal(tier, 'pratt')
+    hold
+      back 3
+  back 4
+
+# ---- main analyzer entrypoints ----
+# Statically analyze a `mine` grammar (`rules`, `firsts`, and `starts`) and return a
+# complete `grammar-plan`.
+task analyze-grammar
+  take rules
+    like hash
+      like text
+      like list, like feed-rule
+  take firsts
+    like hash
+      like text
+      like mine-first
+  take starts, like list, like text
+
+  like grammar-plan
+
+  save order, rules/keys()
+
+  # 1. Fixed-point nullability
+  save nullable, compute-nullable(rules, order)
+  # 2. Call graph & in-degrees
+  save graph, make hash
+  save in-deg, make hash
+
+  walk order
+    take name
+    in-deg/set(name, 0)
+  walk order
+    take name
+    save callees, make text-collector, bind items, make list
+    collect-callees-seq(rules/get(name), callees)
+    graph/set(name, callees/items)
+    walk callees/items
+      take callee
+      fork test, in-deg/has(callee)
+        hold
+          in-deg/set(callee, add(in-deg/get(callee), 1))
+  # 3. Tarjan SCCs & recursion flags
+  save sccs, compute-sccs(graph, order)
+  save scc-of, make hash
+  save recursive-of, make hash
+  save sid, 0
+
+  walk sccs
+    take comp
+    save multi, is-above(comp/length, 1)
+    walk comp
+      take name
+      scc-of/set(name, sid)
+      save self-rec, list-contains(graph/get(name), name)
+      recursive-of/set(name, or(multi, self-rec))
+    save sid, add(sid, 1)
+  # 4. Soundness diagnostics (nullable repetition loops + unguarded left-recursion)
+  save diags, make diag-collector, bind items, make list
+  walk order
+    take name
+    check-nullable-loops-seq(name, rules/get(name), nullable, diags)
+  check-left-recursion(rules, order, nullable, diags)
+
+  # 5. Precedence-tower detection (Pratt)
+  save chains, detect-precedence-chains(rules, order)
+  save in-pratt, make hash
+
+  walk chains
+    take chain
+    walk chain/levels
+      take lvl
+      in-pratt/set(lvl/rule-name, true)
+  # 6. Scan every rule's `any` choices (disjoint FIRST, prefix factoring, literal
+  # tries, speculative branches)
+  save scan-map, make hash
+  save all-tries, make list
+  save all-factored, make list
+  save spec-hits, make hash
+
+  walk order
+    take name
+    spec-hits/set(name, 0)
+  walk order
+    take name
+    save flags
+      make rule-scan-flags
+        bind disjoint-choices, true
+        bind has-speculative, false
+        bind has-prefix-overlap, false
+        bind tries, make list
+        bind factored-groups, make list
+        bind spec-branches, make list
+    scan-rule-choices(rules, firsts, nullable, name, rules/get(name), flags)
+    scan-map/set(name, flags)
+    walk flags/tries
+      take tr
+      all-tries/push(tr)
+    walk flags/factored-groups
+      take fg
+      all-factored/push(fg)
+    # record speculative branch reachability for selective packrat memoization
+    walk flags/spec-branches
+      take sbranch
+      save reached, reachable-from-branch(sbranch, graph)
+      walk reached
+        take rname
+        fork test, spec-hits/has(rname)
+          hold
+            spec-hits/set(rname, add(spec-hits/get(rname), 1))
+  # 7. Automatic leaf / trivial-rule elision (fixed point over acyclic pure
+  # character-class helper rules)
+  save trivial-set, make hash
+  walk order
+    take name
+    trivial-set/set(name, false)
+  save t-changed, true
+  save t-rounds, 0
+
+  walk test
+    hook test, and(t-changed, is-below(t-rounds, add(order/length, 1)))
+    hook hold
+      save t-changed, false
+      walk order
+        take name
+        fork test, not(trivial-set/get(name))
+          hold
+            fork test
+              and not(list-contains(starts, name))
+                and(not(recursive-of/get(name)), not(has-send-in-seq(rules/get(name))))
+              hold
+                fork test, is-pure-char-class-seq(rules/get(name), trivial-set)
+                  hold
+                    trivial-set/set(name, true)
+                    save t-changed, true
+      save t-rounds, add(t-rounds, 1)
+  # 8. Bottom-up acyclic regular subgraph flag (true iff acyclic, no recursive
+  # callees, no non-regular callees)
+  save regular-sub, make hash
+  walk order
+    take name
+    regular-sub/set(name, false)
+  save r-changed, true
+  save r-rounds, 0
+
+  walk test
+    hook test, and(r-changed, is-below(r-rounds, add(order/length, 1)))
+    hook hold
+      save r-changed, false
+      walk order
+        take name
+        fork test, not(regular-sub/get(name))
+          hold
+            save flags, scan-map/get(name)
+            fork test, and(not(recursive-of/get(name)), not(flags/has-speculative))
+              hold
+                save all-callees-reg, true
+                walk graph/get(name)
+                  take callee
+                  fork test
+                    not(and(regular-sub/has(callee), regular-sub/get(callee)))
+                    hold
+                      save all-callees-reg, false
+                fork test, all-callees-reg
+                  hold
+                    regular-sub/set(name, true)
+                    save r-changed, true
+      save r-rounds, add(r-rounds, 1)
+  # 9. Assemble per-rule classification, selective memo set, elide set, bitsets, and
+  # summary counts
+  save rule-map, make hash
+  save memo-set, make list
+  save elide-set, make list
+  save regular-count, 0
+  save ll1-count, 0
+  save llk-count, 0
+  save pratt-count, 0
+  save packrat-count, 0
+  save overall, 'regular'
+  save overall-rank, 0
+
+  walk order
+    take name
+    save flags, scan-map/get(name)
+    save is-rec, recursive-of/get(name)
+    save is-elide, trivial-set/get(name)
+    save hits, spec-hits/get(name)
+    # Selective SCC packrat memoization: ONLY when reachable from a speculative
+    # `any` AND (recursive OR entered from
+    # multiple speculative paths), and NOT a trivial single-token/char-class leaf
+    # rule
+    save needs-memo
+      and(not(is-elide), and(is-above(hits, 0), or(is-rec, is-minimum(hits, 2))))
+    fork test, needs-memo
+      hold
+        memo-set/push(name)
+    fork test, is-elide
+      hold
+        elide-set/push(name)
+    # Tier assignment
+    save tier, 'packrat-selective'
+    fork test, in-pratt/has(name)
+      hold
+        save tier, 'pratt'
+      miss
+        fork test, regular-sub/get(name)
+          hold
+            save tier, 'regular'
+          miss
+            fork test, not(flags/has-speculative)
+              hold
+                save tier, 'll1'
+              miss
+                fork test, flags/has-prefix-overlap
+                  hold
+                    save tier, 'llk-factored'
+                  miss
+                    save tier, 'packrat-selective'
+    fork test, is-equal(tier, 'regular')
+      hold
+        save regular-count, add(regular-count, 1)
+    fork test, is-equal(tier, 'll1')
+      hold
+        save ll1-count, add(ll1-count, 1)
+    fork test, is-equal(tier, 'llk-factored')
+      hold
+        save llk-count, add(llk-count, 1)
+    fork test, is-equal(tier, 'pratt')
+      hold
+        save pratt-count, add(pratt-count, 1)
+    fork test, is-equal(tier, 'packrat-selective')
+      hold
+        save packrat-count, add(packrat-count, 1)
+    save trank, tier-rank(tier)
+    fork test, is-above(trank, overall-rank)
+      hold
+        save overall-rank, trank
+        save overall, tier
+    # Build 128-bit ASCII bitset for rule's FIRST set (empty when open)
+    save ivs, make list
+    fork test, firsts/has(name)
+      hold
+        save f, firsts/get(name)
+        fork test, not(f/open)
+          hold
+            save ivs, merged-first-intervals(f)
+    save bs, build-ascii-bitset(ivs)
+    rule-map/set name
+      make(rule-analysis, bind(name, name), bind(tier, tier), bind(scc-id, scc-of/get(name)), bind(recursive, is-rec), bind(nullable, nullable/get(name)), bind(memo, needs-memo), bind(auto-elide, is-elide), bind(disjoint-choices, flags/disjoint-choices), bind(has-speculative-choice, flags/has-speculative), bind(has-prefix-overlap, flags/has-prefix-overlap), bind(in-degree, in-deg/get(name)), bind(callees, graph/get(name)), bind bitset, bs)
+  back
+    make grammar-plan
+      bind overall-tier, overall
+      bind rule-order, order
+      bind rules, rule-map
+      bind sccs, sccs
+      bind memo-set, memo-set
+      bind elide-set, elide-set
+      bind tries, all-tries
+      bind factored-groups, all-factored
+      bind precedence-chains, chains
+      bind diagnostics, diags/items
+      bind regular-count, regular-count
+      bind ll1-count, ll1-count
+      bind llk-factored-count, llk-count
+      bind pratt-count, pratt-count
+      bind packrat-count, packrat-count
+
+# Convenience wrapper analyzing a ready `mine-engine`.
+task analyze-engine
+  take engine, like mine-engine
+  take starts, like list, like text
+
+  like grammar-plan
+
+  back analyze-grammar(engine/rules, engine/firsts, starts)
+
+# One-line summary of the automatic tier breakdown for generated parser headers.
+task format-plan-summary
+  take plan, like grammar-plan
+
+  like text
+
+  back 'overall={plan/overall-tier}, regular={plan/regular-count}, ll1={plan/ll1-count}, llk-factored={plan/llk-factored-count}, pratt={plan/pratt-count}, packrat-selective={plan/packrat-count}, memoized={plan/memo-set/length}/{plan/rule-order/length} rules, tries={plan/tries/length}, pratt-chains={plan/precedence-chains/length}, auto-elided={plan/elide-set/length}'

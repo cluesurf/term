@@ -8,10 +8,17 @@
 ; ---- Literals ----
 
 (text_literal) @string
-(raw_text_literal) @string
 (escape_sequence) @string.escape
+(rune_literal) @character
 (number_literal) @number
 (boolean_literal) @boolean
+
+(math_literal "$" @punctuation.special)
+(math_literal body: (grammar_body) @string.special)
+
+(grammar_literal "role" @keyword)
+(grammar_literal name: (identifier) @function.builtin)
+(grammar_literal body: (grammar_body) @string)
 
 ((identifier) @constant.builtin
   (#eq? @constant.builtin "void"))
@@ -155,11 +162,11 @@
 
 (statement
   head: (identifier) @keyword
-  (#match? @keyword "^(make|read|call|fall|need|note|boot|lock|name|code|site|beam|slot|tell|lace|zone|skip|base|show|free|rest|stem|seed|role|risk|seek|suit|bear|kink|roll|wait|book|term|tone|tint|mill|twin|list|hash|line|pick|mesh|move|drop|seat|file|meet|cite|calm|melt|hint|fold|ease|bust|cast|hide|mold|tick|well|in)$"))
+  (#match? @keyword "^(make|read|call|fall|need|note|boot|lock|loan|name|code|site|beam|slot|tell|lace|zone|skip|base|show|free|rest|stem|seed|role|risk|seek|suit|bear|kink|roll|wait|book|term|tone|tint|mill|twin|list|hash|line|pick|mesh|move|drop|seat|file|meet|cite|calm|melt|hint|fold|ease|bust|cast|hide|mold|tick|well|in)$"))
 
 (inline_clause
   head: (identifier) @keyword
-  (#match? @keyword "^(make|read|call|fall|need|note|name|code|text|tint|back|role|hold|miss|list|hash|base)$"))
+  (#match? @keyword "^(make|read|call|fall|need|note|loan|name|code|text|tint|back|role|hold|miss|list|hash|base)$"))
 
 ; ---- Logical operators ----
 

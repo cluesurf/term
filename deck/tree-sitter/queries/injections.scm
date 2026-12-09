@@ -1,27 +1,81 @@
-; Term (.tree) language injections
-;
-; 1. Embedded host snippets written in raw text literals inside `dock` / `case` blocks
-;    (e.g. `case rust, <<...>>`, `case typescript, <<...>>`, `case sql, <<...>>`).
+; Term (.tree and .term) language injections
 
-(case_clause
-  name: (identifier) @injection.language
-  (inline_expression
-    (raw_text_literal) @injection.content)
-  (#match? @injection.language "^(rust|typescript|javascript|swift|kotlin|c|cpp|sql|css|html|json|bash|sh|wgsl|glsl|regex)$")
-  (#offset! @injection.content 0 2 0 -2))
+; 1. SQL in `query(...)` and `role query` grammar literals
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "query")
+  (#set! injection.language "sql"))
 
-(case_clause
-  name: (identifier) @injection.language
-  body: (block
-    (statement
-      head: (raw_text_literal) @injection.content))
-  (#match? @injection.language "^(rust|typescript|javascript|swift|kotlin|c|cpp|sql|css|html|json|bash|sh|wgsl|glsl|regex)$")
-  (#offset! @injection.content 0 2 0 -2))
+; 2. Typst math in `math(...)`, `role math`, and `$...$` shorthand
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "math")
+  (#set! injection.language "typst"))
 
-; 2. Embedded markdown inside `markdown <<...>>` or `note <<...>>` raw blocks.
-((statement
-  head: (identifier) @_head
-  (raw_text_literal) @injection.content)
-  (#match? @_head "^(markdown|note)$")
-  (#set! injection.language "markdown")
-  (#offset! @injection.content 0 2 0 -2))
+((math_literal
+  body: (grammar_body) @injection.content)
+  (#set! injection.language "typst"))
+
+; 3. Regular expressions in `pattern(...)` and `role pattern` grammar literals
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "pattern")
+  (#set! injection.language "regex"))
+
+; 4. Verbatim embedded host language blocks (`role <lang>`)
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "typescript")
+  (#set! injection.language "typescript"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "javascript")
+  (#set! injection.language "javascript"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "rust")
+  (#set! injection.language "rust"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "swift")
+  (#set! injection.language "swift"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "kotlin")
+  (#set! injection.language "kotlin"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "json")
+  (#set! injection.language "json"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "html")
+  (#set! injection.language "html"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "css")
+  (#set! injection.language "css"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "shell")
+  (#set! injection.language "bash"))

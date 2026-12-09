@@ -74,7 +74,7 @@ function literal(text: string): string | undefined {
   for (const c of text) {
     const code = c.codePointAt(0)!
 
-    if (c === '\\' || c === '<' || c === '>' || c === '{' || c === '}') {
+    if (c === '\\' || c === "'" || c === '{' || c === '}') {
       out += `\\${c}`
     } else if (code === 10) {
       out += '\\n'
@@ -99,7 +99,7 @@ function textExpression(text: string, p: string): string {
   const spelled = literal(text)
 
   if (spelled !== undefined) {
-    return `<${spelled}>`
+    return `'${spelled}'`
   }
 
   return `${p}-text-of(make(list, ${[...text].map(c => c.codePointAt(0)).join(', ')}))`
@@ -144,8 +144,781 @@ function within(code: string, intervals: [number, number][]): string {
   return `or(${within(code, intervals.slice(0, half))}, ${within(code, intervals.slice(half))})`
 }
 
-function anyOf(code: string, codes: number[]): string {
-  return within(code, merged({ open: false, low: codes, high: codes }))
+type AsciiBitset = {
+  w0: number
+  w1: number
+  w2: number
+  w3: number
+  hasAscii: boolean
+  overflow: [number, number][]
+}
+
+type TrieNode = {
+  id: number
+  edges: { code: number; next: number }[]
+  accept: boolean
+  literal: string
+}
+
+type LiteralTrie = {
+  ruleName: string
+  nodes: TrieNode[]
+  count: number
+}
+
+type PrefixFactorGroup = {
+  ruleName: string
+  prefix: string
+  branchIndices: number[]
+}
+
+type PrecedenceLevel = {
+  ruleName: string
+  operandRule: string
+  operatorRule: string
+  bindingPower: number
+  rightAssociative: boolean
+}
+
+type PrecedenceChain = {
+  entryRule: string
+  atomRule: string
+  levels: PrecedenceLevel[]
+}
+
+type GrammarDiagnostic = {
+  severity: 'error' | 'warning'
+  kind: 'nullable-loop' | 'direct-left-recursion' | 'mutual-left-recursion'
+  ruleName: string
+  message: string
+}
+
+type RuleTier = 'regular' | 'll1' | 'llk-factored' | 'pratt' | 'packrat-selective'
+
+type GrammarPlan = {
+  overallTier: RuleTier
+  ruleOrder: string[]
+  ruleTier: Map<string, RuleTier>
+  nullable: Map<string, boolean>
+  memoSet: Set<string>
+  autoElide: Set<string>
+  tries: LiteralTrie[]
+  factoredGroups: PrefixFactorGroup[]
+  precedenceChains: PrecedenceChain[]
+  diagnostics: GrammarDiagnostic[]
+  counts: Record<RuleTier, number>
+}
+
+function buildAsciiBitset(intervals: [number, number][]): AsciiBitset {
+  let w0 = 0
+  let w1 = 0
+  let w2 = 0
+  let w3 = 0
+  let hasAscii = false
+  const overflow: [number, number][] = []
+
+  for (const [low, high] of intervals) {
+    const aLo = Math.max(low, 0)
+    const aHi = Math.min(high, 127)
+
+    if (aLo <= aHi) {
+      hasAscii = true
+
+      for (let c = aLo; c <= aHi; c++) {
+        if (c < 32) {
+          w0 = (w0 | (1 << c)) >>> 0
+        } else if (c < 64) {
+          w1 = (w1 | (1 << (c - 32))) >>> 0
+        } else if (c < 96) {
+          w2 = (w2 | (1 << (c - 64))) >>> 0
+        } else {
+          w3 = (w3 | (1 << (c - 96))) >>> 0
+        }
+      }
+    }
+
+    if (high >= 128) {
+      overflow.push([Math.max(low, 128), high])
+    }
+  }
+
+  return { w0, w1, w2, w3, hasAscii, overflow }
+}
+
+function withinBitset(prefix: string, code: string, intervals: [number, number][]): string {
+  if (intervals.length === 0) {
+    return 'false'
+  }
+
+  if (intervals.length === 1) {
+    return within(code, intervals)
+  }
+
+  const bs = buildAsciiBitset(intervals)
+
+  if (!bs.hasAscii) {
+    return within(code, intervals)
+  }
+
+  const asciiExpr = `${prefix}-in-bitset(${code}, ${bs.w0}, ${bs.w1}, ${bs.w2}, ${bs.w3})`
+
+  if (bs.overflow.length === 0) {
+    return asciiExpr
+  }
+
+  return `or(${asciiExpr}, ${within(code, bs.overflow)})`
+}
+
+function anyOf(prefix: string, code: string, codes: number[]): string {
+  return withinBitset(prefix, code, merged({ open: false, low: codes, high: codes }))
+}
+
+function intervalsOverlap(a: [number, number][], b: [number, number][]): boolean {
+  let i = 0
+  let j = 0
+
+  while (i < a.length && j < b.length) {
+    const lo = Math.max(a[i]![0], b[j]![0])
+    const hi = Math.min(a[i]![1], b[j]![1])
+
+    if (lo <= hi) {
+      return true
+    }
+
+    if (a[i]![1] < b[j]![1]) {
+      i++
+    } else {
+      j++
+    }
+  }
+
+  return false
+}
+
+function isRuleNullable(rule: Rule, nullable: Map<string, boolean>): boolean {
+  switch (rule.kind) {
+    case 'list':
+    case 'optional':
+    case 'maybe':
+    case 'not':
+    case 'send':
+    case 'until':
+      return true
+    case 'char':
+    case 'range':
+      return false
+    case 'text':
+      return (rule.literal as string).length === 0
+    case 'form':
+      return nullable.get(rule.name as string) ?? false
+    case 'span':
+      return isSeqNullable(rule.children as Rule[], nullable)
+    case 'mark':
+      return (rule.width as number) <= 0 || isSeqNullable(rule.children as Rule[], nullable)
+    case 'any':
+      return (rule.children as Rule[]).some(c => isRuleNullable(c, nullable))
+    default:
+      return false
+  }
+}
+
+function isSeqNullable(seq: Rule[], nullable: Map<string, boolean>): boolean {
+  return seq.every(r => isRuleNullable(r, nullable))
+}
+
+function firstOfBranch(engine: Engine, nullable: Map<string, boolean>, rule: Rule): First {
+  switch (rule.kind) {
+    case 'char': {
+      const c = Math.trunc(rule.literal as number)
+
+      return { open: false, low: [c], high: [c] }
+    }
+    case 'text': {
+      const lit = rule.literal as string
+
+      if (lit.length === 0) {
+        return { open: true, low: [], high: [] }
+      }
+
+      const c = firstCode(lit)
+
+      return { open: false, low: [c], high: [c] }
+    }
+    case 'range':
+      return { open: false, low: [firstCode(rule.base as string)], high: [firstCode(rule.head as string)] }
+    case 'form': {
+      const name = rule.name as string
+
+      if (nullable.get(name)) {
+        return { open: true, low: [], high: [] }
+      }
+
+      return engine.firsts.get(name) ?? { open: true, low: [], high: [] }
+    }
+    case 'any': {
+      const low: number[] = []
+      const high: number[] = []
+
+      for (const child of rule.children as Rule[]) {
+        const inner = firstOfBranch(engine, nullable, child)
+
+        if (inner.open) {
+          return { open: true, low: [], high: [] }
+        }
+
+        low.push(...inner.low)
+        high.push(...inner.high)
+      }
+
+      return { open: false, low, high }
+    }
+    default:
+      return { open: true, low: [], high: [] }
+  }
+}
+
+function allDisjointFirst(engine: Engine, nullable: Map<string, boolean>, branches: Rule[]): boolean {
+  if (branches.length <= 1) {
+    return true
+  }
+
+  const branchIvs: [number, number][][] = []
+
+  for (const branch of branches) {
+    const f = firstOfBranch(engine, nullable, branch)
+
+    if (f.open) {
+      return false
+    }
+
+    const ivs = merged(f)
+
+    if (ivs.length === 0) {
+      return false
+    }
+
+    branchIvs.push(ivs)
+  }
+
+  for (let i = 0; i < branchIvs.length; i++) {
+    for (let j = i + 1; j < branchIvs.length; j++) {
+      if (intervalsOverlap(branchIvs[i]!, branchIvs[j]!)) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
+function extractLiteralBranches(branches: Rule[]): string[] {
+  if (branches.length < 4) {
+    return []
+  }
+
+  const out: string[] = []
+
+  for (const b of branches) {
+    if (b.send !== undefined) {
+      return []
+    }
+
+    if (b.kind === 'text') {
+      out.push(b.literal as string)
+    } else if (b.kind === 'char') {
+      out.push(String.fromCodePoint(Math.trunc(b.literal as number)))
+    } else {
+      return []
+    }
+  }
+
+  for (let i = 0; i < out.length; i++) {
+    for (let j = i + 1; j < out.length; j++) {
+      if (out[i]!.length < out[j]!.length && out[j]!.startsWith(out[i]!)) {
+        return []
+      }
+    }
+  }
+
+  return out
+}
+
+function buildLiteralTrie(ruleName: string, literals: string[]): LiteralTrie {
+  const nodes: TrieNode[] = [{ id: 0, edges: [], accept: false, literal: '' }]
+
+  for (const lit of literals) {
+    let cur = 0
+
+    for (const ch of lit) {
+      const code = ch.codePointAt(0)!
+      const node = nodes[cur]!
+      let edge = node.edges.find(e => e.code === code)
+
+      if (!edge) {
+        const nextId = nodes.length
+
+        nodes.push({ id: nextId, edges: [], accept: false, literal: '' })
+        edge = { code, next: nextId }
+        node.edges.push(edge)
+      }
+
+      cur = edge.next
+    }
+
+    if (!nodes[cur]!.accept) {
+      nodes[cur]!.accept = true
+      nodes[cur]!.literal = lit
+    }
+  }
+
+  for (const node of nodes) {
+    node.edges.sort((a, b) => a.code - b.code)
+  }
+
+  return { ruleName, nodes, count: literals.length }
+}
+
+function branchLeadingKey(engine: Engine, branch: Rule): string {
+  if (branch.kind === 'text') {
+    return `lit:${branch.literal as string}`
+  }
+
+  if (branch.kind === 'char') {
+    return `lit:${String.fromCodePoint(Math.trunc(branch.literal as number))}`
+  }
+
+  if (branch.kind === 'form') {
+    const body = engine.rules.get(branch.name as string)
+
+    if (body && body.length > 0) {
+      const head = body[0]!
+
+      if (head.kind === 'form') {
+        return `form:${head.name as string}`
+      }
+
+      if (head.kind === 'text') {
+        return `lit:${head.literal as string}`
+      }
+
+      if (head.kind === 'char') {
+        return `lit:${String.fromCodePoint(Math.trunc(head.literal as number))}`
+      }
+    }
+  }
+
+  return ''
+}
+
+function sharedPrefixOf(a: string, b: string): string {
+  if (!a || !b) {
+    return ''
+  }
+
+  if (a.startsWith('form:') && a === b) {
+    return a
+  }
+
+  if (a.startsWith('lit:') && b.startsWith('lit:')) {
+    const ra = [...a.slice(4)]
+    const rb = [...b.slice(4)]
+    const common: string[] = []
+
+    for (let k = 0; k < ra.length && k < rb.length && ra[k] === rb[k]; k++) {
+      common.push(ra[k]!)
+    }
+
+    return common.join('')
+  }
+
+  return ''
+}
+
+function detectPrefixGroups(engine: Engine, ruleName: string, branches: Rule[]): PrefixFactorGroup[] {
+  const keys = branches.map(b => branchLeadingKey(engine, b))
+  const seen = new Set<string>()
+  const groups: PrefixFactorGroup[] = []
+
+  for (let i = 0; i < keys.length; i++) {
+    for (let j = i + 1; j < keys.length; j++) {
+      const pfx = sharedPrefixOf(keys[i]!, keys[j]!)
+
+      if (pfx && !seen.has(pfx)) {
+        seen.add(pfx)
+        const idxs: number[] = []
+
+        for (let m = 0; m < keys.length; m++) {
+          const mp = sharedPrefixOf(keys[i]!, keys[m]!)
+
+          if (mp && (mp === pfx || mp.startsWith(pfx))) {
+            idxs.push(m)
+          }
+        }
+
+        if (idxs.length >= 2) {
+          groups.push({ ruleName, prefix: pfx, branchIndices: idxs })
+        }
+      }
+    }
+  }
+
+  return groups
+}
+
+function analyzeGrammar(engine: Engine, starts: string[]): GrammarPlan {
+  const order = [...engine.rules.keys()]
+  const startSet = new Set(starts)
+  const nullable = new Map<string, boolean>()
+
+  for (const name of order) {
+    nullable.set(name, false)
+  }
+
+  for (let changed = true, round = 0; changed && round < order.length + 2; round++) {
+    changed = false
+
+    for (const name of order) {
+      if (!nullable.get(name) && isSeqNullable(engine.rules.get(name)!, nullable)) {
+        nullable.set(name, true)
+        changed = true
+      }
+    }
+  }
+
+  const graph = new Map<string, string[]>()
+  const collectCallees = (seq: Rule[], out: Set<string>): void => {
+    for (const r of seq) {
+      if (r.kind === 'form') {
+        out.add(r.name as string)
+      } else if (Array.isArray(r.children)) {
+        collectCallees(r.children as Rule[], out)
+      }
+    }
+  }
+
+  for (const name of order) {
+    const out = new Set<string>()
+
+    collectCallees(engine.rules.get(name)!, out)
+    graph.set(name, [...out])
+  }
+
+  // Tarjan SCCs
+  let nextIdx = 0
+  const indices = new Map<string, number>()
+  const lowlinks = new Map<string, number>()
+  const onStack = new Set<string>()
+  const stack: string[] = []
+  const sccs: string[][] = []
+
+  const visit = (v: string): void => {
+    indices.set(v, nextIdx)
+    lowlinks.set(v, nextIdx)
+    nextIdx++
+    stack.push(v)
+    onStack.add(v)
+
+    for (const w of graph.get(v) ?? []) {
+      if (!graph.has(w)) {
+        continue
+      }
+
+      if (!indices.has(w)) {
+        visit(w)
+        lowlinks.set(v, Math.min(lowlinks.get(v)!, lowlinks.get(w)!))
+      } else if (onStack.has(w)) {
+        lowlinks.set(v, Math.min(lowlinks.get(v)!, indices.get(w)!))
+      }
+    }
+
+    if (lowlinks.get(v) === indices.get(v)) {
+      const comp: string[] = []
+
+      while (stack.length > 0) {
+        const w = stack.pop()!
+
+        onStack.delete(w)
+        comp.push(w)
+
+        if (w === v) {
+          break
+        }
+      }
+
+      sccs.push(comp)
+    }
+  }
+
+  for (const name of order) {
+    if (!indices.has(name)) {
+      visit(name)
+    }
+  }
+
+  const recursive = new Set<string>()
+
+  for (const comp of sccs) {
+    for (const name of comp) {
+      if (comp.length > 1 || (graph.get(name) ?? []).includes(name)) {
+        recursive.add(name)
+      }
+    }
+  }
+
+  // Soundness diagnostics
+  const diagnostics: GrammarDiagnostic[] = []
+  const checkLoops = (owner: string, seq: Rule[]): void => {
+    for (const r of seq) {
+      if (r.kind === 'list') {
+        const children = r.children as Rule[]
+
+        if (isSeqNullable(children, nullable)) {
+          diagnostics.push({
+            severity: 'error',
+            kind: 'nullable-loop',
+            ruleName: owner,
+            message: `\`${owner}\` contains a \`mine list\` whose body can match empty input`,
+          })
+        }
+
+        checkLoops(owner, children)
+      } else if (Array.isArray(r.children)) {
+        checkLoops(owner, r.children as Rule[])
+      }
+    }
+  }
+
+  for (const name of order) {
+    checkLoops(name, engine.rules.get(name)!)
+  }
+
+  // Precedence-tower detection
+  const wsNames = new Set(['space', 'ws', 'gap', 'spaces', 'opt-space'])
+  const stripWs = (seq: Rule[]): Rule[] => seq.filter(r => !(r.kind === 'form' && wsNames.has(r.name as string)))
+  const candidates = new Map<string, { operand: string; op: string; rightAssoc: boolean }>()
+  const isOperandTarget = new Set<string>()
+
+  for (const name of order) {
+    const core = stripWs(engine.rules.get(name)!)
+
+    if (core.length !== 2 || core[0]!.kind !== 'form') {
+      continue
+    }
+
+    const firstName = core[0]!.name as string
+
+    if (firstName === name) {
+      continue
+    }
+
+    const tail = core[1]!
+
+    if (tail.kind === 'list' || tail.kind === 'optional' || tail.kind === 'maybe') {
+      const inner = stripWs(tail.children as Rule[])
+
+      if (inner.length === 2 && inner[1]!.kind === 'form') {
+        const rhs = inner[1]!.name as string
+        const isRight = tail.kind !== 'list'
+
+        if ((!isRight && rhs === firstName) || (isRight && (rhs === name || rhs === firstName))) {
+          const opName = inner[0]!.kind === 'form' ? (inner[0]!.name as string) : ''
+
+          candidates.set(name, { operand: firstName, op: opName, rightAssoc: isRight })
+          isOperandTarget.add(firstName)
+        }
+      }
+    }
+  }
+
+  const precedenceChains: PrecedenceChain[] = []
+  const inPratt = new Set<string>()
+
+  for (const name of order) {
+    if (!candidates.has(name) || isOperandTarget.has(name)) {
+      continue
+    }
+
+    const walked: { name: string; operand: string; op: string; rightAssoc: boolean }[] = []
+    const seen = new Set<string>()
+    let cur = name
+
+    while (candidates.has(cur) && !seen.has(cur)) {
+      seen.add(cur)
+      const c = candidates.get(cur)!
+
+      walked.push({ name: cur, ...c })
+      cur = c.operand
+    }
+
+    if (walked.length >= 2) {
+      const levels: PrecedenceLevel[] = walked.map((w, idx) => {
+        inPratt.add(w.name)
+
+        return {
+          ruleName: w.name,
+          operandRule: w.operand,
+          operatorRule: w.op,
+          bindingPower: idx + 1,
+          rightAssociative: w.rightAssoc,
+        }
+      })
+
+      precedenceChains.push({ entryRule: name, atomRule: cur, levels })
+    }
+  }
+
+  // Scan `any` choices & speculative reachability
+  const tries: LiteralTrie[] = []
+  const factoredGroups: PrefixFactorGroup[] = []
+  const hasSpeculative = new Set<string>()
+  const hasPrefixOverlap = new Set<string>()
+  const specHits = new Map<string, number>()
+
+  for (const name of order) {
+    specHits.set(name, 0)
+  }
+
+  const reachableFromBranch = (branch: Rule): Set<string> => {
+    const seeds = new Set<string>()
+
+    collectCallees([branch], seeds)
+    const seen = new Set<string>(seeds)
+    const queue = [...seeds]
+
+    for (let qi = 0; qi < queue.length; qi++) {
+      for (const nxt of graph.get(queue[qi]!) ?? []) {
+        if (!seen.has(nxt)) {
+          seen.add(nxt)
+          queue.push(nxt)
+        }
+      }
+    }
+
+    return seen
+  }
+
+  const scanChoices = (owner: string, seq: Rule[]): void => {
+    for (const r of seq) {
+      if (r.kind === 'any') {
+        const children = r.children as Rule[]
+        const lits = extractLiteralBranches(children)
+
+        if (lits.length >= 4) {
+          tries.push(buildLiteralTrie(owner, lits))
+        } else if (!allDisjointFirst(engine, nullable, children)) {
+          hasSpeculative.add(owner)
+          const pgroups = detectPrefixGroups(engine, owner, children)
+
+          if (pgroups.length > 0) {
+            hasPrefixOverlap.add(owner)
+            factoredGroups.push(...pgroups)
+          }
+
+          for (const branch of children) {
+            for (const reached of reachableFromBranch(branch)) {
+              if (specHits.has(reached)) {
+                specHits.set(reached, (specHits.get(reached) ?? 0) + 1)
+              }
+            }
+          }
+        }
+
+        scanChoices(owner, children)
+      } else if (Array.isArray(r.children)) {
+        scanChoices(owner, r.children as Rule[])
+      }
+    }
+  }
+
+  for (const name of order) {
+    scanChoices(name, engine.rules.get(name)!)
+  }
+
+  // Automatic leaf / trivial-rule elision
+  const hasSend = (seq: Rule[]): boolean =>
+    seq.some(r => r.kind === 'send' || r.kind === 'span' || r.send !== undefined || (Array.isArray(r.children) && hasSend(r.children as Rule[])))
+  const autoElide = new Set<string>()
+  const isPureCharClass = (seq: Rule[]): boolean =>
+    seq.length > 0 &&
+    seq.every(
+      r =>
+        r.kind === 'char' ||
+        r.kind === 'range' ||
+        r.kind === 'not' ||
+        (r.kind === 'form' && autoElide.has(r.name as string)) ||
+        (r.kind === 'any' && isPureCharClass(r.children as Rule[])),
+    )
+
+  for (let changed = true, round = 0; changed && round < order.length + 1; round++) {
+    changed = false
+
+    for (const name of order) {
+      if (!autoElide.has(name) && !startSet.has(name) && !recursive.has(name) && !hasSend(engine.rules.get(name)!) && isPureCharClass(engine.rules.get(name)!)) {
+        autoElide.add(name)
+        changed = true
+      }
+    }
+  }
+
+  // Regular subgraph fixed-point
+  const regularSub = new Set<string>()
+
+  for (let changed = true, round = 0; changed && round < order.length + 1; round++) {
+    changed = false
+
+    for (const name of order) {
+      if (
+        !regularSub.has(name) &&
+        !recursive.has(name) &&
+        !hasSpeculative.has(name) &&
+        (graph.get(name) ?? []).every(c => regularSub.has(c))
+      ) {
+        regularSub.add(name)
+        changed = true
+      }
+    }
+  }
+
+  const memoSet = new Set<string>()
+  const ruleTier = new Map<string, RuleTier>()
+  const counts: Record<RuleTier, number> = { regular: 0, ll1: 0, 'llk-factored': 0, pratt: 0, 'packrat-selective': 0 }
+  const rank: Record<RuleTier, number> = { regular: 0, ll1: 1, 'llk-factored': 2, pratt: 3, 'packrat-selective': 4 }
+  let overallTier: RuleTier = 'regular'
+
+  for (const name of order) {
+    const hits = specHits.get(name) ?? 0
+
+    if (!autoElide.has(name) && hits > 0 && (recursive.has(name) || hits >= 2)) {
+      memoSet.add(name)
+    }
+
+    let tier: RuleTier
+
+    if (inPratt.has(name)) {
+      tier = 'pratt'
+    } else if (regularSub.has(name)) {
+      tier = 'regular'
+    } else if (!hasSpeculative.has(name)) {
+      tier = 'll1'
+    } else if (hasPrefixOverlap.has(name)) {
+      tier = 'llk-factored'
+    } else {
+      tier = 'packrat-selective'
+    }
+
+    ruleTier.set(name, tier)
+    counts[tier]++
+
+    if (rank[tier] > rank[overallTier]) {
+      overallTier = tier
+    }
+  }
+
+  return { overallTier, ruleOrder: order, ruleTier, nullable, memoSet, autoElide, tries, factoredGroups, precedenceChains, diagnostics, counts }
+}
+
+function formatPlanSummary(plan: GrammarPlan): string {
+  return `overall=${plan.overallTier}, regular=${plan.counts.regular}, ll1=${plan.counts.ll1}, llk-factored=${plan.counts['llk-factored']}, pratt=${plan.counts.pratt}, packrat-selective=${plan.counts['packrat-selective']}, memoized=${plan.memoSet.size}/${plan.ruleOrder.length} rules, tries=${plan.tries.length}, pratt-chains=${plan.precedenceChains.length}, auto-elided=${plan.autoElide.size}`
 }
 
 function indent(lines: string[], by: string): string[] {
@@ -157,14 +930,17 @@ function indent(lines: string[], by: string): string[] {
 class Compiler {
   readonly p: string
   readonly engine: Engine
+  readonly plan: GrammarPlan
   readonly index = new Map<string, number>()
   readonly tasks: string[][] = []
   readonly elide: Set<string>
   private helpers = 0
+  private triesEmitted = 0
 
-  constructor(prefix: string, engine: Engine, elide: string[]) {
+  constructor(prefix: string, engine: Engine, elide: string[], plan: GrammarPlan) {
     this.p = prefix
     this.engine = engine
+    this.plan = plan
     this.elide = new Set(elide)
 
     for (const name of elide) {
@@ -194,13 +970,130 @@ class Compiler {
     return `${this.p}-part-${this.helpers++}`
   }
 
+  emitLiteralTrie(trie: LiteralTrie): string {
+    const p = this.p
+    const name = `${p}-trie-${this.triesEmitted++}`
+    const lines = [
+      `# deterministic prefix trie (${trie.count} literals, ${trie.nodes.length} states) for \`${trie.ruleName}\``,
+      `task ${name}`,
+      `  take run, like ${p}-run`,
+      '  take at, like number',
+      '  like number',
+      '  mark private',
+      '',
+      '  save st, 0',
+      '  save pos, at',
+      '  save best, -1',
+      '  walk test',
+      '    hook test, is-minimum(st, 0)',
+      '    hook hold',
+      `      save ch, ${p}-rune-at(run, pos)`,
+      '      save next, -1',
+    ]
+
+    for (const node of trie.nodes) {
+      if (node.edges.length === 0) {
+        continue
+      }
+
+      lines.push(`      fork test, is-equal(st, ${node.id})`, '        hold')
+
+      for (const edge of node.edges) {
+        lines.push(`          fork test, is-equal(ch, ${edge.code})`, '            hold', `              save next, ${edge.next}`)
+      }
+    }
+
+    lines.push('      fork test, is-below(next, 0)', '        hold', '          halt', '      save st, next', '      save pos, add(pos, 1)')
+    const acceptIds = trie.nodes.filter(n => n.accept).map(n => n.id)
+
+    if (acceptIds.length > 0) {
+      lines.push(`      fork test, ${within('st', merged({ open: false, low: acceptIds, high: acceptIds }))}`, '        hold', '          save best, pos')
+    }
+
+    lines.push('  back best', '')
+    this.tasks.push(lines)
+
+    return name
+  }
+
+  emitPrattChains(): void {
+    const p = this.p
+
+    this.plan.precedenceChains.forEach((chain, cid) => {
+      if (!this.index.has(chain.atomRule)) {
+        return
+      }
+
+      const atomIdx = this.index.get(chain.atomRule)!
+      const lines = [
+        `# Pratt precedence-climbing loop for \`${chain.entryRule}\` .. \`${chain.atomRule}\` (${chain.levels.length} levels)`,
+        `task ${p}-pratt-${cid}`,
+        `  take run, like ${p}-run`,
+        '  take at, like number',
+        '  take min-bp, like number',
+        '  like number',
+        '  mark private',
+        '',
+        '  save mark, run/stack/length',
+        `  save here, ${p}-rule-${atomIdx}(run, at, ${textExpression(chain.atomRule, p)})`,
+        '  fork test, is-below(here, 0)',
+        '    hold',
+        `      ${p}-cut(run, mark)`,
+        '      back -1',
+        '  walk test',
+        '    hook test, true',
+        '    hook hold',
+        '      save matched-bp, -1',
+        '      save next-min, 0',
+        '      save after-op, -1',
+        '      save step-mark, run/stack/length',
+      ]
+
+      for (const lvl of chain.levels) {
+        if (!lvl.operatorRule || !this.index.has(lvl.operatorRule)) {
+          continue
+        }
+
+        const opIdx = this.index.get(lvl.operatorRule)!
+        const rmin = lvl.rightAssociative ? lvl.bindingPower : lvl.bindingPower + 1
+
+        lines.push(
+          `      fork test, and(is-below(matched-bp, 0), is-minimum(${lvl.bindingPower}, min-bp))`,
+          '        hold',
+          `          save op-end, ${p}-rule-${opIdx}(run, here, ${textExpression(lvl.operatorRule, p)})`,
+          '          fork test, is-minimum(op-end, 0)',
+          '            hold',
+          `              save matched-bp, ${lvl.bindingPower}`,
+          `              save next-min, ${rmin}`,
+          '              save after-op, op-end',
+        )
+      }
+
+      lines.push(
+        '      fork test, is-below(matched-bp, 0)',
+        '        hold',
+        `          ${p}-cut(run, step-mark)`,
+        '          halt',
+        `      save rhs-end, ${p}-pratt-${cid}(run, after-op, next-min)`,
+        '      fork test, is-below(rhs-end, 0)',
+        '        hold',
+        `          ${p}-cut(run, step-mark)`,
+        '          halt',
+        '      save here, rhs-end',
+        '  back here',
+        '',
+      )
+      this.tasks.push(lines)
+    })
+  }
+
   // Whether an alternative could begin with the character `code`: the interpreter's `could-begin`, decided here
   couldBegin(rule: Rule, code: string): string {
     switch (rule.kind) {
       case 'form': {
         const first = this.engine.firsts.get(rule.name as string)
 
-        return first && !first.open ? within(code, merged(first)) : 'true'
+        return first && !first.open ? withinBitset(this.p, code, merged(first)) : 'true'
       }
       case 'char':
         return `is-equal(${code}, ${rule.literal})`
@@ -342,7 +1235,7 @@ class Compiler {
 
         return [
           `save c${k}, ${p}-rune-at(run, here)`,
-          `fork test, ${anyOf(`c${k}`, codes)}`,
+          `fork test, ${anyOf(p, `c${k}`, codes)}`,
           '  hold',
           ...indent(fail, '    '),
         ]
@@ -451,10 +1344,31 @@ class Compiler {
 
       case 'any': {
         const send = rule.send as string | undefined
+        const children = rule.children as Rule[]
+        const trieLits = extractLiteralBranches(children)
+
+        if (trieLits.length >= 4) {
+          const trie = buildLiteralTrie(`any-${k}`, trieLits)
+          const trieFn = this.emitLiteralTrie(trie)
+
+          return [
+            `# prefix-trie dispatch (${trieLits.length} literals)`,
+            ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
+            `save e${k}, ${trieFn}(run, here)`,
+            `fork test, is-below(e${k}, 0)`,
+            '  hold',
+            ...indent(fail, '    '),
+            ...(send !== undefined ? this.capture(send, 'here', `e${k}`, `base${k}`) : []),
+            `save here, e${k}`,
+          ]
+        }
+
+        const isDisjoint = allDisjointFirst(this.engine, this.plan.nullable, children)
+        const pgroups = isDisjoint ? [] : detectPrefixGroups(this.engine, `any-${k}`, children)
         const tries: string[] = []
         let peeks = false
 
-        for (const alternative of rule.children as Rule[]) {
+        for (const alternative of children) {
           let call: string
           const name = alternative.name as string | undefined
 
@@ -471,15 +1385,22 @@ class Compiler {
 
           const could = this.couldBegin(alternative, `code${k}`)
 
-          peeks = peeks || could !== 'true'
-          tries.push(
-            `fork test, ${could === 'true' ? `is-below(e${k}, 0)` : `and(is-below(e${k}, 0), ${could})`}`,
-            '  hold',
-            `    save e${k}, ${call}`,
-          )
+          if (isDisjoint) {
+            peeks = true
+            tries.push(`fork test, ${could}`, '  hold', `    save e${k}, ${call}`)
+          } else {
+            peeks = peeks || could !== 'true'
+            tries.push(
+              `fork test, ${could === 'true' ? `is-below(e${k}, 0)` : `and(is-below(e${k}, 0), ${could})`}`,
+              '  hold',
+              `    save e${k}, ${call}`,
+            )
+          }
         }
 
         return [
+          ...(isDisjoint ? ['# direct O(1) disjoint-FIRST dispatch (zero speculative rollback)'] : []),
+          ...(pgroups.length > 0 ? [`# left-factored prefix group: \`${pgroups[0]!.prefix}\` (${pgroups[0]!.branchIndices.length} branches)`] : []),
           ...(peeks ? [`save code${k}, ${p}-rune-at(run, here)`] : []),
           ...(send !== undefined ? [`save base${k}, run/stack/length`] : []),
           `save e${k}, -1`,
@@ -505,8 +1426,10 @@ class Compiler {
     const k = this.index.get(name)!
     const first = this.engine.firsts.get(name)
     const body = `${p}-body-${k}`
+    const needsMemo = this.plan.memoSet.has(name)
+    const tier = this.plan.ruleTier.get(name) ?? 'packrat-selective'
     const lines = [
-      `# \`${name}\``,
+      `# \`${name}\` [tier=${tier}, memo=${needsMemo}]`,
       `task ${p}-rule-${k}`,
       `  take run, like ${p}-run`,
       '  take at, like number',
@@ -519,38 +1442,56 @@ class Compiler {
     if (first && !first.open) {
       lines.push(
         `  save first, ${p}-rune-at(run, at)`,
-        `  fork test, not(${within('first', merged(first))})`,
+        `  fork test, not(${withinBitset(p, 'first', merged(first))})`,
         '    hold',
         `      ${p}-expect(run, at, ${textExpression(name, p)})`,
         '      back -1',
       )
     }
 
-    lines.push(
-      `  save key, add(multiply(at, ${this.index.size}), ${k})`,
-      '  save end, -1',
-      '  save nodes, make list',
-      '  fork test, run/memo/has(key)',
-      '    hold',
-      '      save known, run/memo/get(key)',
-      '      save end, known/end',
-      '      save nodes, known/nodes',
-      '    miss',
-      '      save base, run/stack/length',
-      `      save end, ${body}(run, at)`,
-      '      fork test, is-minimum(end, 0)',
-      '        hold',
-      `          save nodes, ${p}-lift(run, base)`,
-      `      save run/memo/{key}, ${p}-step(end, nodes)`,
-      '  fork test, is-below(end, 0)',
-      '    hold',
-      '      back -1',
-      ...(this.elide.has(name)
-        ? ['  # elided: what it matched stands in the parent in its place', '  walk nodes', '    take one', '    push(run/stack, one)']
-        : [`  push(run/stack, ${p}-node(label, at, end, nodes))`]),
-      '  back end',
-      '',
-    )
+    if (needsMemo) {
+      lines.push(
+        '  # selective SCC packrat memoization',
+        `  save key, add(multiply(at, ${this.index.size}), ${k})`,
+        '  save end, -1',
+        '  save nodes, make list',
+        '  fork test, run/memo/has(key)',
+        '    hold',
+        '      save known, run/memo/get(key)',
+        '      save end, known/end',
+        '      save nodes, known/nodes',
+        '    miss',
+        '      save base, run/stack/length',
+        `      save end, ${body}(run, at)`,
+        '      fork test, is-minimum(end, 0)',
+        '        hold',
+        `          save nodes, ${p}-lift(run, base)`,
+        `      save run/memo/{key}, ${p}-step(end, nodes)`,
+        '  fork test, is-below(end, 0)',
+        '    hold',
+        '      back -1',
+        ...(this.elide.has(name)
+          ? ['  # elided: what it matched stands in the parent in its place', '  walk nodes', '    take one', '    push(run/stack, one)']
+          : [`  push(run/stack, ${p}-node(label, at, end, nodes))`]),
+      )
+    } else {
+      lines.push('  # direct unmemoized rule (proven memo-free by grammar-analyze)')
+
+      if (this.elide.has(name)) {
+        lines.push(`  save end, ${body}(run, at)`, '  fork test, is-below(end, 0)', '    hold', '      back -1')
+      } else {
+        lines.push(
+          '  save base, run/stack/length',
+          `  save end, ${body}(run, at)`,
+          '  fork test, is-below(end, 0)',
+          '    hold',
+          '      back -1',
+          `  push(run/stack, ${p}-node(label, at, end, ${p}-lift(run, base)))`,
+        )
+      }
+    }
+
+    lines.push('  back end', '')
     this.tasks.push(lines)
     this.sequence(body, this.engine.rules.get(name)!, `\`${name}\`'s body`)
   }
@@ -561,6 +1502,8 @@ class Compiler {
     for (const name of this.engine.rules.keys()) {
       this.rule(name)
     }
+
+    this.emitPrattChains()
 
     // the start rule found by name: the usual starts first, then every other rule, each tested once, the run answered
     // from inside the test that found it
@@ -579,8 +1522,9 @@ class Compiler {
       `# GENERATED by \`pnpm term:grammar-compile --commit\` from ${source}, through the engine the text grammar engine runs.`,
       '# Never edit this file: change the grammar, rebuild the package, and run it again. `--check` fails while the two',
       '# differ. The grammar compiled to Term (task/term/grammar-compile.ts): it reads every text to the outcome',
-      '# deck/compiler/code/compile/mine-text.tree `run-mine` reads it to, the same match tree with the elided rules taken out,',
+      '# deck/compiler/code/compile/mine-text.term `run-mine` reads it to, the same match tree with the elided rules taken out,',
       '# the same `matched`, and on a failure the same place and the same `expected`.',
+      `# Automatic optimization plan: ${formatPlanSummary(this.plan)}`,
       '',
       'load @term/base/list',
       '  find list',
@@ -588,6 +1532,10 @@ class Compiler {
       '',
       'load @term/base/maybe',
       '  find maybe',
+      '',
+      'load @term/base/bit',
+      '  find bitwise-and',
+      '  find shift-left',
       '',
       'load @term/base/text/unicode',
       '  find to-runes',
@@ -831,7 +1779,7 @@ class Compiler {
       '',
       '  save codes, make list',
       '  push(codes, code)',
-      `  ${p}-expect(run, at, <\`{from-runes(codes)}\`>)`,
+      `  ${p}-expect(run, at, '\`{from-runes(codes)}\`')`,
       '',
       `task ${p}-has-text`,
       '  take values, like list, like text',
@@ -845,6 +1793,30 @@ class Compiler {
       '      hold',
       '        back true',
       '  back false',
+      '',
+      '# 128-bit ASCII bitset test across four exact 32-bit unsigned lanes',
+      `task ${p}-in-bitset`,
+      '  take code, like number',
+      '  take w0, like number',
+      '  take w1, like number',
+      '  take w2, like number',
+      '  take w3, like number',
+      '  like boolean',
+      '  mark private',
+      '',
+      '  fork test, or(is-below(code, 0), is-minimum(code, 128))',
+      '    hold',
+      '      back false',
+      '  fork test, is-below(code, 32)',
+      '    hold',
+      '      back is-unequal(bitwise-and(w0, shift-left(1, code)), 0)',
+      '  fork test, is-below(code, 64)',
+      '    hold',
+      '      back is-unequal(bitwise-and(w1, shift-left(1, subtract(code, 32))), 0)',
+      '  fork test, is-below(code, 96)',
+      '    hold',
+      '      back is-unequal(bitwise-and(w2, shift-left(1, subtract(code, 64))), 0)',
+      '  back is-unequal(bitwise-and(w3, shift-left(1, subtract(code, 96))), 0)',
       '',
     ]
 
@@ -872,7 +1844,17 @@ async function main(): Promise<void> {
       process.exit(1)
     }
 
-    const compiler = new Compiler(grammar.prefix, engine, grammar.elide)
+    const plan = analyzeGrammar(engine, grammar.starts)
+
+    if (plan.diagnostics.length > 0) {
+      for (const diag of plan.diagnostics) {
+        console.error(`grammar-analyze [${diag.kind}]: ${diag.message}`)
+      }
+
+      process.exit(1)
+    }
+
+    const compiler = new Compiler(grammar.prefix, engine, grammar.elide, plan)
 
     compiler.checkStarts(grammar.starts)
 
@@ -881,7 +1863,7 @@ async function main(): Promise<void> {
     const have = existsSync(out) ? readFileSync(out, 'utf8') : undefined
     const relative = out.slice(ROOT.length + 1)
 
-    console.log(`${grammar.prefix}: ${engine.rules.size} rules`)
+    console.log(`${grammar.prefix}: ${engine.rules.size} rules (${formatPlanSummary(plan)})`)
 
     if (have === compiled) {
       console.log(`  unchanged ${relative}`)

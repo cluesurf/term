@@ -33,11 +33,10 @@ const commit = process.argv.includes('--commit')
 // splits an escape
 const PIECE = 1000
 
-// a text as the content of a Term text literal: every character the literal reads as syntax escaped, the line breaks
-// and tabs as their escapes (decision 028 point 4, the escapes of grammar-bundle.ts)
+// a text as the content of a single-quoted Term text literal: `'`, `{`, `}`, `\` escaped, line breaks and tabs as escapes
 export function escaped(text: string): string {
   return text
-    .replace(/[\\<>{}]/g, character => `\\${character}`)
+    .replace(/[\\'{}]/g, character => `\\${character}`)
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
     .replace(/\t/g, '\\t')
@@ -48,10 +47,10 @@ function linesTask(name: string, note: string, text: string): string[] {
   const out = [`# ${note}`, `task ${name}`, '  like text', '', '  save lines, make list']
 
   for (const line of text.split('\n')) {
-    out.push(`  push(lines, <${escaped(line)}>)`)
+    out.push(`  push(lines, '${escaped(line)}')`)
   }
 
-  out.push('  back join(lines, <\\n>)', '')
+  out.push("  back join(lines, '\\n')", '')
 
   return out
 }
@@ -61,10 +60,10 @@ function piecesTask(name: string, note: string, text: string): string[] {
   const out = [`# ${note}`, `task ${name}`, '  like text', '', '  save pieces, make list']
 
   for (let at = 0; at < text.length; at += PIECE) {
-    out.push(`  push(pieces, <${escaped(text.slice(at, at + PIECE))}>)`)
+    out.push(`  push(pieces, '${escaped(text.slice(at, at + PIECE))}')`)
   }
 
-  out.push('  back join(pieces, <>)', '')
+  out.push("  back join(pieces, '')", '')
 
   return out
 }

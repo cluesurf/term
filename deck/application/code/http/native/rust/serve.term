@@ -1,9 +1,12 @@
-# Native Rust HTTP/1.1 transport over hyper 1 + tokio (`LocalSet` on a current-thread runtime so Term's single-threaded
-# `Rc`/`RefCell` router and handlers run directly with zero thread-hopping). Matches the exact uniform `request`,
-# `response`, `headers`, and multi-value `extra-headers` contract of `native/node/serve` and `native/cloudflare/serve`.
-# All route matching stays in the shared trie router (`../../http` `handle-request`) and all answer classification stays
+# Native Rust HTTP/1.1 transport over hyper 1 + tokio (`LocalSet` on a
+# current-thread runtime so Term's single-threaded
+# `Rc`/`RefCell` router and handlers run directly with zero thread-hopping). Matches
+# the exact uniform `request`,
+# `response`, `headers`, and multi-value `extra-headers` contract of
+# `native/node/serve` and `native/cloudflare/serve`.
+# All route matching stays in the shared trie router (`../../http` `handle-request`)
+# and all answer classification stays
 # in `../answer-kind`.
-
 load ../../http
   find server
   find request
@@ -41,16 +44,14 @@ load @term/base/bytes
 # Wire-level HTTP response handed from Term back to the hyper 1 writer.
 form wire-response
   link status, like u16
-  link headers
-    like list
-      like header-pair
+  link headers, like list, like header-pair
   link body, like bytes
   link omit-body, like boolean
 
-# Run a hyper 1 + tokio HTTP/1.1 server bound to `host:port`, invoking `dispatch` for every incoming request and
+# Run a hyper 1 + tokio HTTP/1.1 server bound to `host:port`, invoking `dispatch`
+# for every incoming request and
 # stopping cleanly on Ctrl-C.
-bind rust-http-listen
-  take host, like text
+bind rust-http-listen, take host, like text
   take port, like u16
   take dispatch
     like task
@@ -68,11 +69,12 @@ bind rust-http-listen
       like wire-response
   like void
   case rust
-    text <\{ fn decode_query_part(raw: &str) -\> String \{ let raw_bytes = raw.as_bytes(); let mut decoded: Vec\<u8\> = Vec::with_capacity(raw_bytes.len()); let mut idx = 0; while idx \< raw_bytes.len() \{ match raw_bytes[idx] \{ b'+' =\> \{ decoded.push(b' '); idx += 1; \} b'%' if idx + 2 \< raw_bytes.len() =\> \{ let hi = (raw_bytes[idx + 1] as char).to_digit(16); let lo = (raw_bytes[idx + 2] as char).to_digit(16); if let (Some(h), Some(l)) = (hi, lo) \{ decoded.push(((h \<\< 4) | l) as u8); idx += 3; \} else \{ decoded.push(b'%'); idx += 1; \} \} byte =\> \{ decoded.push(byte); idx += 1; \} \} \} String::from_utf8_lossy(&decoded).into_owned() \} if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() \{ let local = tokio::task::LocalSet::new(); let bind_host = ($host).clone(); let bind_port = ($port) as u16; let handler = ($dispatch).clone(); local.block_on(&rt, async move \{ let listener = match tokio::net::TcpListener::bind((bind_host.as_str(), bind_port)).await \{ Ok(l) =\> l, Err(err) =\> \{ eprintln!("http bind \{\}:\{\} failed: \{\}", bind_host, bind_port, err); return; \} \}; let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port); eprintln!("listening on http://\{\}:\{\}", bind_host, bound_port); loop \{ tokio::select! \{ _ = tokio::signal::ctrl_c() =\> \{ break; \} accepted = listener.accept() =\> \{ let (stream, _) = match accepted \{ Ok(pair) =\> pair, Err(_) =\> continue, \}; let conn_handler = handler.clone(); tokio::task::spawn_local(async move \{ let io = hyper_util::rt::TokioIo::new(stream); let svc = hyper::service::service_fn(move |req: hyper::Request\<hyper::body::Incoming\>| \{ let req_handler = conn_handler.clone(); async move \{ let method = req.method().as_str().to_string(); let path = req.uri().path().to_string(); let mut query_map = TermMap::new(); if let Some(raw_q) = req.uri().query() \{ for pair in raw_q.split('&') \{ if pair.is_empty() \{ continue; \} let (raw_k, raw_v) = match pair.split_once('=') \{ Some((k, v)) =\> (k, v), None =\> (pair, ""), \}; let k = decode_query_part(raw_k); let v = decode_query_part(raw_v); query_map.insert(k.as_str().into(), v); \} \} let mut header_map = TermMap::new(); for (name, value) in req.headers().iter() \{ let key = name.as_str().to_ascii_lowercase(); let val = String::from_utf8_lossy(value.as_bytes()).into_owned(); let next_val = match header_map.get(key.as_str()) \{ Some(existing) =\> format!("\{\}, \{\}", existing, val), None =\> val, \}; header_map.insert(key.as_str().into(), next_val); \} let body_bytes: Vec\<u8\> = match http_body_util::BodyExt::collect(req.into_body()).await \{ Ok(collected) =\> collected.to_bytes().to_vec(), Err(_) =\> Vec::new(), \}; let wire = req_handler(method, path, std::rc::Rc::new(std::cell::RefCell::new(query_map)), std::rc::Rc::new(std::cell::RefCell::new(header_map)), body_bytes); let status = hyper::StatusCode::from_u16(wire.status as u16).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR); let mut builder = hyper::Response::builder().status(status); let mut has_content_length = false; for pair in wire.headers.borrow().iter() \{ if pair.name.eq_ignore_ascii_case("content-length") \{ has_content_length = true; \} if let (Ok(hname), Ok(hval)) = (hyper::header::HeaderName::from_bytes(pair.name.as_bytes()), hyper::header::HeaderValue::from_str(pair.value.as_str())) \{ builder = builder.header(hname, hval); \} \} let out_bytes = if wire.omit_body \{ Vec::new() \} else \{ wire.body \}; if !wire.omit_body && !has_content_length \{ if let Ok(len_val) = hyper::header::HeaderValue::from_str(&out_bytes.len().to_string()) \{ builder = builder.header(hyper::header::CONTENT_LENGTH, len_val); \} \} let reply = builder.body(http_body_util::Full::new(bytes::Bytes::from(out_bytes))).unwrap_or_else(|_| hyper::Response::new(http_body_util::Full::new(bytes::Bytes::new()))); Ok::\<_, std::convert::Infallible\>(reply) \} \}); let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await; \}); \} \} \} \}); \} \}>
+    text '\{ fn decode_query_part(raw: &str) -> String \{ let raw_bytes = raw.as_bytes(); let mut decoded: Vec<u8> = Vec::with_capacity(raw_bytes.len()); let mut idx = 0; while idx < raw_bytes.len() \{ match raw_bytes[idx] \{ b\'+\' => \{ decoded.push(b\' \'); idx += 1; \} b\'%\' if idx + 2 < raw_bytes.len() => \{ let hi = (raw_bytes[idx + 1] as char).to_digit(16); let lo = (raw_bytes[idx + 2] as char).to_digit(16); if let (Some(h), Some(l)) = (hi, lo) \{ decoded.push(((h << 4) | l) as u8); idx += 3; \} else \{ decoded.push(b\'%\'); idx += 1; \} \} byte => \{ decoded.push(byte); idx += 1; \} \} \} String::from_utf8_lossy(&decoded).into_owned() \} if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() \{ let local = tokio::task::LocalSet::new(); let bind_host = ($host).clone(); let bind_port = ($port) as u16; let handler = ($dispatch).clone(); local.block_on(&rt, async move \{ let listener = match tokio::net::TcpListener::bind((bind_host.as_str(), bind_port)).await \{ Ok(l) => l, Err(err) => \{ eprintln!("http bind \{\}:\{\} failed: \{\}", bind_host, bind_port, err); return; \} \}; let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port); eprintln!("listening on http://\{\}:\{\}", bind_host, bound_port); loop \{ tokio::select! \{ _ = tokio::signal::ctrl_c() => \{ break; \} accepted = listener.accept() => \{ let (stream, _) = match accepted \{ Ok(pair) => pair, Err(_) => continue, \}; let conn_handler = handler.clone(); tokio::task::spawn_local(async move \{ let io = hyper_util::rt::TokioIo::new(stream); let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| \{ let req_handler = conn_handler.clone(); async move \{ let method = req.method().as_str().to_string(); let path = req.uri().path().to_string(); let mut query_map = TermMap::new(); if let Some(raw_q) = req.uri().query() \{ for pair in raw_q.split(\'&\') \{ if pair.is_empty() \{ continue; \} let (raw_k, raw_v) = match pair.split_once(\'=\') \{ Some((k, v)) => (k, v), None => (pair, ""), \}; let k = decode_query_part(raw_k); let v = decode_query_part(raw_v); query_map.insert(k.as_str().into(), v); \} \} let mut header_map = TermMap::new(); for (name, value) in req.headers().iter() \{ let key = name.as_str().to_ascii_lowercase(); let val = String::from_utf8_lossy(value.as_bytes()).into_owned(); let next_val = match header_map.get(key.as_str()) \{ Some(existing) => format!("\{\}, \{\}", existing, val), None => val, \}; header_map.insert(key.as_str().into(), next_val); \} let body_bytes: Vec<u8> = match http_body_util::BodyExt::collect(req.into_body()).await \{ Ok(collected) => collected.to_bytes().to_vec(), Err(_) => Vec::new(), \}; let wire = req_handler(method, path, std::rc::Rc::new(std::cell::RefCell::new(query_map)), std::rc::Rc::new(std::cell::RefCell::new(header_map)), body_bytes); let status = hyper::StatusCode::from_u16(wire.status as u16).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR); let mut builder = hyper::Response::builder().status(status); let mut has_content_length = false; for pair in wire.headers.borrow().iter() \{ if pair.name.eq_ignore_ascii_case("content-length") \{ has_content_length = true; \} if let (Ok(hname), Ok(hval)) = (hyper::header::HeaderName::from_bytes(pair.name.as_bytes()), hyper::header::HeaderValue::from_str(pair.value.as_str())) \{ builder = builder.header(hname, hval); \} \} let out_bytes = if wire.omit_body \{ Vec::new() \} else \{ wire.body \}; if !wire.omit_body && !has_content_length \{ if let Ok(len_val) = hyper::header::HeaderValue::from_str(&out_bytes.len().to_string()) \{ builder = builder.header(hyper::header::CONTENT_LENGTH, len_val); \} \} let reply = builder.body(http_body_util::Full::new(bytes::Bytes::from(out_bytes))).unwrap_or_else(|_| hyper::Response::new(http_body_util::Full::new(bytes::Bytes::new()))); Ok::<_, std::convert::Infallible>(reply) \} \}); let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await; \}); \} \} \} \}); \} \}'
 
 # Merge `second` headers over `first` without mutating either map.
 task merge-headers
   mark private
+
   take first
     like hash
       like text
@@ -81,72 +83,60 @@ task merge-headers
     like hash
       like text
       like text
+
   like hash
     like text
     like text
-  save out
-    make hash
-  walk list
-    call keys
-      read first
+
+  save out, make hash
+
+  walk list, call keys, read first
     hook next
       take site, name key
       call set
         read out
         read key
-        call get-or-default
-          read first
-          read key
-          text <>
-  walk list
-    call keys
-      read second
+        call get-or-default, read(first), read(key), text ''
+  walk list, call keys, read second
     hook next
       take site, name key
       call set
         read out
         read key
-        call get-or-default
-          read second
-          read key
-          text <>
+        call get-or-default, read(second), read(key), text ''
   send back, read out
 
 # Build a single-entry header map.
 task single-header
   mark private
+
   take name, like text
   take value, like text
+
   like hash
     like text
     like text
-  save out
-    make hash
-  call set
-    read out
-    read name
-    read value
+
+  save out, make hash
+  call set, read(out), read(name), read value
   send back, read out
 
-# Flatten a response's `headers` map followed by all `extra-headers` pairs into wire order.
+# Flatten a response's `headers` map followed by all `extra-headers` pairs into wire
+# order.
 task collect-wire-headers
   mark private
+
   take base-headers
     like hash
       like text
       like text
-  take extra
-    like list
-      like header-pair
-  like list
-    like header-pair
-  save out
-    like list
-      like header-pair
+  take extra, like list, like header-pair
+
+  like list, like header-pair
+
+  save out, like list, like header-pair
     make list
-  walk list
-    call keys
-      read base-headers
+  walk list, call keys, read base-headers
     hook next
       take site, name key
       call push
@@ -154,11 +144,7 @@ task collect-wire-headers
         bind item
           make header-pair
             bind name, read key
-            bind value
-              call get-or-default
-                read base-headers
-                read key
-                text <>
+            bind value, call get-or-default, read(base-headers), read(key), text ''
   walk list, read extra
     hook next
       take site, name pair
@@ -167,207 +153,138 @@ task collect-wire-headers
         bind item, read pair
   send back, read out
 
-# Convert a uniform Term `response` into a `wire-response` matching Node and Cloudflare answer classification.
+# Convert a uniform Term `response` into a `wire-response` matching Node and
+# Cloudflare answer classification.
 task build-wire-response
   mark private
+
   take method, like text
   take path, like text
   take answer, like response
+
   like wire-response
+
   save out, read answer/body
   save code, read answer/status
   save given, read answer/headers
   save extra, read answer/extra-headers
-  save is-head
-    call is-equal
-      read method
-      text <HEAD>
-  save redirect
-    call answer-is-redirect
-      read code
-  save proxied
-    call is-equal
-      read code
-      code 1
-  save extension
-    call answer-path-extension
-      read path
-  save asset-content-type
-    call asset-type
-      read extension
+  save is-head, call is-equal, read(method), text 'HEAD'
+  save redirect, call answer-is-redirect, read code
+  save proxied, call is-equal, read(code), code 1
+  save extension, call answer-path-extension, read path
+  save asset-content-type, call asset-type, read extension
 
   # tree/code binary wire body
   fork test
     hook test
       call and
-        call answer-is-tree-code
-          call answer-given-type
-            read given
+        call answer-is-tree-code, call answer-given-type, read given
         call and
-          call not
-            read proxied
-          call not
-            read redirect
+          call not, read proxied
+          call not, read redirect
     hook hold
       save sent
         call merge-headers
           read given
           call single-header
-            text <Vary>
-            text <Accept-Encoding>
+            text 'Vary'
+            text 'Accept-Encoding'
       send back
         make wire-response
           bind status, read code
-          bind headers
-            call collect-wire-headers
-              read sent
-              read extra
-          bind body
-            call from-base64
-              read out
+          bind headers, call collect-wire-headers, read(sent), read extra
+          bind body, call from-base64, read out
           bind omit-body, read is-head
-
   # handler explicitly set Content-Type
   fork test
     hook test
       call and
-        call answer-has-type
-          read given
+        call answer-has-type, read given
         call and
-          call not
-            read proxied
-          call not
-            call and
-              read redirect
-              call is-unequal
-                read out
-                text <>
+          call not, read proxied
+          call not, call and, read(redirect), call is-unequal, read(out), text ''
     hook hold
       send back
         make wire-response
           bind status, read code
-          bind headers
-            call collect-wire-headers
-              read given
-              read extra
-          bind body
-            call from-text
-              read out
+          bind headers, call collect-wire-headers, read(given), read extra
+          bind body, call from-text, read out
           bind omit-body, read is-head
-
-  # 3xx redirect with target URL in body, preserving handler headers and extra multi-value headers (e.g. Set-Cookie)
+  # 3xx redirect with target URL in body, preserving handler headers and extra
+  # multi-value headers (e.g. Set-Cookie)
   fork test
-    hook test
-      call and
-        read redirect
-        call is-unequal
-          read out
-          text <>
+    hook test, call and, read(redirect), call is-unequal, read(out), text ''
     hook hold
       save sent
         call merge-headers
           read given
           call single-header
-            text <Location>
+            text 'Location'
             read out
       send back
         make wire-response
           bind status, read code
-          bind headers
-            call collect-wire-headers
-              read sent
-              read extra
-          bind body
-            call from-text
-              text <>
+          bind headers, call collect-wire-headers, read(sent), read extra
+          bind body, call from-text, text ''
           bind omit-body, true
-
   # static asset inferred by path extension
   fork test
-    hook test
-      call is-unequal
-        read asset-content-type
-        text <>
+    hook test, call is-unequal, read(asset-content-type), text ''
     hook hold
       save sent
         call merge-headers
           call single-header
-            text <Content-Type>
+            text 'Content-Type'
             read asset-content-type
           read given
       fork test
-        hook test
-          call asset-is-binary
-            read extension
+        hook test, call asset-is-binary, read extension
         hook hold
           send back
             make wire-response
               bind status, read code
-              bind headers
-                call collect-wire-headers
-                  read sent
-                  read extra
-              bind body
-                call from-base64
-                  read out
+              bind headers, call collect-wire-headers, read(sent), read extra
+              bind body, call from-base64, read out
               bind omit-body, read is-head
         hook miss
           send back
             make wire-response
               bind status, read code
-              bind headers
-                call collect-wire-headers
-                  read sent
-                  read extra
-              bind body
-                call from-text
-                  read out
+              bind headers, call collect-wire-headers, read(sent), read extra
+              bind body, call from-text, read out
               bind omit-body, read is-head
-
   # HTML body auto-detection
   fork test
-    hook test
-      call answer-is-html
-        read out
+    hook test, call answer-is-html, read out
     hook hold
       save sent
         call merge-headers
           call single-header
-            text <Content-Type>
-            text <text/html; charset=UTF-8>
+            text 'Content-Type'
+            text 'text/html; charset=UTF-8'
           read given
       send back
         make wire-response
           bind status, read code
-          bind headers
-            call collect-wire-headers
-              read sent
-              read extra
-          bind body
-            call from-text
-              read out
+          bind headers, call collect-wire-headers, read(sent), read extra
+          bind body, call from-text, read out
           bind omit-body, read is-head
-
   # fallback plain/text or custom body
   send back
     make wire-response
       bind status, read code
-      bind headers
-        call collect-wire-headers
-          read given
-          read extra
-      bind body
-        call from-text
-          read out
+      bind headers, call collect-wire-headers, read(given), read extra
+      bind body, call from-text, read out
       bind omit-body, read is-head
 
 # Start the native Rust HTTP/1.1 server on `0.0.0.0:port`.
 task serve
   take server, like server
   take port, like u16
+
   call serve-host
     read server
-    text <0.0.0.0>
+    text '0.0.0.0'
     read port
 
 # Start the native Rust HTTP/1.1 server on an explicit `host` and `port`.
@@ -375,6 +292,7 @@ task serve-host
   take server, like server
   take host, like text
   take port, like u16
+
   call rust-http-listen
     bind host, read host
     bind port, read port
@@ -391,25 +309,22 @@ task serve-host
             like text
             like text
         take body-bytes, like bytes
+
         like wire-response
+
         save content-type
           call get-or-default
             read headers
-            text <content-type>
-            text <>
-        save body-text, text <>
+            text 'content-type'
+            text ''
+        save body-text, text ''
+
         fork test
-          hook test
-            call answer-is-tree-code
-              read content-type
+          hook test, call answer-is-tree-code, read content-type
           hook hold
-            save body-text
-              call to-base64
-                read body-bytes
+            save body-text, call to-base64, read body-bytes
           hook miss
-            save body-text
-              call to-text
-                read body-bytes
+            save body-text, call to-text, read body-bytes
         save req
           make request
             bind method, read method
@@ -417,33 +332,20 @@ task serve-host
             bind body, read body-text
             bind headers, read headers
             bind query, read query
-        save answer
-          call handle-request
-            read server
-            read req
+        save answer, call handle-request, read(server), read req
+
         fork test
           hook test
             call and
-              call is-equal
-                read method
-                text <HEAD>
-              call is-equal
-                read answer/status
-                code 404
+              call is-equal, read(method), text 'HEAD'
+              call is-equal, read(answer/status), code 404
           hook hold
             save get-req
               make request
-                bind method, text <GET>
+                bind method, text 'GET'
                 bind path, read path
                 bind body, read body-text
                 bind headers, read headers
                 bind query, read query
-            save answer
-              call handle-request
-                read server
-                read get-req
-        send back
-          call build-wire-response
-            read method
-            read path
-            read answer
+            save answer, call handle-request, read(server), read get-req
+        send back, call build-wire-response, read(method), read(path), read answer
