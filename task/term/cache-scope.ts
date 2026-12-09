@@ -41,7 +41,10 @@ const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
 // a Term data module (decision 028 point 4: a generated file is generated Term, never TypeScript). Its port is
 // deck/compiler/host/port/code/compile/cache-scope.ts, which the walk below reaches like any port's
-const GENERATED = join(TERM, 'deck/compiler/code/compile/cache-scope.tree')
+const GENERATED_TERM = join(TERM, 'deck/compiler/code/compile/cache-scope.term')
+const GENERATED = existsSync(GENERATED_TERM)
+  ? GENERATED_TERM
+  : join(TERM, 'deck/compiler/code/compile/cache-scope.tree')
 
 // The entry module of each cache kind: the Term port whose result the entry holds.
 //
@@ -119,14 +122,23 @@ function resolveTreeLoad(spec: string, from: string): string | undefined {
     const pkg = match[1]!
     const rest = match[2]!
     candidates.push(
+      join(TERM, 'deck', pkg, 'code', `${rest}.term`),
       join(TERM, 'deck', pkg, 'code', `${rest}.tree`),
+      join(TERM, 'deck', pkg, `${rest}.term`),
       join(TERM, 'deck', pkg, `${rest}.tree`),
+      join(TERM, 'deck', pkg, 'code', rest, 'base.term'),
       join(TERM, 'deck', pkg, 'code', rest, 'base.tree'),
+      join(TERM, 'deck', pkg, rest, 'base.term'),
       join(TERM, 'deck', pkg, rest, 'base.tree'),
     )
   } else if (spec.startsWith('.')) {
     const base = resolve(dirname(from), spec)
-    candidates.push(`${base}.tree`, join(base, 'base.tree'))
+    candidates.push(
+      `${base}.term`,
+      `${base}.tree`,
+      join(base, 'base.term'),
+      join(base, 'base.tree'),
+    )
   } else {
     return undefined
   }
@@ -174,7 +186,10 @@ function portOf(spec: string, from: string): string[] {
     return []
   }
 
-  const source = join(TERM, 'deck', pkg, `${rest}.tree`)
+  const termSource = join(TERM, 'deck', pkg, `${rest}.term`)
+  const source = existsSync(termSource)
+    ? termSource
+    : join(TERM, 'deck', pkg, `${rest}.tree`)
 
   if (!existsSync(source)) {
     return []
@@ -185,10 +200,10 @@ function portOf(spec: string, from: string): string[] {
   return existsSync(emitted) ? [source, emitted] : [source]
 }
 
-// the emitted port TypeScript module for a `.tree` source, when port-build emits one
+// the emitted port TypeScript module for a `.term` or `.tree` source, when port-build emits one
 function emittedPortOf(treeFile: string): string | undefined {
   const at = relative(TERM, treeFile)
-  const match = /^deck\/(compiler|cli|package|grammar|base)\/(.+)\.tree$/.exec(at)
+  const match = /^deck\/(compiler|cli|package|grammar|base)\/(.+)\.(?:term|tree)$/.exec(at)
 
   if (!match) {
     return undefined
@@ -230,7 +245,7 @@ function closureOf(entries: string[]): string[] {
       return
     }
 
-    if (file.endsWith('.tree')) {
+    if (file.endsWith('.term') || file.endsWith('.tree')) {
       const emitted = emittedPortOf(file)
 
       if (emitted) {
@@ -282,11 +297,13 @@ function closureOf(entries: string[]): string[] {
 
   for (const entry of entries) {
     // an entry is hand-written, so one that names no file is a stale list, and walking it would record the path anyway
-    if (!existsSync(join(TERM, entry))) {
+    const termEntry = entry.endsWith('.tree') ? `${entry.slice(0, -5)}.term` : entry
+    const resolved = existsSync(join(TERM, termEntry)) ? join(TERM, termEntry) : join(TERM, entry)
+    if (!existsSync(resolved)) {
       throw new Error(`cache scope entry ${entry} names no file: a module that was ported or moved is reached by import`)
     }
 
-    walk(join(TERM, entry))
+    walk(resolved)
   }
 
   return [...seen].map(file => relative(TERM, file)).sort()

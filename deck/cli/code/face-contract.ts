@@ -77,12 +77,15 @@ export function contractFindings(
     .map(entry => entry.name)
 
   for (const rung of rungs) {
-    for (const file of readdirSync(join(nativeDir, rung)).filter(name =>
-      name.endsWith('.tree'),
+    for (const file of readdirSync(join(nativeDir, rung)).filter(
+      name => name.endsWith('.term') || name.endsWith('.tree'),
     )) {
-      const component = file.replace(/\.tree$/, '')
+      const component = file.replace(/\.(term|tree)$/, '')
       const path = join(nativeDir, rung, file)
-      const genericFile = join(faceNativeDir, `${component}.tree`)
+      const genericTerm = join(faceNativeDir, `${component}.term`)
+      const genericFile = existsSync(genericTerm)
+        ? genericTerm
+        : join(faceNativeDir, `${component}.tree`)
 
       if (!existsSync(genericFile)) {
         findings.push({

@@ -24,7 +24,7 @@ const maybeOf = <T>(value: T | undefined): Maybe<T> =>
 const given = <T>(value: Maybe<T>): T | undefined =>
   value.form === 'some' ? value.value : undefined
 
-// the one code-root cache of the process, keyed by directory and valid while its deck.tree's change time holds
+// the one code-root cache of the process, keyed by manifest file and valid while its deck.term / deck.tree change time holds
 const roots = disk.makeCodeRoots()
 
 export const DEFAULT_CODE_ROOT = 'code'
@@ -33,7 +33,7 @@ export const DEFAULT_CODE_ROOT = 'code'
 // `deck` statement, `code` when absent
 export function codeRootOfText(
   text: string,
-  file = 'deck.tree',
+  file = 'deck.term',
 ): string {
   return paths.codeRootOfText(text, file)
 }

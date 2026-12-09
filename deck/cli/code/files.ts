@@ -46,7 +46,7 @@ export async function collectTreeFiles(
 
     if (stat.isFile()) {
       if (
-        target.endsWith('.tree') &&
+        (target.endsWith('.term') || target.endsWith('.tree')) &&
         (named || !(await isDraft(target)))
       ) {
         found.push(target)
@@ -56,11 +56,16 @@ export async function collectTreeFiles(
     }
 
     if (stat.isDirectory()) {
-      // a `draft.tree` shelves this directory and everything under it, in one place instead of per file
-      const shelved = await fs
-        .stat(path.join(target, 'draft.tree'))
-        .then(() => true)
-        .catch(() => false)
+      // a `draft.term` or `draft.tree` shelves this directory and everything under it, in one place instead of per file
+      const shelved =
+        (await fs
+          .stat(path.join(target, 'draft.term'))
+          .then(() => true)
+          .catch(() => false)) ||
+        (await fs
+          .stat(path.join(target, 'draft.tree'))
+          .then(() => true)
+          .catch(() => false))
 
       if (shelved) {
         return
