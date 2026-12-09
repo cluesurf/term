@@ -1,0 +1,1778 @@
+# The mint-bridge gate: verifies grammar completeness, baked-grammar freshness, greedy-rule
+# shadowing, and full-corpus program milling across every package under `deck/*/code/`.
+#
+# Pure Term port of task/term/mint-parity.ts using @term/base/*, task/lib/root.tree, and
+# ../../deck/compiler/code/*. Zero Node/JS dependencies.
+# Reports by default and writes nothing.
+#
+#   term run task/check/mint-parity.tree -- mint-parity
+#   term run task/check/mint-parity.tree -- mint-parity --only base/code/list
+#   term run task/check/mint-parity.tree -- mint-parity --verbose
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/path
+  find join, name path-join
+  find file-name, name path-file-name
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find stat, name stat-path
+  find entry-kind
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find trim
+  find pad-left
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/base/regex
+  find matches
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+  find from-numbers
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load ../lib/root
+  find term-root
+
+load ../../deck/compiler/code/parser/token
+  find token-source
+
+load ../../deck/compiler/code/parser/tree
+  find parse
+  find render-head
+  find node
+  find root-node
+
+load ../../deck/compiler/code/compile/templates
+  find expand-templates
+
+load ../../deck/compiler/code/compile/mill-files-disk
+  find load-role-grammar
+  find grammar-collision
+
+load ../../deck/compiler/code/package-paths-disk
+  find make-code-roots
+  find code-root-on-disk
+
+load ../../deck/compiler/code/compile/mill-running
+  find mine-rule
+  find mint-rule
+  find mint-case
+  find read-lean-rules
+
+load ../../deck/compiler/code/compile/minting
+  find mill-by-grammar
+
+load ../../deck/compiler/code/compile/minting-reads
+  find mint-grammar
+
+load ../../deck/compiler/code/compile/mill-grammar
+  find baked-read-text
+
+load ../../deck/compiler/code/compile/mill-grammar-source
+  find baked-mine-text
+  find baked-mint-text
+
+load ../../deck/compiler/code/compile/mill-grammar-text
+  find grammar-read-text
+
+load ../../deck/compiler/code/compile/feed-compile
+  find feed-rule
+  find read-feed-mine-grammar
+  find feed-mine-faults
+  find feed-mine-substrate
+  find compile-feed-mine
+
+load ../../deck/compiler/code/compile/feed-mill-loads
+  find feed-mine-loads
+
+# ---- records ----
+
+form unread-entry
+  link rule, like text
+  link sites, like list, like text
+
+form dead-entry
+  link rule, like text
+  link cases, like list, like text
+
+form grammar-report
+  link mine-rules, like number
+  link mint-rules, like number
+  link collisions, like number
+  link missing-mints, like list, like text
+  link dangling-mints, like list, like text
+  link unread-sites, like list, like unread-entry
+  link dead-cases, like list, like dead-entry
+
+form text-bag
+  mark shared
+  link items, like list, like text
+  link seen, like hash, like text, like boolean
+
+form role-take-entry
+  link pattern, like text
+  link misses, like list, like text
+
+form role-rule-entry
+  link name, like text
+  link lean, like boolean
+  link takes, like list, like role-take-entry
+
+form role-match
+  link role, like text
+  link lean, like boolean
+
+form blocker-entry
+  link reason, like text
+  link count, like number
+  link file, like text
+
+form buildable-answer
+  link refused, like boolean
+  link generated, like boolean
+  link text, like text
+  link faults, like list, like text
+
+# ---- basic helpers ----
+
+task noop
+  like void
+  mark private
+
+  back
+
+task bag-add
+  take bag, like text-bag
+  take value, like text
+  like void
+  mark private
+
+  fork test, not(bag/seen/has(value))
+    hold
+      save bag/seen/{value}, true
+      bag/items/push(value)
+
+task compare-texts-asc
+  take a, like text
+  take b, like text
+  like ordering
+  mark private
+
+  back from-texts(a, b)
+
+task compare-texts-desc
+  take a, like text
+  take b, like text
+  like ordering
+  mark private
+
+  back from-texts(b, a)
+
+task compare-unread-desc
+  take a, like unread-entry
+  take b, like unread-entry
+  like ordering
+  mark private
+
+  back from-numbers(b/sites/length, a/sites/length)
+
+task compare-dead-desc
+  take a, like dead-entry
+  take b, like dead-entry
+  like ordering
+  mark private
+
+  back from-numbers(b/cases/length, a/cases/length)
+
+task compare-blockers-desc
+  take a, like blocker-entry
+  take b, like blocker-entry
+  like ordering
+  mark private
+
+  back from-numbers(b/count, a/count)
+
+task maybe-text-or
+  take value, like maybe, like text
+  take fallback, like text
+  like text
+  mark private
+
+  sift value
+    case some
+      link found
+      back found
+    case none
+      back fallback
+
+task has-maybe-text
+  take value, like maybe, like text
+  like boolean
+  mark private
+
+  sift value
+    case some
+      link found
+      back is-unequal(found, <>)
+    case none
+      back false
+
+# ---- mine rule inspection (sites, references, greedy shadowing) ----
+
+task collect-sites
+  take rules, like list, like mine-rule
+  take bag, like text-bag
+  like void
+  mark private
+
+  save stack, make list
+  walk rules
+    take item, like mine-rule
+    stack/push(item)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back
+      save rule, stack/pop()
+      sift rule
+        case term
+          link word
+          link children
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+          walk children
+            take kid
+            stack/push(kid)
+        case text
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+        case code
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+        case path
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+        case node
+          noop()
+        case word
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+        case open
+          link children
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+          walk children
+            take kid
+            stack/push(kid)
+        case maybe
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case list
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case any
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case form
+          link like-name
+          link site
+          sift site
+            case some
+              link s
+              fork test, is-unequal(s, <>)
+                hold
+                  bag-add(bag, s)
+            case none
+              noop()
+      save budget, add(budget, 1)
+
+task collect-references
+  take rules, like list, like mine-rule
+  take bag, like text-bag
+  like void
+  mark private
+
+  save stack, make list
+  walk rules
+    take item, like mine-rule
+    stack/push(item)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back
+      save rule, stack/pop()
+      sift rule
+        case form
+          link like-name
+          link site
+          bag-add(bag, like-name)
+        case term
+          link word
+          link children
+          link site
+          walk children
+            take kid
+            stack/push(kid)
+        case open
+          link children
+          link site
+          walk children
+            take kid
+            stack/push(kid)
+        case maybe
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case list
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case any
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        hook miss
+          noop()
+      save budget, add(budget, 1)
+
+task check-grammar
+  take mine, like hash, like text, like list, like mine-rule
+  take mint, like hash, like text, like mint-rule
+  take collisions, like number
+  like grammar-report
+  mark private
+
+  save missing-mints, make list
+  save unread-sites, make list
+  save dead-cases, make list
+
+  save mine-keys, mine/keys()
+  walk mine-keys
+    take name
+    save rules, mine/get(name)
+    save site-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+    collect-sites(rules, site-bag)
+
+    fork test, not(mint/has(name))
+      hold
+        fork test, is-above(site-bag/items/length, 0)
+          hold
+            missing-mints/push(name)
+        turn next
+
+    save built, mint/get(name)
+    save read-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+    walk built/cases
+      take c, like mint-case
+      save key, maybe-text-or(c/site, c/name)
+      bag-add(read-bag, key)
+
+    save unread, make list
+    walk site-bag/items
+      take s
+      fork test, not(read-bag/seen/has(s))
+        hold
+          unread/push(s)
+    save dead, make list
+    walk read-bag/items
+      take r
+      fork test, not(site-bag/seen/has(r))
+        hold
+          dead/push(r)
+
+    fork test, is-above(unread/length, 0)
+      hold
+        save sorted-unread, list-sort(unread, compare-texts-asc)
+        unread-sites/push(make(unread-entry, bind(rule, name), bind(sites, sorted-unread)))
+    fork test, is-above(dead/length, 0)
+      hold
+        save sorted-dead, list-sort(dead, compare-texts-asc)
+        dead-cases/push(make(dead-entry, bind(rule, name), bind(cases, sorted-dead)))
+
+  save dangling-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+  save mint-keys, mint/keys()
+  walk mint-keys
+    take mname
+    save built, mint/get(mname)
+    walk built/cases
+      take c, like mint-case
+      sift c/mint
+        case some
+          link target
+          fork test, and(is-unequal(target, <>), not(mint/has(target)))
+            hold
+              bag-add(dangling-bag, target)
+        case none
+          noop()
+
+  walk mine-keys
+    take mname
+    save rules, mine/get(mname)
+    save ref-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+    collect-references(rules, ref-bag)
+    walk ref-bag/items
+      take rname
+      fork test, and(not(mint/has(rname)), mine/has(rname))
+        hold
+          bag-add(dangling-bag, rname)
+
+  back
+    make grammar-report
+      bind mine-rules, mine-keys/length
+      bind mint-rules, mint-keys/length
+      bind collisions, collisions
+      bind missing-mints, list-sort(missing-mints, compare-texts-asc)
+      bind dangling-mints, list-sort(dangling-bag/items, compare-texts-asc)
+      bind unread-sites, list-sort(unread-sites, compare-unread-desc)
+      bind dead-cases, list-sort(dead-cases, compare-dead-desc)
+
+# ---- shadowed alternatives (greedy alternations and sequences) ----
+
+task rule-reaches-greedy
+  take start-rule, like mine-rule
+  take greedy, like hash, like text, like boolean
+  like boolean
+  mark private
+
+  save stack, make list
+  stack/push(start-rule)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 10000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back false
+      save rule, stack/pop()
+      sift rule
+        case term
+          link word
+          link children
+          link site
+          fork test, not(has-maybe-text(word))
+            hold
+              back true
+        case word
+          link site
+          back true
+        case open
+          link children
+          link site
+          back true
+        case form
+          link like-name
+          link site
+          fork test, greedy/has(like-name)
+            hold
+              back true
+        case any
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case maybe
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        hook miss
+          noop()
+      save budget, add(budget, 1)
+  back false
+
+task rule-kind-label
+  take rule, like mine-rule
+  like text
+  mark private
+
+  sift rule
+    case term
+      back <term>
+    case text
+      back <text>
+    case code
+      back <code>
+    case path
+      back <path>
+    case node
+      back <node>
+    case word
+      back <word>
+    case open
+      back <open>
+    case maybe
+      back <maybe>
+    case list
+      back <list>
+    case any
+      back <any>
+    case form
+      link like-name
+      link site
+      back like-name
+
+task is-benign-pair
+  take before, like mine-rule
+  take after, like mine-rule
+  like boolean
+  mark private
+
+  save before-ok, false
+  sift before
+    case form
+      link like-name
+      link site
+      save before-ok, is-equal(like-name, <seed-call-open>)
+    hook miss
+      noop()
+  fork test, not(before-ok)
+    hold
+      back false
+  sift after
+    case word
+      back true
+    hook miss
+      back false
+
+task collect-covers
+  take start-rule, like mine-rule
+  take bag, like text-bag
+  like void
+  mark private
+
+  save stack, make list
+  stack/push(start-rule)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back
+      save rule, stack/pop()
+      sift rule
+        case form
+          link like-name
+          link site
+          fork test, is-unequal(like-name, <>)
+            hold
+              bag-add(bag, like-name)
+        case node
+          bag-add(bag, <(node)>)
+        case term
+          link word
+          link children
+          link site
+          walk children
+            take kid
+            stack/push(kid)
+        case open
+          link children
+          link site
+          walk children
+            take kid
+            stack/push(kid)
+        case maybe
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case list
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        case any
+          link children
+          walk children
+            take kid
+            stack/push(kid)
+        hook miss
+          noop()
+      save budget, add(budget, 1)
+
+task optional-children
+  take rule, like mine-rule
+  like maybe, like list, like mine-rule
+  mark private
+
+  sift rule
+    case maybe
+      link children
+      save found, children
+      back make(some, found)
+    case list
+      link children
+      save found, children
+      back make(some, found)
+    hook miss
+      back make none
+
+task check-sequence
+  take name, like text
+  take items, like list, like mine-rule
+  take greedy, like hash, like text, like boolean
+  take found, like text-bag
+  like void
+  mark private
+
+  save at, 0
+  walk items
+    take current, like mine-rule
+    sift optional-children(current)
+      case some
+        link kids
+        fork test, is-above(kids/length, 0)
+          hold
+            save inner, list-get(kids, 0)
+            save inner-name, <>
+            sift inner
+              case form
+                link like-name
+                link site
+                fork test, greedy/has(like-name)
+                  hold
+                    save inner-name, like-name
+              hook miss
+                noop()
+            fork test, is-unequal(inner-name, <>)
+              hold
+                save tried-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+                save j, 0
+                walk items
+                  take prev, like mine-rule
+                  fork test, is-below(j, at)
+                    hold
+                      collect-covers(prev, tried-bag)
+                  save j, add(j, 1)
+
+                save later-labels, make list
+                save k, 0
+                walk items
+                  take next-rule, like mine-rule
+                  fork test, is-above(k, at)
+                    hold
+                      sift optional-children(next-rule)
+                        case some
+                          link next-kids
+                          save cov-bag, make(text-bag, bind(items, make list), bind(seen, make hash))
+                          collect-covers(next-rule, cov-bag)
+                          save all-covered, true
+                          walk cov-bag/items
+                            take cname
+                            fork test, and(is-unequal(cname, <(node)>), not(tried-bag/seen/has(cname)))
+                              hold
+                                save all-covered, false
+                          fork test, and(is-above(cov-bag/items/length, 0), not(all-covered))
+                            hold
+                              save label, list-join(cov-bag/items, </>)
+                              fork test, is-equal(label, <>)
+                                hold
+                                  save label, rule-kind-label(next-rule)
+                              later-labels/push(label)
+                        case none
+                          noop()
+                  save k, add(k, 1)
+
+                fork test, is-above(later-labels/length, 0)
+                  hold
+                    bag-add(found, <{name}: the `{inner-name}` step takes any head word, so the steps after it never get their turn: {list-join(later-labels, <, >)}>)
+      case none
+        noop()
+    save at, add(at, 1)
+
+task walk-shadow
+  take name, like text
+  take start-rule, like mine-rule
+  take greedy, like hash, like text, like boolean
+  take found, like text-bag
+  like void
+  mark private
+
+  save stack, make list
+  stack/push(start-rule)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back
+      save rule, stack/pop()
+      sift rule
+        case any
+          link kids
+          check-sequence(name, kids, greedy, found)
+          save at, 0
+          walk kids
+            take kid, like mine-rule
+            save kid-greedy-name, <>
+            sift kid
+              case form
+                link like-name
+                link site
+                fork test, greedy/has(like-name)
+                  hold
+                    save kid-greedy-name, like-name
+              hook miss
+                noop()
+            fork test, is-unequal(kid-greedy-name, <>)
+              hold
+                save dead-labels, make list
+                save j, 0
+                walk kids
+                  take later, like mine-rule
+                  fork test, and(is-above(j, at), not(is-benign-pair(kid, later)))
+                    hold
+                      dead-labels/push(rule-kind-label(later))
+                  save j, add(j, 1)
+                fork test, is-above(dead-labels/length, 0)
+                  hold
+                    bag-add(found, <{name}: `{kid-greedy-name}` takes any head word, so nothing after it is reachable: {list-join(dead-labels, <, >)}>)
+            save at, add(at, 1)
+          walk kids
+            take kid
+            stack/push(kid)
+        case term
+          link word
+          link kids
+          link site
+          check-sequence(name, kids, greedy, found)
+          walk kids
+            take kid
+            stack/push(kid)
+        case open
+          link kids
+          link site
+          check-sequence(name, kids, greedy, found)
+          walk kids
+            take kid
+            stack/push(kid)
+        case maybe
+          link kids
+          check-sequence(name, kids, greedy, found)
+          walk kids
+            take kid
+            stack/push(kid)
+        case list
+          link kids
+          check-sequence(name, kids, greedy, found)
+          walk kids
+            take kid
+            stack/push(kid)
+        hook miss
+          noop()
+      save budget, add(budget, 1)
+
+task shadowed-alternatives
+  take mine, like hash, like text, like list, like mine-rule
+  like list, like text
+  mark private
+
+  save greedy, make hash
+  save mine-keys, mine/keys()
+  save rounds, add(mine-keys/length, 2)
+  save r, 0
+  walk test
+    hook test, is-below(r, rounds)
+    hook hold
+      save grew, false
+      walk mine-keys
+        take name
+        fork test, not(greedy/has(name))
+          hold
+            save rules, mine/get(name)
+            fork test, is-above(rules/length, 0)
+              hold
+                fork test, rule-reaches-greedy(list-get(rules, 0), greedy)
+                  hold
+                    save greedy/{name}, true
+                    save grew, true
+      fork test, not(grew)
+        hold
+          halt
+      save r, add(r, 1)
+
+  save found, make(text-bag, bind(items, make list), bind(seen, make hash))
+  walk mine-keys
+    take name
+    save rules, mine/get(name)
+    check-sequence(name, rules, greedy, found)
+    walk rules
+      take rule
+      walk-shadow(name, rule, greedy, found)
+  back found/items
+
+# ---- filesystem walk, package discovery, role matching ----
+
+task packages-under
+  take deck-dir, like text
+  like list, like text
+  mark private
+
+  save names, make list
+  walk list-dir(deck-dir)
+    take entry
+    save is-dir, false
+    sift entry/kind
+      case directory
+        save is-dir, true
+      hook miss
+        noop()
+    fork test, and(is-dir, path-exists(path-join(path-join(deck-dir, entry/name), <code>)))
+      hold
+        names/push(entry/name)
+  back list-sort(names, compare-texts-asc)
+
+# Walk `.tree` files under `start-dir`, skipping any folder carrying a `draft.tree`
+task walk-tree-files
+  take start-dir, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork test, not(path-exists(start-dir))
+    hold
+      back out
+  save stack, make list
+  stack/push(start-dir)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back out
+      save dir, stack/pop()
+      fork test, not(path-exists(path-join(dir, <draft.tree>)))
+        hold
+          save entries, list-dir(dir)
+          save names, make list
+          save kinds, make hash
+          walk entries
+            take entry
+            names/push(entry/name)
+            save is-dir, false
+            sift entry/kind
+              case directory
+                save is-dir, true
+              hook miss
+                noop()
+            kinds/set(entry/name, is-dir)
+          save sorted, list-sort(names, compare-texts-asc)
+          save subdirs, make list
+          walk sorted
+            take name
+            save full, path-join(dir, name)
+            fork test, kinds/get(name)
+              hold
+                subdirs/push(full)
+              miss
+                fork test, ends-with(name, <.tree>)
+                  hold
+                    out/push(full)
+          walk list-sort(subdirs, compare-texts-desc)
+            take sub
+            stack/push(sub)
+      save budget, add(budget, 1)
+  back out
+
+task root-nodes-of
+  take tree, like root-node
+  like list, like node
+  mark private
+
+  sift tree
+    case root
+      link nodes
+      back nodes
+
+task group-nodes-of
+  take one, like node
+  like maybe, like list, like node
+  mark private
+
+  sift one
+    case group
+      link gnodes
+      save found, gnodes
+      back make(some, found)
+    hook miss
+      back make none
+
+task group-head
+  take gnodes, like list, like node
+  like text
+  mark private
+
+  fork test, is-equal(gnodes/length, 0)
+    hold
+      back <>
+  save first, list-get(gnodes, 0)
+  sift first
+    case name
+      back render-head(first)
+    hook miss
+      back <>
+
+task unquote-text-node
+  take one, like node
+  like text
+  mark private
+
+  sift one
+    case name
+      back render-head(one)
+    case text
+      link parts
+      save out, make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            link ctext
+            link cspan
+            link cfollows
+            out/push(ctext)
+          hook miss
+            noop()
+      back list-join(out, <>)
+    hook miss
+      back render-head(one)
+
+task group-arg-text
+  take gnodes, like list, like node
+  like text
+  mark private
+
+  fork test, is-below(gnodes/length, 2)
+    hold
+      back <>
+  save second, list-get(gnodes, 1)
+  sift group-nodes-of(second)
+    case some
+      link snodes
+      fork test, is-above(snodes/length, 0)
+        hold
+          back unquote-text-node(list-get(snodes, 0))
+      back <>
+    case none
+      back unquote-text-node(second)
+
+task expand-role-root
+  take pat, like text
+  take root, like text
+  like text
+  mark private
+
+  fork test, starts-with(pat, <@/>)
+    hold
+      back <{root}{substring(pat, 1)}>
+  fork test, is-equal(pat, <@>)
+    hold
+      back root
+  back pat
+
+task rune-index-from
+  take runes, like list, like number
+  take target, like number
+  take from, like number
+  like number
+  mark private
+
+  save at, 0
+  walk runes
+    take one
+    fork test, and(not(is-below(at, from)), is-equal(one, target))
+      hold
+        back at
+    save at, add(at, 1)
+  back -1
+
+task runes-slice-text
+  take runes, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+  mark private
+
+  save out, make list
+  save idx, 0
+  walk runes
+    take r
+    fork test, and(not(is-below(idx, start)), is-below(idx, stop))
+      hold
+        out/push(r)
+    save idx, add(idx, 1)
+  back from-runes(out)
+
+task rune-among
+  take rune, like number
+  take among, like text
+  like boolean
+  mark private
+
+  walk to-runes(among)
+    take one
+    fork test, is-equal(one, rune)
+      hold
+        back true
+  back false
+
+task escape-regex
+  take value, like text
+  like text
+  mark private
+
+  save out, make list
+  walk to-runes(value)
+    take rune
+    fork test, rune-among(rune, <.*+?^$\{\}()|[]\\>)
+      hold
+        out/push(92)
+    out/push(rune)
+  back from-runes(out)
+
+task glob-to-regex
+  take pat, like text
+  like text
+  mark private
+
+  save ends, make list
+  ends/push(8232)
+  ends/push(8233)
+  save dot, <[^\\n\\r{from-runes(ends)}]>
+  save runes, to-runes(pat)
+  save n, runes/length
+  save out, <>
+  save at, 0
+  save budget, 0
+  save limit, add(n, 4)
+  walk test
+    hook test, is-below(budget, limit)
+    hook hold
+      fork test, not(is-below(at, n))
+        hold
+          halt
+      save rune, list-get(runes, at)
+      save next-rune, -1
+      fork test, is-below(add(at, 1), n)
+        hold
+          save next-rune, list-get(runes, add(at, 1))
+      save after-rune, -1
+      fork test, is-below(add(at, 2), n)
+        hold
+          save after-rune, list-get(runes, add(at, 2))
+      fork test, is-equal(rune, 42)
+        hold
+          fork test, is-equal(next-rune, 42)
+            hold
+              fork test, is-equal(after-rune, 47)
+                hold
+                  save out, <{out}(?:{dot}+/)?>
+                  save at, add(at, 3)
+                miss
+                  save out, <{out}{dot}*>
+                  save at, add(at, 2)
+            miss
+              save out, <{out}[^/]*>
+              save at, add(at, 1)
+        miss
+          fork test, is-equal(rune, 63)
+            hold
+              save out, <{out}[^/]>
+              save at, add(at, 1)
+            miss
+              fork test, is-equal(rune, 123)
+                hold
+                  save close, rune-index-from(runes, 125, at)
+                  fork test, is-equal(close, -1)
+                    hold
+                      save out, <{out}\\\{>
+                      save at, add(at, 1)
+                    miss
+                      save alts, make list
+                      walk split(runes-slice-text(runes, add(at, 1), close), <,>)
+                        take alt
+                        alts/push(escape-regex(alt))
+                      save out, <{out}(?:{list-join(alts, <|>)})>
+                      save at, add(close, 1)
+                miss
+                  fork test, is-equal(rune, 91)
+                    hold
+                      save close, rune-index-from(runes, 93, at)
+                      fork test, is-equal(close, -1)
+                        hold
+                          save out, <{out}\\[>
+                          save at, add(at, 1)
+                        miss
+                          save out, <{out}{runes-slice-text(runes, at, add(close, 1))}>
+                          save at, add(close, 1)
+                    miss
+                      save one, runes-slice-text(runes, at, add(at, 1))
+                      fork test, rune-among(rune, <.+^$|()\\\}]>)
+                        hold
+                          save out, <{out}\\{one}>
+                        miss
+                          save out, <{out}{one}>
+                      save at, add(at, 1)
+      save budget, add(budget, 1)
+  back <^{out}$>
+
+task glob-match
+  take pat, like text
+  take file-path, like text
+  like boolean
+  mark private
+
+  back matches(glob-to-regex(pat), file-path)
+
+task is-folder-path
+  take at, like text
+  like boolean
+  mark private
+
+  fork test, not(path-exists(at))
+    hold
+      back false
+  save st, stat-path(at)
+  sift st/kind
+    case directory
+      back true
+    hook miss
+      back false
+
+task manifest-role-path
+  take pkg-root, like text
+  like text
+  mark private
+
+  save mfile, path-join(pkg-root, <deck.tree>)
+  fork test, not(path-exists(mfile))
+    hold
+      back <>
+  save parsed, parse(make(token-source, bind(file, mfile), bind(text, read-file(mfile))))
+  fork test, not(parsed/ok)
+    hold
+      back <>
+  walk root-nodes-of(parsed/tree)
+    take top
+    sift group-nodes-of(top)
+      case some
+        link gnodes
+        fork test, is-equal(group-head(gnodes), <deck>)
+          hold
+            walk gnodes
+              take child
+              sift group-nodes-of(child)
+                case some
+                  link cnodes
+                  fork test, is-equal(group-head(cnodes), <role>)
+                    hold
+                      back group-arg-text(cnodes)
+                case none
+                  noop()
+      case none
+        noop()
+  back <>
+
+task load-package-roles
+  take pkg-root, like text
+  like list, like role-rule-entry
+  mark private
+
+  save rules, make list
+  save candidates, make list
+  save declared, manifest-role-path(pkg-root)
+  fork test, is-unequal(declared, <>)
+    hold
+      save at, resolve-path(pkg-root, declared)
+      fork test, is-folder-path(at)
+        hold
+          candidates/push(path-join(at, <role.tree>))
+          candidates/push(path-join(at, <base.tree>))
+          candidates/push(path-join(at, <note.tree>))
+        miss
+          candidates/push(at)
+          candidates/push(<{at}.tree>)
+  candidates/push(path-join(pkg-root, <base/role.tree>))
+  candidates/push(path-join(pkg-root, <role.tree>))
+
+  save chosen, <>
+  walk candidates
+    take cand
+    fork test, and(is-equal(chosen, <>), path-exists(cand))
+      hold
+        save chosen, cand
+  fork test, is-equal(chosen, <>)
+    hold
+      back rules
+
+  save parsed, parse(make(token-source, bind(file, chosen), bind(text, read-file(chosen))))
+  fork test, not(parsed/ok)
+    hold
+      back rules
+
+  walk root-nodes-of(parsed/tree)
+    take top
+    sift group-nodes-of(top)
+      case some
+        link gnodes
+        fork test, is-equal(group-head(gnodes), <role>)
+          hold
+            save rname, group-arg-text(gnodes)
+            save is-lean, false
+            save takes, make list
+            walk gnodes
+              take child
+              sift group-nodes-of(child)
+                case some
+                  link cnodes
+                  save chead, group-head(cnodes)
+                  fork test, and(is-equal(chead, <mark>), is-equal(group-arg-text(cnodes), <lean>))
+                    hold
+                      save is-lean, true
+                  fork test, is-equal(chead, <take>)
+                    hold
+                      save tpat, expand-role-root(group-arg-text(cnodes), pkg-root)
+                      save misses, make list
+                      walk cnodes
+                        take sub
+                        sift group-nodes-of(sub)
+                          case some
+                            link mnodes
+                            fork test, is-equal(group-head(mnodes), <miss>)
+                              hold
+                                misses/push(expand-role-root(group-arg-text(mnodes), pkg-root))
+                          case none
+                            noop()
+                      takes/push(make(role-take-entry, bind(pattern, tpat), bind(misses, misses)))
+                case none
+                  noop()
+            rules/push(make(role-rule-entry, bind(name, rname), bind(lean, is-lean), bind(takes, takes)))
+      case none
+        noop()
+  back rules
+
+task match-package-role
+  take rules, like list, like role-rule-entry
+  take file-path, like text
+  like role-match
+  mark private
+
+  walk rules
+    take rule, like role-rule-entry
+    fork test, is-equal(rule/takes/length, 0)
+      hold
+        back make(role-match, bind(role, rule/name), bind(lean, rule/lean))
+    walk rule/takes
+      take entry
+      fork test, glob-match(entry/pattern, file-path)
+        hold
+          save excluded, false
+          walk entry/misses
+            take missed
+            fork test, glob-match(missed, file-path)
+              hold
+                save excluded, true
+                halt
+          fork test, not(excluded)
+            hold
+              back make(role-match, bind(role, rule/name), bind(lean, rule/lean))
+  back make(role-match, bind(role, <>), bind(lean, false))
+
+# ---- skip rules and feed grammar buildable check ----
+
+task named-skip-reason
+  take rel, like text
+  like text
+  mark private
+
+  fork test, is-equal(rel, <seed/code/proof/absurd.tree>)
+    hold
+      back <the kernel proof island>
+  fork test, is-equal(rel, <seed/code/proof/equal/refl.tree>)
+    hold
+      back <the kernel proof island>
+  fork test, is-equal(rel, <seed/code/proof/equal/symmetry.tree>)
+    hold
+      back <the kernel proof island>
+  fork test, is-equal(rel, <seed/code/proof/equal/transitivity.tree>)
+    hold
+      back <the kernel proof island>
+  fork test, is-equal(rel, <seed/code/proof/equal/substitution.tree>)
+    hold
+      back <the kernel proof island>
+  fork test, is-equal(rel, <seed/code/proof/equal/congruence.tree>)
+    hold
+      back <the kernel proof island>
+  back <>
+
+task has-draft-marker
+  take source, like text
+  like boolean
+  mark private
+
+  walk split(source, <\n>)
+    take line
+    fork test, or(is-equal(line, <mark draft>), is-equal(line, <note draft>))
+      hold
+        back true
+  back false
+
+task in-style-dialect
+  take source, like text
+  like boolean
+  mark private
+
+  walk split(source, <\n>)
+    take line
+    fork test, or(is-equal(line, <face>), or(is-equal(line, <tone>), or(starts-with(line, <face >), starts-with(line, <tone >))))
+      hold
+        back true
+  back false
+
+task substrate-text
+  take value, like unknown
+  like text
+  mark private
+
+  sift value
+    case text
+      back value
+    hook miss
+      back <>
+
+task buildable-text
+  take file, like text
+  take source, like text
+  take role, like text
+  like buildable-answer
+  mark private
+
+  fork test, and(is-unequal(role, <mill>), is-equal(path-file-name(file), <mine.tree>))
+    hold
+      save parsed, parse(make(token-source, bind(file, file), bind(text, source)))
+      fork test, parsed/ok
+        hold
+          save fg, read-feed-mine-grammar(parsed/tree)
+          fork test, is-above(fg/keys()/length, 0)
+            hold
+              save faults, feed-mine-faults(parsed/tree)
+              fork test, is-above(faults/length, 0)
+                hold
+                  back make(buildable-answer, bind(refused, true), bind(generated, false), bind(text, <>), bind(faults, faults))
+              save sub, substrate-text(feed-mine-substrate(fg))
+              fork test, is-equal(sub, <>)
+                hold
+                  save no-leaf, make list
+                  no-leaf/push(<cannot tell whether this grammar reads bytes or text>)
+                  back make(buildable-answer, bind(refused, true), bind(generated, false), bind(text, <>), bind(faults, no-leaf))
+              save loads, feed-mine-loads(file, source)
+              save generated, compile-feed-mine(fg, sub, <@term/grammar/feed>, loads)
+              back make(buildable-answer, bind(refused, false), bind(generated, true), bind(text, generated), bind(faults, make list))
+
+  back make(buildable-answer, bind(refused, false), bind(generated, false), bind(text, source), bind(faults, make list))
+
+# ---- main command ----
+
+task mint-parity-command
+  take only, like text
+  take limit, like number
+  take verbose, like boolean
+  take reference, like boolean
+  like void
+
+  fork test, reference
+    hold
+      error(<compile/mill-legacy.ts has been retired; run without --reference>)
+      exit(1)
+
+  save root, term-root()
+  save mill-dir, path-join(root, <deck/grammar/code/tree>)
+  save deck-dir, path-join(root, <deck>)
+  save code-roots, make-code-roots()
+  save root-lookup
+    task
+      take dir, like text
+      like text
+      back code-root-on-disk(code-roots, dir)
+
+  save grammar, load-role-grammar(mill-dir, <code>, root-lookup)
+  walk grammar/problems
+    take problem
+    log(<  grammar problem: {problem}>)
+
+  # Baked grammar freshness (mill-grammar.tree holds baked-read-text, mill-grammar-source.tree holds baked-mine-text + baked-mint-text)
+  save mine-source, baked-mine-text()
+  save mint-source, baked-mint-text()
+  save baked-mine, parse(make(token-source, bind(file, <baked-mine.tree>), bind(text, mine-source)))
+  save baked-mint, parse(make(token-source, bind(file, <baked-mint.tree>), bind(text, mint-source)))
+  save baked-fresh
+    and
+      and(is-equal(mine-source, grammar/mine-text), is-equal(mint-source, grammar/mint-text))
+      is-equal(baked-read-text(), grammar-read-text(grammar/mine-text, grammar/mint-text))
+
+  save fresh-label, <STALE, re-run it>
+  fork test, baked-fresh
+    hold
+      save fresh-label, <current>
+  log(<  baked grammar (pnpm term:mill-bundle): {fresh-label}>)
+
+  fork test, or(not(baked-mine/ok), not(baked-mint/ok))
+    hold
+      log(<  the baked grammar does not parse>)
+
+  save report, check-grammar(grammar/mine, grammar/mint, grammar/collisions/length)
+
+  log(<mint-parity: grammar>)
+  log(<  rules: {report/mine-rules} mine, {report/mint-rules} mint>)
+  log(<  name collisions: {report/collisions}>)
+
+  walk grammar/collisions
+    take col, like grammar-collision
+    save rel-files, make list
+    walk col/files
+      take cf
+      rel-files/push(relative-path(mill-dir, cf))
+    log(<    {col/half} {col/name}: {list-join(rel-files, <, >)}>)
+
+  log(<  mine rules with no mint: {report/missing-mints/length}>)
+  fork test, is-above(report/missing-mints/length, 0)
+    hold
+      log(<    {list-join(report/missing-mints, <, >)}>)
+
+  log(<  mints referenced but unreachable: {report/dangling-mints/length}>)
+  fork test, is-above(report/dangling-mints/length, 0)
+    hold
+      log(<    {list-join(report/dangling-mints, <, >)}>)
+
+  save dropped-sites, 0
+  walk report/unread-sites
+    take entry, like unread-entry
+    save dropped-sites, add(dropped-sites, entry/sites/length)
+  log(<  sites filled but never read (content dropped): {dropped-sites} across {report/unread-sites/length} rules>)
+
+  save max-show, 12
+  fork test, verbose
+    hold
+      save max-show, 999
+
+  save shown-unread, 0
+  walk report/unread-sites
+    take entry, like unread-entry
+    fork test, is-below(shown-unread, max-show)
+      hold
+        log(<    {entry/rule}: {list-join(entry/sites, <, >)}>)
+    save shown-unread, add(shown-unread, 1)
+
+  save dead-count, 0
+  walk report/dead-cases
+    take entry, like dead-entry
+    save dead-count, add(dead-count, entry/cases/length)
+  log(<  mint cases reading a site the mine never fills: {dead-count} across {report/dead-cases/length} rules>)
+
+  save shown-dead, 0
+  walk report/dead-cases
+    take entry, like dead-entry
+    fork test, is-below(shown-dead, max-show)
+      hold
+        log(<    {entry/rule}: {list-join(entry/cases, <, >)}>)
+    save shown-dead, add(shown-dead, 1)
+
+  save shadowed, shadowed-alternatives(grammar/mine)
+  log(<  alternatives a greedy one makes unreachable: {shadowed/length}>)
+  save shown-shadow, 0
+  walk shadowed
+    take line
+    fork test, is-below(shown-shadow, max-show)
+      hold
+        log(<    {line}>)
+    save shown-shadow, add(shown-shadow, 1)
+
+  # ---- programs ----
+
+  save parsed-mine, parse(make(token-source, bind(file, <mine.tree>), bind(text, grammar/mine-text)))
+  save lean-map, make hash
+  walk read-lean-rules(parsed-mine/tree)
+    take lr
+    save lean-map/{lr}, true
+
+  save lean-grammar
+    make mint-grammar
+      bind mine, grammar/mine
+      bind mint, grammar/mint
+      bind lean, lean-map
+
+  save roles, make hash
+  save leans, make hash
+  save files, make list
+
+  walk packages-under(deck-dir)
+    take pkg
+    save pkg-dir, path-join(deck-dir, pkg)
+    save code-dir, path-join(pkg-dir, <code>)
+    fork test, not(path-exists(code-dir))
+      hold
+        turn next
+    save pkg-rules, load-package-roles(pkg-dir)
+    walk walk-tree-files(code-dir)
+      take file
+      save rm, match-package-role(pkg-rules, file)
+      save roles/{file}, rm/role
+      save leans/{file}, rm/lean
+      files/push(file)
+
+  save same, 0
+  save draft, 0
+  save parse-fail, 0
+  save bridge-fail, 0
+  save skipped, make list
+  save blockers, make hash
+  save blocker-file, make hash
+  save empty-templates, make hash
+  save empty-enums, make hash
+
+  walk files
+    take file
+    fork test, and(is-unequal(only, <>), not(text-contains(file, only)))
+      hold
+        turn next
+
+    save rel, relative-path(deck-dir, file)
+    save source, read-file(file)
+    fork test, has-draft-marker(source)
+      hold
+        save draft, add(draft, 1)
+        turn next
+
+    save role-name, <>
+    fork test, roles/has(file)
+      hold
+        save role-name, roles/get(file)
+    save is-lean, false
+    fork test, leans/has(file)
+      hold
+        save is-lean, leans/get(file)
+
+    save as-built, buildable-text(file, source, role-name)
+    fork test, as-built/refused
+      hold
+        skipped/push(<{rel}: a grammar the build refuses ({list-join(as-built/faults, <, >)})>)
+        turn next
+
+    save text, as-built/text
+    save skip-reason, named-skip-reason(rel)
+    fork test, and(is-equal(skip-reason, <>), in-style-dialect(text))
+      hold
+        save skip-reason, <the face / tone look dialect, which the code role does not read>
+    fork test, is-unequal(skip-reason, <>)
+      hold
+        skipped/push(<{rel}: {skip-reason}>)
+        turn next
+
+    save parsed, parse(make(token-source, bind(file, file), bind(text, text)))
+    fork test, not(parsed/ok)
+      hold
+        save parse-fail, add(parse-fail, 1)
+        save msg, <>
+        fork test, is-above(parsed/diagnostics/length, 0)
+          hold
+            save d0, list-get(parsed/diagnostics, 0)
+            save msg, d0/message
+        log(<    parse fail  {rel}: {msg}>)
+        turn next
+
+    save empty-problems, make list
+    save expanded, expand-templates(parsed/tree, empty-templates, empty-enums, empty-problems)
+    save role-opt, make none
+    fork test, is-unequal(role-name, <>)
+      hold
+        save role-opt, make(some, role-name)
+
+    save built, mill-by-grammar(expanded, file, role-opt, lean-grammar, is-lean)
+    fork test, not(built/ok)
+      hold
+        save bridge-fail, add(bridge-fail, 1)
+        walk built/diagnostics
+          take diag
+          save reason, diag/message
+          fork test, is-equal(reason, <>)
+            hold
+              save reason, <unknown>
+          save prev, 0
+          fork test, blockers/has(reason)
+            hold
+              save prev, blockers/get(reason)
+          save blockers/{reason}, add(prev, 1)
+          fork test, not(blocker-file/has(reason))
+            hold
+              save blocker-file/{reason}, rel
+        turn next
+
+    save same, add(same, 1)
+
+  log(<>)
+  log(<mint-parity: programs>)
+  log(<  {same} built, {bridge-fail} the grammar could not build, {parse-fail} parse fail, {draft} draft-skipped, {skipped/length} named skips  (--reference also diffs the retired reader)>)
+
+  walk skipped
+    take reason
+    log(<    skip  {reason}>)
+
+  save blocker-keys, blockers/keys()
+  fork test, is-above(blocker-keys/length, 0)
+    hold
+      save rows, make list
+      walk blocker-keys
+        take reason
+        save bfile, <?>
+        fork test, blocker-file/has(reason)
+          hold
+            save bfile, blocker-file/get(reason)
+        rows/push(make(blocker-entry, bind(reason, reason), bind(count, blockers/get(reason)), bind(file, bfile)))
+      save sorted-rows, list-sort(rows, compare-blockers-desc)
+      save max-blockers, 20
+      fork test, verbose
+        hold
+          save max-blockers, 999
+      log(<>)
+      log(<  what the bridge cannot build yet, by how often it blocks a file:>)
+      save bidx, 0
+      walk sorted-rows
+        take row, like blocker-entry
+        fork test, is-below(bidx, max-blockers)
+          hold
+            log(<    {pad-left(<{row/count}>, 5, < >)}  {row/reason}  (e.g. {row/file})>)
+        save bidx, add(bidx, 1)
+
+  save failed
+    or
+      not(baked-fresh)
+      or
+        is-above(report/collisions, 0)
+        or
+          is-above(grammar/problems/length, 0)
+          or(is-above(bridge-fail, 0), is-above(parse-fail, 0))
+
+  # Keep limit referenced cleanly for CLI parity with task/term/mint-parity.ts
+  fork test, is-below(limit, 0)
+    hold
+      noop()
+
+  save fail-count, add(bridge-fail, parse-fail)
+  log(<>)
+  log(<mint-parity: {same} pass, {fail-count} fail, {draft} draft-skipped, {skipped/length} named skips>)
+
+  fork test, failed
+    hold
+      exit(1)
+
+# Verify code-role mine/mint grammar completeness, baked-grammar freshness, and corpus milling parity
+hook mint-parity
+  # Substring filter on package file paths
+  take only
+    like text
+    bind <>
+  # Maximum number of difference blocks to print
+  take limit
+    like number
+    bind code 8
+  # Show all unread sites, dead cases, shadowed alternatives, and blockers
+  take verbose
+    like boolean
+    bind code false
+  # Legacy retired hand-mill diff flag (refuses cleanly with retired notice)
+  take reference
+    like boolean
+    bind code false
+  task mint-parity-command
