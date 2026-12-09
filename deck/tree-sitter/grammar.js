@@ -95,6 +95,7 @@ module.exports = grammar({
     $._paren_enter,
     $._paren_close,
     $._paren_text_content,
+    $._paren_math_content,
     $._paren_pattern_content,
     $._paren_double_content,
     $._inline_text_start,
@@ -752,7 +753,7 @@ module.exports = grammar({
 
     _math_inline_body: $ => repeat1(choice(
       $.escape_sequence,
-      alias($.immediate_interpolation, $.interpolation),
+      alias($.immediate_single_interpolation, $.interpolation),
       $._math_content,
       alias($.literal_backslash, $._math_content),
     )),
@@ -761,10 +762,18 @@ module.exports = grammar({
     grammar_literal: $ => prec(5, choice(
       seq(
         optional('role'),
-        field('name', alias(choice('text', 'math'), $.identifier)),
+        field('name', alias('text', $.identifier)),
         token.immediate('('),
         $._paren_enter,
         optional(field('body', alias($._paren_text_body, $.grammar_body))),
+        alias($._paren_close, ')'),
+      ),
+      seq(
+        optional('role'),
+        field('name', alias('math', $.identifier)),
+        token.immediate('('),
+        $._paren_enter,
+        optional(field('body', alias($._paren_math_body, $.grammar_body))),
         alias($._paren_close, ')'),
       ),
       seq(
@@ -790,6 +799,13 @@ module.exports = grammar({
       alias($.immediate_interpolation, $.interpolation),
       $._paren_text_content,
       alias($.literal_backslash, $._paren_text_content),
+    )),
+
+    _paren_math_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_single_interpolation, $.interpolation),
+      $._paren_math_content,
+      alias($.literal_backslash, $._paren_math_content),
     )),
 
     _paren_pattern_body: $ => repeat1(choice(
@@ -878,6 +894,12 @@ module.exports = grammar({
     immediate_interpolation: $ => choice(
       seq(token.immediate('{{'), $._interpolation_body, '}}'),
       seq(token.immediate('{'), $._interpolation_body, '}'),
+    ),
+
+    immediate_single_interpolation: $ => seq(
+      token.immediate('{'),
+      $._interpolation_body,
+      '}',
     ),
 
     immediate_double_interpolation: $ => seq(

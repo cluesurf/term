@@ -13,6 +13,7 @@ enum TokenType {
   PAREN_ENTER,
   PAREN_CLOSE,
   PAREN_TEXT_CONTENT,
+  PAREN_MATH_CONTENT,
   PAREN_PATTERN_CONTENT,
   PAREN_DOUBLE_CONTENT,
   INLINE_TEXT_START,
@@ -111,6 +112,57 @@ static bool is_interpolation_ahead(
 }
 
 /*
+ * Inspect `{` inside `math(...)` or `$...$`.
+ * Marks end immediately after the single `{` so non-interpolations (including
+ * nested sets like `{{a, b}, {c, d}}`) consume only one literal `{` at a time.
+ * Returns true ONLY for single-brace bare Term identifiers `{ident}`.
+ */
+static bool is_math_interpolation_ahead(TSLexer *lexer) {
+  if (lexer->lookahead != '{') {
+    return false;
+  }
+  advance(lexer);
+  lexer->mark_end(lexer);
+
+  if (lexer->lookahead == '{') {
+    return false;
+  }
+
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+    advance(lexer);
+  }
+
+  int32_t c = lexer->lookahead;
+  if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) {
+    return false;
+  }
+  advance(lexer);
+
+  bool prev_dash = false;
+  while (!lexer->eof(lexer)) {
+    c = lexer->lookahead;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_ascii_digit(c)) {
+      prev_dash = false;
+      advance(lexer);
+    } else if (c == '-' && !prev_dash) {
+      prev_dash = true;
+      advance(lexer);
+    } else {
+      break;
+    }
+  }
+  if (prev_dash) {
+    return false;
+  }
+
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+    advance(lexer);
+  }
+
+  return lexer->lookahead == '}';
+}
+
+/*
  * Scan single-line quoted content inside `'...'` or `$...$`.
  * Stops on delimiter, `\`, `\r`, `\n`, EOF, or an interpolation `{...}`.
  */
@@ -120,6 +172,7 @@ static bool scan_quoted_content(
   enum TokenType token_type
 ) {
   bool has_content = false;
+  bool math_mode = (token_type == MATH_CONTENT);
 
   while (!lexer->eof(lexer)) {
     int32_t c = lexer->lookahead;
@@ -131,7 +184,8 @@ static bool scan_quoted_content(
       if (has_content) {
         break;
       }
-      if (is_interpolation_ahead(lexer, false, true)) {
+      if (math_mode ? is_math_interpolation_ahead(lexer)
+                    : is_interpolation_ahead(lexer, false, true)) {
         return false;
       }
       lexer->result_symbol = token_type;
@@ -162,7 +216,8 @@ static bool scan_paren_content(
   enum TokenType token_type,
   bool verbatim_escapes,
   bool double_only,
-  bool allow_bare_int
+  bool allow_bare_int,
+  bool math_mode
 ) {
   if (scanner->paren_len == 0) {
     return false;
@@ -207,7 +262,8 @@ static bool scan_paren_content(
       if (has_content) {
         break;
       }
-      if (is_interpolation_ahead(lexer, double_only, allow_bare_int)) {
+      if (math_mode ? is_math_interpolation_ahead(lexer)
+                    : is_interpolation_ahead(lexer, double_only, allow_bare_int)) {
         return false;
       }
       lexer->result_symbol = token_type;
@@ -636,19 +692,24 @@ bool tree_sitter_tree_external_scanner_scan(
 
   /* 3. Balanced-paren grammar literal content & closing `)`. */
   if (valid_symbols[PAREN_TEXT_CONTENT] ||
+      valid_symbols[PAREN_MATH_CONTENT] ||
       valid_symbols[PAREN_PATTERN_CONTENT] ||
       valid_symbols[PAREN_DOUBLE_CONTENT] ||
       valid_symbols[PAREN_CLOSE]) {
     if (valid_symbols[PAREN_TEXT_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_TEXT_CONTENT, false, false, true)) {
+      if (scan_paren_content(scanner, lexer, PAREN_TEXT_CONTENT, false, false, true, false)) {
+        return true;
+      }
+    } else if (valid_symbols[PAREN_MATH_CONTENT]) {
+      if (scan_paren_content(scanner, lexer, PAREN_MATH_CONTENT, false, false, false, true)) {
         return true;
       }
     } else if (valid_symbols[PAREN_PATTERN_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_PATTERN_CONTENT, true, false, false)) {
+      if (scan_paren_content(scanner, lexer, PAREN_PATTERN_CONTENT, true, false, false, false)) {
         return true;
       }
     } else if (valid_symbols[PAREN_DOUBLE_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_DOUBLE_CONTENT, true, true, true)) {
+      if (scan_paren_content(scanner, lexer, PAREN_DOUBLE_CONTENT, true, true, true, false)) {
         return true;
       }
     }
