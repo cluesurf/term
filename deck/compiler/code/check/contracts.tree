@@ -44,6 +44,8 @@ load ../compile/node
   find expression
   find statement
   find type
+  find binding
+  find function-param
   find value-branch
   find field-value
   find map-entry
@@ -1607,10 +1609,392 @@ task reads-only-params
         back false
   back true
 
+# ---- natural-number & contract-escape helpers ----
+
+task is-natural-param
+  take p, like function-param
+  like boolean
+  mark private
+
+  sift p/refine
+    case some
+      link refinement
+      back true
+    case none
+      back false
+
+task is-natural-result
+  take width, like text
+  like boolean
+  mark private
+
+  back is-equal(width, <natural-number>)
+
+task is-have-guarded
+  take tasks, like contract-tasks
+  take name, like text
+  like boolean
+  mark private
+
+  save pos, function-named(tasks, name)
+  fork test, is-below(pos, 0)
+    hold
+      back false
+  sift function-at(tasks, pos)
+    case function
+      back is-above(have/length, 0)
+    miss
+      back false
+
+task is-function-ref
+  take bound, like maybe, like binding
+  like boolean
+  mark private
+
+  sift bound
+    case some
+      link kind
+      sift kind
+        case parameter
+          back false
+        case local
+          back false
+        case builtin
+          back false
+        miss
+          back true
+    case none
+      back true
+
+task escape-hold-of
+  take callee-name, like text
+  take at, like span
+  like statement
+  mark private
+
+  save denied
+    make expression/boolean
+      bind value, false
+      bind span, at
+  save origin, make need
+  back
+    make statement/hold
+      bind expr, denied
+      bind name, <contract-escape:{callee-name}>
+      bind span, at
+      bind origin, make(some, origin)
+
+# detect references to a `have`-guarded task as a bare first-class value (outside direct call-callee position).
+# Closure bodies are lowered separately by `lower-closures-expr`, which checks escapes inside them in their own scope
+task escaped-contract-holds
+  take expressions, like list, like expression
+  take context, like contract-context
+  take into, like list, like statement
+  like list, like statement
+  mark private
+
+  save out, into
+  walk expressions
+    take e
+    save out, escaped-contract-walk(e, context, out)
+  back out
+
+task escaped-contract-walk
+  take node, like expression
+  take context, like contract-context
+  take into, like list, like statement
+  like list, like statement
+  mark private
+
+  save out, into
+  sift node
+    case closure
+      back out
+    case call
+      link called
+      link given
+      save direct-var, false
+      sift called
+        case variable
+          save direct-var, true
+        miss
+          save nothing, 0
+      fork test, not(direct-var)
+        hold
+          save out, escaped-contract-walk(called, context, out)
+      walk given
+        take arg
+        save out, escaped-contract-walk(arg, context, out)
+      back out
+    case variable
+      link var-name
+      link var-span
+      link var-type
+      link var-binding
+      fork test, and(is-function-ref(var-binding), is-have-guarded(context/tasks, var-name))
+        hold
+          push(out, escape-hold-of(var-name, var-span))
+      back out
+    case binary
+      link op
+      link left
+      link right
+      save out, escaped-contract-walk(left, context, out)
+      back escaped-contract-walk(right, context, out)
+    case unary
+      link op
+      link operand
+      back escaped-contract-walk(operand, context, out)
+    case member
+      link target
+      link member-name
+      link member-index
+      save out, escaped-contract-walk(target, context, out)
+      sift member-index
+        case some
+          link at
+          save out, escaped-contract-walk(at, context, out)
+        case none
+          save nothing, 0
+      back out
+    case record
+      link record-name
+      link fields
+      link record-span
+      link record-type
+      link positional
+      walk fields
+        take field
+        save out, escaped-contract-walk(field/value, context, out)
+      walk positional
+        take one
+        save out, escaped-contract-walk(one, context, out)
+      back out
+    case map
+      link entries
+      walk entries
+        take entry
+        save out, escaped-contract-walk(entry/key, context, out)
+        save out, escaped-contract-walk(entry/value, context, out)
+      back out
+    case array
+      link items
+      walk items
+        take item
+        save out, escaped-contract-walk(item, context, out)
+      back out
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        save out, escaped-contract-walk(branch/cond, context, out)
+        save out, escaped-contract-walk(branch/value, context, out)
+      sift otherwise
+        case some
+          link last
+          save out, escaped-contract-walk(last, context, out)
+        case none
+          save nothing, 0
+      back out
+    case await
+      link inner
+      back escaped-contract-walk(inner, context, out)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            save out, escaped-contract-walk(inner, context, out)
+          case chunk
+            save nothing, 0
+      back out
+    miss
+      back out
+
+# lower contracts inside every closure body within an expression, using a closure context (no enclosing `must`/`down`)
+task closure-context-of
+  take context, like contract-context
+  like contract-context
+  mark private
+
+  back
+    make contract-context
+      bind tasks, context/tasks
+      bind current, -1
+      bind down-at-entry, make none
+      bind tier0, context/tier0
+
+task lower-closures-expr
+  take node, like expression
+  take context, like contract-context
+  like expression
+  mark private
+
+  sift node
+    case closure
+      save copy, shallow-copy(node)
+      sift copy
+        case closure
+          save copy/body, lower-list(body, closure-context-of(context), make none)
+        miss
+          save nothing, 0
+      back copy
+    case call
+      save copy, shallow-copy(node)
+      sift copy
+        case call
+          save new-args, make list
+          walk args
+            take arg
+            push(new-args, lower-closures-expr(arg, context))
+          save copy/callee, lower-closures-expr(callee, context)
+          save copy/args, new-args
+        miss
+          save nothing, 0
+      back copy
+    case binary
+      save copy, shallow-copy(node)
+      sift copy
+        case binary
+          save copy/left, lower-closures-expr(left, context)
+          save copy/right, lower-closures-expr(right, context)
+        miss
+          save nothing, 0
+      back copy
+    case unary
+      save copy, shallow-copy(node)
+      sift copy
+        case unary
+          save copy/operand, lower-closures-expr(operand, context)
+        miss
+          save nothing, 0
+      back copy
+    case array
+      save copy, shallow-copy(node)
+      sift copy
+        case array
+          save new-items, make list
+          walk items
+            take item
+            push(new-items, lower-closures-expr(item, context))
+          save copy/items, new-items
+        miss
+          save nothing, 0
+      back copy
+    case map
+      save copy, shallow-copy(node)
+      sift copy
+        case map
+          save new-entries, make list
+          walk entries
+            take entry
+            save made
+              make map-entry
+                bind key, lower-closures-expr(entry/key, context)
+                bind value, lower-closures-expr(entry/value, context)
+            push(new-entries, made)
+          save copy/entries, new-entries
+        miss
+          save nothing, 0
+      back copy
+    case record
+      save copy, shallow-copy(node)
+      sift copy
+        case record
+          save new-fields, make list
+          walk fields
+            take field
+            save made
+              make field-value
+                bind name, field/name
+                bind value, lower-closures-expr(field/value, context)
+            push(new-fields, made)
+          save copy/fields, new-fields
+          save new-positional, make list
+          walk positional
+            take one
+            push(new-positional, lower-closures-expr(one, context))
+          fork test, is-above(new-positional/length, 0)
+            hold
+              save copy/positional, new-positional
+        miss
+          save nothing, 0
+      back copy
+    case member
+      save copy, shallow-copy(node)
+      sift copy
+        case member
+          save copy/target, lower-closures-expr(target, context)
+          sift index
+            case some
+              link at
+              save lowered-at, lower-closures-expr(at, context)
+              save copy/index, make(some, lowered-at)
+            case none
+              save nothing, 0
+        miss
+          save nothing, 0
+      back copy
+    case await
+      save copy, shallow-copy(node)
+      sift copy
+        case await
+          save copy/expr, lower-closures-expr(expr, context)
+        miss
+          save nothing, 0
+      back copy
+    case conditional
+      save copy, shallow-copy(node)
+      sift copy
+        case conditional
+          save new-branches, make list
+          walk branches
+            take branch
+            save made
+              make value-branch
+                bind cond, lower-closures-expr(branch/cond, context)
+                bind value, lower-closures-expr(branch/value, context)
+            push(new-branches, made)
+          save copy/branches, new-branches
+          sift otherwise
+            case some
+              link last
+              save lowered-last, lower-closures-expr(last, context)
+              save copy/otherwise, make(some, lowered-last)
+            case none
+              save nothing, 0
+        miss
+          save nothing, 0
+      back copy
+    case template
+      save copy, shallow-copy(node)
+      sift copy
+        case template
+          save new-parts, make list
+          walk parts
+            take part
+            sift part
+              case value
+                link inner
+                push(new-parts, value-part(lower-closures-expr(inner, context)))
+              case chunk
+                link text-value
+                push(new-parts, chunk-part(text-value))
+          save copy/parts, new-parts
+        miss
+          save nothing, 0
+      back copy
+    miss
+      back node
+
 # ---- what a statement owes ----
 
-# what a statement's own expressions owe before it runs: each callee's `have`, the measure of a self-call, and (when
-# tier 0 is on) every list read and division in them
+# what a statement's own expressions owe before it runs: each callee's `have`, natural-number parameter bounds,
+# uncontracted escape of a `have`-guarded task, the measure of a self-call, and (when tier 0 is on) every list read
+# and division in them
 task owed-at
   take expressions, like list, like expression
   take context, like contract-context
@@ -1625,28 +2009,33 @@ task owed-at
       walk expressions
         take one
         obligations-in(one, guards, own, context/tasks)
-      # an accessor's own obligations over its parameters are its callers' (lifted-of), so they are not owed here
-      save lifted, lifted-of(context/current, context/tasks)
-      save current, function-at(context/tasks, context/current)
-      walk own
-        take s
-        save kept, true
-        fork test, is-above(lifted/length, 0)
-          hold
-            sift s
-              case hold
-                link claim
-                fork test, reads-only-params(claim, current)
-                  hold
-                    save kept, false
-              miss
-                save nothing, 0
-        fork test, kept
-          hold
-            push(owed, s)
+      fork test, is-minimum(context/current, 0)
+        hold
+          # an accessor's own obligations over its parameters are its callers' (lifted-of), so they are not owed here
+          save lifted, lifted-of(context/current, context/tasks)
+          save current, function-at(context/tasks, context/current)
+          walk own
+            take s
+            save kept, true
+            fork test, is-above(lifted/length, 0)
+              hold
+                sift s
+                  case hold
+                    link claim
+                    fork test, reads-only-params(claim, current)
+                      hold
+                        save kept, false
+                  miss
+                    save nothing, 0
+            fork test, kept
+              hold
+                push(owed, s)
+        miss
+          append-all(owed, own)
   back owed
 
-# the holds a statement's own expressions owe at their calls: each callee's `have`, and the measure of a self-call
+# the holds a statement's own expressions owe at their calls: each callee's `have`, each natural-number parameter's
+# `arg >= 0` bound, uncontracted escapes of `have`-guarded tasks, and the measure of a self-call
 task owed-at-calls
   take expressions, like list, like expression
   take context, like contract-context
@@ -1675,7 +2064,15 @@ task owed-at-calls
                       take precondition
                       save origin, make need
                       push(owed, hold-of(substitute(precondition, bound), origin, at))
-                    fork test, is-equal(position, context/current)
+                    save param-at, 0
+                    walk params
+                      take param
+                      fork test, and(is-natural-param(param), is-below(param-at, given/length))
+                        hold
+                          save origin, make need
+                          push(owed, hold-of(at-least-zero(get(given, param-at), at), origin, at))
+                      save param-at, add(param-at, 1)
+                    fork test, and(is-minimum(context/current, 0), is-equal(position, context/current))
                       hold
                         sift down
                           case some
@@ -1696,12 +2093,14 @@ task owed-at-calls
             save nothing, 0
       miss
         save nothing, 0
+  save owed, escaped-contract-holds(expressions, context, owed)
   back owed
 
-# the facts a bound or assignment `x = call f(args)` may assume afterwards: f's `must` lines, with `back` as x and
-# each parameter as its argument, each a `given` hold in line after it. Empty unless the value is exactly a call to a
-# task of the program that carries a `must`. An argument that reads x itself is the OLD x, which the write replaced, so
-# such a promise is about a value nothing names any more and is dropped
+# the facts a bound or assignment `x = call f(args)` may assume afterwards: f's `must` lines (and `back >= 0` for a
+# `like natural-number` return), with `back` as x and each parameter as its argument, each a `given` hold in line after
+# it. Empty unless the value is exactly a call to a task of the program that carries a `must` or natural-number result.
+# An argument that reads x itself is the OLD x, which the write replaced, so such a promise is about a value nothing
+# names any more and is dropped
 task promised-by
   take written, like text
   take init, like expression
@@ -1730,6 +2129,9 @@ task promised-by
               walk written-promises
                 take one
                 push(promises, one)
+              fork test, is-natural-result(result-width)
+                hold
+                  push(promises, at-least-zero(variable-of(<back>, at), at))
               fork test, is-equal(promises/length, 0)
                 hold
                   back out
@@ -1958,7 +2360,14 @@ task lower-list
           link let-mutable
           link let-span
           append-all(out, owed-at(one-of(let-init), context, make list))
-          push(out, statement)
+          save lowered-init, lower-closures-expr(let-init, context)
+          save copy, shallow-copy-statement(statement)
+          sift copy
+            case let
+              save copy/init, lowered-init
+            miss
+              save nothing, 0
+          push(out, copy)
           append-all(out, promised-by(let-name, let-init, let-span, context))
         case assign
           link assign-target
@@ -1982,7 +2391,16 @@ task lower-list
                       save nothing, 0
                 miss
                   save nothing, 0
-          push(out, statement)
+          save lowered-target, lower-closures-expr(assign-target, context)
+          save lowered-value, lower-closures-expr(assign-value, context)
+          save copy, shallow-copy-statement(statement)
+          sift copy
+            case assign
+              save copy/target, lowered-target
+              save copy/value, lowered-value
+            miss
+              save nothing, 0
+          push(out, copy)
           sift assign-target
             case variable
               link target-name
@@ -1999,7 +2417,14 @@ task lower-list
           link effect
           link effect-span
           append-all(out, owed-at(one-of(effect), context, make list))
-          push(out, statement)
+          save lowered-effect, lower-closures-expr(effect, context)
+          save copy, shallow-copy-statement(statement)
+          sift copy
+            case expression
+              save copy/expr, lowered-effect
+            miss
+              save nothing, 0
+          push(out, copy)
           walk promised-by(<back>, effect, effect-span, context)
             take given
             sift given
@@ -2013,7 +2438,14 @@ task lower-list
         case throw
           link thrown
           append-all(out, owed-at(one-of(thrown), context, make list))
-          push(out, statement)
+          save lowered-thrown, lower-closures-expr(thrown, context)
+          save copy, shallow-copy-statement(statement)
+          sift copy
+            case throw
+              save copy/value, lowered-thrown
+            miss
+              save nothing, 0
+          push(out, copy)
         case return
           link sent-back
           link return-span
@@ -2023,25 +2455,31 @@ task lower-list
             case some
               link sent
               append-all(out, owed-at(one-of(sent), context, make list))
-              save current, function-at(context/tasks, context/current)
+              save lowered-sent, lower-closures-expr(sent, context)
               save sent-width, <>
               save sent-type, make none
               save musts, make list
-              sift current
-                case function
-                  link result
-                  link result-width
-                  link must
-                  fork test, is-unequal(result-width, <>)
-                    hold
-                      save sent-width, result-width
-                  save sent-type, result
-                  save promises, read must
-                  walk promises
-                    take one
-                    push(musts, one)
-                miss
-                  save nothing, 0
+              fork test, is-minimum(context/current, 0)
+                hold
+                  save current, function-at(context/tasks, context/current)
+                  sift current
+                    case function
+                      link result
+                      link result-width
+                      link must
+                      fork test, is-unequal(result-width, <>)
+                        hold
+                          save sent-width, result-width
+                      save sent-type, result
+                      save promises, read must
+                      walk promises
+                        take one
+                        push(musts, one)
+                      fork test, is-natural-result(result-width)
+                        hold
+                          push(musts, at-least-zero(variable-of(<back>, return-span), return-span))
+                    miss
+                      save nothing, 0
               # a width-typed result is owed where it is sent back, as a width-typed argument is at a call. A literal
               # is held to it by check/literals.ts
               fork test, and(and(context/tier0, context/tasks/widths), and(is-unequal(sent-width, <>), not(is-integer-literal(sent))))
@@ -2055,7 +2493,13 @@ task lower-list
                       save nothing, 0
               fork test, is-equal(musts/length, 0)
                 hold
-                  push(out, statement)
+                  save copy, shallow-copy-statement(statement)
+                  sift copy
+                    case return
+                      save copy/value, make(some, lowered-sent)
+                    miss
+                      save nothing, 0
+                  push(out, copy)
                 miss
                   # `back` names the value being returned, inside a `must`. It is bound once, so the value is
                   # computed once
@@ -2076,7 +2520,7 @@ task lower-list
                   save bound, make hash
                   save back-key, <back>
                   save bound/{back-key}, back-of
-                  push(out, let-of(back-name, sent, return-span))
+                  push(out, let-of(back-name, lowered-sent, return-span))
                   walk musts
                     take one
                     save origin, make must
@@ -2125,7 +2569,7 @@ task lower-list
                 take branch
                 save made
                   make statement-branch
-                    bind cond, branch/cond
+                    bind cond, lower-closures-expr(branch/cond, context)
                     bind body, lower-list(branch/body, context, turn)
                 push(new-branches, made)
               save copy/branches, new-branches
@@ -2147,6 +2591,7 @@ task lower-list
           save copy, shallow-copy-statement(statement)
           sift copy
             case match
+              save copy/subject, lower-closures-expr(match-subject, context)
               save new-cases, make list
               walk match-cases
                 take arm
@@ -2258,12 +2703,14 @@ task lower-walk
     take one
     push(invariants, one)
   save roams, false
-  sift function-at(context/tasks, context/current)
-    case function
-      link fn-name
-      save roams, is-equal(roam, true)
-    miss
-      save nothing, 0
+  fork test, is-minimum(context/current, 0)
+    hold
+      sift function-at(context/tasks, context/current)
+        case function
+          link fn-name
+          save roams, is-equal(roam, true)
+        miss
+          save nothing, 0
   # TERMINATION BY DEFAULT: a `walk test` with no `down` of its own gets one inferred from its condition (`i < n`
   # falls as `n - i`), owed as tier 0. A condition with no such shape owes an obligation nothing proves, so a walk
   # nobody showed to end is counted rather than passed. A task marked `roam` runs forever on purpose
@@ -2555,12 +3002,19 @@ task has-contracts
     take one
     sift one
       case function
-        link have
-        link must
-        link down
-        fork test, or(or(is-above(have/length, 0), is-above(must/length, 0)), is-down(down))
+        link fn-name
+        link fn-params
+        link fn-body
+        link fn-result
+        link fn-result-width
+        fork test, or(or(is-above(have/length, 0), is-above(must/length, 0)), or(is-down(down), is-natural-result(fn-result-width)))
           hold
             back true
+        walk fn-params
+          take p
+          fork test, is-natural-param(p)
+            hold
+              back true
       case while
         link must
         link down

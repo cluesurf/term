@@ -23,6 +23,12 @@ load ../parser/diagnostic
 
 load ../compile/node
   find statement
+  find type
+  find mask-task
+  find generic-param
+
+load ../compile/type-text
+  find show-type
 
 load ./unfolding
   find scope-noted
@@ -34,6 +40,9 @@ load ./instance-search
   find all-generic-bounds
   find type-key
   find effective-priority
+  find instance-meta
+  find instances-overlap
+  find instantiate-pattern
 
 task has-text
   take values, like list, like text
@@ -96,6 +105,360 @@ task refusal
       bind hint, hint
   back diagnose(name, input)
 
+task file-or
+  take at, like span
+  take fallback, like text
+  like text
+  mark private
+
+  sift at/file
+    case some
+      link named-file
+      back named-file
+    case none
+      back fallback
+
+task normalize-trait-type
+  take ty, like type
+  take aliases, like hash, like text, like type
+  take depth, like number
+  like type
+  mark private
+
+  fork test, is-above(depth, 16)
+    hold
+      back ty
+  sift ty
+    case named
+      link t-name
+      link t-args
+      fork test, and(is-equal(t-args/length, 0), aliases/has(t-name))
+        hold
+          back normalize-trait-type(aliases/get(t-name), aliases, add(depth, 1))
+      fork test, is-equal(t-args/length, 0)
+        hold
+          fork test, or(is-equal(t-name, <number>), or(is-equal(t-name, <integer>), is-equal(t-name, <size>)))
+            hold
+              back make type/number
+          fork test, or(is-equal(t-name, <u8>), or(is-equal(t-name, <u16>), or(is-equal(t-name, <u32>), is-equal(t-name, <u64>))))
+            hold
+              back make type/number
+          fork test, or(is-equal(t-name, <i8>), or(is-equal(t-name, <i16>), or(is-equal(t-name, <i32>), is-equal(t-name, <i64>))))
+            hold
+              back make type/number
+          fork test, or(is-equal(t-name, <float>), or(is-equal(t-name, <f32>), is-equal(t-name, <f64>)))
+            hold
+              back make type/float
+          fork test, or(is-equal(t-name, <text>), is-equal(t-name, <string>))
+            hold
+              back make type/string
+          fork test, is-equal(t-name, <boolean>)
+            hold
+              back make type/boolean
+          fork test, or(is-equal(t-name, <unit>), is-equal(t-name, <void>))
+            hold
+              back make type/unit
+          fork test, is-equal(t-name, <bytes>)
+            hold
+              back make type/bytes
+          back ty
+      fork test, and(is-equal(t-name, <list>), is-equal(t-args/length, 1))
+        hold
+          back
+            make type/array
+              bind element, normalize-trait-type(get(t-args, 0), aliases, add(depth, 1))
+      fork test, and(is-equal(t-name, <hash>), is-equal(t-args/length, 2))
+        hold
+          back
+            make type/map
+              bind key, normalize-trait-type(get(t-args, 0), aliases, add(depth, 1))
+              bind value, normalize-trait-type(get(t-args, 1), aliases, add(depth, 1))
+      save norm-args, make list
+      walk t-args
+        take a
+        push(norm-args, normalize-trait-type(a, aliases, add(depth, 1)))
+      back
+        make type/named
+          bind name, t-name
+          bind args, norm-args
+    case array
+      link el
+      back
+        make type/array
+          bind element, normalize-trait-type(el, aliases, add(depth, 1))
+    case map
+      link mk
+      link mv
+      back
+        make type/map
+          bind key, normalize-trait-type(mk, aliases, add(depth, 1))
+          bind value, normalize-trait-type(mv, aliases, add(depth, 1))
+    case function
+      link f-params
+      link f-result
+      save norm-p, make list
+      walk f-params
+        take p
+        push(norm-p, normalize-trait-type(p, aliases, add(depth, 1)))
+      back
+        make type/function
+          bind params, norm-p
+          bind result, normalize-trait-type(f-result, aliases, add(depth, 1))
+    miss
+      back ty
+
+task is-wild-trait-type
+  take ty, like type
+  take free-generics, like hash, like text, like boolean
+  like boolean
+  mark private
+
+  sift ty
+    case unknown
+      back true
+    case dynamic
+      back true
+    case variable
+      back true
+    case named
+      link t-name
+      link t-args
+      back and(is-equal(t-args/length, 0), free-generics/has(t-name))
+    miss
+      back false
+
+task trait-types-compatible
+  take expected, like type
+  take actual, like type
+  take aliases, like hash, like text, like type
+  take free-generics, like hash, like text, like boolean
+  take depth, like number
+  like boolean
+  mark private
+
+  fork test, is-above(depth, 32)
+    hold
+      back true
+  save x, normalize-trait-type(expected, aliases, 0)
+  save y, normalize-trait-type(actual, aliases, 0)
+  fork test, or(is-wild-trait-type(x, free-generics), is-wild-trait-type(y, free-generics))
+    hold
+      back true
+  sift x
+    case named
+      link x-name
+      link x-args
+      sift y
+        case named
+          link y-name
+          link y-args
+          fork test, is-unequal(x-name, y-name)
+            hold
+              back false
+          fork test, is-unequal(x-args/length, y-args/length)
+            hold
+              back or(is-equal(x-args/length, 0), is-equal(y-args/length, 0))
+          save idx, 0
+          walk test
+            hook test, is-below(idx, x-args/length)
+            hook hold
+              fork test, not(trait-types-compatible(get(x-args, idx), get(y-args, idx), aliases, free-generics, add(depth, 1)))
+                hold
+                  back false
+              save idx, add(idx, 1)
+          back true
+        miss
+          back false
+    case array
+      link x-el
+      sift y
+        case array
+          link y-el
+          back trait-types-compatible(x-el, y-el, aliases, free-generics, add(depth, 1))
+        miss
+          back false
+    case map
+      link x-k
+      link x-v
+      sift y
+        case map
+          link y-k
+          link y-v
+          back and(trait-types-compatible(x-k, y-k, aliases, free-generics, add(depth, 1)), trait-types-compatible(x-v, y-v, aliases, free-generics, add(depth, 1)))
+        miss
+          back false
+    case function
+      link x-params
+      link x-result
+      sift y
+        case function
+          link y-params
+          link y-result
+          fork test, is-unequal(x-params/length, y-params/length)
+            hold
+              back false
+          save idx, 0
+          walk test
+            hook test, is-below(idx, x-params/length)
+            hook hold
+              fork test, not(trait-types-compatible(get(x-params, idx), get(y-params, idx), aliases, free-generics, add(depth, 1)))
+                hold
+                  back false
+              save idx, add(idx, 1)
+          back trait-types-compatible(x-result, y-result, aliases, free-generics, add(depth, 1))
+        miss
+          back false
+    miss
+      back is-equal(x/kind, y/kind)
+
+task find-worn-function
+  take worn-fns, like hash, like text, like list, like statement
+  take target, like text
+  take method-name, like text
+  take inst-span, like span
+  like maybe, like statement
+  mark private
+
+  save key, <{target}:{method-name}>
+  fork test, not(worn-fns/has(key))
+    hold
+      back make none
+  save cands, worn-fns/get(key)
+  fork test, is-equal(cands/length, 1)
+    hold
+      save only-cand, get(cands, 0)
+      back make(some, only-cand)
+  walk cands
+    take cand
+    sift cand
+      case function
+        link f-name
+        link f-params
+        link f-body
+        link f-result
+        link f-rw
+        link f-gens
+        save f-span, cand/span
+        fork test, and(is-minimum(f-span/start/line, inst-span/start/line), is-maximum(f-span/end/line, inst-span/end/line))
+          hold
+            back make(some, cand)
+      miss
+        save nothing, 0
+  back make none
+
+task check-mask-task-signature
+  take target, like text
+  take mask-name, like text
+  take mask-heads, like list, like generic-param
+  take target-args, like list, like type
+  take mask-args, like list, like type
+  take inst-generics, like list, like generic-param
+  take mask-decl, like mask-task
+  take own-fn, like statement
+  take aliases, like hash, like text, like type
+  take file, like text
+  take inst-span, like span
+  like list, like diagnostic
+  mark private
+
+  save diags, make list
+  save where-file, file-or(inst-span, file)
+  sift own-fn
+    case function
+      link own-name
+      link own-params
+      link own-body
+      link own-result
+      link own-rw
+      link own-generics
+      save wanted, mask-decl/signature/params/length
+      save actual, own-params/length
+      fork test, is-unequal(actual, wanted)
+        hold
+          save plural, <s>
+          fork test, is-equal(wanted, 1)
+            hold
+              save plural, <>
+          push(diags, refusal(make(type-mismatch), where-file, inst-span, <"{target}" wears "{mask-name}", whose "{mask-decl/name}" takes {wanted} input{plural}, self first, and this "{mask-decl/name}" takes {actual}>, make none))
+          back diags
+      save self-raw
+        make type/named
+          bind name, target
+          bind args, target-args
+      save self-ty, normalize-trait-type(self-raw, aliases, 0)
+      save subst, make hash
+      save free-generics, make hash
+      save self-key, <self>
+      save subst/{self-key}, self-ty
+      walk inst-generics
+        take g
+        save free-generics/{g/name}, true
+      walk own-generics
+        take g
+        save free-generics/{g/name}, true
+      fork test, and(is-above(mask-args/length, 0), is-equal(mask-heads/length, mask-args/length))
+        hold
+          save hi, 0
+          walk mask-heads
+            take mh
+            save subst/{mh/name}, get(mask-args, hi)
+            save hi, add(hi, 1)
+        miss
+          fork test, is-above(mask-heads/length, 0)
+            hold
+              save first-head, get(mask-heads, 0)
+              save subst/{first-head/name}, self-ty
+          save mi, 0
+          walk mask-args
+            take ma
+            save hpos, add(mi, 1)
+            fork test, is-below(hpos, mask-heads/length)
+              hold
+                save mh, get(mask-heads, hpos)
+                save subst/{mh/name}, ma
+            save mi, add(mi, 1)
+      walk mask-heads
+        take mh
+        fork test, not(subst/has(mh/name))
+          hold
+            save free-generics/{mh/name}, true
+      save at, 0
+      walk mask-decl/signature/params
+        take dp
+        save op, get(own-params, at)
+        sift dp/type
+          case some
+            link dt
+            sift op/type
+              case some
+                link ot
+                save expected, instantiate-pattern(dt, subst)
+                fork test, not(trait-types-compatible(expected, ot, aliases, free-generics, 0))
+                  hold
+                    push(diags, refusal(make(type-mismatch), where-file, inst-span, <"{target}" wears "{mask-name}", whose "{mask-decl/name}" takes {show-type(expected)} as "{op/name}", and this one takes {show-type(ot)}>, make none))
+              case none
+                save nothing, 0
+          case none
+            save nothing, 0
+        save at, add(at, 1)
+      sift mask-decl/signature/result
+        case some
+          link dr
+          sift own-result
+            case some
+              link or-ty
+              save expected-ret, instantiate-pattern(dr, subst)
+              fork test, not(trait-types-compatible(expected-ret, or-ty, aliases, free-generics, 0))
+                hold
+                  push(diags, refusal(make(type-mismatch), where-file, inst-span, <"{target}" wears "{mask-name}", whose "{mask-decl/name}" answers {show-type(expected-ret)}, and this one answers {show-type(or-ty)}>, make none))
+            case none
+              save nothing, 0
+        case none
+          save nothing, 0
+    miss
+      save nothing, 0
+  back diags
+
 task check-traits
   take program, like list, like statement
   take file, like text
@@ -103,11 +466,14 @@ task check-traits
 
   save out, make list
   save table, build-search-table(program)
-  # every mask and the methods/laws it declares
+  # every mask and the methods/laws/tasks it declares, plus transparent form aliases and worn method functions
   save mask-names, make list
   save mask-methods, make list
   save mask-laws, make list
   save mask-parents-list, make list
+  save mask-stmts, make hash
+  save aliases, make hash
+  save worn-fns, make hash
   walk program
     take one
     sift one
@@ -124,6 +490,28 @@ task check-traits
           take p
           push(p-copy, p/mask)
         push(mask-parents-list, p-copy)
+        save mask-stmts/{name}, one
+      case record-type
+        sift alias
+          case some
+            link alias-ty
+            save aliases/{name}, alias-ty
+          case none
+            save nothing, 0
+      case function
+        sift method
+          case some
+            link m-of
+            save w-key, <{m-of/form}:{m-of/name}>
+            fork test, not(worn-fns/has(w-key))
+              hold
+                save bucket, make list
+                save worn-fns/{w-key}, bucket
+            save list-for-key, worn-fns/get(w-key)
+            push(list-for-key, one)
+            save worn-fns/{w-key}, list-for-key
+          case none
+            save nothing, 0
       miss
         turn next
   # the names once each, in first order, for the suggestion
@@ -157,26 +545,64 @@ task check-traits
       miss
         turn next
 
-  # coherence: a trait is implemented at most once for a type at the same mask-args and priority
-  save seen, make list
+  # coherence: a trait is implemented at most once for unifying heads at equal priority unless one is strictly more specific
+  save seen-metas, make list
   save has-pair, make hash
+  save inst-idx, 0
   walk program
     take one
     sift one
       case instance
         save pair-key, <{mask}:{target}>
         save has-pair/{pair-key}, true
-        save margs, <>
-        walk mask-args
-          take ma
-          save margs, <{margs}|{type-key(ma)}>
         save prio, effective-priority(priority)
-        save key, <{mask}:{target}{margs}@{prio}>
-        fork test, has-text(seen, key)
+        save g-copy, make list
+        walk generics
+          take g
+          push(g-copy, g)
+        save ta-copy, make list
+        walk target-args
+          take a
+          push(ta-copy, a)
+        save ma-copy, make list
+        walk mask-args
+          take a
+          push(ma-copy, a)
+        save m-copy, make list
+        walk methods
+          take m
+          push(m-copy, m)
+        save l-copy, make list
+        walk laws
+          take lw
+          push(l-copy, lw)
+        save cur-meta
+          make instance-meta
+            bind mask, mask
+            bind target, target
+            bind generics, g-copy
+            bind target-args, ta-copy
+            bind mask-args, ma-copy
+            bind methods, m-copy
+            bind laws, l-copy
+            bind priority, prio
+            bind order, inst-idx
+        save inst-idx, add(inst-idx, 1)
+        save overlapped, false
+        walk seen-metas
+          take prev-meta
+          fork test, instances-overlap(table, prev-meta, cur-meta)
+            hold
+              save overlapped, true
+              fork test, and(is-equal(prev-meta/target, target), and(is-equal(prev-meta/target-args/length, 0), is-equal(ta-copy/length, 0)))
+                hold
+                  push(out, refusal(make(duplicate-instance), file-or(span, file), span, <"{target}" implements "{mask}" more than once>, make none))
+                miss
+                  push(out, refusal(make(duplicate-instance), file-or(span, file), span, <overlapping "{mask}" instances for "{target}" and "{prev-meta/target}" at equal priority {prio}: their heads unify without either being strictly more specific>, make(some, <give one instance a higher `mark priority`, or make their target types disjoint>)))
+              halt
+        fork test, not(overlapped)
           hold
-            push(out, refusal(make(duplicate-instance), file, span, <"{target}" implements "{mask}" more than once>, make none))
-          miss
-            push(seen, key)
+            push(seen-metas, cur-meta)
         walk generics
           take generic
           walk all-generic-bounds(generic)
@@ -187,7 +613,8 @@ task check-traits
       miss
         turn next
 
-  # each instance implements every method and law of its mask (and inherited parents not already worn separately)
+  # each instance implements every method and law of its mask (and inherited parents not already worn separately),
+  # and each implemented method matches the mask's declared arity and parameter/return type compatibility
   walk program
     take one
     sift one
@@ -213,11 +640,13 @@ task check-traits
             hold
               push(missing, required-law)
         # inherited parent requirements (deduplicated across diamonds; satisfied if target also wears parent directly)
+        save ancestors-to-check, make list
         walk mask-ancestors(table, mask)
           take ancestor
           fork test, has-pair/has(<{ancestor}:{target}>)
             hold
               turn next
+          push(ancestors-to-check, ancestor)
           save anc-at, mask-at(mask-names, ancestor)
           fork test, is-minimum(anc-at, 0)
             hold
@@ -234,6 +663,39 @@ task check-traits
         fork test, is-above(missing/length, 0)
           hold
             push(out, refusal(make(incomplete-instance), file, span, <"{target}" implements "{mask}" but is missing: {join-texts(missing)}>, make none))
+        # verify method arity and parameter/return type compatibility against the mask and its inherited parents
+        save check-masks, make list
+        push(check-masks, mask)
+        walk ancestors-to-check
+          take anc-name
+          push(check-masks, anc-name)
+        walk check-masks
+          take m-name
+          fork test, not(mask-stmts/has(m-name))
+            hold
+              turn next
+          save m-stmt, mask-stmts/get(m-name)
+          sift m-stmt
+            case mask
+              link m-decl-name
+              link m-decl-methods
+              link m-decl-tasks
+              link m-decl-stub
+              link m-decl-span
+              link m-decl-row
+              link m-decl-heads
+              walk m-decl-tasks
+                take declared
+                sift find-worn-function(worn-fns, target, declared/name, span)
+                  case some
+                    link found-fn
+                    walk check-mask-task-signature(target, m-name, m-decl-heads, target-args, mask-args, generics, declared, found-fn, aliases, file, span)
+                      take diag
+                      push(out, diag)
+                  case none
+                    save nothing, 0
+            miss
+              save nothing, 0
       miss
         turn next
 

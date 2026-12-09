@@ -75,6 +75,14 @@ form judge-state
   link cofix, like hash, like text, like boolean
   link globals, like hash, like text, like kernel-value
   link meta-check-depth, like number
+  link eval-steps, like number
+  link eval-budget, like number
+  link eval-depth, like number
+
+task default-eval-budget
+  like number
+
+  back 500000
 
 task new-state
   like judge-state
@@ -97,6 +105,9 @@ task new-state
       bind cofix, make hash
       bind globals, make hash
       bind meta-check-depth, 0
+      bind eval-steps, 0
+      bind eval-budget, default-eval-budget()
+      bind eval-depth, 0
 
 task define-constant
   take st, like judge-state
@@ -197,6 +208,8 @@ task reset-definitions
   save st/struct-ctors, make hash
   save st/struct-projs, make hash
   save st/cofix, make hash
+  save st/eval-steps, 0
+  save st/eval-depth, 0
 
 task reset-metas
   take st, like judge-state
@@ -206,6 +219,8 @@ task reset-metas
   save st/meta-trail, make list
   save st/next-meta, 0
   save st/meta-check-depth, 0
+  save st/eval-steps, 0
+  save st/eval-depth, 0
 
 # A REFUSED CHECK LEAVES NO SOLUTION (term-self-host-001-0786). Every solution is pushed on the trail, so a caller that
 # tries a kernel step marks the trail first and, when the step raises or answers false, takes back every solution made
@@ -238,6 +253,45 @@ task set-unfold-fuel
   take fuel, like number
 
   save st/unfold-fuel, fuel
+
+task reset-eval-steps
+  take st, like judge-state
+
+  save st/eval-steps, 0
+  save st/eval-depth, 0
+
+task set-eval-budget
+  take st, like judge-state
+  take limit, like number
+
+  save st/eval-budget, limit
+  save st/eval-steps, 0
+  save st/eval-depth, 0
+
+task eval-steps-of
+  take st, like judge-state
+  like number
+
+  back st/eval-steps
+
+task eval-budget-of
+  take st, like judge-state
+  like number
+
+  back st/eval-budget
+
+# charge one deterministic evaluation step against the kernel budget so beta-divergent terms fail cleanly
+task tick-eval
+  take st, like judge-state
+  mark private
+
+  save next, add(st/eval-steps, 1)
+  fork test, and(is-above(st/eval-budget, 0), is-above(next, st/eval-budget))
+    hold
+      save st/eval-steps, 0
+      save st/eval-depth, 0
+      halt <kernel-fault:evaluation step budget exceeded ({st/eval-budget} steps)>
+  save st/eval-steps, next
 
 # ---- a call into the kernel, from a caller that tells its errors apart ----
 
@@ -274,16 +328,22 @@ task kernel-call
   like kernel-answer
 
   save fuel, st/unfold-fuel
+  save steps, st/eval-steps
+  save depth, st/eval-depth
   save metas, meta-mark(st)
   fork
     mark unsafe
     save value, step()
+    save st/eval-steps, steps
+    save st/eval-depth, depth
     back
       make kernel-ok
         bind value, value
   halt take
     take problem
     save st/unfold-fuel, fuel
+    save st/eval-steps, steps
+    save st/eval-depth, depth
     meta-undo(st, metas)
     sift problem
       case failure
@@ -814,6 +874,7 @@ form kernel-closure
     link right, like kernel-value
   # the second of a non-dependent product's identity: Id B p.2 q.2, whatever the argument
   case id-pair-second
+    link sigma-type, like kernel-value
     link second-type, like kernel-value
     link left, like kernel-value
     link right, like kernel-value
@@ -826,8 +887,11 @@ form kernel-closure
     link y, like kernel-value
   # the second of a dependent pair's identity at `h`: Id (B q.1) (J h motive p.2) q.2
   case id-sigma-second
+    link sigma-type, like kernel-value
     link second-type, like kernel-value
     link motive, like kernel-value
+    link left, like kernel-value
+    link right, like kernel-value
     link second-left, like kernel-value
     link second-right, like kernel-value
 
@@ -887,6 +951,12 @@ form kernel-value
     link second, like kernel-value
   case self
     link body, like kernel-closure
+  # a stuck J eliminator on a canonical observational identity proof (e.g. a lambda or pair over neutral proofs)
+  case j-elim
+    link proof, like kernel-value
+    link motive, like kernel-value
+    link base, like kernel-value
+    link spine, like list, like kernel-elim
 
 # ---- building ----
 
@@ -1161,6 +1231,18 @@ task extend-stuck
       save made
         make kernel-value/flex
           bind id, id
+          bind spine, with-elim(spine, el)
+      back make(some, made)
+    case j-elim
+      link proof
+      link motive
+      link base
+      link spine
+      save made
+        make kernel-value/j-elim
+          bind proof, proof
+          bind motive, motive
+          bind base, base
           bind spine, with-elim(spine, el)
       back make(some, made)
     miss
@@ -1447,6 +1529,13 @@ task rename-value
         make kernel-term/refl
           bind type, rename-value(st, meta-id, ren, lv, type)
           bind value, rename-value(st, meta-id, ren, lv, value)
+    case j-elim
+      link proof
+      link motive
+      link base
+      link spine
+      save head-j, t-j(rename-value(st, meta-id, ren, lv, proof), rename-value(st, meta-id, ren, lv, motive), rename-value(st, meta-id, ren, lv, base), lit-level(0))
+      back rename-spine(st, meta-id, ren, lv, head-j, spine)
 
 task rename-under
   take st, like judge-state
@@ -1684,100 +1773,168 @@ bind value-at
 
 task evaluate
   take st, like judge-state
-  take env, like list, like kernel-value
-  take trm, like kernel-term
+  take init-env, like list, like kernel-value
+  take init-trm, like kernel-term
   like kernel-value
 
-  sift trm
-    case var
-      link index
-      back value-at(env, index)
-    case meta
-      link id
-      save sp, make list
-      save flex
-        make kernel-value/flex
-          bind id, id
-          bind spine, sp
-      back force(st, flex)
-    case const
-      link name
-      save sp, make list
-      back
-        make kernel-value/rigid
-          bind name, name
-          bind spine, sp
-    case type
-      link level
-      back v-type(level)
-    case prop
-      back v-prop()
-    case sort
-      link level
-      back v-sort(level)
-    case pi
-      link mult
-      link domain
-      link codomain
-      back
-        make kernel-value/pi
-          bind mult, mult
-          bind domain, evaluate(st, env, domain)
-          bind codomain, term-closure(env, codomain)
-    case lam
-      link body
-      back v-lam(term-closure(env, body))
-    case app
-      link fun
-      link arg
-      back apply-value(st, evaluate(st, env, fun), evaluate(st, env, arg))
-    case ann
-      link term
-      back evaluate(st, env, term)
-    case id
-      link type
-      link left
-      link right
-      back id-value(st, evaluate(st, env, type), evaluate(st, env, left), evaluate(st, env, right))
-    case refl
-      link type
-      link value
-      back
-        make kernel-value/refl
-          bind type, evaluate(st, env, type)
-          bind value, evaluate(st, env, value)
-    case j
-      link proof
-      link motive
-      link base
-      back apply-j(st, evaluate(st, env, proof), evaluate(st, env, motive), evaluate(st, env, base))
-    case sigma
-      link mult
-      link domain
-      link codomain
-      back
-        make kernel-value/sigma
-          bind mult, mult
-          bind domain, evaluate(st, env, domain)
-          bind codomain, term-closure(env, codomain)
-    case pair
-      link first
-      link second
-      back
-        make kernel-value/pair
-          bind first, evaluate(st, env, first)
-          bind second, evaluate(st, env, second)
-    case fst
-      link pair
-      back apply-fst(st, evaluate(st, env, pair))
-    case snd
-      link pair
-      back apply-snd(st, evaluate(st, env, pair))
-    case self
-      link body
-      back
-        make kernel-value/self
-          bind body, term-closure(env, body)
+  save env, init-env
+  save trm, init-trm
+  save depth, st/eval-depth
+  fork test, is-above(depth, 512)
+    hold
+      save st/eval-steps, 0
+      save st/eval-depth, 0
+      halt <kernel-fault:evaluation step budget exceeded (recursion depth limit)>
+  save st/eval-depth, add(depth, 1)
+  walk test
+    hook test, true
+    hook hold
+      tick-eval(st)
+      sift trm
+        case var
+          link index
+          save st/eval-depth, depth
+          back value-at(env, index)
+        case meta
+          link id
+          save sp, make list
+          save flex
+            make kernel-value/flex
+              bind id, id
+              bind spine, sp
+          save out, force(st, flex)
+          save st/eval-depth, depth
+          back out
+        case const
+          link name
+          save sp, make list
+          save st/eval-depth, depth
+          back
+            make kernel-value/rigid
+              bind name, name
+              bind spine, sp
+        case type
+          link level
+          save st/eval-depth, depth
+          back v-type(level)
+        case prop
+          save st/eval-depth, depth
+          back v-prop()
+        case sort
+          link level
+          save st/eval-depth, depth
+          back v-sort(level)
+        case pi
+          link mult
+          link domain
+          link codomain
+          save dom-val, evaluate(st, env, domain)
+          save st/eval-depth, depth
+          back
+            make kernel-value/pi
+              bind mult, mult
+              bind domain, dom-val
+              bind codomain, term-closure(env, codomain)
+        case lam
+          link body
+          save st/eval-depth, depth
+          back v-lam(term-closure(env, body))
+        case app
+          link fun
+          link arg
+          save fn-val, force(st, evaluate(st, env, fun))
+          save arg-val, evaluate(st, env, arg)
+          sift fn-val
+            case lam
+              link body
+              sift body
+                case term-closure
+                  link cl-env
+                  link cl-body
+                  tick-eval(st)
+                  save extended, make list
+                  push(extended, arg-val)
+                  walk cl-env
+                    take one
+                    push(extended, one)
+                  save env, extended
+                  save trm, cl-body
+                  turn next
+                miss
+                  save out, apply-value(st, fn-val, arg-val)
+                  save st/eval-depth, depth
+                  back out
+            miss
+              save out, apply-value(st, fn-val, arg-val)
+              save st/eval-depth, depth
+              back out
+        case ann
+          link term
+          save trm, term
+          turn next
+        case id
+          link type
+          link left
+          link right
+          save out, id-value(st, evaluate(st, env, type), evaluate(st, env, left), evaluate(st, env, right))
+          save st/eval-depth, depth
+          back out
+        case refl
+          link type
+          link value
+          save ty-val, evaluate(st, env, type)
+          save val-val, evaluate(st, env, value)
+          save st/eval-depth, depth
+          back
+            make kernel-value/refl
+              bind type, ty-val
+              bind value, val-val
+        case j
+          link proof
+          link motive
+          link base
+          save out, apply-j(st, evaluate(st, env, proof), evaluate(st, env, motive), evaluate(st, env, base))
+          save st/eval-depth, depth
+          back out
+        case sigma
+          link mult
+          link domain
+          link codomain
+          save dom-val, evaluate(st, env, domain)
+          save st/eval-depth, depth
+          back
+            make kernel-value/sigma
+              bind mult, mult
+              bind domain, dom-val
+              bind codomain, term-closure(env, codomain)
+        case pair
+          link first
+          link second
+          save first-val, evaluate(st, env, first)
+          save second-val, evaluate(st, env, second)
+          save st/eval-depth, depth
+          back
+            make kernel-value/pair
+              bind first, first-val
+              bind second, second-val
+        case fst
+          link pair
+          save out, apply-fst(st, evaluate(st, env, pair))
+          save st/eval-depth, depth
+          back out
+        case snd
+          link pair
+          save out, apply-snd(st, evaluate(st, env, pair))
+          save st/eval-depth, depth
+          back out
+        case self
+          link body
+          save st/eval-depth, depth
+          back
+            make kernel-value/self
+              bind body, term-closure(env, body)
+  save st/eval-depth, depth
+  back v-prop()
 
 task apply-fst
   take st, like judge-state
@@ -1789,6 +1946,18 @@ task apply-fst
     case pair
       link first
       back first
+    case refl
+      link type
+      link value
+      sift force(st, type)
+        case sigma
+          link domain
+          back
+            make kernel-value/refl
+              bind type, domain
+              bind value, apply-fst(st, value)
+        miss
+          halt <kernel-fault:fst of a non-pair>
     miss
       sift extend-stuck(val, e-fst())
         case some
@@ -1808,6 +1977,18 @@ task apply-snd
     case pair
       link second
       back second
+    case refl
+      link type
+      link value
+      sift force(st, type)
+        case sigma
+          link codomain
+          back
+            make kernel-value/refl
+              bind type, close-over(st, codomain, apply-fst(st, value))
+              bind value, apply-snd(st, value)
+        miss
+          halt <kernel-fault:snd of a non-pair>
     miss
       sift extend-stuck(val, e-snd())
         case some
@@ -1901,7 +2082,8 @@ task id-value
   like kernel-value
   mark private
 
-  sift ty
+  save forced-ty, force(st, ty)
+  sift forced-ty
     case pi
       link mult
       link domain
@@ -1927,6 +2109,7 @@ task id-value
           save second-type, close-over(st, codomain, first-left)
           save second
             make kernel-closure/id-pair-second
+              bind sigma-type, forced-ty
               bind second-type, second-type
               bind left, left-value
               bind right, right-value
@@ -1944,8 +2127,11 @@ task id-value
       save motive, v-lam(outer)
       save second
         make kernel-closure/id-sigma-second
+          bind sigma-type, forced-ty
           bind second-type, second-type-at-right
           bind motive, motive
+          bind left, left-value
+          bind right, right-value
           bind second-left, second-left
           bind second-right, second-right
       back
@@ -1956,7 +2142,7 @@ task id-value
     miss
       back
         make kernel-value/id
-          bind type, ty
+          bind type, forced-ty
           bind left, left-value
           bind right, right-value
 
@@ -2012,11 +2198,24 @@ task apply-value
   take x, like kernel-value
   like kernel-value
 
+  tick-eval(st)
   save fn, force(st, given)
   sift fn
     case lam
       link body
       back close-over(st, body, x)
+    case refl
+      link type
+      link value
+      sift force(st, type)
+        case pi
+          link codomain
+          back
+            make kernel-value/refl
+              bind type, close-over(st, codomain, x)
+              bind value, apply-value(st, value, x)
+        miss
+          halt <kernel-fault:applied a non-function>
     case rigid
       link name
       link spine
@@ -2257,6 +2456,27 @@ task reduce-quotient
     miss
       back make none
 
+# whether a value is observationally reflexivity: bare `refl`, a pointwise `refl` lambda, or a pair of `refl` proofs
+task is-refl-value
+  take st, like judge-state
+  take given, like kernel-value
+  like boolean
+  mark private
+
+  save val, force(st, given)
+  sift val
+    case refl
+      back true
+    case lam
+      link body
+      back is-refl-value(st, close-over(st, body, neutral-var(-1)))
+    case pair
+      link first
+      link second
+      back and(is-refl-value(st, first), is-refl-value(st, second))
+    miss
+      back false
+
 task apply-j
   take st, like judge-state
   take given, like kernel-value
@@ -2269,6 +2489,28 @@ task apply-j
   sift proof
     case refl
       back base
+    case lam
+      fork test, is-refl-value(st, proof)
+        hold
+          back base
+      save sp, make list
+      back
+        make kernel-value/j-elim
+          bind proof, proof
+          bind motive, motive
+          bind base, base
+          bind spine, sp
+    case pair
+      fork test, is-refl-value(st, proof)
+        hold
+          back base
+      save sp, make list
+      back
+        make kernel-value/j-elim
+          bind proof, proof
+          bind motive, motive
+          bind base, base
+          bind spine, sp
     miss
       sift extend-stuck(proof, e-j(motive, base))
         case some
@@ -2382,6 +2624,12 @@ task quote
       link name
       link spine
       back quote-spine(st, lv, t-const(name), spine)
+    case j-elim
+      link proof
+      link motive
+      link base
+      link spine
+      back quote-spine(st, lv, t-j(quote(st, lv, proof), quote(st, lv, motive), quote(st, lv, base), lit-level(0)), spine)
 
 # ---- the normal form to rewrite in ----
 
@@ -2953,6 +3201,22 @@ task is-proof-value
     miss
       back false
 
+# pointer identity fast-path for conversion (reflexivity of definitional equality on JS/Kotlin; falls through on value-type backends)
+bind same-ref
+  take a, like kernel-value
+  take b, like kernel-value
+  like boolean
+  case node
+    text <($a === $b)>
+  case browser
+    text <($a === $b)>
+  case rust
+    text <false>
+  case swift
+    text <false>
+  case kotlin
+    text <($a === $b)>
+
 task convert
   take st, like judge-state
   take lv, like number
@@ -2960,10 +3224,28 @@ task convert
   take given-b, like kernel-value
   like boolean
 
+  fork test, same-ref(given-a, given-b)
+    hold
+      back true
   save a, force(st, given-a)
   save b, force(st, given-b)
+  fork test, same-ref(a, b)
+    hold
+      back true
   save ka, kind-of(a)
   save kb, kind-of(b)
+
+  # fast structural identity for bare variables and bare constants before proof-irrelevance, eta, or unfolding
+  fork test, and(is-equal(ka, <neutral>), is-equal(kb, <neutral>))
+    hold
+      fork test, and(is-equal(neutral-head-of(a), neutral-head-of(b)), and(is-equal(spine-of(a)/length, 0), is-equal(spine-of(b)/length, 0)))
+        hold
+          back true
+  fork test, and(is-equal(ka, <rigid>), is-equal(kb, <rigid>))
+    hold
+      fork test, and(is-equal(rigid-name-of(a), rigid-name-of(b)), and(is-equal(spine-of(a)/length, 0), is-equal(spine-of(b)/length, 0)))
+        hold
+          back true
 
   # metavariable solving by Miller pattern unification
   sift a
@@ -3056,19 +3338,56 @@ task convert
           back false
       back convert-spine(st, lv, spine-of(a), spine-of(b))
 
+  fork test, and(is-equal(ka, <j-elim>), is-equal(kb, <j-elim>))
+    hold
+      sift a
+        case j-elim
+          link a-proof
+          link a-motive
+          link a-base
+          link a-spine
+          sift b
+            case j-elim
+              link b-proof
+              link b-motive
+              link b-base
+              link b-spine
+              back and(and(convert(st, lv, a-proof, b-proof), convert(st, lv, a-motive, b-motive)), and(convert(st, lv, a-base, b-base), convert-spine(st, lv, a-spine, b-spine)))
+            miss
+              back false
+        miss
+          back false
+
   fork test, and(is-equal(ka, <rigid>), is-equal(kb, <rigid>))
     hold
       save a-name, rigid-name-of(a)
+      save b-name, rigid-name-of(b)
       save a-spine, spine-of(a)
       save b-spine, spine-of(b)
       # PROOF IRRELEVANCE for a propositional truncation: everything but the proof, at exactly the constructor's arity
-      fork test, and(is-equal(a-name, rigid-name-of(b)), and(st/truncation/has(a-name), and(and(is-equal(st/truncation/get(a-name), a-spine/length), is-equal(a-spine/length, b-spine/length)), is-minimum(a-spine/length, 1))))
+      fork test, and(is-equal(a-name, b-name), and(st/truncation/has(a-name), and(and(is-equal(st/truncation/get(a-name), a-spine/length), is-equal(a-spine/length, b-spine/length)), is-minimum(a-spine/length, 1))))
         hold
           back convert-spine(st, lv, slice-to(a-spine, subtract(a-spine/length, 1)), slice-to(b-spine, subtract(b-spine/length, 1)))
-      # rigid constants: the fast structural path first
-      fork test, and(and(is-equal(a-name, rigid-name-of(b)), is-equal(a-spine/length, b-spine/length)), convert-spine(st, lv, a-spine, b-spine))
+      # rigid constants: the fast structural path first (rolling back solved metas on mismatch before unfolding)
+      fork test, and(is-equal(a-name, b-name), is-equal(a-spine/length, b-spine/length))
         hold
-          back true
+          save rigid-mark, meta-mark(st)
+          fork test, convert-spine(st, lv, a-spine, b-spine)
+            hold
+              back true
+          meta-undo(st, rigid-mark)
+      # fast rigid-head rejection when neither side is unfoldable nor a struct constructor
+      fork test, and(not(is-defined-rigid(st, a)), and(not(is-defined-rigid(st, b)), and(not(st/struct-ctors/has(a-name)), not(st/struct-ctors/has(b-name)))))
+        hold
+          back false
+
+  # fast rejection for an opaque non-struct rigid constant against a stuck neutral
+  fork test, and(is-equal(ka, <rigid>), and(is-equal(kb, <neutral>), and(not(is-defined-rigid(st, a)), not(st/struct-ctors/has(rigid-name-of(a))))))
+    hold
+      back false
+  fork test, and(is-equal(kb, <rigid>), and(is-equal(ka, <neutral>), and(not(is-defined-rigid(st, b)), not(st/struct-ctors/has(rigid-name-of(b))))))
+    hold
+      back false
 
   # unfold non-constructor defined constants first so aliases of struct constructors hit the fast structural path
   fork test, and(is-defined-rigid(st, a), not(st/struct-ctors/has(rigid-name-of(a))))
@@ -3294,6 +3613,9 @@ task spine-of
     case flex
       link spine
       back spine
+    case j-elim
+      link spine
+      back spine
     miss
       save none, make list
       back none
@@ -3319,8 +3641,14 @@ task are-convertible
   like boolean
 
   # a conversion answered false takes back what it solved, as a refused check does
+  save prev-steps, st/eval-steps
+  save prev-depth, st/eval-depth
+  save st/eval-steps, 0
+  save st/eval-depth, 0
   save metas, meta-mark(st)
   save answer, convert(st, lv, a, b)
+  save st/eval-steps, prev-steps
+  save st/eval-depth, prev-depth
   fork test, is-equal(answer, false)
     hold
       meta-undo(st, metas)
@@ -3668,6 +3996,25 @@ task convert-mod
   fork test, and(is-equal(ka, <refl>), is-equal(kb, <refl>))
     hold
       back convert-mod(st, lv, refl-value-of(a), refl-value-of(b), hyps)
+  fork test, and(is-equal(ka, <j-elim>), is-equal(kb, <j-elim>))
+    hold
+      sift a
+        case j-elim
+          link a-proof
+          link a-motive
+          link a-base
+          link a-spine
+          sift b
+            case j-elim
+              link b-proof
+              link b-motive
+              link b-base
+              link b-spine
+              back and(and(convert-mod(st, lv, a-proof, b-proof, hyps), convert-mod(st, lv, a-motive, b-motive, hyps)), and(convert-mod(st, lv, a-base, b-base, hyps), convert-mod-spine(st, lv, a-spine, b-spine, hyps)))
+            miss
+              back false
+        miss
+          back false
   fork test, and(and(is-equal(ka, <neutral>), is-equal(kb, <neutral>)), is-equal(neutral-head-of(a), neutral-head-of(b)))
     hold
       back convert-mod-spine(st, lv, spine-of(a), spine-of(b), hyps)
@@ -3704,8 +4051,14 @@ task convertible-modulo
   take hyps, like list, like list, like kernel-value
   like boolean
 
+  save prev-steps, st/eval-steps
+  save prev-depth, st/eval-depth
+  save st/eval-steps, 0
+  save st/eval-depth, 0
   save metas, meta-mark(st)
   save answer, convert-mod(st, lv, a, b, hyps)
+  save st/eval-steps, prev-steps
+  save st/eval-depth, prev-depth
   fork test, is-equal(answer, false)
     hold
       meta-undo(st, metas)
@@ -3778,6 +4131,8 @@ task context-with-signature
   take signature, like list, like signature-entry
   like context
 
+  save st/eval-steps, 0
+  save st/eval-depth, 0
   save globals, make hash
   save empty, make list
   walk signature
@@ -4135,26 +4490,27 @@ task infer
       link base
       link level
       save got, infer(st, ctx, proof)
-      sift got/type
-        case id
-          link type
-          link left
-          link right
-          check(st, ctx, motive, motive-pi-type(ctx, type, left, level))
+      sift extract-identity(st, got/type)
+        case some
+          link info
+          save id-type, info/type
+          save id-left, info/left
+          save id-right, info/right
+          check(st, ctx, motive, motive-pi-type(ctx, id-type, id-left, level))
           save motive-value, evaluate(st, ctx/env, motive)
           save refl-a
             make kernel-value/refl
-              bind type, type
-              bind value, left
-          save base-type, apply-value(st, apply-value(st, motive-value, left), refl-a)
+              bind type, id-type
+              bind value, id-left
+          save base-type, apply-value(st, apply-value(st, motive-value, id-left), refl-a)
           # J's result IS its base, transported (term-proof-0001): the base's usage is the result's, so an erased
           # binder cannot come back live through it and a linear one is not used twice. The proof and the motive
           # stay at 0, a dead region
           save base-usage, check(st, ctx, base, base-type)
           save proof-value, evaluate(st, ctx/env, proof)
-          save result-type, apply-value(st, apply-value(st, motive-value, right), proof-value)
+          save result-type, apply-value(st, apply-value(st, motive-value, id-right), proof-value)
           back inferred-of(result-type, base-usage)
-        miss
+        case none
           halt <kernel-type:J needs an identity proof>
     case sigma
       link domain
@@ -4205,6 +4561,80 @@ task infer
       halt <kernel-type:cannot infer a bare pair; annotate it or check it against a sigma type>
     case lam
       halt <kernel-type:cannot infer a bare function; annotate it or check it against a pi type>
+
+# the unpacked (type, left, right) of a base `Id` value or a reduced observational Pi/Sigma identity
+form identity-info
+  link type, like kernel-value
+  link left, like kernel-value
+  link right, like kernel-value
+
+task identity-info-of
+  take ty, like kernel-value
+  take left-val, like kernel-value
+  take right-val, like kernel-value
+  like maybe, like identity-info
+  mark private
+
+  save info
+    make identity-info
+      bind type, ty
+      bind left, left-val
+      bind right, right-val
+  back make(some, info)
+
+task extract-identity
+  take st, like judge-state
+  take given, like kernel-value
+  like maybe, like identity-info
+  mark private
+
+  save val, force(st, given)
+  sift val
+    case id
+      link type
+      link left
+      link right
+      back identity-info-of(type, left, right)
+    case pi
+      link mult
+      link domain
+      link codomain
+      sift codomain
+        case id-pi
+          link inner-cod
+          link left
+          link right
+          save pi-ty
+            make kernel-value/pi
+              bind mult, mult
+              bind domain, domain
+              bind codomain, inner-cod
+          back identity-info-of(pi-ty, left, right)
+        miss
+          back make none
+    case sigma
+      link codomain
+      sift codomain
+        case id-pair-second
+          link sigma-type
+          link left
+          link right
+          back identity-info-of(sigma-type, left, right)
+        case id-sigma-second
+          link sigma-type
+          link left
+          link right
+          back identity-info-of(sigma-type, left, right)
+        miss
+          back make none
+    miss
+      fork test, is-defined-rigid(st, val)
+        hold
+          save reduced, whnf(st, val)
+          fork test, is-equal(is-defined-rigid(st, reduced), false)
+            hold
+              back extract-identity(st, reduced)
+      back make none
 
 task motive-pi-type
   take ctx, like context
@@ -4368,6 +4798,40 @@ task check
                   halt <kernel-type:refl: the two sides of the identity are not definitionally equal>
           back zero-usage(ctx/level)
         miss
+          save reduced, whnf(st, expected)
+          fork test, is-equal(kind-of(reduced), <id>)
+            hold
+              back check(st, ctx, trm, reduced)
+          sift trm
+            case refl
+              link written
+              link value
+              save written-sort, infer-sort(st, ctx, written)
+              save ty, evaluate(st, ctx/env, written)
+              check(st, ctx, value, ty)
+              save val, evaluate(st, ctx/env, value)
+              save actual-id, id-value(st, ty, val, val)
+              # observational identity: Id (Pi S T) f g reduces to (x:S) -> Id (T x) (f x) (g x),
+              # and Id (Sigma A B) p q reduces to (Id A p.1 q.1) * (Id (B q.1) (J _ _ p.2) q.2)
+              fork test, or(is-equal(kind-of(actual-id), <pi>), is-equal(kind-of(actual-id), <sigma>))
+                hold
+                  fork test, subtype(st, ctx/level, actual-id, reduced)
+                    hold
+                      back zero-usage(ctx/level)
+                  sift extract-identity(st, reduced)
+                    case some
+                      link info
+                      fork test, and(is-equal(kind-of(written-sort), <prop>), convert(st, ctx/level, ty, info/type))
+                        hold
+                          back zero-usage(ctx/level)
+                      fork test, is-equal(convert(st, ctx/level, ty, info/type), false)
+                        hold
+                          halt <kernel-type:refl: the written type is not the identity's type>
+                      halt <kernel-type:refl: the two sides of the identity are not definitionally equal>
+                    case none
+                      save nothing, 0
+            miss
+              save nothing, 0
           halt <kernel-type:refl must be checked against an identity type>
 
   fork test, is-equal(tag, <pair>)
@@ -4866,6 +5330,8 @@ task checks
   take ty, like kernel-term
   like boolean
 
+  save st/eval-steps, 0
+  save st/eval-depth, 0
   save ctx, empty-context()
   infer-sort(st, ctx, ty)
   save empty, make list

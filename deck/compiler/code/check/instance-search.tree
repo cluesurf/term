@@ -297,7 +297,7 @@ task build-search-table
       miss
         turn next
 
-  # sort instances by descending priority (ties broken by declaration order)
+  # sort instances by descending priority (breaking equal-priority ties by specificity, then declaration order)
   save sorted, make list
   walk raw-instances
     take inst
@@ -305,7 +305,11 @@ task build-search-table
     save next-list, make list
     walk sorted
       take existing
-      fork test, and(not(inserted), is-above(inst/priority, existing/priority))
+      save beats, is-above(inst/priority, existing/priority)
+      fork test, and(not(beats), and(is-equal(inst/priority, existing/priority), is-equal(inst/mask, existing/mask)))
+        hold
+          save beats, instance-strictly-more-specific-from(masks, inst, existing)
+      fork test, and(not(inserted), beats)
         hold
           push(next-list, inst)
           save inserted, true
@@ -579,6 +583,467 @@ task instantiate-pattern
     miss
       back ty
 
+# ---- coherence & specificity for parameterized instances ----
+
+task param-mode-from-masks
+  take masks, like hash, like text, like mask-meta
+  take mask-name, like text
+  take index, like number
+  like text
+  mark private
+
+  fork test, not(masks/has(mask-name))
+    hold
+      back <in>
+  save modes, masks/get(mask-name)/param-modes
+  fork test, is-below(index, modes/length)
+    hold
+      back get(modes, index)
+  back <in>
+
+task normalize-head-type
+  take ty, like type
+  like type
+  mark private
+
+  sift ty
+    case named
+      link t-name
+      link t-args
+      fork test, is-equal(t-args/length, 0)
+        hold
+          fork test, or(is-equal(t-name, <number>), is-equal(t-name, <integer>))
+            hold
+              back make type/number
+          fork test, is-equal(t-name, <float>)
+            hold
+              back make type/float
+          fork test, or(is-equal(t-name, <text>), is-equal(t-name, <string>))
+            hold
+              back make type/string
+          fork test, is-equal(t-name, <boolean>)
+            hold
+              back make type/boolean
+          fork test, or(is-equal(t-name, <unit>), is-equal(t-name, <void>))
+            hold
+              back make type/unit
+          fork test, is-equal(t-name, <bytes>)
+            hold
+              back make type/bytes
+          back ty
+      fork test, and(is-equal(t-name, <list>), is-equal(t-args/length, 1))
+        hold
+          back
+            make type/array
+              bind element, normalize-head-type(get(t-args, 0))
+      fork test, and(is-equal(t-name, <hash>), is-equal(t-args/length, 2))
+        hold
+          back
+            make type/map
+              bind key, normalize-head-type(get(t-args, 0))
+              bind value, normalize-head-type(get(t-args, 1))
+      save norm-args, make list
+      walk t-args
+        take a
+        push(norm-args, normalize-head-type(a))
+      back
+        make type/named
+          bind name, t-name
+          bind args, norm-args
+    case array
+      link el
+      back
+        make type/array
+          bind element, normalize-head-type(el)
+    case map
+      link mk
+      link mv
+      back
+        make type/map
+          bind key, normalize-head-type(mk)
+          bind value, normalize-head-type(mv)
+    case function
+      link f-params
+      link f-result
+      save norm-p, make list
+      walk f-params
+        take p
+        push(norm-p, normalize-head-type(p))
+      back
+        make type/function
+          bind params, norm-p
+          bind result, normalize-head-type(f-result)
+    miss
+      back ty
+
+task alpha-tag-type
+  take ty, like type
+  take gen-names, like hash, like text, like boolean
+  take prefix, like text
+  like type
+  mark private
+
+  sift ty
+    case named
+      link t-name
+      link t-args
+      fork test, and(is-equal(t-args/length, 0), gen-names/has(t-name))
+        hold
+          save empty-a, make list
+          back
+            make type/named
+              bind name, <{prefix}{t-name}>
+              bind args, empty-a
+      save out-args, make list
+      walk t-args
+        take a
+        push(out-args, alpha-tag-type(a, gen-names, prefix))
+      back
+        make type/named
+          bind name, t-name
+          bind args, out-args
+    case array
+      link el
+      back
+        make type/array
+          bind element, alpha-tag-type(el, gen-names, prefix)
+    case map
+      link mk
+      link mv
+      back
+        make type/map
+          bind key, alpha-tag-type(mk, gen-names, prefix)
+          bind value, alpha-tag-type(mv, gen-names, prefix)
+    case function
+      link f-params
+      link f-result
+      save out-p, make list
+      walk f-params
+        take p
+        push(out-p, alpha-tag-type(p, gen-names, prefix))
+      back
+        make type/function
+          bind params, out-p
+          bind result, alpha-tag-type(f-result, gen-names, prefix)
+    miss
+      back ty
+
+# shared mutable bindings table for head unification so recursive calls share bindings under D1 value semantics
+form head-bindings
+  mark shared
+  link map, like hash, like text, like type
+
+task resolve-head-var
+  take ty, like type
+  take bindings, like head-bindings
+  like type
+  mark private
+
+  save current, ty
+  save steps, 0
+  walk test
+    hook test, is-below(steps, 64)
+    hook hold
+      save next-ty, current
+      save advanced, false
+      sift current
+        case named
+          link cur-name
+          link cur-args
+          fork test, and(is-equal(cur-args/length, 0), bindings/map/has(cur-name))
+            hold
+              save next-ty, bindings/map/get(cur-name)
+              save advanced, true
+        miss
+          save nothing, 0
+      fork test, not(advanced)
+        hold
+          back current
+      save current, next-ty
+      save steps, add(steps, 1)
+  back current
+
+task head-occurs
+  take var-name, like text
+  take ty, like type
+  take bindings, like head-bindings
+  like boolean
+  mark private
+
+  save resolved, resolve-head-var(ty, bindings)
+  sift resolved
+    case named
+      link r-name
+      link r-args
+      fork test, and(is-equal(r-args/length, 0), is-equal(r-name, var-name))
+        hold
+          back true
+      walk r-args
+        take a
+        fork test, head-occurs(var-name, a, bindings)
+          hold
+            back true
+      back false
+    case array
+      link el
+      back head-occurs(var-name, el, bindings)
+    case map
+      link mk
+      link mv
+      back or(head-occurs(var-name, mk, bindings), head-occurs(var-name, mv, bindings))
+    case function
+      link f-params
+      link f-result
+      walk f-params
+        take p
+        fork test, head-occurs(var-name, p, bindings)
+          hold
+            back true
+      back head-occurs(var-name, f-result, bindings)
+    miss
+      back false
+
+task head-var-name
+  take ty, like type
+  take vars, like hash, like text, like boolean
+  like text
+  mark private
+
+  sift ty
+    case named
+      link t-name
+      link t-args
+      fork test, and(is-equal(t-args/length, 0), vars/has(t-name))
+        hold
+          back t-name
+    miss
+      save nothing, 0
+  back <>
+
+task unify-head-types
+  take a, like type
+  take b, like type
+  take vars, like hash, like text, like boolean
+  take bindings, like head-bindings
+  like boolean
+  mark private
+
+  save x, resolve-head-var(a, bindings)
+  save y, resolve-head-var(b, bindings)
+  save xv, head-var-name(x, vars)
+  save yv, head-var-name(y, vars)
+  fork test, is-unequal(xv, <>)
+    hold
+      fork test, is-equal(xv, yv)
+        hold
+          back true
+      fork test, head-occurs(xv, y, bindings)
+        hold
+          back false
+      save bindings/map/{xv}, y
+      back true
+  fork test, is-unequal(yv, <>)
+    hold
+      fork test, head-occurs(yv, x, bindings)
+        hold
+          back false
+      save bindings/map/{yv}, x
+      back true
+  sift x
+    case named
+      link x-name
+      link x-args
+      sift y
+        case named
+          link y-name
+          link y-args
+          fork test, is-unequal(x-name, y-name)
+            hold
+              back false
+          fork test, is-unequal(x-args/length, y-args/length)
+            hold
+              back or(is-equal(x-args/length, 0), is-equal(y-args/length, 0))
+          save idx, 0
+          walk test
+            hook test, is-below(idx, x-args/length)
+            hook hold
+              fork test, not(unify-head-types(get(x-args, idx), get(y-args, idx), vars, bindings))
+                hold
+                  back false
+              save idx, add(idx, 1)
+          back true
+        miss
+          back false
+    case array
+      link x-el
+      sift y
+        case array
+          link y-el
+          back unify-head-types(x-el, y-el, vars, bindings)
+        miss
+          back false
+    case map
+      link x-k
+      link x-v
+      sift y
+        case map
+          link y-k
+          link y-v
+          back and(unify-head-types(x-k, y-k, vars, bindings), unify-head-types(x-v, y-v, vars, bindings))
+        miss
+          back false
+    case function
+      link x-params
+      link x-result
+      sift y
+        case function
+          link y-params
+          link y-result
+          fork test, is-unequal(x-params/length, y-params/length)
+            hold
+              back false
+          save idx, 0
+          walk test
+            hook test, is-below(idx, x-params/length)
+            hook hold
+              fork test, not(unify-head-types(get(x-params, idx), get(y-params, idx), vars, bindings))
+                hold
+                  back false
+              save idx, add(idx, 1)
+          back unify-head-types(x-result, y-result, vars, bindings)
+        miss
+          back false
+    miss
+      back is-equal(x/kind, y/kind)
+
+task instance-input-heads-from
+  take masks, like hash, like text, like mask-meta
+  take inst, like instance-meta
+  like list, like type
+  mark private
+
+  save out, make list
+  fork test, is-unequal(param-mode-from-masks(masks, inst/mask, 0), <out>)
+    hold
+      save target-ty
+        make type/named
+          bind name, inst/target
+          bind args, inst/target-args
+      push(out, normalize-head-type(target-ty))
+  save idx, 0
+  walk inst/mask-args
+    take ma
+    fork test, is-unequal(param-mode-from-masks(masks, inst/mask, add(idx, 1)), <out>)
+      hold
+        push(out, normalize-head-type(ma))
+    save idx, add(idx, 1)
+  back out
+
+# whether `general`'s input heads one-way match `specific`'s input heads (general's generics are pattern variables, specific's are rigid)
+task instance-subsumes-from
+  take masks, like hash, like text, like mask-meta
+  take general, like instance-meta
+  take specific, like instance-meta
+  like boolean
+  mark private
+
+  save gh, instance-input-heads-from(masks, general)
+  save sh, instance-input-heads-from(masks, specific)
+  fork test, is-unequal(gh/length, sh/length)
+    hold
+      back false
+  save g-names, make hash
+  save vars, make hash
+  walk general/generics
+    take g
+    save g-names/{g/name}, true
+    save g-key, <$g:{g/name}>
+    save vars/{g-key}, true
+  save s-names, make hash
+  walk specific/generics
+    take g
+    save s-names/{g/name}, true
+  save bindings
+    make head-bindings
+      bind map, make hash
+  save idx, 0
+  walk test
+    hook test, is-below(idx, gh/length)
+    hook hold
+      save gt, alpha-tag-type(get(gh, idx), g-names, <$g:>)
+      save st-ty, alpha-tag-type(get(sh, idx), s-names, <$s:>)
+      fork test, not(unify-head-types(gt, st-ty, vars, bindings))
+        hold
+          back false
+      save idx, add(idx, 1)
+  back true
+
+task instance-strictly-more-specific-from
+  take masks, like hash, like text, like mask-meta
+  take a, like instance-meta
+  take b, like instance-meta
+  like boolean
+  mark private
+
+  back and(instance-subsumes-from(masks, b, a), not(instance-subsumes-from(masks, a, b)))
+
+task instance-strictly-more-specific
+  take table, like search-table
+  take a, like instance-meta
+  take b, like instance-meta
+  like boolean
+
+  back instance-strictly-more-specific-from(table/masks, a, b)
+
+# whether two instances for the same mask at equal priority overlap without either being strictly more specific
+task instances-overlap
+  take table, like search-table
+  take a, like instance-meta
+  take b, like instance-meta
+  like boolean
+
+  fork test, or(is-unequal(a/mask, b/mask), is-unequal(a/priority, b/priority))
+    hold
+      back false
+  save ha, instance-input-heads-from(table/masks, a)
+  save hb, instance-input-heads-from(table/masks, b)
+  fork test, is-unequal(ha/length, hb/length)
+    hold
+      back false
+  save a-names, make hash
+  save b-names, make hash
+  save vars, make hash
+  walk a/generics
+    take g
+    save a-names/{g/name}, true
+    save a-key, <$a:{g/name}>
+    save vars/{a-key}, true
+  walk b/generics
+    take g
+    save b-names/{g/name}, true
+    save b-key, <$b:{g/name}>
+    save vars/{b-key}, true
+  save bindings
+    make head-bindings
+      bind map, make hash
+  save idx, 0
+  walk test
+    hook test, is-below(idx, ha/length)
+    hook hold
+      save at, alpha-tag-type(get(ha, idx), a-names, <$a:>)
+      save bt, alpha-tag-type(get(hb, idx), b-names, <$b:>)
+      fork test, not(unify-head-types(at, bt, vars, bindings))
+        hold
+          back false
+      save idx, add(idx, 1)
+  save a-sub-b, instance-subsumes-from(table/masks, a, b)
+  save b-sub-a, instance-subsumes-from(table/masks, b, a)
+  # if strictly one subsumes the other, the strictly more specific instance wins unambiguously
+  fork test, is-unequal(a-sub-b, b-sub-a)
+    hold
+      back false
+  back true
+
 # ---- goal key & tabled recursive search ----
 
 task goal-key
@@ -718,7 +1183,12 @@ task resolve-at-depth
 
   save table/active/{key}, true
 
-  # Step 3: global instances in descending priority order
+  # Step 3: global instances in descending priority order (refusing ambiguous equal-priority overlaps)
+  save best-found, false
+  save best-priority, 0
+  save best-inst, make none
+  save best-sol, make none
+  save ambiguous, false
   walk table/instances
     take inst
     fork test, is-unequal(inst/mask, goal/mask)
@@ -727,6 +1197,10 @@ task resolve-at-depth
     fork test, is-equal(goal/args/length, 0)
       hold
         turn next
+    # once a match at priority P succeeded, no lower-priority instance can compete
+    fork test, and(best-found, is-below(inst/priority, best-priority))
+      hold
+        halt
     save gen-names, make hash
     walk inst/generics
       take g
@@ -803,12 +1277,38 @@ task resolve-at-depth
             bind priority, inst/priority
             bind sub-solutions, sub-solutions
             bind solved-args, solved
-        save found-sol, make(some, sol)
-        table/active/remove(key)
-        fork test, ground
+        fork test, not(best-found)
           hold
-            save table/cache/{key}, found-sol
-        back found-sol
+            save best-found, true
+            save best-priority, inst/priority
+            save best-inst, make(some, inst)
+            save best-sol, make(some, sol)
+          miss
+            # equal-priority competitor: only accept the first winner if it is strictly more specific
+            sift best-inst
+              case some
+                link winner
+                fork test, not(instance-strictly-more-specific(table, winner, inst))
+                  hold
+                    save ambiguous, true
+                    halt
+              case none
+                save nothing, 0
+  fork test, and(best-found, not(ambiguous))
+    hold
+      table/active/remove(key)
+      fork test, ground
+        hold
+          save table/cache/{key}, best-sol
+      back best-sol
+  fork test, ambiguous
+    hold
+      table/active/remove(key)
+      save ambig-none, make none
+      fork test, ground
+        hold
+          save table/cache/{key}, ambig-none
+      back ambig-none
 
   # Step 4: subclass fallback (an instance of a child mask C inheriting goal/mask projects to goal/mask)
   fork test, table/children-of/has(goal/mask)
