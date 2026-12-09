@@ -1,0 +1,588 @@
+# Release binary size and component breakdown for the native Term executable.
+#
+# Pure Term port of task/term/rust-size.ts using @term/base/* and ../lib/root.
+# Run via `term run task/bench/rust-size.tree -- rust-size [--bin <path>] [--build] [--commit]`.
+#
+# Reports file bytes, Mach-O/ELF sections via `size`, emitted Rust component shares (including prover share),
+# and compares against note/project/term/self-host/rust-size.json (+10% budget).
+# Reports by default; writes the baseline only on `--commit`. Exits 2 if binary is absent, 1 if over budget.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/date
+  find now-text
+
+load @term/base/machine
+  find read-platform
+  find read-architecture
+
+load @term/base/environment
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+  find from-text, name bytes-from-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find split
+  find starts-with
+  find trim
+  find pad-left
+  find pad-right
+  find char-count
+  find substring
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/pattern
+  find pattern
+  find matches
+  find find-match
+  find match-group
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/hash
+  find hash
+  find get-or-default
+
+load @term/base/json
+  find parse, name json-parse
+  find field-number
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+  find host-native-term-path
+  find parent-root-required
+
+# ---- records ----
+
+form section-entry
+  link name, like text
+  link size, like number
+
+form component-share
+  link name, like text
+  link bytes, like number
+  link percent, like float
+
+form classified-header
+  link bucket, like text
+  link is-prover, like boolean
+
+form components-report
+  link total-rs-bytes, like number
+  link shares, like list, like component-share
+  link prover-bytes, like number
+  link prover-percent, like float
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task format-tenths
+  take value, like float
+  like text
+  mark private
+
+  save scaled, to-number(round(multiply(value, 10.0)))
+  save sign, <>
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, <->
+      save scaled, subtract(0, scaled)
+  save whole, divide(scaled, 10)
+  save frac, modulo(scaled, 10)
+  back <{sign}{whole}.{frac}>
+
+task format-hundredths
+  take value, like float
+  like text
+  mark private
+
+  save scaled, to-number(round(multiply(value, 100.0)))
+  save sign, <>
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, <->
+      save scaled, subtract(0, scaled)
+  save whole, divide(scaled, 100)
+  save frac, modulo(scaled, 100)
+  save ftext, pad-left(<{frac}>, 2, <0>)
+  back <{sign}{whole}.{ftext}>
+
+task format-mib
+  take bytes, like number
+  like text
+  mark private
+
+  save mib, divide(to-decimal(bytes), 1048576.0)
+  back <{format-hundredths(mib)} MiB>
+
+task format-commas
+  take value, like number
+  like text
+  mark private
+
+  save sign, <>
+  save v, value
+  fork test, is-below(v, 0)
+    hold
+      save sign, <->
+      save v, subtract(0, v)
+  save raw, <{v}>
+  save n, char-count(raw)
+  save out, <>
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save rem, subtract(n, i)
+      fork test, and(is-above(i, 0), is-equal(modulo(rem, 3), 0))
+        hold
+          save out, <{out},>
+      save out, <{out}{substring(raw, i, add(i, 1))}>
+      save i, add(i, 1)
+  back <{sign}{out}>
+
+task split-whitespace
+  take line, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save parts, split(trim(line), < >)
+  walk parts
+    take p
+    save sub, split(p, <\t>)
+    walk sub
+      take s
+      fork test, is-unequal(trim(s), <>)
+        hold
+          out/push(trim(s))
+  back out
+
+task try-parse-int
+  take raw, like text
+  like number
+  mark private
+
+  save out, -1
+  fork
+    mark unsafe
+    save out, parse-integer(raw, 10)
+  halt take
+    take problem
+    save out, -1
+  back out
+
+task read-sections
+  take bin, like text
+  like list, like section-entry
+  mark private
+
+  save out, make list
+  fork
+    mark unsafe
+    save args, make list
+    args/push(bin)
+    save ran, run-wait(<size>, args, <>, <>)
+    fork test, is-equal(ran/code, 0)
+      hold
+        save lines, split(trim(bytes-to-text(ran/output)), <\n>)
+        fork test, is-minimum(lines/length, 2)
+          hold
+            save headers, split-whitespace(list-get(lines, 0))
+            save values, split-whitespace(list-get(lines, 1))
+            save count, headers/length
+            fork test, is-below(values/length, count)
+              hold
+                save count, values/length
+            save i, 0
+            walk test
+              hook test, is-below(i, count)
+              hook hold
+                save key, list-get(headers, i)
+                save num, try-parse-int(list-get(values, i))
+                fork test, and(is-minimum(num, 0), and(is-unequal(key, <others>), and(is-unequal(key, <dec>), is-unequal(key, <hex>))))
+                  hold
+                    out/push(make(section-entry, bind(name, key), bind(size, num)))
+                save i, add(i, 1)
+  halt take
+    take problem
+    noop()
+  back out
+
+task find-emitted-rust
+  take start-dir, like text
+  like text
+  mark private
+
+  fork test, not(path-exists(start-dir))
+    hold
+      back <>
+  save stack, make list
+  stack/push(start-dir)
+  save guard, 0
+  walk test
+    hook test, is-below(guard, 20000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back <>
+      save dir, stack/pop()
+      save entries, list-dir(dir)
+      walk entries
+        take entry
+        save full, path-join(dir, entry/name)
+        sift entry/kind
+          case directory
+            fork test, is-unequal(entry/name, <target>)
+              hold
+                stack/push(full)
+          case file
+            fork test, is-equal(entry/name, <main.rs>)
+              hold
+                back full
+          case link
+            noop()
+          case other
+            noop()
+      save guard, add(guard, 1)
+  back <>
+
+task unwrap-group
+  take m, like pattern-match
+  take idx, like number
+  like text
+  mark private
+
+  sift match-group(m, idx)
+    case some
+      back value
+    case none
+      back <>
+
+task classify-item
+  take header, like text
+  like classified-header
+  mark private
+
+  fork test, matches(make(pattern, bind(text, <^mod\s+>)), header)
+    hold
+      back make(classified-header, bind(bucket, <runtime/shims>), bind(is-prover, false))
+  fork test, matches(make(pattern, bind(text, <^(?:pub\s+)?(?:struct|enum|impl|trait|macro_rules!)\s+>)), header)
+    hold
+      back make(classified-header, bind(bucket, <types/forms>), bind(is-prover, false))
+  fork test, matches(make(pattern, bind(text, <^(?:pub\s+)?(?:static|const|thread_local!)\b>)), header)
+    hold
+      back make(classified-header, bind(bucket, <statics/tables>), bind(is-prover, false))
+
+  save fn-pat, make(pattern, bind(text, <^(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)>))
+  sift find-match(fn-pat, header)
+    case none
+      back make(classified-header, bind(bucket, <other>), bind(is-prover, false))
+    case some
+      save name, unwrap-group(value, 1)
+      fork test, matches(make(pattern, bind(text, <^(?:cad_|hold_|holds_|prove_|prover_|smt_|z3_|refine_|interval_|bound_|poly_|sturm_|sign_|subresultant_|resultant_|witness_)>)), name)
+        hold
+          back make(classified-header, bind(bucket, <prover>), bind(is-prover, true))
+      fork test, matches(make(pattern, bind(text, <^(?:emit_|rust_|swift_|kotlin_|typescript_|ts_|js_|wasm_|llvm_|wgsl_|hvm_|c_emit)>)), name)
+        hold
+          back make(classified-header, bind(bucket, <emitters>), bind(is-prover, false))
+      fork test, matches(make(pattern, bind(text, <^(?:parse_|lex_|scan_|mill_|mine_|token_|read_tree|grammar_)>)), name)
+        hold
+          back make(classified-header, bind(bucket, <parser/mill>), bind(is-prover, false))
+      fork test, matches(make(pattern, bind(text, <^(?:check_|infer_|unify_|solve_|elaborate_|type_|subtype_|borrow_|effect_|scope_|bind_|ir_|lower_|prune_|ssa_|anf_)>)), name)
+        hold
+          back make(classified-header, bind(bucket, <checker/ir>), bind(is-prover, false))
+      fork test, matches(make(pattern, bind(text, <^(?:console_|cli_|help_|hook_|refusal_|verb_|call_|make_|boot_|halt_|hunt_|knit_|link_|lint_|look_|mind_|mold_|move_|note_|roll_|save_|seek_|self_|show_|test_|toss_|view_|wake_|walk_|wash_|work_|zone_|feed_|form_|host_|load_|mark_)>)), name)
+        hold
+          back make(classified-header, bind(bucket, <cli/verbs>), bind(is-prover, false))
+      back make(classified-header, bind(bucket, <compiler/stdlib>), bind(is-prover, false))
+
+task compare-shares-desc
+  take left, like component-share
+  take right, like component-share
+  like ordering
+  mark private
+
+  fork test, is-above(left/bytes, right/bytes)
+    hold
+      back make less
+  fork test, is-below(left/bytes, right/bytes)
+    hold
+      back make greater
+  back make equal
+
+task read-components
+  take rs-path, like text
+  like components-report
+  mark private
+
+  save empty-shares, make list
+  fork test, or(is-equal(rs-path, <>), not(path-exists(rs-path)))
+    hold
+      back make(components-report, bind(total-rs-bytes, 0), bind(shares, empty-shares), bind(prover-bytes, 0), bind(prover-percent, 0.0))
+
+  save body, read-file(rs-path)
+  save total-rs, bytes-from-text(body)/length
+  save buckets, make hash
+  save prover-bytes, 0
+  save current, <runtime/shims>
+  save current-prover, false
+
+  walk split(body, <\n>)
+    take line
+    save line-bytes, add(bytes-from-text(line)/length, 1)
+    fork test, is-above(char-count(line), 0)
+      hold
+        save first, substring(line, 0, 1)
+        fork test, and(is-unequal(first, < >), and(is-unequal(first, <\t>), and(is-unequal(first, <}>), and(not(starts-with(line, <//>)), not(starts-with(line, <#[>))))))
+          hold
+            save cls, classify-item(line)
+            save current, cls/bucket
+            save current-prover, cls/is-prover
+    save prev, get-or-default(buckets, current, 0)
+    buckets/set(current, add(prev, line-bytes))
+    fork test, current-prover
+      hold
+        save prover-bytes, add(prover-bytes, line-bytes)
+
+  save shares, make list
+  walk buckets/keys()
+    take k
+    save b, get-or-default(buckets, k, 0)
+    save pct, 0.0
+    fork test, is-above(total-rs, 0)
+      hold
+        save pct, divide(round(multiply(divide(to-decimal(b), to-decimal(total-rs)), 1000.0)), 10.0)
+    shares/push(make(component-share, bind(name, k), bind(bytes, b), bind(percent, pct)))
+
+  save sorted, list-sort(shares, compare-shares-desc)
+  save prover-pct, 0.0
+  fork test, is-above(total-rs, 0)
+    hold
+      save prover-pct, divide(round(multiply(divide(to-decimal(prover-bytes), to-decimal(total-rs)), 1000.0)), 10.0)
+  back make(components-report, bind(total-rs-bytes, total-rs), bind(shares, sorted), bind(prover-bytes, prover-bytes), bind(prover-percent, prover-pct))
+
+# ---- main command ----
+
+task rust-size-command
+  take bin-arg, like text
+  take do-build, like boolean
+  take commit, like boolean
+  like void
+
+  save root, term-root()
+  save bin, host-native-term-path()
+  fork test, is-unequal(bin-arg, <>)
+    hold
+      save bin, resolve-path(caller-cwd(), bin-arg)
+
+  save has-build-seconds, false
+  save build-seconds, 0.0
+
+  fork test, do-build
+    hold
+      save started, epoch-now()
+      save bargs, make list
+      bargs/push(<run>)
+      bargs/push(<task/native.tree>)
+      save ran, run-wait(host-native-term(), bargs, <>, root)
+      fork test, is-unequal(ran/code, 0)
+        hold
+          error(<term:rust-size: native build failed (exit {ran/code})>)
+          exit(1)
+      save elapsed-ms, subtract(epoch-now(), started)
+      save build-seconds, divide(round(divide(to-decimal(elapsed-ms), 100.0)), 10.0)
+      save has-build-seconds, true
+
+  fork test, not(path-exists(bin))
+    hold
+      error(<term:rust-size: native binary not found ({bin}): build host/native/term first>)
+      exit(2)
+
+  save st, path-stat-of(bin)
+  save file-bytes, st/size
+  save sections, read-sections(bin)
+  save build-dir, path-join(root, <.base/@term/code/native/build>)
+  save rs-path, find-emitted-rust(build-dir)
+  save components, read-components(rs-path)
+
+  log(<term rust-size: {bin}>)
+  log(<  file size:    {format-commas(file-bytes)} bytes ({format-mib(file-bytes)})>)
+  fork test, has-build-seconds
+    hold
+      log(<  build wall:   {format-tenths(build-seconds)} s>)
+
+  fork test, is-above(sections/length, 0)
+    hold
+      log(<  sections:>)
+      walk sections
+        take sec
+        save pct, 0.0
+        fork test, is-above(file-bytes, 0)
+          hold
+            save pct, multiply(divide(to-decimal(sec/size), to-decimal(file-bytes)), 100.0)
+        save ncol, pad-right(sec/name, 14, < >)
+        save scol, pad-left(format-commas(sec/size), 12, < >)
+        save pcol, pad-left(format-tenths(pct), 5, < >)
+        log(<    {ncol} {scol} bytes  ({pcol}%)>)
+
+  fork test, is-above(components/shares/length, 0)
+    hold
+      log(<  emitted Rust: {format-commas(components/total-rs-bytes)} bytes ({format-mib(components/total-rs-bytes)})>)
+      save limit, components/shares/length
+      fork test, is-above(limit, 10)
+        hold
+          save limit, 10
+      save i, 0
+      walk test
+        hook test, is-below(i, limit)
+        hook hold
+          save sh, list-get(components/shares, i)
+          save ncol, pad-right(sh/name, 16, < >)
+          save scol, pad-left(format-commas(sh/bytes), 12, < >)
+          save pcol, pad-left(format-tenths(sh/percent), 5, < >)
+          log(<    {ncol} {scol} bytes  ({pcol}%)>)
+          save i, add(i, 1)
+      save note-prover, <does not dominate, keep single binary>
+      fork test, is-minimum(components/prover-percent, 50.0)
+        hold
+          save note-prover, <dominates, consider splitting>
+      log(<  prover share: {format-commas(components/prover-bytes)} bytes ({format-tenths(components/prover-percent)}% of emitted Rust, {note-prover})>)
+
+  save has-baseline, false
+  save baseline-bytes, 0
+  save failed, false
+  fork test, has-variable(<TERM_PARENT_ROOT>)
+    hold
+      save bpath, path-join(parent-root-required(), <note/project/term/self-host/rust-size.json>)
+      fork test, path-exists(bpath)
+        hold
+          save parsed, json-parse(read-file(bpath))
+          save bval, to-number(round(field-number(parsed, <bytes>)))
+          fork test, is-above(bval, 0)
+            hold
+              save baseline-bytes, bval
+              save has-baseline, true
+
+  fork test, has-baseline
+    hold
+      save delta, subtract(file-bytes, baseline-bytes)
+      save ratio, divide(to-decimal(delta), to-decimal(baseline-bytes))
+      save pct, multiply(ratio, 100.0)
+      save sign, <>
+      fork test, is-minimum(delta, 0)
+        hold
+          save sign, <+>
+      log(<  baseline:     {format-commas(baseline-bytes)} bytes ({sign}{format-commas(delta)} bytes, {sign}{format-tenths(pct)}%, budget +10%)>)
+      fork test, and(is-above(ratio, 0.10), not(commit))
+        hold
+          error(<term:rust-size: FAIL binary grew {format-tenths(pct)}%, exceeding +10% budget>)
+          save failed, true
+    miss
+      log(<  baseline:     none recorded yet (pass --commit to record)>)
+
+  fork test, commit
+    hold
+      save out-path, path-join(parent-root-required(), <note/project/term/self-host/rust-size.json>)
+      save sec-obj, make-object()
+      walk sections
+        take sec
+        save sec-obj, set-field(sec-obj, sec/name, from-number(to-decimal(sec/size)))
+      save comp-arr, make-array()
+      walk components/shares
+        take sh
+        save item, make-object()
+        save item, set-field(item, <name>, from-text(sh/name))
+        save item, set-field(item, <bytes>, from-number(to-decimal(sh/bytes)))
+        save item, set-field(item, <percent>, from-number(sh/percent))
+        save comp-arr, push-item(comp-arr, item)
+      save rec, make-object()
+      save rec, set-field(rec, <taken>, from-text(now-text()))
+      save rec, set-field(rec, <platform>, from-text(<{read-platform()}-{read-architecture()}>))
+      save rec, set-field(rec, <bytes>, from-number(to-decimal(file-bytes)))
+      fork test, has-build-seconds
+        hold
+          save rec, set-field(rec, <buildSeconds>, from-number(build-seconds))
+      save rec, set-field(rec, <sections>, sec-obj)
+      save rec, set-field(rec, <proverPercent>, from-number(components/prover-percent))
+      save rec, set-field(rec, <components>, comp-arr)
+      make-folder(path-directory(out-path))
+      write-path(out-path, <{stringify-indented(rec, 2)}\n>)
+      log(<wrote {out-path}>)
+
+  fork test, failed
+    hold
+      exit(1)
+
+# Report native Term release binary size, section layout, and emitted Rust component shares
+hook rust-size
+  # Path to native binary (defaults to host/native/term)
+  take bin
+    like text
+    bind <>
+  # Build the native binary first before measuring
+  take build
+    like boolean
+    bind code false
+  # Record this measurement as the new baseline JSON
+  take commit
+    like boolean
+    bind code false
+  task rust-size-command
