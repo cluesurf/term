@@ -74,7 +74,7 @@ function literal(text: string): string | undefined {
   for (const c of text) {
     const code = c.codePointAt(0)!
 
-    if (c === '\\' || c === '<' || c === '>' || c === '{' || c === '}') {
+    if (c === '\\' || c === "'" || c === '{' || c === '}') {
       out += `\\${c}`
     } else if (code === 10) {
       out += '\\n'
@@ -99,7 +99,7 @@ function textExpression(text: string, p: string): string {
   const spelled = literal(text)
 
   if (spelled !== undefined) {
-    return `<${spelled}>`
+    return `'${spelled}'`
   }
 
   return `${p}-text-of(make(list, ${[...text].map(c => c.codePointAt(0)).join(', ')}))`
@@ -1779,7 +1779,7 @@ class Compiler {
       '',
       '  save codes, make list',
       '  push(codes, code)',
-      `  ${p}-expect(run, at, <\`{from-runes(codes)}\`>)`,
+      `  ${p}-expect(run, at, '\`{from-runes(codes)}\`')`,
       '',
       `task ${p}-has-text`,
       '  take values, like list, like text',

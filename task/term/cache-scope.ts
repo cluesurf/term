@@ -262,7 +262,7 @@ function closureOf(entries: string[]): string[] {
         }
 
         if (inDockLoad) {
-          const docked = /^\s+load\s+<([^>]+)>/.exec(line)
+          const docked = /^\s+load\s+'([^']+)'/.exec(line)
 
           if (docked) {
             walkSpec(docked[1]!, file)
@@ -306,9 +306,9 @@ function closureOf(entries: string[]): string[] {
   return [...seen].map(file => relative(TERM, file)).sort()
 }
 
-// a path as the content of a Term text literal: every character the literal reads as syntax escaped
+// a path as the content of a single-quoted Term text literal: `'`, `{`, `}`, and `\` escaped
 function escaped(text: string): string {
-  return text.replace(/[\\<>{}]/g, character => `\\${character}`)
+  return text.replace(/[\\'{}]/g, character => `\\${character}`)
 }
 
 // The scope as a Term data module: one private task per kind answering its files, and `cache-scope` answering the hash
@@ -345,7 +345,7 @@ export function render(scope: Record<string, string[]>): string {
       throw new Error(`cache scope kind ${kind} is not a lower-case word, so it cannot name its task`)
     }
 
-    out.push(`  save ${kind}-kind, <${kind}>`, `  save scope/{${kind}-kind}, ${kind}-files()`)
+    out.push(`  save ${kind}-kind, '${kind}'`, `  save scope/{${kind}-kind}, ${kind}-files()`)
   }
 
   out.push('  back scope', '')
@@ -358,7 +358,7 @@ export function render(scope: Record<string, string[]>): string {
       '',
       '  save files, like list, like text',
       '    make list',
-      ...files.map(file => `  push(files, <${escaped(file)}>)`),
+      ...files.map(file => `  push(files, '${escaped(file)}')`),
       '  back files',
       '',
     )

@@ -111,9 +111,9 @@ const GRAMMARS: Grammar[] = [
   },
 ]
 
-// a line of the grammar as the content of a Term text literal: every character the literal reads as syntax escaped
+// a line of the grammar as the content of a single-quoted Term text literal: `'`, `{`, `}`, and `\` escaped
 function escaped(line: string): string {
-  return line.replace(/[\\<>{}]/g, character => `\\${character}`)
+  return line.replace(/[\\'{}]/g, character => `\\${character}`)
 }
 
 function bakedOf(text: string, task: string, header: [string, string]): string {
@@ -131,10 +131,10 @@ function bakedOf(text: string, task: string, header: [string, string]): string {
   ]
 
   for (const line of lines) {
-    out.push(`  push(lines, <${escaped(line)}>)`)
+    out.push(`  push(lines, '${escaped(line)}')`)
   }
 
-  out.push('  back join(lines, <\\n>)', '')
+  out.push("  back join(lines, '\\n')", '')
 
   return out.join('\n')
 }

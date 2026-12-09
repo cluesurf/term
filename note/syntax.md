@@ -55,14 +55,14 @@ Enable `mark concise` and match file paths with Zsh-style globs in `role.term`:
 
 ```term
 role book
-  take '@/book/**/*.term'
-    miss '@/book/**/(code|view)/**/*.term'
+  take @/book/**/*.term
+    miss @/book/**/(code|view)/**/*.term
 
 role code
   mark concise
-  take '@/code/**/*.term'
-  take '@/book/**/(code|view)/**/*.term'
-  take '@/test/**/*.term'
+  take @/code/**/*.term
+  take @/book/**/(code|view)/**/*.term
+  take @/test/**/*.term
 ```
 
 Zsh-style glob operators supported in `role.term` and `glob(...)`:
