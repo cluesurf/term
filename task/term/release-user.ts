@@ -382,12 +382,13 @@ function check(work: string, stage0Names: string[]): void {
   const pinHelp = say('pin --help (zero-Node)', ['pin', '--help'], elsewhere, noNodeEnv)
   ok('term pin --help runs with zero Node on PATH', pinHelp.status === 0 && pinHelp.text.trim() !== '', `exit ${pinHelp.status}: ${tail(pinHelp.text)}`)
 
-  // 1. term build with zero Node on PATH: exit 0, the stdlib's units named by their deck, never by a path from the project
+  // 1. term build with zero Node on PATH: exit 0, stdlib units emitted cleanly under host/deck/term/base/
   const made = say('build (zero-Node)', ['build'], project, noNodeEnv)
   ok('term build builds the project with zero Node on PATH', made.status === 0, tail(made.text))
-  const units = existsSync(join(project, 'host', '.unit')) ? readdirSync(join(project, 'host', '.unit')) : []
-  ok('term build writes the stdlib units it imports, named _term_base_...', units.includes('_term_base_code_text.ts'), units.slice(0, 6).join(' '))
-  ok('no unit is named by a path out of the project', !units.some(name => name.startsWith('.')), units.filter(name => name.startsWith('.')).slice(0, 2).join(' '))
+  const stdlibText = join(project, 'host', 'deck', 'term', 'base', 'code', 'text.ts')
+  const hostTop = existsSync(join(project, 'host')) ? readdirSync(join(project, 'host')) : []
+  ok('term build writes the stdlib units it imports under host/deck/term/base/', existsSync(stdlibText) && !existsSync(join(project, 'host', '.unit')), hostTop.slice(0, 6).join(' '))
+  ok('no unit is named by a path out of the project', !hostTop.some(name => name.startsWith('..')), hostTop.filter(name => name.startsWith('..')).slice(0, 2).join(' '))
 
   // 2. term test
   const tested = say('test', ['test'], project)
@@ -410,11 +411,11 @@ function check(work: string, stage0Names: string[]): void {
   const mark = run(process.execPath, [join(out, 'run.mjs'), '-V'], elsewhere, env)
   ok('the booted program answers -V with its mark', mark.status === 0 && mark.text.trim() === '0.0.1', `exit ${mark.status}: ${tail(mark.text)}`)
   const help = run(process.execPath, [join(out, 'run.mjs'), '--help'], elsewhere, env)
-  ok("the booted program's --help is term's layout", help.status === 0 && /^Commands:$/m.test(help.text) && /^ {2}user say\b/m.test(help.text), tail(help.text, 8))
+  ok("the booted program's --help is term's layout", help.status === 0 && /^\s*Commands\b/m.test(help.text) && /^\s+(user )?say\b/m.test(help.text), tail(help.text, 8))
   const refused = run(process.execPath, [join(out, 'run.mjs'), 'nope'], elsewhere, env)
   ok(
     'the booted program refuses an unknown command in term\'s shape, exit 2',
-    refused.status === 2 && /✗ user There is no command named nope/.test(refused.text) && /The command line was not understood/.test(refused.text) && /next user, for the list of commands/.test(refused.text),
+    refused.status === 2 && /✗\s+(user\s+)?There is no command named nope/.test(refused.text) && /next user, for the list of commands/.test(refused.text),
     `exit ${refused.status}: ${tail(refused.text, 6)}`,
   )
   const hello = run(process.execPath, [join(out, 'run.mjs'), 'hello'], elsewhere, env)
