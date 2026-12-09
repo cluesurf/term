@@ -133,6 +133,19 @@ load ./proof-state
   find rule-statuses
   find proof-badge
 
+load ./schema-info
+  find schema-field
+  find form-schema
+  find field-context
+  find extract-note-prose
+  find extract-form-schema
+  find merge-schema-with-summary
+  find find-schema-field
+  find format-field-markdown
+  find format-form-fields-summary
+  find known-form-names
+  find enclosing-form-context
+
 load ./server-reply
   find respond
   find position-of
@@ -915,29 +928,31 @@ task doc-comment-at
           push(parts, prose)
       save k, subtract(k, 1)
 
-  # also check for a `note <...>` child directly inside the definition
+  # also check for a `note <...>` child directly inside the definition (never stealing a deeper nested field's note)
   save def-indent, line-indent(get(lines, def-line))
+  save direct-indent, -1
   save down, add(def-line, 1)
   walk test
     hook test, is-below(down, lines/length)
     hook hold
       save row, get(lines, down)
       save trimmed, trim(row)
-      fork test, is-equal(trimmed, <>)
+      fork test, or(is-equal(trimmed, <>), starts-with(trimmed, <#>))
         miss
-          fork test, is-maximum(line-indent(row), def-indent)
+          save row-ind, line-indent(row)
+          fork test, is-maximum(row-ind, def-indent)
             hold
               halt
-          fork test, and(starts-with(trimmed, <note \<>), ends-with(trimmed, <\>>))
+          fork test, is-below(direct-indent, 0)
             hold
-              save units, units-of(trimmed)
-              fork test, is-above(units/length, 7)
+              save direct-indent, row-ind
+          fork test, is-equal(row-ind, direct-indent)
+            hold
+              save note-prose, extract-note-prose(trimmed)
+              fork test, is-unequal(note-prose, <>)
                 hold
-                  save note-prose, trim(units-text(units, 6, subtract(units/length, 1)))
-                  fork test, is-unequal(note-prose, <>)
-                    hold
-                      push(parts, note-prose)
-              halt
+                  push(parts, note-prose)
+                  halt
       save down, add(down, 1)
 
   save note, <>
@@ -1156,6 +1171,18 @@ task search-roots
             miss
               seen/set(more, true)
               push(out, more)
+  walk server/workspace-folders
+    take folder
+    fork test, is-unequal(folder, <>)
+      hold
+        save root, project-root-of(folder)
+        fork test, is-equal(root, <>)
+          hold
+            save root, folder
+        fork test, seen/has(root)
+          miss
+            seen/set(root, true)
+            push(out, root)
   back out
 
 # add spans to a uri's list, each place once
@@ -1316,6 +1343,134 @@ task occurrences
     out/set(uri, sorted-spans(out/get(uri)))
   back out
 
+# ---- schema resolution and field hover ----
+
+# resolve a `form` schema from the current document, an imported module, or the closure summary
+task resolve-form-schema
+  take server, like language-server
+  take doc, like document
+  take form-name, like text
+  like maybe, like form-schema
+
+  save extracted, extract-form-schema(doc/text, form-name)
+  sift extracted
+    case none
+      sift definer(server, doc, form-name)
+        case some
+          link place
+          save body, <>
+          save known, false
+          save target-uri, uri-for(place/file)
+          fork test, server/documents/has(target-uri)
+            hold
+              save body, server/documents/get(target-uri)/text
+              save known, true
+          fork test, and(is-equal(known, false), is-file-path(place/file))
+            hold
+              fork
+                mark unsafe
+                save body, disk-read(place/file)
+                save known, true
+              halt take
+                take problem
+                save known, false
+          fork test, known
+            hold
+              save extracted, extract-form-schema(body, form-name)
+        case none
+          save skipped, true
+    case some
+      save skipped, true
+  back merge-schema-with-summary(extracted, form-name, doc/view)
+
+# hover markdown for a field inside `make <form>`, `bind <field>`, `link <field>`, config/data block, or `x/field`
+task schema-field-hover
+  take server, like language-server
+  take doc, like document
+  take position, like lsp-position
+  like maybe, like text
+  mark private
+
+  save known, known-form-names(doc/text, doc/view)
+  sift enclosing-form-context(doc/text, position/line, position/character, known)
+    case some
+      link ctx
+      fork test, is-unequal(ctx/field-name, <>)
+        hold
+          sift resolve-form-schema(server, doc, ctx/form-name)
+            case some
+              link schema
+              sift find-schema-field(schema, ctx/field-name)
+                case some
+                  link field
+                  back make(some, format-field-markdown(schema/name, field))
+                case none
+                  save skipped, true
+            case none
+              save skipped, true
+    case none
+      save skipped, true
+
+  # also enrich member access hover (`receiver/field`) with the target field's `note <...>` and optional/default metadata
+  sift doc/view
+    case some
+      link view
+      fork test, view/typed
+        hold
+          save at, inner-position(view/map, position)
+          save nodes, make list
+          statements-in(view/program, nodes)
+          save found, false
+          save best-size, 0
+          save best-field, <>
+          save best-type, like maybe, like type
+            make none
+          walk nodes
+            take one
+            sift one
+              case member
+                fork test, and(is-unequal(name, <>), within(span, at))
+                  hold
+                    fork test, within(expression-span(target), at)
+                      miss
+                        save size, nav-span-size(span)
+                        fork test, or(is-equal(found, false), is-below(size, best-size))
+                          hold
+                            save found, true
+                            save best-size, size
+                            save best-field, name
+                            save best-type, expression-type(target)
+              miss
+                save skipped, true
+          fork test, found
+            hold
+              save candidates, make list
+              sift best-type
+                case some
+                  link given
+                  collect-type-names(given, candidates)
+                case none
+                  save skipped, true
+              walk candidates
+                take type-name
+                fork test, or(is-equal(type-name, <>), is-primitive-type-name(type-name))
+                  hold
+                    turn next
+                sift resolve-form-schema(server, doc, type-name)
+                  case some
+                    link schema
+                    sift find-schema-field(schema, best-field)
+                      case some
+                        link field
+                        back make(some, format-field-markdown(schema/name, field))
+                      case none
+                        save skipped, true
+                  case none
+                    save skipped, true
+    case none
+      save skipped, true
+  back make none
+
 # ---- the handlers ----
 
 task hover
@@ -1330,6 +1485,13 @@ task hover
   sift found
     case some
       link doc
+      sift schema-field-hover(server, doc, position)
+        case some
+          link field-md
+          save field-answer, make(hover-answer, bind(contents, make(markdown-content, bind(kind, <markdown>), bind(value, field-md))))
+          back respond(message, field-answer)
+        case none
+          save skipped, true
       sift doc/view
         case some
           link view
@@ -1367,6 +1529,35 @@ task hover
             case none
               save skipped, true
           save extra, semantic-hover-extra(view, def)
+          # when hovering a `form` definition or reference, append a compact field summary with types, optional/default tags, and `note <...>` prose
+          sift def
+            case some
+              link shown
+              fork test, is-equal(shown/kind, <type>)
+                hold
+                  sift resolve-form-schema(server, doc, shown/name)
+                    case some
+                      link schema
+                      save fields-md, format-form-fields-summary(schema)
+                      fork test, is-unequal(fields-md, <>)
+                        hold
+                          sift extra
+                            case some
+                              link existing-extra
+                              save extra, make(some, <{existing-extra}\n\n{fields-md}>)
+                            case none
+                              save extra, make(some, fields-md)
+                      sift note
+                        case none
+                          fork test, is-unequal(schema/doc, <>)
+                            hold
+                              save note, make(some, schema/doc)
+                        case some
+                          save skipped, true
+                    case none
+                      save skipped, true
+            case none
+              save skipped, true
           sift hover-markdown(def, type, note, extra)
             case some
               link value

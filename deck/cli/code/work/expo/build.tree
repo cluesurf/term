@@ -1,0 +1,1757 @@
+# Complete Expo (iOS + Android) app builder: compiles a Term project with `optimize: false` so every
+# `statement/view` and `statement/dock` survives macro expansion and typechecking, lowers views into
+# idiomatic React Native TSX, lowers `look.tree` into sanitized Yoga StyleSheets, emits pure non-DOM
+# TypeScript logic (`code/logic.ts`), and materializes a ready-to-run Expo project (`package.json`,
+# `app.json`, `App.tsx`, `app/_layout.tsx`, `app/index.tsx`, `code/styles.ts`, `code/components/*.tsx`).
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find char-at
+  find char-count
+  find contains
+  find ends-with
+  find index-of
+  find replace
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @term/base/path
+  find file-name, name base-file-name
+  find join, name base-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name base-exists
+  find read, name base-read
+
+load @term/compiler/compile/expo-emit
+  find emit-expo-router-program
+  find emit-expo-styles
+  find expo-route-file
+
+load @term/compiler/compile/node
+  find binary-op
+  find closure-param
+  find expression
+  find statement
+  find statement-span
+  find unary-op
+  find view-node
+
+load @term/compiler/compile/program-entry
+  find compile-request
+  find compile-text
+  find no-deck
+  find no-lean
+  find no-mark
+  find no-role
+
+load @term/compiler/compile/program-warnings
+  find wake-group
+
+load @term/compiler/compile/ts-names
+  find to-camel
+  find to-pascal
+
+load @term/compiler/compile/ts-program
+  find emit-type-script
+  find new-raise-memo
+  find runtime-bound
+
+load @term/compiler/term/quote
+  find json-quote
+
+load ../build/project-compiling
+  find project-hands
+
+load ../build/project-resolving
+  find make-project-resolver
+
+load ./project
+  find detect-device-imports
+  find expo-file
+  find expo-project-spec
+  find scaffold-expo-project
+  find write-expo-project
+
+# ---- public forms ----
+
+form expo-build-ask
+  link root, like text
+  link entry, like text
+  link out, like text
+  link screen
+    like text
+    need false
+
+form expo-build-result
+  link out-dir, like text
+  link files, like list, like expo-file
+  link views, like list, like text
+  link styles-path, like text
+  link written, like number
+  link warnings, like list, like text
+
+# ---- internal emitter state ----
+
+form rn-imports
+  mark shared
+  link rn, like list, like text
+  link react-hooks, like list, like text
+  link router, like list, like text
+  link safe-area, like boolean
+  link expo-image, like boolean
+  link flash-list, like boolean
+  link signal-fns, like list, like text
+  link use-styles, like boolean
+  link use-resolve-style, like boolean
+  link needs-react, like boolean
+  link logic-refs, like list, like text
+  link view-refs, like list, like text
+
+form rn-tag-spec
+  link jsx, like text
+  link source, like text
+  link is-text, like boolean
+  link is-row, like boolean
+  link is-input, like boolean
+  link is-image, like boolean
+  link is-list, like boolean
+  link is-modal, like boolean
+  link is-link, like boolean
+  link is-scroll, like boolean
+  link is-safe, like boolean
+  link is-keyboard-avoid, like boolean
+  link is-pressable, like boolean
+
+form view-signature
+  link name, like text
+  link params, like list, like text
+
+# ---- small text / list helpers ----
+
+task has-word
+  take items, like list, like text
+  take target, like text
+  like boolean
+  mark private
+
+  walk items
+    take one
+    fork test, is-equal(one, target)
+      hold
+        back true
+  back false
+
+task add-word
+  take items, like list, like text
+  take value, like text
+  like list, like text
+  mark private
+
+  fork test, and(is-unequal(value, <>), not(has-word(items, value)))
+    hold
+      push(items, value)
+  back items
+
+task slugify-name
+  take raw, like text
+  like text
+  mark private
+
+  save lowered, to-lower-case(raw)
+  save out, <>
+  save prev-dash, true
+  save n, char-count(lowered)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save ch, char-at(lowered, i)
+      save is-ok, contains(<abcdefghijklmnopqrstuvwxyz0123456789>, ch)
+      fork test, is-ok
+        hold
+          save out, <{out}{ch}>
+          save prev-dash, false
+        miss
+          fork test, not(prev-dash)
+            hold
+              save out, <{out}->
+              save prev-dash, true
+      save i, add(i, 1)
+  fork test, ends-with(out, <->)
+    hold
+      save out, substring(out, 0, subtract(char-count(out), 1))
+  fork test, is-equal(out, <>)
+    hold
+      back <term-app>
+  back out
+
+task pad-rn
+  take depth, like number
+  like text
+  mark private
+
+  save out, <>
+  save i, 0
+  walk test
+    hook test, is-below(i, depth)
+    hook hold
+      save out, <{out}  >
+      save i, add(i, 1)
+  back out
+
+task escape-rn-text
+  take raw, like text
+  like text
+  mark private
+
+  fork test, or(or(contains(raw, <\{>), contains(raw, <\}>)), or(contains(raw, <\<>), contains(raw, <\>>)))
+    hold
+      back <\{{json-quote(raw)}\}>
+  back raw
+
+task split-ws
+  take raw, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save current, <>
+  save n, char-count(raw)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save c, char-at(raw, i)
+      fork test, is-equal(trim(c), <>)
+        hold
+          fork test, is-unequal(current, <>)
+            hold
+              push(out, current)
+              save current, <>
+        miss
+          save current, <{current}{c}>
+      save i, add(i, 1)
+  fork test, is-unequal(current, <>)
+    hold
+      push(out, current)
+  back out
+
+task stmt-file-of
+  take stmt, like statement
+  like text
+  mark private
+
+  sift statement-span(stmt)/file
+    case some
+      link f
+      back f
+    case none
+      back <>
+
+# ---- Look stylesheet discovery + React Native StyleSheet sanitization ----
+
+task find-expo-look
+  take root, like text
+  like text
+
+  save style-look, base-join(base-join(base-join(root, <code>), <style>), <look.tree>)
+  fork test, base-exists(style-look)
+    hold
+      back style-look
+  save code-look, base-join(base-join(root, <code>), <look.tree>)
+  fork test, base-exists(code-look)
+    hold
+      back code-look
+  save top-look, base-join(root, <look.tree>)
+  fork test, base-exists(top-look)
+    hold
+      back top-look
+  back <>
+
+task strip-px-token
+  take raw, like text
+  like text
+  mark private
+
+  save s, trim(raw)
+  fork test, ends-with(s, <px>)
+    hold
+      back substring(s, 0, subtract(char-count(s), 2))
+  fork test, is-equal(s, <0>)
+    hold
+      back <0>
+  back json-quote(s)
+
+# Expand 3-value CSS padding/margin strings (`"24px 16px 48px"`) into valid Yoga properties.
+task expand-three-box-line
+  take line, like text
+  take prop, like text
+  like text
+  mark private
+
+  save trimmed, trim(line)
+  save prefix, <{prop}: ">
+  fork test, not(starts-with(trimmed, prefix))
+    hold
+      back line
+  save quote-start, index-of(line, <">)
+  fork test, is-below(quote-start, 0)
+    hold
+      back line
+  save rest, substring(line, add(quote-start, 1), char-count(line))
+  save quote-end, index-of(rest, <">)
+  fork test, is-below(quote-end, 0)
+    hold
+      back line
+  save inner, substring(rest, 0, quote-end)
+  save parts, split-ws(inner)
+  fork test, is-unequal(parts/length, 3)
+    hold
+      back line
+  save lead, substring(line, 0, index-of(line, prop))
+  save top-v, strip-px-token(get(parts, 0))
+  save horiz-v, strip-px-token(get(parts, 1))
+  save bot-v, strip-px-token(get(parts, 2))
+  back <{lead}{prop}Top: {top-v},\n{lead}{prop}Horizontal: {horiz-v},\n{lead}{prop}Bottom: {bot-v},>
+
+# Sanitize emitted StyleSheet TypeScript so every property conforms strictly to React Native Yoga.
+task sanitize-expo-styles
+  take raw-code, like text
+  like text
+
+  save out-lines, make list
+  walk split(raw-code, <\n>)
+    take raw-line
+    save line, raw-line
+    save trimmed, trim(line)
+    # Strip web-only listStyle property
+    fork test, starts-with(trimmed, <listStyle:>)
+      hold
+        turn next
+    # Normalize display values unsupported by React Native Yoga (`inline-flex`, `grid`)
+    save line, replace-all(line, <display: "inline-flex">, <display: "flex">)
+    save line, replace-all(line, <display: 'inline-flex'>, <display: "flex">)
+    save line, replace-all(line, <display: "grid">, <display: "flex">)
+    save line, replace-all(line, <display: 'grid'>, <display: "flex">)
+    # Map web textDecoration to RN textDecorationLine
+    save line, replace-all(line, <textDecoration:>, <textDecorationLine:>)
+    # Convert CSS em letterSpacing strings to numeric pixel values for RN TextStyle
+    fork test, and(starts-with(trimmed, <letterSpacing:>), contains(trimmed, <em">))
+      hold
+        save lead, substring(line, 0, index-of(line, <letterSpacing:>))
+        fork test, contains(trimmed, <->)
+          hold
+            save line, <{lead}letterSpacing: -0.3,>
+          miss
+            save line, <{lead}letterSpacing: 0.3,>
+    fork test, and(starts-with(trimmed, <letterSpacing:>), contains(trimmed, <em'>))
+      hold
+        save lead, substring(line, 0, index-of(line, <letterSpacing:>))
+        fork test, contains(trimmed, <->)
+          hold
+            save line, <{lead}letterSpacing: -0.3,>
+          miss
+            save line, <{lead}letterSpacing: 0.3,>
+    # Expand 3-value padding/margin shorthands into Top/Horizontal/Bottom
+    save line, expand-three-box-line(line, <padding>)
+    save line, expand-three-box-line(line, <margin>)
+    # React Native StyleSheet prefers double-quoted fontWeight or string values; keep valid TS
+    push(out-lines, line)
+
+  save helper, <\nexport function resolveStyle\<T extends Record\<string, unknown\>\>(\n  styles: T,\n  className: string,\n): Array\<T[keyof T]\> \{\n  return className\n    .trim()\n    .split(/\s+/)\n    .map((part) =\> part.replace(/-([a-z0-9])/g, (_, ch: string) =\> ch.toUpperCase()))\n    .map((key) =\> styles[key as keyof T])\n    .filter((item): item is T[keyof T] =\> item !== undefined)\n\}\n>
+  back <{join(out-lines, <\n>)}{helper}>
+
+# ---- React Native tag & prop mapping ----
+
+task map-rn-tag
+  take name, like text
+  like rn-tag-spec
+  mark private
+
+  fork test, or(or(is-equal(name, <box>), is-equal(name, <stack>)), or(is-equal(name, <div>), is-equal(name, <main>)))
+    hold
+      back make(rn-tag-spec, bind(jsx, <View>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(or(is-equal(name, <section>), is-equal(name, <header>)), or(or(is-equal(name, <nav>), is-equal(name, <footer>)), or(or(is-equal(name, <article>), is-equal(name, <aside>)), or(is-equal(name, <form>), or(is-equal(name, <ul>), or(is-equal(name, <ol>), is-equal(name, <li>)))))))
+    hold
+      back make(rn-tag-spec, bind(jsx, <View>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, is-equal(name, <row>)
+    hold
+      back make(rn-tag-spec, bind(jsx, <View>), bind(source, <react-native>), bind(is-text, false), bind(is-row, true), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(or(is-equal(name, <text>), is-equal(name, <p>)), or(is-equal(name, <span>), is-equal(name, <label>)))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Text>), bind(source, <react-native>), bind(is-text, true), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(or(is-equal(name, <h1>), is-equal(name, <h2>)), or(or(is-equal(name, <h3>), is-equal(name, <h4>)), or(or(is-equal(name, <h5>), is-equal(name, <h6>)), or(is-equal(name, <strong>), or(is-equal(name, <em>), is-equal(name, <heading>))))))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Text>), bind(source, <react-native>), bind(is-text, true), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(is-equal(name, <button>), is-equal(name, <press>))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Pressable>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, true))
+
+  fork test, or(is-equal(name, <input>), is-equal(name, <field>))
+    hold
+      back make(rn-tag-spec, bind(jsx, <TextInput>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, true), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, is-equal(name, <scroll>)
+    hold
+      back make(rn-tag-spec, bind(jsx, <ScrollView>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, true), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, is-equal(name, <list>)
+    hold
+      back make(rn-tag-spec, bind(jsx, <FlashList>), bind(source, <@shopify/flash-list>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, true), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(is-equal(name, <image>), is-equal(name, <img>))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Image>), bind(source, <expo-image>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, true), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, is-equal(name, <safe>)
+    hold
+      back make(rn-tag-spec, bind(jsx, <SafeAreaView>), bind(source, <react-native-safe-area-context>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, true), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, is-equal(name, <keyboard-avoid>)
+    hold
+      back make(rn-tag-spec, bind(jsx, <KeyboardAvoidingView>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, true), bind(is-pressable, false))
+
+  fork test, or(is-equal(name, <modal>), is-equal(name, <sheet>))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Modal>), bind(source, <react-native>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, true), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  fork test, or(is-equal(name, <link>), is-equal(name, <a>))
+    hold
+      back make(rn-tag-spec, bind(jsx, <Link>), bind(source, <expo-router>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, true), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+  back make(rn-tag-spec, bind(jsx, to-pascal(name)), bind(source, <>), bind(is-text, false), bind(is-row, false), bind(is-input, false), bind(is-image, false), bind(is-list, false), bind(is-modal, false), bind(is-link, false), bind(is-scroll, false), bind(is-safe, false), bind(is-keyboard-avoid, false), bind(is-pressable, false))
+
+task record-rn-import
+  take spec, like rn-tag-spec
+  take imps, like rn-imports
+  like void
+  mark private
+
+  fork test, is-equal(spec/source, <react-native>)
+    hold
+      save imps/rn, add-word(imps/rn, spec/jsx)
+      fork test, spec/is-keyboard-avoid
+        hold
+          save imps/rn, add-word(imps/rn, <Platform>)
+      back
+  fork test, is-equal(spec/source, <expo-router>)
+    hold
+      save imps/router, add-word(imps/router, spec/jsx)
+      back
+  fork test, is-equal(spec/source, <react-native-safe-area-context>)
+    hold
+      save imps/safe-area, true
+      back
+  fork test, is-equal(spec/source, <expo-image>)
+    hold
+      save imps/expo-image, true
+      back
+  fork test, is-equal(spec/source, <@shopify/flash-list>)
+    hold
+      save imps/flash-list, true
+      back
+
+task is-web-only-attr
+  take attr-name, like text
+  take spec, like rn-tag-spec
+  like boolean
+  mark private
+
+  fork test, starts-with(attr-name, <data->)
+    hold
+      back true
+  fork test, or(is-equal(attr-name, <method>), is-equal(attr-name, <action>))
+    hold
+      back true
+  fork test, and(is-equal(attr-name, <type>), or(spec/is-pressable, spec/is-input))
+    hold
+      back true
+  fork test, and(is-equal(attr-name, <name>), spec/is-input)
+    hold
+      back true
+  back false
+
+task map-rn-event
+  take event-name, like text
+  take spec, like rn-tag-spec
+  like text
+  mark private
+
+  fork test, or(is-equal(event-name, <press>), is-equal(event-name, <click>))
+    hold
+      back <onPress>
+  fork test, is-equal(event-name, <long-press>)
+    hold
+      back <onLongPress>
+  fork test, or(is-equal(event-name, <change>), is-equal(event-name, <input>))
+    hold
+      fork test, spec/is-input
+        hold
+          back <onChangeText>
+      back <onChange>
+  fork test, is-equal(event-name, <submit>)
+    hold
+      back <onSubmitEditing>
+  fork test, is-equal(event-name, <focus>)
+    hold
+      back <onFocus>
+  fork test, is-equal(event-name, <blur>)
+    hold
+      back <onBlur>
+  fork test, is-equal(event-name, <close>)
+    hold
+      fork test, spec/is-modal
+        hold
+          back <onRequestClose>
+      back <onClose>
+  back <on{to-pascal(event-name)}>
+
+task map-rn-prop
+  take prop-name, like text
+  take spec, like rn-tag-spec
+  like text
+  mark private
+
+  fork test, spec/is-input
+    hold
+      fork test, is-equal(prop-name, <secure>)
+        hold
+          back <secureTextEntry>
+      fork test, is-equal(prop-name, <keyboard>)
+        hold
+          back <keyboardType>
+      fork test, or(is-equal(prop-name, <placeholder>), or(is-equal(prop-name, <value>), is-equal(prop-name, <multiline>)))
+        hold
+          back prop-name
+  fork test, spec/is-image
+    hold
+      fork test, or(is-equal(prop-name, <source>), is-equal(prop-name, <src>))
+        hold
+          back <source>
+      fork test, is-equal(prop-name, <fit>)
+        hold
+          back <contentFit>
+      fork test, is-equal(prop-name, <alt>)
+        hold
+          back <accessibilityLabel>
+  fork test, spec/is-list
+    hold
+      fork test, is-equal(prop-name, <items>)
+        hold
+          back <data>
+      fork test, is-equal(prop-name, <key>)
+        hold
+          back <keyExtractor>
+      fork test, is-equal(prop-name, <item-height>)
+        hold
+          back <estimatedItemSize>
+  fork test, spec/is-modal
+    hold
+      fork test, is-equal(prop-name, <open>)
+        hold
+          back <visible>
+      fork test, is-equal(prop-name, <animation>)
+        hold
+          back <animationType>
+  fork test, spec/is-link
+    hold
+      fork test, or(is-equal(prop-name, <href>), is-equal(prop-name, <replace>))
+        hold
+          back prop-name
+  back to-camel(prop-name)
+
+# ---- expression emission for React Native TSX ----
+
+task rn-binary-op
+  take op, like binary-op
+  like text
+  mark private
+
+  sift op
+    case plus
+      back <+>
+    case minus
+      back <->
+    case times
+      back <*>
+    case divide
+      back </>
+    case remainder
+      back <%>
+    case equal
+      back <===>
+    case unequal
+      back <!==>
+    case below
+      back <\<>
+    case at-most
+      back <\<=>
+    case above
+      back <\>>
+    case at-least
+      back <\>=>
+    case both
+      back <&&>
+    case either
+      back <||>
+
+task rn-unary-op
+  take op, like unary-op
+  like text
+  mark private
+
+  sift op
+    case negate
+      back <->
+    case not
+      back <!>
+
+task rn-callee-name
+  take callee, like expression
+  like text
+  mark private
+
+  sift callee
+    case variable
+      back name
+    miss
+      back <>
+
+task rn-stmt-inline
+  take stmt, like statement
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  take fuel, like number
+  like text
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back <>
+  save next-fuel, subtract(fuel, 1)
+  sift stmt
+    case let
+      save kw, <const>
+      fork test, mutable
+        hold
+          save kw, <let>
+      back <{kw} {to-camel(name)} = {rn-expr-at(bind(given, init), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}>
+    case assign
+      back <{rn-expr-at(bind(given, target), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} = {rn-expr-at(bind(given, value), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}>
+    case expression
+      back rn-expr-at(bind(given, expr), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))
+    case return
+      sift value
+        case some
+          link val
+          back <return {rn-expr-at(bind(given, val), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}>
+        case none
+          back <return>
+    miss
+      back <>
+
+task rn-expr
+  take given, like expression
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  like text
+  mark private
+
+  back rn-expr-at(bind(given, given), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, 128))
+
+task rn-expr-at
+  take given, like expression
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  take fuel, like number
+  like text
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back <undefined>
+  save next-fuel, subtract(fuel, 1)
+  sift given
+    case integer
+      fork test, is-unequal(digits, <>)
+        hold
+          back digits
+      back <{value}>
+    case float
+      back <{value}>
+    case boolean
+      fork test, value
+        hold
+          back <true>
+      back <false>
+    case string
+      back json-quote(value)
+    case template
+      save chunks, make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            link raw
+            push(chunks, raw)
+          case value
+            link inner
+            push(chunks, <$\{{rn-expr-at(bind(given, inner), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}\}>)
+      back <`{join(chunks, <>)}`>
+    case unit
+      back <undefined>
+    case null
+      back <null>
+    case variable
+      save camel, to-camel(name)
+      fork test, has-word(logic-names, camel)
+        hold
+          save imps/logic-refs, add-word(imps/logic-refs, camel)
+      back camel
+    case hole
+      back to-camel(name)
+    case binary
+      back <({rn-expr-at(bind(given, left), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} {rn-binary-op(op)} {rn-expr-at(bind(given, right), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+    case unary
+      back <{rn-unary-op(op)}({rn-expr-at(bind(given, operand), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+    case call
+      save fn-name, rn-callee-name(callee)
+      fork test, and(or(is-equal(fn-name, <make-signal>), is-equal(fn-name, <create-signal>)), is-above(args/length, 0))
+        hold
+          save imps/signal-fns, add-word(imps/signal-fns, <makeSignal>)
+          back <makeSignal({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(or(is-equal(fn-name, <read-signal>), is-equal(fn-name, <signal-read>)), is-above(args/length, 0))
+        hold
+          save imps/signal-fns, add-word(imps/signal-fns, <useSignal>)
+          back <useSignal({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(or(is-equal(fn-name, <write-signal>), is-equal(fn-name, <signal-write>)), is-above(args/length, 1))
+        hold
+          save imps/signal-fns, add-word(imps/signal-fns, <writeSignal>)
+          back <writeSignal({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}, {rn-expr-at(bind(given, get(args, 1)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(is-equal(fn-name, <add>), is-equal(args/length, 2))
+        hold
+          back <({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} + {rn-expr-at(bind(given, get(args, 1)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(is-equal(fn-name, <subtract>), is-equal(args/length, 2))
+        hold
+          back <({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} - {rn-expr-at(bind(given, get(args, 1)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(is-equal(fn-name, <is-equal>), is-equal(args/length, 2))
+        hold
+          back <({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} === {rn-expr-at(bind(given, get(args, 1)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(is-equal(fn-name, <is-unequal>), is-equal(args/length, 2))
+        hold
+          back <({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} !== {rn-expr-at(bind(given, get(args, 1)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      fork test, and(is-equal(fn-name, <not>), is-equal(args/length, 1))
+        hold
+          back <!({rn-expr-at(bind(given, get(args, 0)), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))})>
+      save emitted-args, make list
+      walk args
+        take arg
+        push(emitted-args, rn-expr-at(bind(given, arg), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel)))
+      back <{rn-expr-at(bind(given, callee), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}({join(emitted-args, <, >)})>
+    case array
+      save rendered, make list
+      walk items
+        take item
+        push(rendered, rn-expr-at(bind(given, item), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel)))
+      back <[{join(rendered, <, >)}]>
+    case record
+      save rendered, make list
+      walk fields
+        take field
+        push(rendered, <{to-camel(field/name)}: {rn-expr-at(bind(given, field/value), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}>)
+      back <\{ {join(rendered, <, >)} \}>
+    case member
+      sift index
+        case some
+          link idx
+          back <{rn-expr-at(bind(given, target), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}[{rn-expr-at(bind(given, idx), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}]>
+        case none
+          back <{rn-expr-at(bind(given, target), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}.{to-camel(name)}>
+    case await
+      back <await {rn-expr-at(bind(given, expr), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))}>
+    case closure
+      save p-names, make list
+      walk params
+        take param
+        push(p-names, to-camel(param/name))
+      save p-list, join(p-names, <, >)
+      save async-prefix, <>
+      fork test, async
+        hold
+          save async-prefix, <async >
+      save stmts, make list
+      walk body
+        take st
+        save rendered, rn-stmt-inline(bind(stmt, st), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))
+        fork test, is-unequal(rendered, <>)
+          hold
+            push(stmts, rendered)
+      fork test, is-equal(stmts/length, 1)
+        hold
+          back <{async-prefix}({p-list}) =\> \{ {get(stmts, 0)} \}>
+      back <{async-prefix}({p-list}) =\> \{ {join(stmts, <; >)} \}>
+    case conditional
+      save out, <undefined>
+      sift otherwise
+        case some
+          link fallback
+          save out, rn-expr-at(bind(given, fallback), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))
+        case none
+          save out, <undefined>
+      save idx, subtract(branches/length, 1)
+      walk test
+        hook test, is-minimum(idx, 0)
+        hook hold
+          save br, get(branches, idx)
+          save out, <({rn-expr-at(bind(given, br/cond), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} ? {rn-expr-at(bind(given, br/value), bind(imps, imps), bind(logic-names, logic-names), bind(fuel, next-fuel))} : {out})>
+          save idx, subtract(idx, 1)
+      back out
+    miss
+      back <undefined>
+
+# ---- React Native component lowering ----
+
+task collect-input-refs
+  take nodes, like list, like view-node
+  take acc, like list, like text
+  take fuel, like number
+  like list, like text
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back acc
+  save next-fuel, subtract(fuel, 1)
+  save out, acc
+  walk nodes
+    take one
+    sift one
+      case element
+        save spec, map-rn-tag(name)
+        fork test, and(spec/is-input, is-unequal(ref, <>))
+          hold
+            save out, add-word(out, to-camel(ref))
+        save out, collect-input-refs(children, out, next-fuel)
+      case fork
+        walk branches
+          take br
+          save out, collect-input-refs(br/body, out, next-fuel)
+        walk otherwise
+          take other
+          save single, make list
+          push(single, other)
+          save out, collect-input-refs(single, out, next-fuel)
+      case walk
+        save out, collect-input-refs(body, out, next-fuel)
+      miss
+        turn next
+  back out
+
+task find-view-sig
+  take sigs, like list, like view-signature
+  take target, like text
+  like maybe, like view-signature
+  mark private
+
+  walk sigs
+    take one
+    fork test, is-equal(one/name, target)
+      hold
+        back make(some, one)
+  back make none
+
+task class-to-rn-style
+  take given, like expression
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  like text
+  mark private
+
+  save imps/use-styles, true
+  sift given
+    case string
+      save names, split-ws(value)
+      fork test, is-equal(names/length, 0)
+        hold
+          back <>
+      fork test, is-equal(names/length, 1)
+        hold
+          back <styles.{to-camel(get(names, 0))}>
+      save refs, make list
+      walk names
+        take cls
+        push(refs, <styles.{to-camel(cls)}>)
+      back <[{join(refs, <, >)}]>
+    miss
+      save imps/use-resolve-style, true
+      back <resolveStyle(styles, {rn-expr(given, imps, logic-names)})>
+
+task format-rn-tag
+  take indent, like text
+  take jsx, like text
+  take jsx-props, like list, like text
+  take self-closing, like boolean
+  like text
+  mark private
+
+  save close-tok, <\>>
+  fork test, self-closing
+    hold
+      save close-tok, < /\>>
+  fork test, is-equal(jsx-props/length, 0)
+    hold
+      back <{indent}\<{jsx}{close-tok}>
+  save single, <{indent}\<{jsx} {join(jsx-props, < >)}{close-tok}>
+  fork test, and(is-maximum(char-count(single), 96), not(contains(single, <\n>)))
+    hold
+      back single
+  save prop-indent, <{indent}  >
+  save lines, make list
+  push(lines, <{indent}\<{jsx}>)
+  walk jsx-props
+    take prop
+    push(lines, <{prop-indent}{prop}>)
+  fork test, self-closing
+    hold
+      push(lines, <{indent}/\>>)
+    miss
+      push(lines, <{indent}\>>)
+  back join(lines, <\n>)
+
+task emit-rn-children
+  take nodes, like list, like view-node
+  take depth, like number
+  take in-text, like boolean
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  take view-sigs, like list, like view-signature
+  take fuel, like number
+  like list, like text
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back make list
+  save next-fuel, subtract(fuel, 1)
+  save lines, make list
+  walk nodes
+    take child
+    save rendered
+      emit-rn-node
+        bind given, child
+        bind depth, depth
+        bind in-text, in-text
+        bind key-expr, <>
+        bind imps, imps
+        bind logic-names, logic-names
+        bind view-sigs, view-sigs
+        bind fuel, next-fuel
+    fork test, is-unequal(rendered, <>)
+      hold
+        push(lines, rendered)
+  back lines
+
+task emit-rn-view-call
+  take expr, like expression
+  take indent, like text
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  take view-sigs, like list, like view-signature
+  like text
+  mark private
+
+  sift expr
+    case call
+      save fn-name, rn-callee-name(callee)
+      sift find-view-sig(view-sigs, fn-name)
+        case some
+          link sig
+          save imps/view-refs, add-word(imps/view-refs, sig/name)
+          save comp-name, to-pascal(sig/name)
+          save props, make list
+          # Skip arg 0 (`host` DOM mount container) when forwarding props to sibling React component
+          save i, 0
+          walk sig/params
+            take p-name
+            save arg-idx, add(i, 1)
+            fork test, is-below(arg-idx, args/length)
+              hold
+                save arg-code, rn-expr(get(args, arg-idx), imps, logic-names)
+                push(props, <{to-camel(p-name)}=\{{arg-code}\}>)
+            save i, add(i, 1)
+          back format-rn-tag(bind(indent, indent), bind(jsx, comp-name), bind(jsx-props, props), bind(self-closing, true))
+        case none
+          back <{indent}\{{rn-expr(expr, imps, logic-names)}\}>
+    miss
+      back <{indent}\{{rn-expr(expr, imps, logic-names)}\}>
+
+task emit-rn-node
+  take given, like view-node
+  take depth, like number
+  take in-text, like boolean
+  take key-expr, like text
+  take imps, like rn-imports
+  take logic-names, like list, like text
+  take view-sigs, like list, like view-signature
+  take fuel, like number
+  like text
+  mark private
+
+  fork test, is-maximum(fuel, 0)
+    hold
+      back <>
+  save next-fuel, subtract(fuel, 1)
+  save indent, pad-rn(depth)
+  sift given
+    case text
+      save content, escape-rn-text(value)
+      fork test, in-text
+        hold
+          back <{indent}{content}>
+      save imps/rn, add-word(imps/rn, <Text>)
+      back <{indent}\<Text\>{content}\</Text\>>
+    case read
+      save expr-code, rn-expr(value, imps, logic-names)
+      fork test, in-text
+        hold
+          back <{indent}\{{expr-code}\}>
+      save imps/rn, add-word(imps/rn, <Text>)
+      back <{indent}\<Text\>\{{expr-code}\}\</Text\>>
+    case slot
+      save slot-name, <children>
+      fork test, is-unequal(name, <>)
+        hold
+          save slot-name, to-camel(name)
+      back <{indent}\{{slot-name}\}>
+    case save
+      back <>
+    case call
+      back emit-rn-view-call(bind(expr, value), bind(indent, indent), bind(imps, imps), bind(logic-names, logic-names), bind(view-sigs, view-sigs))
+    case walk
+      save iter-code, rn-expr(iterable, imps, logic-names)
+      save item-ident, to-camel(item)
+      fork test, is-equal(body/length, 1)
+        hold
+          save single-item
+            emit-rn-node
+              bind given, get(body, 0)
+              bind depth, add(depth, 1)
+              bind in-text, in-text
+              bind key-expr, <index>
+              bind imps, imps
+              bind logic-names, logic-names
+              bind view-sigs, view-sigs
+              bind fuel, next-fuel
+          back <{indent}\{{iter-code}.map(({item-ident}, index) =\> (\n{single-item}\n{indent}))\}>
+      save inner-lines
+        emit-rn-children
+          bind nodes, body
+          bind depth, add(depth, 2)
+          bind in-text, in-text
+          bind imps, imps
+          bind logic-names, logic-names
+          bind view-sigs, view-sigs
+          bind fuel, next-fuel
+      save imps/needs-react, true
+      back <{indent}\{{iter-code}.map(({item-ident}, index) =\> (\n{indent}  \<React.Fragment key=\{index\}\>\n{join(inner-lines, <\n>)}\n{indent}  \</React.Fragment\>\n{indent}))\}>
+    case fork
+      save fallback-code, <null>
+      fork test, is-above(otherwise/length, 0)
+        hold
+          save else-lines
+            emit-rn-children
+              bind nodes, otherwise
+              bind depth, add(depth, 1)
+              bind in-text, in-text
+              bind imps, imps
+              bind logic-names, logic-names
+              bind view-sigs, view-sigs
+              bind fuel, next-fuel
+          fork test, is-equal(otherwise/length, 1)
+            hold
+              save fallback-code, <(\n{join(else-lines, <\n>)}\n{indent})>
+            miss
+              save fallback-code, <(\n{indent}  \<\>\n{join(else-lines, <\n>)}\n{indent}  \</\>\n{indent})>
+      save idx, subtract(branches/length, 1)
+      walk test
+        hook test, is-minimum(idx, 0)
+        hook hold
+          save br, get(branches, idx)
+          save cond-code, rn-expr(br/cond, imps, logic-names)
+          save then-lines
+            emit-rn-children
+              bind nodes, br/body
+              bind depth, add(depth, 1)
+              bind in-text, in-text
+              bind imps, imps
+              bind logic-names, logic-names
+              bind view-sigs, view-sigs
+              bind fuel, next-fuel
+          save then-code, <null>
+          fork test, is-equal(br/body/length, 1)
+            hold
+              save then-code, <(\n{join(then-lines, <\n>)}\n{indent})>
+            miss
+              save then-code, <(\n{indent}  \<\>\n{join(then-lines, <\n>)}\n{indent}  \</\>\n{indent})>
+          save fallback-code, <{cond-code} ? {then-code} : {fallback-code}>
+          save idx, subtract(idx, 1)
+      back <{indent}\{{fallback-code}\}>
+    case element
+      save spec, map-rn-tag(name)
+      record-rn-import(spec, imps)
+      save jsx-props, make list
+      save style-parts, make list
+      save has-value, false
+      save has-change-text, false
+
+      fork test, is-unequal(key-expr, <>)
+        hold
+          push(jsx-props, <key=\{{key-expr}\}>)
+
+      walk attributes
+        take attr
+        fork test, attr/event
+          hold
+            save ev-prop, map-rn-event(attr/name, spec)
+            fork test, is-equal(ev-prop, <onChangeText>)
+              hold
+                save has-change-text, true
+            push(jsx-props, <{ev-prop}=\{{rn-expr(attr/value, imps, logic-names)}\}>)
+            turn next
+        fork test, is-equal(attr/name, <class>)
+          hold
+            save st-code, class-to-rn-style(attr/value, imps, logic-names)
+            fork test, is-unequal(st-code, <>)
+              hold
+                push(style-parts, st-code)
+            turn next
+        fork test, is-web-only-attr(attr/name, spec)
+          hold
+            turn next
+        save mapped-name, map-rn-prop(attr/name, spec)
+        fork test, is-equal(mapped-name, <value>)
+          hold
+            save has-value, true
+        sift attr/value
+          case string
+            push(jsx-props, <{mapped-name}={json-quote(value)}>)
+          miss
+            push(jsx-props, <{mapped-name}=\{{rn-expr(attr/value, imps, logic-names)}\}>)
+
+      walk props
+        take prop
+        fork test, is-equal(prop/name, <class>)
+          hold
+            save st-code, class-to-rn-style(prop/value, imps, logic-names)
+            fork test, is-unequal(st-code, <>)
+              hold
+                push(style-parts, st-code)
+            turn next
+        fork test, is-web-only-attr(prop/name, spec)
+          hold
+            turn next
+        save mapped-name, map-rn-prop(prop/name, spec)
+        fork test, is-equal(mapped-name, <value>)
+          hold
+            save has-value, true
+        sift prop/value
+          case string
+            push(jsx-props, <{mapped-name}={json-quote(value)}>)
+          miss
+            push(jsx-props, <{mapped-name}=\{{rn-expr(prop/value, imps, logic-names)}\}>)
+
+      # Bind named `view input` refs (`name title-field`) to their signal so `getValue`/`setValue` run natively
+      fork test, and(spec/is-input, is-unequal(ref, <>))
+        hold
+          save ref-camel, to-camel(ref)
+          fork test, not(has-value)
+            hold
+              save imps/signal-fns, add-word(imps/signal-fns, <useSignal>)
+              push(jsx-props, <value=\{useSignal({ref-camel})\}>)
+          fork test, not(has-change-text)
+            hold
+              save imps/signal-fns, add-word(imps/signal-fns, <writeSignal>)
+              push(jsx-props, <onChangeText=\{(next) =\> writeSignal({ref-camel}, next)\}>)
+
+      fork test, spec/is-row
+        hold
+          push(style-parts, <\{ flexDirection: "row" \}>)
+
+      fork test, is-equal(style-parts/length, 1)
+        hold
+          push(jsx-props, <style=\{{get(style-parts, 0)}\}>)
+        miss
+          fork test, is-above(style-parts/length, 1)
+            hold
+              push(jsx-props, <style=\{[{join(style-parts, <, >)}]\}>)
+
+      fork test, is-equal(children/length, 0)
+        hold
+          back format-rn-tag(bind(indent, indent), bind(jsx, spec/jsx), bind(jsx-props, jsx-props), bind(self-closing, true))
+
+      save open-tag, format-rn-tag(bind(indent, indent), bind(jsx, spec/jsx), bind(jsx-props, jsx-props), bind(self-closing, false))
+      save child-lines
+        emit-rn-children
+          bind nodes, children
+          bind depth, add(depth, 1)
+          bind in-text, spec/is-text
+          bind imps, imps
+          bind logic-names, logic-names
+          bind view-sigs, view-sigs
+          bind fuel, next-fuel
+      back <{open-tag}\n{join(child-lines, <\n>)}\n{indent}\</{spec/jsx}\>>
+
+task is-make-signal-expr
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift expr
+    case call
+      save fn-name, rn-callee-name(callee)
+      back or(is-equal(fn-name, <make-signal>), is-equal(fn-name, <create-signal>))
+    miss
+      back false
+
+task emit-rn-component
+  take view-stmt, like statement
+  take has-styles, like boolean
+  take logic-names, like list, like text
+  take view-sigs, like list, like view-signature
+  like text
+  mark private
+
+  sift view-stmt
+    case view
+      save imps
+        make rn-imports
+          bind rn, make list
+          bind react-hooks, make list
+          bind router, make list
+          bind safe-area, false
+          bind expo-image, false
+          bind flash-list, false
+          bind signal-fns, make list
+          bind use-styles, false
+          bind use-resolve-style, false
+          bind needs-react, false
+          bind logic-refs, make list
+          bind view-refs, make list
+
+      save comp-name, to-pascal(name)
+      save prop-fields, make list
+      save destructured, make list
+      walk params
+        take param
+        fork test, is-equal(param/name, <host>)
+          hold
+            turn next
+        save p-camel, to-camel(param/name)
+        push(destructured, p-camel)
+        push(prop-fields, <  {p-camel}: any>)
+
+      # Hoist signal-backed refs for `view input` with `name <ref>`
+      save empty-refs, like list, like text
+        make list
+      save input-refs, collect-input-refs(body, empty-refs, 64)
+      save setup-lines, make list
+      save signal-vars, make list
+      walk input-refs
+        take ref-name
+        save imps/react-hooks, add-word(imps/react-hooks, <useRef>)
+        save imps/signal-fns, add-word(imps/signal-fns, <makeSignal>)
+        push(setup-lines, <  const {ref-name} = useRef(makeSignal("")).current>)
+
+      # Hoist `save` statements; stabilize `make-signal(...)` across re-renders with `useRef`
+      save visible-nodes, make list
+      walk body
+        take one
+        sift one
+          case save
+            save v-camel, to-camel(name)
+            save init-code, rn-expr(value, imps, logic-names)
+            fork test, is-make-signal-expr(value)
+              hold
+                save imps/react-hooks, add-word(imps/react-hooks, <useRef>)
+                save imps/signal-fns, add-word(imps/signal-fns, <useSignal>)
+                push(setup-lines, <  const {v-camel} = useRef({init-code}).current>)
+                push(signal-vars, v-camel)
+              miss
+                push(setup-lines, <  const {v-camel} = {init-code}>)
+          miss
+            push(visible-nodes, one)
+
+      # Subscribe to every local signal so updates read inside pure helper tasks still trigger re-renders
+      walk signal-vars
+        take sv
+        push(setup-lines, <  useSignal({sv})>)
+
+      save jsx-body, <    null>
+      fork test, is-equal(visible-nodes/length, 1)
+        hold
+          save jsx-body
+            emit-rn-node
+              bind given, get(visible-nodes, 0)
+              bind depth, 2
+              bind in-text, false
+              bind key-expr, <>
+              bind imps, imps
+              bind logic-names, logic-names
+              bind view-sigs, view-sigs
+              bind fuel, 128
+        miss
+          fork test, is-above(visible-nodes/length, 1)
+            hold
+              save many
+                emit-rn-children
+                  bind nodes, visible-nodes
+                  bind depth, 3
+                  bind in-text, false
+                  bind imps, imps
+                  bind logic-names, logic-names
+                  bind view-sigs, view-sigs
+                  bind fuel, 128
+              save jsx-body, <    \<\>\n{join(many, <\n>)}\n    \</\>>
+
+      save imp-lines, make list
+      fork test, and(imps/needs-react, is-above(imps/react-hooks/length, 0))
+        hold
+          push(imp-lines, <import React, \{ {join(imps/react-hooks, <, >)} \} from "react">)
+        miss
+          fork test, imps/needs-react
+            hold
+              push(imp-lines, <import React from "react">)
+            miss
+              fork test, is-above(imps/react-hooks/length, 0)
+                hold
+                  push(imp-lines, <import \{ {join(imps/react-hooks, <, >)} \} from "react">)
+
+      fork test, is-above(imps/rn/length, 0)
+        hold
+          push(imp-lines, <import \{ {join(imps/rn, <, >)} \} from "react-native">)
+      fork test, imps/safe-area
+        hold
+          push(imp-lines, <import \{ SafeAreaView \} from "react-native-safe-area-context">)
+      fork test, imps/expo-image
+        hold
+          push(imp-lines, <import \{ Image \} from "expo-image">)
+      fork test, imps/flash-list
+        hold
+          push(imp-lines, <import \{ FlashList \} from "@shopify/flash-list">)
+      fork test, is-above(imps/router/length, 0)
+        hold
+          push(imp-lines, <import \{ {join(imps/router, <, >)} \} from "expo-router">)
+      fork test, is-above(imps/signal-fns/length, 0)
+        hold
+          push(imp-lines, <import \{ {join(imps/signal-fns, <, >)} \} from "deck/term/signal">)
+      fork test, imps/use-styles
+        hold
+          fork test, has-styles
+            hold
+              save st-syms, make list
+              push(st-syms, <makeStyles>)
+              push(st-syms, <useTheme>)
+              fork test, imps/use-resolve-style
+                hold
+                  push(st-syms, <resolveStyle>)
+              push(imp-lines, <import \{ {join(st-syms, <, >)} \} from "../styles">)
+            miss
+              push(imp-lines, <import \{ useTheme, resolveStyle \} from "deck/term/theme">)
+      fork test, is-above(imps/logic-refs/length, 0)
+        hold
+          push(imp-lines, <import \{ {join(imps/logic-refs, <, >)} \} from "../logic">)
+      walk imps/view-refs
+        take vr
+        fork test, is-unequal(vr, name)
+          hold
+            push(imp-lines, <import \{ {to-pascal(vr)} \} from "./{vr}">)
+
+      save out, make list
+      fork test, is-above(imp-lines/length, 0)
+        hold
+          push(out, join(imp-lines, <\n>))
+          push(out, <>)
+      fork test, is-above(prop-fields/length, 0)
+        hold
+          push(out, <export interface {comp-name}Props \{\n{join(prop-fields, <\n>)}\n\}>)
+          push(out, <>)
+          push(out, <export function {comp-name}(\{ {join(destructured, <, >)} \}: {comp-name}Props) \{>)
+        miss
+          push(out, <export function {comp-name}() \{>)
+      fork test, imps/use-styles
+        hold
+          push(out, <  const theme = useTheme()>)
+          fork test, has-styles
+            hold
+              push(out, <  const styles = makeStyles(theme)>)
+            miss
+              push(out, <  const styles: Record\<string, any\> = \{\}>)
+      walk setup-lines
+        take sl
+        push(out, sl)
+      push(out, <  return (>)
+      push(out, jsx-body)
+      push(out, <  )>)
+      push(out, <\}>)
+      back <{join(out, <\n>)}\n>
+    miss
+      back <>
+
+# ---- pure logic module emission (`code/logic.ts`, zero browser DOM) ----
+
+task is-dom-only-file
+  take file-path, like text
+  like boolean
+  mark private
+
+  fork test, or(contains(file-path, </dom/>), contains(file-path, </http/>))
+    hold
+      back true
+  back or(contains(file-path, </view/reactive>), contains(file-path, </view/render>))
+
+task is-dom-only-task-name
+  take fn-name, like text
+  like boolean
+  mark private
+
+  fork test, or(is-equal(fn-name, <render-home-page>), is-equal(fn-name, <safe-escape>))
+    hold
+      back true
+  fork test, or(is-equal(fn-name, <make-signal>), or(is-equal(fn-name, <read-signal>), is-equal(fn-name, <write-signal>)))
+    hold
+      back true
+  back or(is-equal(fn-name, <get-value>), or(is-equal(fn-name, <set-value>), is-equal(fn-name, <create-element>)))
+
+task fail-logic-emit
+  take reason, like text
+  like boolean
+  mark private
+
+  halt <Expo logic emit failed: {reason}>
+
+task emit-expo-logic
+  take program, like list, like statement
+  take root, like text
+  like text
+  mark private
+
+  save kept, make list
+  walk program
+    take stmt
+    save f, stmt-file-of(stmt)
+    fork test, is-dom-only-file(f)
+      hold
+        turn next
+    sift stmt
+      case view
+        turn next
+      case dock
+        turn next
+      case function
+        fork test, is-dom-only-task-name(name)
+          hold
+            turn next
+        push(kept, stmt)
+      case record-type
+        fork test, or(is-equal(name, <view>), is-equal(name, <signal>))
+          hold
+            turn next
+        push(kept, stmt)
+      case native
+        turn next
+      miss
+        push(kept, stmt)
+
+  fork test, is-equal(kept/length, 0)
+    hold
+      back <>
+
+  save empty-texts, like list, like text
+    make list
+  save empty-wakes, like list, like wake-group
+    make list
+  save empty-runtime, like list, like runtime-bound
+    make list
+  save memo, new-raise-memo()
+
+  save raw-ts
+    emit-type-script
+      bind given, kept
+      bind context, make none
+      bind variants-given, empty-texts
+      bind has-variants, false
+      bind exceptions-given, empty-texts
+      bind library, true
+      bind env, <browser>
+      bind hmr, false
+      bind export-constants, true
+      bind wake, empty-wakes
+      bind runtime, empty-runtime
+      bind raises, memo
+      bind fail, fail-logic-emit
+
+  save prelude, <import \{ makeSignal, readSignal, writeSignal, getValue, setValue, type Signal \} from "deck/term/signal"\n\nexport type View = Signal\<string\>\n\n>
+  back <{prelude}{raw-ts}\n>
+
+task collect-logic-names
+  take program, like list, like statement
+  like list, like text
+  mark private
+
+  save out, make list
+  walk program
+    take stmt
+    save f, stmt-file-of(stmt)
+    fork test, is-dom-only-file(f)
+      hold
+        turn next
+    sift stmt
+      case function
+        fork test, not(is-dom-only-task-name(name))
+          hold
+            save out, add-word(out, to-camel(name))
+      miss
+        turn next
+  back out
+
+# ---- root screen wrappers (`App.tsx` and `app/index.tsx`) ----
+
+task pick-primary-view
+  take preferred, like text
+  take view-sigs, like list, like view-signature
+  like maybe, like view-signature
+  mark private
+
+  fork test, is-unequal(preferred, <>)
+    hold
+      sift find-view-sig(view-sigs, preferred)
+        case some
+          link found
+          back make(some, found)
+        case none
+          save drop, 0
+  walk view-sigs
+    take one
+    fork test, or(ends-with(one/name, <-screen>), ends-with(one/name, <-app>))
+      hold
+        back make(some, one)
+  fork test, is-above(view-sigs/length, 0)
+    hold
+      save first-sig, get(view-sigs, 0)
+      back make(some, first-sig)
+  back make none
+
+task screen-tag-for
+  take sig, like view-signature
+  like text
+  mark private
+
+  save comp, to-pascal(sig/name)
+  fork test, and(is-equal(sig/params/length, 1), is-equal(get(sig/params, 0), <initial>))
+    hold
+      back <\<{comp} initial=\{[]\} /\>>
+  back <\<{comp} /\>>
+
+task emit-app-tsx
+  take app-name, like text
+  take primary, like maybe, like view-signature
+  like text
+  mark private
+
+  sift primary
+    case some
+      link sig
+      save comp, to-pascal(sig/name)
+      save tag, screen-tag-for(sig)
+      back <import \{ StatusBar \} from "expo-status-bar"\nimport \{ KeyboardAvoidingView, Platform, ScrollView \} from "react-native"\nimport \{ SafeAreaProvider, SafeAreaView \} from "react-native-safe-area-context"\nimport \{ ThemeProvider \} from "./deck/term/theme"\nimport \{ {comp} \} from "./code/components/{sig/name}"\n\nexport default function App() \{\n  return (\n    \<SafeAreaProvider\>\n      \<ThemeProvider\>\n        \<SafeAreaView style=\{\{ flex: 1 \}\}\>\n          \<KeyboardAvoidingView\n            style=\{\{ flex: 1 \}\}\n            behavior=\{Platform.OS === "ios" ? "padding" : "height"\}\n          \>\n            \<ScrollView keyboardShouldPersistTaps="handled"\>\n              {tag}\n            \</ScrollView\>\n          \</KeyboardAvoidingView\>\n          \<StatusBar style="auto" /\>\n        \</SafeAreaView\>\n      \</ThemeProvider\>\n    \</SafeAreaProvider\>\n  )\n\}\n>
+    case none
+      back <import \{ StatusBar \} from "expo-status-bar"\nimport \{ Text, View \} from "react-native"\nimport \{ SafeAreaProvider, SafeAreaView \} from "react-native-safe-area-context"\nimport \{ ThemeProvider \} from "./deck/term/theme"\n\nexport default function App() \{\n  return (\n    \<SafeAreaProvider\>\n      \<ThemeProvider\>\n        \<SafeAreaView style=\{\{ flex: 1 \}\}\>\n          \<View\>\n            \<Text\>{app-name}\</Text\>\n          \</View\>\n          \<StatusBar style="auto" /\>\n        \</SafeAreaView\>\n      \</ThemeProvider\>\n    \</SafeAreaProvider\>\n  )\n\}\n>
+
+task emit-index-screen-tsx
+  take app-name, like text
+  take primary, like maybe, like view-signature
+  like text
+  mark private
+
+  sift primary
+    case some
+      link sig
+      save comp, to-pascal(sig/name)
+      save tag, screen-tag-for(sig)
+      back <import \{ KeyboardAvoidingView, Platform, ScrollView \} from "react-native"\nimport \{ SafeAreaView \} from "react-native-safe-area-context"\nimport \{ {comp} \} from "../code/components/{sig/name}"\n\nexport default function IndexScreen() \{\n  return (\n    \<SafeAreaView style=\{\{ flex: 1 \}\}\>\n      \<KeyboardAvoidingView\n        style=\{\{ flex: 1 \}\}\n        behavior=\{Platform.OS === "ios" ? "padding" : "height"\}\n      \>\n        \<ScrollView keyboardShouldPersistTaps="handled"\>\n          {tag}\n        \</ScrollView\>\n      \</KeyboardAvoidingView\>\n    \</SafeAreaView\>\n  )\n\}\n>
+    case none
+      back <import \{ Text, View \} from "react-native"\nimport \{ SafeAreaView \} from "react-native-safe-area-context"\n\nexport default function IndexScreen() \{\n  return (\n    \<SafeAreaView style=\{\{ flex: 1 \}\}\>\n      \<View\>\n        \<Text\>{app-name}\</Text\>\n      \</View\>\n    \</SafeAreaView\>\n  )\n\}\n>
+
+# ---- main Expo app builder ----
+
+task build-expo-app
+  take ask, like expo-build-ask
+  like expo-build-result
+
+  save root, ask/root
+  save entry-path, resolve-path(root, ask/entry)
+  fork test, not(base-exists(entry-path))
+    hold
+      halt <Expo entry not found: {entry-path}>
+
+  save source, base-read(entry-path)
+  save resolver, make-project-resolver(root, <browser>)
+  save hands, project-hands(resolver)
+  save req
+    make compile-request
+      bind file, entry-path
+      bind source, make(some, source)
+      bind deck-of, no-deck
+      bind role-of, no-role
+      bind lean-of, no-lean
+      bind mark-of, no-mark
+      bind optimize, false
+      bind env, <browser>
+      bind hands, make(some, hands)
+  save compiled, compile-text(req)
+  fork test, not(compiled/ok)
+    hold
+      halt <Expo compile failed for {entry-path}>
+
+  # Collect every view declared inside the entry project
+  save view-stmts, make list
+  save view-sigs, make list
+  save view-names, make list
+  walk compiled/program
+    take stmt
+    sift stmt
+      case view
+        save f, stmt-file-of(stmt)
+        fork test, or(is-equal(f, <>), starts-with(f, root))
+          hold
+            save sig-params, make list
+            walk params
+              take p
+              fork test, is-unequal(p/name, <host>)
+                hold
+                  push(sig-params, p/name)
+            push(view-stmts, stmt)
+            push(view-sigs, make(view-signature, bind(name, name), bind(params, sig-params)))
+            push(view-names, name)
+      miss
+        turn next
+
+  # Lower styles if look.tree exists
+  save warnings, make list
+  save look-path, find-expo-look(root)
+  save has-styles, false
+  save style-code, <>
+  fork test, is-unequal(look-path, <>)
+    hold
+      save styled, emit-expo-styles(base-read(look-path))
+      save style-code, sanitize-expo-styles(styled/code)
+      save has-styles, true
+      walk styled/warnings
+        take w
+        push(warnings, <{w/rule}.{w/property}: {w/reason}>)
+
+  # Lower pure non-DOM TypeScript helpers
+  save logic-code, emit-expo-logic(compiled/program, root)
+  save logic-names, collect-logic-names(compiled/program)
+
+  # Lower each view into clean React Native TSX
+  save component-files, make list
+  save uses-expo-image, false
+  save uses-flash-list, false
+  walk view-stmts
+    take vs
+    sift vs
+      case view
+        save tsx, emit-rn-component(bind(view-stmt, vs), bind(has-styles, has-styles), bind(logic-names, logic-names), bind(view-sigs, view-sigs))
+        fork test, contains(tsx, <from "expo-image">)
+          hold
+            save uses-expo-image, true
+        fork test, contains(tsx, <from "@shopify/flash-list">)
+          hold
+            save uses-flash-list, true
+        push(component-files, make(expo-file, bind(path, <code/components/{name}.tsx>), bind(content, tsx)))
+      miss
+        turn next
+
+  # Lower any `hook /path` router declarations
+  save router-res, emit-expo-router-program(compiled/program)
+
+  save app-name, base-file-name(root)
+  fork test, is-equal(app-name, <>)
+    hold
+      save app-name, <term-app>
+  save slug, slugify-name(app-name)
+  save device-sources, make list
+  push(device-sources, source)
+  save device-imports, detect-device-imports(device-sources)
+
+  save spec
+    make expo-project-spec
+      bind name, app-name
+      bind slug, slug
+      bind version, <1.0.0>
+      bind bundle-id, <surf.term.{slug}>
+      bind scheme, slug
+      bind device-imports, device-imports
+      bind use-expo-image, uses-expo-image
+      bind use-flash-list, uses-flash-list
+
+  save scaffold, scaffold-expo-project(spec)
+  save all-files, make list
+  walk scaffold/files
+    take sf
+    push(all-files, sf)
+
+  fork test, has-styles
+    hold
+      push(all-files, make(expo-file, bind(path, <code/styles.ts>), bind(content, style-code)))
+  fork test, is-unequal(logic-code, <>)
+    hold
+      push(all-files, make(expo-file, bind(path, <code/logic.ts>), bind(content, logic-code)))
+  walk component-files
+    take cf
+    push(all-files, cf)
+
+  save primary, pick-primary-view(ask/screen, view-sigs)
+  push(all-files, make(expo-file, bind(path, <App.tsx>), bind(content, emit-app-tsx(app-name, primary))))
+
+  save has-index, false
+  walk router-res/files
+    take rf, like expo-route-file
+    fork test, is-equal(rf/path, <app/index.tsx>)
+      hold
+        save has-index, true
+    push(all-files, make(expo-file, bind(path, rf/path), bind(content, rf/code)))
+
+  fork test, not(has-index)
+    hold
+      push(all-files, make(expo-file, bind(path, <app/index.tsx>), bind(content, emit-index-screen-tsx(app-name, primary))))
+
+  save written, write-expo-project(ask/out, all-files)
+  back
+    make expo-build-result
+      bind out-dir, ask/out
+      bind files, all-files
+      bind views, view-names
+      bind styles-path, look-path
+      bind written, written
+      bind warnings, warnings

@@ -39,6 +39,8 @@ load @term/base/text
   find starts-with
   find ends-with
   find to-lower-case
+  find trim
+  find substring
 
 load @term/compiler/parser/diagnostic
   find position
@@ -110,6 +112,8 @@ form workspace
   # a file's top-level definitions, so a symbol search typed one character at a time scans each file once and not
   # once a keystroke
   link defs, like hash, like text, like kept-defs
+  # expanded sibling and linked package roots per canonical seed root, invalidated on file/manifest changes
+  link expanded, like hash, like text, like list, like text
 
 form file-index
   link file, like text
@@ -232,6 +236,19 @@ bind stat-size
   like number
   case node
     text <$info.size>
+
+bind is-dir-stat
+  take info, like dynamic
+  like boolean
+  case node
+    text <Boolean($info && typeof $info.isDirectory === "function" && $info.isDirectory())>
+
+bind read-dir-list
+  take fs-mod, like dynamic
+  take dir, like text
+  like list, like text
+  case node
+    text <<((fs_, dir_) => { try { return fs_.readdirSync(dir_).map((x) => String(x)); } catch { return []; } })($fs-mod, $dir)>>
 
 # ---- the text ----
 
@@ -484,6 +501,7 @@ task make-workspace
       bind host, host
       bind lists, make hash
       bind defs, make hash
+      bind expanded, make hash
 
 # forget what is cached for a package (a file created, deleted or renamed), or for all of them
 task forget
@@ -492,6 +510,7 @@ task forget
   like void
 
   clear-canonical-cache()
+  space/expanded/clear()
   fork test, is-unequal(root, <>)
     hold
       space/lists/remove(root)
@@ -506,6 +525,7 @@ task forget-file
   like void
 
   clear-canonical-cache()
+  space/expanded/clear()
   save roots, make list
   walk space/lists/keys()
     take one
@@ -684,6 +704,421 @@ task index-file
     save outcome, no-index()
   back outcome
 
+# ---- multi-package workspace discovery ----
+
+# hard cap on expanded package roots per query to avoid runaway traversal on huge monorepos
+task max-package-roots
+  like number
+
+  back 64
+
+task is-ignored-dir-name
+  take name, like text
+  like boolean
+  mark private
+
+  fork test, or(is-equal(name, <>), starts-with(name, <.>))
+    hold
+      back true
+  walk make(list, <node_modules>, <host>, <tmp>, <make>, <dist>, <target>, <build>)
+    take skip
+    fork test, is-equal(name, skip)
+      hold
+        back true
+  back false
+
+task is-dir-path
+  take dir, like text
+  like boolean
+  mark private
+
+  save ok, false
+  fork
+    mark unsafe
+    save info, node-fs/statSync(dir)
+    save ok, is-dir-stat(info)
+  halt take
+    take problem
+    save ok, false
+  back ok
+
+task has-deck-file
+  take dir, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(dir, <>)
+    hold
+      back false
+  save manifest, node-path/join(dir, <deck.tree>)
+  save found, false
+  fork
+    mark unsafe
+    save found, node-fs/existsSync(manifest)
+  halt take
+    take problem
+    save found, false
+  back found
+
+task strip-angles
+  take value, like text
+  like text
+  mark private
+
+  save trimmed, trim(value)
+  fork test, and(starts-with(trimmed, <\<>), ends-with(trimmed, <\>>))
+    hold
+      fork test, is-above(trimmed/length, 2)
+        hold
+          back substring(trimmed, 1, subtract(trimmed/length, 1))
+  back trimmed
+
+task first-word-after
+  take row, like text
+  take prefix, like text
+  like text
+  mark private
+
+  fork test, starts-with(row, prefix)
+    miss
+      back <>
+  save rest, trim(substring(row, prefix/length))
+  fork test, is-equal(rest, <>)
+    hold
+      back <>
+  save parts, split(rest, < >)
+  save first, get(parts, 0)
+  fork test, ends-with(first, <,>)
+    hold
+      save first, substring(first, 0, subtract(first/length, 1))
+  back strip-angles(first)
+
+task read-deck-text
+  take root, like text
+  like text
+  mark private
+
+  save manifest, node-path/join(root, <deck.tree>)
+  save body, <>
+  fork
+    mark unsafe
+    save body, node-fs/readFileSync(manifest, <utf8>)
+  halt take
+    take problem
+    save body, <>
+  back body
+
+# package name declared on a top-level `deck <name>` line of `deck.tree`, or empty text
+task deck-declared-name
+  take root, like text
+  like text
+  mark private
+
+  walk split(read-deck-text(root), <\n>)
+    take row
+    fork test, starts-with(row, <deck >)
+      hold
+        back first-word-after(row, <deck >)
+  back <>
+
+# code root directory declared in `deck.tree` (default `code`)
+task deck-code-root
+  take root, like text
+  like text
+  mark private
+
+  walk split(read-deck-text(root), <\n>)
+    take row
+    save trimmed, trim(row)
+    fork test, starts-with(trimmed, <code >)
+      hold
+        save found, first-word-after(trimmed, <code >)
+        fork test, is-unequal(found, <>)
+          hold
+            back found
+  back <code>
+
+# local package directories declared by `deck <rel>`, `link <target>`, or `path <rel>` inside `deck.tree`
+task deck-linked-dirs
+  take root, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  walk split(read-deck-text(root), <\n>)
+    take row
+    save trimmed, trim(row)
+    fork test, or(is-equal(trimmed, <>), starts-with(trimmed, <#>))
+      hold
+        turn next
+    # indented `deck ./deck/foo` workspace member (skip column-0 `deck @scope/name` header)
+    fork test, and(is-equal(starts-with(row, <deck >), false), starts-with(trimmed, <deck >))
+      hold
+        save rel, first-word-after(trimmed, <deck >)
+        fork test, or(starts-with(rel, <./>), starts-with(rel, <../>))
+          hold
+            push(out, node-path/resolve(root, rel))
+        turn next
+    fork test, starts-with(trimmed, <link >)
+      hold
+        save target, first-word-after(trimmed, <link >)
+        fork test, or(starts-with(target, <./>), starts-with(target, <../>))
+          hold
+            push(out, node-path/resolve(root, target))
+          miss
+            fork test, starts-with(target, <@>)
+              hold
+                push(out, node-path/join(root, <link>, target))
+        turn next
+    fork test, starts-with(trimmed, <path >)
+      hold
+        save rel, first-word-after(trimmed, <path >)
+        fork test, or(starts-with(rel, <./>), starts-with(rel, <../>))
+          hold
+            push(out, node-path/resolve(root, rel))
+  back out
+
+task enqueue-package-root
+  take dir, like text
+  take queue, like list, like text
+  take out, like list, like text
+  take seen, like hash, like text, like boolean
+  take cap, like number
+  like void
+  mark private
+
+  fork test, is-minimum(out/length, cap)
+    hold
+      send back
+  fork test, has-deck-file(dir)
+    miss
+      send back
+  save real, canonical(dir)
+  fork test, seen/has(real)
+    hold
+      send back
+  seen/set(real, true)
+  push(out, real)
+  push(queue, real)
+
+task scan-sub-packages
+  take parent-dir, like text
+  take queue, like list, like text
+  take out, like list, like text
+  take seen, like hash, like text, like boolean
+  take cap, like number
+  like void
+  mark private
+
+  fork test, or(is-minimum(out/length, cap), is-equal(is-dir-path(parent-dir), false))
+    hold
+      send back
+  walk read-dir-list(node-fs, parent-dir)
+    take name
+    fork test, is-minimum(out/length, cap)
+      hold
+        halt
+    fork test, is-ignored-dir-name(name)
+      hold
+        turn next
+    enqueue-package-root(node-path/join(parent-dir, name), queue, out, seen, cap)
+
+task scan-link-folder
+  take root, like text
+  take queue, like list, like text
+  take out, like list, like text
+  take seen, like hash, like text, like boolean
+  take cap, like number
+  like void
+  mark private
+
+  save link-dir, node-path/join(root, <link>)
+  fork test, or(is-minimum(out/length, cap), is-equal(is-dir-path(link-dir), false))
+    hold
+      send back
+  walk read-dir-list(node-fs, link-dir)
+    take entry
+    fork test, is-minimum(out/length, cap)
+      hold
+        halt
+    fork test, is-ignored-dir-name(entry)
+      hold
+        turn next
+    save full, node-path/join(link-dir, entry)
+    fork test, starts-with(entry, <@>)
+      hold
+        scan-sub-packages(full, queue, out, seen, cap)
+      miss
+        enqueue-package-root(full, queue, out, seen, cap)
+
+task parent-lists-member
+  take parent, like text
+  take member-real, like text
+  like boolean
+  mark private
+
+  walk deck-linked-dirs(parent)
+    take candidate
+    fork test, is-equal(canonical(candidate), member-real)
+      hold
+        back true
+  back false
+
+task discover-roots-for
+  take seed-root, like text
+  like list, like text
+  mark private
+
+  save cap, max-package-roots()
+  save out, make list
+  save queue, make list
+  save seen, make hash
+  enqueue-package-root(seed-root, queue, out, seen, cap)
+  scan-sub-packages(node-path/join(seed-root, <deck>), queue, out, seen, cap)
+  scan-sub-packages(node-path/join(seed-root, <case>), queue, out, seen, cap)
+  scan-link-folder(seed-root, queue, out, seen, cap)
+  save head, 0
+  walk test
+    hook test, and(is-below(head, queue/length), is-below(out/length, cap))
+    hook hold
+      save pkg, get(queue, head)
+      save head, add(head, 1)
+      walk deck-linked-dirs(pkg)
+        take candidate
+        enqueue-package-root(candidate, queue, out, seen, cap)
+      scan-sub-packages(node-path/join(pkg, <deck>), queue, out, seen, cap)
+      scan-sub-packages(node-path/join(pkg, <case>), queue, out, seen, cap)
+      scan-link-folder(pkg, queue, out, seen, cap)
+      save parent, node-path/dirname(pkg)
+      fork test, is-unequal(parent, pkg)
+        hold
+          save parent-name, node-path/basename(parent)
+          fork test, or(is-equal(parent-name, <deck>), is-equal(parent-name, <case>))
+            hold
+              scan-sub-packages(parent, queue, out, seen, cap)
+              save grand, node-path/dirname(parent)
+              fork test, is-unequal(grand, parent)
+                hold
+                  enqueue-package-root(grand, queue, out, seen, cap)
+                  scan-sub-packages(node-path/join(grand, <deck>), queue, out, seen, cap)
+                  scan-sub-packages(node-path/join(grand, <case>), queue, out, seen, cap)
+            miss
+              fork test, and(has-deck-file(parent), parent-lists-member(parent, pkg))
+                hold
+                  enqueue-package-root(parent, queue, out, seen, cap)
+  back out
+
+# expand initial package or workspace roots to include sibling `deck/*`, `case/*`, workspace members, and locally
+# linked packages, with cycle protection (via canonical paths) and a hard 64-package cap
+task expand-roots
+  take space, like workspace
+  take roots, like list, like text
+  like list, like text
+
+  save cap, max-package-roots()
+  save out, make list
+  save seen, make hash
+  # keep explicit caller roots first so the active package always takes priority
+  walk roots
+    take root
+    fork test, is-minimum(out/length, cap)
+      hold
+        back out
+    fork test, is-equal(root, <>)
+      hold
+        turn next
+    save real, canonical(root)
+    fork test, and(has-deck-file(real), is-equal(seen/has(real), false))
+      hold
+        seen/set(real, true)
+        push(out, real)
+  walk roots
+    take root
+    fork test, is-minimum(out/length, cap)
+      hold
+        back out
+    fork test, is-equal(root, <>)
+      hold
+        turn next
+    save key, canonical(root)
+    fork test, space/expanded/has(key)
+      miss
+        fork test, is-above(space/expanded/size, 256)
+          hold
+            space/expanded/clear()
+        save space/expanded/{key}, discover-roots-for(key)
+    walk space/expanded/get(key)
+      take pkg
+      fork test, is-minimum(out/length, cap)
+        hold
+          back out
+      fork test, seen/has(pkg)
+        miss
+          seen/set(pkg, true)
+          push(out, pkg)
+    fork test, and(is-equal(space/expanded/get(key)/length, 0), and(is-equal(seen/has(key), false), is-below(out/length, cap)))
+      hold
+        seen/set(key, true)
+        push(out, key)
+  back out
+
+# fallback scoped-package resolution across expanded workspace packages when `load @scope/pkg/...` refers to a
+# sibling package declared in the same workspace before local `link/` symlinks exist
+task resolve-workspace-import
+  take all-roots, like list, like text
+  take import-path, like text
+  like text
+  mark private
+
+  fork test, starts-with(import-path, <@>)
+    miss
+      back <>
+  walk all-roots
+    take pkg-root
+    save pkg-name, deck-declared-name(pkg-root)
+    fork test, is-equal(pkg-name, <>)
+      hold
+        turn next
+    save rest, <>
+    save matched, false
+    fork test, is-equal(import-path, pkg-name)
+      hold
+        save matched, true
+      miss
+        save prefix, <{pkg-name}/>
+        fork test, starts-with(import-path, prefix)
+          hold
+            save matched, true
+            save rest, substring(import-path, prefix/length)
+    fork test, matched
+      miss
+        turn next
+    save code-dir, node-path/join(pkg-root, deck-code-root(pkg-root))
+    save candidates, make list
+    fork test, is-equal(rest, <>)
+      hold
+        push(candidates, node-path/join(code-dir, <base.tree>))
+        push(candidates, node-path/join(code-dir, <note.tree>))
+        push(candidates, node-path/join(pkg-root, <base.tree>))
+      miss
+        push(candidates, node-path/join(code-dir, <{rest}.tree>))
+        push(candidates, node-path/join(code-dir, rest, <base.tree>))
+        push(candidates, node-path/join(pkg-root, <{rest}.tree>))
+        push(candidates, node-path/join(pkg-root, rest, <base.tree>))
+    walk candidates
+      take file
+      save exists, false
+      fork
+        mark unsafe
+        save exists, node-fs/existsSync(file)
+      halt take
+        take problem
+        save exists, false
+      fork test, exists
+        hold
+          back file
+  back <>
+
 # every top-level definition of every file in the packages, matched against a query (bounded at 100 results, using
 # `(mtime, size)` metadata so unchanged closed files are never re-read from disk)
 task find-symbols
@@ -699,16 +1134,28 @@ task find-symbols
       save cap, 100
   save out, make list
   save wanted, to-lower-case(query)
-  walk roots
+  save all-roots, expand-roots(space, roots)
+  save seen-files, make hash
+  save scanned-count, 0
+  walk all-roots
     take root
     walk files-of(space, root)
       take file
-      walk defs-of-file(space, file)
+      fork test, is-minimum(scanned-count, workspace-file-cap())
+        hold
+          back out
+      save real, canonical(file)
+      fork test, seen-files/has(real)
+        hold
+          turn next
+      seen-files/set(real, true)
+      save scanned-count, add(scanned-count, 1)
+      walk defs-of-file(space, real)
         take def
         fork test, and(is-unequal(wanted, <>), is-equal(fuzzy(to-lower-case(def/name), wanted), false))
           hold
             turn next
-        push(out, make(workspace-symbol, bind(name, def/name), bind(kind, def/kind), bind(file, file), bind(line, def/line), bind(column, def/column)))
+        push(out, make(workspace-symbol, bind(name, def/name), bind(kind, def/kind), bind(file, real), bind(line, def/line), bind(column, def/column)))
         fork test, is-minimum(out/length, cap)
           hold
             back out
@@ -731,7 +1178,8 @@ task importers-of
   save scanned-count, 0
   save heads, make list
   push(heads, <find>)
-  walk roots
+  save all-roots, expand-roots(space, roots)
+  walk all-roots
     take root
     save resolve, host-resolver-of(space/host, root)
     walk files-of(space, root)
@@ -773,6 +1221,9 @@ task importers-of
         halt take
           take problem
           save resolved, <>
+        fork test, is-equal(resolved, <>)
+          hold
+            save resolved, resolve-workspace-import(all-roots, entry/path)
         fork test, or(is-equal(resolved, <>), is-unequal(canonical(resolved), target))
           hold
             turn next
