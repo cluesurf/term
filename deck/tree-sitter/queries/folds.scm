@@ -1,0 +1,26 @@
+; Term (.tree) code folding regions
+
+[
+  (deck_declaration)
+  (form_declaration)
+  (task_declaration)
+  (view_declaration)
+  (look_declaration)
+  (face_declaration)
+  (rule_declaration)
+  (test_declaration)
+  (hook_declaration)
+  (dock_declaration)
+  (mask_declaration)
+  (wear_declaration)
+  (tree_declaration)
+  (fuse_statement)
+  (mine_declaration)
+  (mint_declaration)
+  (load_statement)
+  (fork_statement)
+  (walk_statement)
+  (sift_statement)
+  (case_clause)
+  (raw_text_literal)
+] @fold
