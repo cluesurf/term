@@ -100,9 +100,9 @@ const walk = (dir: string): Array<string> => {
     const at = join(dir, name)
     if (statSync(at).isDirectory()) {
       if (name === 'node_modules' || name === 'host' || name === 'tmp') continue
-      if (existsSync(join(at, 'deck.tree'))) continue // a fixture project, term test does not walk it
+      if (existsSync(join(at, 'deck.term')) || existsSync(join(at, 'deck.tree'))) continue // a fixture project, term test does not walk it
       out.push(...walk(at))
-    } else if (name.endsWith('.tree')) out.push(at)
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) out.push(at)
   }
   return out
 }

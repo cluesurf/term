@@ -475,10 +475,15 @@ function walk(dir: string, into: string[] = []): string[] {
         continue
       }
 
-      if (!existsSync(join(path, 'draft.tree')) && !existsSync(join(path, 'deck.tree'))) {
+      if (
+        !existsSync(join(path, 'draft.term')) &&
+        !existsSync(join(path, 'draft.tree')) &&
+        !existsSync(join(path, 'deck.term')) &&
+        !existsSync(join(path, 'deck.tree'))
+      ) {
         walk(path, into)
       }
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       into.push(path)
     }
   }

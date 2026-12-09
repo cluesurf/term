@@ -23,6 +23,14 @@ case "$TARGET" in
     fi
     ;;
 esac
+case "$TARGET" in
+  *.tree)
+    TERM_ALT="${TARGET%.tree}.term"
+    if [ -e "$TERM_ALT" ]; then
+      TARGET="$TERM_ALT"
+    fi
+    ;;
+esac
 
 if [ -x "$ROOT/host/native/term" ]; then
   exec "$ROOT/host/native/term" run "$TARGET" "$@"

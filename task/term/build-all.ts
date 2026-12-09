@@ -58,7 +58,7 @@ type Package = { name: string; dir: string }
 
 function packages(): Package[] {
   const inner = readdirSync(DECK)
-    .filter(name => existsSync(join(DECK, name, 'deck.tree')))
+    .filter(name => existsSync(join(DECK, name, 'deck.term')) || existsSync(join(DECK, name, 'deck.tree')))
     .map(name => ({ name, dir: join(DECK, name) }))
   return inner.sort((a, b) => a.name.localeCompare(b.name))
 }

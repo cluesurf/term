@@ -51,7 +51,10 @@ const TERM = TERM_ROOT
 if (process.env.TERM_LINE) process.env.TERM_LINE = resolve(process.env.TERM_LINE)
 const LINE = process.env.TERM_LINE ?? join(TERM, 'host/line.js')
 
-if (!existsSync(join(TERM, 'deck/compiler/deck.tree'))) {
+if (
+  !existsSync(join(TERM, 'deck/compiler/deck.term')) &&
+  !existsSync(join(TERM, 'deck/compiler/deck.tree'))
+) {
   console.log(`run this from the repository root: ${TERM} is not the Term package`)
   process.exit(1)
 }
@@ -352,7 +355,11 @@ function buildAll(pack: string): (env: Record<string, string>) => Promise<Result
 // the packages build-all walks: every directory under deck/ with a deck.tree (build-all.ts skips `mill` itself)
 function buildAllPackages(): string[] {
   return readdirSync(join(TERM, 'deck'))
-    .filter(name => existsSync(join(TERM, 'deck', name, 'deck.tree')))
+    .filter(
+      name =>
+        existsSync(join(TERM, 'deck', name, 'deck.term')) ||
+        existsSync(join(TERM, 'deck', name, 'deck.tree')),
+    )
     .sort()
 }
 
@@ -456,15 +463,15 @@ function treeSuite(file: string, fixedTimeout?: number): (env: Record<string, st
 // `.tree` twin. When a `.tree` suite exists for a stem, it runs through `treeSuite`; a `.ts`-only suite (such as an
 // unported device suite) still runs through `tsx`.
 function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
-  const skipped = new Set(skip.map(name => name.replace(/\.(ts|tree)$/, '')))
-  const byStem = new Map<string, { ts?: string; tree?: string }>()
+  const skipped = new Set(skip.map(name => name.replace(/\.(ts|term|tree)$/, '')))
+  const byStem = new Map<string, { ts?: string; term?: string; tree?: string }>()
 
   for (const name of readdirSync(join(TERM, 'test', dir))) {
-    if (!name.endsWith('.ts') && !name.endsWith('.tree')) {
+    if (!name.endsWith('.ts') && !name.endsWith('.term') && !name.endsWith('.tree')) {
       continue
     }
 
-    const stem = name.replace(/\.(ts|tree)$/, '')
+    const stem = name.replace(/\.(ts|term|tree)$/, '')
 
     if (skipped.has(stem)) {
       continue
@@ -472,7 +479,9 @@ function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
 
     const pair = byStem.get(stem) ?? {}
 
-    if (name.endsWith('.tree')) {
+    if (name.endsWith('.term')) {
+      pair.term = name
+    } else if (name.endsWith('.tree')) {
       pair.tree = name
     } else {
       pair.ts = name
@@ -483,11 +492,12 @@ function each(dir: string, prefix: string, skip: string[] = []): Suite[] {
 
   return [...byStem.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([stem, pair]) =>
-      pair.tree
-        ? { name: `${prefix}/${stem}`, run: treeSuite(`test/${dir}/${pair.tree}`) }
-        : { name: `${prefix}/${stem}`, file: `test/${dir}/${pair.ts}` },
-    )
+    .map(([stem, pair]) => {
+      const chosen = pair.term ?? pair.tree
+      return chosen
+        ? { name: `${prefix}/${stem}`, run: treeSuite(`test/${dir}/${chosen}`) }
+        : { name: `${prefix}/${stem}`, file: `test/${dir}/${pair.ts}` }
+    })
 }
 
 // the self-contained gate (decision 004 of note/project/term): no absolute path, no climb out of the root, parent names

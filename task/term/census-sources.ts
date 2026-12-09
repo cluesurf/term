@@ -39,7 +39,7 @@ const only = flag('--only') ?? ''
 // each is built by a test that wants this refusal
 const REFUSED_ON_PURPOSE = [/^test\/assurance\/twin\//, /^test\/compile\/inspect-native\/generic\.tree$/]
 const SKIP_DIR = /(^|\/)(node_modules|host|tmp|\.base|fixture|parser\/file)(\/|$)|-fixture(\/|$)/
-const SKIP_NAME = new Set(['deck.tree', 'role.tree', 'laws.tree'])
+const SKIP_NAME = new Set(['deck.term', 'deck.tree', 'role.term', 'role.tree', 'laws.term', 'laws.tree'])
 
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
@@ -49,7 +49,7 @@ function walk(dir: string, out: string[]): void {
       if (!SKIP_DIR.test(relative(TERM, full))) {
         walk(full, out)
       }
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       out.push(full)
     }
   }
@@ -59,7 +59,7 @@ const files: string[] = []
 walk(join(TERM, 'test'), files)
 walk(join(TERM, 'task'), files)
 
-const projects = files.filter(f => f.endsWith('/deck.tree')).map(dirname)
+const projects = files.filter(f => f.endsWith('/deck.term') || f.endsWith('/deck.tree')).map(dirname)
 const inProject = (f: string): boolean => projects.some(p => f.startsWith(`${p}/`))
 const loose = files.filter(f => !SKIP_NAME.has(f.slice(f.lastIndexOf('/') + 1)) && !inProject(f))
 

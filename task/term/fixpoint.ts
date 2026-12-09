@@ -276,7 +276,7 @@ function sourceOfPort(tree: string, port: string): { source: string; run: boolea
 }
 
 function portOf(source: string): string {
-  const match = /^deck\/([^/]+)\/(.+)\.tree$/.exec(source)!
+  const match = /^deck\/([^/]+)\/(.+)\.(?:term|tree)$/.exec(source)!
   return `deck/${match[1]}/host/port/${match[2]}.ts`
 }
 
@@ -460,7 +460,7 @@ async function emitRust(list: string, outDir: string): Promise<void> {
   let refused = 0
 
   for (const [index, source] of modules.entries()) {
-    const module = source.replace(/\.tree$/, '.rs')
+    const module = source.replace(/\.(?:term|tree)$/, '.rs')
     const to = join(outDir, module)
     mkdirSync(dirname(to), { recursive: true })
     const built = build({ file: source, text: readFileSync(source, 'utf8') }, true, 'rust')
