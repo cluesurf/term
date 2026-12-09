@@ -48,6 +48,9 @@ load ./node
   find unary-op
   find variant-field
 
+load ./node-rebuild
+  find place-row-of-expression
+
 load ./node-children
   find node-handle
   find node-children
@@ -72,6 +75,7 @@ load ./kotlin-facts
   find let-types
   find array-kind
   find fixed-kind
+  find proven-int-indexes
 
 load ./backend-shapes
   find collection-call
@@ -370,6 +374,9 @@ form kotlin-state
   # a `when` arm's subject, by name, and the class of the case the arm narrowed it to: a field write there rebuilds
   # the case (decision 115 section 3)
   link narrowed, like hash, like text, like text
+  # interval-proven non-negative Int32 expression place-rows (lazy, computed once per emission)
+  link int-index-ready, like boolean
+  link int-index-rows, like hash, like number, like boolean
 
 task new-kotlin-state
   like kotlin-state
@@ -404,6 +411,8 @@ task new-kotlin-state
       bind spares, make list
       bind spare-temps, 0
       bind narrowed, text-texts()
+      bind int-index-ready, false
+      bind int-index-rows, make hash
 
 # ---- small helpers ----
 
@@ -1783,6 +1792,50 @@ task fill-item-ok
     miss
       back false
 
+# whether an expression is proven inside [0, 2147483647] by interval analysis, safe for `.toInt()` without `Math.toIntExact`
+task is-proven-int
+  take node, like expression
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+  like boolean
+  mark private
+
+  sift node
+    case integer
+      link given
+      back and(is-minimum(given, 0), is-maximum(given, 2147483647))
+    miss
+      save nothing, 0
+  fork test, not(st/int-index-ready)
+    hold
+      save st/int-index-rows, proven-int-indexes(facts/program)
+      save st/int-index-ready, true
+  save row, place-row-of-expression(node)
+  back and(is-above(row, 0), st/int-index-rows/has(row))
+
+task to-int-expr
+  take text, like text
+  like text
+  mark private
+
+  fork test, is-word-text(text)
+    hold
+      back <{text}.toInt()>
+  back <({text}).toInt()>
+
+task narrow-int-index
+  take node, like expression
+  take text, like text
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+  like text
+  mark private
+
+  fork test, is-proven-int(node, st, facts)
+    hold
+      back to-int-expr(text)
+  back <Math.toIntExact({text})>
+
 # a fill's size as an Int
 task fill-size
   take size, like expression
@@ -1796,7 +1849,11 @@ task fill-size
       link size-value
       back <{max-zero(size-value)}>
     miss
-      back <Math.toIntExact(kotlin.comparisons.maxOf({kt-expr(size, st, facts)}, 0L))>
+      save expr-text, kt-expr(size, st, facts)
+      fork test, is-proven-int(size, st, facts)
+        hold
+          back to-int-expr(expr-text)
+      back <Math.toIntExact(kotlin.comparisons.maxOf({expr-text}, 0L))>
 
 # A call to a task that only fills a list as one allocation: the primitive array itself where a fixed list of `kind`
 # takes it, an `Array<T>` for `Object`, a `MutableList` for none. `''` where the call is no such fill
@@ -2561,10 +2618,20 @@ task kt-collection
       back <{target}.run \{ removeAt(lastIndex) \}>
   fork test, or(is-equal(name, <at>), is-equal(name, <get>))
     hold
-      back <{target}[Math.toIntExact({arg-at(arg, 0)})]>
+      save idx-text, arg-at(arg, 0)
+      save idx-narrow, <Math.toIntExact({idx-text})>
+      fork test, is-above(args/length, 0)
+        hold
+          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+      back <{target}[{idx-narrow}]>
   fork test, is-equal(name, <set>)
     hold
-      back <kotlin.run \{ {target}[Math.toIntExact({arg-at(arg, 0)})] = {crossed-at(arg, args, 1, element-of(target-type), facts)} \}>
+      save idx-text, arg-at(arg, 0)
+      save idx-narrow, <Math.toIntExact({idx-text})>
+      fork test, is-above(args/length, 0)
+        hold
+          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+      back <kotlin.run \{ {target}[{idx-narrow}] = {crossed-at(arg, args, 1, element-of(target-type), facts)} \}>
   fork test, is-equal(name, <includes>)
     hold
       back <{target}.contains({arg-at(arg, 0)})>
@@ -3422,19 +3489,16 @@ task kt-member
       sift member-index
         case some
           link index-node
-          # a list subscript takes Int: toIntExact stops on an index past Int; inside a guarded copy it narrows plainly
+          # a list subscript takes Int: toIntExact stops on an index past Int; inside a guarded copy or when interval-proven
+          # in [0, 2147483647] it narrows plainly with `.toInt()`
           save inside, and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(member-target)))
           save index-text, kt-expr(index-node, st, facts)
           save narrowed, index-text
           fork test, is-equal(expression-kind(member-target), <array>)
             hold
-              fork test, inside
+              fork test, or(inside, is-proven-int(index-node, st, facts))
                 hold
-                  fork test, is-word-text(index-text)
-                    hold
-                      save narrowed, <{index-text}.toInt()>
-                    miss
-                      save narrowed, <({index-text}).toInt()>
+                  save narrowed, to-int-expr(index-text)
                 miss
                   save narrowed, <Math.toIntExact({index-text})>
           # a list of integers a record owns is read past the generic List signature
@@ -3682,7 +3746,9 @@ task kt-block
               push(lines, <{pad(depth)}{kt-statement(get(body, at), depth, st, facts)}>)
               save at, add(at, 1)
               turn next
-          push(lines, <{pad(depth)}java.util.Collections.swap({kt-expr(swap/list, st, facts)}, Math.toIntExact({kt-expr(swap/first, st, facts)}), Math.toIntExact({kt-expr(swap/second, st, facts)}))>)
+          save first-idx, narrow-int-index(swap/first, kt-expr(swap/first, st, facts), st, facts)
+          save second-idx, narrow-int-index(swap/second, kt-expr(swap/second, st, facts), st, facts)
+          push(lines, <{pad(depth)}java.util.Collections.swap({kt-expr(swap/list, st, facts)}, {first-idx}, {second-idx})>)
           save at, add(at, 3)
           turn next
         case none
@@ -3714,7 +3780,12 @@ task kt-block
                   fork test, is-unequal(generator/base, 0)
                     hold
                       save less, < - {generator/base}L>
-                  save size, <Math.toIntExact(kotlin.comparisons.maxOf({kt-expr(generator/bound, st, facts)}{less}, 0L))>
+                  save bound-text, kt-expr(generator/bound, st, facts)
+                  fork test, and(is-equal(generator/base, 0), is-proven-int(generator/bound, st, facts))
+                    hold
+                      save size, to-int-expr(bound-text)
+                    miss
+                      save size, <Math.toIntExact(kotlin.comparisons.maxOf({bound-text}{less}, 0L))>
               save counter, kotlin-camel(generator/counter)
               save binds, has-text(expression-names(generator/item), generator/counter)
               save st/local-names/{generator/list}, true
@@ -4070,7 +4141,7 @@ task kt-statement
           link caught
           save st/local-names/{caught/name}, true
           needs-add(<exception>, st)
-          save handler, <catch (thrown: Throwable) \{\n{pass-on}\n{pad(add(depth, 1))}val {kotlin-camel(caught/name)} = termException(thrown)\n{kt-block(caught/body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
+          save handler, <catch (thrown: Throwable) \{\n{pass-on}\n{pad(add(depth, 1))}val {kotlin-camel(caught/name)} = if (thrown is IndexOutOfBoundsException || (thrown is ArithmeticException && thrown.message == "integer overflow")) TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), kotlin.collections.mapOf("thing" to (thrown.message ?: "a list index out of bounds")), thrown) else termException(thrown)\n{kt-block(caught/body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
         case none
           save nothing, 0
       back <try \{\n{kt-block(guard-body, add(depth, 1), st, facts)}\n{pad(depth)}\} {handler}>
@@ -4570,7 +4641,8 @@ task kt-assign
                           back <{list-text}.data[{narrowed}] = {kt-expr(assign-value, st, facts)}>
                       save list-text, kt-expr(member-target, st, facts)
                       save at, kt-expr(index-node, st, facts)
-                      back <{list-text}.setLong(Math.toIntExact({at}), {kt-expr(assign-value, st, facts)})>
+                      save at-idx, narrow-int-index(index-node, at, st, facts)
+                      back <{list-text}.setLong({at-idx}, {kt-expr(assign-value, st, facts)})>
                 case none
                   save nothing, 0
             miss
@@ -4883,6 +4955,76 @@ task guarded-loop
     miss
       back <>
 
+# whether a block may mutate any list (directly, through an alias/field, or via a helper call): when true, `for-each`
+# binds the iterable once and walks by index so `ConcurrentModificationException` never fires
+task handle-mutates-list
+  take handle, like node-handle
+  like boolean
+  mark private
+
+  sift handle
+    case expression-handle
+      link node
+      sift node
+        case call
+          link call-callee
+          sift collection-call(call-callee)
+            case some
+              link op
+              save name, op/op
+              fork test, or(or(or(is-equal(name, <at>), is-equal(name, <get>)), or(is-equal(name, <includes>), is-equal(name, <indexOf>))), or(or(is-equal(name, <lastIndexOf>), is-equal(name, <slice>)), or(is-equal(name, <join>), is-equal(name, <toReversed>))))
+                hold
+                  save nothing, 0
+                miss
+                  back true
+            case none
+              sift string-call(call-callee)
+                case some
+                  save nothing, 0
+                case none
+                  save cname, variable-name-of(call-callee)
+                  fork test, or(has-text(list-length-tasks(), cname), is-equal(cname, <char-count>))
+                    hold
+                      save nothing, 0
+                    miss
+                      back true
+        miss
+          save nothing, 0
+    case statement-handle
+      link node
+      sift node
+        case assign
+          link assign-target
+          sift assign-target
+            case member
+              back true
+            miss
+              fork test, is-equal(expression-kind(assign-target), <array>)
+                hold
+                  back true
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    fork test, handle-mutates-list(child)
+      hold
+        back true
+  back false
+
+task block-mutates-list
+  take body, like list, like statement
+  like boolean
+  mark private
+
+  walk block-handles(body)
+    take handle
+    fork test, handle-mutates-list(handle)
+      hold
+        back true
+  back false
+
 task kt-for-each
   take node, like statement
   take depth, like number
@@ -4904,13 +5046,13 @@ task kt-for-each
       fork test, is-unequal(label-text, <>)
         hold
           save named, <{kotlin-camel(label-text)}@ >
-      # a walk by POSITION, the size read every turn, where the body may push onto the list it walks, or the list is
-      # one of integers
+      # a walk by POSITION, the size read every turn, where the body may mutate lists (even via an alias, field access,
+      # or helper call), or the list is one of integers
       save walked-name, variable-name-of(iterable)
       fork test, and(is-equal(expression-kind(iterable), <array>), not(st/array-names/has(walked-name)))
         hold
-          save grows, false
-          fork test, is-unequal(walked-name, <>)
+          save grows, block-mutates-list(body)
+          fork test, and(not(grows), is-unequal(walked-name, <>))
             hold
               save grows, has-text(names-in(block-handles(body)), walked-name)
           save longs, long-list(expression-type(iterable), st, facts)

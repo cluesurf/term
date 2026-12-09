@@ -123,6 +123,9 @@ form compile-cache
   # whether the store's writes are held back now (`without-writes`): a fresh answer is kept by neither the store nor
   # the maps
   link held, like boolean
+  # whether cache miss writes flush asynchronously on a drained non-blocking queue on Node (synchronous fallback on
+  # non-Node native backends); the in-memory LRU already holds the fresh entry immediately
+  link async-write, like boolean
 
 host text-hash-cap, code 67108864
 
@@ -167,6 +170,15 @@ task make-compile-cache
       bind io, io
       bind hashes, hashes
       bind held, false
+      bind async-write, default-async-write()
+
+# enable or disable non-blocking async write-back on cache miss writes
+task set-async-write
+  take cache, like compile-cache
+  take enabled, like boolean
+  like void
+
+  save cache/async-write, enabled
 
 # A TEXT'S LENGTH IN UTF-16 UNITS, the length a key field is prefixed with. The keys are the original's on every
 # backend, so a store one compiler wrote is read by every other.
@@ -332,6 +344,32 @@ task version-for
   save version-of, io/version-of
   back version-of(kind)
 
+# write a fresh cache entry to the backing store: synchronously when writes are held (`without-writes` removes the
+# in-memory entry immediately) or when async write-back is off, and via a drained non-blocking queue on Node when
+# async write-back is enabled (the in-memory LRU already holds the fresh entry immediately for deterministic reads)
+task write-back
+  take cache, like compile-cache
+  take write-entry
+    like task
+      take kind, like text
+      take key, like text
+      take value, like unknown
+      like boolean
+  take kind, like text
+  take key, like text
+  take value, like unknown
+  like boolean
+  mark private
+
+  fork test, and(cache/async-write, not(cache/held))
+    hold
+      save job
+        task
+          like boolean
+          back write-entry(kind, key, value)
+      back enqueue-async-work(job)
+  back write-entry(kind, key, value)
+
 # THE MILLED UNIT FOR (file, text): from memory, then the store, then built, and stored on a build. Handed back as a
 # fresh clone, so the caller may annotate or rewrite the program (the checker does) without changing the cached copy
 task milled-unit
@@ -368,7 +406,7 @@ task milled-unit
       save fresh, build()
       cache/mills/set(key, fresh)
       save cache/mills, evict-to(cache/mills, cache/mill-cap)
-      write-entry(<mill>, key, fresh)
+      write-back(cache, write-entry, <mill>, key, fresh)
       back clone-unit(fresh)
 
 # WHAT A MODULE'S TEXT IMPORTS (its `load` lines), for the module walk: a module whose text is unchanged is not parsed
@@ -407,7 +445,7 @@ task scanned
       save fresh, build()
       cache/scans/set(key, fresh)
       save cache/scans, evict-to(cache/scans, cache/mill-cap)
-      write-entry(<mill>, key, fresh)
+      write-back(cache, write-entry, <mill>, key, fresh)
       back fresh
 
 # THE WHOLE COMPILED OUTPUT FOR A GRAPH KEY, under a kind (`output`, `unit`, or `trace` for one unit of the separate
@@ -455,7 +493,7 @@ task output
       save fresh, build()
       bucket/set(versioned, fresh)
       store-bucket(cache, kind, evict-to(bucket, cap))
-      write-entry(kind, versioned, fresh)
+      write-back(cache, write-entry, kind, versioned, fresh)
       back fresh
 
 # AN ADVISORY ENTRY WRITTEN OVER WHAT THE KEY HELD (decision 103 item 4): the one kind of entry a key can hold two values
@@ -482,8 +520,17 @@ task output-replace
       save cap, cache/unit-cap
   bucket/set(versioned, value)
   store-bucket(cache, kind, evict-to(bucket, cap))
-  write-entry(kind, versioned, value)
+  write-back(cache, write-entry, kind, versioned, value)
   back true
+
+# Store one unit directly in memory and schedule write-back to the backing store (non-blocking when async-write is enabled)
+task put-unit
+  take cache, like compile-cache
+  take key, like text
+  take value, like unknown
+  like boolean
+
+  back output-replace(cache, key, value, <unit>)
 
 # ---- the store's entries (item 1237) ----
 
@@ -813,6 +860,115 @@ task store-cache-io-with-fallbacks
       bind read-entry, read-entry
       bind write-entry, write-entry
       bind clone-unit, clone-unit
+
+# ---- non-blocking async write-back on Node (synchronous fallback on non-Node native backends) ----
+
+bind default-async-write
+  like boolean
+  case node
+    text <<(typeof process !== "undefined" && Boolean(process.env && process.env.TERM_ASYNC_CACHE === "1"))>>
+  case browser
+    text <false>
+  case rust
+    text <false>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
+# enqueue one write-back closure onto a clean drained async queue on Node, suppressing disk errors so cache flushes
+# never block or fail compilation; runs synchronously on non-Node backends
+bind enqueue-async-work
+  take work
+    like task
+      like boolean
+  like boolean
+  case node
+    text <<(() => { const g_ = globalThis as any; const q_ = g_.__termCacheWriteQueue ?? (g_.__termCacheWriteQueue = { tail: Promise.resolve(), pending: 0, seq: 0 }); q_.pending += 1; const w_ = $work; q_.tail = q_.tail.then(() => new Promise<void>((resolve_) => { const sched_ = typeof setImmediate === "function" ? setImmediate : (fn_: () => void) => setTimeout(fn_, 0); sched_(() => { try { w_(); } catch {} q_.pending = Math.max(0, q_.pending - 1); resolve_(); }); })); return true; })()>>
+  case browser
+    text <$work()>
+  case rust
+    text <($work)()>
+  case swift
+    text <($work)()>
+  case kotlin
+    text <($work)()>
+
+# atomic async write-and-rename via `node:fs/promises` on the shared drained queue on Node (synchronous atomic fallback
+# on Rust; safe no-op fallback on browser/swift/kotlin). Suppresses errors so a disk failure never crashes compilation
+bind write-file-async-atomic
+  take file-path, like text
+  take content, like text
+  like boolean
+  case node
+    text <<(() => { const g_ = globalThis as any; const q_ = g_.__termCacheWriteQueue ?? (g_.__termCacheWriteQueue = { tail: Promise.resolve(), pending: 0, seq: 0 }); q_.pending += 1; const seq_ = ++q_.seq; const target_ = $file-path; const body_ = $content; q_.tail = q_.tail.then(async () => { let tmp_ = ""; try { const fsp_ = await import("node:fs/promises"); const path_ = await import("node:path"); await fsp_.mkdir(path_.dirname(target_), { recursive: true }); const pid_ = typeof process !== "undefined" && process.pid ? process.pid : 0; tmp_ = `${target_}.${pid_}.${seq_}.tmp`; await fsp_.writeFile(tmp_, body_, "utf8"); await fsp_.rename(tmp_, target_); } catch { if (tmp_) { try { const fsp_ = await import("node:fs/promises"); await fsp_.unlink(tmp_); } catch {} } } finally { q_.pending = Math.max(0, q_.pending - 1); } }); return true; })()>>
+  case browser
+    text <false>
+  case rust
+    text <<({ let p_ = std::path::Path::new(&($file-path)); if let Some(parent_) = p_.parent() { let _ = std::fs::create_dir_all(parent_); } let tmp_ = format!("{}.{}.tmp", $file-path, std::process::id()); if std::fs::write(&tmp_, &($content)).is_ok() { if std::fs::rename(&tmp_, p_).is_ok() { true } else { let _ = std::fs::remove_file(&tmp_); false } } else { let _ = std::fs::remove_file(&tmp_); false } })>>
+  case swift
+    text <false>
+  case kotlin
+    text <false>
+
+# number of queued or in-flight async cache write-backs on Node (always 0 on synchronous backends)
+bind pending-async-writes
+  like number
+  case node
+    text <<Number((globalThis as any).__termCacheWriteQueue?.pending ?? 0)>>
+  case browser
+    text <0>
+  case rust
+    text <0i64>
+  case swift
+    text <0>
+  case kotlin
+    text <0L>
+
+# returns a Promise on Node that resolves once all queued async write-backs have flushed (`true` on synchronous backends)
+bind drain-async-writes
+  like dynamic
+  case node
+    text <<Promise.resolve((globalThis as any).__termCacheWriteQueue?.tail).then(() => true).catch(() => true)>>
+  case browser
+    text <Promise.resolve(true)>
+  case rust
+    text <<(std::rc::Rc::new(true) as std::rc::Rc<dyn std::any::Any>)>>
+  case swift
+    text <(true as Any)>
+  case kotlin
+    text <(true as Any)>
+
+# THE CACHE'S IO OVER A STORE WITH NON-BLOCKING ASYNC WRITE-BACK: reads stay synchronous and deterministic, while
+# cache-miss writes serialize and flush on the drained Node queue (synchronous fallback on non-Node native backends)
+task store-cache-io-async
+  take version-of
+    like task
+      take kind, like text
+      like text
+  take store, like entry-store
+  take fallbacks, like list, like read-only-store
+  like cache-io
+
+  save base-io, store-cache-io-with-fallbacks(version-of, store, fallbacks)
+  save sync-write, base-io/write-entry
+  save async-write
+    task
+      take kind, like text
+      take key, like text
+      take value, like unknown
+      like boolean
+      save job
+        task
+          like boolean
+          back sync-write(kind, key, value)
+      back enqueue-async-work(job)
+  back
+    make cache-io
+      bind version-of, base-io/version-of
+      bind read-entry, base-io/read-entry
+      bind write-entry, async-write
+      bind clone-unit, base-io/clone-unit
 
 # THE CACHE'S IO OVER A STORE: an entry read as its shape reads it (none when there is no store, no entry, or one that
 # does not parse or has the wrong shape), a fresh entry written as text, and a milled unit handed back as a copy

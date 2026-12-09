@@ -37,6 +37,11 @@ load @term/base/pattern
   find pattern
   find matches
 
+load @term/cli/work/native/building
+  find cargo-manifest-text
+  find cargo-config-text
+  find detect-fast-linker
+
 dock load
   load <node:path>, name emit-path
 
@@ -81,6 +86,7 @@ task rust-triple
 
 form emit-tools
   link rustc, like boolean
+  link cargo, like boolean
   link llc, like boolean
   link wasi, like boolean
 
@@ -90,19 +96,20 @@ task tools-now
 
   fork test, not(have(<rustc>))
     hold
-      back make(emit-tools, bind(rustc, false), bind(llc, false), bind(wasi, false))
+      back make(emit-tools, bind(rustc, false), bind(cargo, false), bind(llc, false), bind(wasi, false))
+  save has-cargo, have(<cargo>)
   save sysroot, trim(run(<rustc>, make(list, <--print>, <sysroot>))/output)
   save triple, rust-triple(run(<rustc>, make(list, <--version>, <--verbose>))/output)
   save llc, file-exists(emit-path/join(sysroot, <lib>, <rustlib>, triple, <bin>, <llc>))
   save wasi, file-exists(emit-path/join(sysroot, <lib>, <rustlib>, <wasm32-wasip1>, <lib>))
-  back make(emit-tools, bind(rustc, true), bind(llc, llc), bind(wasi, wasi))
+  back make(emit-tools, bind(rustc, true), bind(cargo, has-cargo), bind(llc, llc), bind(wasi, wasi))
 
 form emit-tools-state
   mark shared
   link read, like boolean
   link found, like emit-tools
 
-host tools-held, make(emit-tools-state, bind(read, false), bind(found, make(emit-tools, bind(rustc, false), bind(llc, false), bind(wasi, false))))
+host tools-held, make(emit-tools-state, bind(read, false), bind(found, make(emit-tools, bind(rustc, false), bind(cargo, false), bind(llc, false), bind(wasi, false))))
 
 # what the machine has, read once
 task tools
@@ -125,7 +132,7 @@ task project
   make-folder(emit-path/join(folder, <code>))
   write-file(emit-path/join(folder, <deck.tree>), <deck @probe/emit-llvm\nhead \<Probe\>\nmark \<0.0.2\>\nlink @term/base, mark \<0.0.x\>\n>)
   write-file(emit-path/join(folder, <code/answer.tree>), <task double\n  take n, like number\n  like number\n  back multiply(n, 2)\n\ntask run\n  like text\n  back \<answer \{double(21)\}\>\n>)
-  # a program that names a crate: refused, since neither target takes one
+  # a program that names a crate: routed through cargo for both llvm and wasm
   write-file(emit-path/join(folder, <code/money.tree>), <load @term/base/decimal\n  find make-big-decimal\n  find decimal-add\n\ntask run\n  like text\n  back text(decimal-add(make-big-decimal(\<0.1\>), make-big-decimal(\<0.2\>)))\n>)
   write-file(emit-path/join(folder, <code/library.tree>), <task helper\n  take n, like number\n  like number\n  back n\n>)
   save now/project, folder
@@ -142,7 +149,6 @@ task run-term
 
 host no-rust, <rustc not installed>
 host main-pattern, make pattern, <<define .*@main\(>>
-host crate-pattern, make pattern, <<num-bigint|num_bigint>>
 
 # the IR, to stdout and to --out
 test <llvm: the IR is printed, with the entry and a main in it>
@@ -206,12 +212,53 @@ test <wasm: without the target it is refused, naming rustup target add wasm32-wa
   save ran, run-term(make(list, <build>, <--emit>, <wasm>, <code/answer.tree>, <--run>))
   want hold, and(is-unequal(ran/code, 0), text-contains(ran/stderr, <rustup target add wasm32-wasip1>))
 
-test <llvm: a program naming a crate is refused, naming the crate>
+test <cargo release profile sets opt-level s, thin LTO, single CGU, symbols strip, and unwind panic>
+  save manifest, cargo-manifest-text(<money>, <num-bigint = "0.4">, <unwind>)
+  want hold, text-contains(manifest, <[profile.release]>)
+  want hold, text-contains(manifest, <opt-level = "s">)
+  want hold, text-contains(manifest, <lto = "thin">)
+  want hold, text-contains(manifest, <codegen-units = 1>)
+  want hold, text-contains(manifest, <panic = "unwind">)
+  want hold, text-contains(manifest, <strip = "symbols">)
+
+test <cargo release profile supports abort panic for wasm builds>
+  save manifest, cargo-manifest-text(<money>, <num-bigint = "0.4">, <abort>)
+  want hold, text-contains(manifest, <opt-level = "s">)
+  want hold, text-contains(manifest, <lto = "thin">)
+  want hold, text-contains(manifest, <codegen-units = 1>)
+  want hold, text-contains(manifest, <panic = "abort">)
+
+test <cargo config emits optional fast Linux linkers cleanly and falls back when absent>
+  save with-mold, cargo-config-text(</h>, </c>, </b/p>, <315532800>, <mold>)
+  save with-lld, cargo-config-text(</h>, </c>, </b/p>, <315532800>, <lld>)
+  save fallback, cargo-config-text(</h>, </c>, </b/p>, <315532800>, <>)
+  save detected, detect-fast-linker()
+  want hold, text-contains(with-mold, <link-arg=-fuse-ld=mold>)
+  want hold, text-contains(with-mold, <linker = "clang">)
+  want hold, text-contains(with-lld, <link-arg=-fuse-ld=lld>)
+  want hold, not(text-contains(fallback, <-fuse-ld=>))
+  want hold, text-contains(fallback, <-oso_prefix,/b/p/>)
+  want hold, or(is-equal(detected, <>), or(is-equal(detected, <mold>), or(is-equal(detected, <lld>), is-equal(detected, <apple-ld>))))
+
+test <llvm: a program naming a crate emits LLVM IR through cargo rustc>
   fork test, not(tools()/rustc)
     hold
       skip no-rust
+  fork test, not(tools()/cargo)
+    hold
+      skip <cargo not installed>
+  save money, run-term(make(list, <build>, <--emit>, <llvm>, <code/money.tree>))
+  want hold, and(is-equal(money/code, 0), and(matches(main-pattern, money/stdout), text-contains(money/stdout, <target triple>)))
+
+test <llvm: a program naming a crate builds and runs through cargo>
+  fork test, not(tools()/rustc)
+    hold
+      skip no-rust
+  fork test, not(tools()/cargo)
+    hold
+      skip <cargo not installed>
   save money, run-term(make(list, <build>, <--emit>, <llvm>, <code/money.tree>, <--run>))
-  want hold, and(is-unequal(money/code, 0), matches(crate-pattern, money/stderr))
+  want hold, and(is-equal(money/code, 0), is-equal(money/stdout, <0.3>))
 
 test <llvm: a program with nothing to start is refused, naming --main>
   fork test, not(tools()/rustc)
@@ -220,12 +267,28 @@ test <llvm: a program with nothing to start is refused, naming --main>
   save library, run-term(make(list, <build>, <--emit>, <llvm>, <code/library.tree>, <--run>))
   want hold, and(is-unequal(library/code, 0), text-contains(library/stderr, <--main>))
 
-test <wasm: a program naming a crate is refused, naming the crate>
+test <wasm: a program naming a crate builds and runs through cargo when wasm32-wasip1 is installed>
   fork test, not(tools()/rustc)
     hold
       skip no-rust
+  fork test, not(tools()/cargo)
+    hold
+      skip <cargo not installed>
+  fork test, not(tools()/wasi)
+    hold
+      skip <wasm32-wasip1 is absent: the refusal is the test>
   save money, run-term(make(list, <build>, <--emit>, <wasm>, <code/money.tree>, <--run>))
-  want hold, and(is-unequal(money/code, 0), matches(crate-pattern, money/stderr))
+  want hold, and(is-equal(money/code, 0), is-equal(money/stdout, <0.3>))
+
+test <wasm: a program naming a crate without wasm32-wasip1 is refused naming rustup target add wasm32-wasip1>
+  fork test, not(tools()/rustc)
+    hold
+      skip no-rust
+  fork test, tools()/wasi
+    hold
+      skip <wasm32-wasip1 is present: the build is the test>
+  save money, run-term(make(list, <build>, <--emit>, <wasm>, <code/money.tree>, <--run>))
+  want hold, and(is-unequal(money/code, 0), text-contains(money/stderr, <rustup target add wasm32-wasip1>))
 
 test <wasm: a program with nothing to start is refused, naming --main>
   fork test, not(tools()/rustc)

@@ -11,9 +11,10 @@
 #   kotlin   kotlinc to a jar with the Kotlin runtime in it, run by java
 #
 # THE TWO TARGETS THROUGH RUST (note/project/term/backends-complete.md, step 4): `llvm`, rustc's LLVM IR built by the
-# `llc` of rustup's llvm-tools and linked against rustc's std, and `wasm`, a WebAssembly module for WASI run by node's
-# own WASI. A program that names a crate is refused for both. A missing tool is refused with the command that installs
-# it.
+# `llc` of rustup's llvm-tools and linked against rustc's std (or through `cargo rustc --release -- --emit=llvm-ir` when
+# the program names crates), and `wasm`, a WebAssembly module for WASI run by node's own WASI (built through `cargo
+# build --release --target wasm32-wasip1` when the program names crates). A missing tool or target is refused with the
+# command that installs it.
 #
 # Port of deck/cli/code/native-build.ts (cli-in-term-0034): `buildNative`, `buildThroughRust` and `runBuilt`, each
 # answering the original's shapes. Surfaced onto @term/base (item term-self-host-001-1399).
@@ -35,7 +36,11 @@ load @term/base/text
   find char-count
   find char-code-at
   find starts-with
+  find ends-with
   find replace-all
+
+load @term/base/float
+  find to-decimal
 
 load @term/base/bytes
   find to-text, name bytes-to-text
@@ -49,6 +54,7 @@ load @term/base/environment/path
 
 load @term/base/machine
   find read-runtime
+  find read-platform
 
 load @term/base/path
   find join, name path-join
@@ -56,6 +62,7 @@ load @term/base/path
 load @term/base/file/blocking
   find exists, name path-exists
   find read, name read-file
+  find stat, name path-stat
   find write-path
   find resolve-real
   find list, name list-dir
@@ -373,6 +380,106 @@ task cargo-target-triple
 
   back trim(variable-or(<TERM_CARGO_TARGET>, <>))
 
+# Cargo.toml manifest for a generated Rust project. Release builds optimize for binary size (`opt-level = "s"`,
+# `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) while keeping `panic = "unwind"` for native builds so
+# `catch_unwind` in `runtime/job.rs` continues working (WASI builds pass `panic-mode = "abort"`).
+task cargo-manifest-text
+  take binary, like text
+  take listed, like text
+  take panic-mode
+    like text
+    fall <unwind>
+  like text
+
+  back <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = "thin"\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n>
+
+# detect a fast native linker on the current host without failing when absent: `mold` (with clang) or `lld` on Linux,
+# Apple `ld` on macOS, or empty text when falling back to the platform default
+task detect-fast-linker
+  like text
+
+  save platform, read-platform()
+  fork test, is-equal(platform, <linux>)
+    hold
+      fork test, and(have(<clang>), have(<mold>))
+        hold
+          back <mold>
+      fork test, or(have(<lld>), have(<ld.lld>))
+        hold
+          back <lld>
+      back <>
+  fork test, is-equal(platform, <darwin>)
+    hold
+      fork test, have(<ld>)
+        hold
+          back <apple-ld>
+      back <>
+  back <>
+
+# `.cargo/config.toml` for a generated Cargo project: deterministic path remapping, macOS ld64 `-oso_prefix` (Apple
+# ld), optional Linux fast linker (`mold` or `lld`) under cfg(target_os = "linux"), and reproducible timestamps
+task cargo-config-text
+  take home-toml, like text
+  take cargo-home-toml, like text
+  take real-toml, like text
+  take epoch-toml, like text
+  take fast-linker
+    like text
+    fall <>
+  like text
+
+  save remaps, <"--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build">
+  save linux-section, <>
+  fork test, is-equal(fast-linker, <mold>)
+    hold
+      save linux-section, <\n[target.'cfg(target_os = "linux")']\nlinker = "clang"\nrustflags = [{remaps}, "-C", "link-arg=-fuse-ld=mold"]\n>
+  fork test, is-equal(fast-linker, <lld>)
+    hold
+      save linux-section, <\n[target.'cfg(target_os = "linux")']\nrustflags = [{remaps}, "-C", "link-arg=-fuse-ld=lld"]\n>
+  back <[build]\nrustflags = [{remaps}]\n\n[target.'cfg(target_os = "macos")']\nrustflags = [{remaps}, "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"]\n{linux-section}\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n>
+
+# shared target directory for Cargo crate builds: respects `CARGO_TARGET_DIR` when set, else a shared temp cache dir
+task shared-cargo-target-dir
+  like text
+  mark private
+
+  save env-dir, trim(variable-or(<CARGO_TARGET_DIR>, <>))
+  fork test, is-unequal(env-dir, <>)
+    hold
+      back env-dir
+  back path-join(known-directory(<temporary>), <term-cargo-target>)
+
+# locate the newest LLVM IR file emitted for `binary` inside Cargo's `deps/` directory
+task find-emitted-llvm-ir
+  take deps-dir, like text
+  take binary, like text
+  like text
+  mark private
+
+  save crate-ident, replace-all(binary, <->, <_>)
+  save exact, <{crate-ident}.ll>
+  save prefix, <{crate-ident}->
+  save best, <>
+  save best-time, to-decimal(-1)
+  walk list-directory-names(deps-dir)
+    take entry, like text
+    fork test, or(is-equal(entry, exact), and(starts-with(entry, prefix), ends-with(entry, <.ll>)))
+      hold
+        save candidate, path-join(deps-dir, entry)
+        save stamp, to-decimal(0)
+        fork
+          mark unsafe
+          save info, path-stat(candidate)
+          save stamp, info/changed
+        halt take
+          take problem
+          save stamp, to-decimal(0)
+        fork test, or(is-equal(best, <>), is-above(stamp, best-time))
+          hold
+            save best, candidate
+            save best-time, stamp
+  back best
+
 # REPRODUCIBLE (item term-self-host-001-0173, 08-bootstrap.md "Reproducible binaries"): a cargo project's bytes hang
 # on its sources and the pins written here, never on the folder or the day it was built in.
 #   Cargo.lock           the stdlib's own (deck/base/code/native/rust/Cargo.lock), so every build takes the crate
@@ -382,9 +489,10 @@ task cargo-target-triple
 #                        itself, so a pin nobody asked for would refuse every build on a machine without that channel
 #   .cargo/config.toml   --remap-path-prefix over the home folder, CARGO_HOME and the project's own folder (rustc takes
 #                        the last prefix that matches, so the narrowest is last), so no path of the build machine stays
-#                        in the binary; and SOURCE_DATE_EPOCH, this process's, else 315532800 (1980-01-01), for any
-#                        build script that writes a time. A RUSTFLAGS variable replaces the config's rustflags, as
-#                        cargo reads them
+#                        in the binary; optional fast linker selection on Linux (`mold`/`lld`) and Apple `ld` flags on
+#                        macOS; and SOURCE_DATE_EPOCH, this process's, else 315532800 (1980-01-01), for any build
+#                        script that writes a time. A RUSTFLAGS variable replaces the config's rustflags, as cargo
+#                        reads them
 task pin-cargo-project
   take project, like text
   like void
@@ -414,12 +522,17 @@ task pin-cargo-project
   save home-toml, toml-path(home)
   save cargo-home-toml, toml-path(cargo-home)
   save epoch-toml, toml-basic(epoch)
+  save fast-linker, <>
+  fork test, is-unequal(trim(variable-or(<TERM_CARGO_LINKER>, <>)), <default>)
+    hold
+      save fast-linker, detect-fast-linker()
   save config, path-join(project, <.cargo>)
   make-folder(config)
   # macOS ld64 hashes N_OSO object paths into LC_UUID for C/asm crates (ring/aws-lc-sys) unless -oso_prefix strips
-  # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps (Linux/Windows use [build].rustflags only).
-  # Paths are normalized to forward slashes in TOML basic strings so Windows backslashes and POSIX apostrophes both parse cleanly.
-  write-text(path-join(config, <config.toml>), <[build]\nrustflags = ["--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build"]\n\n[target.'cfg(target_os = "macos")']\nrustflags = ["--remap-path-prefix={home-toml}=/home", "--remap-path-prefix={cargo-home-toml}=/cargo", "--remap-path-prefix={real-toml}=/build", "-C", "link-arg=-Wl,-oso_prefix,{real-toml}/"]\n\n[env]\nSOURCE_DATE_EPOCH = \{ value = "{epoch-toml}", force = false \}\nZERO_AR_DATE = \{ value = "1", force = false \}\n>)
+  # the build directory prefix and ZERO_AR_DATE=1 zeroes ar timestamps (Linux/Windows use [build].rustflags plus any
+  # detected fast Linux linker). Paths are normalized to forward slashes in TOML basic strings so Windows backslashes
+  # and POSIX apostrophes both parse cleanly.
+  write-text(path-join(config, <config.toml>), cargo-config-text(home-toml, cargo-home-toml, real-toml, epoch-toml, fast-linker))
 
 # avoid linking macOS Security/SystemConfiguration/CoreServices/CoreFoundation frameworks at startup (07-the-binary.md):
 # reqwest uses pure-Rust rustls with bundled webpki roots, and notify uses BSD kqueue on macOS (Linux/Windows unaffected)
@@ -546,8 +659,8 @@ task build-native-typed
           save listed, join(lean-crates(crates), <\n>)
           # panic = "unwind", as every Term rust build (item 1979): the job runtime carries a raise out of a job's
           # work by unwinding (runtime/job.rs), and under "abort" the first raise inside a job ended the program.
-          # strip = "symbols" trims debug/local symbol tables cleanly while keeping unwind info and determinism
-          write-text(path-join(project, <Cargo.toml>), <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\npanic = "unwind"\nstrip = "symbols"\n>)
+          # opt-level = "s", lto = "thin", codegen-units = 1, and strip = "symbols" keep release binaries compact.
+          write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, <unwind>))
           write-text(path-join(source-dir, <main.rs>), full)
           pin-cargo-project(project)
           fork test, emit-only
@@ -570,7 +683,11 @@ task build-native-typed
           fork test, is-unequal(failed, <>)
             hold
               back refused-build(failed)
+          save env-target-dir, trim(variable-or(<CARGO_TARGET_DIR>, <>))
           save target-dir, path-join(project, <target>)
+          fork test, is-unequal(env-target-dir, <>)
+            hold
+              save target-dir, env-target-dir
           fork test, is-unequal(triple, <>)
             hold
               save target-dir, path-join(target-dir, triple)
@@ -977,15 +1094,112 @@ task build-through-rust-typed
   save main, native-main(<rust>, given, entry, is-unequal(target, <wasm>))
   save source, <{given}\n{main}\n>
   save crates, crates-named(source, toml)
-  fork test, is-above(crates/length, 0)
-    hold
-      save names, crate-names(crates)
-      back refused-build(<the program names {names}, and a {target} build takes no crates>)
 
   save folder, input/folder
   make-folder(folder)
   save name, input/name
   save stem, path-join(folder, name)
+
+  # crate-using programs build through Cargo reusing shared CARGO_TARGET_DIR
+  fork test, is-above(crates/length, 0)
+    hold
+      fork test, is-equal(target, <wasm>)
+        hold
+          save libdir, path-join(path-join(path-join(path-join(sysroot(), <lib>), <rustlib>), <wasm32-wasip1>), <lib>)
+          fork test, not(path-exists(libdir))
+            hold
+              back refused-build(<the wasm32-wasip1 target is not installed: rustup target add wasm32-wasip1>)
+      fork test, not(have(<cargo>))
+        hold
+          save names, crate-names(crates)
+          back refused-build(<cargo is not installed, and the program names {names}>)
+
+      save project, <{stem}-cargo>
+      save binary, binary-of(name)
+      save source-dir, path-join(project, <src>)
+      make-folder(source-dir)
+      save listed, join(lean-crates(crates), <\n>)
+      save panic-mode, <unwind>
+      fork test, is-equal(target, <wasm>)
+        hold
+          save panic-mode, <abort>
+      write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, panic-mode))
+      write-text(path-join(source-dir, <main.rs>), source)
+      pin-cargo-project(project)
+      save target-dir, shared-cargo-target-dir()
+
+      fork test, is-equal(target, <wasm>)
+        hold
+          save wasm-args, make list
+          wasm-args/push(<build>)
+          wasm-args/push(<--release>)
+          wasm-args/push(<--target>)
+          wasm-args/push(<wasm32-wasip1>)
+          wasm-args/push(<--target-dir>)
+          wasm-args/push(target-dir)
+          fork test, cargo-flag-enabled(<TERM_CARGO_LOCKED>)
+            hold
+              wasm-args/push(<--locked>)
+          wasm-args/push(<--quiet>)
+          save failed, run-tool(<cargo>, wasm-args, project)
+          fork test, is-unequal(failed, <>)
+            hold
+              back refused-build(failed)
+          save built-wasm, path-join(path-join(path-join(target-dir, <wasm32-wasip1>), <release>), <{binary}.wasm>)
+          fork test, not(path-exists(built-wasm))
+            hold
+              back refused-build(<cargo did not produce {built-wasm}>)
+          save module, <{stem}.wasm>
+          copy-path(built-wasm, module)
+          save runner, <{stem}.mjs>
+          write-text(runner, <import \{ readFileSync \} from 'node:fs'\nimport \{ WASI \} from 'node:wasi'\nconst wasi = new WASI(\{ version: 'preview1', args: [], env: \{\}, returnOnExit: true \})\nconst \{ instance \} = await WebAssembly.instantiate(readFileSync(new URL('./{name}.wasm', import.meta.url)), wasi.getImportObject())\nprocess.exitCode = wasi.start(instance)\n>)
+          save command, make list
+          command/push(node-executable())
+          command/push(<--no-warnings>)
+          command/push(runner)
+          back built-ok(command, module)
+
+      # llvm with crates: emit LLVM IR and link through `cargo rustc --release -- --emit=llvm-ir`
+      save llvm-args, make list
+      llvm-args/push(<rustc>)
+      llvm-args/push(<--release>)
+      llvm-args/push(<--target-dir>)
+      llvm-args/push(target-dir)
+      fork test, cargo-flag-enabled(<TERM_CARGO_LOCKED>)
+        hold
+          llvm-args/push(<--locked>)
+      llvm-args/push(<--quiet>)
+      llvm-args/push(<-->)
+      llvm-args/push(<--emit=llvm-ir>)
+      save emitted, run-tool(<cargo>, llvm-args, project)
+      fork test, is-unequal(emitted, <>)
+        hold
+          back refused-build(emitted)
+      save deps-dir, path-join(path-join(target-dir, <release>), <deps>)
+      save emitted-ir, find-emitted-llvm-ir(deps-dir, binary)
+      fork test, is-equal(emitted-ir, <>)
+        hold
+          back refused-build(<cargo did not emit LLVM IR for {binary} in {deps-dir}>)
+      save ir, <{stem}.ll>
+      copy-path(emitted-ir, ir)
+      fork test, not(input/build)
+        hold
+          save none-to-run, make list
+          back built-ok(none-to-run, ir)
+      save built-bin, path-join(path-join(target-dir, <release>), binary)
+      save out-bin, stem
+      fork test, and(not(path-exists(built-bin)), path-exists(<{built-bin}.exe>))
+        hold
+          save built-bin, <{built-bin}.exe>
+          save out-bin, <{stem}.exe>
+      fork test, not(path-exists(built-bin))
+        hold
+          back refused-build(<cargo did not produce {built-bin}>)
+      copy-path(built-bin, out-bin)
+      save command, make list
+      command/push(out-bin)
+      back built-ok(command, out-bin)
+
   save rust-file, <{stem}.rs>
   write-text(rust-file, source)
 

@@ -121,6 +121,9 @@ load @term/compiler/compile/rolling
 load @term/compiler/compile/cache-store
   find compile-cache
 
+load @term/compiler/term/hash
+  find hash-key
+
 load @term/compiler/compile/program-entry
   find caller-hands
   find compile-result
@@ -159,6 +162,9 @@ load ./language-server
   find ready-graph
   find graph-asked
   find analysis-resolver
+  find analysis-resolver-for-preamble
+  find resolver-for-env
+  find package-root
   find uri-for
   find no-value
   find is-defined
@@ -436,6 +442,121 @@ task doc-compile-whole
     hold
       save state, doc-cache-state(given-cache)
       save request/cache, make(some, state)
+  save role-fn
+    task
+      take path, like text
+      like text
+      back role-or-empty(role-answer(given-roles, path))
+  save lean-fn
+    task
+      take path, like text
+      like boolean
+      back lean-answer(given-leans, path)
+  save deck-fn
+    task
+      take path, like text
+      like maybe, like roll-deck
+      back doc-deck-of(given-decks, path)
+  save mark-fn
+    task
+      take path, like text
+      like text
+      back doc-mark-of(given-decks, path)
+  save request/role-of, role-fn
+  save request/lean-of, lean-fn
+  save request/deck-of, deck-fn
+  save request/mark-of, mark-fn
+  back compile-text(request)
+
+# Compile an open document into a full `compile-result` for a chosen target env (`node`, `rust`, `swift`, `kotlin`),
+# running optimization and view lowering so target preview emitters receive ready IR and platform-resolved imports.
+task compile-document-for-emit
+  take server, like language-server
+  take doc, like document
+  take target-env, like text
+  like compile-result
+
+  save readers, readers-for(server, doc/file)
+  save role, role-answer(readers/role-of, doc/file)
+  save inner, doc/text
+  fork test, and(is-equal(is-own-reader-role(role), false), has-test-line(doc/text))
+    hold
+      save rewritten, test-module/preprocessTests(doc/text, test-module/noRewriteOptions())
+      save inner, rewritten/text
+  save entry, ready-graph(server, doc/file)
+  save root, package-root(doc/file)
+  save asked, resolver-for-env(server, doc, root, target-env)
+  save resolve, no-value()
+  save has-resolve, false
+  sift asked
+    case some
+      link given
+      save resolve, given
+      save has-resolve, true
+    case none
+      save has-resolve, false
+  save request, text-request(doc/file, inner)
+  save request/optimize, true
+  save request/env, target-env
+  save memo, fresh-parse-memo(2048)
+  save resolve-fn
+    task
+      take path, like text
+      take from, like text
+      take how, like maybe, like module-load-how
+      like maybe, like module-source
+      fork test, has-resolve
+        hold
+          save call-resolve, doc-resolver-of(resolve)
+          back doc-decoded-source(call-resolve(path, from, doc-how-of(how)))
+      back make none
+  save parse-fn
+    task
+      take unit, like token-source
+      like parse-result
+      back parse-remembered(memo, make(module-source, bind(file, unit/file), bind(text, unit/text)))
+  save adjust-fn
+    task
+      take twins, like list, like twin
+      like list, like twin
+      back twins
+  save clean-store, graph-module/cleanStore(entry/graph, entry/store)
+  save has-cache, doc-cache-has-state(clean-store)
+  save clean-fn
+    task
+      take path, like text
+      like boolean
+      fork test, has-cache
+        hold
+          back doc-cache-clean-at(clean-store, path)
+      back true
+  save on-load-fn
+    task
+      take path, like text
+      take graph, like dynamic
+      like boolean
+      back true
+  save walked, like hash, like text, like walked-module
+    make hash
+  save hands
+    make caller-hands
+      bind has-resolve, has-resolve
+      bind resolve, resolve-fn
+      bind parse, parse-fn
+      bind walked, walked
+      bind keeps-walked, false
+      bind adjusted, false
+      bind adjust, adjust-fn
+      bind clean, clean-fn
+      bind on-load, on-load-fn
+  save request/hands, make(some, hands)
+  fork test, has-cache
+    hold
+      save state, doc-cache-state(clean-store)
+      save request/cache, make(some, state)
+  save given-roles, readers/role-of
+  save given-leans, readers/lean-of
+  save given-decks, graph-module/graphDeckOf(entry/graph)
   save role-fn
     task
       take path, like text
@@ -1052,6 +1173,124 @@ task lint-severities
   table/set(<L030>, <off>)
   back table
 
+# ---- import-preamble / body-edit firewall ----
+
+# Result of splitting a `.tree` file into its contiguous top import/comment preamble and the rest of the file.
+form preamble-split
+  link preamble, like text
+  link body, like text
+  link preamble-hash, like text
+  link preamble-lines, like number
+  link has-body-imports, like boolean
+
+task starts-with-keyword
+  take line, like text
+  take word, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(line, word)
+    hold
+      back true
+  fork test, starts-with(line, <{word} >)
+    hold
+      back true
+  back starts-with(line, <{word}\t>)
+
+task is-preamble-opener
+  take line, like text
+  like boolean
+  mark private
+
+  fork test, starts-with-keyword(line, <load>)
+    hold
+      back true
+  fork test, starts-with-keyword(line, <bear>)
+    hold
+      back true
+  fork test, starts-with-keyword(line, <dock>)
+    hold
+      back true
+  back starts-with-keyword(line, <find>)
+
+task is-body-import-opener
+  take line, like text
+  like boolean
+  mark private
+
+  fork test, starts-with-keyword(line, <load>)
+    hold
+      back true
+  fork test, starts-with-keyword(line, <bear>)
+    hold
+      back true
+  back starts-with-keyword(line, <dock>)
+
+# Pure helper extracting the contiguous top `load`/`bear`/`dock`/`find`/comment header of a `.tree` file and hashing it.
+# Body-only edits leave `preamble-hash` identical so workspace import resolution can be skipped cleanly.
+task split-preamble
+  take text, like text
+  like preamble-split
+
+  save lines, split(text, <\n>)
+  save idx, 0
+  save in-import, false
+  walk test
+    hook test, is-below(idx, lines/length)
+    hook hold
+      save line, get(lines, idx)
+      save trimmed, trim(line)
+      fork test, is-equal(trimmed, <>)
+        hold
+          save idx, add(idx, 1)
+          turn next
+      fork test, starts-with(trimmed, <#>)
+        hold
+          save idx, add(idx, 1)
+          turn next
+      fork test, or(starts-with(line, < >), starts-with(line, <\t>))
+        hold
+          fork test, in-import
+            hold
+              save idx, add(idx, 1)
+              turn next
+          halt
+      fork test, is-preamble-opener(line)
+        hold
+          save in-import, true
+          save idx, add(idx, 1)
+          turn next
+      halt
+  save pre-lines, make list
+  save at, 0
+  walk test
+    hook test, is-below(at, idx)
+    hook hold
+      push(pre-lines, get(lines, at))
+      save at, add(at, 1)
+  save body-lines, make list
+  save has-body-imports, false
+  save body-at, idx
+  walk test
+    hook test, is-below(body-at, lines/length)
+    hook hold
+      save b-line, get(lines, body-at)
+      fork test, is-body-import-opener(b-line)
+        hold
+          save has-body-imports, true
+      push(body-lines, b-line)
+      save body-at, add(body-at, 1)
+  save preamble, join(pre-lines, <\n>)
+  save body, join(body-lines, <\n>)
+  save digest, hash-key(preamble)
+  back
+    make preamble-split
+      bind preamble, preamble
+      bind body, body
+      bind preamble-hash, digest
+      bind preamble-lines, idx
+      bind has-body-imports, has-body-imports
+
 # ---- analysis ----
 
 # compile one document as the build would and keep what the editor needs from it
@@ -1060,6 +1299,8 @@ task analyze-now
   take doc, like document
   like void
 
+  save split-info, split-preamble(doc/text)
+  save keep-preamble, and(and(is-unequal(doc/last-preamble-hash, <>), is-equal(doc/last-preamble-hash, split-info/preamble-hash)), and(not(split-info/has-body-imports), not(doc/stale)))
   save readers, readers-for(server, doc/file)
   save role, role-answer(readers/role-of, doc/file)
   save lean, lean-answer(readers/lean-of, doc/file)
@@ -1121,7 +1362,7 @@ task analyze-now
   # edited unit and what reads it and the store answers the rest. The graph reads every unsaved text from its overlay,
   # and writes to the store only what the disk holds
   save entry, ready-graph(server, doc/file)
-  save asked, analysis-resolver(server, doc, entry)
+  save asked, analysis-resolver-for-preamble(server, doc, entry, keep-preamble)
   save resolve, no-value()
   save resolving, false
   sift asked
@@ -1339,6 +1580,11 @@ task analyze-now
         bind manifest, false
   save doc/analyzed, doc/revision
   save doc/stale, false
+  fork test, split-info/has-body-imports
+    hold
+      save doc/last-preamble-hash, <>
+    miss
+      save doc/last-preamble-hash, split-info/preamble-hash
 
 bind is-given-value
   take value, like dynamic

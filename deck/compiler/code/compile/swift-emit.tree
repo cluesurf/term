@@ -98,6 +98,8 @@ load ./backend-names
   find fill
 
 load ./node-children
+  find node-handle
+  find node-children
   find block-handles
 
 load ./node-reach
@@ -334,6 +336,8 @@ form swift-state
   # `subject/field` keys of the fields the match arm being written writes on the subject it narrowed: such a field is
   # read off the subject, never off the arm's bound local, which the write leaves behind (term-self-host-001-1981)
   link arm-field-writes, like hash, like text, like boolean
+  # set while writing an assignment target (lvalue), so a list subscript is never wrapped in a throwing read IIFE
+  link writing-target, like boolean
 
 task new-swift-state
   take needs, like hash, like text, like boolean
@@ -373,6 +377,7 @@ task new-swift-state
       bind arm-cases, make hash
       bind contextual, false
       bind arm-field-writes, make hash
+      bind writing-target, false
 
 # ---- small helpers ----
 
@@ -2801,6 +2806,9 @@ task collection-expr
   save data, view(op/target, field-scope, st, facts)
   save name, op/op
   save target-name, variable-name-of(op/target)
+  save can-throw, or(st/current-throws, is-above(st/guard-depth, 0))
+  save elem-type-text, swift-type(element-of(expression-type(op/target)), st, facts)
+  save has-elem, and(is-unequal(elem-type-text, <>), is-unequal(elem-type-text, <Void>))
   fork test, is-equal(name, <push>)
     hold
       fork test, and(is-unequal(target-name, <>), st/owned-names/has(target-name))
@@ -2809,12 +2817,24 @@ task collection-expr
       back <{target}.appending({first})>
   fork test, is-equal(name, <pop>)
     hold
+      fork test, and(can-throw, has-elem)
+        hold
+          mark-need(st, <exception>)
+          back <(try (\{ (__l: SeedList\<{elem-type-text}\>) throws -\> {elem-type-text} in if __l.data.isEmpty \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a pop of an empty list"], base: nil) \}; return __l.popping() \})({target}))>
       back <{target}.popping()>
   fork test, or(is-equal(name, <at>), is-equal(name, <get>))
     hold
+      fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+        hold
+          mark-need(st, <exception>)
+          back <(try (\{ (__a: [{elem-type-text}], __i: Int) throws -\> {elem-type-text} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({data}, {first}))>
       back <{data}[{first}]>
   fork test, is-equal(name, <set>)
     hold
+      fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+        hold
+          mark-need(st, <exception>)
+          back <(try (\{ (__l: SeedList\<{elem-type-text}\>, __i: Int, __v: {elem-type-text}) throws in if __i \< 0 || __i \>= __l.data.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\(__l.data.count)"], base: nil) \}; __l.storing(__i, __v) \})({target}, {first}, {second}))>
       back <{target}.storing({first}, {second})>
   fork test, is-equal(name, <includes>)
     hold
@@ -2873,6 +2893,10 @@ task collection-expr
       back <{target}.unshifting({first})>
   fork test, is-equal(name, <shift>)
     hold
+      fork test, and(can-throw, has-elem)
+        hold
+          mark-need(st, <exception>)
+          back <(try (\{ (__l: SeedList\<{elem-type-text}\>) throws -\> {elem-type-text} in if __l.data.isEmpty \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a shift of an empty list"], base: nil) \}; return __l.shifting() \})({target}))>
       back <{target}.shifting()>
   fork test, is-equal(name, <splice>)
     hold
@@ -3378,8 +3402,19 @@ task emit-member
       sift member-index
         case some
           link index-node
+          save was-writing, st/writing-target
+          save st/writing-target, false
+          save index-text, emit-expr(index-node, field-scope, st, facts)
+          save st/writing-target, was-writing
           save list-text, view(member-target, field-scope, st, facts)
-          back <{list-text}[{emit-expr(index-node, field-scope, st, facts)}]>
+          fork test, and(and(not(was-writing), is-equal(kind-of-node(member-target), <array>)), and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0)))
+            hold
+              save elem-ty, swift-type(element-of(expression-type(member-target)), st, facts)
+              fork test, and(is-unequal(elem-ty, <>), is-unequal(elem-ty, <Void>))
+                hold
+                  mark-need(st, <exception>)
+                  back <(try (\{ (__a: [{elem-ty}], __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {index-text}))>
+          back <{list-text}[{index-text}]>
         case none
           save nothing, 0
       sift collection-read(node)
@@ -3397,7 +3432,15 @@ task emit-member
       # a LITERAL index segment on a list subscripts the SeedList's storage
       fork test, and(is-digits(member-name), is-equal(kind-of-node(member-target), <array>))
         hold
-          back <{view(member-target, field-scope, st, facts)}[{member-name}]>
+          save list-text, view(member-target, field-scope, st, facts)
+          fork test, and(not(st/writing-target), and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0)))
+            hold
+              save elem-ty, swift-type(element-of(expression-type(member-target)), st, facts)
+              fork test, and(is-unequal(elem-ty, <>), is-unequal(elem-ty, <Void>))
+                hold
+                  mark-need(st, <exception>)
+                  back <(try (\{ (__a: [{elem-ty}], __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {member-name}))>
+          back <{list-text}[{member-name}]>
       # a matched variant's field reads the bound local
       fork test, and(is-unequal(target-name, <>), field-scope/has(target-name))
         hold
@@ -4283,7 +4326,43 @@ task emit-assign
               save nothing, 0
         case none
           save nothing, 0
+      # a direct list slot write inside a throwing/guarded context raises catchable `defect` on OOB (S3-6 parity)
+      fork test, and(is-equal(op, <=>), and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0)))
+        hold
+          sift assign-target
+            case member
+              link write-target
+              link write-name
+              link write-index
+              fork test, is-equal(kind-of-node(write-target), <array>)
+                hold
+                  save has-slot, false
+                  save slot-idx, <>
+                  sift write-index
+                    case some
+                      link idx-node
+                      save has-slot, true
+                      save slot-idx, emit-expr(idx-node, field-scope, st, facts)
+                    case none
+                      fork test, is-digits(write-name)
+                        hold
+                          save has-slot, true
+                          save slot-idx, write-name
+                  fork test, has-slot
+                    hold
+                      save st/writing-target, true
+                      save list-text, view(write-target, field-scope, st, facts)
+                      save st/writing-target, false
+                      save st/contextual, is-case-made(assign-value, facts)
+                      save value-text, emit-expr(assign-value, field-scope, st, facts)
+                      save st/contextual, false
+                      mark-need(st, <exception>)
+                      back <do \{ let __i = {slot-idx}; if __i \< 0 || __i \>= {list-text}.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\({list-text}.count)"], base: nil) \}; {list-text}[__i] = {value-text} \}>
+            miss
+              save nothing, 0
+      save st/writing-target, true
       save target-text, emit-expr(assign-target, field-scope, st, facts)
+      save st/writing-target, false
       # the place saved to says the case's type (item 1871)
       save st/contextual, and(is-equal(op, <=>), is-case-made(assign-value, facts))
       save value-text, emit-expr(assign-value, field-scope, st, facts)
@@ -4581,6 +4660,76 @@ task emit-guard
     miss
       back <>
 
+# whether a block may mutate any list (directly, through an alias/field, or via a helper call): when true, `for-each`
+# binds a `SeedList` iterable once and iterates by index so Swift avoids value-type `[T]` snapshot divergence (S3-11)
+task handle-mutates-list
+  take handle, like node-handle
+  like boolean
+  mark private
+
+  sift handle
+    case expression-handle
+      link node
+      sift node
+        case call
+          link call-callee
+          sift collection-call(call-callee)
+            case some
+              link op
+              save name, op/op
+              fork test, or(or(or(is-equal(name, <at>), is-equal(name, <get>)), or(is-equal(name, <includes>), is-equal(name, <indexOf>))), or(or(is-equal(name, <lastIndexOf>), is-equal(name, <slice>)), or(is-equal(name, <join>), is-equal(name, <toReversed>))))
+                hold
+                  save nothing, 0
+                miss
+                  back true
+            case none
+              sift string-call(call-callee)
+                case some
+                  save nothing, 0
+                case none
+                  save cname, variable-name-of(call-callee)
+                  fork test, or(has-text(list-length-tasks(), cname), is-equal(cname, <char-count>))
+                    hold
+                      save nothing, 0
+                    miss
+                      back true
+        miss
+          save nothing, 0
+    case statement-handle
+      link node
+      sift node
+        case assign
+          link assign-target
+          sift assign-target
+            case member
+              back true
+            miss
+              fork test, is-equal(kind-of-node(assign-target), <array>)
+                hold
+                  back true
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    fork test, handle-mutates-list(child)
+      hold
+        back true
+  back false
+
+task block-mutates-list
+  take body, like list, like statement
+  like boolean
+  mark private
+
+  walk block-handles(body)
+    take handle
+    fork test, handle-mutates-list(handle)
+      hold
+        back true
+  back false
+
 task emit-for-each
   take node, like statement
   take depth, like number
@@ -4610,6 +4759,26 @@ task emit-for-each
       # a list is a SeedList: walk its backing `.data` (or the plain array). The type is read through an await, so a
       # walk straight over an awaited task's list walks the awaited list's `.data` (walked-type, item 1855)
       save on-list, is-equal(kind-of(walked-type(walk-iterable)), <array>)
+      save iterable-name, variable-name-of(walk-iterable)
+      save is-plain, or(or(and(is-unequal(iterable-name, <>), st/plain-names/has(iterable-name)), owned-path(walk-iterable, facts)), is-caught-flow(walk-iterable))
+      save mutates-self, and(is-unequal(iterable-name, <>), has-text(names-in(block-handles(walk-body)), iterable-name))
+      save may-mutate, block-mutates-list(walk-body)
+      # a walk by POSITION over a SeedList when the body may mutate lists (even via an alias, member path, or helper
+      # call): bind the SeedList reference once and read `.data.count` each turn so Swift never snapshots `[T]`
+      fork test, and(and(on-list, not(is-plain)), or(mutates-self, may-mutate))
+        hold
+          save raw-iterable, emit-expr(walk-iterable, field-scope, st, facts)
+          save walked, <__walked{st/walk-count}>
+          save at, <__at{st/walk-count}>
+          save st/walk-count, add(st/walk-count, 1)
+          save label, open-loop(walk-label, st)
+          save body-text, emit-block(walk-body, add(depth, 1), field-scope, st, facts)
+          pop(st/loop-labels)
+          save index-text, <>
+          fork test, is-unequal(walk-index, <>)
+            hold
+              save index-text, < let {vname(walk-index)} = {at};>
+          back <let {walked} = {raw-iterable}\n{pad(depth)}var {at} = 0\n{pad(depth)}{label}: while {at} \< {walked}.data.count \{\n{pad(add(depth, 1))}let {vname(walk-item)} = {walked}.data[{at}];{index-text} {at} += 1\n{body-text}\n{pad(depth)}\}>
       save iterable, <>
       fork test, on-list
         hold
@@ -4620,9 +4789,8 @@ task emit-for-each
               save iterable, view(walk-iterable, field-scope, st, facts)
         miss
           save iterable, emit-expr(walk-iterable, field-scope, st, facts)
-      # a walk by POSITION, the length read every turn, where the body may push onto the list it walks
-      save iterable-name, variable-name-of(walk-iterable)
-      fork test, and(and(on-list, is-unequal(iterable-name, <>)), has-text(names-in(block-handles(walk-body)), iterable-name))
+      # a walk by POSITION over a plain `[T]` array when the body may mutate it in place
+      fork test, and(and(on-list, is-plain), or(mutates-self, and(owned-path(walk-iterable, facts), may-mutate)))
         hold
           save at, <__at{st/walk-count}>
           save st/walk-count, add(st/walk-count, 1)
