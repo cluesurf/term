@@ -31,6 +31,9 @@ load @term/base/list
   find get
   find join
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/hash
   find hash
   find has
@@ -379,40 +382,36 @@ task nv-determinant
   save last, subtract(n, 1)
   back big-multiply(sign, get(get(m, last), last))
 
-task nv-row
+task nv-row-fixed
   take p, like list, like big-integer
+  take degree, like number
   take size, like number
   take shift, like number
   like list, like big-integer
   mark private
 
   save row, nv-zeros(size)
-  save degree, subtract(p/length, 1)
   save i, 0
   walk test
     hook test, is-maximum(i, degree)
     hook hold
-      save at, add(shift, i)
-      save row/{at}, get(p, subtract(degree, i))
+      save idx, subtract(degree, i)
+      fork test, is-below(idx, p/length)
+        hold
+          save at, add(shift, i)
+          save row/{at}, get(p, idx)
       save i, add(i, 1)
   back row
 
-# the resultant of two univariate integer polynomials (index = power), by the Sylvester matrix determinant
-task uni-resultant
+# the resultant of two univariate integer polynomials with fixed generic degrees m and n, by the Sylvester determinant.
+# Using the generic degrees keeps evaluation exact even at grid points where a leading coefficient vanishes.
+task uni-resultant-fixed
   take a, like list, like big-integer
+  take m, like number
   take b, like list, like big-integer
+  take n, like number
   like big-integer
   mark private
-
-  save f, trim-uni(a)
-  save g, trim-uni(b)
-
-  fork test, or(is-equal(f/length, 0), is-equal(g/length, 0))
-    hold
-      back nv-big(0)
-
-  save m, subtract(f/length, 1)
-  save n, subtract(g/length, 1)
 
   fork test, and(is-equal(m, 0), is-equal(n, 0))
     hold
@@ -424,13 +423,13 @@ task uni-resultant
   walk test
     hook test, is-below(r, n)
     hook hold
-      push(matrix, nv-row(f, size, r))
+      push(matrix, nv-row-fixed(a, m, size, r))
       save r, add(r, 1)
   save r, 0
   walk test
     hook test, is-below(r, m)
     hook hold
-      push(matrix, nv-row(g, size, r))
+      push(matrix, nv-row-fixed(b, n, size, r))
       save r, add(r, 1)
   back nv-determinant(matrix)
 
@@ -510,7 +509,7 @@ task resultant-in-last
       save w, add(w, 1)
 
   save prefix, make list
-  save rational, interpolate-from(p, q, nvars, bounds, 0, prefix)
+  save rational, interpolate-from(p, q, nvars, dp-last, dq-last, bounds, 0, prefix)
 
   # clear denominators to integers (the resultant is integer-valued, so this is exact; a non-zero scale is irrelevant
   # to the real roots that the CAD uses)
@@ -535,6 +534,8 @@ task value-at
   take p, like hash, like text, like big-integer
   take q, like hash, like text, like big-integer
   take nvars, like number
+  take dp-last, like number
+  take dq-last, like number
   take point, like list, like number
   like big-integer
   mark private
@@ -547,7 +548,7 @@ task value-at
     hook hold
       save vals/{w}, nv-big(get(point, w))
       save w, add(w, 1)
-  back uni-resultant(evaluate-except(p, last, vals), evaluate-except(q, last, vals))
+  back uni-resultant-fixed(evaluate-except(p, last, vals), dp-last, evaluate-except(q, last, vals), dq-last)
 
 # interpolate a polynomial in the lower variables 0..lower-1 from its values on the integer grid `[0..bounds[w]]`.
 # Recursive (a tensor of univariate Lagrange interpolations); coefficients are exact rationals during the build, keyed
@@ -556,6 +557,8 @@ task interpolate-from
   take p, like hash, like text, like big-integer
   take q, like hash, like text, like big-integer
   take nvars, like number
+  take dp-last, like number
+  take dq-last, like number
   take bounds, like list, like number
   take dim, like number
   take prefix, like list, like number
@@ -567,7 +570,7 @@ task interpolate-from
   fork test, is-equal(dim, lower)
     hold
       save leaf, make hash
-      leaf/set(<>, nv-whole(value-at(p, q, nvars, prefix)))
+      leaf/set(<>, nv-whole(value-at(p, q, nvars, dp-last, dq-last, prefix)))
       back leaf
 
   save degree, get(bounds, dim)
@@ -578,7 +581,7 @@ task interpolate-from
     hook hold
       save deeper, prefix/slice(0, prefix/length)
       push(deeper, pt)
-      push(subs, interpolate-from(p, q, nvars, bounds, add(dim, 1), deeper))
+      push(subs, interpolate-from(p, q, nvars, dp-last, dq-last, bounds, add(dim, 1), deeper))
       save pt, add(pt, 1)
 
   # Lagrange-combine the `degree + 1` sub-results over variable `dim`
@@ -699,28 +702,620 @@ task push-projected
       push(out, q)
   back out
 
-# project the set of `nvars`-variable polynomials onto the lower `nvars - 1` variables: discriminants and all
-# coefficients in the top variable, plus pairwise resultants. Each output polynomial is over the lower variables.
+# ----- exact multivariate UFD arithmetic over Z[x_0, ..., x_{k-1}] for square-free coprime projection -----
+
+task zero-key
+  take k, like number
+  like text
+  mark private
+
+  save out, make list
+  save at, 0
+  walk test
+    hook test, is-below(at, k)
+    hook hold
+      push(out, 0)
+      save at, add(at, 1)
+  back key-of(out)
+
+task const-poly
+  take value, like big-integer
+  take k, like number
+  like hash, like text, like big-integer
+  mark private
+
+  save out, make hash
+  back add-term(out, zero-key(k), value)
+
+task const-value
+  take p, like hash, like text, like big-integer
+  like big-integer
+  mark private
+
+  back get-or-default(p, <>, nv-big(0))
+
+task poly-negate
+  take p, like hash, like text, like big-integer
+  like hash, like text, like big-integer
+  mark private
+
+  save out, make hash
+  walk keys(p)
+    take k
+    save out, add-term(out, k, get-or-default(p, k, nv-big(0))/negate())
+  back out
+
+task poly-sub
+  take a, like hash, like text, like big-integer
+  take b, like hash, like text, like big-integer
+  like hash, like text, like big-integer
+  mark private
+
+  save out, make hash
+  walk keys(a)
+    take k
+    save out, add-term(out, k, get-or-default(a, k, nv-big(0)))
+  walk keys(b)
+    take k
+    save out, add-term(out, k, get-or-default(b, k, nv-big(0))/negate())
+  back out
+
+task poly-mul
+  take a, like hash, like text, like big-integer
+  take b, like hash, like text, like big-integer
+  take k, like number
+  like hash, like text, like big-integer
+  mark private
+
+  save out, make hash
+  fork test, or(is-zero-poly(a), is-zero-poly(b))
+    hold
+      back out
+  walk keys(a)
+    take ka
+    save ea, exponents-of(ka)
+    save ca, get-or-default(a, ka, nv-big(0))
+    walk keys(b)
+      take kb
+      save eb, exponents-of(kb)
+      save cb, get-or-default(b, kb, nv-big(0))
+      save sum-e, make list
+      save i, 0
+      walk test
+        hook test, is-below(i, k)
+        hook hold
+          push(sum-e, add(exponent-at(ea, i), exponent-at(eb, i)))
+          save i, add(i, 1)
+      save out, add-term(out, key-of(sum-e), big-multiply(ca, cb))
+  back out
+
+task lex-above
+  take a, like list, like number
+  take b, like list, like number
+  take k, like number
+  like boolean
+  mark private
+
+  save i, subtract(k, 1)
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      save ea, exponent-at(a, i)
+      save eb, exponent-at(b, i)
+      fork test, is-unequal(ea, eb)
+        hold
+          back is-above(ea, eb)
+      save i, subtract(i, 1)
+  back false
+
+task normalize-sign
+  take p, like hash, like text, like big-integer
+  take k, like number
+  like hash, like text, like big-integer
+  mark private
+
+  fork test, is-zero-poly(p)
+    hold
+      back p
+  save lead-key, <>
+  save lead-exp, make list
+  save first, true
+  walk keys(p)
+    take key
+    save e, exponents-of(key)
+    fork test, or(first, lex-above(e, lead-exp, k))
+      hold
+        save lead-key, key
+        save lead-exp, e
+        save first, false
+  fork test, is-below(nv-sign(get-or-default(p, lead-key, nv-big(0))), 0)
+    hold
+      back poly-negate(p)
+  back p
+
+task trim-nvar-cols
+  take cols, like list, like hash, like text, like big-integer
+  like list, like hash, like text, like big-integer
+  mark private
+
+  save size, cols/length
+  walk test
+    hook test, and(is-above(size, 0), is-zero-poly(get(cols, subtract(size, 1))))
+    hook hold
+      save size, subtract(size, 1)
+  back cols/slice(0, size)
+
+task to-last-cols
+  take p, like hash, like text, like big-integer
+  take k, like number
+  like list, like hash, like text, like big-integer
+  mark private
+
+  fork test, is-zero-poly(p)
+    hold
+      back make list
+  save last, subtract(k, 1)
+  save deg, degree-in(p, last)
+  save out, make list
+  save d, 0
+  walk test
+    hook test, is-maximum(d, deg)
+    hook hold
+      push(out, drop-last(coefficient-in(p, last, d), k))
+      save d, add(d, 1)
+  back trim-nvar-cols(out)
+
+task from-last-cols
+  take cols, like list, like hash, like text, like big-integer
+  like hash, like text, like big-integer
+  mark private
+
+  save out, make hash
+  save d, 0
+  walk cols
+    take col
+    walk keys(col)
+      take sub-key
+      save e, exponents-of(sub-key)
+      save full, e/slice(0, e/length)
+      push(full, d)
+      save out, add-term(out, key-of(full), get-or-default(col, sub-key, nv-big(0)))
+    save d, add(d, 1)
+  back out
+
+task content-nvar-cols
+  take cols, like list, like hash, like text, like big-integer
+  take lower, like number
+  like maybe, like hash, like text, like big-integer
+  mark private
+
+  save g, make hash
+  save have, false
+  walk cols
+    take col
+    fork test, not(is-zero-poly(col))
+      hold
+        fork test, not(have)
+          hold
+            save g, normalize-sign(col, lower)
+            save have, true
+          miss
+            sift poly-gcd(g, col, lower)
+              case some
+                link found
+                save g, found
+              case none
+                back make none
+  fork test, not(have)
+    hold
+      save one, const-poly(nv-big(1), lower)
+      back make(some, one)
+  back make(some, g)
+
+task divide-nvar-cols
+  take cols, like list, like hash, like text, like big-integer
+  take divisor, like hash, like text, like big-integer
+  take lower, like number
+  like maybe, like list, like hash, like text, like big-integer
+  mark private
+
+  save out, make list
+  walk cols
+    take col
+    fork test, is-zero-poly(col)
+      hold
+        push(out, make hash)
+      miss
+        sift poly-exact-divide(col, divisor, lower)
+          case some
+            link q
+            push(out, q)
+          case none
+            back make none
+  save trimmed, trim-nvar-cols(out)
+  back make(some, trimmed)
+
+task pseudo-rem-nvar-cols
+  take a, like list, like hash, like text, like big-integer
+  take b, like list, like hash, like text, like big-integer
+  take lower, like number
+  like maybe, like list, like hash, like text, like big-integer
+  mark private
+
+  save r, trim-nvar-cols(a)
+  save bb, trim-nvar-cols(b)
+  fork test, is-equal(bb/length, 0)
+    hold
+      back make none
+  save db, subtract(bb/length, 1)
+  save lead-b, get(bb, db)
+  walk test
+    hook test, is-minimum(r/length, bb/length)
+    hook hold
+      save dr, subtract(r/length, 1)
+      save d, subtract(dr, db)
+      save lead-r, get(r, dr)
+      save g, make hash
+      sift poly-gcd(lead-r, lead-b, lower)
+        case some
+          link found
+          save g, found
+        case none
+          back make none
+      save mr, make hash
+      sift poly-exact-divide(lead-b, g, lower)
+        case some
+          link found
+          save mr, found
+        case none
+          back make none
+      save mb, make hash
+      sift poly-exact-divide(lead-r, g, lower)
+        case some
+          link found
+          save mb, found
+        case none
+          back make none
+      save next, make list
+      save j, 0
+      walk test
+        hook test, is-below(j, r/length)
+        hook hold
+          save term, poly-mul(mr, get(r, j), lower)
+          fork test, is-minimum(j, d)
+            hold
+              save term, poly-sub(term, poly-mul(mb, get(bb, subtract(j, d)), lower))
+          push(next, term)
+          save j, add(j, 1)
+      save r, trim-nvar-cols(next)
+  back make(some, r)
+
+# exact polynomial division in Z[x_0, ..., x_{k-1}]; none if not exact
+task poly-exact-divide
+  take a, like hash, like text, like big-integer
+  take b, like hash, like text, like big-integer
+  take k, like number
+  like maybe, like hash, like text, like big-integer
+  mark private
+
+  fork test, is-zero-poly(b)
+    hold
+      back make none
+  fork test, is-zero-poly(a)
+    hold
+      save empty, make hash
+      back make(some, empty)
+  fork test, is-equal(k, 0)
+    hold
+      save ca, const-value(a)
+      save cb, const-value(b)
+      fork test, not(nv-is-zero(ca/remainder(cb)))
+        hold
+          back make none
+      save quot, const-poly(ca/divide(cb), 0)
+      back make(some, quot)
+
+  save lower, subtract(k, 1)
+  save r, to-last-cols(a, k)
+  save bb, to-last-cols(b, k)
+  fork test, is-below(r/length, bb/length)
+    hold
+      back make none
+  save db, subtract(bb/length, 1)
+  save lead-b, get(bb, db)
+  save q-size, add(subtract(r/length, bb/length), 1)
+  save q, make list
+  save init, 0
+  walk test
+    hook test, is-below(init, q-size)
+    hook hold
+      push(q, make hash)
+      save init, add(init, 1)
+
+  walk test
+    hook test, is-minimum(r/length, bb/length)
+    hook hold
+      save dr, subtract(r/length, 1)
+      save d, subtract(dr, db)
+      save lead-r, get(r, dr)
+      save qd, make hash
+      sift poly-exact-divide(lead-r, lead-b, lower)
+        case some
+          link found
+          save qd, found
+        case none
+          back make none
+      save q/{d}, qd
+      save j, 0
+      walk test
+        hook test, is-maximum(j, db)
+        hook hold
+          save idx, add(d, j)
+          save r/{idx}, poly-sub(get(r, idx), poly-mul(qd, get(bb, j), lower))
+          save j, add(j, 1)
+      save r, trim-nvar-cols(r)
+
+  fork test, is-above(r/length, 0)
+    hold
+      back make none
+  save built, from-last-cols(trim-nvar-cols(q))
+  back make(some, built)
+
+# exact primitive PRS GCD in Z[x_0, ..., x_{k-1}]
+task poly-gcd
+  take a, like hash, like text, like big-integer
+  take b, like hash, like text, like big-integer
+  take k, like number
+  like maybe, like hash, like text, like big-integer
+  mark private
+
+  fork test, is-equal(k, 0)
+    hold
+      save g, nv-gcd(const-value(a), const-value(b))
+      save made, const-poly(g, 0)
+      back make(some, made)
+  fork test, is-zero-poly(a)
+    hold
+      save norm-b, normalize-sign(b, k)
+      back make(some, norm-b)
+  fork test, is-zero-poly(b)
+    hold
+      save norm-a, normalize-sign(a, k)
+      back make(some, norm-a)
+
+  save lower, subtract(k, 1)
+  save cols-a, to-last-cols(a, k)
+  save cols-b, to-last-cols(b, k)
+  save ca, make hash
+  sift content-nvar-cols(cols-a, lower)
+    case some
+      link found
+      save ca, found
+    case none
+      back make none
+  save cb, make hash
+  sift content-nvar-cols(cols-b, lower)
+    case some
+      link found
+      save cb, found
+    case none
+      back make none
+  save cg, make hash
+  sift poly-gcd(ca, cb, lower)
+    case some
+      link found
+      save cg, found
+    case none
+      back make none
+
+  save pa, make list
+  sift divide-nvar-cols(cols-a, ca, lower)
+    case some
+      link found
+      save pa, found
+    case none
+      back make none
+  save pb, make list
+  sift divide-nvar-cols(cols-b, cb, lower)
+    case some
+      link found
+      save pb, found
+    case none
+      back make none
+
+  save guard, 0
+  walk test
+    hook test, is-above(pb/length, 0)
+    hook hold
+      save guard, add(guard, 1)
+      fork test, is-above(guard, 200)
+        hold
+          back make none
+      fork test, is-equal(pb/length, 1)
+        hold
+          save one, make list
+          push(one, const-poly(nv-big(1), lower))
+          save pa, one
+          halt
+      save r, make list
+      sift pseudo-rem-nvar-cols(pa, pb, lower)
+        case some
+          link found
+          save r, found
+        case none
+          back make none
+      fork test, is-above(r/length, 0)
+        hold
+          save cr, make hash
+          sift content-nvar-cols(r, lower)
+            case some
+              link found
+              save cr, found
+            case none
+              back make none
+          sift divide-nvar-cols(r, cr, lower)
+            case some
+              link found
+              save r, found
+            case none
+              back make none
+      save pa, pb
+      save pb, r
+
+  save scaled, make list
+  walk pa
+    take col
+    push(scaled, poly-mul(col, cg, lower))
+  save out, normalize-sign(from-last-cols(trim-nvar-cols(scaled)), k)
+  back make(some, out)
+
+# primitive part of `p` with respect to the top variable x_{k-1}
+task primitive-last
+  take p, like hash, like text, like big-integer
+  take k, like number
+  like maybe, like hash, like text, like big-integer
+  mark private
+
+  fork test, is-zero-poly(p)
+    hold
+      back make(some, p)
+  save lower, subtract(k, 1)
+  save cols, to-last-cols(p, k)
+  save c, make hash
+  sift content-nvar-cols(cols, lower)
+    case some
+      link found
+      save c, found
+    case none
+      back make none
+  sift divide-nvar-cols(cols, c, lower)
+    case some
+      link divided
+      save out, normalize-sign(from-last-cols(divided), k)
+      back make(some, out)
+    case none
+      back make none
+
+# primitive square-free part of `p` with respect to x_{k-1}
+task square-free-last
+  take p, like hash, like text, like big-integer
+  take k, like number
+  like maybe, like hash, like text, like big-integer
+  mark private
+
+  save prim, make hash
+  sift primitive-last(p, k)
+    case some
+      link found
+      save prim, found
+    case none
+      back make none
+  save last, subtract(k, 1)
+  fork test, is-maximum(degree-in(prim, last), 1)
+    hold
+      back make(some, prim)
+  save dp, derivative-in(prim, last)
+  save g, make hash
+  sift poly-gcd(prim, dp, k)
+    case some
+      link found
+      save g, found
+    case none
+      back make none
+  fork test, is-equal(degree-in(g, last), 0)
+    hold
+      back make(some, prim)
+  sift poly-exact-divide(prim, g, k)
+    case some
+      link reduced
+      back primitive-last(reduced, k)
+    case none
+      back make none
+
+# refine a pairwise-coprime square-free basis in x_{k-1} with one new primitive square-free polynomial `f`
+task insert-coprime
+  take basis, like list, like hash, like text, like big-integer
+  take f, like hash, like text, like big-integer
+  take k, like number
+  like maybe, like list, like hash, like text, like big-integer
+  mark private
+
+  save last, subtract(k, 1)
+  save cur, f
+  save out, make list
+  walk basis
+    take b
+    fork test, is-equal(degree-in(cur, last), 0)
+      hold
+        push(out, b)
+        turn next
+    save g, make hash
+    sift poly-gcd(cur, b, k)
+      case some
+        link found
+        save g, found
+      case none
+        back make none
+    fork test, is-equal(degree-in(g, last), 0)
+      hold
+        push(out, b)
+        turn next
+    save g-prim, make hash
+    sift primitive-last(g, k)
+      case some
+        link found
+        save g-prim, found
+      case none
+        back make none
+    save b-rem, make hash
+    sift poly-exact-divide(b, g-prim, k)
+      case some
+        link found
+        sift primitive-last(found, k)
+          case some
+            link norm-b
+            save b-rem, norm-b
+          case none
+            back make none
+      case none
+        back make none
+    fork test, is-minimum(degree-in(b-rem, last), 1)
+      hold
+        push(out, b-rem)
+    push(out, g-prim)
+    sift poly-exact-divide(cur, g-prim, k)
+      case some
+        link found
+        sift primitive-last(found, k)
+          case some
+            link norm-c
+            save cur, norm-c
+          case none
+            back make none
+      case none
+        back make none
+
+  fork test, is-minimum(degree-in(cur, last), 1)
+    hold
+      push(out, cur)
+  back make(some, out)
+
+# project the set of `nvars`-variable polynomials onto the lower `nvars - 1` variables: all coefficients in the top
+# variable, then discriminants and pairwise resultants of a square-free pairwise-coprime basis. Fails closed (none) if
+# any discriminant or pairwise resultant still vanishes identically after square-free coprime reduction.
 task project
   take set, like list, like hash, like text, like big-integer
   take nvars, like number
-  like list, like hash, like text, like big-integer
+  like maybe, like list, like hash, like text, like big-integer
   mark private
 
   save last, subtract(nvars, 1)
   save out, make list
+  save basis, make list
 
   walk set
     take q
     save dq, degree-in(q, last)
-
-    # the discriminant (resultant of q and its derivative) when q genuinely involves the top variable
-    fork test, is-minimum(dq, 1)
-      hold
-        save derivative, derivative-in(q, last)
-        fork test, not(is-zero-poly(derivative))
-          hold
-            save out, push-projected(out, resultant-in-last(q, derivative, nvars), nvars)
 
     # every coefficient of the top variable (a polynomial in the lower variables). This includes the leading
     # coefficient (degree drops) and, by taking ALL of them, the points where q vanishes identically in the fibre.
@@ -731,22 +1326,62 @@ task project
         save out, push-projected(out, drop-last(coefficient-in(q, last, d), nvars), nvars)
         save d, add(d, 1)
 
-  # pairwise resultants among DIFFERENT members of the set (needed for delineability when the set has several curves)
+    fork test, is-minimum(dq, 1)
+      hold
+        save sq, make hash
+        sift square-free-last(q, nvars)
+          case some
+            link reduced
+            save sq, reduced
+          case none
+            back make none
+        fork test, is-minimum(degree-in(sq, last), 1)
+          hold
+            sift insert-coprime(basis, sq, nvars)
+              case some
+                link refined
+                save basis, refined
+              case none
+                back make none
+
+  walk basis
+    take b
+    save db, degree-in(b, last)
+    save d, 0
+    walk test
+      hook test, is-maximum(d, db)
+      hook hold
+        save out, push-projected(out, drop-last(coefficient-in(b, last, d), nvars), nvars)
+        save d, add(d, 1)
+
+    # the discriminant (resultant of b and its derivative) when b has degree >= 2 in the top variable
+    fork test, is-minimum(db, 2)
+      hold
+        save derivative, derivative-in(b, last)
+        save disc, resultant-in-last(b, derivative, nvars)
+        fork test, is-zero-poly(disc)
+          hold
+            back make none
+        save out, push-projected(out, disc, nvars)
+
+  # pairwise resultants among DIFFERENT members of the coprime basis
   save i, 0
   walk test
-    hook test, is-below(i, set/length)
+    hook test, is-below(i, basis/length)
     hook hold
       save j, add(i, 1)
       walk test
-        hook test, is-below(j, set/length)
+        hook test, is-below(j, basis/length)
         hook hold
-          fork test, or(is-minimum(degree-in(get(set, i), last), 1), is-minimum(degree-in(get(set, j), last), 1))
+          save res, resultant-in-last(get(basis, i), get(basis, j), nvars)
+          fork test, is-zero-poly(res)
             hold
-              save out, push-projected(out, resultant-in-last(get(set, i), get(set, j), nvars), nvars)
+              back make none
+          save out, push-projected(out, res, nvars)
           save j, add(j, 1)
       save i, add(i, 1)
 
-  back out
+  back make(some, out)
 
 # drop the (already-zero) top coordinate from a polynomial that does not mention the top variable
 task drop-last
@@ -886,12 +1521,13 @@ task samples-of
   back cell-samples-within(product, work)
 
 # the rational sample points (one per full-dimensional open cell) of the CAD of R^nvars induced by `set`. Each sample is
-# a list of `nvars` rationals. Paid from `work`: once it runs out the samples are partial (out-of-work says so)
+# a list of `nvars` rationals, or none if projection failed closed. Paid from `work`: once it runs out the samples are
+# partial (out-of-work says so)
 task cad-samples
   take set, like list, like hash, like text, like big-integer
   take nvars, like number
   take work, like sample-work
-  like list, like list, like exact-ratio
+  like maybe, like list, like list, like exact-ratio
   mark private
 
   save out, make list
@@ -907,21 +1543,34 @@ task cad-samples
         save one, make list
         push(one, s)
         push(out, one)
-      back out
+      back make(some, out)
 
-  save projected, project(set, nvars)
-  walk cad-samples(projected, subtract(nvars, 1), work)
+  save projected, make list
+  sift project(set, nvars)
+    case some
+      link found
+      save projected, found
+    case none
+      back make none
+  save base-samples, make list
+  sift cad-samples(projected, subtract(nvars, 1), work)
+    case some
+      link found
+      save base-samples, found
+    case none
+      back make none
+  walk base-samples
     take s
     fork test, out-of-work(work)
       hold
-        back out
+        back make(some, out)
     walk samples-of(uni-product(fibre-polys(set, nvars, s)), work)
       take fs
       save point, s/slice(0, s/length)
       push(point, fs)
       push(out, point)
 
-  back out
+  back make(some, out)
 
 # a single-variable polynomial as an integer coefficient list (index = power of its one variable)
 task fibre-univariate
@@ -1000,16 +1649,20 @@ task non-negative-nvar-within
 
   save set, make list
   push(set, p)
-  save samples, cad-samples(set, nvars, work)
-  fork test, out-of-work(work)
-    hold
+  sift cad-samples(set, nvars, work)
+    case none
       back false
-  walk samples
-    take sample
-    fork test, is-below(sign-at(p, sample), 0)
-      hold
-        back false
-  back true
+    case some
+      link samples
+      fork test, out-of-work(work)
+        hold
+          back false
+      walk samples
+        take sample
+        fork test, is-below(sign-at(p, sample), 0)
+          hold
+            back false
+      back true
 
 # build a polynomial from its terms (each exponent tuple of length nvars)
 task n-poly

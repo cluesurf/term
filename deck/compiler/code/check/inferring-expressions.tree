@@ -116,6 +116,7 @@ load ./checker-switches
 
 load ./substitution
   find holds-loose-clash
+  find is-width-clash
 
 load ./instance-search
   find instance-goal
@@ -187,17 +188,45 @@ task check-body
   take result, like type
   like list, like statement
 
+  back check-body-at(st, body, env, result, true)
+
+task check-body-at
+  take st, like infer-state
+  take body, like list, like statement
+  take env, like hash, like text, like scheme
+  take result, like type
+  take in-tail, like boolean
+  like list, like statement
+  mark private
+
   save body-env, copy-env(env)
   save answers-unknown, is-list-of-unknown(st, result)
   save out, make list
+  save idx, 0
+  save total, body/length
   walk body
     take one
     save kept, one
     fork test, answers-unknown
       hold
         save kept, declared-by-return(one, body, result)
-    push(out, check-statement(st, kept, body-env, result))
+    save stmt-tail, and(in-tail, is-equal(add(idx, 1), total))
+    push(out, check-statement-at(st, kept, body-env, result, stmt-tail))
+    save idx, add(idx, 1)
   back out
+
+task is-void-result
+  take st, like infer-state
+  take given, like type
+  like boolean
+  mark private
+
+  save held, resolve-held(st, given)
+  sift held
+    case unit
+      back true
+    miss
+      back false
 
 # whether a type is a list declared of `unknown`
 task is-list-of-unknown
@@ -352,6 +381,17 @@ task check-statement
   take result, like type
   like statement
 
+  back check-statement-at(st, node, env, result, true)
+
+task check-statement-at
+  take st, like infer-state
+  take node, like statement
+  take env, like hash, like text, like scheme
+  take result, like type
+  take in-tail, like boolean
+  like statement
+  mark private
+
   sift node
     case let
       back check-let(st, node, env)
@@ -367,13 +407,13 @@ task check-statement
     case while
       back check-while(st, node, env, result)
     case if
-      back check-if(st, node, env, result)
+      back check-if(st, node, env, result, in-tail)
     case guard
-      back check-guard(st, node, env, result)
+      back check-guard(st, node, env, result, in-tail)
     case for-each
       back check-for-each(st, node, env, result)
     case match
-      back check-match(st, node, env, result)
+      back check-match(st, node, env, result, in-tail)
     case hold
       link held-expr
       link held-name
@@ -2759,6 +2799,49 @@ task try-coerce-cast
       bind type, make(some, expected)
   back make(some, cast-call)
 
+# a shallow copy of a text-to-text narrowing map
+task copy-text-hash
+  take source, like hash, like text, like text
+  like hash, like text, like text
+  mark private
+
+  save out, make hash
+  walk source/keys()
+    take key
+    save out/{key}, source/get(key)
+  back out
+
+# drop any narrowing from `survived` that disappeared or changed during a branch
+task intersect-narrowing
+  take st, like infer-state
+  take survived, like hash, like text, like text
+  like hash, like text, like text
+  mark private
+
+  save out, make hash
+  walk survived/keys()
+    take key
+    fork test, and(st/narrowing/has(key), is-equal(st/narrowing/get(key), survived/get(key)))
+      hold
+        save out/{key}, survived/get(key)
+  back out
+
+# drop every active narrowing whose variable is reassigned anywhere in `body` (for loops, where a write invalidates later iterations)
+task invalidate-assigned-narrowings
+  take st, like infer-state
+  take body, like list, like statement
+  mark private
+
+  save keys, make list
+  walk st/narrowing/keys()
+    take key
+    push(keys, key)
+  walk keys
+    take key
+    fork test, assigns-name(body, key)
+      hold
+        st/narrowing/remove(key)
+
 # by its first assignment; anything else takes its initializer's type, generalized when it is an immutable value
 task check-let
   take st, like infer-state
@@ -2786,6 +2869,10 @@ task check-let
       save init-node, init-found/node
       save init-type, init-found/type
       save node/init, init-node
+      # shadowing a narrowed variable with a fresh binding drops the old variant narrowing
+      fork test, st/narrowing/has(let-name)
+        hold
+          st/narrowing/remove(let-name)
       sift annotated
         case some
           link declared
@@ -2848,6 +2935,12 @@ task check-assign
             hold
               say(st, make(type-mismatch), assigned-span, <"{tag-name}" is the tag of "{tag-of}", which is read and never written. Build the case wanted with `make` instead>)
               back node
+        case variable
+          link assigned-name
+          # reassigning a narrowed sum variable may replace its variant, so drop its narrowing immediately
+          fork test, st/narrowing/has(assigned-name)
+            hold
+              st/narrowing/remove(assigned-name)
         miss
           save nothing, 0
       expect(st, value-found/type, target-found/type, assigned-span, <assignment>)
@@ -2920,11 +3013,12 @@ task check-while
       link loop-must
       link loop-down
       link loop-label
+      invalidate-assigned-narrowings(st, loop-body)
       save cond-found, infer-expression(st, loop-cond, env)
       save node/cond, cond-found/node
       expect(st, cond-found/type, boolean-type(), expression-span(cond-found/node), <loop condition>)
       enter-loop(st, label-of(loop-label), loop-span)
-      save checked, check-body(st, loop-body, env, result)
+      save checked, check-body-at(st, loop-body, env, result, false)
       save node/body, checked
       leave-loop(st)
       back node
@@ -2938,46 +3032,54 @@ task check-if
   take node, like statement
   take env, like hash, like text, like scheme
   take result, like type
+  take in-tail, like boolean
   like statement
   mark private
 
   save by-type, narrows-unknown(st, node, env)
   fork test, by-type/narrows
     hold
-      back check-statement(st, by-type/node, env, result)
+      back check-statement-at(st, by-type/node, env, result, in-tail)
   save by-case, narrows-case(st, by-type/node, env)
   fork test, by-case/narrows
     hold
-      back check-statement(st, by-case/node, env, result)
+      back check-statement-at(st, by-case/node, env, result, in-tail)
   save current, by-case/node
   sift current
     case if
       link if-branches
       link if-otherwise
       link if-span
+      save before-narrowing, copy-text-hash(st/narrowing)
+      save survived-narrowing, copy-text-hash(st/narrowing)
       save branches-out, make list
       save any-body, false
       walk if-branches
         take branch
+        save st/narrowing, copy-text-hash(before-narrowing)
         save cond-found, infer-expression(st, branch/cond, env)
         save branch/cond, cond-found/node
         expect(st, cond-found/type, boolean-type(), expression-span(cond-found/node), <branch condition>)
         fork test, is-above(branch/body/length, 0)
           hold
             save any-body, true
-        save branch/body, check-body(st, branch/body, env, result)
+        save branch/body, check-body-at(st, branch/body, env, result, in-tail)
+        save survived-narrowing, intersect-narrowing(st, survived-narrowing)
         push(branches-out, branch)
       save current/branches, branches-out
       sift if-otherwise
         case some
           link otherwise-body
+          save st/narrowing, copy-text-hash(before-narrowing)
           fork test, is-above(otherwise-body/length, 0)
             hold
               save any-body, true
-          save otherwise-checked, check-body(st, otherwise-body, env, result)
+          save otherwise-checked, check-body-at(st, otherwise-body, env, result, in-tail)
+          save survived-narrowing, intersect-narrowing(st, survived-narrowing)
           save current/otherwise, make(some, otherwise-checked)
         case none
           save nothing, 0
+      save st/narrowing, survived-narrowing
       fork test, not(any-body)
         hold
           say-hinted(st, make(unexpected-node), if-span, <`fork` has no `hold` or `miss` body>, <add a `hold` (or `miss`) block under `fork`>)
@@ -2993,6 +3095,7 @@ task check-guard
   take node, like statement
   take env, like hash, like text, like scheme
   take result, like type
+  take in-tail, like boolean
   like statement
   mark private
 
@@ -3000,7 +3103,7 @@ task check-guard
     case guard
       link guarded-body
       link guarded-catch
-      save body-checked, check-body(st, guarded-body, env, result)
+      save body-checked, check-body-at(st, guarded-body, env, result, in-tail)
       save node/body, body-checked
       sift guarded-catch
         case some
@@ -3020,7 +3123,7 @@ task check-guard
             hold
               save outer-caught, st/caught-raises/get(caught-name)
           save st/caught-raises/{caught-name}, body-raises(body-checked, raises)
-          save handler-checked, check-body(st, handler/body, inner, result)
+          save handler-checked, check-body-at(st, handler/body, inner, result, in-tail)
           fork test, had-caught
             hold
               save st/caught-raises/{caught-name}, outer-caught
@@ -3116,10 +3219,29 @@ task check-for-each
       fork test, is-unequal(each-index, <>)
         hold
           save inner/{each-index}, plain-scheme(st, number-type())
+      invalidate-assigned-narrowings(st, each-body)
+      save had-item-narrowing, st/narrowing/has(each-item)
+      save prev-item-narrowing, <>
+      fork test, had-item-narrowing
+        hold
+          save prev-item-narrowing, st/narrowing/get(each-item)
+          st/narrowing/remove(each-item)
+      save had-index-narrowing, and(is-unequal(each-index, <>), st/narrowing/has(each-index))
+      save prev-index-narrowing, <>
+      fork test, had-index-narrowing
+        hold
+          save prev-index-narrowing, st/narrowing/get(each-index)
+          st/narrowing/remove(each-index)
       enter-loop(st, label-of(each-label), each-span)
-      save checked, check-body(st, each-body, inner, result)
+      save checked, check-body-at(st, each-body, inner, result, false)
       save node/body, checked
       leave-loop(st)
+      fork test, had-item-narrowing
+        hold
+          save st/narrowing/{each-item}, prev-item-narrowing
+      fork test, had-index-narrowing
+        hold
+          save st/narrowing/{each-index}, prev-index-narrowing
       back node
     miss
       back node
@@ -3601,40 +3723,193 @@ task variant-reachable
     save at, add(at, 1)
   back true
 
+# the file recorded on a span, or empty text when none is carried
+task span-file-text
+  take at, like span
+  like text
+  mark private
+
+  sift at/file
+    case some
+      link named-file
+      back named-file
+    case none
+      back <>
+
+# whether an expression is the literal `true`
+task is-true-literal
+  take expr, like expression
+  like boolean
+  mark private
+
+  sift expr
+    case boolean
+      link literal-value
+      back literal-value
+    miss
+      back false
+
+# whether a statement list unconditionally exits (return, throw, exit, or exhaustive branching that exits on all paths)
+task body-leaves-unconditionally
+  take body, like list, like statement
+  like boolean
+  mark private
+
+  walk body
+    take stmt
+    sift stmt
+      case return
+        back true
+      case throw
+        back true
+      case exit
+        back true
+      case if
+        link if-branches
+        link if-otherwise
+        sift if-otherwise
+          case some
+            link miss-body
+            save all-leave, body-leaves-unconditionally(miss-body)
+            walk if-branches
+              take b
+              fork test, not(body-leaves-unconditionally(b/body))
+                hold
+                  save all-leave, false
+            fork test, all-leave
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        sift m-otherwise
+          case some
+            link m-miss
+            save all-leave, body-leaves-unconditionally(m-miss)
+            walk m-cases
+              take m-arm
+              fork test, not(body-leaves-unconditionally(m-arm/body))
+                hold
+                  save all-leave, false
+            fork test, all-leave
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss
+        save nothing, 0
+  back false
+
+# whether a match arm is conditionally guarded (a single `if` without `miss` whose guard can be false and whose body exits)
+task is-guarded-arm
+  take branch, like match-case
+  like boolean
+  mark private
+
+  fork test, is-unequal(branch/body/length, 1)
+    hold
+      back false
+  save only-stmt, get(branch/body, 0)
+  sift only-stmt
+    case if
+      link g-branches
+      link g-otherwise
+      sift g-otherwise
+        case some
+          back false
+        case none
+          fork test, is-equal(g-branches/length, 0)
+            hold
+              back false
+          save any-non-trivial, false
+          walk g-branches
+            take gb
+            fork test, not(is-true-literal(gb/cond))
+              hold
+                save any-non-trivial, true
+            fork test, not(body-leaves-unconditionally(gb/body))
+              hold
+                back false
+          back any-non-trivial
+    miss
+      back false
+
+# whether every arm in a match exits or is a guarded-exit arm (distinguishing value-producing matches from imperative fallthrough)
+task match-is-returning
+  take cases, like list, like match-case
+  like boolean
+  mark private
+
+  fork test, is-equal(cases/length, 0)
+    hold
+      back false
+  walk cases
+    take branch
+    fork test, and(not(is-guarded-arm(branch)), not(body-leaves-unconditionally(branch/body)))
+      hold
+        back false
+  back true
+
 # A `sift` OVER A FORM WITH CASES: every arm names one of its cases, and without a `miss` they cover every case the
-# subject can be (an indexed family's impossible ones left out); a `miss` that answers one case or none says less than
-# listing it would. Answers whether the arms close the match (every case covered, no `miss`)
+# subject can be (an indexed family's impossible ones left out); duplicate arms are refused, guarded arms do not
+# unconditionally exhaust their variant, and a `miss` that answers one case or none says less than listing it would.
+# Answers whether the arms close the match (every case unconditionally covered, no `miss`)
 task enum-closes
   take st, like infer-state
   take enum-name, like text
   take subject-type, like type
   take cases, like list, like match-case
   take has-otherwise, like boolean
+  take guard-strict, like boolean
   take at, like span
   like boolean
   mark private
 
   save variants, st/enums/get(enum-name)
+  save seen, make list
   save covered, make list
+  save guarded-labels, make list
+  save returning, and(guard-strict, match-is-returning(cases))
   walk cases
     take branch
-    push(covered, branch/label)
     fork test, not(contains(variants, branch/label))
       hold
         say(st, make(unknown-name), at, <"{branch/label}" is not a variant of "{enum-name}">)
+      miss
+        fork test, contains(seen, branch/label)
+          hold
+            say-hinted(st, make(unexpected-node), at, <duplicate `case {branch/label}` arm in match on "{enum-name}": "{branch/label}" is already handled by an earlier arm>, <remove the duplicate `case {branch/label}` arm>)
+          miss
+            push(seen, branch/label)
+            fork test, and(returning, is-guarded-arm(branch))
+              hold
+                push(guarded-labels, branch/label)
+              miss
+                push(covered, branch/label)
   fork test, not(has-otherwise)
     hold
       save subject-heads, subject-heads-of(subject-type)
       save missing, make list
+      save missing-from-guard, false
       walk variants
         take variant
         fork test, and(not(contains(covered, variant)), variant-reachable(st, enum-name, variant, subject-heads))
           hold
             push(missing, variant)
+            fork test, contains(guarded-labels, variant)
+              hold
+                save missing-from-guard, true
       fork test, is-above(missing/length, 0)
         hold
           save missing-listed, missing/join(<, >)
-          say(st, make(non-exhaustive), at, <match on "{enum-name}" does not cover: {missing-listed}>)
+          fork test, missing-from-guard
+            hold
+              say(st, make(non-exhaustive), at, <match on "{enum-name}" does not unconditionally cover: {missing-listed} (guarded arm may not match)>)
+            miss
+              say(st, make(non-exhaustive), at, <match on "{enum-name}" does not cover: {missing-listed}>)
           back false
       back true
   save rest, make list
@@ -3649,7 +3924,9 @@ task enum-closes
   fork test, is-equal(rest/length, 1)
     hold
       save only, get(rest, 0)
-      say-hinted(st, make(thin-catch-all), at, <this `hook miss` arm answers one case of "{enum-name}", `{only}`>, <write it as `case {only}`, so a case added to "{enum-name}" later stops the build rather than going to this arm>)
+      fork test, not(contains(guarded-labels, only))
+        hold
+          say-hinted(st, make(thin-catch-all), at, <this `hook miss` arm answers one case of "{enum-name}", `{only}`>, <write it as `case {only}`, so a case added to "{enum-name}" later stops the build rather than going to this arm>)
   back false
 
 # whether the binding a name has here is the module-level one: the original compared the two scheme objects, and each
@@ -3676,6 +3953,7 @@ task checked-arms
   take at, like span
   take env, like hash, like text, like scheme
   take result, like type
+  take in-tail, like boolean
   like list, like match-case
   mark private
 
@@ -3691,18 +3969,15 @@ task checked-arms
         push(subject-args, one)
     miss
       save nothing, 0
+  save before-arms, copy-text-hash(st/narrowing)
+  save survived-arms, copy-text-hash(st/narrowing)
   save checked, make list
   walk cases
     take branch
     save label, branch/label
-    save had-previous, false
-    save previous, <>
+    save st/narrowing, copy-text-hash(before-arms)
     fork test, is-unequal(subject-var, <>)
       hold
-        fork test, st/narrowing/has(subject-var)
-          hold
-            save had-previous, true
-            save previous, st/narrowing/get(subject-var)
         save st/narrowing/{subject-var}, label
     save case-key, <{subject-name}/{label}>
     save by-case, and(is-unequal(subject-name, <>), st/case-fields/has(case-key))
@@ -3794,15 +4069,25 @@ task checked-arms
               st/narrowing/remove(subject-var)
       case none
         save nothing, 0
-    save branch/body, check-body(st, branch/body, inner, result)
+    save branch/body, check-body-at(st, branch/body, inner, result, in-tail)
     push(checked, branch)
-    fork test, is-unequal(subject-var, <>)
-      hold
-        fork test, had-previous
-          hold
-            save st/narrowing/{subject-var}, previous
-          miss
-            st/narrowing/remove(subject-var)
+    # preserve outer narrowings that survived this arm; drop any outer narrowing reassigned inside it
+    save outer-keys, make list
+    walk survived-arms/keys()
+      take outer-key
+      push(outer-keys, outer-key)
+    walk outer-keys
+      take outer-key
+      fork test, is-equal(outer-key, subject-var)
+        hold
+          fork test, assigns-name(branch/body, subject-var)
+            hold
+              survived-arms/remove(outer-key)
+        miss
+          fork test, or(not(st/narrowing/has(outer-key)), is-unequal(st/narrowing/get(outer-key), survived-arms/get(outer-key)))
+            hold
+              survived-arms/remove(outer-key)
+  save st/narrowing, survived-arms
   back checked
 
 # A `sift`: its subject inferred, then by what the subject is, a type-arm match over an `unknown`, a match over a
@@ -3812,6 +4097,7 @@ task check-match
   take node, like statement
   take env, like hash, like text, like scheme
   take result, like type
+  take in-tail, like boolean
   like statement
   mark private
 
@@ -3900,7 +4186,25 @@ task check-match
       save has-otherwise, false
       sift match-otherwise
         case some
+          link otherwise-check
           save has-otherwise, true
+          # detect unreachable `case` arms written after `miss` by source line order
+          fork test, is-above(otherwise-check/length, 0)
+            hold
+              save miss-span, statement-span(get(otherwise-check, 0))
+              save miss-line, miss-span/start/line
+              save miss-file, span-file-text(miss-span)
+              fork test, is-above(miss-line, 0)
+                hold
+                  walk cleared
+                    take arm-after
+                    fork test, is-above(arm-after/body/length, 0)
+                      hold
+                        save arm-span, statement-span(get(arm-after/body, 0))
+                        save arm-line, arm-span/start/line
+                        fork test, and(is-above(arm-line, miss-line), is-equal(span-file-text(arm-span), miss-file))
+                          hold
+                            say-hinted(st, make(unexpected-node), arm-span, <unreachable `case {arm-after/label}` arm after `miss`: the `miss` arm above already catches every remaining case>, <move `case {arm-after/label}` above `miss`, or remove it>)
         case none
           save nothing, 0
       save caught-without-form, and(not(st/records/has(<exception>)), and(is-unequal(subject-var, <>), st/caught-raises/has(subject-var)))
@@ -3922,13 +4226,14 @@ task check-match
           back check-exception-match(st, node, env, result)
       save is-enum-subject, false
       save is-empty-closed, false
+      save guard-strict, and(in-tail, not(is-void-result(st, result)))
       sift subject-type
         case named
           link enum-name
           fork test, st/enums/has(enum-name)
             hold
               save is-enum-subject, true
-              fork test, enum-closes(st, enum-name, subject-type, cleared, has-otherwise, match-span)
+              fork test, enum-closes(st, enum-name, subject-type, cleared, has-otherwise, guard-strict, match-span)
                 hold
                   save node/closed, true
             miss
@@ -3938,31 +4243,65 @@ task check-match
                   save node/closed, true
                   save is-empty-closed, true
         case boolean
+          save saw-true, false
+          save saw-false, false
+          save covered-true, false
+          save covered-false, false
+          save bool-returning, and(guard-strict, match-is-returning(cleared))
+          walk cleared
+            take arm
+            fork test, is-equal(arm/label, <true>)
+              hold
+                fork test, saw-true
+                  hold
+                    say-hinted(st, make(unexpected-node), match-span, <duplicate `case true` arm in match on boolean: `true` is already handled by an earlier arm>, <remove the duplicate `case true` arm>)
+                  miss
+                    save saw-true, true
+                    fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                      hold
+                        save covered-true, true
+            fork test, is-equal(arm/label, <false>)
+              hold
+                fork test, saw-false
+                  hold
+                    say-hinted(st, make(unexpected-node), match-span, <duplicate `case false` arm in match on boolean: `false` is already handled by an earlier arm>, <remove the duplicate `case false` arm>)
+                  miss
+                    save saw-false, true
+                    fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                      hold
+                        save covered-false, true
           fork test, not(has-otherwise)
             hold
-              save saw-true, false
-              save saw-false, false
-              walk cleared
-                take arm
-                fork test, is-equal(arm/label, <true>)
-                  hold
-                    save saw-true, true
-                fork test, is-equal(arm/label, <false>)
-                  hold
-                    save saw-false, true
-              fork test, and(saw-true, saw-false)
+              fork test, and(covered-true, covered-false)
                 hold
                   save node/closed, true
+                miss
+                  fork test, and(saw-true, saw-false)
+                    hold
+                      say(st, make(non-exhaustive), match-span, <match on boolean does not unconditionally cover both `true` and `false` (guarded arm may not match)>)
+        case unit
+          fork test, and(not(has-otherwise), is-equal(cleared/length, 0))
+            hold
+              save is-empty-closed, true
+        case variable
+          fork test, and(not(has-otherwise), is-equal(cleared/length, 0))
+            hold
+              save is-empty-closed, true
         miss
           save nothing, 0
       fork test, and(not(has-otherwise), and(is-equal(cleared/length, 0), and(not(is-enum-subject), not(is-empty-closed))))
         hold
           say-hinted(st, make(unexpected-node), match-span, <`sift` has no `case` or `miss` arms>, <add at least one `case` arm (or a `miss` fallback) under `sift`>)
-      save node/cases, checked-arms(st, subject-type, subject-var, cleared, match-span, env, result)
+      save before-match-narrowing, copy-text-hash(st/narrowing)
+      save node/cases, checked-arms(st, subject-type, subject-var, cleared, match-span, env, result, in-tail)
       sift match-otherwise
         case some
           link otherwise-body
-          save otherwise-checked, check-body(st, otherwise-body, env, result)
+          save after-arms-narrowing, copy-text-hash(st/narrowing)
+          save st/narrowing, copy-text-hash(before-match-narrowing)
+          save otherwise-checked, check-body-at(st, otherwise-body, env, result, in-tail)
+          save after-arms-narrowing, intersect-narrowing(st, after-arms-narrowing)
+          save st/narrowing, after-arms-narrowing
           save node/otherwise, make(some, otherwise-checked)
         case none
           save nothing, 0
@@ -4832,10 +5171,24 @@ task fits-type
   sift a
     case named
       link a-name
+      link a-args
       sift p
         case named
           link p-name
-          back is-equal(a-name, p-name)
+          link p-args
+          fork test, is-unequal(a-name, p-name)
+            hold
+              back false
+          fork test, and(st/switches/widths, and(is-above(a-args/length, 0), is-equal(a-args/length, p-args/length)))
+            hold
+              save arg-idx, 0
+              walk a-args
+                take a-arg
+                fork test, not(fits-type(st, a-arg, get(p-args, arg-idx)))
+                  hold
+                    back false
+                save arg-idx, add(arg-idx, 1)
+          back true
         miss
           back false
     case array
@@ -4859,7 +5212,33 @@ task fits-type
           back false
         miss
           back false
+    case function
+      link a-params
+      link a-result
+      sift p
+        case function
+          link p-params
+          link p-result
+          fork test, is-unequal(a-params/length, p-params/length)
+            hold
+              back false
+          fork test, st/switches/widths
+            hold
+              save fn-idx, 0
+              walk a-params
+                take a-param
+                fork test, not(fits-type(st, a-param, get(p-params, fn-idx)))
+                  hold
+                    back false
+                save fn-idx, add(fn-idx, 1)
+              back fits-type(st, a-result, p-result)
+          back true
+        miss
+          back false
     miss
+      fork test, and(st/switches/widths, is-width-clash(st/sub, a, p))
+        hold
+          back false
       back is-equal(a/kind, p/kind)
 
 # a type variable or the gradual unknown

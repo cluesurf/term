@@ -769,6 +769,13 @@ task kernel-type-in
 
 # ---- expressions ----
 
+# a float literal's own opaque postulated constant, kept strictly separate from integer `Number`
+task float-literal-constant
+  take value, like text
+  like text
+
+  back <floatValue#{value}>
+
 # an expression as a kernel term in the given context, none outside the covered fragment. `expected` is the type the
 # expression is checked against, when known, which resolves an overloaded constructor
 task expr
@@ -786,7 +793,14 @@ task expr
       back some-term(constant(number-literal-constant(integer-text(node))))
     case float
       link value
-      back some-term(constant(number-literal-constant(float-text(value))))
+      save float-name, float-literal-constant(float-text(value))
+      fork test, is-equal(ctx/globals/has(<Float>), false)
+        hold
+          ctx/globals/set(<Float>, evaluate(st, no-values(), type-zero()))
+      fork test, is-equal(ctx/globals/has(float-name), false)
+        hold
+          ctx/globals/set(float-name, evaluate(st, no-values(), constant(<Float>)))
+      back some-term(constant(float-name))
     case string
       back some-term(constant(<stringValue>))
     case boolean
@@ -2938,12 +2952,7 @@ task statement-term
       link subject
       link cases
       link otherwise
-      sift otherwise
-        case some
-          note-miss(ts, <a match with a miss arm>)
-          back no-term()
-        case none
-          back match-term(ts, subject, cases, scope, ctx, result-value, join)
+      back match-term(ts, subject, cases, otherwise, scope, ctx, result-value, join)
     case while
       back loop-term(ts, statement, scope, ctx, result-value, join)
     case for-each
@@ -3290,6 +3299,7 @@ task match-term
   take ts, like term-state
   take subject-node, like expression
   take cases, like list, like match-case
+  take otherwise, like maybe, like list, like statement
   take scope, like hash, like text, like number
   take ctx, like context
   take result-value, like kernel-value
@@ -3337,6 +3347,11 @@ task match-term
       back no-term()
   fork test, or(is-equal(enum-name, <>), is-equal(data/variant-names/has(enum-name), false))
     hold
+      sift otherwise
+        case some
+          note-miss(ts, <a match with a miss arm>)
+        case none
+          save enum-name, enum-name
       back no-term()
   save order, data/variant-names/get(enum-name)
   # SUBSINGLETON ELIMINATION (decision 003): conversion ignores a truncation constructor's fields, so a match on a
@@ -3445,7 +3460,7 @@ task match-term
   # against its kernel-refined field + convoy + expected types, and re-apply the outer locals to the eliminator.
   fork test, and(not(has-join), and(not(use-inversion), not(refine-at-head)))
     hold
-      sift try-convoy-match(ts, enum-name, subject, subject-type-args, index-count, order, cases, scope, ctx, result-value, target-is-prop, joined, join)
+      sift try-convoy-match(ts, enum-name, subject, subject-type-args, index-count, order, cases, otherwise, scope, ctx, result-value, target-is-prop, joined, join)
         case some
           link convoy-term
           back some-term(convoy-term)
@@ -3508,8 +3523,51 @@ task match-term
           case none
             back no-term()
       case none
-        # a REACHABLE variant with no branch: non-exhaustive, decline
-        back no-term()
+        sift otherwise
+          case some
+            link miss-body
+            save branch-scope, scope
+            save branch-ctx, ctx
+            save arity, 0
+            fork test, data/type-former-arity/has(enum-name)
+              hold
+                save arity, data/type-former-arity/get(enum-name)
+            save field-env, no-values()
+            save p, subtract(arity, 1)
+            walk test
+              hook test, is-minimum(p, 0)
+              hook hold
+                fork test, is-below(p, subject-type-args/length)
+                  hold
+                    push(field-env, evaluate(st, ctx/env, get(subject-type-args, p)))
+                save p, subtract(p, 1)
+            # bind every uncovered variant field as an ignored wildcard in `branch-ctx` only
+            walk field-infos
+              take field
+              save field-value, evaluate(st, field-env, read-field-type(field/type))
+              save branch-ctx, bind-in(st, branch-ctx, <many>, field-value, <_>)
+              save next-field-env, no-values()
+              push(next-field-env, get(branch-ctx/env, 0))
+              walk field-env
+                take fv
+                push(next-field-env, fv)
+              save field-env, next-field-env
+            sift body-in(ts, miss-body, branch-scope, branch-ctx, result-value, join)
+              case some
+                link inner
+                save term, inner
+                save w, subtract(field-infos/length, 1)
+                walk test
+                  hook test, is-minimum(w, 0)
+                  hook hold
+                    save term, named-lam(term, <_>)
+                    save w, subtract(w, 1)
+                push(branches, term)
+              case none
+                back no-term()
+          case none
+            # a REACHABLE variant with no branch: non-exhaustive, decline
+            back no-term()
   fork test, is-above(index-count, 0)
     hold
       back indexed-match(ts, enum-name, subject, subject-type-args, index-count, branches, use-inversion, refine-at-head, discrim-pos, subject-index-head, ctx, result-value)
@@ -3802,6 +3860,7 @@ task try-convoy-match
   take index-count, like number
   take order, like list, like text
   take cases, like list, like match-case
+  take otherwise, like maybe, like list, like statement
   take scope, like hash, like text, like number
   take ctx, like context
   take result-value, like kernel-value
@@ -4018,8 +4077,57 @@ task try-convoy-match
           case none
             back no-term()
       case none
-        back no-term()
-  # assemble `elim-name witnesses... motive branches... [index-args...] subject outer-convoys...`
+        sift otherwise
+          case some
+            link miss-body
+            save branch-scope, scope
+            save branch-ctx, ctx
+            # bind uncovered variant fields as ignored wildcards in `branch-ctx` only
+            walk field-infos
+              take field
+              sift branch-ty
+                case pi
+                  link mult
+                  link fdom
+                  link fcod
+                  save branch-ctx, bind-in(st, branch-ctx, mult, fdom, <_>)
+                  save branch-ty, whnf(st, close-over(st, fcod, get(branch-ctx/env, 0)))
+                miss
+                  back no-term()
+            # bind convoy locals at their kernel-refined types peeled from `branch-ty`
+            walk convoys
+              take cj
+              sift branch-ty
+                case pi
+                  link mult
+                  link cdom
+                  link ccod
+                  save branch-scope, scope-with(branch-scope, cj/name, branch-ctx/level)
+                  save branch-ctx, bind-in(st, branch-ctx, mult, cdom, cj/name)
+                  save branch-ty, whnf(st, close-over(st, ccod, get(branch-ctx/env, 0)))
+                miss
+                  back no-term()
+            sift body-in(ts, miss-body, branch-scope, branch-ctx, branch-ty, join)
+              case some
+                link inner
+                save term, inner
+                save ci, subtract(m, 1)
+                walk test
+                  hook test, is-minimum(ci, 0)
+                  hook hold
+                    save term, named-lam(term, get(convoys, ci)/name)
+                    save ci, subtract(ci, 1)
+                save w, subtract(field-infos/length, 1)
+                walk test
+                  hook test, is-minimum(w, 0)
+                  hook hold
+                    save term, named-lam(term, <_>)
+                    save w, subtract(w, 1)
+                push(branches, term)
+              case none
+                back no-term()
+          case none
+            back no-term()
   save out, constant(elim-name)
   walk type-witnesses
     take w
