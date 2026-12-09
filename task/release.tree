@@ -33,6 +33,9 @@
 #   term/package.json        the name and version `--version` and the build cache key read
 #   term/hash.tree           every file with its sha256 and mode, so a second version installed shares the files the
 #                            first holds alike
+#   term/cache/stdlib/       platform-independent pre-warmed `@term/base` unit cache keyed by `<epoch>:<version>`,
+#                            built once and copied identically into all 5 platform tarballs so the first cold build
+#                            on a fresh machine hits pre-compiled stdlib units with zero machine paths
 #   term/deck/base/code/     the stdlib, found by the walk up from bin/ (resolve.ts `stdlibBase`), and its deck.tree
 #   term/deck/data/          `@term/data`, the data dialect, and term/deck/cli/ the files of `@term/cli` a user's
 #                            project compiles (`shipped-call`), with term/deck/compiler/ the one file of the compiler
@@ -758,16 +761,16 @@ bind run-zero-node-cached
   case node
     text <<((ran_) => ({ ok: ran_.status === 0, status: ran_.status, output: `${ran_.stdout ?? ""}${ran_.stderr ?? ""}${ran_.error ? `\n${ran_.error.message}` : ""}` }))(require("node:child_process").spawnSync($command, $arguments, { cwd: $cwd, env: { HOME: $home, PATH: "/usr/bin:/bin", TERM_NEED: "local", TERM_CACHE_HOME: $cache-home }, encoding: "utf8", timeout: 180000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 }))>>
 
-# copy only portable `@term/base` unit cache entries from a warmed cache dir into `<root>/cache/stdlib/unit/`,
-# excluding `.budget` stamps, `@warm/seed` entries, and anything naming a host path so payload-leaks stays clean.
-# Answers the number of portable unit entries copied.
+# copy only portable `@term/base` unit cache entries from a warmed cache dir into `<into-stdlib-cache>/unit/`,
+# excluding `.budget` stamps, `@warm/seed` entries, non-portable entries, and anything naming a host or home path
+# so payload-leaks and refuse-secrets stay clean. Answers the number of portable unit entries copied.
 bind copy-portable-stdlib-units
   take from-cache, like text
   take into-stdlib-cache, like text
   take skip-root, like text
   like number
   case node
-    text <<((fs_, path_) => { const srcUnit_ = path_.join($from-cache, "unit"); if (!fs_.existsSync(srcUnit_)) return 0; const dstUnit_ = path_.join($into-stdlib-cache, "unit"); const badPath_ = /(\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|[A-Za-z]:[\\/]+Users[\\/])/; let copied_ = 0; const walk_ = (cur_, rel_) => { for (const entry_ of fs_.readdirSync(cur_, { withFileTypes: true })) { const at_ = path_.join(cur_, entry_.name); const nextRel_ = rel_ === "" ? entry_.name : path_.join(rel_, entry_.name); if (entry_.isDirectory()) { walk_(at_, nextRel_) } else if (entry_.isFile() && entry_.name.endsWith(".json")) { const body_ = fs_.readFileSync(at_, "utf8"); if (body_.includes("@warm/seed") || ($skip-root !== "" && body_.includes($skip-root)) || badPath_.test(body_)) continue; const outAt_ = path_.join(dstUnit_, nextRel_); fs_.mkdirSync(path_.dirname(outAt_), { recursive: true }); fs_.writeFileSync(outAt_, body_, "utf8"); copied_++ } } }; walk_(srcUnit_, ""); if (copied_ === 0) fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); return copied_ })(require("node:fs"), require("node:path"))>>
+    text <<((fs_, path_, os_) => { const srcUnit_ = path_.join($from-cache, "unit"); if (!fs_.existsSync(srcUnit_)) return 0; const dstUnit_ = path_.join($into-stdlib-cache, "unit"); const home_ = os_.homedir(); const badPath_ = /(\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|\/Volumes\/|~\/|[A-Za-z]:(?:\\\\|\\|\/)+Users\b)/; let copied_ = 0; const walk_ = (cur_, rel_) => { for (const entry_ of fs_.readdirSync(cur_, { withFileTypes: true })) { const at_ = path_.join(cur_, entry_.name); const nextRel_ = rel_ === "" ? entry_.name : path_.join(rel_, entry_.name); if (entry_.isDirectory()) { walk_(at_, nextRel_) } else if (entry_.isFile() && entry_.name.endsWith(".json")) { const body_ = fs_.readFileSync(at_, "utf8"); if (body_.includes("@warm/seed") || ($skip-root !== "" && body_.includes($skip-root)) || (home_ !== "" && body_.includes(home_)) || badPath_.test(body_)) continue; let parsed_; try { parsed_ = JSON.parse(body_) } catch { continue } if (!parsed_ || typeof parsed_ !== "object" || typeof parsed_.portable !== "string") continue; const outAt_ = path_.join(dstUnit_, nextRel_); fs_.mkdirSync(path_.dirname(outAt_), { recursive: true }); fs_.writeFileSync(outAt_, body_, "utf8"); copied_++ } } }; fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); walk_(srcUnit_, ""); if (copied_ === 0) fs_.rmSync($into-stdlib-cache, { recursive: true, force: true }); return copied_ })(require("node:fs"), require("node:path"), require("node:os"))>>
 
 # ---- children ----
 
@@ -1533,16 +1536,24 @@ task build-native-binary
     read out-bin
     code 493
 
-# Pre-warm `<root>/cache/stdlib/unit/` inside a staged release payload by invoking the freshly built native `term`
-# binary against a tiny seed project importing the core `@term/base` modules with `TERM_CACHE_HOME` pointed at a
-# temporary folder, then copying only portable `@term/base` unit entries (no host paths, no `@warm/seed` entries).
-# Fail-safe: skips cleanly on hosts that cannot execute the target binary, and cleans up on error without breaking
-# the release.
+# Pre-warm the platform-independent stdlib disk cache (`<common-stdlib-cache>/unit/`) ONCE using the freshly built
+# staged native `term` binary against a seed project importing the core `@term/base` modules with `TERM_CACHE_HOME`
+# pointed at a temporary folder, then copying only verified portable `@term/base` unit entries (keyed by
+# `<cache-epoch>:<package-version>`, zero host paths, zero `@warm/seed` entries). The warmed directory is then copied
+# identically into all 5 platform payloads (darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64).
+# Fail-safe: skips cleanly on hosts that cannot execute the binary, and cleans up on error without breaking the release.
 task warm-stdlib-cache
   take platform, like text
   take root, like text
   take out-dir, like text
+  take common-stdlib-cache, like text
   like void
+  fork test
+    hook test
+      call node-fs/exists-sync
+        read common-stdlib-cache
+    hook hold
+      send back
   fork test
     hook test
       call is-unequal
@@ -1599,11 +1610,6 @@ task warm-stdlib-cache
     call node-path/join
       read warm-dir
       text <seed>
-  save stdlib-cache
-    call node-path/join
-      read root
-      text <cache>
-      text <stdlib>
   fork
     mark unsafe
     call node-fs/rm-sync
@@ -1627,30 +1633,60 @@ task warm-stdlib-cache
       text <deck @warm/seed\nhead \<Pre-warms core @term/base units during release staging\>\nmark \<0.0.0\>\n>
     save seed-lines
       make list
-    call seed-lines/push, text <load @term/base/list>
-    call seed-lines/push, text <  find list>
-    call seed-lines/push, text <load @term/base/hash>
-    call seed-lines/push, text <  find hash>
-    call seed-lines/push, text <load @term/base/maybe>
-    call seed-lines/push, text <  find maybe>
+    call seed-lines/push, text <load @term/base/console>
+    call seed-lines/push, text <  find log>
     call seed-lines/push, text <load @term/base/text>
     call seed-lines/push, text <  find split>
     call seed-lines/push, text <load @term/base/text/unicode>
     call seed-lines/push, text <  find byte-count>
-    call seed-lines/push, text <load @term/base/ordering>
-    call seed-lines/push, text <  find ordering>
-    call seed-lines/push, text <load @term/base/float>
-    call seed-lines/push, text <  find round-down>
-    call seed-lines/push, text <load @term/base/path>
-    call seed-lines/push, text <  find join>
-    call seed-lines/push, text <load @term/base/file/blocking>
-    call seed-lines/push, text <  find exists>
+    call seed-lines/push, text <load @term/base/text/number>
+    call seed-lines/push, text <  find read-number>
+    call seed-lines/push, text <load @term/base/list>
+    call seed-lines/push, text <  find list>
+    call seed-lines/push, text <load @term/base/maybe>
+    call seed-lines/push, text <  find maybe>
+    call seed-lines/push, text <load @term/base/result>
+    call seed-lines/push, text <  find result>
+    call seed-lines/push, text <load @term/base/boolean>
+    call seed-lines/push, text <  find boolean>
+    call seed-lines/push, text <load @term/base/exception>
+    call seed-lines/push, text <  find exception>
+    call seed-lines/push, text <load @term/base/arithmetic>
+    call seed-lines/push, text <  find addition>
+    call seed-lines/push, text <load @term/base/hash>
+    call seed-lines/push, text <  find hash>
     call seed-lines/push, text <load @term/base/json>
     call seed-lines/push, text <  find parse>
-    call seed-lines/push, text <load @term/base/environment>
-    call seed-lines/push, text <  find variable>
+    call seed-lines/push, text <load @term/base/file>
+    call seed-lines/push, text <  find read, name read-file-async>
+    call seed-lines/push, text <load @term/base/file/blocking>
+    call seed-lines/push, text <  find exists>
+    call seed-lines/push, text <load @term/base/path>
+    call seed-lines/push, text <  find join>
     call seed-lines/push, text <load @term/base/time>
     call seed-lines/push, text <  find now>
+    call seed-lines/push, text <load @term/base/pattern>
+    call seed-lines/push, text <  find pattern>
+    call seed-lines/push, text <load @term/base/bit>
+    call seed-lines/push, text <  find bitwise-and>
+    call seed-lines/push, text <load @term/base/bytes>
+    call seed-lines/push, text <  find from-text>
+    call seed-lines/push, text <load @term/base/math>
+    call seed-lines/push, text <  find absolute>
+    call seed-lines/push, text <load @term/base/ordering>
+    call seed-lines/push, text <  find ordering>
+    call seed-lines/push, text <load @term/base/pair>
+    call seed-lines/push, text <  find pair>
+    call seed-lines/push, text <load @term/base/side>
+    call seed-lines/push, text <  find side>
+    call seed-lines/push, text <load @term/base/rune>
+    call seed-lines/push, text <  find make-rune>
+    call seed-lines/push, text <load @term/base/float>
+    call seed-lines/push, text <  find round-down>
+    call seed-lines/push, text <load @term/base/unit>
+    call seed-lines/push, text <  find quantity>
+    call seed-lines/push, text <load @term/base/environment>
+    call seed-lines/push, text <  find variable>
     call seed-lines/push, text <load @term/base/process/current>
     call seed-lines/push, text <  find read>
     call seed-lines/push, text <>
@@ -1664,8 +1700,20 @@ task warm-stdlib-cache
     call seed-lines/push, text <  save _when, now()>
     call seed-lines/push, text <  save _cur, read()>
     call seed-lines/push, text <  save _parsed, parse(\<\{\}\>)>
+    call seed-lines/push, text <  save _num, read-number(\<42\>)>
     call seed-lines/push, text <  save _whole, round-down(1.5)>
-    call seed-lines/push, text <  back add(byte-count(label), parts/length)>
+    call seed-lines/push, text <  save _masked, bitwise-and(7, 3)>
+    call seed-lines/push, text <  save _abs, absolute(-5)>
+    call seed-lines/push, text <  save _raw, from-text(label)>
+    call seed-lines/push, text <  save _ch, make-rune(65)>
+    call seed-lines/push, text <  log(label)>
+    call seed-lines/push, text <  back add(byte-count(label), add(parts/length, add(_masked, _abs)))>
+    call seed-lines/push, text <>
+    call seed-lines/push, text <task warm-async>
+    call seed-lines/push, text <  mark async>
+    call seed-lines/push, text <  take path, like text>
+    call seed-lines/push, text <  like text>
+    call seed-lines/push, text <  back read-file-async(path)>
     call node-fs/write-file-sync
       call node-path/join
         read seed-dir
@@ -1693,7 +1741,7 @@ task warm-stdlib-cache
         save copied
           call copy-portable-stdlib-units
             read warm-cache
-            read stdlib-cache
+            read common-stdlib-cache
             read out-dir
         fork test
           hook test
@@ -1705,19 +1753,19 @@ task warm-stdlib-cache
               make fields-item
                 bind glyph, text <done>
                 bind verb, text <warm>
-                bind subject, text <{platform} stdlib cache>
+                bind subject, text <shared stdlib cache ({platform})>
                 bind fields
                   call one-field
                     text <entries>
                     text <{copied}>
       hook miss
         call node-fs/rm-sync
-          read stdlib-cache
+          read common-stdlib-cache
           call forced-options
   halt take
     take problem
     call node-fs/rm-sync
-      read stdlib-cache
+      read common-stdlib-cache
       call forced-options
   fork
     mark unsafe
@@ -3465,6 +3513,11 @@ task build-and-release
           read root
           text <bin>
         call recursive-options
+      save common-stdlib-cache
+        call node-path/join
+          read common
+          text <cache>
+          text <stdlib>
       save is-local-darwin
         call starts-with
           read one/name
@@ -3485,6 +3538,21 @@ task build-and-release
             read one/name
             read root
             read out-dir
+            read common-stdlib-cache
+      # copy the platform-independent pre-warmed stdlib cache into EVERY platform payload (darwin, linux, windows)
+      # before payload-leaks, hash.tree, and pack-payload run
+      fork test
+        hook test
+          call node-fs/exists-sync
+            read common-stdlib-cache
+        hook hold
+          call node-fs/cp-sync
+            read common-stdlib-cache
+            call node-path/join
+              read root
+              text <cache>
+              text <stdlib>
+            call recursive-options
       # the payload gate, before anything is packed or sent: a leak refuses the release here, with nothing published
       save gate
         call payload-leaks

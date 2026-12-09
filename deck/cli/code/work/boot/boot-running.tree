@@ -64,6 +64,7 @@ load @term/base/file
 load @term/base/file/blocking
   find read, name read-whole
   find exists, name path-exists
+  find stat, name path-stat-of
   find write-path
   find make-folder-link
 
@@ -100,10 +101,12 @@ load @term/base/json
   find array-size, name json-size
   find array-item, name json-item
   find field-text, name json-field-text
+  find field-number, name json-field-number
   find field-boolean, name json-field-boolean
   find as-number, name json-number
   find as-text, name json-as-text
   find is-object, name json-is-object
+  find is-array, name json-is-array
   find is-null, name json-is-null
 
 # the command-line program run on this terminal, the server child, this process's signals and its exit
@@ -385,6 +388,8 @@ form boot-plan
   link cli-routes, like list, like dock-route
   link key, like text
   link banner, like text
+  link server, like boolean
+  link files, like list, like text
   link write
     like task
       take dir, like text
@@ -395,6 +400,14 @@ form boot-plan
 form built-run
   link run, like text
   link cli, like boolean
+  link server, like boolean
+
+# a verified fast-path entry read from `<project-home>/boot/latest.json`
+form boot-latest
+  link run, like text
+  link cli, like boolean
+  link server, like boolean
+  link bin-name, like text
 
 # ---- over @term/base ----
 
@@ -513,6 +526,228 @@ task boot-module-shell
       hold
         back true
   back false
+
+# whether emitted TypeScript code sets up an HTTP/HTTPS/HTTP2/TCP server or web route dispatcher.
+# Plain one-shot scripts (no listeners, servers, or web routes) answer false so `term run` skips
+# port probing and runs directly on the terminal with inherited stdio
+task boot-code-is-server
+  take code, like text
+  like boolean
+
+  fork test, boot-shell-in(code)
+    hold
+      back true
+  fork test, or(text-contains(code, <createServer>), or(text-contains(code, <Hono>), text-contains(code, <@hono>)))
+    hold
+      back true
+  fork test, or(text-contains(code, <node:http>), or(text-contains(code, <node:https>), text-contains(code, <node:http2>)))
+    hold
+      back true
+  fork test, or(text-contains(code, <.listen(>), or(text-contains(code, <serverStart>), or(text-contains(code, <serverServe>), text-contains(code, <serverDock>))))
+    hold
+      back true
+  fork test, or(text-contains(code, <function route(>), or(text-contains(code, <serve(>), text-contains(code, <tcpListen>)))
+    hold
+      back true
+  back false
+
+task boot-file-is-server
+  take file, like text
+  like boolean
+  mark private
+
+  fork test, or(text-contains(file, </network/server.tree>), or(text-contains(file, </network/https.tree>), text-contains(file, </network/http2.tree>)))
+    hold
+      back true
+  fork test, text-contains(file, </network/websocket>)
+    hold
+      back true
+  back false
+
+task boot-modules-server
+  take modules, like list, like dynamic
+  like boolean
+  mark private
+
+  walk modules
+    take entry
+    save file, json-as-text(json-item(entry, 0))
+    fork test, boot-file-is-server(file)
+      hold
+        back true
+    fork test, boot-code-is-server(json-field-text(json-item(entry, 1), <code>))
+      hold
+        back true
+  back false
+
+task boot-module-files
+  take modules, like list, like dynamic
+  like list, like text
+  mark private
+
+  save out, like list, like text
+    make list
+  walk modules
+    take entry
+    save file, json-as-text(json-item(entry, 0))
+    fork test, is-unequal(file, <>)
+      hold
+        out/push(file)
+  back out
+
+task boot-current-mode
+  like text
+  mark private
+
+  fork test, boot-production()
+    hold
+      back <production>
+  back <development>
+
+# path to the stat-verified fast-path manifest `<project-home>/boot/latest.json`
+task boot-latest-path
+  take project-root, like text
+  like text
+
+  back project-home(project-root, boot-parts(<boot>, <latest.json>))
+
+# serialize and write `<project-home>/boot/latest.json` recording every tracked file's `(mtime, size)` stat
+task write-boot-latest
+  take manifest-path, like text
+  take entry, like text
+  take env, like text
+  take mode, like text
+  take run-file, like text
+  take cli, like boolean
+  take server, like boolean
+  take bin-name, like text
+  take files, like list, like text
+  like boolean
+  mark async
+
+  fork
+    mark unsafe
+    save doc, json-object()
+    json-set(doc, <compilerVersion>, json-text(compiler-version()))
+    json-set(doc, <epoch>, json-text(boot-cache-epoch()))
+    json-set(doc, <entry>, json-text(entry))
+    json-set(doc, <env>, json-text(env))
+    json-set(doc, <mode>, json-text(mode))
+    json-set(doc, <run>, json-text(run-file))
+    json-set(doc, <cli>, json-boolean(cli))
+    json-set(doc, <server>, json-boolean(server))
+    json-set(doc, <binName>, json-text(bin-name))
+    save recorded, json-array()
+    save seen, make hash
+    walk files
+      take file, like text
+      fork test, and(is-unequal(file, <>), not(seen/has(file)))
+        hold
+          save seen/{file}, true
+          fork test, path-exists(file)
+            hold
+              save info, path-stat-of(file)
+              save item, json-object()
+              json-set(item, <path>, json-text(file))
+              json-set(item, <mtime>, json-from-number(info/changed))
+              json-set(item, <size>, json-from-number(to-decimal(info/size)))
+              json-push(recorded, item)
+    json-set(doc, <files>, recorded)
+    save folder, path-directory(manifest-path)
+    fork test, not(path-exists(folder))
+      hold
+        make-folder(folder)
+    back write-path(manifest-path, json-stringify(doc))
+  halt take
+    take problem
+    back false
+
+# verify `<project-home>/boot/latest.json` against `entry`, `env`, `mode`, `compilerVersion`, `epoch`, `run.mjs`
+# existence, and every recorded file's `(changed, size)` stat. Answers `some(boot-latest)` only when all checks match
+task read-boot-latest
+  take manifest-path, like text
+  take entry, like text
+  take env, like text
+  take mode, like text
+  like maybe, like boot-latest
+
+  fork test, not(path-exists(manifest-path))
+    hold
+      back make none
+  fork
+    mark unsafe
+    save doc, json-parse(read-whole(manifest-path))
+    fork test, not(json-is-object(doc))
+      hold
+        back make none
+    fork test, is-unequal(json-field-text(doc, <compilerVersion>), compiler-version())
+      hold
+        back make none
+    fork test, is-unequal(json-field-text(doc, <epoch>), boot-cache-epoch())
+      hold
+        back make none
+    fork test, is-unequal(json-field-text(doc, <entry>), entry)
+      hold
+        back make none
+    fork test, is-unequal(json-field-text(doc, <env>), env)
+      hold
+        back make none
+    fork test, is-unequal(json-field-text(doc, <mode>), mode)
+      hold
+        back make none
+    save run-file, json-field-text(doc, <run>)
+    fork test, or(is-equal(run-file, <>), not(path-exists(run-file)))
+      hold
+        back make none
+    save recorded, json-field(doc, <files>)
+    fork test, not(json-is-array(recorded))
+      hold
+        back make none
+    save count, json-size(recorded)
+    fork test, is-equal(count, 0)
+      hold
+        back make none
+    save at, 0
+    walk test
+      hook test, is-below(at, count)
+      hook hold
+        save one, json-item(recorded, at)
+        fork test, not(json-is-object(one))
+          hold
+            back make none
+        save file, json-field-text(one, <path>)
+        fork test, or(is-equal(file, <>), not(path-exists(file)))
+          hold
+            back make none
+        save info, path-stat-of(file)
+        save want-mtime, json-field-number(one, <mtime>)
+        save want-size, json-field-number(one, <size>)
+        fork test, or(is-unequal(info/changed, want-mtime), is-unequal(to-decimal(info/size), want-size))
+          hold
+            back make none
+        save at, add(at, 1)
+    save cli, json-field-boolean(doc, <cli>)
+    save server, json-field-boolean(doc, <server>)
+    save bin-name, json-field-text(doc, <binName>)
+    back make(some, make(boot-latest, bind(run, run-file), bind(cli, cli), bind(server, server), bind(bin-name, bin-name)))
+  halt take
+    take problem
+    back make none
+
+# pick a free port only when actually booting a server (skipped for CLIs and one-shot scripts)
+task ensure-boot-port
+  take run, like boot-run
+  like number
+  mark async
+  mark private
+
+  fork test, is-above(run/port, 0)
+    hold
+      back run/port
+  save port, find-free-port(base-port())
+  save run/port, port
+  save run/address, <http://localhost:{port}>
+  back port
 
 task run-to-close
   take value, like dynamic
@@ -1130,6 +1365,25 @@ task follow-server-child
       hold
         json-set(status, <exitCode>, json-from-number(to-decimal(1)))
 
+# build the Node CLI argument vector for running a built script with `--enable-source-maps` enabled once before
+# the entry, so runtime stack frames map back to `.tree:line:col` whenever a `.map` sits beside the bundle
+task node-run-args
+  take run-path, like text
+  take program-args, like list, like text
+  take node-options, like text, fall <>
+  like list, like text
+
+  save words, like list, like text
+    make list
+  fork test, not(text-contains(node-options, <--enable-source-maps>))
+    hold
+      words/push(<--enable-source-maps>)
+  words/push(run-path)
+  walk program-args
+    take word
+    words/push(word)
+  back words
+
 # spawn the server or script child cross-backend over @term/base/process/child (`keep-input` inherits stdin and pipes
 # stdout/stderr), forwarding `run/input/args` (`-- args`) and streaming its output lines through `follow-server-child`
 task boot-spawn-server
@@ -1139,11 +1393,11 @@ task boot-spawn-server
   mark async
   mark private
 
-  save words, make list
-  words/push(run-path)
-  walk run/input/args
-    take word
-    words/push(word)
+  save words
+    node-run-args
+      bind run-path, run-path
+      bind program-args, run/input/args
+      bind node-options, env-variable(<NODE_OPTIONS>)
   save proc, start-child(<node>, words, bind(directory, run/server-cwd), bind(keep-input, true))
   save status, json-object()
   save run/child, status
@@ -1420,7 +1674,7 @@ task boot-entry
       report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(subject, subject), bind(fields, fields))))
       fork test, owned
         hold
-          close-typed-run(make(run-closing, bind(verdict, <Nothing was booted>), bind(failure, <usage>), bind(next, <term boot \<file.tree\>, or a `boot \<path\>` line in deck.tree>), bind(counts, no-tallies())))
+          close-typed-run(make(run-closing, bind(verdict, <Nothing was run>), bind(failure, <usage>), bind(next, <term run \<file.tree\>, or a `boot \<path\>` line in deck.tree>), bind(counts, no-tallies())))
 
 task boot-found
   take input, like boot-ask
@@ -1459,6 +1713,27 @@ task boot-found
       save env-item, make-typed-item(make(item-input, bind(glyph, <info>), bind(verb, <load>), bind(subject, <environment>), bind(fields, fields), bind(level, <debug>)))
       save env-item/tallies, counts
       report-typed(env-item)
+  # fast path for repeat `term run` / `term boot` on unchanged files: skip resolver, build graph, bundler, and port probe
+  fork test, and(is-equal(input/out, <>), and(is-equal(input/remote, <>), and(is-equal(env, <node>), not(boot-merged-forced()))))
+    hold
+      sift read-boot-latest(boot-latest-path(project-root), entry, env, boot-current-mode())
+        case some
+          link hit
+          fork test, or(hit/cli, and(not(hit/server), boot-use-raw-child()))
+            hold
+              fork test, owned
+                hold
+                  close-typed-run(make(run-closing, bind(verdict, <{hit/bin-name} built>), bind(counts, no-tallies()), bind(silent, true)))
+              save fast-words
+                node-run-args
+                  bind run-path, hit/run
+                  bind program-args, input/args
+                  bind node-options, env-variable(<NODE_OPTIONS>)
+              save fast-code, run-on-terminal(<node>, fast-words, input/root)
+              end-boot(fast-code)
+              back
+        case none
+          save nothing, 0
   # warm the local cache from a remote (Tier 5) before compiling, so a cold machine or CI reuses shared artifacts
   save cache-dir, project-home(project-root, boot-parts(<cache>, <>))
   fork test, is-unequal(input/remote, <>)
@@ -1493,15 +1768,16 @@ task boot-found
   save resolver, make-project-resolver(base-dir, env, install-root)
   save resolve, boot-resolver-face(resolver)
   save bin-name, bin-name-for(base-dir, entry)
-  # the port is chosen ONCE, so every restart re-binds the same address
-  # `port ?? findFreePort`, the some arm first (trap T-1085)
+  # port probing is deferred until a real server is built (skipped for CLIs and one-shot scripts)
   save port, 0
+  save address, <>
   sift input/port
     case some
       save port, value
+      save address, <http://localhost:{value}>
     case none
-      save port, find-free-port(base-port())
-  save run, make(boot-run, bind(input, input), bind(owned, owned), bind(cwd, cwd), bind(project-root, project-root), bind(entry, entry), bind(env, env), bind(app-dir, app-dir), bind(base-dir, base-dir), bind(install-root, install-root), bind(resolver, resolver), bind(resolve, resolve), bind(cache, process-cache(project-root)), bind(cache-dir, cache-dir), bind(bin-name, bin-name), bind(port, port), bind(server-cwd, base-dir), bind(dev, not(boot-production())), bind(child, boot-no-value()), bind(process, make none), bind(stops, make list), bind(address, <http://localhost:{port}>))
+      save nothing, 0
+  save run, make(boot-run, bind(input, input), bind(owned, owned), bind(cwd, cwd), bind(project-root, project-root), bind(entry, entry), bind(env, env), bind(app-dir, app-dir), bind(base-dir, base-dir), bind(install-root, install-root), bind(resolver, resolver), bind(resolve, resolve), bind(cache, process-cache(project-root)), bind(cache-dir, cache-dir), bind(bin-name, bin-name), bind(port, port), bind(server-cwd, base-dir), bind(dev, not(boot-production())), bind(child, boot-no-value()), bind(process, make none), bind(stops, make list), bind(address, address))
   boot-built(run)
 
 # the program name a command-line tool prints in its usage and help lines: the tail of the `deck <name>` declaration in
@@ -1573,10 +1849,11 @@ task boot-built
           report-typed(make-typed-item(make(item-input, bind(glyph, <done>), bind(verb, <write>), bind(subject, <run.mjs, app.mjs and dock.mjs>), bind(fields, fields))))
           finish(run, <{run/bin-name} built, not run>)
         miss
-          fork test, made/cli
+          fork test, or(made/cli, and(not(made/server), and(is-equal(input/remote, <>), boot-use-raw-child())))
             hold
               run-command-line(run, made/run)
             miss
+              ensure-boot-port(run)
               run-server(run, made/run)
 
 # a command-line program runs ONCE with the forwarded arguments and exits with the command's own code. The run closes
@@ -1599,11 +1876,11 @@ task run-command-line
   mark private
 
   finish-silent(run, <{run/bin-name} built>)
-  save words, make list
-  words/push(run-path)
-  walk run/input/args
-    take word
-    words/push(word)
+  save words
+    node-run-args
+      bind run-path, run-path
+      bind program-args, run/input/args
+      bind node-options, env-variable(<NODE_OPTIONS>)
   save code, run-on-terminal(<node>, words, run/input/root)
   end-boot(code)
 
@@ -1863,6 +2140,8 @@ task unplanned
       bind cli-routes, make list
       bind key, <>
       bind banner, <>
+      bind server, false
+      bind files, make list
       bind write
         task
           take dir, like text
@@ -1931,6 +2210,8 @@ task unit-plan
       bind cli-routes, cli-routes
       bind key, joined-lines(lines)
       bind banner, <>
+      bind server, boot-modules-server(listed)
+      bind files, boot-module-files(listed)
       bind write
         task
           take dir, like text
@@ -1989,6 +2270,8 @@ task whole-plan
       bind cli-routes, cli-routes
       bind key, whole
       bind banner, <>
+      bind server, boot-code-is-server(emitted)
+      bind files, make list
       bind write
         task
           take dir, like text
@@ -2085,11 +2368,19 @@ task bundle-plan
   # what the bundle inlined, each source with its hash: a kept bundle is reused only while every one still holds it
   save listed, path-join(cached, <inputs.json>)
   save inlined-still, false
+  save inlined-paths, like list, like text
+    make list
   fork
     mark unsafe
     fork test, path-exists(listed)
       hold
-        save inlined-still, inlined-hold(boot-inlined-of(read-whole(listed)))
+        save kept-inlined, boot-inlined-of(read-whole(listed))
+        save inlined-still, inlined-hold(kept-inlined)
+        fork test, inlined-still
+          hold
+            walk kept-inlined
+              take one, like inlined-source
+              inlined-paths/push(one/path)
   halt take
     take problem
     save inlined-still, false
@@ -2124,6 +2415,10 @@ task bundle-plan
           bind platform, platform
       write-file(bundle, bundled/text)
       write-file(listed, boot-inlined-json(bundled/inlined))
+      save inlined-paths, make list
+      walk bundled/inlined
+        take one, like inlined-source
+        inlined-paths/push(one/path)
       report-typed(make-typed-item(make(item-input, bind(glyph, <done>), bind(verb, <build>), bind(subject, shown-entry(run)), bind(duration, subtract(clock-now(), started)), bind(fields, fields), bind(level, <debug>))))
   # the CLI install's node_modules linked next to the bundle, so ESM resolves the external bare specifiers. Not for
   # `--out`: a shipped bundle resolves through the package that carries it
@@ -2139,14 +2434,58 @@ task bundle-plan
         take problem
         save ignored, problem
   save run-file, path-join(out, <run.mjs>)
+  save is-server, false
   fork test, cli
     hold
       place-dispatch(run, out)
       # the route tree the program declared, embedded as data
       write-file(run-file, cli-run-text(boot-routes-json(plan/cli-routes), boot-json(run/bin-name), boot-json(mark-for(run/base-dir))))
-      back make(some, make(built-run, bind(run, run-file), bind(cli, true)))
-  write-file(run-file, server-run-text(run/port))
-  back make(some, make(built-run, bind(run, run-file), bind(cli, false)))
+    miss
+      save is-server, plan/server
+      save run-port, base-port()
+      fork test, or(is-server, or(is-unequal(input/remote, <>), not(boot-use-raw-child())))
+        hold
+          save run-port, ensure-boot-port(run)
+        miss
+          fork test, is-above(run/port, 0)
+            hold
+              save run-port, run/port
+      write-file(run-file, server-run-text(run-port))
+  # record `<project-home>/boot/latest.json` for stat-verified fast repeat runs
+  fork test, and(not(out-given), and(is-equal(input/remote, <>), and(is-equal(run/env, <node>), and(not(boot-merged-forced()), is-above(plan/files/length, 0)))))
+    hold
+      save tracked, like list, like text
+        make list
+      tracked/push(run/entry)
+      walk plan/files
+        take one, like text
+        tracked/push(one)
+      save base-deck, path-join(run/base-dir, <deck.tree>)
+      fork test, path-exists(base-deck)
+        hold
+          tracked/push(base-deck)
+      save root-deck, path-join(run/project-root, <deck.tree>)
+      fork test, and(is-unequal(root-deck, base-deck), path-exists(root-deck))
+        hold
+          tracked/push(root-deck)
+      save host-env, path-join(run/base-dir, <bind/host/base.tree>)
+      fork test, path-exists(host-env)
+        hold
+          tracked/push(host-env)
+      walk inlined-paths
+        take one, like text
+        tracked/push(one)
+      write-boot-latest
+        bind manifest-path, boot-latest-path(run/project-root)
+        bind entry, run/entry
+        bind env, run/env
+        bind mode, boot-current-mode()
+        bind run-file, run-file
+        bind cli, cli
+        bind server, is-server
+        bind bin-name, run/bin-name
+        bind files, tracked
+  back make(some, make(built-run, bind(run, run-file), bind(cli, cli), bind(server, is-server)))
 
 task write-plan
   take plan, like boot-plan

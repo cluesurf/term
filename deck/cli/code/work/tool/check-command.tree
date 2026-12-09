@@ -21,6 +21,13 @@
 
 load @term/base/list
   find list
+  find sort, name base-sort
+
+load @term/base/ordering
+  find from-texts, name base-text-order
+
+load @term/base/text
+  find starts-with
 
 load @term/base/maybe
   find maybe
@@ -55,6 +62,9 @@ load @term/cli/work/build/project-search
 
 load @term/cli/work/build/build-input
   find buildable
+
+load @term/cli/work/build/tree-finding
+  find find-tree-files
 
 load @term/cli/work/output/printer
   find count
@@ -123,7 +133,7 @@ task scan-import-paths
 # callees)
 form scan-ask
   link root, like text
-  link file, like text
+  link file, like maybe, like text
   link fix, like boolean
   link back, like text
   link sandbox
@@ -449,22 +459,264 @@ task resolve-sandbox-policy
       back policy-with-allow(base-policy, allow-list)
   back base-policy
 
-task call-scan
+# project `.tree` source files to check when no single file was named: excludes `.base/`, `node_modules/`, `host/`,
+# `.git/`, `link/`, `tmp/`, `target/`, `test/`, manifests, lockfiles, role files, and shelved drafts
+task discover-project-files
+  take root, like text
+  like list, like text
+  mark private
+
+  save found, find-tree-files(root, <node>, root)
+  save out, like list, like text
+    make list
+  walk found
+    take file
+    save rel, relative-path(root, file)
+    fork test, or(starts-with(rel, <test/>), starts-with(rel, <target/>))
+      hold
+        turn next
+    out/push(file)
+  back base-sort(out, base-text-order)
+
+task is-sandbox-active
+  take input, like scan-ask
+  like boolean
+  mark private
+
+  save has-sandbox, false
+  sift input/sandbox
+    case some
+      link chosen-sandbox
+      fork test, is-unequal(chosen-sandbox, <false>)
+        hold
+          save has-sandbox, true
+    case none
+      save has-sandbox, false
+  back or(has-sandbox, or(is-above(input/allow/length, 0), input/audit-capabilities))
+
+task project-json-answer
+  take ok, like boolean
+  take file-count, like number
+  take diagnostics, like list, like text
+  take fixing, like boolean
+  take applied, like list, like fix
+  take refused, like list, like refusal
+  like text
+  mark private
+
+  save more, <>
+  fork test, fixing
+    hold
+      save titles, make list
+      walk applied
+        take one, like fix
+        titles/push(scan-quoted(one/title))
+      save refusals, make list
+      walk refused
+        take one, like refusal
+        refusals/push(<\{"title":{scan-quoted(one/fix/title)},"reason":{scan-quoted(one/reason)}\}>)
+      save more, <,"applied":{scan-array(titles)},"refused":{scan-array(refusals)}>
+  back <\{"ok":{scan-truth(ok)},"files":{file-count},"diagnostics":{scan-array(diagnostics)}{more}\}>
+
+task call-scan-project
   take input, like scan-ask
   like void
+  mark private
 
   save root, input/root
   save json, is-equal(input/back, <json>)
   save fixing, input/fix
-  save file, resolve-path(root, input/file)
+  save files, discover-project-files(root)
+
+  fork test, is-equal(files/length, 0)
+    hold
+      fork test, json
+        hold
+          print-data(<\{"ok":true,"files":0,"diagnostics":[]\}\n>)
+        miss
+          open-typed-run(make(run-opening, bind(verb, <check>), bind(root, root), bind(facts, make list), bind(counts, no-tallies())))
+          scan-close(<No .tree files found to check>, no-tallies(), <>)
+      back
+
+  save include-all-warnings, or(input/all-warnings, is-showing-all())
+  save sandbox-active, is-sandbox-active(input)
+  save policy, make-sandbox-policy(<pure>)
+  fork test, sandbox-active
+    hold
+      save policy
+        call resolve-sandbox-policy
+          bind root, root
+          bind sandbox-opt, input/sandbox
+          bind allow-list, input/allow
+
+  save overall-ok, true
+  save all-applied, like list, like fix
+    make list
+  save all-refused, like list, like refusal
+    make list
+  save all-problems, like list, like problem-entry
+    make list
+  save all-shaped, like list, like text
+    make list
+  save audit-texts, like list, like text
+    make list
+  save errors, 0
+  save warnings, 0
+  save sure-count, 0
+
+  walk files
+    take file
+    save one, scan-once(root, file)
+    save diagnostics, filter-scan-diagnostics(root, file, one/diagnostics, include-all-warnings)
+
+    save round, 0
+    walk test
+      hook test, and(fixing, is-below(round, 4))
+      hook hold
+        save round, add(round, 1)
+        save sure, sure-fixes(root, file, diagnostics, one)
+        fork test, is-equal(sure/length, 0)
+          hold
+            halt
+        save done, apply-fixes(one/source, sure)
+        walk done/refused
+          take each, like refusal
+          all-refused/push(each)
+        save written, done/applied
+        fork test, is-equal(written/length, 0)
+          hold
+            halt
+        walk written
+          take each, like fix
+          all-applied/push(each)
+        scan-write(file, done/text)
+        save one, scan-once(root, file)
+        save diagnostics, filter-scan-diagnostics(root, file, one/diagnostics, include-all-warnings)
+
+    fork test, not(one/ok)
+      hold
+        save overall-ok, false
+
+    fork test, sandbox-active
+      hold
+        save checked-sandbox
+          call check-sandbox-unit
+            bind file, file
+            bind source-text, one/source
+            bind policy, policy
+            bind deck, <root>
+        walk checked-sandbox/findings
+          take sb-finding, like sandbox-finding
+          diagnostics/push(finding-to-diagnostic(sb-finding))
+        fork test, not(checked-sandbox/ok)
+          hold
+            save overall-ok, false
+        fork test, input/audit-capabilities
+          hold
+            save rendered, format-capability-audit(checked-sandbox/audit)
+            fork test, is-unequal(rendered, <>)
+              hold
+                audit-texts/push(rendered)
+
+    fork test, json
+      hold
+        walk diagnostics
+          take d, like diagnostic
+          all-shaped/push(scan-json-diagnostic(root, d, fixes-for(root, file, d, one)))
+      miss
+        walk diagnostics
+          take d, like diagnostic
+          fork test, is-equal(d/file, file)
+            hold
+              all-problems/push(make(problem-entry, bind(diagnostic, d), bind(text, one/text)))
+            miss
+              all-problems/push(make(problem-entry, bind(diagnostic, d)))
+          fork test, is-equal(severity-text(d/severity), <error>)
+            hold
+              save errors, add(errors, 1)
+            miss
+              save warnings, add(warnings, 1)
+        fork test, not(fixing)
+          hold
+            save sure-count, add(sure-count, sure-fixes(root, file, diagnostics, one)/length)
+
+  fork test, json
+    hold
+      print-data(<{project-json-answer(overall-ok, files/length, all-shaped, fixing, all-applied, all-refused)}\n>)
+      fork test, not(overall-ok)
+        hold
+          set-exit-code(1)
+      back
+
+  save opening-counts, make list
+  opening-counts/push(count(files/length, <files>, <file>))
+  open-typed-run(make(run-opening, bind(verb, <check>), bind(root, root), bind(facts, make list), bind(counts, opening-counts)))
+  walk all-applied
+    take each, like fix
+    report-typed(make-typed-item(make(item-input, bind(glyph, <changed>), bind(kind, <change>), bind(verb, <fix>), bind(subject, each/title))))
+  walk all-refused
+    take refusal, like refusal
+    save fields, make list
+    fields/push(field(<why>, refusal/reason))
+    report-typed(make-typed-item(make(item-input, bind(glyph, <warning>), bind(kind, <problem>), bind(verb, <fix>), bind(subject, <Not applied: {refusal/fix/title}>), bind(fields, fields))))
+
+  report-problems(all-problems, root)
+  fork test, and(input/audit-capabilities, is-above(audit-texts/length, 0))
+    hold
+      walk audit-texts
+        take audit-line
+        print-data(<{audit-line}\n>)
+
+  save counts, make list
+  counts/push(count(files/length, <files>, <file>))
+  fork test, is-above(all-applied/length, 0)
+    hold
+      counts/push(count(all-applied/length, <fixes applied>, <fix applied>))
+  fork test, is-above(errors, 0)
+    hold
+      counts/push(count(errors, <errors>, <error>))
+  fork test, is-above(warnings, 0)
+    hold
+      counts/push(count(warnings, <warnings>, <warning>))
+
+  save verdict, <Project does not check>
+  fork test, overall-ok
+    hold
+      save verdict, <All {files/length} files check>
+      fork test, is-equal(files/length, 1)
+        hold
+          save verdict, <1 file checks>
+  fork test, and(not(overall-ok), is-equal(errors, 0))
+    hold
+      set-exit-code(1)
+  fork test, is-above(sure-count, 0)
+    hold
+      save which, <the {sure-count} sure fixes>
+      fork test, is-equal(sure-count, 1)
+        hold
+          save which, <the one sure fix>
+      scan-close(verdict, counts, <term check --fix, which applies {which}>)
+      back
+  scan-close(verdict, counts, <>)
+
+task call-scan-single
+  take input, like scan-ask
+  take target-file, like text
+  like void
+  mark private
+
+  save root, input/root
+  save json, is-equal(input/back, <json>)
+  save fixing, input/fix
+  save file, resolve-path(root, target-file)
   save facts, make list
-  facts/push(input/file)
+  facts/push(target-file)
 
   fork test, not(path-exists(file))
     hold
       fork test, json
         hold
-          print-data(<\{"ok":false,"error":"not-found","file":{scan-quoted(input/file)}\}\n>)
+          print-data(<\{"ok":false,"error":"not-found","file":{scan-quoted(target-file)}\}\n>)
           set-exit-code(1)
         miss
           open-typed-run(make(run-opening, bind(verb, <check>), bind(root, root), bind(facts, facts), bind(counts, no-tallies())))
@@ -476,7 +728,7 @@ task call-scan
           save fields, make list
           fields/push(field(<looked>, looked))
           report-typed(make-typed-item(make(item-input, bind(glyph, <failed>), bind(kind, <problem>), bind(subject, <There is no such file>), bind(fields, fields))))
-          scan-close(<Nothing scanned>, no-tallies(), <>)
+          scan-close(<Nothing checked>, no-tallies(), <>)
       back
 
   save include-all-warnings, or(input/all-warnings, is-showing-all())
@@ -511,16 +763,7 @@ task call-scan
       save diagnostics, filter-scan-diagnostics(root, file, one/diagnostics, include-all-warnings)
 
   save overall-ok, one/ok
-  save has-sandbox, false
-  sift input/sandbox
-    case some
-      link chosen-sandbox
-      fork test, is-unequal(chosen-sandbox, <false>)
-        hold
-          save has-sandbox, true
-    case none
-      save has-sandbox, false
-  save sandbox-active, or(has-sandbox, or(is-above(input/allow/length, 0), input/audit-capabilities))
+  save sandbox-active, is-sandbox-active(input)
   save audit-text, <>
   fork test, sandbox-active
     hold
@@ -602,16 +845,33 @@ task call-scan
   fork test, is-above(warnings, 0)
     hold
       counts/push(count(warnings, <warnings>, <warning>))
-  save verdict, <{input/file} does not check>
+  save verdict, <{target-file} does not check>
   fork test, overall-ok
     hold
-      save verdict, <{input/file} checks>
+      save verdict, <{target-file} checks>
   fork test, is-above(sure-count, 0)
     hold
       save which, <the {sure-count} sure fixes>
       fork test, is-equal(sure-count, 1)
         hold
           save which, <the one sure fix>
-      scan-close(verdict, counts, <term check {input/file} --fix, which applies {which}>)
+      scan-close(verdict, counts, <term check {target-file} --fix, which applies {which}>)
       back
   scan-close(verdict, counts, <>)
+
+task call-scan
+  take input, like scan-ask
+  like void
+
+  save target-file, <>
+  sift input/file
+    case some
+      link given
+      save target-file, given
+    case none
+      save target-file, <>
+  fork test, is-equal(target-file, <>)
+    hold
+      call-scan-project(input)
+      back
+  call-scan-single(input, target-file)

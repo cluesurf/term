@@ -504,9 +504,22 @@ task stat-line
 
   back <{full}:{stat/size}:{round-down(stat/changed)}>
 
+# Whether `root` is a compiler source checkout (holding the compiler's own sources) rather than an installed release
+# payload (which ships only stdlib/library `.tree` files plus `parser/diagnostic.tree`, never the compiler).
+task has-compiler-sources
+  take root, like text
+  like boolean
+  mark private
+
+  fork test, is-equal(root, <>)
+    hold
+      back false
+  back path-exists(path-join(root, <deck/compiler/code/compile/cache-store.tree>))
+
 # Fingerprint the compiler's own SOURCE, by path, size and mtime: the same from the CLI, from `tsx` and from a worker.
 # A KIND IS FINGERPRINTED AGAINST ONLY THE CODE THAT CAN REACH IT (compile/cache-scope.tree); without a kind (the empty
-# text), every `.ts` under the compiler's folders.
+# text), every `.ts` under the compiler's folders. Returns the empty text in an installed release (no compiler sources
+# beside `package.json`), so installed binaries never bake machine paths or extraction mtimes into cache keys.
 #
 # Diverges: original, a listed file by its lstat; new, by its stat. Reason: @term/base answers a size and a change time
 # only through `stat`, and the listed files are the compiler's own sources, which are never links
@@ -515,7 +528,7 @@ task compiler-source-hash
   like text
 
   save root, package-root()
-  fork test, is-equal(root, <>)
+  fork test, not(has-compiler-sources(root))
     hold
       back <>
   save parts, make list
@@ -636,17 +649,6 @@ task hash-running-file
       take stat-problem
       back <>
 
-task compiler-code-hash
-  take kind, like text
-  like text
-  mark private
-
-  save source, compiler-source-hash(kind)
-  fork test, is-equal(source, <>)
-    hold
-      back running-file-hash()
-  back source
-
 # the package version, `0` when it cannot be read
 task package-version
   like text
@@ -666,8 +668,25 @@ task package-version
     take problem
     back <0>
 
-# The fingerprint of the running compiler FOR ONE CACHE KIND (every kind when none is given, the empty text): the
-# cache-format epoch, the package version and the code's fingerprint. Memoized per kind
+# The platform-independent cache version key for an installed release's immutable pre-warmed stdlib cache:
+# `<cache-epoch>:<package-version>` (for example `27:3.0.2`), identical across all 5 release platforms so one
+# pre-warmed `cache/stdlib/` directory built during release staging hits on darwin, linux, and windows alike.
+task stdlib-cache-version
+  take pkg-version, like text, fall <>
+  like text
+
+  save ver, pkg-version
+  fork test, is-equal(ver, <>)
+    hold
+      save ver, package-version()
+  back <{cache-epoch()}:{ver}>
+
+# The fingerprint of the running compiler FOR ONE CACHE KIND (every kind when none is given, the empty text):
+# - in a source checkout: `<epoch>:<package-version>:<compiler-source-hash>` (invalidates on every compiler edit)
+# - in an installed release (`package.json` version present, no compiler sources): `<epoch>:<package-version>`
+#   (platform-independent across all 5 release tarballs so `<install-root>/cache/stdlib/` hits on fresh installs)
+# - in a standalone binary with no `package.json`: `<epoch>:0:<running-file-hash>`
+# Memoized per kind
 task compiler-version
   take kind, like text, fall <>
   like text
@@ -679,7 +698,18 @@ task compiler-version
   fork test, versions/has(at)
     hold
       back versions/get(at)
-  save version, <{cache-epoch()}:{package-version()}:{compiler-code-hash(kind)}>
+  save pkg-ver, package-version()
+  save source, compiler-source-hash(kind)
+  save version, <>
+  fork test, is-unequal(source, <>)
+    hold
+      save version, <{cache-epoch()}:{pkg-ver}:{source}>
+    miss
+      fork test, is-unequal(pkg-ver, <0>)
+        hold
+          save version, stdlib-cache-version(pkg-ver)
+        miss
+          save version, <{cache-epoch()}:{pkg-ver}:{running-file-hash()}>
   save versions/{at}, version
   back version
 
@@ -746,6 +776,46 @@ task bundled-stdlib-dir
           back make none
       back existing-bundled-stdlib-cache(install)
 
+# Build a read-only fallback store over `<stdlib-dir>` for shared kinds (`mill` and `unit`), reading entries without
+# ever calling `sweep`, writing `.budget`, or mutating the install directory.
+task make-stdlib-fallback
+  take stdlib-dir, like text
+  take version-of
+    like task
+      take kind, like text
+      like text
+  like read-only-store
+  mark private
+
+  save stdlib-state, make-disk-state(stdlib-dir, version-of)
+  save reader
+    task
+      take kind, like text
+      take key, like text
+      like maybe, like text
+      fork test, is-shared-kind(kind)
+        hold
+          back load-entry-read-only(stdlib-state, kind, key)
+      back make none
+  back make(read-only-store, bind(read, reader))
+
+# Build a read-only fallback store over `<install-root>/cache/stdlib` when that folder exists on disk, else `none`.
+task stdlib-fallback-store
+  take install-root, like text
+  take version-of
+    like task
+      take kind, like text
+      like text
+  like maybe, like read-only-store
+
+  sift existing-bundled-stdlib-cache(install-root)
+    case some
+      link stdlib-dir
+      save ro, make-stdlib-fallback(stdlib-dir, version-of)
+      back make(some, ro)
+    case none
+      back make none
+
 # Build the list of read-only fallback stores for shared kinds (`mill` and `unit`), reading from the install-bundled
 # pre-warmed stdlib cache without ever calling `sweep`, writing `.budget`, or mutating the install directory.
 task bundled-stdlib-fallbacks
@@ -761,17 +831,7 @@ task bundled-stdlib-fallbacks
   sift bundled-stdlib-dir()
     case some
       link stdlib-dir
-      save stdlib-state, make-disk-state(stdlib-dir, version-of)
-      save reader
-        task
-          take kind, like text
-          take key, like text
-          like maybe, like text
-          fork test, is-shared-kind(kind)
-            hold
-              back load-entry-read-only(stdlib-state, kind, key)
-          back make none
-      fallbacks/push(make(read-only-store, bind(read, reader)))
+      fallbacks/push(make-stdlib-fallback(stdlib-dir, version-of))
       back fallbacks
     case none
       back fallbacks

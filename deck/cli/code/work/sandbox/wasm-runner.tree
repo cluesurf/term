@@ -1,0 +1,456 @@
+# Wasmtime fuel- and memory-metered sandbox runner for `--target wasm`.
+#
+# Wraps the `wasmtime` CLI runtime cleanly with deterministic instruction fuel, linear memory
+# ceilings, epoch interruption, explicit scoped preopened directories (`--dir <guest>::<host>`),
+# wall-clock timeouts, and stdout/stderr byte caps. Under the `pure` profile, zero directories,
+# zero environment variables, zero `--inherit-env`, and zero `--inherit-network` are ever granted.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find contains
+  find substring
+  find char-count
+  find trim
+  find to-lower-case
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/process/run
+  find run, name run-process
+  find run-result
+  find command-absence
+  find command-timeout
+
+# ---- public forms ----
+
+# Execution policy for a sandboxed WebAssembly module run via `wasmtime`.
+form wasm-policy
+  link profile, like text
+  link fuel-limit, like number
+  link max-memory-mb, like number
+  link timeout-ms, like number
+  link allow-dirs, like list, like text
+  link allow-env, like list, like text
+  link wasi-target, like text
+  link max-output-bytes
+    like number
+    fall 1048576
+
+# Outcome of executing a WebAssembly module inside `wasmtime`.
+form wasm-run-result
+  link ok, like boolean
+  link exit-code, like number
+  link stdout, like text
+  link stderr, like text
+  link truncated, like boolean
+  link timed-out, like boolean
+  link code, like text
+  link error, like text
+
+# ---- internal helpers ----
+
+form capped-text
+  link text, like text
+  link truncated, like boolean
+
+task copy-texts
+  take items, like list, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  walk items
+    take one, like text
+    out/push(one)
+  back out
+
+task normalize-wasi-target
+  take target, like text
+  like text
+  mark private
+
+  fork test, is-equal(target, <wasm32-wasip2>)
+    hold
+      back <wasm32-wasip2>
+  back <wasm32-unknown-unknown>
+
+task effective-output-cap
+  take limit, like number
+  like number
+  mark private
+
+  fork test, is-below(limit, 1)
+    hold
+      back 1048576
+  back limit
+
+# Cap a UTF-8 string to at most `max-bytes` bytes without splitting a multi-byte character.
+task cap-text-bytes
+  take value, like text
+  take max-bytes, like number
+  like capped-text
+  mark private
+
+  save total-bytes, bytes-length(bytes-from-text(value))
+  fork test, is-maximum(total-bytes, max-bytes)
+    hold
+      back
+        make capped-text
+          bind text, value
+          bind truncated, false
+
+  # Binary search over code-point prefix length to find the longest prefix fitting in `max-bytes`.
+  save lo, 0
+  save hi, char-count(value)
+  save budget, add(hi, 1)
+  walk test
+    down budget
+    hook test, and(is-above(budget, 0), is-below(lo, hi))
+    hook hold
+      save budget, subtract(budget, 1)
+      save mid, divide(add(add(lo, hi), 1), 2)
+      save piece, substring(value, 0, mid)
+      fork test, is-maximum(bytes-length(bytes-from-text(piece)), max-bytes)
+        hold
+          save lo, mid
+        miss
+          save hi, subtract(mid, 1)
+
+  back
+    make capped-text
+      bind text, substring(value, 0, lo)
+      bind truncated, true
+
+task wasmtime-install-hint
+  like text
+  mark private
+
+  back <wasmtime runtime not found on PATH. Install it from https://wasmtime.dev/ (curl https://wasmtime.dev/install.sh -sSf | bash) or via `brew install wasmtime`, or set TERM_WASMTIME.>
+
+# ---- policy constructors ----
+
+# Build the default `wasm-policy` for a named profile (`pure` or `plugin`).
+# Any unrecognized profile fails closed to `pure`.
+task default-wasm-policy
+  take profile, like text
+  like wasm-policy
+
+  save empty-dirs, make list
+  save empty-env, make list
+
+  fork test, is-equal(profile, <plugin>)
+    hold
+      back
+        make wasm-policy
+          bind profile, <plugin>
+          bind fuel-limit, 50000000
+          bind max-memory-mb, 128
+          bind timeout-ms, 10000
+          bind allow-dirs, empty-dirs
+          bind allow-env, empty-env
+          bind wasi-target, <wasm32-wasip2>
+          bind max-output-bytes, 1048576
+
+  back
+    make wasm-policy
+      bind profile, <pure>
+      bind fuel-limit, 10000000
+      bind max-memory-mb, 64
+      bind timeout-ms, 5000
+      bind allow-dirs, empty-dirs
+      bind allow-env, empty-env
+      bind wasi-target, <wasm32-unknown-unknown>
+      bind max-output-bytes, 1048576
+
+# Return a copy of `policy` with explicitly scoped directory grants (`<guest>::<host>` or `<host>`).
+# Under `pure`, directory grants are always ignored (fail-closed).
+task wasm-policy-with-dirs
+  take policy, like wasm-policy
+  take dirs, like list, like text
+  like wasm-policy
+
+  save next-dirs, make list
+  fork test, is-unequal(policy/profile, <pure>)
+    hold
+      save next-dirs, copy-texts(dirs)
+
+  back
+    make wasm-policy
+      bind profile, policy/profile
+      bind fuel-limit, policy/fuel-limit
+      bind max-memory-mb, policy/max-memory-mb
+      bind timeout-ms, policy/timeout-ms
+      bind allow-dirs, next-dirs
+      bind allow-env, copy-texts(policy/allow-env)
+      bind wasi-target, policy/wasi-target
+      bind max-output-bytes, policy/max-output-bytes
+
+# Return a copy of `policy` with explicit scoped environment entries (`KEY=VALUE` or `KEY`).
+# Under `pure`, environment grants are always ignored (fail-closed).
+task wasm-policy-with-env
+  take policy, like wasm-policy
+  take env-entries, like list, like text
+  like wasm-policy
+
+  save next-env, make list
+  fork test, is-unequal(policy/profile, <pure>)
+    hold
+      save next-env, copy-texts(env-entries)
+
+  back
+    make wasm-policy
+      bind profile, policy/profile
+      bind fuel-limit, policy/fuel-limit
+      bind max-memory-mb, policy/max-memory-mb
+      bind timeout-ms, policy/timeout-ms
+      bind allow-dirs, copy-texts(policy/allow-dirs)
+      bind allow-env, next-env
+      bind wasi-target, policy/wasi-target
+      bind max-output-bytes, policy/max-output-bytes
+
+# Return a copy of `policy` with updated fuel, memory, and timeout limits.
+task wasm-policy-with-limits
+  take policy, like wasm-policy
+  take fuel-limit, like number
+  take max-memory-mb, like number
+  take timeout-ms, like number
+  like wasm-policy
+
+  back
+    make wasm-policy
+      bind profile, policy/profile
+      bind fuel-limit, fuel-limit
+      bind max-memory-mb, max-memory-mb
+      bind timeout-ms, timeout-ms
+      bind allow-dirs, copy-texts(policy/allow-dirs)
+      bind allow-env, copy-texts(policy/allow-env)
+      bind wasi-target, policy/wasi-target
+      bind max-output-bytes, policy/max-output-bytes
+
+# ---- argv builders ----
+
+# Construct hardened `wasmtime run` CLI arguments enforcing deterministic fuel,
+# linear memory cap (`max-memory-size`), epoch interruption, and explicit scoped grants.
+# Never emits `--inherit-env` or `--inherit-network`, and emits zero `--dir`/`--env` under `pure`.
+task build-wasmtime-args
+  take wasm-path, like text
+  take policy, like wasm-policy
+  take program-args, like list, like text
+  like list, like text
+
+  save fuel, policy/fuel-limit
+  fork test, is-below(fuel, 1)
+    hold
+      save fuel, 1
+
+  save mem-mb, policy/max-memory-mb
+  fork test, is-below(mem-mb, 1)
+    hold
+      save mem-mb, 1
+  save max-mem-bytes, multiply(mem-mb, 1048576)
+
+  save args, make list
+  args/push(<run>)
+  args/push(<--fuel>)
+  args/push(<{fuel}>)
+  args/push(<-W>)
+  args/push(<max-memory-size={max-mem-bytes}>)
+  args/push(<-W>)
+  args/push(<epoch-interruption=y>)
+
+  fork test, is-unequal(policy/profile, <pure>)
+    hold
+      walk policy/allow-dirs
+        take dir-spec, like text
+        save cleaned, trim(dir-spec)
+        fork test, is-unequal(cleaned, <>)
+          hold
+            args/push(<--dir>)
+            fork test, contains(cleaned, <::>)
+              hold
+                args/push(cleaned)
+              miss
+                args/push(<{cleaned}::{cleaned}>)
+
+      walk policy/allow-env
+        take env-spec, like text
+        save cleaned, trim(env-spec)
+        fork test, is-unequal(cleaned, <>)
+          hold
+            args/push(<--env>)
+            args/push(cleaned)
+
+  args/push(wasm-path)
+
+  fork test, is-above(program-args/length, 0)
+    hold
+      args/push(<-->)
+      walk program-args
+        take one, like text
+        args/push(one)
+
+  back args
+
+# Construct `cargo build --release --target <wasi-target>` arguments for compiling a
+# generated Rust crate to a sandboxed WebAssembly module.
+task build-cargo-wasm-args
+  take manifest-path, like text
+  take policy, like wasm-policy
+  like list, like text
+
+  save target, normalize-wasi-target(policy/wasi-target)
+  save args, make list
+  args/push(<build>)
+  args/push(<--release>)
+  args/push(<--target>)
+  args/push(target)
+
+  save cleaned-manifest, trim(manifest-path)
+  fork test, is-unequal(cleaned-manifest, <>)
+    hold
+      args/push(<--manifest-path>)
+      args/push(cleaned-manifest)
+
+  back args
+
+# ---- runtime execution ----
+
+# Run a compiled `.wasm` module under `wasmtime` with fuel metering, memory caps,
+# wall-clock timeout (`policy/timeout-ms`), and stdout/stderr byte caps.
+task run-wasm-sandboxed
+  take wasm-path, like text
+  take policy, like wasm-policy
+  take program-args, like list, like text
+  like wasm-run-result
+  mark async
+
+  fork test, is-equal(trim(wasm-path), <>)
+    hold
+      back
+        make wasm-run-result
+          bind ok, false
+          bind exit-code, 2
+          bind stdout, <>
+          bind stderr, <>
+          bind truncated, false
+          bind timed-out, false
+          bind code, <sandbox/wasm-invalid-path>
+          bind error, <wasm module path is empty>
+
+  save tool-path, find-tool(<wasmtime>)
+  fork test, is-equal(tool-path, <>)
+    hold
+      back
+        make wasm-run-result
+          bind ok, false
+          bind exit-code, 127
+          bind stdout, <>
+          bind stderr, <>
+          bind truncated, false
+          bind timed-out, false
+          bind code, <sandbox/wasmtime-missing>
+          bind error, wasmtime-install-hint()
+
+  save argv, build-wasmtime-args(wasm-path, policy, program-args)
+  save timeout-ms, policy/timeout-ms
+  fork test, is-below(timeout-ms, 1)
+    hold
+      save timeout-ms, 5000
+  save out-cap, effective-output-cap(policy/max-output-bytes)
+
+  fork
+    mark unsafe
+    save res
+      call run-process
+        bind command, tool-path
+        bind argument-list, argv
+        bind directory, <>
+        bind limit, timeout-ms
+        bind group, true
+        wait true
+
+    save capped-out, cap-text-bytes(res/output, out-cap)
+    save capped-err, cap-text-bytes(res/error, out-cap)
+    save was-truncated, or(capped-out/truncated, capped-err/truncated)
+
+    fork test, is-equal(res/code, 0)
+      hold
+        back
+          make wasm-run-result
+            bind ok, true
+            bind exit-code, 0
+            bind stdout, capped-out/text
+            bind stderr, capped-err/text
+            bind truncated, was-truncated
+            bind timed-out, false
+            bind code, <ok>
+            bind error, <>
+
+    save lower-err, to-lower-case(capped-err/text)
+    save trap-code, <sandbox/wasm-trap>
+    save trap-msg, <wasm module trapped or exited non-zero>
+    fork test, contains(lower-err, <fuel>)
+      hold
+        save trap-code, <sandbox/wasm-fuel-exhausted>
+        save trap-msg, <wasm execution exhausted its fuel budget>
+    fork test, or(contains(lower-err, <memory>), contains(lower-err, <allocation>))
+      hold
+        save trap-code, <sandbox/wasm-memory-limit>
+        save trap-msg, <wasm execution exceeded its linear memory limit>
+
+    back
+      make wasm-run-result
+        bind ok, false
+        bind exit-code, res/code
+        bind stdout, capped-out/text
+        bind stderr, capped-err/text
+        bind truncated, was-truncated
+        bind timed-out, false
+        bind code, trap-code
+        bind error, trap-msg
+  halt take
+    take problem
+    sift problem
+      case command-timeout
+        save capped-out, cap-text-bytes(output, out-cap)
+        save capped-err, cap-text-bytes(error, out-cap)
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 124
+            bind stdout, capped-out/text
+            bind stderr, capped-err/text
+            bind truncated, or(capped-out/truncated, capped-err/truncated)
+            bind timed-out, true
+            bind code, <sandbox/wasm-timeout>
+            bind error, <wasm execution exceeded wall-clock timeout>
+      case command-absence
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 127
+            bind stdout, <>
+            bind stderr, <>
+            bind truncated, false
+            bind timed-out, false
+            bind code, <sandbox/wasmtime-missing>
+            bind error, wasmtime-install-hint()
+      miss
+        back
+          make wasm-run-result
+            bind ok, false
+            bind exit-code, 1
+            bind stdout, <>
+            bind stderr, <>
+            bind truncated, false
+            bind timed-out, false
+            bind code, <sandbox/wasm-runtime-error>
+            bind error, <wasmtime execution failed>
