@@ -275,6 +275,7 @@ load @term/cli/work/output/printer
   find open-typed-run
   find report-typed
   find close-typed-run
+  find show-build-progress
 
 load @term/cli/work/output/diagnostic-report
   find problem-entry
@@ -1767,12 +1768,16 @@ task call-boot
   # mode the line does not name falls back to `NODE_ENV`. The some arm first (trap T-1085)
   save mode, <>
   save entry, input/entry
+  save extra-slot, <>
   sift input/mode
     case some
       # named `asked`, never `read`: @term/base/file/blocking's `read` is loaded under another name (traps T-1513)
       save asked, read-boot-mode(input/mode, input/entry)
       save mode, asked/mode
       save entry, asked/entry
+      fork test, is-equal(mode, <>)
+        hold
+          save extra-slot, value-or-empty(input/entry)
     case none
       save nothing, 0
   fork test, is-equal(mode, <>)
@@ -1804,7 +1809,7 @@ task call-boot
       save asked, make(boot-ask, bind(root, input/root), bind(mode, input/mode), bind(entry, entry), bind(env, input/env), bind(port, input/port), bind(remote, input/remote), bind(remote-token, input/remote-token), bind(args, input/args), bind(out, input/out), bind(sandbox, input/sandbox), bind(allow-read, input/allow-read), bind(allow-write, input/allow-write), bind(allow-net, input/allow-net))
       fork
         mark unsafe
-        boot-entry(asked, owned)
+        boot-entry(asked, owned, extra-slot)
       halt take
         take error
         fail-raised-run(error, input/root)
@@ -1812,6 +1817,7 @@ task call-boot
 task boot-entry
   take input, like boot-ask
   take owned, like boolean
+  take extra-slot, like text
   like void
   mark async
   mark private
@@ -1819,21 +1825,44 @@ task boot-entry
   save cwd, input/root
   save project-root, find-project-root(cwd)
   # find-entry reads a named entry as text, and none as the empty text, as it read undefined
-  save entry, text-of(find-entry(cwd, value-or-empty(input/entry)))
+  save given-entry, value-or-empty(input/entry)
+  save entry, text-of(find-entry(cwd, given-entry))
   save there, false
   fork test, is-unequal(entry, <>)
     hold
-      save there, path-exists(entry)
+      fork test, and(path-exists(entry), or(ends-with(entry, <.tree>), ends-with(entry, <.wasm>)))
+        hold
+          save there, true
+  save effective-input, input
+  # When `term run "foo"` (or `term run "foo" code`) passes bare arguments without `--`, and the first word is not a
+  # `.tree`/`.wasm` file or task, fall back to the project's `deck.tree` `boot` entry and forward those words as CLI args.
+  fork test, and(not(there), and(is-unequal(given-entry, <>), and(not(ends-with(given-entry, <.tree>)), not(ends-with(given-entry, <.wasm>)))))
+    hold
+      save fallback, text-of(find-entry(cwd, <>))
+      fork test, and(is-unequal(fallback, <>), path-exists(fallback))
+        hold
+          save forwarded, like list, like text
+            make list
+          forwarded/push(given-entry)
+          fork test, is-unequal(extra-slot, <>)
+            hold
+              forwarded/push(extra-slot)
+          walk input/args
+            take existing-arg
+            forwarded/push(existing-arg)
+          save entry, fallback
+          save there, true
+          save effective-input, make(boot-ask, bind(root, input/root), bind(mode, input/mode), bind(entry, make none), bind(env, input/env), bind(port, input/port), bind(remote, input/remote), bind(remote-token, input/remote-token), bind(args, forwarded), bind(out, input/out), bind(sandbox, input/sandbox), bind(allow-read, input/allow-read), bind(allow-write, input/allow-write), bind(allow-net, input/allow-net))
   fork test, there
     hold
       # Direct WebAssembly execution via `--sandbox=wasm` on a `.wasm` entry
-      fork test, and(is-equal(parse-sandbox-mode(input/sandbox), <wasm>), ends-with(entry, <.wasm>))
+      fork test, and(is-equal(parse-sandbox-mode(effective-input/sandbox), <wasm>), ends-with(entry, <.wasm>))
         hold
           fork test, owned
             hold
               close-typed-run(make(run-closing, bind(verdict, <wasm sandbox>), bind(counts, no-tallies()), bind(silent, true)))
-          save pol, boot-sandbox-policy(input, <>, cwd, <>)
-          save wres, run-sandboxed-wasm(entry, pol, input/args)
+          save pol, boot-sandbox-policy(effective-input, <>, cwd, <>)
+          save wres, run-sandboxed-wasm(entry, pol, effective-input/args)
           fork test, is-unequal(wres/stdout, <>)
             hold
               print-data-out(wres/stdout)
@@ -1846,7 +1875,7 @@ task boot-entry
           end-boot(wres/exit-code)
           back
       boot-found
-        bind input, input
+        bind input, effective-input
         bind owned, owned
         bind cwd, cwd
         bind project-root, project-root
@@ -2122,6 +2151,7 @@ task run-server
         take problem
         save ignored, problem
   # the server child, spawned from the APP dir; its lines tagged with the deck's name and ADAPTED (section 15)
+  show-build-progress(<starting {run/bin-name}>, 0, -1)
   save spawned, clock-now()
   boot-spawn-server(run, run-path)
   # `start` once the port takes a connection. Bounded, so a server slow to listen still gets its line, and skipped
@@ -2461,6 +2491,7 @@ task whole-plan
     hold
       save app-dir, text-of(run/app-dir)
       save prod, boot-production()
+      show-build-progress(<bundling styles and client>, 0, -1)
       build-styles(app-dir)
       build-client-bundle(make(client-ask, bind(entry, run/entry), bind(app-dir, app-dir), bind(project-root, project-root), bind(install-root, run/install-root), bind(prod, prod)))
       hash-assets(path-join(app-dir, <build>), prod)
@@ -2501,6 +2532,7 @@ task build-once
   mark private
 
   save started, clock-now()
+  show-build-progress(<compiling {shown-entry(run)}>, 0, -1)
   save plan, failed-plan()
   save whole, true
   fork test, and(is-equal(run/env, <node>), not(boot-merged-forced()))
@@ -2612,6 +2644,7 @@ task bundle-plan
         hold
           banners/push(plan/banner)
       save entry-file, write-plan(plan, cached)
+      show-build-progress(<bundling {shown-entry(run)}>, 0, -1)
       save platform, <node>
       fork test, is-equal(run/env, <browser>)
         hold
