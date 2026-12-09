@@ -1,0 +1,1007 @@
+# The `pattern()` reader: runs ./mine.term through the text grammar engine
+# (deck/compiler/code/compile/mine-text.term)
+# from the baked copy in ./grammar.term, and shapes the matched CST into typed
+# `pattern-node` AST values.
+# Zero ad-hoc character-loop parsing (Rule #53). Browser-safe.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find substring
+  find char-count
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/compiler/parser/tree
+  find parse
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/compile/feed-compile
+  find read-feed-mine-grammar
+
+load @term/compiler/compile/mine-text
+  find mine-engine
+  find mine-match
+  find make-mine-engine
+  find run-mine
+  find match-text
+  find matches-named
+  find match-named
+
+load ./grammar
+  find pattern-grammar-text
+
+load ./form
+  find char-range
+  find pattern-node
+  find pattern-problem
+  find pattern-read
+
+# module-level engine cache (built once)
+host pattern-engine-cache
+  like hash
+    like text
+    like mine-engine
+  make hash
+
+# shared shaper state for sequential capture group numbering and named groups
+form pattern-shape-state
+  mark shared
+  link source, like text
+  link group-count, like number
+  link named-groups
+    like hash
+      like text
+      like number
+  link problems, like list, like pattern-problem
+
+# Build the text grammar engine for `./mine.term`.
+task pattern-engine
+  like mine-engine
+
+  save source
+    make token-source
+      bind file, '@term/grammar/text/pattern/mine.term'
+      bind text, pattern-grammar-text()
+  save parsed, parse(source)
+  save rules, read-feed-mine-grammar(parsed/tree)
+  back make-mine-engine(rules, make hash)
+
+task cached-pattern-engine
+  like mine-engine
+
+  mark private
+
+  fork test, pattern-engine-cache/has('default')
+    hold
+      back pattern-engine-cache/get('default')
+  save engine, pattern-engine()
+  pattern-engine-cache/set('default', engine)
+  back engine
+
+# Parse a `pattern()` regex string through the declarative `mine` mill into a typed
+# `pattern-node` AST.
+task parse-pattern
+  take source, like text
+
+  like pattern-read
+
+  save engine, cached-pattern-engine()
+
+  fork test, is-above(engine/refused/length, 0)
+    hold
+      save problems, make list
+      problems/push
+        make(pattern-problem, bind(at, 0), bind(message, get(engine/refused, 0)), bind hint, 'check @term/grammar/text/pattern/mine.term')
+      back
+        make pattern-read
+          bind source, source
+          bind node, make none
+          bind group-count, 0
+          bind named-groups, make hash
+          bind problems, problems
+  save outcome, run-mine(engine, 'pattern', source)
+
+  sift outcome/match
+    case none
+      save problems, make list
+      problems/push
+        make(pattern-problem, bind(at, outcome/at), bind(message, 'pattern could not be parsed'), bind hint, 'check regex syntax near code point {outcome/at}')
+      back
+        make pattern-read
+          bind source, source
+          bind node, make none
+          bind group-count, 0
+          bind named-groups, make hash
+          bind problems, problems
+    case some
+      link root
+      save st
+        make pattern-shape-state
+          bind source, source
+          bind group-count, 0
+          bind named-groups, make hash
+          bind problems, make list
+      save alt-match, only-named(root, 'alternation')
+      save ast, shape-alternation(st, alt-match, false)
+      fork test, is-above(st/problems/length, 0)
+        hold
+          back
+            make pattern-read
+              bind source, source
+              bind node, make none
+              bind group-count, st/group-count
+              bind named-groups, st/named-groups
+              bind problems, st/problems
+      back
+        make pattern-read
+          bind source, source
+          bind node, make some, ast
+          bind group-count, st/group-count
+          bind named-groups, st/named-groups
+          bind problems, make list
+
+# ---- CST helpers ----
+task only-named
+  take match, like mine-match
+  take rule, like text
+
+  like mine-match
+
+  mark private
+
+  sift match-named(match, rule)
+    case some
+      link found
+      back found
+    case none
+      back match
+
+task has-named
+  take match, like mine-match
+  take rule, like text
+
+  like boolean
+
+  mark private
+
+  sift match-named(match, rule)
+    case some
+      back true
+    case none
+      back false
+
+task text-of
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like text
+
+  mark private
+
+  back match-text(match, st/source)
+
+task parse-decimal-text
+  take s, like text
+
+  like number
+
+  mark private
+
+  save runes, to-runes(s)
+  save acc, 0
+
+  walk runes
+    take c
+    fork test, and(is-minimum(c, 48), is-maximum(c, 57))
+      hold
+        save acc, add(multiply(acc, 10), subtract(c, 48))
+  back acc
+
+task parse-hex-text
+  take s, like text
+
+  like number
+
+  mark private
+
+  save runes, to-runes(s)
+  save acc, 0
+
+  walk runes
+    take c
+    save v, 0
+    fork test, and(is-minimum(c, 48), is-maximum(c, 57))
+      hold
+        save v, subtract(c, 48)
+      miss
+        fork test, and(is-minimum(c, 97), is-maximum(c, 102))
+          hold
+            save v, add(10, subtract(c, 97))
+          miss
+            fork test, and(is-minimum(c, 65), is-maximum(c, 70))
+              hold
+                save v, add(10, subtract(c, 65))
+    save acc, add(multiply(acc, 16), v)
+  back acc
+
+# ---- shorthand & POSIX class expansion (shared with lower.term & vm.term) ----
+task make-range
+  take lo, like number
+  take hi, like number
+
+  like char-range
+
+  mark private
+
+  back
+    make char-range
+      bind low, lo
+      bind high, hi
+
+# Expand a regex shorthand kind (`digit`, `word`, `space`) into positive
+# `char-range` intervals.
+task expand-shorthand-ranges
+  take kind, like text
+
+  like list, like char-range
+
+  save out, make list
+
+  fork test, or(is-equal(kind, 'digit'), is-equal(kind, 'non-digit'))
+    hold
+      out/push(make-range(48, 57))
+      back out
+  fork test, or(is-equal(kind, 'word'), is-equal(kind, 'non-word'))
+    hold
+      out/push(make-range(48, 57))
+      out/push(make-range(65, 90))
+      out/push(make-range(95, 95))
+      out/push(make-range(97, 122))
+      back out
+  fork test, or(is-equal(kind, 'space'), is-equal(kind, 'non-space'))
+    hold
+      out/push(make-range(9, 13))
+      out/push(make-range(32, 32))
+      back out
+  back out
+
+# True when a shorthand kind represents a negated character set (`\D`, `\W`, `\S`).
+task is-negated-shorthand
+  take kind, like text
+
+  like boolean
+
+  back
+    or is-equal(kind, 'non-digit')
+      or(is-equal(kind, 'non-word'), is-equal(kind, 'non-space'))
+
+# Expand a POSIX bracket class name (`alpha`, `digit`, `alnum`, `space`, `upper`,
+# `lower`, `xdigit`, `word`, `punct`, `blank`, `ascii`).
+task expand-posix-ranges
+  take name, like text
+
+  like list, like char-range
+
+  save out, make list
+
+  fork test, is-equal(name, 'digit')
+    hold
+      out/push(make-range(48, 57))
+      back out
+  fork test, is-equal(name, 'lower')
+    hold
+      out/push(make-range(97, 122))
+      back out
+  fork test, is-equal(name, 'upper')
+    hold
+      out/push(make-range(65, 90))
+      back out
+  fork test, is-equal(name, 'alpha')
+    hold
+      out/push(make-range(65, 90))
+      out/push(make-range(97, 122))
+      back out
+  fork test, is-equal(name, 'alnum')
+    hold
+      out/push(make-range(48, 57))
+      out/push(make-range(65, 90))
+      out/push(make-range(97, 122))
+      back out
+  fork test, is-equal(name, 'word')
+    hold
+      out/push(make-range(48, 57))
+      out/push(make-range(65, 90))
+      out/push(make-range(95, 95))
+      out/push(make-range(97, 122))
+      back out
+  fork test, is-equal(name, 'xdigit')
+    hold
+      out/push(make-range(48, 57))
+      out/push(make-range(65, 70))
+      out/push(make-range(97, 102))
+      back out
+  fork test, is-equal(name, 'space')
+    hold
+      out/push(make-range(9, 13))
+      out/push(make-range(32, 32))
+      back out
+  fork test, is-equal(name, 'blank')
+    hold
+      out/push(make-range(9, 9))
+      out/push(make-range(32, 32))
+      back out
+  fork test, is-equal(name, 'ascii')
+    hold
+      out/push(make-range(0, 127))
+      back out
+  fork test, is-equal(name, 'punct')
+    hold
+      out/push(make-range(33, 47))
+      out/push(make-range(58, 64))
+      out/push(make-range(91, 96))
+      out/push(make-range(123, 126))
+      back out
+  back out
+
+# ---- CST -> AST shaping ----
+task shape-alternation
+  take st, like pattern-shape-state
+  take match, like mine-match
+  take reset-groups, like boolean
+
+  like pattern-node
+
+  mark private
+
+  save raw-branches, matches-named(match, 'branch')
+  save start-count, st/group-count
+  save max-count, start-count
+  save out, make list
+
+  walk raw-branches
+    take bm
+    fork test, reset-groups
+      hold
+        save st/group-count, start-count
+    out/push(shape-branch(st, bm))
+    fork test, is-above(st/group-count, max-count)
+      hold
+        save max-count, st/group-count
+  fork test, reset-groups
+    hold
+      save st/group-count, max-count
+  fork test, is-equal(out/length, 0)
+    hold
+      back
+        make pat-empty
+          bind start, match/start
+          bind end, match/end
+  fork test, is-equal(out/length, 1)
+    hold
+      back get(out, 0)
+  back
+    make pat-alt
+      bind start, match/start
+      bind end, match/end
+      bind branches, out
+
+task shape-branch
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save pieces, matches-named(match, 'piece')
+
+  fork test, is-equal(pieces/length, 0)
+    hold
+      back
+        make pat-empty
+          bind start, match/start
+          bind end, match/end
+  save items, make list
+
+  walk pieces
+    take pm
+    items/push(shape-piece(st, pm))
+  fork test, is-equal(items/length, 1)
+    hold
+      back get(items, 0)
+  back
+    make pat-seq
+      bind start, match/start
+      bind end, match/end
+      bind items, items
+
+task shape-piece
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save atom-node, shape-atom(st, only-named(match, 'atom'))
+
+  sift match-named(match, 'quantifier')
+    case none
+      back atom-node
+    case some
+      link qm
+      save min-v, 0
+      save max-v, -1
+      save qkind, only-named(qm, 'quantifier-kind')
+      save qinner, get(qkind/children, 0)
+      fork test, is-equal(qinner/rule, 'quantifier-star')
+        hold
+          save min-v, 0
+          save max-v, -1
+        miss
+          fork test, is-equal(qinner/rule, 'quantifier-plus')
+            hold
+              save min-v, 1
+              save max-v, -1
+            miss
+              fork test, is-equal(qinner/rule, 'quantifier-quest')
+                hold
+                  save min-v, 0
+                  save max-v, 1
+                miss
+                  save binner, get(qinner/children, 0)
+                  fork test, is-equal(binner/rule, 'brace-exact')
+                    hold
+                      save n
+                        parse-decimal-text text-of(st, only-named(binner, 'digits'))
+                      save min-v, n
+                      save max-v, n
+                    miss
+                      fork test, is-equal(binner/rule, 'brace-min-only')
+                        hold
+                          save min-v
+                            parse-decimal-text
+                              text-of(st, only-named(binner, 'digits'))
+                          save max-v, -1
+                        miss
+                          fork test, is-equal(binner/rule, 'brace-max-only')
+                            hold
+                              save min-v, 0
+                              save max-v
+                                parse-decimal-text
+                                  text-of(st, only-named(binner, 'digits'))
+                            miss
+                              save dlist, matches-named(binner, 'digits')
+                              save min-v
+                                parse-decimal-text(text-of(st, get(dlist, 0)))
+                              save max-v
+                                parse-decimal-text(text-of(st, get(dlist, 1)))
+      save mode, 'greedy'
+      sift match-named(qm, 'quantifier-mod')
+        case some
+          link modm
+          save minner, get(modm/children, 0)
+          fork test, is-equal(minner/rule, 'mod-lazy')
+            hold
+              save mode, 'lazy'
+            miss
+              save mode, 'possessive'
+        case none
+          save nothing, 0
+      back
+        make pat-repeat
+          bind start, match/start
+          bind end, match/end
+          bind body, atom-node
+          bind min, min-v
+          bind max, max-v
+          bind mode, mode
+
+task shape-atom
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save inner, get(match/children, 0)
+  save r, inner/rule
+
+  fork test, is-equal(r, 'group')
+    hold
+      back shape-group(st, inner)
+  fork test, is-equal(r, 'char-class')
+    hold
+      back shape-char-class(st, inner)
+  fork test, is-equal(r, 'term-interp')
+    hold
+      save expr-text, text-of(st, only-named(inner, 'interp-expr'))
+      back
+        make pat-interp
+          bind start, inner/start
+          bind end, inner/end
+          bind expr, expr-text
+  fork test, is-equal(r, 'anchor')
+    hold
+      save ainner, get(inner/children, 0)
+      fork test, is-equal(ainner/rule, 'anchor-start')
+        hold
+          back
+            make pat-anchor
+              bind start, inner/start
+              bind end, inner/end
+              bind anchor-kind, 'start'
+      back
+        make pat-anchor
+          bind start, inner/start
+          bind end, inner/end
+          bind anchor-kind, 'end'
+  fork test, is-equal(r, 'dot')
+    hold
+      back
+        make pat-dot
+          bind start, inner/start
+          bind end, inner/end
+  fork test, is-equal(r, 'escape')
+    hold
+      back shape-escape(st, inner)
+  save runes, to-runes(text-of(st, inner))
+
+  back
+    make pat-lit
+      bind start, inner/start
+      bind end, inner/end
+      bind code, get(runes, 0)
+
+task shape-group
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save inner, get(match/children, 0)
+  save r, inner/rule
+
+  fork test, is-equal(r, 'group-lookahead-pos')
+    hold
+      back
+        make pat-lookaround
+          bind start, inner/start
+          bind end, inner/end
+          bind direction, 'ahead'
+          bind positive, true
+          bind body, shape-alternation(st, only-named(inner, 'alternation'), false)
+  fork test, is-equal(r, 'group-lookahead-neg')
+    hold
+      back
+        make pat-lookaround
+          bind start, inner/start
+          bind end, inner/end
+          bind direction, 'ahead'
+          bind positive, false
+          bind body, shape-alternation(st, only-named(inner, 'alternation'), false)
+  fork test, is-equal(r, 'group-lookbehind-pos')
+    hold
+      back
+        make pat-lookaround
+          bind start, inner/start
+          bind end, inner/end
+          bind direction, 'behind'
+          bind positive, true
+          bind body, shape-alternation(st, only-named(inner, 'alternation'), false)
+  fork test, is-equal(r, 'group-lookbehind-neg')
+    hold
+      back
+        make pat-lookaround
+          bind start, inner/start
+          bind end, inner/end
+          bind direction, 'behind'
+          bind positive, false
+          bind body, shape-alternation(st, only-named(inner, 'alternation'), false)
+  fork test, is-equal(r, 'group-named')
+    hold
+      save idx, add(st/group-count, 1)
+      save st/group-count, idx
+      save gname, text-of(st, only-named(inner, 'group-name'))
+      st/named-groups/set(gname, idx)
+      save body, shape-alternation(st, only-named(inner, 'alternation'), false)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'named'
+          bind group-index, idx
+          bind group-name, gname
+          bind flags-on, ''
+          bind flags-off, ''
+          bind body, body
+  fork test, is-equal(r, 'group-capture')
+    hold
+      save idx, add(st/group-count, 1)
+      save st/group-count, idx
+      save body, shape-alternation(st, only-named(inner, 'alternation'), false)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'capture'
+          bind group-index, idx
+          bind group-name, ''
+          bind flags-on, ''
+          bind flags-off, ''
+          bind body, body
+  fork test, is-equal(r, 'group-noncap')
+    hold
+      save body, shape-alternation(st, only-named(inner, 'alternation'), false)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'non-capture'
+          bind group-index, 0
+          bind group-name, ''
+          bind flags-on, ''
+          bind flags-off, ''
+          bind body, body
+  fork test, is-equal(r, 'group-atomic')
+    hold
+      save body, shape-alternation(st, only-named(inner, 'alternation'), false)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'atomic'
+          bind group-index, 0
+          bind group-name, ''
+          bind flags-on, ''
+          bind flags-off, ''
+          bind body, body
+  fork test, is-equal(r, 'group-branch-reset')
+    hold
+      save body, shape-alternation(st, only-named(inner, 'alternation'), true)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'branch-reset'
+          bind group-index, 0
+          bind group-name, ''
+          bind flags-on, ''
+          bind flags-off, ''
+          bind body, body
+  fork test, is-equal(r, 'group-recurse')
+    hold
+      save t-idx, 0
+      save t-name, ''
+      fork test, has-named(inner, 'recurse-self')
+        hold
+          save t-idx, 0
+        miss
+          fork test, has-named(inner, 'recurse-named')
+            hold
+              save rn, only-named(inner, 'recurse-named')
+              save t-name, text-of(st, only-named(rn, 'group-name'))
+              save t-idx, -1
+            miss
+              save t-idx
+                parse-decimal-text(text-of(st, only-named(inner, 'digits')))
+      back
+        make pat-recurse
+          bind start, inner/start
+          bind end, inner/end
+          bind target-index, t-idx
+          bind target-name, t-name
+  fork test, is-equal(r, 'group-conditional')
+    hold
+      save ct, only-named(inner, 'cond-target')
+      save c-idx, 0
+      save c-name, ''
+      fork test, has-named(ct, 'cond-named')
+        hold
+          save cn, only-named(ct, 'cond-named')
+          save c-name, text-of(st, only-named(cn, 'group-name'))
+        miss
+          save c-idx, parse-decimal-text(text-of(st, only-named(ct, 'digits')))
+      save blist, matches-named(inner, 'branch')
+      save yes-node, shape-branch(st, get(blist, 0))
+      save no-node, make none
+      fork test, is-minimum(blist/length, 2)
+        hold
+          save no-branch, shape-branch(st, get(blist, 1))
+          save no-node, make some, no-branch
+      back
+        make pat-conditional
+          bind start, inner/start
+          bind end, inner/end
+          bind cond-index, c-idx
+          bind cond-name, c-name
+          bind yes-branch, yes-node
+          bind no-branch, no-node
+  # group-flags-scoped or group-flags-inline
+  save fspec, only-named(inner, 'flag-spec')
+  save fon, ''
+  save foff, ''
+  save finner, get(fspec/children, 0)
+
+  fork test, is-equal(finner/rule, 'flag-off-only')
+    hold
+      save foff, text-of(st, only-named(finner, 'flag-off'))
+    miss
+      save fon, text-of(st, only-named(finner, 'flag-on'))
+      fork test, has-named(finner, 'flag-off')
+        hold
+          save foff, text-of(st, only-named(finner, 'flag-off'))
+  fork test, is-equal(r, 'group-flags-scoped')
+    hold
+      save body, shape-alternation(st, only-named(inner, 'alternation'), false)
+      back
+        make pat-group
+          bind start, inner/start
+          bind end, inner/end
+          bind group-kind, 'flags'
+          bind group-index, 0
+          bind group-name, ''
+          bind flags-on, fon
+          bind flags-off, foff
+          bind body, body
+  back
+    make pat-group
+      bind start, inner/start
+      bind end, inner/end
+      bind group-kind, 'flags'
+      bind group-index, 0
+      bind group-name, ''
+      bind flags-on, fon
+      bind flags-off, foff
+      bind body
+        make pat-empty
+          bind start, inner/start
+          bind end, inner/end
+
+task decode-single-escape
+  take st, like pattern-shape-state
+  take esc, like mine-match
+
+  like number
+
+  mark private
+
+  save r, esc/rule
+
+  fork test, is-equal(r, 'escape-unicode-paren')
+    hold
+      back parse-hex-text(text-of(st, only-named(esc, 'hex-digits')))
+  fork test, is-equal(r, 'escape-hex-paren')
+    hold
+      back parse-hex-text(text-of(st, only-named(esc, 'hex-digits')))
+  fork test, is-equal(r, 'escape-unicode-4')
+    hold
+      save raw, text-of(st, esc)
+      back parse-hex-text(substring(raw, 2))
+  fork test, is-equal(r, 'escape-hex-2')
+    hold
+      save raw, text-of(st, esc)
+      back parse-hex-text(substring(raw, 2))
+  fork test, is-equal(r, 'escape-control')
+    hold
+      save raw, text-of(st, esc)
+      save ch, substring(raw, 1, 2)
+      fork test, is-equal(ch, 'n')
+        hold
+          back 10
+      fork test, is-equal(ch, 'r')
+        hold
+          back 13
+      fork test, is-equal(ch, 't')
+        hold
+          back 9
+      fork test, is-equal(ch, 'f')
+        hold
+          back 12
+      fork test, is-equal(ch, 'v')
+        hold
+          back 11
+      back 0
+  # escape-literal: `\c` -> rune of `c`
+  save runes, to-runes(text-of(st, esc))
+  back get(runes, 1)
+
+task shorthand-kind-of
+  take ch, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(ch, 'd')
+    hold
+      back 'digit'
+  fork test, is-equal(ch, 'D')
+    hold
+      back 'non-digit'
+  fork test, is-equal(ch, 'w')
+    hold
+      back 'word'
+  fork test, is-equal(ch, 'W')
+    hold
+      back 'non-word'
+  fork test, is-equal(ch, 's')
+    hold
+      back 'space'
+  back 'non-space'
+
+task shape-escape
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save inner, get(match/children, 0)
+  save r, inner/rule
+
+  fork test, is-equal(r, 'escape-named-backref')
+    hold
+      save gname, text-of(st, only-named(inner, 'group-name'))
+      back
+        make pat-backref
+          bind start, inner/start
+          bind end, inner/end
+          bind ref-index, 0
+          bind ref-name, gname
+  fork test, is-equal(r, 'escape-num-backref')
+    hold
+      save raw, text-of(st, inner)
+      save idx, parse-decimal-text(substring(raw, 1))
+      back
+        make pat-backref
+          bind start, inner/start
+          bind end, inner/end
+          bind ref-index, idx
+          bind ref-name, ''
+  fork test, is-equal(r, 'escape-shorthand')
+    hold
+      save raw, text-of(st, inner)
+      save kind, shorthand-kind-of(substring(raw, 1, 2))
+      back
+        make pat-shorthand
+          bind start, inner/start
+          bind end, inner/end
+          bind shorthand-kind, kind
+  fork test, is-equal(r, 'escape-anchor')
+    hold
+      save raw, text-of(st, inner)
+      save ch, substring(raw, 1, 2)
+      save ak, 'word-boundary'
+      fork test, is-equal(ch, 'B')
+        hold
+          save ak, 'non-word-boundary'
+      fork test, is-equal(ch, 'A')
+        hold
+          save ak, 'text-start'
+      fork test, is-equal(ch, 'z')
+        hold
+          save ak, 'text-end'
+      fork test, is-equal(ch, 'Z')
+        hold
+          save ak, 'text-end-nl'
+      back
+        make pat-anchor
+          bind start, inner/start
+          bind end, inner/end
+          bind anchor-kind, ak
+  save code, decode-single-escape(st, inner)
+
+  back
+    make pat-lit
+      bind start, inner/start
+      bind end, inner/end
+      bind code, code
+
+task decode-class-atom
+  take st, like pattern-shape-state
+  take atom-m, like mine-match
+
+  like number
+
+  mark private
+
+  save inner, get(atom-m/children, 0)
+
+  fork test, is-equal(inner/rule, 'class-single-escape')
+    hold
+      back decode-single-escape(st, get(inner/children, 0))
+  save runes, to-runes(text-of(st, inner))
+  back get(runes, 0)
+
+task shape-char-class
+  take st, like pattern-shape-state
+  take match, like mine-match
+
+  like pattern-node
+
+  mark private
+
+  save negated, has-named(match, 'class-negated')
+  save ranges, make list
+  save posix-list, make list
+  save shorthands, make list
+
+  walk matches-named(match, 'class-item')
+    take item
+    save inner, get(item/children, 0)
+    save r, inner/rule
+    fork test, is-equal(r, 'posix-class')
+      hold
+        save pname, text-of(st, only-named(inner, 'posix-name'))
+        posix-list/push(pname)
+        walk expand-posix-ranges(pname)
+          take rg
+          ranges/push(rg)
+      miss
+        fork test, is-equal(r, 'class-range')
+          hold
+            save atoms, matches-named(inner, 'class-atom')
+            save lo, decode-class-atom(st, get(atoms, 0))
+            save hi, decode-class-atom(st, get(atoms, 1))
+            ranges/push(make-range(lo, hi))
+          miss
+            fork test, is-equal(r, 'class-escape')
+              hold
+                save einner, get(inner/children, 0)
+                fork test, is-equal(einner/rule, 'escape-shorthand')
+                  hold
+                    save raw, text-of(st, einner)
+                    save skind, shorthand-kind-of(substring(raw, 1, 2))
+                    shorthands/push(skind)
+                    fork test, not(is-negated-shorthand(skind))
+                      hold
+                        walk expand-shorthand-ranges(skind)
+                          take rg
+                          ranges/push(rg)
+                      miss
+                        # negated shorthand inside class: add complement intervals
+                        # in ASCII/Unicode range
+                        save pos-rgs, expand-shorthand-ranges(skind)
+                        save cur, 0
+                        walk pos-rgs
+                          take prg
+                          fork test, is-below(cur, prg/low)
+                            hold
+                              ranges/push(make-range(cur, subtract(prg/low, 1)))
+                          save cur, add(prg/high, 1)
+                        fork test, is-maximum(cur, 1114111)
+                          hold
+                            ranges/push(make-range(cur, 1114111))
+                  miss
+                    save code, decode-single-escape(st, einner)
+                    ranges/push(make-range(code, code))
+              miss
+                save runes, to-runes(text-of(st, inner))
+                save code, get(runes, 0)
+                ranges/push(make-range(code, code))
+  back
+    make pat-class
+      bind start, match/start
+      bind end, match/end
+      bind negated, negated
+      bind ranges, ranges
+      bind posix, posix-list
+      bind shorthands, shorthands

@@ -1,5 +1,5 @@
 /**
- * @file Tree-sitter grammar for Term (.tree)
+ * @file Tree-sitter grammar for Term (.tree and .term)
  * @author ClueSurf
  * @license Apache-2.0
  */
@@ -42,6 +42,40 @@ const SOFT_KEYWORDS = [
   'walk',
   'sift',
   'back',
+  'role',
+  'text',
+  'math',
+  'query',
+  'pattern',
+  'glob',
+  'schedule',
+  'typescript',
+  'javascript',
+  'rust',
+  'swift',
+  'kotlin',
+  'code',
+  'json',
+  'html',
+  'css',
+  'shell',
+];
+
+const VERBATIM_ROLE_LANGUAGES = [
+  'math',
+  'query',
+  'pattern',
+  'glob',
+  'schedule',
+  'typescript',
+  'javascript',
+  'rust',
+  'swift',
+  'kotlin',
+  'json',
+  'html',
+  'css',
+  'shell',
 ];
 
 module.exports = grammar({
@@ -56,8 +90,20 @@ module.exports = grammar({
     $._newline,
     $._indent,
     $._dedent,
-    $.raw_text_literal,
     $.text_content,
+    $._math_content,
+    $._paren_enter,
+    $._paren_close,
+    $._paren_text_content,
+    $._paren_math_content,
+    $._paren_pattern_content,
+    $._paren_double_content,
+    $._inline_text_start,
+    $._inline_text_content,
+    $._text_block_enter,
+    $._text_block_content,
+    $._verbatim_block_body,
+    $._nested_verbatim_block_body,
     $._error_sentinel,
   ],
 
@@ -105,6 +151,17 @@ module.exports = grammar({
     [$.tree_declaration, $.inline_clause],
     [$.mine_declaration, $.inline_clause],
     [$.mint_declaration, $.inline_clause],
+    [$._soft_keyword, $.grammar_literal],
+    [$._soft_keyword, $._grammar_block_statement],
+    [$._soft_keyword, $._inline_text_literal],
+    [$._soft_keyword, $._role_inline_text_statement],
+    [$._soft_keyword, $.grammar_literal, $._grammar_block_statement],
+    [$._soft_keyword, $.grammar_literal, $._inline_text_literal],
+    [$._soft_keyword, $.grammar_literal, $._grammar_block_statement, $._inline_text_literal],
+    [$._soft_keyword, $.grammar_literal, $._grammar_block_statement, $._role_inline_text_statement],
+    [$._grammar_block_statement, $.statement],
+    [$._role_inline_text_statement, $.statement],
+    [$._inline_text_statement, $.statement],
   ],
 
   rules: {
@@ -153,6 +210,9 @@ module.exports = grammar({
       $.walk_statement,
       $.sift_statement,
       $.back_statement,
+      alias($._grammar_block_statement, $.grammar_literal),
+      alias($._role_inline_text_statement, $.grammar_literal),
+      alias($._inline_text_statement, $.grammar_literal),
       $.statement,
     ),
 
@@ -208,7 +268,7 @@ module.exports = grammar({
 
     rule_declaration: $ => prec(1, seq(
       'rule',
-      field('name', choice($.text_literal, $._decl_name)),
+      field('name', choice($.text_literal, $.grammar_literal, $._decl_name)),
       optional($._comma_tail),
       $._newline,
       optional(field('body', $.block)),
@@ -216,7 +276,7 @@ module.exports = grammar({
 
     test_declaration: $ => prec(1, seq(
       'test',
-      field('name', choice($.text_literal, $.path_expression, $._decl_name)),
+      field('name', choice($.text_literal, $.grammar_literal, $.path_expression, $._decl_name)),
       optional($._comma_tail),
       $._newline,
       optional(field('body', $.block)),
@@ -307,7 +367,7 @@ module.exports = grammar({
 
     take_clause: $ => prec(1, seq(
       'take',
-      field('name', $._decl_name),
+      field('name', choice($.text_literal, $.grammar_literal, $.path_expression, $._decl_name)),
       optional($._comma_tail),
       $._newline,
       optional(field('body', $.block)),
@@ -369,7 +429,7 @@ module.exports = grammar({
 
     case_clause: $ => prec(1, seq(
       'case',
-      field('name', choice($.text_literal, $.number_literal, $._decl_name)),
+      field('name', choice($.text_literal, $.number_literal, $.rune_literal, $._decl_name)),
       optional($._comma_tail),
       $._newline,
       optional(field('body', $.block)),
@@ -377,9 +437,12 @@ module.exports = grammar({
 
     head_clause: $ => prec(1, seq(
       'head',
-      optional(seq(
-        repeat1($._expression),
-        optional($._comma_tail),
+      optional(choice(
+        alias($._inline_text_literal, $.grammar_literal),
+        seq(
+          repeat1($._expression),
+          optional($._comma_tail),
+        ),
       )),
       $._newline,
       optional(field('body', $.block)),
@@ -445,9 +508,12 @@ module.exports = grammar({
 
     back_statement: $ => prec(1, seq(
       'back',
-      optional(seq(
-        repeat1($._expression),
-        optional($._comma_tail),
+      optional(choice(
+        alias($._inline_text_literal, $.grammar_literal),
+        seq(
+          repeat1($._expression),
+          optional($._comma_tail),
+        ),
       )),
       $._newline,
       optional(field('body', $.block)),
@@ -471,9 +537,20 @@ module.exports = grammar({
       alias($.inline_like_clause, $.like_clause),
       alias($.inline_bind_clause, $.bind_clause),
       alias($.inline_mark_clause, $.mark_clause),
+      alias($._inline_text_value, $.inline_expression),
       $.inline_clause,
       $.inline_expression,
     ),
+
+    _interp_item: $ => choice(
+      alias($.inline_like_clause, $.like_clause),
+      alias($.inline_bind_clause, $.bind_clause),
+      alias($.inline_mark_clause, $.mark_clause),
+      $.inline_clause,
+      $.inline_expression,
+    ),
+
+    _inline_text_value: $ => prec(5, alias($._inline_text_literal, $.grammar_literal)),
 
     inline_like_clause: $ => prec(2, seq(
       'like',
@@ -524,8 +601,10 @@ module.exports = grammar({
     ),
 
     _expr_atom: $ => choice(
-      $.raw_text_literal,
+      $.grammar_literal,
+      $.math_literal,
       $.text_literal,
+      $.rune_literal,
       $.number_literal,
       $.boolean_literal,
       $.interpolated_identifier,
@@ -638,47 +717,174 @@ module.exports = grammar({
       )),
     )),
 
-    // ---- Literals & interpolation ----
+    // ---- Literals, grammar literals & interpolation ----
 
     boolean_literal: $ => choice('true', 'false'),
+
+    rune_literal: $ => token(/0[uU][0-9a-fA-F][0-9a-fA-F_]*/),
 
     number_literal: $ => token(choice(
       /-?0[xX][0-9a-fA-F][0-9a-fA-F_]*/,
       /-?0[bB][01][01_]*/,
       /-?0[oO][0-7][0-7_]*/,
-      /-?0[uU][0-9a-zA-Z][0-9a-zA-Z_]*/,
       /-?[0-9][0-9_]*\.[0-9][0-9_]*(?:px|rem|em|vh|vw|vmin|vmax|ch|ex|pt|pc|in|cm|mm|ms|s|deg|rad|turn|fr|%)?/,
       /-?[0-9]{1,3}(?:,[0-9]{3})+/,
       /-?[0-9][0-9_]*(?:px|rem|em|vh|vw|vmin|vmax|ch|ex|pt|pc|in|cm|mm|ms|s|deg|rad|turn|fr|%)?/,
     )),
 
+    // Single-quoted single-line string literal: `'hello {name}'`
     text_literal: $ => seq(
-      '<',
+      "'",
       repeat(choice(
         $.escape_sequence,
         alias($.immediate_interpolation, $.interpolation),
-        $._nested_angle_text,
         $.text_content,
         alias($.literal_backslash, $.text_content),
       )),
-      token.immediate('>'),
+      token.immediate("'"),
     ),
 
-    _nested_angle_text: $ => seq(
-      token.immediate('<'),
-      repeat(choice(
-        $.escape_sequence,
-        alias($.immediate_interpolation, $.interpolation),
-        $._nested_angle_text,
-        $.text_content,
-        alias($.literal_backslash, $.text_content),
-      )),
-      token.immediate('>'),
+    // Single-line math shorthand literal: `$x^2 + 1$`
+    math_literal: $ => seq(
+      '$',
+      optional(field('body', alias($._math_inline_body, $.grammar_body))),
+      token.immediate('$'),
     ),
 
-    escape_sequence: $ => token.immediate(seq('\\', /[<>{}nrte\\]/)),
+    _math_inline_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_single_interpolation, $.interpolation),
+      $._math_content,
+      alias($.literal_backslash, $._math_content),
+    )),
 
-    literal_backslash: $ => token.immediate(/\\[^<>{}nrte\\]/),
+    // Balanced-paren grammar literals: `text(...)`, `math(...)`, `pattern(...)`, `query(...)`, `glob(...)`, `schedule(...)`
+    grammar_literal: $ => prec(5, choice(
+      seq(
+        optional('role'),
+        field('name', alias('text', $.identifier)),
+        token.immediate('('),
+        $._paren_enter,
+        optional(field('body', alias($._paren_text_body, $.grammar_body))),
+        alias($._paren_close, ')'),
+      ),
+      seq(
+        optional('role'),
+        field('name', alias('math', $.identifier)),
+        token.immediate('('),
+        $._paren_enter,
+        optional(field('body', alias($._paren_math_body, $.grammar_body))),
+        alias($._paren_close, ')'),
+      ),
+      seq(
+        optional('role'),
+        field('name', alias('pattern', $.identifier)),
+        token.immediate('('),
+        $._paren_enter,
+        optional(field('body', alias($._paren_pattern_body, $.grammar_body))),
+        alias($._paren_close, ')'),
+      ),
+      seq(
+        optional('role'),
+        field('name', alias(choice('query', 'glob', 'schedule'), $.identifier)),
+        token.immediate('('),
+        $._paren_enter,
+        optional(field('body', alias($._paren_double_body, $.grammar_body))),
+        alias($._paren_close, ')'),
+      ),
+    )),
+
+    _paren_text_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_interpolation, $.interpolation),
+      $._paren_text_content,
+      alias($.literal_backslash, $._paren_text_content),
+    )),
+
+    _paren_math_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_single_interpolation, $.interpolation),
+      $._paren_math_content,
+      alias($.literal_backslash, $._paren_math_content),
+    )),
+
+    _paren_pattern_body: $ => repeat1(choice(
+      alias($.immediate_interpolation, $.interpolation),
+      $._paren_pattern_content,
+    )),
+
+    _paren_double_body: $ => repeat1(choice(
+      alias($.immediate_double_interpolation, $.interpolation),
+      $._paren_double_content,
+    )),
+
+    // Inline `text ...` line scope: `save x, text Hello {name}`
+    _inline_text_literal: $ => prec(5, seq(
+      field('name', alias('text', $.identifier)),
+      $._inline_text_start,
+      field('body', alias($._inline_text_body, $.grammar_body)),
+    )),
+
+    _inline_text_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_interpolation, $.interpolation),
+      $._inline_text_content,
+      alias($.literal_backslash, $._inline_text_content),
+    )),
+
+    _inline_text_statement: $ => prec(2, seq(
+      field('name', alias('text', $.identifier)),
+      $._inline_text_start,
+      field('body', alias($._inline_text_body, $.grammar_body)),
+      $._newline,
+    )),
+
+    _role_inline_text_statement: $ => prec(2, seq(
+      'role',
+      field('name', alias('text', $.identifier)),
+      ',',
+      $._inline_text_start,
+      field('body', alias($._inline_text_body, $.grammar_body)),
+      $._newline,
+    )),
+
+    // Indented block grammar literals: `text`, `role text`, `role typescript`, `role rust`, `role query`, etc.
+    _grammar_block_statement: $ => prec.dynamic(2, choice(
+      seq(
+        optional('role'),
+        field('name', alias('text', $.identifier)),
+        $._newline,
+        $._text_block_enter,
+        field('body', alias($._text_block_body, $.grammar_body)),
+      ),
+      seq(
+        'role',
+        field('name', alias(choice(...VERBATIM_ROLE_LANGUAGES), $.identifier)),
+        $._newline,
+        field('body', alias($._verbatim_block_body, $.grammar_body)),
+      ),
+      seq(
+        'role',
+        field('name', alias('code', $.identifier)),
+        $._newline,
+        field('body', alias($._nested_verbatim_block_body, $.grammar_body)),
+      ),
+    )),
+
+    _text_block_body: $ => repeat1(choice(
+      $.escape_sequence,
+      alias($.immediate_interpolation, $.interpolation),
+      $._text_block_content,
+      alias($.literal_backslash, $._text_block_content),
+    )),
+
+    escape_sequence: $ => token.immediate(choice(
+      /\\[0abtnvfre\\'"\[\]\(\)\{\}]/,
+      /\\u\([0-9a-fA-F]+\)/,
+      /\\x\([0-9a-fA-F]+\)/,
+    )),
+
+    literal_backslash: $ => token.immediate('\\'),
 
     interpolation: $ => choice(
       seq('{{', $._interpolation_body, '}}'),
@@ -690,9 +896,21 @@ module.exports = grammar({
       seq(token.immediate('{'), $._interpolation_body, '}'),
     ),
 
+    immediate_single_interpolation: $ => seq(
+      token.immediate('{'),
+      $._interpolation_body,
+      '}',
+    ),
+
+    immediate_double_interpolation: $ => seq(
+      token.immediate('{{'),
+      $._interpolation_body,
+      '}}',
+    ),
+
     _interpolation_body: $ => seq(
-      $._inline_item,
-      repeat(seq(',', $._inline_item)),
+      $._interp_item,
+      repeat(seq(',', $._interp_item)),
     ),
   },
 });

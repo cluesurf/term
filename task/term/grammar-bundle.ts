@@ -35,6 +35,11 @@ if (process.env['TSX_TSCONFIG_PATH'] !== TERM_CONFIG) {
 
 const NOTE = join(TERM_ROOT, 'deck/grammar/code/text/note')
 const LATEX = join(TERM_ROOT, 'deck/grammar/code/text/latex')
+const GLOB = join(TERM_ROOT, 'deck/grammar/code/text/glob')
+const MATH = join(TERM_ROOT, 'deck/grammar/code/text/math')
+const SCHEDULE = join(TERM_ROOT, 'deck/grammar/code/text/schedule')
+const QUERY = join(TERM_ROOT, 'deck/grammar/code/text/query')
+const PATTERN = join(TERM_ROOT, 'deck/grammar/code/text/pattern')
 const MILL_TREE = join(TERM_ROOT, 'deck/grammar/code/tree')
 const PACKAGE = join(TERM_ROOT, 'deck/package/code/package')
 
@@ -87,6 +92,11 @@ const closureHeader = (entry: string): [string, string] => [
 const GRAMMARS: Grammar[] = [
   { baked: join(NOTE, 'grammar.term'), task: 'note-grammar-text', header: MINE_HEADER, text: asWritten(join(NOTE, 'mine.term')) },
   { baked: join(LATEX, 'grammar.term'), task: 'latex-grammar-text', header: MINE_HEADER, text: asWritten(join(LATEX, 'mine.term')) },
+  { baked: join(GLOB, 'grammar.term'), task: 'glob-grammar-text', header: MINE_HEADER, text: asWritten(join(GLOB, 'mine.term')) },
+  { baked: join(MATH, 'grammar.term'), task: 'math-grammar-text', header: MINE_HEADER, text: asWritten(join(MATH, 'mine.term')) },
+  { baked: join(SCHEDULE, 'grammar.term'), task: 'schedule-grammar-text', header: MINE_HEADER, text: asWritten(join(SCHEDULE, 'mine.term')) },
+  { baked: join(QUERY, 'grammar.term'), task: 'query-grammar-text', header: MINE_HEADER, text: asWritten(join(QUERY, 'mine.term')) },
+  { baked: join(PATTERN, 'grammar.term'), task: 'pattern-grammar-text', header: MINE_HEADER, text: asWritten(join(PATTERN, 'mine.term')) },
   {
     baked: join(PACKAGE, 'deck-grammar-text.term'),
     task: 'deck-grammar-text',
@@ -101,9 +111,9 @@ const GRAMMARS: Grammar[] = [
   },
 ]
 
-// a line of the grammar as the content of a Term text literal: every character the literal reads as syntax escaped
+// a line of the grammar as the content of a single-quoted Term text literal: `'`, `{`, `}`, and `\` escaped
 function escaped(line: string): string {
-  return line.replace(/[\\<>{}]/g, character => `\\${character}`)
+  return line.replace(/[\\'{}]/g, character => `\\${character}`)
 }
 
 function bakedOf(text: string, task: string, header: [string, string]): string {
@@ -121,10 +131,10 @@ function bakedOf(text: string, task: string, header: [string, string]): string {
   ]
 
   for (const line of lines) {
-    out.push(`  push(lines, <${escaped(line)}>)`)
+    out.push(`  push(lines, '${escaped(line)}')`)
   }
 
-  out.push('  back join(lines, <\\n>)', '')
+  out.push("  back join(lines, '\\n')", '')
 
   return out.join('\n')
 }

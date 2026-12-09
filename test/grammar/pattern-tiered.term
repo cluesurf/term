@@ -1,0 +1,252 @@
+note 'declarative pattern() mine/mint mill, backend capability tier lowering, Hopcroft DFA minimization, and end-to-end execution'
+
+# Stage 1 test suite for
+# `deck/grammar/code/text/pattern/{mine,grammar,form,read,lower,vm}.term`.
+# Covers:
+# - Declarative `mine` parsing (`parse-pattern`) with Term `\u(hex)` / `\x(hex)`
+# escapes and single-brace `{expr}`
+# - Automatic tier selection (`direct` / `native` / `dfa` / `vm`) across `ts`,
+# `rust`, `swift`, `kotlin`, `generic`
+#   - Hopcroft DFA minimization (`compile-dfa`, `minimize-dfa`)
+# - End-to-end execution of literals, char classes, POSIX classes, shorthands,
+# greedy/lazy/possessive quantifiers,
+# named groups, atomic groups, inline flags, lookahead/lookbehind, backreferences
+# `\1` / `\k<name>`,
+# recursion `(?R)`, conditionals `(?(1)yes|no)`, and `{expr}` Term interpolation.
+# Written strictly in `<...>` string syntax for Stage 1 compatibility.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/grammar/text/pattern/read
+  find parse-pattern
+
+load @term/grammar/text/pattern/lower
+  find lower-pattern
+  find compile-dfa
+  find supports-native
+  find analyze-pattern-features
+
+load @term/grammar/text/pattern/vm
+  find match-pattern
+  find match-pattern-with
+  find test-pattern
+  find search-pattern
+
+# ---- 1. Level 0 (`direct`) fast-path lowering & execution ----
+test 'Level 0 direct lowering handles exact, prefix, suffix, substring, char-class, and literal alternation'
+  save exact, lower-pattern('^hello$', 'ts')
+  want hold, is-equal(exact/tier, 'direct')
+  want hold, is-equal(exact/level, 0)
+  want hold, match-pattern(exact, 'hello')/matched
+  want hold, not(match-pattern(exact, 'hello!')/matched)
+  save pfx, lower-pattern('^foo', 'rust')
+  want hold, is-equal(pfx/tier, 'direct')
+  want hold, match-pattern(pfx, 'foobar')/matched
+  want hold, not(match-pattern(pfx, 'barfoo')/matched)
+  save sfx, lower-pattern('bar$', 'generic')
+  want hold, is-equal(sfx/tier, 'direct')
+  want hold, match-pattern(sfx, 'foobar')/matched
+  want hold, not(match-pattern(sfx, 'barfoo')/matched)
+  save sub, lower-pattern('world', 'ts')
+  want hold, is-equal(sub/tier, 'direct')
+  save sub-res, match-pattern(sub, 'hello world!')
+  want hold, sub-res/matched
+  want hold, is-equal(sub-res/start, 6)
+  want hold, is-equal(sub-res/end, 11)
+  save cls, lower-pattern('^[a-z]+$', 'rust')
+  want hold, is-equal(cls/tier, 'direct')
+  want hold, match-pattern(cls, 'cluesurf')/matched
+  want hold, not(match-pattern(cls, 'ClueSurf')/matched)
+  want hold, not(match-pattern(cls, '')/matched)
+  save alt, lower-pattern('^(?:red|green|blue)$', 'ts')
+  want hold, is-equal(alt/tier, 'direct')
+  want hold, match-pattern(alt, 'green')/matched
+  want hold, not(match-pattern(alt, 'yellow')/matched)
+
+# ---- 2. Level 1 (`native`) capability matrix across TS, Rust, Swift, Kotlin &
+# `\u(hex)`/`\x(hex)` translation ----
+test 'backend capability matrix routes features to native vs DFA vs VM per target'
+  # Regular pattern with non-literal structure -> Level 1 native on
+  # ts/rust/swift/kotlin, Level 2 DFA on generic
+  save reg-ts, lower-pattern('[a-z]+[0-9]+', 'ts')
+  save reg-rs, lower-pattern('[a-z]+[0-9]+', 'rust')
+  save reg-gen, lower-pattern('[a-z]+[0-9]+', 'generic')
+  want hold, is-equal(reg-ts/tier, 'native')
+  want hold, is-equal(reg-rs/tier, 'native')
+  want hold, is-equal(reg-gen/tier, 'dfa')
+  # Lookbehind -> native on ts/swift/kotlin, Level 3 VM on rust
+  save lb-ts, lower-pattern('(?<=foo)bar', 'ts')
+  save lb-rs, lower-pattern('(?<=foo)bar', 'rust')
+  want hold, is-equal(lb-ts/tier, 'native')
+  want hold, is-equal(lb-rs/tier, 'vm')
+  # Backreference -> native on ts/swift/kotlin, Level 3 VM on rust
+  save br-ts, lower-pattern('(\\w+)-\\1', 'ts')
+  save br-rs, lower-pattern('(\\w+)-\\1', 'rust')
+  want hold, is-equal(br-ts/tier, 'native')
+  want hold, is-equal(br-rs/tier, 'vm')
+  # Possessive quantifier / atomic group -> native on swift/kotlin, Level 3 VM on
+  # ts/rust
+  save pos-ts, lower-pattern('a++b', 'ts')
+  save pos-rs, lower-pattern('a++b', 'rust')
+  save pos-sw, lower-pattern('a++b', 'swift')
+  save pos-kt, lower-pattern('a++b', 'kotlin')
+  want hold, is-equal(pos-ts/tier, 'vm')
+  want hold, is-equal(pos-rs/tier, 'vm')
+  want hold, is-equal(pos-sw/tier, 'native')
+  want hold, is-equal(pos-kt/tier, 'native')
+  # Recursion -> Level 3 VM on ALL targets
+  save rec-ts, lower-pattern('^a(?R)?b$', 'ts')
+  save rec-sw, lower-pattern('^a(?R)?b$', 'swift')
+  want hold, is-equal(rec-ts/tier, 'vm')
+  want hold, is-equal(rec-sw/tier, 'vm')
+
+test 'Term parenthesized escapes \\u(hex) and \\x(hex) translate cleanly to native regexes and match Unicode scalars'
+  save uni-ts, lower-pattern('\\u(03bb)[a-z]+', 'ts')
+  want hold, is-equal(uni-ts/tier, 'native')
+  want hold, is-equal(uni-ts/native-source, '\\u\{03bb\}[a-z]+')
+  want hold, is-equal(uni-ts/native-flags, 'u')
+  want hold, match-pattern(uni-ts, 'λterm')/matched
+  want hold, not(match-pattern(uni-ts, 'aterm')/matched)
+  save hex-rs, lower-pattern('\\x(ff)\\d+', 'rust')
+  want hold, is-equal(hex-rs/tier, 'native')
+  want hold, is-equal(hex-rs/native-source, '\\xff\\d+')
+  save hex-wide, lower-pattern('\\x(1234)\\d+', 'ts')
+  want hold, is-equal(hex-wide/tier, 'native')
+  want hold, is-equal(hex-wide/native-source, '\\u\{1234\}\\d+')
+
+# ---- 3. Level 2: Thompson NFA -> Subset Construction -> Hopcroft DFA minimization
+# ----
+task dfa-minimized-count
+  take source, like text
+
+  like number
+
+  save parsed, parse-pattern(source)
+
+  sift parsed/node
+    case some
+      link ast
+      save dfa, compile-dfa(ast)
+      back dfa/minimized-count
+    case none
+      back -1
+
+task dfa-reduced-ok
+  take source, like text
+
+  like boolean
+
+  save parsed, parse-pattern(source)
+
+  sift parsed/node
+    case some
+      link ast
+      save dfa, compile-dfa(ast)
+      back
+        and is-above(dfa/minimized-count, 0)
+          is-maximum(dfa/minimized-count, dfa/unminimized-count)
+    case none
+      back false
+
+test 'Hopcroft DFA minimization reduces redundant regular automata states and executes in linear time'
+  want hold, dfa-reduced-ok('^(?:a|b)*abb$')
+  # Classic minimal DFA for (?:a|b)*abb has 4 states
+  want hold, is-equal(dfa-minimized-count('^(?:a|b)*abb$'), 4)
+  want hold, dfa-reduced-ok('^(?:ab|ab)+$')
+  save comp, lower-pattern('^(?:a|b)*abb$', 'generic')
+  want hold, is-equal(comp/tier, 'dfa')
+  want hold, match-pattern(comp, 'abb')/matched
+  want hold, match-pattern(comp, 'aaababb')/matched
+  want hold, not(match-pattern(comp, 'aaabab')/matched)
+
+# ---- 4. Character classes, POSIX classes, shorthands, and quantifiers (greedy /
+# lazy / possessive) ----
+test 'character classes, POSIX classes, shorthands, and counted quantifiers match accurately'
+  want hold, test-pattern('^[[:alpha:]][[:alnum:]_]*$', 'term_42')
+  want hold, not(test-pattern('^[[:alpha:]][[:alnum:]_]*$', '42_term'))
+  want hold, test-pattern('^[^0-9]+$', 'hello')
+  want hold, not(test-pattern('^[^0-9]+$', 'hel1o'))
+  want hold, test-pattern('^\\d\{2,4\}-\\w\{3\}$', '2026-dec')
+  want hold, not(test-pattern('^\\d\{2,4\}-\\w\{3\}$', '2-dec'))
+
+test 'greedy, lazy, and possessive quantifiers preserve exact PCRE semantics'
+  save greedy-res, search-pattern('a.*b', 'axbxb')
+  want hold, greedy-res/matched
+  want hold, is-equal(greedy-res/matched-text, 'axbxb')
+  save lazy-res, search-pattern('a.*?b', 'axbxb')
+  want hold, lazy-res/matched
+  want hold, is-equal(lazy-res/matched-text, 'axb')
+  # Possessive `a++a` consumes all `a`s atomically and refuses to backtrack -> fails
+  # on `aaa`
+  want hold, not(test-pattern('^a++a$', 'aaa'))
+  want hold, test-pattern('^a++b$', 'aaab')
+  # Atomic group `(?>a+)a` behaves identically to possessive `a++a`
+  want hold, not(test-pattern('^(?>a+)a$', 'aaa'))
+  want hold, test-pattern('^(?>a+)b$', 'aaab')
+
+# ---- 5. Named captures, lookahead, lookbehind, backreferences, recursion,
+# conditionals, flags ----
+test 'named captures and numeric/named backreferences extract and match exact groups'
+  save named-comp, lower-pattern('^(?<key>[a-z]+)=(?<val>[0-9]+)$', 'generic')
+  save named-res, match-pattern(named-comp, 'port=8080')
+  want hold, named-res/matched
+  want hold, is-equal(named-res/named/get('key'), 'port')
+  want hold, is-equal(named-res/named/get('val'), '8080')
+  want hold, is-equal(get(named-res/captures, 0), 'port')
+  want hold, is-equal(get(named-res/captures, 1), '8080')
+  want hold, test-pattern('^([a-z]+)-\\1$', 'ha-ha')
+  want hold, not(test-pattern('^([a-z]+)-\\1$', 'ha-ho'))
+  want hold, test-pattern('^(?<tag>[a-z]+):\\k<tag>$', 'div:div')
+  want hold, not(test-pattern('^(?<tag>[a-z]+):\\k<tag>$', 'div:span'))
+
+test 'positive and negative lookahead and variable-length lookbehind execute accurately'
+  save la-pos, search-pattern('foo(?=bar)', 'foobar')
+  want hold, la-pos/matched
+  want hold, is-equal(la-pos/matched-text, 'foo')
+  want hold, not(test-pattern('foo(?=bar)', 'foobaz'))
+  want hold, test-pattern('foo(?!bar)', 'foobaz')
+  want hold, not(test-pattern('foo(?!bar)', 'foobar'))
+  save lb-pos, search-pattern('(?<=foo)bar', 'foobar')
+  want hold, lb-pos/matched
+  want hold, is-equal(lb-pos/matched-text, 'bar')
+  want hold, not(test-pattern('(?<=foo)bar', 'bazbar'))
+  want hold, test-pattern('(?<!foo)bar', 'bazbar')
+  want hold, not(test-pattern('(?<!foo)bar', 'foobar'))
+
+test 'recursion (?1) and (?R), conditionals (?(1)yes|no), and inline flags (?i:...) execute in Level 3 VM'
+  # Anchored subpattern recursion `^(a(?1)?b)$` matches balanced a^n b^n
+  want hold, test-pattern('^(a(?1)?b)$', 'ab')
+  want hold, test-pattern('^(a(?1)?b)$', 'aaabbb')
+  want hold, not(test-pattern('^(a(?1)?b)$', 'aab'))
+  # Unanchored whole-pattern recursion `a(?R)?b` matches full `aaabbb`
+  save rec-res, search-pattern('a(?R)?b', 'aaabbb')
+  want hold, rec-res/matched
+  want hold, is-equal(rec-res/matched-text, 'aaabbb')
+  want hold, test-pattern('^(a)?(?(1)b|c)$', 'ab')
+  want hold, test-pattern('^(a)?(?(1)b|c)$', 'c')
+  want hold, not(test-pattern('^(a)?(?(1)b|c)$', 'ac'))
+  want hold, not(test-pattern('^(a)?(?(1)b|c)$', 'b'))
+  want hold, test-pattern('^(?i:hello)$', 'HeLLo')
+
+# ---- 6. Single-brace `{expr}` Term interpolation vs `{m,n}` quantifiers vs `\{`
+# literal braces ----
+test 'single-brace Term interpolation {expr} works alongside {n} quantifiers and escaped braces'
+  save interp-comp, lower-pattern('^\{prefix\}_[0-9]\{2,4\}$', 'ts')
+  want hold, is-equal(interp-comp/tier, 'vm')
+  want hold, interp-comp/features/has-interp
+  save bindings, make hash
+  bindings/set('prefix', 'user')
+  want hold, match-pattern-with(interp-comp, 'user_42', bindings)/matched
+  want hold, match-pattern-with(interp-comp, 'user_2026', bindings)/matched
+  want hold, not(match-pattern-with(interp-comp, 'user_1', bindings)/matched)
+  want hold, not(match-pattern-with(interp-comp, 'admin_42', bindings)/matched)
+  # Escaped braces match literal `{` and `}` without triggering interpolation
+  want hold, test-pattern('^\\\{raw\\\}$', '\{raw\}')
+  want hold, not(test-pattern('^\\\{raw\\\}$', 'raw'))
