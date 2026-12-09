@@ -22,7 +22,7 @@ for env in swift kotlin; do
   # the memory host is what swift and kotlin resolve the dom to (compile/native.ts, NATIVE_ENV_FALLBACK)
   for mod in view/reactive view/render dom/native/memory/dom; do
     name="$env-$(echo "$mod" | tr '/' '-')"
-    pnpm --silent --dir "$ROOT" term:native-emit "$env" "deck/application/code/$mod.tree" > "$OUT/$name.src" 2> "$OUT/$name.check"
+    pnpm --silent --dir "$ROOT" term:native-emit "$env" "deck/application/code/$mod.term" > "$OUT/$name.src" 2> "$OUT/$name.check"
     echo "$env $mod: emitted $(wc -l < "$OUT/$name.src" | tr -d ' ') lines, $(grep -c . "$OUT/$name.check") check lines"
     [ "$env" = swift ] && written="$written $OUT/$name.src"
     [ "$env" = kotlin ] && kotlin_written="$kotlin_written $OUT/$name.src"

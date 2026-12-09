@@ -28,7 +28,7 @@ import { TERM_ROOT } from './root'
 
 const REPO = TERM_ROOT
 // not `unicode.tree`: a module that loads this and @term/base/text/unicode both would hold two modules of one name
-const OUT = join(TERM_ROOT, 'deck/base/code/pattern/unicode-table.tree')
+const OUT = join(TERM_ROOT, 'deck/base/code/pattern/unicode-table.term')
 const REGEXPP = join(
   REPO,
   'node_modules/.pnpm/@eslint-community+regexpp@4.12.1/node_modules/@eslint-community/regexpp/index.js',

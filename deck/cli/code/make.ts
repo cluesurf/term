@@ -1845,7 +1845,7 @@ export async function callMake(input: {
       if (compiled === 0) {
         closeRun({
           verdict: 'Nothing to build',
-          message: ['There is no .tree file here.'],
+          message: ['There is no .term file here.'],
         })
 
         return

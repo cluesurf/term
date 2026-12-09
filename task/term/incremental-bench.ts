@@ -135,19 +135,19 @@ const flag = (name: string): string | undefined => {
 // a body of two statements nobody reads; a pure task three modules call; a task three modules call whose parameters
 // change. Longhand, so a lean role cannot misread them. Each edit point holds a number the bench replaces
 const FIXTURE_FILES: Record<string, string> = {
-  'leaf.tree': 'task bench-leaf\n  take n, like number\n  like number\n  save a\n    call add\n      read n\n      code 1\n  send back\n    call add\n      read a\n      code 1000\n',
-  'pure.tree': 'task bench-pure\n  take n, like number\n  like number\n  send back\n    call add\n      read n\n      code 1000\n',
-  'shape.tree': 'task bench-shape\n  take n, like number\n  like number\n  send back, read n\n',
-  'server.tree': 'load @term/base/text\n  find trim\n\nload @term/base/list\n  find sort\n\ntask bench-greet\n  take who, like text\n  like text\n  send back\n    call trim\n      text <x {who}>\n\ntask bench-count\n  like number\n  send back, code 1000\n',
+  'leaf.term': 'task bench-leaf\n  take n, like number\n  like number\n  save a\n    call add\n      read n\n      code 1\n  send back\n    call add\n      read a\n      code 1000\n',
+  'pure.term': 'task bench-pure\n  take n, like number\n  like number\n  send back\n    call add\n      read n\n      code 1000\n',
+  'shape.term': 'task bench-shape\n  take n, like number\n  like number\n  send back, read n\n',
+  'server.term': 'load @term/base/text\n  find trim\n\nload @term/base/list\n  find sort\n\ntask bench-greet\n  take who, like text\n  like text\n  send back\n    call trim\n      text <x {who}>\n\ntask bench-count\n  like number\n  send back, code 1000\n',
 }
 
 for (const i of [1, 2, 3]) {
-  FIXTURE_FILES[`pure-user-${i}.tree`] = `load ./pure\n  find bench-pure\n\ntask bench-pure-use-${i}\n  like number\n  send back\n    call bench-pure\n      code ${i}\n`
-  FIXTURE_FILES[`shape-user-${i}.tree`] = `load ./shape\n  find bench-shape\n\ntask bench-shape-use-${i}\n  like number\n  send back\n    call bench-shape\n      code ${i}\n`
+  FIXTURE_FILES[`pure-user-${i}.term`] = `load ./pure\n  find bench-pure\n\ntask bench-pure-use-${i}\n  like number\n  send back\n    call bench-pure\n      code ${i}\n`
+  FIXTURE_FILES[`shape-user-${i}.term`] = `load ./shape\n  find bench-shape\n\ntask bench-shape-use-${i}\n  like number\n  send back\n    call bench-shape\n      code ${i}\n`
 }
 
 // one caller states a goal only the pure task's shape proves, true of every number the bench writes there
-FIXTURE_FILES['pure-user-1.tree'] = 'load ./pure\n  find bench-pure\n\ntask bench-pure-use-1\n  like number\n  hold is-above(bench-pure(1), 0)\n  send back\n    call bench-pure\n      code 1\n'
+FIXTURE_FILES['pure-user-1.term'] = 'load ./pure\n  find bench-pure\n\ntask bench-pure-use-1\n  like number\n  hold is-above(bench-pure(1), 0)\n  send back\n    call bench-pure\n      code 1\n'
 
 // a number never written before, so an edit is never a stored answer
 let stamp = Date.now()
@@ -161,18 +161,18 @@ function editNumber(file: string, pattern: RegExp, replace: (n: number) => strin
 }
 
 const EDITS: Record<string, (root: string) => void> = {
-  body: root => editNumber(path.join(root, FIXTURE, 'leaf.tree'), /read a\n {6}code \d+/, n => `read a\n      code ${n}`),
-  pure: root => editNumber(path.join(root, FIXTURE, 'pure.tree'), /read n\n {6}code \d+/, n => `read n\n      code ${n}`),
+  body: root => editNumber(path.join(root, FIXTURE, 'leaf.term'), /read a\n {6}code \d+/, n => `read a\n      code ${n}`),
+  pure: root => editNumber(path.join(root, FIXTURE, 'pure.term'), /read n\n {6}code \d+/, n => `read n\n      code ${n}`),
   // a parameter with a default added, its name new every run: every caller's key holds the name, none of them changes
   shape: root => {
-    const file = path.join(root, FIXTURE, 'shape.tree')
+    const file = path.join(root, FIXTURE, 'shape.term')
     const text = readFileSync(file, 'utf8').replace(/ {2}take extra-\d+, like number, fall 0\n/, '')
     writeFileSync(file, text.replace('  like number\n', `  take extra-${fresh()}, like number, fall 0\n  like number\n`))
   },
 }
 
 // a copy of the package: its manifest, roles, code and tests, and the fixture. The standard library's copy is built
-// AS the standard library (TERM_STDLIB, `stdlibOf`): anywhere else `@term/base/list` reaches the tree's own list.tree
+// AS the standard library (TERM_STDLIB, `stdlibOf`): anywhere else `@term/base/list` reaches the tree's own list.term
 // while `./list` reaches the copy's, and the build refuses both halves. It sits at <dir>/deck/base beside a host/ that
 // holds the worker bundles, since the CLI finds host/separate-worker.mjs two folders above TERM_STDLIB
 function copyOf(corpus: Corpus, into: string): string {
@@ -189,7 +189,7 @@ function copyOf(corpus: Corpus, into: string): string {
 
   mkdirSync(at, { recursive: true })
 
-  for (const part of ['deck.tree', 'role.tree', 'role', 'code', 'test', 'test.tree']) {
+  for (const part of ['deck.term', 'deck.tree', 'role.term', 'role.tree', 'role', 'code', 'test', 'test.term', 'test.tree']) {
     if (existsSync(path.join(source, part))) {
       cpSync(path.join(source, part), path.join(at, part), { recursive: true })
     }
@@ -296,7 +296,7 @@ async function child(row: Row, root: string): Promise<void> {
     const ls = (emittedServer as { default?: typeof emittedServer }).default ?? emittedServer
     const rl = (emittedLoop as { default?: typeof emittedLoop }).default ?? emittedLoop
     const { pathToFileURL } = await import('node:url')
-    const file = path.join(root, FIXTURE, 'server.tree')
+    const file = path.join(root, FIXTURE, 'server.term')
     const uri = pathToFileURL(file).href
     const textOf = (n: number): string => readFileSync(file, 'utf8').replace(/code \d+\n$/, `code ${n}\n`)
     const server = ls.makeLanguageServer({})

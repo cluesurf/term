@@ -37,7 +37,7 @@ const CODES = (flag('--codes') ?? 'raise-escapes-slot,slot-kink-kept,handle-esca
 const only = flag('--only') ?? ''
 
 // each is built by a test that wants this refusal
-const REFUSED_ON_PURPOSE = [/^test\/assurance\/twin\//, /^test\/compile\/inspect-native\/generic\.tree$/]
+const REFUSED_ON_PURPOSE = [/^test\/assurance\/twin\//, /^test\/compile\/inspect-native\/generic\.(?:term|tree)$/]
 const SKIP_DIR = /(^|\/)(node_modules|host|tmp|\.base|fixture|parser\/file)(\/|$)|-fixture(\/|$)/
 const SKIP_NAME = new Set(['deck.term', 'deck.tree', 'role.term', 'role.tree', 'laws.term', 'laws.tree'])
 

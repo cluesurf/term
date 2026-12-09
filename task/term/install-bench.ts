@@ -252,7 +252,7 @@ async function main(): Promise<void> {
   // the first .tree file over 2 KB, in name order, so every run edits the same one
   function fileToEdit(dir: string): string {
     const all = readdirSync(dir, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith('.tree'))
+      .filter(entry => entry.isFile() && (entry.name.endsWith('.term') || entry.name.endsWith('.tree')))
       .map(entry => path.join(entry.parentPath, entry.name))
       .sort()
 
@@ -299,7 +299,7 @@ async function main(): Promise<void> {
       recursive: true,
       filter: from => !/[\\/](host|node_modules|tmp|\.base)([\\/]|$)/.test(from),
     })
-    writeFileSync(path.join(source, 'deck.tree'), `deck ${one.name}\n  mark <1.0.0>\n`)
+    writeFileSync(path.join(source, 'deck.term'), `deck ${one.name}\n  mark <1.0.0>\n`)
 
     const repository = repositoryOf(one.name, { ...registry, host: server.host })
     const publish = (version: string) =>

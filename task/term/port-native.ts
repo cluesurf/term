@@ -57,7 +57,7 @@ const BACKENDS = onlyBackend === undefined ? ALL_BACKENDS : [onlyBackend]
 const LIBRARIES = new Set(['compiler', 'package', 'language-server', 'audit', 'test'])
 
 function treesUnder(dir: string, out: string[]): void {
-  if (!existsSync(dir) || existsSync(join(dir, 'draft.tree'))) {
+  if (!existsSync(dir) || existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
     return
   }
 
@@ -73,7 +73,7 @@ function treesUnder(dir: string, out: string[]): void {
 
       if (stat.isDirectory()) {
         treesUnder(full, out)
-      } else if (stat.isFile() && name.endsWith('.tree') && name !== 'draft.tree') {
+      } else if (stat.isFile() && (name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
         out.push(full)
       }
     } catch {

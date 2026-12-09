@@ -41,18 +41,15 @@ const ROOT = TERM_ROOT
 const TERM = TERM_ROOT
 // a Term data module (decision 028 point 4: a generated file is generated Term, never TypeScript). Its port is
 // deck/compiler/host/port/code/compile/cache-scope.ts, which the walk below reaches like any port's
-const GENERATED_TERM = join(TERM, 'deck/compiler/code/compile/cache-scope.term')
-const GENERATED = existsSync(GENERATED_TERM)
-  ? GENERATED_TERM
-  : join(TERM, 'deck/compiler/code/compile/cache-scope.tree')
+const GENERATED = join(TERM, 'deck/compiler/code/compile/cache-scope.term')
 
 // The entry module of each cache kind: the Term port whose result the entry holds.
 //
-//   mill    `minting.tree` turns a parsed tree into a typed program, `templates.tree` expands templates and
-//           `unit-mill.tree` drives one module's mill. The module walk's import scan (`loading.tree`) and parse memo
-//           (`loading-parses.tree`) are stored under this kind too (`CompileCache.scanned`).
-//   output  `program-entry.tree` is the whole pipeline, and the entry holds its result.
-//   unit    `separate-compiling.tree` answers one unit at a time through `separate-units.tree`, and the entry holds
+//   mill    `minting.term` turns a parsed tree into a typed program, `templates.term` expands templates and
+//           `unit-mill.term` drives one module's mill. The module walk's import scan (`loading.term`) and parse memo
+//           (`loading-parses.term`) are stored under this kind too (`CompileCache.scanned`).
+//   output  `program-entry.term` is the whole pipeline, and the entry holds its result.
+//   unit    `separate-compiling.term` answers one unit at a time through `separate-units.term`, and the entry holds
 //           one unit's build: its modules, its stubs, its surface. Kept machine-wide, as the mill is, since a unit's
 //           key names its content and what it reaches, never which project asked
 //           (note/project/term/incremental-best-in-class.md, step 1).
@@ -61,22 +58,22 @@ const GENERATED = existsSync(GENERATED_TERM)
 // contains. Nothing else can.
 const KIND_ENTRIES: Record<string, string[]> = {
   mill: [
-    'deck/compiler/code/compile/unit-mill.tree',
-    'deck/compiler/code/compile/minting.tree',
-    'deck/compiler/code/compile/templates.tree',
-    'deck/compiler/code/compile/loading.tree',
-    'deck/compiler/code/compile/loading-parses.tree',
+    'deck/compiler/code/compile/unit-mill.term',
+    'deck/compiler/code/compile/minting.term',
+    'deck/compiler/code/compile/templates.term',
+    'deck/compiler/code/compile/loading.term',
+    'deck/compiler/code/compile/loading-parses.term',
   ],
-  output: ['deck/compiler/code/compile/program-entry.tree'],
-  unit: ['deck/cli/code/work/build/separate-compiling.tree'],
+  output: ['deck/compiler/code/compile/program-entry.term'],
+  unit: ['deck/cli/code/work/build/separate-compiling.term'],
 }
 
 // The entry ENCODING, which is not reachable from either entry point and can still change what a stored entry
 // means: the shard layout, the version directory, the JSON shape. Belongs to every kind.
 const ALWAYS = [
-  'deck/cli/code/work/cache/compile-store.tree',
-  'deck/cli/code/work/cache/entry-layout.tree',
-  'deck/compiler/code/compile/cache-store.tree',
+  'deck/cli/code/work/cache/compile-store.term',
+  'deck/cli/code/work/cache/entry-layout.term',
+  'deck/compiler/code/compile/cache-store.term',
 ]
 
 const COMPILER_PACKAGES = ['compiler', 'cli', 'package', 'grammar', 'base'] as const

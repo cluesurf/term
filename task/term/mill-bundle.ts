@@ -22,10 +22,10 @@ const codeRoots = makeCodeRoots()
 const TERM = TERM_ROOT
 const MILL = join(TERM, 'deck/grammar/code/tree')
 const ROLE = process.argv.find(a => a.startsWith('--role='))?.slice(7) ?? 'code'
-const OUT = join(TERM, 'deck/compiler/code/compile/mill-grammar.tree')
+const OUT = join(TERM, 'deck/compiler/code/compile/mill-grammar.term')
 const OUT_SOURCE = join(
   TERM,
-  'deck/compiler/code/compile/mill-grammar-source.tree',
+  'deck/compiler/code/compile/mill-grammar-source.term',
 )
 const commit = process.argv.includes('--commit')
 

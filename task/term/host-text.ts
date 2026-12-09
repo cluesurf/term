@@ -39,7 +39,7 @@ const ARROW_LIMIT = 120
 const DECLARED_LIMIT = 400
 const WORDS = ['value', 'reflect', 'native', 'subject']
 // `subject` holds only here: a suite whose subject IS how a JavaScript value behaves. A file joins by a line of decision 113.
-const SUBJECT = ['test/check/program-copy.tree']
+const SUBJECT = ['test/check/program-copy.term', 'test/check/program-copy.tree']
 const CONTROL = /\b(const|let|var|function|class|for|while|if|switch|try|catch|return|throw)\b/
 const ARROW = /=\\?>/
 const BLOCK = /=\\?>\s*\\?\{/

@@ -48,7 +48,7 @@ const NONE: Maybe<never> = { form: 'none' }
 
 // the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk)
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(baseTree, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(baseTree, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 if (stdlibFound.form !== 'some') {
@@ -75,7 +75,7 @@ const resolve = (
   if (path.startsWith('./') || path.startsWith('../')) {
     const base = join(from, '..', path)
 
-    for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+    for (const candidate of [`${base}.term`, `${base}.tree`, join(base, 'base.term'), join(base, 'base.tree')]) {
       if (existsSync(candidate)) {
         return {
           form: 'some',
@@ -136,7 +136,7 @@ function shape(statement: Statement): string {
 
 const limit = process.argv[2] ? Number(process.argv[2]) : Infinity
 
-const files = execSync(`find ${baseTree}/code -name '*.tree'`, {
+const files = execSync(`find ${baseTree}/code \\( -name '*.term' -o -name '*.tree' \\)`, {
   encoding: 'utf8',
 })
   .trim()

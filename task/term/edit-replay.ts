@@ -118,7 +118,7 @@ for (const pkg of packages) {
   // and a module named both ways is two modules
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'edit-replay-')))
 
-  for (const part of ['deck.tree', 'role.tree', 'code', 'test']) {
+  for (const part of ['deck.term', 'deck.tree', 'role.term', 'role.tree', 'code', 'test']) {
     if (existsSync(path.join(source, part))) {
       cpSync(path.join(source, part), path.join(root, part), { recursive: true })
     }
@@ -204,8 +204,8 @@ for (const pkg of packages) {
 
         return `${short} saved unchanged`
       case 'add-file': {
-        const at = path.join(root, 'code', `replay-file-${n}.tree`)
-        const load = path.relative(path.dirname(at), file).replace(/\.tree$/, '')
+        const at = path.join(root, 'code', `replay-file-${n}.term`)
+        const load = path.relative(path.dirname(at), file).replace(/\.(?:term|tree)$/, '')
         writeFileSync(at, `load ./${load}\n\ntask replay-file-${n}\n  like number\n  send back, code ${n}\n`)
         files.push(at)
 

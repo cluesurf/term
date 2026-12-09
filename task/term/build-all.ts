@@ -122,7 +122,7 @@ function buildsTrees(dir: string): { ok: boolean; note: string } {
     // too, and the two are indistinguishable in the summary line.
     const compiled = /Compiled (\d+) files?/.exec(out)?.[1] ?? '0'
 
-    return { ok: true, note: `own \`make\` script builds its TypeScript; ${compiled} .tree file${compiled === '1' ? '' : 's'} compile` }
+    return { ok: true, note: `own \`make\` script builds its TypeScript; ${compiled} .term file${compiled === '1' ? '' : 's'} compile` }
   } catch (error) {
     const e = error as { stdout?: string; stderr?: string }
     const text = `${e.stdout ?? ''}${e.stderr ?? ''}`
