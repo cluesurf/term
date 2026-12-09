@@ -48,7 +48,7 @@ form token-kind
   # `}`, a run that closes an interpolation
   case close-brace, text 'close-brace'
   case close-paren, text 'close-paren'
-  # `>`, the end of a text literal
+  # `'`, the end of a text literal (or the synthetic end of a grammar scope)
   case close-angle, text 'close-angle'
   case comma, text 'comma'
   case hash-comment, text 'comment'
@@ -60,13 +60,13 @@ form token-kind
   # `{`, a run that opens an interpolation
   case open-brace, text 'open-brace'
   case open-paren, text 'open-paren'
-  # `<`, the start of a text literal
+  # `'`, the start of a text literal (or the synthetic start of a grammar scope)
   case open-angle, text 'open-angle'
   case space, text 'space'
   # a term or a path
   case word, text 'name'
   case whole-number, text 'integer'
-  # a literal text chunk inside `< >`
+  # a literal text chunk inside `'...'` or a grammar scope
   case text-chunk, text 'chunk'
 
 # which matchers may fire: what the lexer is inside
@@ -284,16 +284,11 @@ task tokenize
   # where the current line's tokens begin in the list, so a scope can look back along its own line only
   save line-start, 0
 
-  # the open interpolations' brace runs, the modes, where each open text literal started, and each open literal's
-  # running `<` minus `>` balance, so a nested `>` (closing a generic like `Hmac<Sha256>`, not the literal) stays
-  # content. One balance per text frame on the mode stack, so nested texts do not interfere
+  # the open interpolations' brace runs, the modes, and where each open text literal started
   save braces, make list
   save modes, make list
   push(modes, make(plain))
   save text-opens, make list
-  save text-depths, make list
-  # delimiter code point per open text frame: 60 (`<...>`) or 39 (`'...'`)
-  save text-delims, make list
 
   save line, 0
   save column, 0
@@ -330,19 +325,9 @@ task tokenize
         save mode, top-mode(modes)
         save one, get(runes, pos)
 
-        # inside an angle text literal (`<...>`), `\<` and `\>` are the escaped angles: emit the bare angle as content and do NOT touch
-        # the depth balance, so an unbalanced one can be written at all. Depth-balancing alone cannot express `=>` or a
-        # lone `<` in native source, because those never pair up. The backslash is consumed, so `\>` yields `>`.
-        fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 92), is-angle(rune-at(runes, add(pos, 1))))))
-          hold
-            push(list, token-of(make(text-chunk), line, column, add(column, 2), from-runes(runes/slice(add(pos, 1), add(pos, 2)))))
-            save pos, add(pos, 2)
-            save column, add(column, 2)
-            turn next
-
         # inside a single-quoted text literal (`'...'`): single-line only, `{expr}` interpolates, `\'` and full escapes
         # stay in chunks for `unescape-text`, and `<`/`>` are ordinary text
-        fork test, and(is-literal(mode), is-equal(last-number(text-delims), 39))
+        fork test, is-literal(mode)
           hold
             fork test, is-equal(one, 10)
               hold
@@ -361,15 +346,9 @@ task tokenize
                 fork test, is-above(modes/length, 0)
                   hold
                     modes/pop()
-                fork test, is-above(text-depths/length, 0)
-                  hold
-                    text-depths/pop()
                 fork test, is-above(text-opens/length, 0)
                   hold
                     text-opens/pop()
-                fork test, is-above(text-delims/length, 0)
-                  hold
-                    text-delims/pop()
                 turn next
             fork test, is-equal(one, 39)
               hold
@@ -379,15 +358,9 @@ task tokenize
                 fork test, is-above(modes/length, 0)
                   hold
                     modes/pop()
-                fork test, is-above(text-depths/length, 0)
-                  hold
-                    text-depths/pop()
                 fork test, is-above(text-opens/length, 0)
                   hold
                     text-opens/pop()
-                fork test, is-above(text-delims/length, 0)
-                  hold
-                    text-delims/pop()
                 turn next
             save qbrace, open-brace-size(runes, pos, true)
             fork test, is-above(qbrace, 0)
@@ -415,9 +388,7 @@ task tokenize
             save pos, add(pos, 1)
             save column, add(column, 1)
             push(modes, make(literal))
-            push(text-depths, 0)
             push(text-opens, position-of(line, column))
-            push(text-delims, 39)
             turn next
 
         # `$...$` math grammar-literal shorthand (single-line, non-empty, in valid value position): desugars to
@@ -450,56 +421,6 @@ task tokenize
                 save pos, add(dclose, 1)
                 save column, add(shut, 1)
                 turn next
-
-        # A RAW TEXT LITERAL, `<<...>>`, wherever a text literal may open: its content is read exactly as written, up
-        # to the `>>` that ends the first run of `>` on the same line, with no interpolation and no escape, so a
-        # pattern reads as its engine reads it (`<<\p{Lu}(?<=x)>>`). It reaches every later stage as an ordinary
-        # literal: the open token carries `<<`, which the tree keeps (`raw`) so a printer writes it back the same
-        # way, and the one chunk is escaped so that the mill's unescaping gives the content back verbatim. Text
-        # holding `>>`, or more than one line, is an ordinary literal with its angles escaped. Until 2026-10-04 `<<x>>`
-        # was a literal holding the nested text `<x>`, which is now written `<\<x\>>`.
-        fork test, and(or(is-plain(mode), is-hole(mode)), and(is-equal(one, 60), is-equal(rune-at(runes, add(pos, 1)), 60)))
-          hold
-            # the LAST two of the first run of `>`, so content may end in `>` (`<<<.+?>>>` holds `<.+?>`) and two
-            # raw literals on one line still close apart (`f(<<a>>, <<b>>)`)
-            save end, double-close(runes, add(pos, 2))
-
-            fork test, is-below(end, 0)
-              hold
-                save input
-                  make diagnostic-input
-                    bind file, source/file
-                    bind span, span-of(line, column, add(column, 2))
-                    bind message, make(some, 'a raw text literal `<<...>>` must end with `>>` on the same line')
-                    bind hint, make(some, 'for text holding `>>` or spanning lines, write an ordinary literal and escape its angles: `<\\<x\\>>` is the text `<x>`')
-                push(found, diagnose(make(syntax-error), input))
-
-                # the rest of the line cannot be read as anything sensible: skip to its newline, which still lexes,
-                # so the next line is the resync point and this one reports once
-                save column, add(column, width-of(runes, pos, subtract(runes/length, 1)))
-                save pos, subtract(runes/length, 1)
-                turn next
-
-            save content, runes/slice(add(pos, 2), end)
-            save size, width-of(runes, add(pos, 2), end)
-            push(list, token-of(make(open-angle), line, column, add(column, 2), '\<\<'))
-            fork test, is-above(content/length, 0)
-              hold
-                push(list, token-of(make(text-chunk), line, add(column, 2), add(column, add(2, size)), raw-chunk(from-runes(content))))
-            push(list, token-of(make(close-angle), line, add(column, add(2, size)), add(column, add(4, size)), '\>\>'))
-            save pos, add(end, 2)
-            save column, add(column, add(4, size))
-            turn next
-
-        # inside an angle text literal with an unclosed `<`, the next `>` closes that nested bracket, not the literal: emit
-        # it as a literal chunk and rebalance, so `text <Hmac<Sha256>>` keeps the generic and ends only at the final `>`
-        fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), and(is-equal(one, 62), is-above(last-number(text-depths), 0))))
-          hold
-            push(list, token-of(make(text-chunk), line, column, add(column, 1), '\>'))
-            save pos, add(pos, 1)
-            save column, add(column, 1)
-            save text-depths/{subtract(text-depths/length, 1)}, subtract(last-number(text-depths), 1)
-            turn next
 
         # the first matcher of this mode that takes any text here
         save hit-kind, make(comma)
@@ -558,35 +479,9 @@ task tokenize
                 fork test, is-above(modes/length, 0)
                   hold
                     modes/pop()
-              case open-angle
-                push(modes, make(literal))
-                push(text-depths, 0)
-                # where this literal opened, so an unclosed one can point at it: just past its `<`, where the column
-                # already stands, as the original recorded it
-                push(text-opens, position-of(line, column))
-                push(text-delims, 60)
-              case close-angle
-                fork test, is-above(modes/length, 0)
-                  hold
-                    modes/pop()
-                fork test, is-above(text-depths/length, 0)
-                  hold
-                    text-depths/pop()
-                fork test, is-above(text-opens/length, 0)
-                  hold
-                    text-opens/pop()
-                fork test, is-above(text-delims/length, 0)
-                  hold
-                    text-delims/pop()
               # A comma is ORDINARY inside an interpolation. `{...}` and `{{...}}` hold a whole tree, not one name:
               # `{foo bar, baz}` and `{foo(bar,baz(bing boom))}` are both trees, read by the same rules as anywhere
               # else (a space nests, a comma pops one level).
-              case text-chunk
-                # a chunk in an angle text literal may carry unescaped `<` (a generic / less-than); each deepens the bracket
-                # balance so its matching `>` is treated as content rather than the literal's terminator
-                fork test, and(is-literal(mode), and(is-equal(last-number(text-delims), 60), is-above(text-depths/length, 0)))
-                  hold
-                    save text-depths/{subtract(text-depths/length, 1)}, add(last-number(text-depths), opens-in(read(text)))
               miss
                 save size, size
 
@@ -645,14 +540,6 @@ task tokenize
         save pos, add(pos, 1)
 
   # A TEXT LITERAL LEFT OPEN AT THE END OF THE FILE IS AN ERROR.
-  #
-  # Inside a literal, `<` and `>` balance, so that a generic like `Hmac<Sha256>` can be written as content. The cost
-  # is that ONE unescaped `<` -- a `s < 60` in a native body, say -- opens a bracket that never closes, and the literal
-  # eats the rest of the file in silence.
-  #
-  # What that looks like is every later name in the file being undefined, and the build reporting missing names in a
-  # dozen OTHER files that imported them, with nothing pointing at the line that actually did it. Reporting it here,
-  # at the `<` that opened it, is the difference between a minute and an afternoon. Write `\<` for a literal one.
   fork test, is-above(text-opens/length, 0)
     hold
       save at, get(text-opens, subtract(text-opens/length, 1))
@@ -660,7 +547,7 @@ task tokenize
         make diagnostic-input
           bind file, source/file
           bind span, span-of(at/line, at/column, add(at/column, 1))
-          bind hint, make(some, 'this text literal is never closed, so it swallows the rest of the file. Inside a literal `<` and `>` balance, so an unescaped one opens a bracket that never closes. Write `\\<` and `\\>` for literal angles')
+          bind hint, make(some, 'this text literal is never closed; close it with `\'` on the same line, or use a `text` block for multi-line text')
       push(found, diagnose(make(syntax-error), input))
 
   save tokens
