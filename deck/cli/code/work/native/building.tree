@@ -382,16 +382,25 @@ task cargo-target-triple
 
 # Cargo.toml manifest for a generated Rust project. Release builds optimize for binary size (`opt-level = "s"`,
 # `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) while keeping `panic = "unwind"` for native builds so
-# `catch_unwind` in `runtime/job.rs` continues working (WASI builds pass `panic-mode = "abort"`).
+# `catch_unwind` in `runtime/job.rs` continues working (WASI builds pass `panic-mode = "abort"`, and LLVM IR emission
+# passes `lto-mode = "false"` so `cargo rustc -- --emit=llvm-ir` writes one module `.ll` instead of thin-LTO `.rcgu.ll`
+# fragments).
 task cargo-manifest-text
   take binary, like text
   take listed, like text
   take panic-mode
     like text
     fall <unwind>
+  take lto-mode
+    like text
+    fall <thin>
   like text
 
-  back <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = "thin"\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n>
+  save lto-value, <"{lto-mode}">
+  fork test, is-equal(lto-mode, <false>)
+    hold
+      save lto-value, <false>
+  back <[package]\nname = "{binary}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n{listed}\n\n[profile.release]\nopt-level = "s"\nlto = {lto-value}\ncodegen-units = 1\npanic = "{panic-mode}"\nstrip = "symbols"\n>
 
 # detect a fast native linker on the current host without failing when absent: `mold` (with clang) or `lld` on Linux,
 # Apple `ld` on macOS, or empty text when falling back to the platform default
@@ -463,7 +472,7 @@ task find-emitted-llvm-ir
   save best-time, to-decimal(-1)
   walk list-directory-names(deps-dir)
     take entry, like text
-    fork test, or(is-equal(entry, exact), and(starts-with(entry, prefix), ends-with(entry, <.ll>)))
+    fork test, and(not(ends-with(entry, <.rcgu.ll>)), or(is-equal(entry, exact), and(starts-with(entry, prefix), ends-with(entry, <.ll>))))
       hold
         save candidate, path-join(deps-dir, entry)
         save stamp, to-decimal(0)
@@ -1120,10 +1129,14 @@ task build-through-rust-typed
       make-folder(source-dir)
       save listed, join(lean-crates(crates), <\n>)
       save panic-mode, <unwind>
+      save lto-mode, <thin>
       fork test, is-equal(target, <wasm>)
         hold
           save panic-mode, <abort>
-      write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, panic-mode))
+      fork test, is-equal(target, <llvm>)
+        hold
+          save lto-mode, <false>
+      write-text(path-join(project, <Cargo.toml>), cargo-manifest-text(binary, listed, panic-mode, lto-mode))
       write-text(path-join(source-dir, <main.rs>), source)
       pin-cargo-project(project)
       save target-dir, shared-cargo-target-dir()
@@ -1159,7 +1172,7 @@ task build-through-rust-typed
           command/push(runner)
           back built-ok(command, module)
 
-      # llvm with crates: emit LLVM IR and link through `cargo rustc --release -- --emit=llvm-ir`
+      # llvm with crates: emit LLVM IR and link through `cargo rustc --release -- -A warnings --emit=llvm-ir,link`
       save llvm-args, make list
       llvm-args/push(<rustc>)
       llvm-args/push(<--release>)
@@ -1170,7 +1183,9 @@ task build-through-rust-typed
           llvm-args/push(<--locked>)
       llvm-args/push(<--quiet>)
       llvm-args/push(<-->)
-      llvm-args/push(<--emit=llvm-ir>)
+      llvm-args/push(<-A>)
+      llvm-args/push(<warnings>)
+      llvm-args/push(<--emit=llvm-ir,link>)
       save emitted, run-tool(<cargo>, llvm-args, project)
       fork test, is-unequal(emitted, <>)
         hold
