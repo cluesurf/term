@@ -1079,10 +1079,14 @@ task own-key
       push(out, <bodies>)
     miss
       push(out, <>)
+  save file-entries, make list
   walk state/files
     take file
     save mine, file-part(run, file)
-    push(out, <{mine}{read-part(run, file)}>)
+    push(file-entries, <{mine}{read-part(run, file)}>)
+  walk sort(file-entries, from-texts)
+    take entry-part
+    push(out, entry-part)
   back out
 
 # the run's key, for the memo: the whole surface of everything reached
@@ -2301,6 +2305,223 @@ task states-rule
             turn next
   back false
 
+# ---- deterministic dependency-layered wave scheduling ----
+
+# one topological wave of independent units: every dependency of every unit in `units` stands in a strictly earlier
+# wave, so all units in the same wave are safe to compile concurrently while preserving canonical deterministic order
+form unit-wave
+  link level, like number
+  link units, like list, like number
+  link labels, like list, like text
+
+# canonical portable label of one unit (its portable files sorted and joined with `+`), independent of walk order
+task canonical-unit-label
+  take group, like list, like text
+  take held, like portable
+  like text
+
+  save written, make list
+  walk group
+    take file
+    push(written, portable-write(held, file))
+  back join(sort(written, from-texts), <+>)
+
+# partition a unit graph into deterministic topological waves: level 0 holds all leaf units with zero dependencies,
+# level k holds units whose deepest dependency sits in level k - 1, and units inside each wave are ordered by their
+# canonical portable label so scheduling order never depends on file or edge discovery order
+task unit-waves
+  take order, like list, like list, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take held, like portable
+  like list, like unit-wave
+
+  save count, order/length
+  save waves, make list
+  fork test, is-equal(count, 0)
+    hold
+      back waves
+  save unit-of
+    like hash
+      like text
+      like number
+    make hash
+  save labels, make list
+  save ui, 0
+  walk order
+    take group
+    walk group
+      take file
+      save unit-of/{file}, ui
+    push(labels, canonical-unit-label(group, held))
+    save ui, add(ui, 1)
+
+  # direct inter-unit dependencies for each unit (ignoring self-edges and files outside `order`)
+  save direct-deps
+    like list
+      like list, like number
+    make list
+  save ui, 0
+  walk order
+    take group
+    save deps, make list
+    save seen
+      like hash
+        like number
+        like boolean
+      make hash
+    walk group
+      take file
+      walk get-or-default(edges, file, make list)
+        take dep
+        fork test, unit-of/has(dep)
+          hold
+            save du, get-or-default(unit-of, dep, 0)
+            fork test, and(not(is-equal(du, ui)), not(seen/has(du)))
+              hold
+                save seen/{du}, true
+                push(deps, du)
+    push(direct-deps, deps)
+    save ui, add(ui, 1)
+
+  # monotone fixpoint for topological depth (bounded by `count + 1` iterations on the condensed DAG)
+  save levels
+    like hash
+      like number
+      like number
+    make hash
+  save ui, 0
+  walk test
+    hook test, is-below(ui, count)
+    hook hold
+      save levels/{ui}, 0
+      save ui, add(ui, 1)
+  save pass, 0
+  save changed, true
+  walk test
+    hook test, and(changed, is-maximum(pass, count))
+    hook hold
+      save changed, false
+      save ui, 0
+      walk test
+        hook test, is-below(ui, count)
+        hook hold
+          save current, get-or-default(levels, ui, 0)
+          save best, current
+          walk get(direct-deps, ui)
+            take du
+            save cand, add(get-or-default(levels, du, 0), 1)
+            fork test, is-above(cand, best)
+              hold
+                save best, cand
+          fork test, is-above(best, current)
+            hold
+              save levels/{ui}, best
+              save changed, true
+          save ui, add(ui, 1)
+      save pass, add(pass, 1)
+
+  save max-level, 0
+  save ui, 0
+  walk test
+    hook test, is-below(ui, count)
+    hook hold
+      save lvl, get-or-default(levels, ui, 0)
+      fork test, is-above(lvl, max-level)
+        hold
+          save max-level, lvl
+      save ui, add(ui, 1)
+
+  save lvl, 0
+  walk test
+    hook test, is-maximum(lvl, max-level)
+    hook hold
+      save wave-labels, make list
+      save by-label
+        like hash
+          like text
+          like number
+        make hash
+      save ui, 0
+      walk test
+        hook test, is-below(ui, count)
+        hook hold
+          fork test, is-equal(get-or-default(levels, ui, 0), lvl)
+            hold
+              save label, get(labels, ui)
+              push(wave-labels, label)
+              save by-label/{label}, ui
+          save ui, add(ui, 1)
+      fork test, is-above(wave-labels/length, 0)
+        hold
+          save sorted-labels, sort(wave-labels, from-texts)
+          save wave-units, make list
+          walk sorted-labels
+            take label
+            push(wave-units, get-or-default(by-label, label, 0))
+          push waves
+            make unit-wave
+              bind level, lvl
+              bind units, wave-units
+              bind labels, sorted-labels
+      save lvl, add(lvl, 1)
+  back waves
+
+# canonical wave-layered topological order of units: strictly preserves all dependencies while ordering independent
+# units within each wave by their portable canonical label
+task wave-order
+  take order, like list, like list, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take held, like portable
+  like list, like list, like text
+
+  save out, make list
+  walk unit-waves(order, edges, held)
+    take wave
+    walk wave/units
+      take u
+      push(out, get(order, u))
+  back out
+
+# compute canonical dependency-layered waves directly from raw files, edges, and deck roots
+task schedule-unit-waves
+  take files, like list, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take decks, like list, like deck-root
+  like list, like unit-wave
+
+  save held, portable-by(decks)
+  save canonical, wave-order(units(files, edges), edges, held)
+  back unit-waves(canonical, edges, held)
+
+# order-independent deterministic digest over a wave (or closure) of `(label, hash)` results, so parallel workers
+# completing in any order always produce the exact same content hash
+task wave-digest
+  take labels, like list, like text
+  take hashes, like list, like text
+  like text
+
+  save pairs, make list
+  save at, 0
+  save limit, labels/length
+  fork test, is-below(hashes/length, limit)
+    hold
+      save limit, hashes/length
+  walk test
+    hook test, is-below(at, limit)
+    hook hold
+      push(pairs, <{get(labels, at)}={get(hashes, at)}>)
+      save at, add(at, 1)
+  back hash-fields(sort(pairs, from-texts))
+
 # each unit's transitive dependency units, from the condensation: its direct ones in the order its files' edges name
 # them, each with everything it reaches
 task reach-of
@@ -2339,11 +2560,13 @@ task reach-of
       save targets, get-or-default(edges, file, make list)
       walk targets
         take dep
-        save du, get-or-default(unit-of, dep, 0)
-        fork test, and(not(is-equal(du, ui)), not(deps-seen/has(du)))
+        fork test, unit-of/has(dep)
           hold
-            save deps-seen/{du}, true
-            push(deps, du)
+            save du, get-or-default(unit-of, dep, 0)
+            fork test, and(not(is-equal(du, ui)), not(deps-seen/has(du)))
+              hold
+                save deps-seen/{du}, true
+                push(deps, du)
     save reached
       like hash
         like number
@@ -2462,7 +2685,7 @@ task compile-separate
   walk sources
     take unit
     push(files, unit/file)
-  save order, units(files, edges)
+  save order, wave-order(units(files, edges), edges, held-roots)
   save by-file, make hash
   walk sources
     take unit
@@ -2712,7 +2935,7 @@ task compile-separate
       bind exports, exports/values()
       bind built, built
       bind reused, reused
-      bind closure-key, hash-fields(closure-keys)
+      bind closure-key, hash-fields(sort(closure-keys, from-texts))
       bind natives, natives
       bind docks, docks
       bind rolls, rolls

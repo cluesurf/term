@@ -368,6 +368,8 @@ form kotlin-state
   link var-names, like hash, like number, like text
   # the primitive-array names of the task being written, each with its kind
   link array-names, like hash, like text, like text
+  # non-escaping local integer lists kept statically typed as `TermLongs` for unboxed push/get/set/length/iteration
+  link unboxed-longs, like hash, like text, like boolean
   link walk-count, like number
   link spares, like list, like text
   link spare-temps, like number
@@ -407,6 +409,7 @@ task new-kotlin-state
       bind melt-specs, make hash
       bind var-names, make hash
       bind array-names, text-texts()
+      bind unboxed-longs, text-flags()
       bind walk-count, 0
       bind spares, make list
       bind spare-temps, 0
@@ -2047,10 +2050,13 @@ task kt-expr
               save args, <\<{kotlin-type(make(some, element), st, facts)}\>>
         case none
           save nothing, 0
-      # an empty one spelled `<Long>` is committed to its element, so it is the LongArray list
+      # a list literal of `Long` is backed by `TermLongs` (empty or non-empty) whenever every item is a `number`
       fork test, is-equal(args, <\<Long\>>)
         hold
           back need(<longs>, <mutableLongListOf()>, st)
+      fork test, and(long-list(expression-type(node), st, facts), all-items-kind(items, <number>))
+        hold
+          back need(<longs>, <mutableLongListOf({join-texts(kt-all(items, st, facts), <, >)})>, st)
       back <kotlin.collections.mutableListOf{args}({join-texts(kt-all(items, st, facts), <, >)})>
     case map
       link entries
@@ -2320,13 +2326,20 @@ task kt-call
       # a push onto a list of `Long` passes the value unboxed
       fork test, and(and(is-equal(callee-name, <list_push>), is-equal(call-args/length, 2)), named-callee)
         hold
+          save pushed-name, variable-name-of(get(call-args, 0))
+          fork test, and(is-unequal(pushed-name, <>), st/unboxed-longs/has(pushed-name))
+            hold
+              back need(<longs>, <{kt-expr(get(call-args, 0), st, facts)}.also \{ it.addLong({long-of(get(call-args, 1), st, facts)}) \}.count.toLong()>, st)
           fork test, and(not(first-array), long-list(expression-type(get(call-args, 0)), st, facts))
             hold
               back need(<longs>, <termPushLong({kt-expr(get(call-args, 0), st, facts)}, {long-of(get(call-args, 1), st, facts)})>, st)
-      # the size of a fixed list is its own
+      # the size of a fixed list or unboxed TermLongs local is read directly
       fork test, and(and(named-callee, has-text(list-length-tasks(), callee-name)), first-array)
         hold
           back <{kt-expr(get(call-args, 0), st, facts)}.size.toLong()>
+      fork test, and(and(named-callee, has-text(list-length-tasks(), callee-name)), and(is-above(call-args/length, 0), st/unboxed-longs/has(variable-name-of(get(call-args, 0)))))
+        hold
+          back <{kt-expr(get(call-args, 0), st, facts)}.count.toLong()>
       # a native map / list operation lowers to kotlin's collection API
       sift collection-call(call-callee)
         case some
@@ -2610,8 +2623,16 @@ task kt-collection
         hold
           back <{target}.values.toMutableList()>
       back <>
+  save target-name, variable-name-of(op/target)
+  save target-unboxed, and(is-unequal(target-name, <>), st/unboxed-longs/has(target-name))
   fork test, is-equal(name, <push>)
     hold
+      fork test, and(target-unboxed, is-above(args/length, 0))
+        hold
+          back need(<longs>, <{target}.also \{ it.addLong({long-of(get(args, 0), st, facts)}) \}.count.toLong()>, st)
+      fork test, and(and(longs, is-above(args/length, 0)), not(st/array-names/has(target-name)))
+        hold
+          back need(<longs>, <termPushLong({target}, {long-of(get(args, 0), st, facts)})>, st)
       back <{target}.also \{ __l -\> __l.add({crossed-at(arg, args, 0, element-of(target-type), facts)}) \}.size.toLong()>
   fork test, is-equal(name, <pop>)
     hold
@@ -2623,6 +2644,9 @@ task kt-collection
       fork test, is-above(args/length, 0)
         hold
           save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+      fork test, target-unboxed
+        hold
+          back <{target}.getLong({idx-narrow})>
       back <{target}[{idx-narrow}]>
   fork test, is-equal(name, <set>)
     hold
@@ -2631,6 +2655,9 @@ task kt-collection
       fork test, is-above(args/length, 0)
         hold
           save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+      fork test, and(target-unboxed, is-above(args/length, 1))
+        hold
+          back <kotlin.run \{ {target}.setLong({idx-narrow}, {long-of(get(args, 1), st, facts)}) \}>
       back <kotlin.run \{ {target}[{idx-narrow}] = {crossed-at(arg, args, 1, element-of(target-type), facts)} \}>
   fork test, is-equal(name, <includes>)
     hold
@@ -3477,6 +3504,10 @@ task kt-member
       sift collection-read(node)
         case some
           link read-op
+          save read-name, variable-name-of(read-op/target)
+          fork test, and(is-unequal(read-name, <>), st/unboxed-longs/has(read-name))
+            hold
+              back <{kt-target(read-op/target, st, facts)}.count.toLong()>
           back <{kt-target(read-op/target, st, facts)}.size.toLong()>
         case none
           save nothing, 0
@@ -3501,8 +3532,8 @@ task kt-member
                   save narrowed, to-int-expr(index-text)
                 miss
                   save narrowed, <Math.toIntExact({index-text})>
-          # a list of integers a record owns is read past the generic List signature
-          fork test, owned-path(member-target, facts)
+          # a list of integers a record owns or an unboxed local TermLongs is read past the generic List signature
+          fork test, or(owned-path(member-target, facts), and(is-unequal(target-name, <>), st/unboxed-longs/has(target-name)))
             hold
               fork test, inside
                 hold
@@ -3514,6 +3545,9 @@ task kt-member
       # a LITERAL index segment on an array target subscripts it
       fork test, and(is-digits(member-name), is-equal(expression-kind(member-target), <array>))
         hold
+          fork test, and(is-unequal(target-name, <>), st/unboxed-longs/has(target-name))
+            hold
+              back <{kt-target(member-target, st, facts)}.getLong({member-name})>
           back <{kt-target(member-target, st, facts)}[{member-name}]>
       # a dock module's member with no `-` is the host's spelling (backend-names `host-spelled`)
       fork test, and(and(is-unequal(target-name, <>), facts/native-aliases/has(target-name)), host-spelled(member-name))
@@ -3817,7 +3851,11 @@ task kt-block
         case some
           link reserve
           save st/local-names/{reserve/list}, true
-          push(lines, <{pad(depth)}val {kotlin-camel(reserve/list)}: MutableList\<{reserve/element}\> = {reserve/made}>)
+          fork test, st/unboxed-longs/has(reserve/list)
+            hold
+              push(lines, <{pad(depth)}val {kotlin-camel(reserve/list)} = {reserve/made}>)
+            miss
+              push(lines, <{pad(depth)}val {kotlin-camel(reserve/list)}: MutableList\<{reserve/element}\> = {reserve/made}>)
           save at, add(at, 1)
           turn next
         case none
@@ -3981,6 +4019,14 @@ task reserve-in
                                 fork test, is-equal(variable-name-of(get(push-args, 0)), made-name)
                                   hold
                                     save pushes, add(pushes, 1)
+                            sift collection-call(push-callee)
+                              case some
+                                link push-op
+                                fork test, and(and(is-equal(push-op/kind, <array>), is-equal(push-op/op, <push>)), is-equal(variable-name-of(push-op/target), made-name))
+                                  hold
+                                    save pushes, add(pushes, 1)
+                              case none
+                                save nothing, 0
                           miss
                             save nothing, 0
                       miss
@@ -4101,6 +4147,26 @@ task kt-statement
             case none
               save nothing, 0
         case none
+          save nothing, 0
+      # statement-position push onto an unboxed `TermLongs` local calls `addLong` directly without wrapper allocation
+      sift expression-value
+        case call
+          link stmt-callee
+          link stmt-args
+          save stmt-callee-name, variable-name-of(stmt-callee)
+          fork test, and(and(is-equal(stmt-callee-name, <list_push>), is-equal(stmt-args/length, 2)), st/unboxed-longs/has(variable-name-of(get(stmt-args, 0))))
+            hold
+              back need(<longs>, <{kt-expr(get(stmt-args, 0), st, facts)}.addLong({long-of(get(stmt-args, 1), st, facts)})>, st)
+          sift collection-call(stmt-callee)
+            case some
+              link stmt-op
+              save stmt-target-name, variable-name-of(stmt-op/target)
+              fork test, and(and(is-equal(stmt-op/kind, <array>), is-equal(stmt-op/op, <push>)), and(is-above(stmt-args/length, 0), st/unboxed-longs/has(stmt-target-name)))
+                hold
+                  back need(<longs>, <{kt-expr(stmt-op/target, st, facts)}.addLong({long-of(get(stmt-args, 0), st, facts)})>, st)
+            case none
+              save nothing, 0
+        miss
           save nothing, 0
       back kt-expr(expression-value, st, facts)
     case return
@@ -4437,12 +4503,33 @@ task kt-let
       fork test, has-text(st/builders, let-name)
         hold
           back <val {spelled-name} = StringBuilder({kt-expr(let-init, st, facts)})>
-      # a fixed list local is its primitive array or an `Array<T>`, taken once from the fresh task that made it
+      # a fixed list local is its primitive array or an `Array<T>`, taken once from the fresh task or array literal
       fork test, st/array-names/has(let-name)
         hold
+          save arr-kind, st/array-names/get(let-name)
           sift let-init
             case call
-              back <val {spelled-name} = {filled-or-array(let-init, st/array-names/get(let-name), st, facts)}>
+              back <val {spelled-name} = {filled-or-array(let-init, arr-kind, st, facts)}>
+            case array
+              link arr-items
+              fork test, is-equal(arr-kind, <Long>)
+                hold
+                  back <val {spelled-name} = longArrayOf({join-texts(kt-all(arr-items, st, facts), <, >)})>
+              fork test, is-equal(arr-kind, <Double>)
+                hold
+                  back <val {spelled-name} = doubleArrayOf({join-texts(kt-all(arr-items, st, facts), <, >)})>
+            miss
+              save nothing, 0
+      # a non-escaping local integer list kept statically typed as `TermLongs` for zero-boxing push/get/set/walk
+      fork test, st/unboxed-longs/has(let-name)
+        hold
+          fork test, empty-list(let-init)
+            hold
+              back <val {spelled-name} = {need(<longs>, <TermLongs(10)>, st)}>
+          sift let-init
+            case array
+              link long-items
+              back <val {spelled-name} = ({need(<longs>, <mutableLongListOf({join-texts(kt-all(long-items, st, facts), <, >)})>, st)} as TermLongs)>
             miss
               save nothing, 0
       # a lambda binding is annotated with its full function type; a variant construction is bound as its sealed type;
@@ -4618,16 +4705,19 @@ task kt-assign
         hold
           back <{kotlin-camel(target-name)}.setLength(0)>
       save op-text, to-text(assign-op)
-      # a slot of a list of integers a record owns, written past the generic List signature
+      # a slot of a list of integers a record owns or an unboxed local TermLongs, written past the generic List signature
       fork test, is-equal(op-text, <=>)
         hold
           sift assign-target
             case member
               link member-target
+              link member-field
+              save member-target-name, variable-name-of(member-target)
+              save target-unboxed, and(is-unequal(member-target-name, <>), st/unboxed-longs/has(member-target-name))
               sift read(index)
                 case some
                   link index-node
-                  fork test, owned-path(member-target, facts)
+                  fork test, or(owned-path(member-target, facts), target-unboxed)
                     hold
                       # inside a guarded copy, straight into its storage, the index proven below the list's count
                       fork test, and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(member-target)))
@@ -4644,7 +4734,9 @@ task kt-assign
                       save at-idx, narrow-int-index(index-node, at, st, facts)
                       back <{list-text}.setLong({at-idx}, {kt-expr(assign-value, st, facts)})>
                 case none
-                  save nothing, 0
+                  fork test, and(target-unboxed, is-digits(member-field))
+                    hold
+                      back <{kt-expr(member-target, st, facts)}.setLong({member-field}, {kt-expr(assign-value, st, facts)})>
             miss
               save nothing, 0
       sift facts/place-of(node)
@@ -5046,9 +5138,28 @@ task kt-for-each
       fork test, is-unequal(label-text, <>)
         hold
           save named, <{kotlin-camel(label-text)}@ >
+      # an unboxed local TermLongs walks its backing `LongArray` directly with zero cast and zero boxing
+      save walked-name, variable-name-of(iterable)
+      fork test, and(is-unequal(walked-name, <>), st/unboxed-longs/has(walked-name))
+        hold
+          save n, st/walk-count
+          save st/walk-count, add(n, 1)
+          save at, <__at{n}>
+          save list-var, kotlin-camel(walked-name)
+          save index-text, <>
+          fork test, is-unequal(index-name, <>)
+            hold
+              save index-text, <\n{pad(add(depth, 1))}val {kotlin-camel(index-name)} = {at}.toLong()>
+          save lines, make list
+          push(lines, <var {at} = 0>)
+          push(lines, <{pad(depth)}{named}while ({at} \< {list-var}.count) \{>)
+          push(lines, <{pad(add(depth, 1))}val {kotlin-camel(item)} = {list-var}.data[{at}]{index-text}>)
+          push(lines, <{pad(add(depth, 1))}{at}++>)
+          push(lines, kt-block(body, add(depth, 1), st, facts))
+          push(lines, <{pad(depth)}\}>)
+          back join-texts(lines, <\n>)
       # a walk by POSITION, the size read every turn, where the body may mutate lists (even via an alias, field access,
       # or helper call), or the list is one of integers
-      save walked-name, variable-name-of(iterable)
       fork test, and(is-equal(expression-kind(iterable), <array>), not(st/array-names/has(walked-name)))
         hold
           save grows, block-mutates-list(body)
@@ -5661,6 +5772,10 @@ task kt-function
       save st/scope-fn, make(some, node)
       save outer-carriers, st/carrier-locals
       save st/carrier-locals, text-texts()
+      save outer-unboxed, st/unboxed-longs
+      save unboxed, text-flags()
+      collect-local-numeric-unboxing(node, fn-body, mutated, arrays, unboxed, st, facts)
+      save st/unboxed-longs, unboxed
       save outer-spares, st/spares
       save st/spares, make list
       save any-reused, false
@@ -5727,6 +5842,7 @@ task kt-function
       save st/spares, outer-spares
       save st/fn-assigned, outer-assigned
       save st/array-names, outer-arrays
+      save st/unboxed-longs, outer-unboxed
       save st/builders, outer-builders
       save st/scope-fn, outer-scope
       save st/carrier-locals, outer-carriers
@@ -5742,6 +5858,297 @@ task kt-function
       back <{prefix}{suspend}fun {clause}{kotlin-camel(fn-name)}({join-texts(param-texts, <, >)}): {kotlin-type(result-type, st, facts)}{where-clause(node)} \{\n{body-text}\n{pad(depth)}\}>
     miss
       back <>
+
+# whether every item in an array literal has the given primitive kind (`<number>` or `<float>`)
+task all-items-kind
+  take items, like list, like expression
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+    fork test, is-unequal(expression-kind(item), wanted)
+      hold
+        back false
+  back true
+
+# count `let` declarations of `name` anywhere inside `handle` (must be exactly 1 to unbox safely without shadowing)
+task count-decls-in
+  take handle, like node-handle
+  take name, like text
+  like number
+  mark private
+
+  save total, 0
+  sift handle
+    case statement-handle
+      link node
+      sift node
+        case let
+          link decl-name
+          fork test, is-equal(decl-name, name)
+            hold
+              save total, add(total, 1)
+        case for-each
+          fork test, or(is-equal(item, name), is-equal(read(index), name))
+            hold
+              save total, add(total, 2)
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    save total, add(total, count-decls-in(child, name))
+  back total
+
+# whether every use of local `name` inside `handle` is strictly a non-escaping primitive-array operation:
+# indexed read/write (`xs/{i}`, `xs/0`, `at`/`get`/`set`), length (`xs/length`, `list-length`), `for-each`,
+# and (when `allow-push` is true) `push` / `list_push`. Any bare escape, closure capture, or dynamic op returns false.
+task handle-numeric-local-safe
+  take handle, like node-handle
+  take name, like text
+  take allow-push, like boolean
+  like boolean
+  mark private
+
+  sift handle
+    case statement-handle
+      link node
+      sift node
+        case let
+          link decl-name
+          link decl-init
+          fork test, is-equal(decl-name, name)
+            hold
+              back handle-numeric-local-safe(expression-handle-of(decl-init), name, allow-push)
+        case assign
+          link assign-target
+          link assign-op
+          link assign-value
+          fork test, is-equal(variable-name-of(assign-target), name)
+            hold
+              back false
+          sift assign-target
+            case member
+              link member-target
+              link member-field
+              fork test, is-equal(variable-name-of(member-target), name)
+                hold
+                  fork test, is-unequal(to-text(assign-op), <=>)
+                    hold
+                      back false
+                  save ok-index, false
+                  sift read(index)
+                    case some
+                      link idx-node
+                      save ok-index, handle-numeric-local-safe(expression-handle-of(idx-node), name, allow-push)
+                    case none
+                      save ok-index, is-digits(member-field)
+                  fork test, not(ok-index)
+                    hold
+                      back false
+                  back handle-numeric-local-safe(expression-handle-of(assign-value), name, allow-push)
+            miss
+              save nothing, 0
+        case for-each
+          fork test, is-equal(variable-name-of(iterable), name)
+            hold
+              back block-numeric-local-safe(body, name, allow-push)
+        case function
+          save nested, make list
+          push(nested, handle)
+          fork test, has-text(names-in(nested), name)
+            hold
+              back false
+          back true
+        miss
+          save nothing, 0
+    case expression-handle
+      link node
+      sift node
+        case variable
+          link var-name
+          fork test, is-equal(var-name, name)
+            hold
+              back false
+          back true
+        case closure
+          save closed, make list
+          push(closed, handle)
+          fork test, has-text(names-in(closed), name)
+            hold
+              back false
+          back true
+        case member
+          link member-target
+          link member-field
+          fork test, is-equal(variable-name-of(member-target), name)
+            hold
+              sift collection-read(node)
+                case some
+                  back true
+                case none
+                  save nothing, 0
+              sift read(index)
+                case some
+                  link idx-node
+                  back handle-numeric-local-safe(expression-handle-of(idx-node), name, allow-push)
+                case none
+                  back is-digits(member-field)
+        case call
+          link call-callee
+          link call-args
+          save callee-name, variable-name-of(call-callee)
+          fork test, and(and(allow-push, is-equal(callee-name, <list_push>)), and(is-equal(call-args/length, 2), is-equal(variable-name-of(get(call-args, 0)), name)))
+            hold
+              back handle-numeric-local-safe(expression-handle-of(get(call-args, 1)), name, allow-push)
+          fork test, and(has-text(list-length-tasks(), callee-name), and(is-equal(call-args/length, 1), is-equal(variable-name-of(get(call-args, 0)), name)))
+            hold
+              back true
+          sift collection-call(call-callee)
+            case some
+              link op
+              fork test, is-equal(variable-name-of(op/target), name)
+                hold
+                  save ok-op, or(or(is-equal(op/op, <at>), is-equal(op/op, <get>)), is-equal(op/op, <set>))
+                  fork test, and(allow-push, is-equal(op/op, <push>))
+                    hold
+                      save ok-op, true
+                  fork test, not(ok-op)
+                    hold
+                      back false
+                  walk call-args
+                    take arg
+                    fork test, not(handle-numeric-local-safe(expression-handle-of(arg), name, allow-push))
+                      hold
+                        back false
+                  back true
+            case none
+              save nothing, 0
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    fork test, not(handle-numeric-local-safe(child, name, allow-push))
+      hold
+        back false
+  back true
+
+task block-numeric-local-safe
+  take body, like list, like statement
+  take name, like text
+  take allow-push, like boolean
+  like boolean
+  mark private
+
+  walk block-handles(body)
+    take handle
+    fork test, not(handle-numeric-local-safe(handle, name, allow-push))
+      hold
+        back false
+  back true
+
+# promote strictly non-escaping local numeric lists to unboxed `LongArray`/`DoubleArray` (fixed literal or generator)
+# or statically-typed `TermLongs` (growable `list, like number` with pure push/get/set/length/iteration)
+task collect-local-numeric-unboxing
+  take fn, like statement
+  take body, like list, like statement
+  take mutated, like list, like text
+  take arrays, like hash, like text, like text
+  take unboxed, like hash, like text, like boolean
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+  like void
+  mark private
+
+  save at, 0
+  walk test
+    hook test, is-below(at, body/length)
+    hook hold
+      save stmt, get(body, at)
+      sift stmt
+        case let
+          link decl-name
+          link decl-init
+          link decl-mutable
+          link decl-span
+          link decl-type
+          fork test, or(or(arrays/has(decl-name), has-text(mutated, decl-name)), or(is-redeclared-here(stmt, st, facts), has-text(st/builders, decl-name)))
+            hold
+              save at, add(at, 1)
+              turn next
+          save effective-type, decl-type
+          sift effective-type
+            case none
+              save effective-type, expression-type(decl-init)
+            case some
+              save nothing, 0
+          save elem-kind, kind-of(element-of(effective-type))
+          fork test, not(or(is-equal(elem-kind, <number>), is-equal(elem-kind, <float>)))
+            hold
+              save at, add(at, 1)
+              turn next
+          save decl-count, 0
+          walk block-handles(body)
+            take h
+            save decl-count, add(decl-count, count-decls-in(h, decl-name))
+          fork test, is-unequal(decl-count, 1)
+            hold
+              save at, add(at, 1)
+              turn next
+          save array-kind-name, <Long>
+          fork test, is-equal(elem-kind, <float>)
+            hold
+              save array-kind-name, <Double>
+          # 1. counted-loop list generator of numbers/floats whose post-generator uses are non-escaping fixed-size ops
+          sift list-generator-at(body, at, fn)
+            case some
+              link gen
+              fork test, is-equal(gen/list, decl-name)
+                hold
+                  save rest, make list
+                  save k, add(at, 3)
+                  walk test
+                    hook test, is-below(k, body/length)
+                    hook hold
+                      push(rest, get(body, k))
+                      save k, add(k, 1)
+                  fork test, block-numeric-local-safe(rest, decl-name, false)
+                    hold
+                      save arrays/{decl-name}, array-kind-name
+                      save at, add(at, 1)
+                      turn next
+            case none
+              save nothing, 0
+          # 2. non-empty literal of numbers/floats with strictly non-escaping fixed-size ops -> LongArray / DoubleArray
+          sift decl-init
+            case array
+              link literal-items
+              fork test, and(is-above(literal-items/length, 0), all-items-kind(literal-items, elem-kind))
+                hold
+                  fork test, block-numeric-local-safe(body, decl-name, false)
+                    hold
+                      save arrays/{decl-name}, array-kind-name
+                      save at, add(at, 1)
+                      turn next
+                  fork test, and(is-equal(elem-kind, <number>), block-numeric-local-safe(body, decl-name, true))
+                    hold
+                      save unboxed/{decl-name}, true
+                      save at, add(at, 1)
+                      turn next
+            miss
+              save nothing, 0
+          # 3. empty local list of numbers with strictly non-escaping push/get/set/length/iteration -> TermLongs
+          fork test, and(and(is-equal(elem-kind, <number>), empty-list(decl-init)), block-numeric-local-safe(body, decl-name, true))
+            hold
+              save unboxed/{decl-name}, true
+        miss
+          save nothing, 0
+      save at, add(at, 1)
 
 # ---- forms ----
 

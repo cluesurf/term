@@ -1,12 +1,17 @@
-# Signed double-submit CSRF protection using HMAC-SHA256 and constant-time comparison.
+# Signed double-submit CSRF protection using HMAC-SHA256 and hardware-resistant constant-time comparison.
 #
 # Tokens have the form `{nonce-hex}.{hmac-sha256-hex}` where `nonce-hex` is 32 CSPRNG bytes. Safe methods
 # (`GET`, `HEAD`, `OPTIONS`) pass automatically; state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) must carry
 # a validly signed CSRF cookie AND an identical token in the configured request header or form body `_csrf` field.
-# All cryptographic primitives (`sha256`, `is-equal-secret`, `random-bytes`) delegate to platform standard libraries
-# (`node:crypto`, Web Crypto `SubtleCrypto`, Rust `hmac`/`sha2`/`getrandom`) via `@term/base/cryptography/*`.
+#
+# Production defaults delegate to platform standard libraries via `@term/base/cryptography/*` and `./native/security`:
+#   - Node: `node:crypto` (`createHmac`, `randomBytes`, `timingSafeEqual`), `URLSearchParams`, `hono/utils/cookie`
+#   - Cloudflare Workers / Browser: Web Crypto `SubtleCrypto` (`timingSafeEqual` when present), `URLSearchParams`
+#   - Rust: `hmac`/`sha2`/`rand::OsRng`, `subtle::ConstantTimeEq`, `cookie::Cookie`
+#
+# Pure-Term form parsing and verification remain exported as `*-draft` (`mark draft`) for differential oracle checking.
 
-mark draft
+mark stable
 
 load @term/base/maybe
   find maybe
@@ -25,6 +30,9 @@ load @term/base/cryptography/hmac
 
 load @term/base/cryptography/random
   find bytes, name random-bytes
+
+load @term/base/hash
+  find get, name hash-get
 
 load @term/base/text
   find split
@@ -54,6 +62,11 @@ load ./http
 
 load ./cookie
   find read-cookie
+  find parse-cookies-draft
+
+load ./native/security
+  find host-parse-form-field
+  find host-constant-time-equal
 
 # Whether an HTTP method is read-only / safe under RFC 9110 (`GET`, `HEAD`, `OPTIONS`).
 task is-safe-http-method
@@ -74,6 +87,44 @@ task is-safe-http-method
         call is-equal
           read upper
           text <OPTIONS>
+
+# Whether `req` has an exact `application/x-www-form-urlencoded` media type (before any `;` parameter).
+task is-urlencoded-form-request
+  mark private
+  take req, like request
+  like boolean
+  fork test
+    hook test
+      call is-equal
+        read req/body
+        text <>
+    hook hold
+      send back, false
+  save content-type
+    call get-header
+      read req
+      text <content-type>
+  fork case, read content-type
+    case none
+      send back, false
+    case some
+      link raw-type
+      save type-parts
+        call split
+          read raw-type
+          text <;>
+      save media-type
+        call to-lower-case
+          call trim
+            call get
+              read type-parts
+              code 0
+      send back
+        call is-equal
+          read media-type
+          text <application/x-www-form-urlencoded>
+
+# ---- Production Platform-Wrapped CSRF API ----
 
 # Create a fresh HMAC-SHA256-signed CSRF token (`{nonce-hex}.{sig-hex}`).
 task create-csrf-token
@@ -105,8 +156,259 @@ task create-csrf-token
       read digest
   send back, text <{nonce}.{sig}>
 
-# Verify that `token` is a validly HMAC-SHA256-signed CSRF token under `secret` using constant-time comparison.
+# Verify that `token` is a validly HMAC-SHA256-signed CSRF token under `secret` using platform constant-time comparison
+# (`node:crypto.timingSafeEqual` on Node, `subtle::ConstantTimeEq` on Rust, `crypto.subtle.timingSafeEqual` on Workers).
 task verify-csrf-token
+  mark async
+  take secret, like text
+  take token, like text
+  like boolean
+  fork test
+    hook test
+      call or
+        call is-equal
+          read secret
+          text <>
+        call is-equal
+          read token
+          text <>
+    hook hold
+      send back, false
+  save parts
+    call split
+      read token
+      text <.>
+  fork test
+    hook test
+      call is-unequal
+        call length
+          read parts
+        code 2
+    hook hold
+      send back, false
+  save nonce
+    call get
+      read parts
+      code 0
+  save given-sig
+    call get
+      read parts
+      code 1
+  fork test
+    hook test
+      call or
+        call is-equal
+          read nonce
+          text <>
+        call is-unequal
+          call char-count
+            read given-sig
+          code 64
+    hook hold
+      send back, false
+  save expected-digest
+    call sha256
+      call from-text
+        read secret
+      call from-text
+        read nonce
+      wait true
+  save expected-sig
+    call to-hex
+      read expected-digest
+  send back
+    call host-constant-time-equal
+      read expected-sig
+      read given-sig
+
+# Extract a CSRF token submitted in an `application/x-www-form-urlencoded` body via platform `URLSearchParams`.
+task read-body-csrf-token
+  mark private
+  take req, like request
+  take field-name, like text
+  like maybe
+    like text
+  fork test
+    hook test
+      call not
+        call is-urlencoded-form-request
+          read req
+    hook hold
+      send back
+        make none
+  save found
+    call host-parse-form-field
+      read req/body
+      read field-name
+  fork test
+    hook test
+      call starts-with
+        read found
+        text <1:>
+    hook hold
+      save val
+        call substring
+          read found
+          code 2
+      send back
+        make some
+          bind value, read val
+  send back
+    make none
+
+# Validate CSRF on `req`. Allows safe methods (`GET`, `HEAD`, `OPTIONS`) immediately. For state-changing methods,
+# verifies that the cookie named `cookie-name` holds a validly signed token under `secret` AND matches the token
+# submitted in `header-name` (or form body field `_csrf`) via platform constant-time comparison.
+task require-csrf
+  mark async
+  take req, like request
+  take secret, like text
+  take cookie-name
+    like text
+    fall text <__Host-csrf>
+  take header-name
+    like text
+    fall text <x-csrf-token>
+  like boolean
+  fork test
+    hook test
+      call is-safe-http-method
+        read req/method
+    hook hold
+      send back, true
+  save cookie-maybe
+    call read-cookie
+      read req
+      read cookie-name
+  save cookie-token, text <>
+  fork case, read cookie-maybe
+    case none
+      send back, false
+    case some
+      link val
+      save cookie-token, read val
+  save valid-cookie
+    call verify-csrf-token
+      read secret
+      read cookie-token
+      wait true
+  fork test
+    hook test
+      call not
+        read valid-cookie
+    hook hold
+      send back, false
+  save submitted-maybe
+    call get-header
+      read req
+      read header-name
+  save submitted, text <>
+  save found-submitted, false
+  fork case, read submitted-maybe
+    case some
+      link header-token
+      save submitted, read header-token
+      save found-submitted, true
+    case none
+      save body-maybe
+        call read-body-csrf-token
+          read req
+          text <_csrf>
+      fork case, read body-maybe
+        case some
+          link body-token
+          save submitted, read body-token
+          save found-submitted, true
+        case none
+          save found-submitted, false
+  fork test
+    hook test
+      call not
+        read found-submitted
+    hook hold
+      send back, false
+  send back
+    call host-constant-time-equal
+      read cookie-token
+      read submitted
+
+# ---- Experimental Pure-Term Oracle Track (`mark draft`) ----
+
+# Decode a single application/x-www-form-urlencoded value (`+` -> space, then percent-decode) in pure Term.
+task decode-form-value-draft
+  mark private
+  take raw, like text
+  like text
+  send back
+    call from-runes
+      call utf-8-decode
+        call percent-decode
+          call to-runes
+            call replace-all
+              read raw
+              text <+>
+              text < >
+
+# Extract a CSRF token from an `application/x-www-form-urlencoded` body in pure Term.
+task read-body-csrf-token-draft
+  mark private
+  take req, like request
+  take field-name, like text
+  like maybe
+    like text
+  fork test
+    hook test
+      call not
+        call is-urlencoded-form-request
+          read req
+    hook hold
+      send back
+        make none
+  walk list
+    call split
+      read req/body
+      text <&>
+    hook next
+      take site, name pair
+      save eq
+        call index-of
+          read pair
+          text <=>
+      fork test
+        hook test
+          call is-below
+            read eq
+            code 0
+        hook hold
+          turn next
+      save key
+        call decode-form-value-draft
+          call substring
+            read pair
+            code 0
+            read eq
+      fork test
+        hook test
+          call is-equal
+            read key
+            read field-name
+        hook hold
+          save val
+            call decode-form-value-draft
+              call substring
+                read pair
+                call add
+                  read eq
+                  code 1
+          send back
+            make some
+              bind value, read val
+  send back
+    make none
+
+# Pure-Term CSRF token verification, differentially verified against `verify-csrf-token`.
+task verify-csrf-token-draft
+  note <draft: experimental pure-Term implementation; differentially verified against platform-wrapped default>
   mark async
   take secret, like text
   take token, like text
@@ -171,110 +473,9 @@ task verify-csrf-token
       call from-text
         read given-sig
 
-# Decode a single application/x-www-form-urlencoded value (`+` -> space, then percent-decode).
-task decode-form-value
-  mark private
-  take raw, like text
-  like text
-  send back
-    call from-runes
-      call utf-8-decode
-        call percent-decode
-          call to-runes
-            call replace-all
-              read raw
-              text <+>
-              text < >
-
-# Extract a CSRF token submitted in a `application/x-www-form-urlencoded` body under `_csrf` (or `field-name`).
-task read-body-csrf-token
-  mark private
-  take req, like request
-  take field-name, like text
-  like maybe
-    like text
-  fork test
-    hook test
-      call is-equal
-        read req/body
-        text <>
-    hook hold
-      send back
-        make none
-  save content-type
-    call get-header
-      read req
-      text <content-type>
-  fork case, read content-type
-    case none
-      send back
-        make none
-    case some
-      link raw-type
-      save type-parts
-        call split
-          read raw-type
-          text <;>
-      save media-type
-        call to-lower-case
-          call trim
-            call get
-              read type-parts
-              code 0
-      fork test
-        hook test
-          call is-unequal
-            read media-type
-            text <application/x-www-form-urlencoded>
-        hook hold
-          send back
-            make none
-  walk list
-    call split
-      read req/body
-      text <&>
-    hook next
-      take site, name pair
-      save eq
-        call index-of
-          read pair
-          text <=>
-      fork test
-        hook test
-          call is-below
-            read eq
-            code 0
-        hook hold
-          turn next
-      save key
-        call decode-form-value
-          call substring
-            read pair
-            code 0
-            read eq
-      fork test
-        hook test
-          call is-equal
-            read key
-            read field-name
-        hook hold
-          save val
-            call decode-form-value
-              call substring
-                read pair
-                call add
-                  read eq
-                  code 1
-          send back
-            make some
-              bind value, read val
-  send back
-    make none
-
-# Validate CSRF on `req`. Allows safe methods (`GET`, `HEAD`, `OPTIONS`) immediately. For state-changing methods,
-# verifies that the cookie named `cookie-name` holds a validly signed token under `secret` AND matches the token
-# submitted in `header-name` (or form body field `_csrf`) via constant-time comparison.
-task require-csrf
+# Pure-Term double-submit CSRF enforcement, differentially verified against `require-csrf`.
+task require-csrf-draft
+  note <draft: experimental pure-Term implementation; differentially verified against platform-wrapped default>
   mark async
   take req, like request
   take secret, like text
@@ -291,19 +492,31 @@ task require-csrf
         read req/method
     hook hold
       send back, true
-  save cookie-maybe
-    call read-cookie
+  save raw-cookie-header
+    call get-header
       read req
-      read cookie-name
+      text <cookie>
   save cookie-token, text <>
-  fork case, read cookie-maybe
+  fork case, read raw-cookie-header
     case none
       send back, false
     case some
-      link val
-      save cookie-token, read val
+      link header-val
+      save parsed-cookies
+        call parse-cookies-draft
+          read header-val
+      save cookie-maybe
+        call hash-get
+          read parsed-cookies
+          read cookie-name
+      fork case, read cookie-maybe
+        case none
+          send back, false
+        case some
+          link val
+          save cookie-token, read val
   save valid-cookie
-    call verify-csrf-token
+    call verify-csrf-token-draft
       read secret
       read cookie-token
       wait true
@@ -326,7 +539,7 @@ task require-csrf
       save found-submitted, true
     case none
       save body-maybe
-        call read-body-csrf-token
+        call read-body-csrf-token-draft
           read req
           text <_csrf>
       fork case, read body-maybe

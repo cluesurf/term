@@ -1,0 +1,240 @@
+# Cloudflare Workers D1 SQLite database bindings (`D1Database`).
+# Shares the exact `sql-param`, `sql-row`, and `sql-change` types from `@term/base/database/sqlite` so queries and row
+# decoding code stay 100% uniform across Node SQLite, Rust SQLite, PostgreSQL, and Cloudflare D1.
+
+mark stable
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find get
+  find push
+
+load @term/base/database/sqlite
+  find sql-param
+  find sql-row
+  find sql-change
+  find encode-sqlite-params
+  find decode-host-sql-rows
+  find decode-host-sql-row
+  find host-is-present
+
+# A Cloudflare Workers D1 database binding handle (`env.<D1_BINDING>`).
+form d1-database
+  link dock, like dynamic
+
+# One parameterized statement for `d1-batch`.
+form d1-statement
+  link sql, like text
+  link params
+    like list
+      like sql-param
+
+# ---- platform bindings ----
+
+bind cf-d1-query-all
+  mark async
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like list
+    like dynamic
+  case cloudflare
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<unknown[]\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); const res = await stmt.all(); return Array.isArray(res?.results) ? res.results : []; \})($dock, $sql, $params)>
+  case node
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<unknown[]\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); const res = await stmt.all(); return Array.isArray(res?.results) ? res.results : []; \})($dock, $sql, $params)>
+
+bind cf-d1-query-one
+  mark async
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like dynamic
+  case cloudflare
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<unknown\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); return await stmt.first(); \})($dock, $sql, $params)>
+  case node
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<unknown\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); return await stmt.first(); \})($dock, $sql, $params)>
+
+bind cf-d1-execute
+  mark async
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like list
+    like number
+  case cloudflare
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<number[]\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); const res = await stmt.run(); return [Number(res?.meta?.changes ?? 0), Number(res?.meta?.last_row_id ?? 0)]; \})($dock, $sql, $params)>
+  case node
+    text <(async (dock: any, sql: string, params: unknown[]): Promise\<number[]\> =\> \{ const stmt = params.length \> 0 ? dock.prepare(sql).bind(...params) : dock.prepare(sql); const res = await stmt.run(); return [Number(res?.meta?.changes ?? 0), Number(res?.meta?.last_row_id ?? 0)]; \})($dock, $sql, $params)>
+
+bind cf-d1-prepare
+  take dock, like dynamic
+  take sql, like text
+  take params
+    like list
+      like dynamic
+  like dynamic
+  case cloudflare
+    text <(($params).length \> 0 ? ($dock as any).prepare($sql).bind(...($params)) : ($dock as any).prepare($sql))>
+  case node
+    text <(($params).length \> 0 ? ($dock as any).prepare($sql).bind(...($params)) : ($dock as any).prepare($sql))>
+
+bind cf-d1-batch
+  mark async
+  take dock, like dynamic
+  take prepared
+    like list
+      like dynamic
+  like list
+    like list
+      like dynamic
+  case cloudflare
+    text <(async (dock: any, prepared: unknown[]): Promise\<unknown[][]\> =\> \{ const res = await dock.batch(prepared); return Array.isArray(res) ? res.map((entry: any) =\> Array.isArray(entry?.results) ? entry.results : []) : []; \})($dock, $prepared)>
+  case node
+    text <(async (dock: any, prepared: unknown[]): Promise\<unknown[][]\> =\> \{ const res = await dock.batch(prepared); return Array.isArray(res) ? res.map((entry: any) =\> Array.isArray(entry?.results) ? entry.results : []) : []; \})($dock, $prepared)>
+
+# ---- public D1 API ----
+
+# Wrap a Workers D1 binding (`env.<NAME>`) into a typed `d1-database`.
+task d1-from-binding
+  take binding, like dynamic
+  like d1-database
+  send back
+    make d1-database
+      bind dock, read binding
+
+# Run a parameterized D1 query and return all matching `sql-row` records.
+task d1-query-all
+  mark async
+  take database, like d1-database
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like list
+    like sql-row
+  save bound, encode-sqlite-params(params)
+  save raw-rows
+    call cf-d1-query-all
+      read database/dock
+      read sql
+      read bound
+      wait true
+  send back, decode-host-sql-rows(raw-rows)
+
+# Run a parameterized D1 query and return the first `sql-row`, or `none`.
+task d1-query-one
+  mark async
+  take database, like d1-database
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like maybe
+    like sql-row
+  save bound, encode-sqlite-params(params)
+  save raw
+    call cf-d1-query-one
+      read database/dock
+      read sql
+      read bound
+      wait true
+  fork test
+    hook test
+      call host-is-present
+        read raw
+    hook hold
+      send back
+        make some
+          bind value, decode-host-sql-row(raw)
+    hook miss
+      send back
+        make none
+
+# Execute a mutating parameterized D1 statement and return affected row count and last insert id.
+task d1-execute
+  mark async
+  take database, like d1-database
+  take sql, like text
+  take params
+    like list
+      like sql-param
+  like sql-change
+  save bound, encode-sqlite-params(params)
+  save stats
+    call cf-d1-execute
+      read database/dock
+      read sql
+      read bound
+      wait true
+  save changes, code 0
+  save last-id, code 0
+  fork test
+    hook test
+      call is-above
+        read stats/length
+        code 0
+    hook hold
+      save changes, get(stats, 0)
+  fork test
+    hook test
+      call is-above
+        read stats/length
+        code 1
+    hook hold
+      save last-id, get(stats, 1)
+  send back
+    make sql-change
+      bind changes, read changes
+      bind last-insert-id, read last-id
+
+# Run a batch of parameterized D1 statements atomically in a single round-trip.
+task d1-batch
+  mark async
+  take database, like d1-database
+  take statements
+    like list
+      like d1-statement
+  like list
+    like list
+      like sql-row
+  save prepared
+    like list
+      like dynamic
+    make list
+  walk list, read statements
+    hook next
+      take site, name item
+      save bound, encode-sqlite-params(item/params)
+      call push
+        bind list, read prepared
+        bind item
+          call cf-d1-prepare
+            read database/dock
+            read item/sql
+            read bound
+  save raw-batches
+    call cf-d1-batch
+      read database/dock
+      read prepared
+      wait true
+  save out
+    like list
+      like list
+        like sql-row
+    make list
+  walk list, read raw-batches
+    hook next
+      take site, name raw-rows
+      call push
+        bind list, read out
+        bind item, decode-host-sql-rows(raw-rows)
+  send back, read out

@@ -317,6 +317,9 @@ form swift-state
   link plain-names, like hash, like text, like text
   link walk-count, like number
   link owned-names, like hash, like text, like boolean
+  # non-escaping local numeric lists lowered to unboxed `ContiguousArray<Int>` / `ContiguousArray<Double>`
+  link contiguous-names, like hash, like text, like text
+  link contiguous-mutable, like hash, like text, like boolean
   link slot-names, like hash, like text, like slot-local
   # the task being written: its cursors and redeclared `let`s are asked of it
   link current-fn
@@ -368,6 +371,8 @@ task new-swift-state
       bind plain-names, make hash
       bind walk-count, 0
       bind owned-names, make hash
+      bind contiguous-names, make hash
+      bind contiguous-mutable, make hash
       bind slot-names, make hash
       bind current-fn, make none
       bind raw-fresh, false
@@ -2391,9 +2396,10 @@ task emit-call
       fork test, is-above(args/length, 0)
         hold
           save first-arg-name, variable-name-of(get(args, 0))
-      # a push onto, or the size of, an owned list local is the array's own
+      # a push onto, or the size of, an owned list or unboxed ContiguousArray local is the array's own
       save length-task, has-text(list-length-tasks(), callee-name)
-      fork test, and(and(is-unequal(callee-name, <>), or(is-equal(callee-name, <list_push>), length-task)), and(is-unequal(first-arg-name, <>), st/owned-names/has(first-arg-name)))
+      save is-plain-local, and(is-unequal(first-arg-name, <>), or(st/owned-names/has(first-arg-name), st/contiguous-names/has(first-arg-name)))
+      fork test, and(and(is-unequal(callee-name, <>), or(is-equal(callee-name, <list_push>), length-task)), is-plain-local)
         hold
           save list-text, emit-expr(get(args, 0), field-scope, st, facts)
           fork test, length-task
@@ -2809,9 +2815,10 @@ task collection-expr
   save can-throw, or(st/current-throws, is-above(st/guard-depth, 0))
   save elem-type-text, swift-type(element-of(expression-type(op/target)), st, facts)
   save has-elem, and(is-unequal(elem-type-text, <>), is-unequal(elem-type-text, <Void>))
+  save target-contiguous, and(is-unequal(target-name, <>), st/contiguous-names/has(target-name))
   fork test, is-equal(name, <push>)
     hold
-      fork test, and(is-unequal(target-name, <>), st/owned-names/has(target-name))
+      fork test, or(and(is-unequal(target-name, <>), st/owned-names/has(target-name)), target-contiguous)
         hold
           back <(\{ () -\> Int in {target}.append({first}); return {target}.count \})()>
       back <{target}.appending({first})>
@@ -2827,10 +2834,21 @@ task collection-expr
       fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
         hold
           mark-need(st, <exception>)
-          back <(try (\{ (__a: [{elem-type-text}], __i: Int) throws -\> {elem-type-text} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({data}, {first}))>
+          save read-arr-ty, <[{elem-type-text}]>
+          fork test, target-contiguous
+            hold
+              save read-arr-ty, <ContiguousArray\<{elem-type-text}\>>
+          back <(try (\{ (__a: {read-arr-ty}, __i: Int) throws -\> {elem-type-text} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({data}, {first}))>
       back <{data}[{first}]>
   fork test, is-equal(name, <set>)
     hold
+      fork test, target-contiguous
+        hold
+          fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+            hold
+              mark-need(st, <exception>)
+              back <(try (\{ (__a: inout ContiguousArray\<{elem-type-text}\>, __i: Int, __v: {elem-type-text}) throws in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\(__a.count)"], base: nil) \}; __a[__i] = __v \})(&{target}, {first}, {second}))>
+          back <(\{ () in {target}[{first}] = {second} \})()>
       fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
         hold
           mark-need(st, <exception>)
@@ -3413,7 +3431,11 @@ task emit-member
               fork test, and(is-unequal(elem-ty, <>), is-unequal(elem-ty, <Void>))
                 hold
                   mark-need(st, <exception>)
-                  back <(try (\{ (__a: [{elem-ty}], __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {index-text}))>
+                  save arr-ty, <[{elem-ty}]>
+                  fork test, and(is-unequal(target-name, <>), st/contiguous-names/has(target-name))
+                    hold
+                      save arr-ty, <ContiguousArray\<{elem-ty}\>>
+                  back <(try (\{ (__a: {arr-ty}, __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {index-text}))>
           back <{list-text}[{index-text}]>
         case none
           save nothing, 0
@@ -3439,7 +3461,11 @@ task emit-member
               fork test, and(is-unequal(elem-ty, <>), is-unequal(elem-ty, <Void>))
                 hold
                   mark-need(st, <exception>)
-                  back <(try (\{ (__a: [{elem-ty}], __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {member-name}))>
+                  save arr-ty, <[{elem-ty}]>
+                  fork test, and(is-unequal(target-name, <>), st/contiguous-names/has(target-name))
+                    hold
+                      save arr-ty, <ContiguousArray\<{elem-ty}\>>
+                  back <(try (\{ (__a: {arr-ty}, __i: Int) throws -\> {elem-ty} in if __i \< 0 || __i \>= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list read at \\(__i) of \\(__a.count)"], base: nil) \}; return __a[__i] \})({list-text}, {member-name}))>
           back <{list-text}[{member-name}]>
       # a matched variant's field reads the bound local
       fork test, and(is-unequal(target-name, <>), field-scope/has(target-name))
@@ -3614,6 +3640,311 @@ task emit-closure
     miss
       back <>
 
+# ---- local numeric ContiguousArray unboxing ----
+
+task swift-all-items-kind
+  take items, like list, like expression
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+    fork test, is-unequal(kind-of-node(item), wanted)
+      hold
+        back false
+  back true
+
+task swift-empty-list
+  take value, like expression
+  like boolean
+  mark private
+
+  sift value
+    case array
+      link items
+      back is-equal(items/length, 0)
+    case record
+      link record-name
+      link record-fields
+      back and(is-equal(record-name, <list>), is-equal(record-fields/length, 0))
+    miss
+      back false
+
+task swift-count-decls
+  take handle, like node-handle
+  take name, like text
+  like number
+  mark private
+
+  save total, 0
+  sift handle
+    case statement-handle
+      link node
+      sift node
+        case let
+          link decl-name
+          fork test, is-equal(decl-name, name)
+            hold
+              save total, add(total, 1)
+        case for-each
+          link walk-item
+          link walk-index
+          fork test, or(is-equal(walk-item, name), is-equal(walk-index, name))
+            hold
+              save total, add(total, 2)
+        case match
+          link m-subject
+          link m-cases
+          walk m-cases
+            take arm
+            walk arm-binds(arm)
+              take bound-name
+              fork test, is-equal(bound-name, name)
+                hold
+                  save total, add(total, 2)
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    save total, add(total, swift-count-decls(child, name))
+  back total
+
+form swift-local-scan
+  mark shared
+  link safe, like boolean
+  link mutated, like boolean
+
+task swift-scan-handle
+  take handle, like node-handle
+  take name, like text
+  take scan, like swift-local-scan
+  like void
+  mark private
+
+  fork test, not(scan/safe)
+    hold
+      back
+  sift handle
+    case statement-handle
+      link node
+      sift node
+        case let
+          link decl-name
+          link decl-init
+          fork test, is-equal(decl-name, name)
+            hold
+              swift-scan-handle(make(node-handle/expression-handle, bind(node, decl-init)), name, scan)
+              back
+        case assign
+          link assign-target
+          link assign-op
+          link assign-value
+          fork test, is-equal(variable-name-of(assign-target), name)
+            hold
+              save scan/safe, false
+              back
+          sift assign-target
+            case member
+              link member-target
+              link member-field
+              link member-index
+              fork test, is-equal(variable-name-of(member-target), name)
+                hold
+                  fork test, is-unequal(to-text(assign-op), <=>)
+                    hold
+                      save scan/safe, false
+                      back
+                  save scan/mutated, true
+                  sift member-index
+                    case some
+                      link idx-node
+                      swift-scan-handle(make(node-handle/expression-handle, bind(node, idx-node)), name, scan)
+                    case none
+                      fork test, not(is-digits(member-field))
+                        hold
+                          save scan/safe, false
+                          back
+                  swift-scan-handle(make(node-handle/expression-handle, bind(node, assign-value)), name, scan)
+                  back
+            miss
+              save nothing, 0
+        case for-each
+          link walk-item
+          link walk-index
+          link walk-iterable
+          link walk-body
+          fork test, is-equal(variable-name-of(walk-iterable), name)
+            hold
+              walk block-handles(walk-body)
+                take child
+                swift-scan-handle(child, name, scan)
+              back
+        case function
+          save nested, make list
+          push(nested, handle)
+          fork test, has-text(names-in(nested), name)
+            hold
+              save scan/safe, false
+          back
+        miss
+          save nothing, 0
+    case expression-handle
+      link node
+      sift node
+        case variable
+          link var-name
+          fork test, is-equal(var-name, name)
+            hold
+              save scan/safe, false
+          back
+        case closure
+          save closed, make list
+          push(closed, handle)
+          fork test, has-text(names-in(closed), name)
+            hold
+              save scan/safe, false
+          back
+        case member
+          link member-target
+          link member-field
+          link member-index
+          fork test, is-equal(variable-name-of(member-target), name)
+            hold
+              sift collection-read(node)
+                case some
+                  back
+                case none
+                  save nothing, 0
+              sift member-index
+                case some
+                  link idx-node
+                  swift-scan-handle(make(node-handle/expression-handle, bind(node, idx-node)), name, scan)
+                  back
+                case none
+                  fork test, not(is-digits(member-field))
+                    hold
+                      save scan/safe, false
+                  back
+        case call
+          link call-callee
+          link call-args
+          save callee-name, variable-name-of(call-callee)
+          fork test, and(is-equal(callee-name, <list_push>), and(is-equal(call-args/length, 2), is-equal(variable-name-of(get(call-args, 0)), name)))
+            hold
+              save scan/mutated, true
+              swift-scan-handle(make(node-handle/expression-handle, bind(node, get(call-args, 1))), name, scan)
+              back
+          fork test, and(has-text(list-length-tasks(), callee-name), and(is-equal(call-args/length, 1), is-equal(variable-name-of(get(call-args, 0)), name)))
+            hold
+              back
+          sift collection-call(call-callee)
+            case some
+              link op
+              fork test, is-equal(variable-name-of(op/target), name)
+                hold
+                  save is-read, or(is-equal(op/op, <at>), is-equal(op/op, <get>))
+                  save is-write, or(is-equal(op/op, <push>), is-equal(op/op, <set>))
+                  fork test, not(or(is-read, is-write))
+                    hold
+                      save scan/safe, false
+                      back
+                  fork test, is-write
+                    hold
+                      save scan/mutated, true
+                  walk call-args
+                    take arg
+                    swift-scan-handle(make(node-handle/expression-handle, bind(node, arg)), name, scan)
+                  back
+            case none
+              save nothing, 0
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    swift-scan-handle(child, name, scan)
+
+# promote strictly non-escaping local numeric lists (`list, like number` / `list, like float`) to `ContiguousArray`
+task collect-swift-contiguous-locals
+  take fn, like statement
+  take body, like list, like statement
+  take mutated, like list, like text
+  take contiguous, like hash, like text, like text
+  take contiguous-mut, like hash, like text, like boolean
+  take facts, like swift-facts
+  like void
+  mark private
+
+  walk body
+    take stmt
+    sift stmt
+      case let
+        link decl-name
+        link decl-init
+        link decl-mutable
+        link decl-span
+        link decl-type
+        fork test, or(has-text(mutated, decl-name), facts/is-redeclared(fn, stmt))
+          hold
+            turn next
+        sift facts/slot-local-of(stmt)
+          case some
+            turn next
+          case none
+            save nothing, 0
+        save effective-type, decl-type
+        sift effective-type
+          case none
+            save effective-type, expression-type(decl-init)
+          case some
+            save nothing, 0
+        save elem-kind, kind-of(element-of(effective-type))
+        fork test, not(or(is-equal(elem-kind, <number>), is-equal(elem-kind, <float>)))
+          hold
+            turn next
+        save elem-swift, <Int>
+        fork test, is-equal(elem-kind, <float>)
+          hold
+            save elem-swift, <Double>
+        save init-ok, swift-empty-list(decl-init)
+        sift decl-init
+          case array
+            link literal-items
+            fork test, and(is-above(literal-items/length, 0), swift-all-items-kind(literal-items, elem-kind))
+              hold
+                save init-ok, true
+          miss
+            save nothing, 0
+        fork test, not(init-ok)
+          hold
+            turn next
+        save decl-count, 0
+        walk block-handles(body)
+          take h
+          save decl-count, add(decl-count, swift-count-decls(h, decl-name))
+        fork test, is-unequal(decl-count, 1)
+          hold
+            turn next
+        save scan
+          make swift-local-scan
+            bind safe, true
+            bind mutated, false
+        walk block-handles(body)
+          take h
+          swift-scan-handle(h, decl-name, scan)
+        fork test, scan/safe
+          hold
+            save contiguous/{decl-name}, elem-swift
+            fork test, scan/mutated
+              hold
+                save contiguous-mut/{decl-name}, true
+      miss
+        save nothing, 0
+
 # ---- statements ----
 
 # a loop's label: a named walk by its name, any other `loop<n>`, pushed as the innermost
@@ -3702,10 +4033,8 @@ task reserve-at
       fork test, not(is-equal(kind-of(let-type), <array>))
         hold
           back make none
-      fork test, not(st/owned-names/has(let-name))
-        hold
-          back make none
-      fork test, not(st/owned-names/get(let-name))
+      save can-reserve, or(and(st/owned-names/has(let-name), st/owned-names/get(let-name)), and(st/contiguous-names/has(let-name), st/contiguous-mutable/has(let-name)))
+      fork test, not(can-reserve)
         hold
           back make none
       save list-name, let-name
@@ -3800,6 +4129,14 @@ task reserve-at
                 fork test, is-equal(variable-name-of(get(push-args, 0)), list-name)
                   hold
                     save pushes, add(pushes, 1)
+            sift collection-call(push-callee)
+              case some
+                link push-op
+                fork test, and(and(is-equal(push-op/kind, <array>), is-equal(push-op/op, <push>)), is-equal(variable-name-of(push-op/target), list-name))
+                  hold
+                    save pushes, add(pushes, 1)
+              case none
+                save nothing, 0
           miss
             save nothing, 0
       miss
@@ -3991,6 +4328,27 @@ task emit-let
         case none
           save nothing, 0
       save type-kind, kind-of(let-type)
+      # a strictly non-escaping local numeric list is an unboxed `ContiguousArray<Int>` or `ContiguousArray<Double>`
+      fork test, and(st/contiguous-names/has(let-name), is-equal(type-kind, <array>))
+        hold
+          save keyword, <let>
+          fork test, st/contiguous-mutable/has(let-name)
+            hold
+              save keyword, <var>
+          save elem-text, st/contiguous-names/get(let-name)
+          sift let-init
+            case array
+              link literal-items
+              fork test, is-above(literal-items/length, 0)
+                hold
+                  save rendered, make list
+                  walk literal-items
+                    take one
+                    push(rendered, emit-expr(one, field-scope, st, facts))
+                  back <{keyword} {vname(let-name)}: ContiguousArray\<{elem-text}\> = [{join-texts(rendered, <, >)}]>
+            miss
+              save nothing, 0
+          back <{keyword} {vname(let-name)}: ContiguousArray\<{elem-text}\> = []>
       # an owned list local is a plain array: made empty, or taken as it is from a fresh task
       fork test, and(st/owned-names/has(let-name), is-equal(type-kind, <array>))
         hold
@@ -4415,21 +4773,25 @@ task emit-expression-statement
           fork test, is-above(call-args/length, 0)
             hold
               save first-name, variable-name-of(get(call-args, 0))
-          fork test, and(and(is-equal(variable-name-of(call-callee), <list_push>), is-unequal(first-name, <>)), st/owned-names/has(first-name))
+          fork test, and(and(is-equal(variable-name-of(call-callee), <list_push>), is-unequal(first-name, <>)), or(st/owned-names/has(first-name), st/contiguous-names/has(first-name)))
             hold
               save list-text, emit-expr(get(call-args, 0), field-scope, st, facts)
               back <{list-text}.append({emit-expr(get(call-args, 1), field-scope, st, facts)})>
-          # the same through the collection operation `list_push` inlines to, `out.push(v)`
+          # the same through the collection operation `list_push` inlines to, `out.push(v)` (and non-throwing `out.set(i, v)`)
           sift call-callee
             case member
               sift collection-call(call-callee)
                 case some
                   link op
                   save target-name, variable-name-of(op/target)
-                  fork test, and(and(is-equal(op/kind, <array>), is-equal(op/op, <push>)), and(is-unequal(target-name, <>), st/owned-names/has(target-name)))
+                  fork test, and(and(is-equal(op/kind, <array>), is-equal(op/op, <push>)), and(is-unequal(target-name, <>), or(st/owned-names/has(target-name), st/contiguous-names/has(target-name))))
                     hold
                       save list-text, emit-expr(op/target, field-scope, st, facts)
                       back <{list-text}.append({emit-expr(get(call-args, 0), field-scope, st, facts)})>
+                  fork test, and(and(is-equal(op/kind, <array>), is-equal(op/op, <set>)), and(and(is-unequal(target-name, <>), st/contiguous-names/has(target-name)), and(is-above(call-args/length, 1), or(not(or(st/current-throws, is-above(st/guard-depth, 0))), is-above(st/fast-loops/length, 0)))))
+                    hold
+                      save list-text, emit-expr(op/target, field-scope, st, facts)
+                      back <{list-text}[{emit-expr(get(call-args, 0), field-scope, st, facts)}] = {emit-expr(get(call-args, 1), field-scope, st, facts)}>
                 case none
                   save nothing, 0
             miss
@@ -5576,16 +5938,24 @@ task emit-function
         save at, add(at, 1)
       save previous-plain, st/plain-names
       save previous-owned, st/owned-names
+      save previous-contiguous, st/contiguous-names
+      save previous-contiguous-mut, st/contiguous-mutable
       save previous-fresh, st/emitting-fresh
       save previous-slots, st/slot-names
       save previous-fn, st/current-fn
       save st/slot-names, make hash
       save st/current-fn, make(some, node)
+      save mutated, reassigned(fn-body)
+      save contiguous, make hash
+      save contiguous-mut, make hash
       fork test, read(async)
         hold
           save st/owned-names, make hash
         miss
           save st/owned-names, facts/owned-locals-of(node)
+          collect-swift-contiguous-locals(node, fn-body, mutated, contiguous, contiguous-mut, facts)
+      save st/contiguous-names, contiguous
+      save st/contiguous-mutable, contiguous-mut
       save st/emitting-fresh, facts/fresh-lists/has(fn-name)
       save plain, make hash
       save at, 0
@@ -5598,6 +5968,9 @@ task emit-function
       walk st/owned-names/keys()
         take owned
         save plain/{owned}, <write>
+      walk st/contiguous-names/keys()
+        take contig
+        save plain/{contig}, <write>
       save st/plain-names, plain
       save async-mark, <>
       fork test, read(async)
@@ -5617,7 +5990,6 @@ task emit-function
       save st/raising-slots, own-slots
       save st/bound-names, copy-texts(inputs)
       # a reassigned parameter is shadowed by a mutable local
-      save mutated, reassigned(fn-body)
       save shadows, make list
       save filled-names, make list
       walk filled-inputs
@@ -5708,6 +6080,8 @@ task emit-function
       save st/fn-returns-array, previous-returns-array
       save st/plain-names, previous-plain
       save st/owned-names, previous-owned
+      save st/contiguous-names, previous-contiguous
+      save st/contiguous-mutable, previous-contiguous-mut
       save st/slot-names, previous-slots
       save st/current-fn, previous-fn
       save fresh, st/emitting-fresh

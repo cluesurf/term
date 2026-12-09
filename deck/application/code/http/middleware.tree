@@ -1,14 +1,19 @@
 # Composable HTTP middleware pipeline and built-in CORS, CSRF, and security-headers middleware.
-# Pure-Term onion composer and non-clobbering defensive header defaults differentially verified against
-# `hono/secure-headers` (`overwrite: false`) and `tower-http`; platform-native wrappers are tracked in
-# `note/practices/security.md`.
+#
+# Production defaults wrap platform HTTP header layers via `./native/security`, `./cors`, and `./csrf`:
+#   - Node / Cloudflare Workers: Web `Headers` non-clobbering `hono/secure-headers({ overwrite: false })` defaults
+#   - Rust: `hyper::header::{HeaderName, HeaderValue}` + `tower-http::set_header` (`if_not_present`) semantics
+#
+# Pure-Term non-clobbering header application remains exported as `apply-security-headers-draft` (`mark draft`) for
+# differential oracle verification (see `note/practices/security.md`).
 
-mark draft
+mark stable
 
 load @term/base/list
   find list
   find length
   find get
+  find push
 
 load @term/base/hash
   find keys
@@ -19,6 +24,7 @@ load @term/base/text
 load ./http
   find request
   find response
+  find header-pair
   find set-header
 
 load ./cors
@@ -28,6 +34,9 @@ load ./cors
 
 load ./csrf
   find require-csrf
+
+load ./native/security
+  find host-apply-security-headers
 
 # One middleware layer: receives the incoming `req` and `next` downstream handler, returning a `response`.
 form http-middleware
@@ -106,70 +115,44 @@ task compose-middleware
           code 1
   send back, read current
 
-# Whether `res/headers` already contains a header matching `name` case-insensitively.
-task has-response-header
+# Shallow-copy `extra-headers` so security-header helpers never mutate or drop repeated headers like `Set-Cookie`.
+task clone-extra-headers
   mark private
-  take res, like response
-  take name, like text
-  like boolean
-  save needle
-    call to-lower-case
-      read name
-  walk list
-    call keys
-      read res/headers
+  take source
+    like list
+      like header-pair
+  like list
+    like header-pair
+  save out
+    make list
+  walk list, read source
     hook next
-      take site, name key
-      fork test
-        hook test
-          call is-equal
-            call to-lower-case
-              read key
-            read needle
-        hook hold
-          send back, true
-  send back, false
+      take site, name pair
+      call push
+        bind list, read out
+        bind item, read pair
+  send back, read out
 
-# Set response header `name` to `value` only when `res/headers` does not already define it (case-insensitively).
-task set-header-if-missing
-  mark private
-  take res, like response
-  take name, like text
-  take value, like text
-  like response
-  fork test
-    hook test
-      call has-response-header
-        read res
-        read name
-    hook hold
-      send back, read res
-  send back
-    call set-header
-      read res
-      read name
-      read value
+# ---- Production Platform-Wrapped Security Headers & Middleware ----
 
-# Apply standard defensive HTTP response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`)
+# Apply standard defensive HTTP response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+# `Referrer-Policy: strict-origin-when-cross-origin`) through the platform header layer (`host-apply-security-headers`)
 # without clobbering headers already set explicitly by a downstream handler or altering `extra-headers`.
 task apply-security-headers
   take res, like response
   like response
-  save out
-    call set-header-if-missing
-      read res
-      text <X-Content-Type-Options>
-      text <nosniff>
-  save out
-    call set-header-if-missing
-      read out
-      text <X-Frame-Options>
-      text <DENY>
+  save next-headers
+    call host-apply-security-headers
+      read res/headers
+  save next-extra
+    call clone-extra-headers
+      read res/extra-headers
   send back
-    call set-header-if-missing
-      read out
-      text <Referrer-Policy>
-      text <strict-origin-when-cross-origin>
+    make response
+      bind status, read res/status
+      bind body, read res/body
+      bind headers, read next-headers
+      bind extra-headers, read next-extra
 
 # Middleware that attaches `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
 # `Referrer-Policy: strict-origin-when-cross-origin` to every downstream response.
@@ -283,3 +266,71 @@ task csrf-middleware
             call next
               read req
               wait true
+
+# ---- Experimental Pure-Term Oracle Track (`mark draft`) ----
+
+# Whether `res/headers` already contains a header matching `name` case-insensitively.
+task has-response-header
+  mark private
+  take res, like response
+  take name, like text
+  like boolean
+  save needle
+    call to-lower-case
+      read name
+  walk list
+    call keys
+      read res/headers
+    hook next
+      take site, name key
+      fork test
+        hook test
+          call is-equal
+            call to-lower-case
+              read key
+            read needle
+        hook hold
+          send back, true
+  send back, false
+
+# Set response header `name` to `value` only when `res/headers` does not already define it (case-insensitively).
+task set-header-if-missing
+  mark private
+  take res, like response
+  take name, like text
+  take value, like text
+  like response
+  fork test
+    hook test
+      call has-response-header
+        read res
+        read name
+    hook hold
+      send back, read res
+  send back
+    call set-header
+      read res
+      read name
+      read value
+
+# Pure-Term non-clobbering security headers helper, differentially verified against `apply-security-headers` and
+# `hono/secure-headers({ overwrite: false })`.
+task apply-security-headers-draft
+  note <draft: experimental pure-Term implementation; differentially verified against platform-wrapped default>
+  take res, like response
+  like response
+  save out
+    call set-header-if-missing
+      read res
+      text <X-Content-Type-Options>
+      text <nosniff>
+  save out
+    call set-header-if-missing
+      read out
+      text <X-Frame-Options>
+      text <DENY>
+  send back
+    call set-header-if-missing
+      read out
+      text <Referrer-Policy>
+      text <strict-origin-when-cross-origin>

@@ -3,11 +3,12 @@
 // else, and a settle is a wait that runs the queued work until the job is no longer running (`__term_until`). Two jobs
 // that each wait therefore wait at the same time, as on node.
 //
-// A RAISE inside `work` reaches the waiter as itself. The work's own type has no raise, so a raise in it is
-// `__term_unhandled` (compile/rust-assemble.tree), which unwinds while `__TERM_CATCHING` is set; the job sets it while it
-// polls its work and catches the unwind there, so the job is `failed` and code/task.tree's `wait` raises the same
-// exception. A CANCELLED job is not polled again: it stops at its next wait and nothing after that wait runs. What the
-// states mean is code/task.tree's. Reached only through the public task API.
+// A RAISE inside `work` reaches the waiter as itself without stack unwinding (compatible with `panic = "abort"`).
+// The work's async future records any unhandled raise in `__TERM_JOB_RAISED` while `__TERM_CATCHING` is set and
+// suspends cleanly; `Run::poll` takes the recorded `TermException`, settles the job as `failed`, drops the work
+// future, and code/task.tree's `wait` re-raises the exact same exception via typed `Result`. A CANCELLED job is not
+// polled again: it stops at its next wait and nothing after that wait runs. What the states mean is code/task.tree's.
+// Reached only through the public task API.
 mod job {
     use std::any::Any;
     use std::cell::RefCell;
@@ -56,22 +57,25 @@ mod job {
                 return Poll::Ready(());
             }
             let held = super::__TERM_CATCHING.with(|c| c.replace(true));
-            let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work.as_mut().poll(context)));
+            let prev = super::__TERM_JOB_RAISED.with(|slot| slot.borrow_mut().take());
+            let polled = self.work.as_mut().poll(context);
+            let raised = super::__TERM_JOB_RAISED.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let got = slot.take();
+                *slot = prev;
+                got
+            });
             super::__TERM_CATCHING.with(|c| c.set(held));
+            if let Some(raised) = raised {
+                self.job.settle("failed", None, Some(raised));
+                return Poll::Ready(());
+            }
             match polled {
-                Ok(Poll::Pending) => Poll::Pending,
-                Ok(Poll::Ready(value)) => {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(value) => {
                     self.job.settle("done", Some(value), None);
                     Poll::Ready(())
                 }
-                Err(unwound) => match unwound.downcast::<super::__TermUnwind>() {
-                    Ok(raised) => {
-                        self.job.settle("failed", None, Some(raised.0));
-                        Poll::Ready(())
-                    }
-                    // not a raise: a defect, which goes on unwinding
-                    Err(other) => std::panic::resume_unwind(other),
-                },
             }
         }
     }
