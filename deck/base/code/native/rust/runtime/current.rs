@@ -97,15 +97,14 @@ mod current {
     static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static END_HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    // every exit handler, in the order they began, once, each called after the table is let go. A panic in one is
-    // caught: the handlers may run while the thread's locals are dropped, where a panic would abort the process
+    // every exit handler, in the order they began, once, each called after the table is let go
     fn run_exit_list(called: Vec<std::rc::Rc<dyn Fn()>>) {
         if ENDED.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         ENDING.store(true, std::sync::atomic::Ordering::SeqCst);
         for handler in called {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler()));
+            handler();
         }
         ENDING.store(false, std::sync::atomic::Ordering::SeqCst);
     }

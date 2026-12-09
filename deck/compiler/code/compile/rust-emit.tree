@@ -2554,6 +2554,9 @@ task defect-raise
   fork test, or(st/current-raising, is-above(st/guard-depth, 0))
     hold
       back <return std::result::Result::Err({err})>
+  fork test, st/current-async
+    hold
+      back <match __term_unhandled_async({err}).await \{\}>
   back <__term_unhandled({err})>
 
 # whether an expression must be bound once into a temp before a multi-use collection op or loop
@@ -2582,7 +2585,7 @@ task guarded-list-read
   like text
   mark private
 
-  save on-oob, defect-raise(<term_defect(format!("a list read at \{\} of \{\}", __i, __n))>, st)
+  save on-oob, defect-raise(<term_defect_at("a list read at", __i, __n)>, st)
   back <(\{ let __i: i64 = ({index-expr}) as i64; let __got = match &({data}) \{ __r =\> \{ let __d = &**__r; if __i \>= 0 && (__i as usize) \< __d.len() \{ std::result::Result::Ok(__d[__i as usize]{suffix}) \} else \{ std::result::Result::Err(__d.len()) \} \} \}; match __got \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__n) =\> {on-oob} \} \})>
 
 # a native map or list operation, through the `Rc<RefCell>` handle: `set` yields the map, `delete` and `push` a boolean
@@ -2747,7 +2750,7 @@ task collection-expr
             hold
               back <\{ let __target = ({target}).clone(); let __set_value = {get(arg, 1)}; let __set_index = {as-usize(first)}; __target.borrow_mut()[__set_index] = __set_value; \}>
           back <\{ let __set_value = {get(arg, 1)}; let __set_index = {as-usize(first)}; {target}.borrow_mut()[__set_index] = __set_value; \}>
-      save on-oob, defect-raise(<term_defect(format!("a list write at \{\} of \{\}", __set_index, __n))>, st)
+      save on-oob, defect-raise(<term_defect_at("a list write at", __set_index, __n)>, st)
       fork test, bind-target
         hold
           back <\{ let __target = ({target}).clone(); let __set_index: i64 = ({first}) as i64; let __set_value = {get(arg, 1)}; let __oob = \{ let mut __b = __target.borrow_mut(); if __set_index \>= 0 && (__set_index as usize) \< __b.len() \{ __b[__set_index as usize] = __set_value; std::option::Option::None \} else \{ std::option::Option::Some(__b.len()) \} \}; if let std::option::Option::Some(__n) = __oob \{ {on-oob}; \} \}>
@@ -2977,7 +2980,8 @@ task raise-suffix
   back <.unwrap_or_else(|e| __term_unhandled({framed}))>
 
 # unwrap a raising expression: inside a labeled-block guard, break to the guard label on Err instead of returning from
-# the enclosing function; outside a guard, apply `raise-suffix` as before
+# the enclosing function; inside a non-raising async closure (such as a job's work), hand Err to `__term_unhandled_async`
+# so jobs catch raises cooperatively under `panic = "abort"`; otherwise apply `raise-suffix`
 task unwrap-raising
   take expr, like text
   take st, like rust-state
@@ -2991,6 +2995,13 @@ task unwrap-raising
         hold
           back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> break {st/guard-label} std::result::Result::Err(__e) \})>
       back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> break {st/guard-label} std::result::Result::Err(__e.at({json-text(site)})) \})>
+  fork test, and(st/current-async, and(not(st/current-raising), is-equal(st/guard-depth, 0)))
+    hold
+      save st/carries, true
+      fork test, is-equal(site, <>)
+        hold
+          back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> match __term_unhandled_async(__e).await \{\} \})>
+      back <(match ({expr}) \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__e) =\> match __term_unhandled_async(__e.at({json-text(site)})).await \{\} \})>
   back <{expr}{raise-suffix(st, site)}>
 
 # PREEMPTION BY BUDGET: a loop in an ASYNCHRONOUS task checks a per-thread budget at the top of each turn, left out of
@@ -3542,18 +3553,9 @@ task emit-binary
       # `i64::MIN / -1` stops on excess while `i64::MIN % -1` yields 0
       fork test, and(and(or(is-equal(op, </>), is-equal(op, <%>)), and(is-equal(left-kind, <number>), is-equal(right-kind, <number>))), and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(binary-right))))
         hold
-          save st/carries, true
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
-          save defect-err, <TermException(Box::new(TermRaised \{ host: "@term/base".to_string(), form: "defect".to_string(), note: "Invalid".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(()), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}))>
-          save on-zero, <__term_unhandled({defect-err})>
-          fork test, is-unequal(st/guard-label, <>)
-            hold
-              save on-zero, <break {st/guard-label} std::result::Result::Err({defect-err})>
-            miss
-              fork test, or(st/current-raising, is-above(st/guard-depth, 0))
-                hold
-                  save on-zero, <return std::result::Result::Err({defect-err})>
+          save on-zero, defect-raise(<term_defect_div_zero()>, st)
           fork test, is-equal(op, </>)
             hold
               back <\{ let __a: i64 = {left}; let __b: i64 = {right}; if __b == 0 \{ {on-zero} \} else \{ __a.checked_div(__b).expect("excess: a number past i64") \} \}>
@@ -3672,7 +3674,7 @@ task task-value
                   save future, <async move \{ std::result::Result::Ok({snake(name)}({args}).await) \}>
               fork test, and(raises, not(into-raising))
                 hold
-                  save future, <async move \{ {snake(name)}({args}).await.unwrap_or_else(|e| __term_unhandled(e)) \}>
+                  save future, <async move \{ match {snake(name)}({args}).await \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(e) =\> match __term_unhandled_async(e).await \{\} \} \}>
               back <std::rc::Rc::new(move |{params}| -\> std::pin::Pin\<std::boxed::Box\<dyn std::future::Future\<Output = {spelled-answer}\>\>\> \{ std::boxed::Box::pin({future}) \})>
           fork test, and(into-raising, not(raises))
             hold
@@ -3894,7 +3896,7 @@ task slot-adapter
               save spelled-answer, <std::result::Result\<{answer}, TermException\>>
           fork test, is-async
             hold
-              save inner, <__slot_inner({args}).await.unwrap_or_else(|e| __term_unhandled(e))>
+              save inner, <match __slot_inner({args}).await \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(e) =\> match __term_unhandled_async(e).await \{\} \}>
               fork test, to-raising
                 hold
                   save inner, <std::result::Result::Ok(__slot_inner({args}).await)>
@@ -6903,6 +6905,10 @@ task host-check
       fork test, or(st/current-raising, is-above(st/guard-depth, 0))
         hold
           save raise, <return std::result::Result::Err(__raised)>
+        miss
+          fork test, st/current-async
+            hold
+              save raise, <match __term_unhandled_async(__raised).await \{\}>
   save found, <let __found = if __host.is::\<String\>() \{ "a text" \} else if __host.is::\<i64\>() || __host.is::\<f64\>() \{ "a number" \} else if __host.is::\<bool\>() \{ "a boolean" \} else \{ "an object" \};>
   save link, <let __link: std::collections::HashMap\<String, String\> = [("thing".to_string(), "host value".to_string()), ("path".to_string(), "{name}".to_string()), ("reason".to_string(), format!("is \{\} where {wanted} belongs", __found))].into_iter().collect();>
   save raised, <let __raised = TermException(Box::new(TermRaised \{ host: "@term/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "" \}));>
@@ -7892,6 +7898,9 @@ task emit-throw
       fork test, or(st/current-raising, is-above(st/guard-depth, 0))
         hold
           back <return std::result::Result::Err({carrier});>
+      fork test, st/current-async
+        hold
+          back <match __term_unhandled_async({carrier}).await \{\};>
       back <__term_unhandled({carrier});>
     miss
       back <>
@@ -8466,6 +8475,10 @@ task emit-parallel-for-each
           fork test, or(st/current-raising, is-above(st/guard-depth, 0))
             hold
               save raise-action, <return std::result::Result::Err(__p_raised);>
+            miss
+              fork test, st/current-async
+                hold
+                  save raise-action, <match __term_unhandled_async(__p_raised).await \{\};>
       push(out, <{d2}if let Some((_, _, __p_err_bytes)) = __p_err \{ let __p_raised = term_fill_raise(__term_from_code(&__p_err_bytes)).unwrap_or_else(|e| e); {raise-action} \}>)
     miss
       push(out, <{d2}let _ = __p_err;>)

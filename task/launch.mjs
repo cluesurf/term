@@ -38,12 +38,42 @@ const sha = data => createHash('sha256').update(data).digest('hex')
 // up from its own file finds none (the same folder that walk finds from deck/compiler)
 process.env.TERM_STDLIB ??= join(ROOT, 'deck', 'base')
 
-// 1. stage0
+// 1. stage0 (native binary when kind === 'native', else legacy JS compile bundle)
 const pin = JSON.parse(readFileSync(join(ROOT, 'task', 'stage0.json'), 'utf8'))
-const bundle = join(homedir(), '.base', '@term', 'code', 'stage0', pin.id, 'compile.mjs')
+let jsId = pin.id
 
-if (!existsSync(bundle) || sha(readFileSync(bundle)) !== pin.id) {
-  console.error(`launch: stage0 ${pin.id} is not installed at ${bundle}. Install it: pnpm --dir ${ROOT} term:boot --install`)
+if (pin.kind === 'native') {
+  const platformKey = `${process.platform}-${process.arch}`
+  const nativeEntry = (pin.platforms && pin.platforms[platformKey]) || pin
+  const nativeId = nativeEntry.id
+  const binaryName = nativeEntry.binary || (process.platform === 'win32' ? 'term.exe' : 'term')
+  const nativeBin = join(homedir(), '.base', '@term', 'code', 'stage0', nativeId, binaryName)
+
+  if (existsSync(nativeBin) && sha(readFileSync(nativeBin)) === nativeId) {
+    const file = join(ROOT, 'task', `${name}.tree`)
+    const run = spawnSync(nativeBin, ['run', file, '--', ...rest], {
+      cwd: ROOT,
+      stdio: 'inherit',
+      env: { ...process.env, TERM_STAGE0: nativeBin },
+    })
+
+    process.exit(run.status ?? 1)
+  }
+
+  if (typeof pin.js_id === 'string' && pin.js_id) {
+    jsId = pin.js_id
+  } else {
+    console.error(
+      `launch: native stage0 ${nativeId} (${platformKey}) is not installed at ${nativeBin}. Pin it: pnpm --dir ${ROOT} stage0:pin -- --native`,
+    )
+    process.exit(1)
+  }
+}
+
+const bundle = join(homedir(), '.base', '@term', 'code', 'stage0', jsId, 'compile.mjs')
+
+if (!existsSync(bundle) || sha(readFileSync(bundle)) !== jsId) {
+  console.error(`launch: stage0 ${jsId} is not installed at ${bundle}. Install it: pnpm --dir ${ROOT} term:boot --install`)
   process.exit(1)
 }
 
