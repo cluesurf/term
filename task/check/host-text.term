@@ -1,0 +1,986 @@
+# The host-text check of decision 113: scans every `bind` body under the Term package's test/ folders and verifies
+# each suite is genuine Term rather than host logic in a string.
+#
+# Pure Term port of task/term/host-text.ts using @term/base/*. Run via
+# `term run task/check/host-text.tree -- host-text [options] [path-prefix ...]`.
+#
+#   [prefixes...]          report, one line per file with anything to say, then the totals JSON
+#   --fail                 exit 1 when any suite holds a refused bind or fact table, or supportRefused > 0
+#   --items                map refused files to their SUITE batch (finding/suite-batches.json)
+#   --list <path>          every bind of one file with its verdict
+#   --ratchet              exit 1 when counts rise past note/project/term/self-host/host-text.json
+#   --commit               rewrite that baseline JSON (shrink only; refuses if any count rose)
+#   --root <dir>           scan another Term root's test/ (fixture) without reading/writing the baseline
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/environment
+  find directory
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find is-absolute
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find substring
+  find char-count
+  find trim
+  find trim-start
+
+load @term/base/pattern
+  find pattern
+  find matches
+  find find-match
+  find match-group
+  find replace-matches
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find get-or-default
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field
+  find is-array
+  find is-text
+  find array-size
+  find array-item
+  find as-text
+  find as-number
+  find field-text
+  find make-object
+  find set-field
+  find from-number
+
+load @term/base/json/indent
+  find stringify-indented
+
+# ---- records ----
+
+form declared-info
+  link present, like boolean
+  link word, like text
+  link why, like text
+
+form open-bind
+  link name, like text
+  link bodies, like list, like text
+  link declared, like declared-info
+
+form bind-entry
+  link name, like text
+  link size, like number
+  link verdict, like text
+  link why, like text
+  link text, like text
+
+form file-row
+  link file, like text
+  link tests, like number
+  link binds, like list, like bind-entry
+  link host, like number
+  link call-count, like number
+  link arrow-count, like number
+  link refused-count, like number
+  link refused-chars, like number
+  link declared-count, like number
+  link facts, like number
+  link runs, like boolean
+  link whole, like number
+
+form scan-totals
+  link suites, like number
+  link host, like number
+  link call-count, like number
+  link arrow-count, like number
+  link refused-count, like number
+  link refused-chars, like number
+  link declared-count, like number
+  link facts, like number
+  link held-files, like number
+  link support-host, like number
+  link support-refused, like number
+
+form scan-result
+  link rows, like list, like file-row
+  link total, like scan-totals
+  link matched, like hash, like text, like number
+
+# ---- repo roots ----
+
+task at-top-dir
+  take up, like text
+  take dir, like text
+  like boolean
+
+  back or(is-equal(up, dir), is-equal(up, <>))
+
+task find-repo-root
+  like text
+
+  fork test, has-variable(<TERM_ROOT>)
+    hold
+      save given, trim(variable(<TERM_ROOT>))
+      fork test, is-unequal(given, <>)
+        hold
+          back resolve-path(directory(), given)
+  save start, directory()
+  save at, start
+  save depth, 0
+  walk test
+    hook test, is-below(depth, 64)
+    hook hold
+      fork test, or(path-exists(path-join(at, <task/term/root.ts>)), and(or(path-exists(path-join(at, <deck.term>)), path-exists(path-join(at, <deck.tree>))), path-exists(path-join(at, <deck>))))
+        hold
+          back at
+      save up, path-directory(at)
+      fork test, at-top-dir(up, at)
+        hold
+          back start
+      save at, up
+      save depth, add(depth, 1)
+  back start
+
+task find-parent-root
+  like text
+
+  fork test, has-variable(<TERM_PARENT_ROOT>)
+    hold
+      save given, trim(variable(<TERM_PARENT_ROOT>))
+      fork test, is-unequal(given, <>)
+        hold
+          back resolve-path(directory(), given)
+  error(<TERM_PARENT_ROOT is unset: this option reads the parent checkout, so set TERM_PARENT_ROOT>)
+  exit(2)
+  back <>
+
+task batches-path
+  take parent, like text
+  like text
+
+  save parts, make list
+  parts/push(<note>)
+  parts/push(<project>)
+  parts/push(<term>)
+  parts/push(<self-host>)
+  parts/push(<change>)
+  parts/push(<001-finish-self-host>)
+  parts/push(<finding>)
+  parts/push(<suite-batches.json>)
+  back path-join(parent, list-join(parts, </>))
+
+task baseline-path
+  take parent, like text
+  like text
+
+  save parts, make list
+  parts/push(<note>)
+  parts/push(<project>)
+  parts/push(<term>)
+  parts/push(<self-host>)
+  parts/push(<host-text.json>)
+  back path-join(parent, list-join(parts, </>))
+
+# ---- constants and patterns ----
+
+task no-declared
+  like declared-info
+
+  back make(declared-info, bind(present, false), bind(word, <>), bind(why, <>))
+
+task is-allowed-word
+  take word, like text
+  like boolean
+
+  back or(is-equal(word, <value>), or(is-equal(word, <reflect>), or(is-equal(word, <native>), is-equal(word, <subject>))))
+
+task is-subject-file
+  take rel, like text
+  like boolean
+
+  back or(is-equal(rel, <test/check/program-copy.term>), is-equal(rel, <test/check/program-copy.tree>))
+
+task strip-quoted
+  take text, like text
+  like text
+
+  save pat, make(pattern, bind(text, <<"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'>>))
+  back replace-matches(pat, text, <"">)
+
+task judge-verdict
+  take text, like text
+  like text
+
+  save cleaned, strip-quoted(text)
+  save pat-control, make(pattern, bind(text, <<\b(const|let|var|function|class|for|while|if|switch|try|catch|return|throw)\b>>))
+  save pat-block, make(pattern, bind(text, <=\\\\?\>\s*\\\\?\\\{>))
+  save pat-arrow, make(pattern, bind(text, <=\\\\?\>>))
+
+  fork test, or(matches(pat-control, cleaned), or(matches(pat-block, cleaned), text-contains(cleaned, <;>)))
+    hold
+      back <refused>
+  fork test, matches(pat-arrow, cleaned)
+    hold
+      fork test, is-above(char-count(text), 120)
+        hold
+          back <refused>
+      back <arrow>
+  fork test, is-above(char-count(text), 200)
+    hold
+      back <refused>
+  back <call>
+
+task runs-text
+  take lines, like list, like text
+  like boolean
+
+  save pat-runs, make(pattern, bind(text, <new Function\b|\beval\(|\bvm\.run>))
+  save pat-proc, make(pattern, bind(text, <(^|[^\w-])(run|run-line|child-start|spawn|spawn-sync|exec|exec-sync|exec-file)\(>))
+  walk lines
+    take line
+    fork test, matches(pat-runs, line)
+      hold
+        back true
+    fork test, and(text-contains(line, <\<-e\>>), matches(pat-proc, line))
+      hold
+        back true
+  back false
+
+# ---- directory walk ----
+
+task noop
+  like void
+  back
+
+task walk-tree-files
+  take start-dir, like text
+  like list, like text
+
+  save out, make list
+  fork test, not(path-exists(start-dir))
+    hold
+      back out
+  save stack, make list
+  stack/push(start-dir)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back out
+      save dir, stack/pop()
+      save entries, list-dir(dir)
+      walk entries
+        take entry
+        save full, path-join(dir, entry/name)
+        sift entry/kind
+          case directory
+            fork test, not(or(is-equal(entry/name, <node_modules>), or(is-equal(entry/name, <host>), is-equal(entry/name, <tmp>))))
+              hold
+                fork test, not(or(path-exists(path-join(full, <deck.term>)), path-exists(path-join(full, <deck.tree>))))
+                  hold
+                    stack/push(full)
+          case file
+            fork test, or(ends-with(entry/name, <.term>), ends-with(entry/name, <.tree>))
+              hold
+                out/push(full)
+          case link
+            fork test, or(ends-with(entry/name, <.term>), ends-with(entry/name, <.tree>))
+              hold
+                out/push(full)
+          case other
+            noop()
+      save budget, add(budget, 1)
+  back out
+
+# ---- measure one .tree file ----
+
+task unwrap-group
+  take m, like pattern-match
+  take idx, like number
+  like text
+
+  sift match-group(m, idx)
+    case some
+      back value
+    case none
+      back <>
+
+task strip-inner-angle
+  take line, like text
+  like text
+
+  save pat-lead, make(pattern, bind(text, <^text\s*>))
+  save trimmed, replace-matches(pat-lead, line, <>)
+  save pat-raw, make(pattern, bind(text, <^\<\<(.*)\>\>\s*$>))
+  sift find-match(pat-raw, trimmed)
+    case some
+      back unwrap-group(value, 1)
+    case none
+      save pat-angle, make(pattern, bind(text, <^\<(.*)\>\s*$>))
+      sift find-match(pat-angle, trimmed)
+        case some
+          back unwrap-group(value, 1)
+        case none
+          back line
+
+task measure-file
+  take term, like text
+  take file, like text
+  like file-row
+
+  save whole-text, read-file(file)
+  save lines, split(whole-text, <\n>)
+  save open-binds, make list
+  save test-count, 0
+  save has-bind, false
+  save cur-name, <>
+  save cur-bodies, make list
+  save cur-declared, no-declared()
+  save bind-indent, -1
+  save has-body, false
+  save cur-body, <>
+  save body-indent, -1
+  save cur-title, <>
+  save facts, 0
+  save pending-declared, no-declared()
+
+  save pat-test-head, make(pattern, bind(text, <^(test|hold|rule) >))
+  save pat-test-title, make(pattern, bind(text, <^test \<(.*)\>\s*$>))
+  save pat-want-hold, make(pattern, bind(text, <^want hold>))
+  save pat-host-decl, make(pattern, bind(text, <^# host (\w+): (.+)$>))
+  save pat-bind-head, make(pattern, bind(text, <^bind ([\w-]+)\s*$>))
+  save pat-case-inline, make(pattern, bind(text, <^case ([\w-]+),\s*(?:text\s*)?\<(.*)\>\s*$>))
+  save pat-case-bare, make(pattern, bind(text, <^case ([\w-]+)\s*$>))
+
+  walk lines
+    take raw
+    save line, trim-start(raw)
+    save indent, subtract(char-count(raw), char-count(line))
+
+    fork test, and(is-equal(indent, 0), matches(pat-test-head, line))
+      hold
+        save test-count, add(test-count, 1)
+        sift find-match(pat-test-title, line)
+          case some
+            save cur-title, unwrap-group(value, 1)
+          case none
+            save cur-title, <>
+      miss
+        fork test, and(is-equal(indent, 0), is-unequal(line, <>))
+          hold
+            save cur-title, <>
+
+    fork test, and(is-above(char-count(cur-title), 12), and(is-above(indent, 0), and(matches(pat-want-hold, line), text-contains(line, <\<{cur-title}\>>))))
+      hold
+        save facts, add(facts, 1)
+
+    fork test, and(has-bind, and(is-unequal(line, <>), is-maximum(indent, bind-indent)))
+      hold
+        fork test, has-body
+          hold
+            cur-bodies/push(cur-body)
+            save has-body, false
+            save cur-body, <>
+        open-binds/push(make(open-bind, bind(name, cur-name), bind(bodies, cur-bodies), bind(declared, cur-declared)))
+        save has-bind, false
+        save cur-name, <>
+        save cur-bodies, make list
+        save cur-declared, no-declared()
+
+    save handled, false
+    sift find-match(pat-host-decl, line)
+      case some
+        save pending-declared, make(declared-info, bind(present, true), bind(word, unwrap-group(value, 1)), bind(why, unwrap-group(value, 2)))
+        save handled, true
+      case none
+        noop()
+
+    fork test, and(not(handled), and(is-equal(indent, 0), matches(pat-bind-head, line)))
+      hold
+        save bname, trim(substring(line, 5))
+        save has-bind, true
+        save cur-name, bname
+        save cur-bodies, make list
+        save cur-declared, pending-declared
+        save bind-indent, indent
+        save pending-declared, no-declared()
+        save handled, true
+
+    fork test, not(handled)
+      hold
+        fork test, and(is-unequal(line, <>), not(starts-with(line, <#>)))
+          hold
+            save pending-declared, no-declared()
+        fork test, has-bind
+          hold
+            save case-hit, false
+            sift find-match(pat-case-inline, line)
+              case some
+                fork test, has-body
+                  hold
+                    cur-bodies/push(cur-body)
+                save has-body, true
+                save cur-body, unwrap-group(value, 2)
+                save body-indent, indent
+                save case-hit, true
+              case none
+                sift find-match(pat-case-bare, line)
+                  case some
+                    fork test, has-body
+                      hold
+                        cur-bodies/push(cur-body)
+                    save has-body, true
+                    save cur-body, <>
+                    save body-indent, indent
+                    save case-hit, true
+                  case none
+                    noop()
+            fork test, and(not(case-hit), and(has-body, is-above(indent, body-indent)))
+              hold
+                save piece, strip-inner-angle(line)
+                save cur-body, <{cur-body}{piece}>
+
+  fork test, has-bind
+    hold
+      fork test, has-body
+        hold
+          cur-bodies/push(cur-body)
+      open-binds/push(make(open-bind, bind(name, cur-name), bind(bodies, cur-bodies), bind(declared, cur-declared)))
+
+  save rel, relative-path(term, file)
+  save out-binds, make list
+  save host-chars, 0
+  save call-n, 0
+  save arrow-n, 0
+  save refused-n, 0
+  save refused-chars, 0
+  save declared-n, 0
+
+  walk open-binds
+    take ob
+    save bodies, ob/bodies
+    fork test, is-equal(bodies/length, 0)
+      hold
+        save fallback, make list
+        fallback/push(<>)
+        save bodies, fallback
+    save worst, <call>
+    save bsize, 0
+    walk bodies
+      take body-text
+      save bsize, add(bsize, char-count(body-text))
+      save v, judge-verdict(body-text)
+      fork test, or(is-equal(v, <refused>), and(is-equal(v, <arrow>), is-equal(worst, <call>)))
+        hold
+          save worst, v
+
+    save decl, ob/declared
+    save allowed, false
+    fork test, and(decl/present, is-allowed-word(decl/word))
+      hold
+        fork test, is-equal(decl/word, <subject>)
+          hold
+            save allowed, is-subject-file(rel)
+          miss
+            save allowed, is-maximum(bsize, 400)
+
+    save said, worst
+    fork test, and(is-equal(worst, <refused>), allowed)
+      hold
+        save said, <declared>
+
+    save preview, substring(list-join(bodies, < || >), 0, 200)
+    out-binds/push(make(bind-entry, bind(name, ob/name), bind(size, bsize), bind(verdict, said), bind(why, decl/why), bind(text, preview)))
+    save host-chars, add(host-chars, bsize)
+    fork test, is-equal(said, <call>)
+      hold
+        save call-n, add(call-n, 1)
+    fork test, is-equal(said, <arrow>)
+      hold
+        save arrow-n, add(arrow-n, 1)
+    fork test, is-equal(said, <refused>)
+      hold
+        save refused-n, add(refused-n, 1)
+        save refused-chars, add(refused-chars, bsize)
+    fork test, is-equal(said, <declared>)
+      hold
+        save declared-n, add(declared-n, 1)
+
+  back make(file-row, bind(file, rel), bind(tests, test-count), bind(binds, out-binds), bind(host, host-chars), bind(call-count, call-n), bind(arrow-count, arrow-n), bind(refused-count, refused-n), bind(refused-chars, refused-chars), bind(declared-count, declared-n), bind(facts, facts), bind(runs, runs-text(lines)), bind(whole, char-count(whole-text)))
+
+# ---- suite classification and scanning ----
+
+task is-support
+  take r, like file-row
+  like boolean
+
+  back starts-with(r/file, <test/support/>)
+
+task is-suite
+  take r, like file-row
+  like boolean
+
+  back and(not(is-support(r)), is-above(r/tests, 0))
+
+task is-held
+  take r, like file-row
+  like boolean
+
+  back and(is-suite(r), or(is-above(r/refused-count, 0), or(is-above(r/facts, 0), r/runs)))
+
+task prefix-of
+  take term, like text
+  take given, like text
+  like text
+
+  fork test, not(is-absolute(given))
+    hold
+      back given
+  save rel, relative-path(term, given)
+  fork test, or(is-equal(rel, <>), or(starts-with(rel, <..>), is-absolute(rel)))
+    hold
+      back <>
+  back rel
+
+task scan-all
+  take term, like text
+  take prefixes, like list, like text
+  like scan-result
+
+  save roots, make list
+  roots/push(path-join(term, <test>))
+  save deck-dir, path-join(term, <deck>)
+  fork test, path-exists(deck-dir)
+    hold
+      save deck-entries, list-dir(deck-dir)
+      walk deck-entries
+        take de
+        sift de/kind
+          case directory
+            save dtest, path-join(path-join(deck-dir, de/name), <test>)
+            fork test, path-exists(dtest)
+              hold
+                roots/push(dtest)
+          case file
+            noop()
+          case link
+            noop()
+          case other
+            noop()
+
+  save matched, make hash
+  walk prefixes
+    take p
+    matched/set(p, 0)
+
+  save rows, make list
+  walk roots
+    take rdir
+    fork test, path-exists(rdir)
+      hold
+        save files, walk-tree-files(rdir)
+        walk files
+          take fpath
+          save rel, relative-path(term, fpath)
+          save took, make list
+          walk prefixes
+            take p
+            fork test, starts-with(rel, p)
+              hold
+                took/push(p)
+          fork test, or(is-equal(prefixes/length, 0), is-above(took/length, 0))
+            hold
+              walk took
+                take p
+                matched/set(p, add(get-or-default(matched, p, 0), 1))
+              save row, measure-file(term, fpath)
+              fork test, or(is-above(row/binds/length, 0), or(is-above(row/facts, 0), row/runs))
+                hold
+                  rows/push(row)
+
+  save s-suites, 0
+  save s-host, 0
+  save s-call, 0
+  save s-arrow, 0
+  save s-refused, 0
+  save s-refused-chars, 0
+  save s-declared, 0
+  save s-facts, 0
+  save s-held, 0
+  save sup-host, 0
+  save sup-refused, 0
+
+  walk rows
+    take r
+    fork test, is-suite(r)
+      hold
+        save s-suites, add(s-suites, 1)
+        save s-host, add(s-host, r/host)
+        save s-call, add(s-call, r/call-count)
+        save s-arrow, add(s-arrow, r/arrow-count)
+        save s-refused, add(s-refused, r/refused-count)
+        save s-refused-chars, add(s-refused-chars, r/refused-chars)
+        save s-declared, add(s-declared, r/declared-count)
+        save s-facts, add(s-facts, r/facts)
+        fork test, is-held(r)
+          hold
+            save s-held, add(s-held, 1)
+    fork test, is-support(r)
+      hold
+        save sup-host, add(sup-host, r/host)
+        save sup-refused, add(sup-refused, r/refused-count)
+
+  save total, make(scan-totals, bind(suites, s-suites), bind(host, s-host), bind(call-count, s-call), bind(arrow-count, s-arrow), bind(refused-count, s-refused), bind(refused-chars, s-refused-chars), bind(declared-count, s-declared), bind(facts, s-facts), bind(held-files, s-held), bind(support-host, sup-host), bind(support-refused, sup-refused))
+  back make(scan-result, bind(rows, rows), bind(total, total), bind(matched, matched))
+
+# ---- formatting and sorting helpers ----
+
+task percent-of
+  take part, like number
+  take whole, like number
+  like number
+
+  fork test, is-maximum(whole, 0)
+    hold
+      back 0
+  back divide(add(multiply(200, part), whole), multiply(2, whole))
+
+task compare-rows-desc
+  take a, like file-row
+  take b, like file-row
+  like ordering
+
+  fork test, is-above(a/refused-chars, b/refused-chars)
+    hold
+      back ordering/less
+  fork test, is-below(a/refused-chars, b/refused-chars)
+    hold
+      back ordering/greater
+  fork test, is-above(a/arrow-count, b/arrow-count)
+    hold
+      back ordering/less
+  fork test, is-below(a/arrow-count, b/arrow-count)
+    hold
+      back ordering/greater
+  back from-texts(a/file, b/file)
+
+task total-to-json
+  take t, like scan-totals
+  like text
+
+  save obj, make-object()
+  save obj, set-field(obj, <suites>, from-number(t/suites))
+  save obj, set-field(obj, <host>, from-number(t/host))
+  save obj, set-field(obj, <call>, from-number(t/call-count))
+  save obj, set-field(obj, <arrow>, from-number(t/arrow-count))
+  save obj, set-field(obj, <refused>, from-number(t/refused-count))
+  save obj, set-field(obj, <refusedChars>, from-number(t/refused-chars))
+  save obj, set-field(obj, <declared>, from-number(t/declared-count))
+  save obj, set-field(obj, <facts>, from-number(t/facts))
+  save obj, set-field(obj, <heldFiles>, from-number(t/held-files))
+  save obj, set-field(obj, <supportHost>, from-number(t/support-host))
+  save obj, set-field(obj, <supportRefused>, from-number(t/support-refused))
+  back json-stringify(obj)
+
+task stem-of
+  take f, like text
+  like text
+
+  fork test, or(ends-with(f, <.term>), ends-with(f, <.tree>))
+    hold
+      back substring(f, 0, subtract(char-count(f), 5))
+  fork test, ends-with(f, <.ts>)
+    hold
+      back substring(f, 0, subtract(char-count(f), 3))
+  back f
+
+task strip-repo-prefix
+  take s, like text
+  like text
+
+  save pref, <deck/term/deck/term/>
+  fork test, starts-with(s, pref)
+    hold
+      back substring(s, char-count(pref))
+  back s
+
+# ---- main command ----
+
+task host-text-command
+  take given-prefixes, like list, like text
+  take fail, like boolean
+  take items, like boolean
+  take list-file, like text
+  take ratchet, like boolean
+  take commit, like boolean
+  take root-override, like text
+  like void
+
+  save term, find-repo-root()
+  fork test, is-unequal(root-override, <>)
+    hold
+      save term, resolve-path(directory(), root-override)
+
+  save outside, make list
+  save prefixes, make list
+  walk given-prefixes
+    take g
+    save p, prefix-of(term, g)
+    fork test, is-equal(p, <>)
+      hold
+        outside/push(g)
+      miss
+        prefixes/push(p)
+
+  fork test, is-above(outside/length, 0)
+    hold
+      error(<HOST TEXT: path outside the Term root {term}, it matches no suite: {list-join(outside, < >)}>)
+      exit(2)
+
+  save scanned, scan-all(term, prefixes)
+  save rows, scanned/rows
+  save total, scanned/total
+  save matched, scanned/matched
+
+  save empty, make list
+  walk prefixes
+    take p
+    fork test, is-equal(get-or-default(matched, p, 0), 0)
+      hold
+        empty/push(p)
+
+  fork test, is-above(empty/length, 0)
+    hold
+      error(<HOST TEXT: filter matches no .term file under test/ or deck/\<pkg\>/test/: {list-join(empty, < >)}>)
+      exit(2)
+
+  save suites, make list
+  walk rows
+    take r
+    fork test, is-suite(r)
+      hold
+        suites/push(r)
+
+  fork test, is-unequal(list-file, <>)
+    hold
+      save row, measure-file(term, resolve-path(term, list-file))
+      walk row/binds
+        take b
+        log(<{b/verdict} {b/size} {b/name}: {b/text}>)
+      log(<facts {row/facts}, runs text {row/runs}>)
+    miss
+      fork test, items
+        hold
+          save parent, find-parent-root()
+          save bfile, batches-path(parent)
+          save bdoc, json-parse(read-file(bfile))
+          save batch-of, make hash
+          save batches, get-field(bdoc, <batch>)
+          fork test, is-array(batches)
+            hold
+              save bn, array-size(batches)
+              save bi, 0
+              walk test
+                hook test, is-below(bi, bn)
+                hook hold
+                  save bobj, array-item(batches, bi)
+                  save bid, field-text(bobj, <id>)
+                  save bfiles, get-field(bobj, <files>)
+                  fork test, is-array(bfiles)
+                    hold
+                      save fn, array-size(bfiles)
+                      save fi, 0
+                      walk test
+                        hook test, is-below(fi, fn)
+                        hook hold
+                          save fitem, array-item(bfiles, fi)
+                          save fpath, <>
+                          fork test, is-text(fitem)
+                            hold
+                              save fpath, as-text(fitem)
+                            miss
+                              save fpath, field-text(fitem, <path>)
+                          batch-of/set(strip-repo-prefix(stem-of(fpath)), bid)
+                          save fi, add(fi, 1)
+                  save bi, add(bi, 1)
+          save held-suites, make list
+          walk suites
+            take r
+            fork test, is-held(r)
+              hold
+                held-suites/push(r)
+          save sorted-held, list-sort(held-suites, compare-rows-desc)
+          walk sorted-held
+            take r
+            save bid, get-or-default(batch-of, stem-of(r/file), <no-batch>)
+            log(<{bid} {r/file} refused {r/refused-count} chars {r/refused-chars} facts {r/facts} tests {r/tests} arrow {r/arrow-count} share {percent-of(r/host, r/whole)}%>)
+          log(total-to-json(total))
+        miss
+          log(<refused-chars refused arrow call declared facts share tests file>)
+          save sorted-rows, list-sort(rows, compare-rows-desc)
+          walk sorted-rows
+            take r
+            fork test, or(is-above(r/refused-count, 0), or(is-above(r/arrow-count, 0), or(is-above(r/facts, 0), or(r/runs, is-above(r/declared-count, 0)))))
+              hold
+                log(<{r/refused-chars} {r/refused-count} {r/arrow-count} {r/call-count} {r/declared-count} {r/facts} {percent-of(r/host, r/whole)}% {r/tests} {r/file}>)
+          log(total-to-json(total))
+
+  save failed, false
+
+  fork test, fail
+    hold
+      save bad-files, make list
+      walk suites
+        take r
+        fork test, is-held(r)
+          hold
+            bad-files/push(r/file)
+      save support-files, make list
+      walk rows
+        take r
+        fork test, and(is-support(r), is-above(r/refused-count, 0))
+          hold
+            support-files/push(r/file)
+      fork test, is-above(bad-files/length, 0)
+        hold
+          error(<HOST TEXT: {bad-files/length} suite files hold logic in a bind (decision 113): {list-join(bad-files, < >)}>)
+          save failed, true
+      fork test, is-above(support-files/length, 0)
+        hold
+          error(<HOST TEXT: supportRefused {total/support-refused}, {support-files/length} support files hold logic in a bind (decision 113): {list-join(support-files, < >)}>)
+          save failed, true
+      fork test, and(is-equal(bad-files/length, 0), is-equal(support-files/length, 0))
+        hold
+          log(<HOST TEXT: clean>)
+
+  fork test, and(or(ratchet, commit), is-equal(root-override, <>))
+    hold
+      save parent, find-parent-root()
+      save bpath, baseline-path(parent)
+      save has-was, path-exists(bpath)
+      save was-refused, 0
+      save was-arrow, 0
+      save was-held, 0
+      save was-facts, 0
+      save was-json, <null>
+      fork test, has-was
+        hold
+          save wobj, json-parse(read-file(bpath))
+          save was-refused, to-number(round(as-number(get-field(wobj, <refused>))))
+          save was-arrow, to-number(round(as-number(get-field(wobj, <arrow>))))
+          save was-held, to-number(round(as-number(get-field(wobj, <heldFiles>))))
+          save was-facts, to-number(round(as-number(get-field(wobj, <facts>))))
+          save was-json, json-stringify(wobj)
+
+      save now-obj, make-object()
+      save now-obj, set-field(now-obj, <refused>, from-number(total/refused-count))
+      save now-obj, set-field(now-obj, <arrow>, from-number(total/arrow-count))
+      save now-obj, set-field(now-obj, <heldFiles>, from-number(total/held-files))
+      save now-obj, set-field(now-obj, <facts>, from-number(total/facts))
+      save now-json, json-stringify(now-obj)
+
+      save rose, make list
+      fork test, has-was
+        hold
+          fork test, is-above(total/refused-count, was-refused)
+            hold
+              rose/push(<refused {was-refused} to {total/refused-count}>)
+          fork test, is-above(total/arrow-count, was-arrow)
+            hold
+              rose/push(<arrow {was-arrow} to {total/arrow-count}>)
+          fork test, is-above(total/held-files, was-held)
+            hold
+              rose/push(<heldFiles {was-held} to {total/held-files}>)
+          fork test, is-above(total/facts, was-facts)
+            hold
+              rose/push(<facts {was-facts} to {total/facts}>)
+
+      fork test, is-above(rose/length, 0)
+        hold
+          error(<HOST TEXT: rose past the baseline: {list-join(rose, <, >)}>)
+          save failed, true
+        miss
+          fork test, commit
+            hold
+              save wrote, write-path(bpath, <{stringify-indented(now-obj, 1)}\n>)
+              fork test, not(wrote)
+                hold
+                  error(<HOST TEXT: could not write {bpath}>)
+                  exit(1)
+              log(<baseline written: {now-json}>)
+            miss
+              log(<HOST TEXT ratchet holds: {now-json} of {was-json}>)
+
+  fork test, failed
+    hold
+      exit(1)
+
+# Scan .tree suites under test/ for unauthorized host-text binds and fact tables
+hook host-text
+  # Optional Term-relative path prefixes to restrict the scan
+  slot prefixes
+    like list, like text
+  # Exit 1 when any suite holds refused host logic or fact tables, or supportRefused > 0
+  take fail
+    like boolean
+    bind code false
+  # Map refused suites to their SUITE batch id
+  take items
+    like boolean
+    bind code false
+  # List every bind of one file with its verdict
+  take list
+    like text
+    bind <>
+  # Exit 1 when counts rise past the host-text baseline
+  take ratchet
+    like boolean
+    bind code false
+  # Rewrite the host-text baseline (shrink only; refuses if any count rose)
+  take commit
+    like boolean
+    bind code false
+  # Alternate Term root to scan without touching the baseline
+  take root
+    like text
+    bind <>
+  task host-text-command

@@ -23,11 +23,11 @@
 
 ## Introduction
 
-**Term** is a programming and formal modeling language built on one minimal indentation-based `.tree` syntax. Term is written in itself and compiles through its Rust backend into a standalone native binary that starts fast.
+**Term** is a programming and formal modeling language built on one minimal indentation-based Tree syntax (`.term` files). Term is written in itself and compiles through its Rust backend into a standalone native binary that starts fast.
 
 - **Four native targets from one source** compiling to readable TypeScript, Rust, Swift, and Kotlin for web, server, desktop, and mobile apps with no virtual machine or custom rendering engine.
 - **Formal modeling built into the base** combining algebraic data types, refinement types, linear ownership, explicit checked errors, and verified invariants checked ahead of time (list bounds, division by zero, loop termination, and custom theorems) with optional Lean 4 export (`term prove --lean`).
-- **Customizable embedded syntax and DSLs** defined directly with grammar rules inside `.tree` files, letting you design minimal domain languages and data models without external preprocessors.
+- **Customizable embedded syntax and DSLs** defined directly with grammar rules inside `.term` files, letting you design minimal domain languages and data models without external preprocessors.
 - **Custom text and binary grammars** written declaratively and compiled straight into optimized target-language parsers and printers.
 - **Reactive native UI and device APIs** compiling declarative components and fine-grained reactive state straight to DOM, UIKit, AppKit, Android Views, Jetpack Compose, and terminal grids, alongside typed OS and device bindings.
 - **All-in-one toolchain** with built-in testing, formatting, linting, native-parity benchmarking, signed package management, and an LSP language server.
@@ -36,9 +36,9 @@ Documentation, the live compiler playground, and the signed package index live o
 
 - **[term.surf](https://term.surf)** for the overview and documentation
 - **[term.surf/guides](https://term.surf/guides)** for guides, runnable examples, language reference, and compiler architecture
-- **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.tree` to all four targets as you type
+- **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.term` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
-- **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.tree` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
+- **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.term` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
 - **[case/](./case/readme.md)** for three complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), and [`flux`](./case/flux) (Game of Life cellular automata)
 - **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/term/blob/make/note/readme.md` or `https://term.surf/llms.txt`)
 
@@ -66,7 +66,7 @@ task area
       back multiply(width, height)
 ```
 
-`term build --emit <node|rust|swift|kotlin> <file.tree>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/explore!) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
+`term build --emit <node|rust|swift|kotlin> <file.term>` prints each platform's own source (`node` emits TypeScript), and [Explore](https://term.surf/explore!) compiles a program to all four targets in the browser as you type. Every target halts on integer overflow rather than wrapping silently.
 
 TypeScript emits a discriminated union and a branch on `form`:
 
@@ -181,7 +181,7 @@ task newest
 ```
 ✗ prove This read is not shown to be inside the list: it does not follow from
   what is known here unproven
-  file code/scores.tree:12:8
+  file code/scores.term:12:8
   11 │   save scores, make list
   12 │   back first(scores)
      │        ━━━━━━━━━━━━
@@ -233,7 +233,7 @@ Every piece of Term overlaps with existing tools, and the difference is what hap
 | Lean, Rocq, and Dafny | Interactive theorem provers excel at mathematics and standalone verification, not shipping web, server, iOS, and Android apps with native UI and device APIs. Term keeps a small proof kernel and Lean 4 cross-check (`term prove --lean`) inside the same language you compile to production targets, so you can add proofs incrementally beside ordinary code. |
 | Rails, Next.js, and web frameworks | Full-stack web frameworks lock your domain model, routing, and templates into one runtime (Ruby or JavaScript) and leave native mobile, desktop, CLI tools, and formal safety rules to separate codebases. Term compiles web SSR, reactive views, HTTP routes, native mobile and desktop shells, and standalone Rust CLI binaries from one typed model. |
 | Writing Rust, Swift, Kotlin, and TypeScript directly | If you ship on one platform and want full access to its native idioms, use that language directly. Term exists both to learn by building a full compiler stack from first principles and to give builders a smaller, customizable language for modeling domain data, defining custom DSLs, proving invariants, and targeting multiple platforms from one source without four drifting rewrites. |
-| Why `.tree` syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive UI, text and binary grammars, and custom dialects directly inside one parser, formatter, and compiler pipeline. |
+| Why Tree syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive UI, text and binary grammars, and custom dialects directly inside one parser, formatter, and compiler pipeline. |
 
 ## Install
 
@@ -282,26 +282,26 @@ term build               # compile the project into clean host/code/ + host/deck
 term test                # run unit tests and property laws
 term prove               # verify bounds, divisors, termination, and rules
 term interact            # open the interactive REPL
-term check --sandbox pure code/boot.tree   # enforce compile-time sandbox gates
+term check --sandbox pure code/boot.term   # enforce compile-time sandbox gates
 term install @scope/name # add and install a dependency
-term install             # install dependencies pinned in lock.tree
+term install             # install dependencies pinned in lock.term
 term -h                  # list every command
 ```
 
-A new project has a flat layout built around `deck.tree`, `code/`, and `test/`:
+A new project has a flat layout built around `deck.term`, `code/`, and `test/`:
 
 ```
 hello/
-├── deck.tree        package name, version, dependencies, and entry point
+├── deck.term        package name, version, dependencies, and entry point
 ├── code/
-│   └── boot.tree    application entry module (and library source files)
+│   └── boot.term    application entry module (and library source files)
 ├── test/
-│   └── boot.tree    unit tests and property checks
-├── lock.tree        pinned dependency versions (written on install)
+│   └── boot.term    unit tests and property checks
+├── lock.term        pinned dependency versions (written on install)
 └── host/            compiled output (host/code/, host/deck/, gitignored)
 ```
 
-`deck.tree` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
+`deck.term` declares the package metadata, entry point, and dependencies (see [case/note](./case/note) for a full runnable todo app with tests and proofs, or [Project layout](https://term.surf/guides/basics/project) for workspaces, custom dialects, and manifest fields):
 
 ```tree
 deck hello
@@ -309,7 +309,7 @@ deck hello
   boot ./code/boot
 ```
 
-A program starts at `task boot` inside `code/boot.tree` (text literals sit inside `<...>` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
+A program starts at `task boot` inside `code/boot.term` (text literals sit inside `<...>` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
 
 ```tree
 load @term/base/console
@@ -339,7 +339,7 @@ Passing a number where `text` is expected stops the build with a stable error co
 
 ```
 ✗ check Argument: expected text, found number type-mismatch
-  file code/boot.tree:14:13
+  file code/boot.term:14:13
   13 │   log <hello from term>
   14 │   log greet(36)
      │             ━━
@@ -348,7 +348,7 @@ Passing a number where `text` is expected stops the build with a stable error co
 
 ## Reading Term syntax
 
-Every `.tree` file parses into the same indentation tree using three layout rules:
+Every `.term` file parses into the same indentation Tree using three layout rules:
 
 - **A space** nests the next word under the word before it.
 - **A comma** closes one level so what follows is a sibling of the item before it (a comma right after a literal or closed call stays at that level).
@@ -387,10 +387,10 @@ Term has two equivalent spellings of one language. **Lean** (Term's compact spel
 
 ## How the compiler works
 
-Every `.tree` file moves through five stages:
+Every `.term` file moves through five stages:
 
 ```
-.tree source
+.term source
     ↓
 @term/compiler: parse -> mill -> resolve -> check -> emit
     ├─→ TypeScript   Node, browsers, Cloudflare Workers
@@ -402,30 +402,30 @@ Every `.tree` file moves through five stages:
 ```
 
 1. **Parse:** an error-recovering parser turns indented text into a generic concrete tree while keeping whitespace and comments intact for the formatter.
-2. **Lower syntax:** a declarative grammar (`mine.tree` and `mint.tree`) translates that tree into typed syntax nodes (AST), so code, UI views, data files, manifests, and binary/text formats all share one front end.
+2. **Lower syntax:** a declarative grammar (`mine.term` and `mint.term`) translates that tree into typed syntax nodes (AST), so code, UI views, data files, manifests, and binary/text formats all share one front end.
 3. **Resolve:** imports, per-file name disambiguation, argument-count and type overloads, and compile-time templates resolve across the module graph.
-4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.tree`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term prove`.
+4. **Check:** infers missing types, verifies every expression inside a small dependent type kernel (types that can depend on values, such as list length, in `deck/compiler/code/check/judging.term`), tracks linear ownership, checks which errors and async calls a function can trigger, and collects proof obligations for `term prove`.
 5. **Emit:** shared intermediate representation (IR) optimization passes (folding constants, narrowing numeric ranges, hoisting list lengths, removing dead branches) feed target emitters that generate idiomatic source per platform. Incremental separate compilation caches per-unit results by content hash.
 
-`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.tree>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
+`term build` emits TypeScript by default. Pass `--environment <backend>` to build every program entry of a project for `node`, `rust`, `swift`, or `kotlin`, `--emit <backend> <file.term>` for a single program (`node` for TypeScript, `rust`, `swift`, `kotlin`, `wgsl`, `hvm`, plus `wasm` and `llvm` routed through Rust for programs without external crates), or `--target <shell>` to build a native app shell across three families: native webview apps (`macos`, `ios`, `android`, `linux`, `windows`), Jetpack Compose (`compose`, `compose-android`), and UIKit (`uikit`). Terminal apps compile as ordinary Node or Rust programs using `@term/application`.
 
 ## Self-hosting
 
-The compiler, CLI, package manager, language server, and standard library implementations live in `.tree` down to the thin platform boundary (native host bindings, editor glue, foreign package manifests, external reference tests, and thin TypeScript interop faces), and every test suite under `test/` and the workspace decks (`deck.tree`) runs as pure `.tree` under `term test`.
+The compiler, CLI, package manager, language server, and standard library implementations live in `.term` down to the thin platform boundary (native host bindings, editor glue, foreign package manifests, external reference tests, and thin TypeScript interop faces), and every test suite under `test/` and the workspace decks (`deck.term`) runs as pure `.term` under `term test`.
 
 The compiler compiles itself to both TypeScript and a standalone native Rust CLI binary (`host/native/term`) that runs without Node underneath and starts in ~2 to 8 ms (versus ~130 ms on Node). In a bootstrapped checkout (with compiled workspace ports and the pinned stage0 compiler available under `~/.base/@term/code/stage0/`), verify the self-hosting fixpoint (that the compiler reproduces itself byte for byte) with:
 
 ```sh
-pnpm term:boot            # fetch and verify the signed stage0 release in boot.tree and run the full fixpoint chain
+pnpm term:boot            # fetch and verify the signed stage0 release in boot.term and run the full fixpoint chain
 pnpm term:fixpoint        # stage0 builds stage1, stage1 builds stage2, compare TS and Rust byte for byte
-pnpm term:floor           # verify non-.tree files stay within the self-hosting floor baseline (0 unported under test/)
+pnpm term:floor           # verify non-.term files stay within the self-hosting floor baseline (0 unported under test/)
 ```
 
 After running `pnpm make:cli` and `pnpm make:native`, cross-runtime parity (`pnpm term:two-substrate`) checks that the Node bundle (`host/line.js`) and the native Rust binary (`host/native/term`) emit identical output across the toolchain, and `pnpm term:repro` (after `pnpm make:cli`) verifies reproducible native builds across independent directories.
 
 ## Workspace layout
 
-This repository is a monorepo of modular decks under `deck/`. Each workspace deck in `deck.tree` declares its package name in its own `deck.tree`:
+This repository is a monorepo of modular decks under `deck/`. Each workspace deck in `deck.term` declares its package name in its own `deck.term`:
 
 ```
 .
@@ -444,11 +444,11 @@ This repository is a monorepo of modular decks under `deck/`. Each workspace dec
 │   ├── test/             @term/test             testing, property checks, differential compiler fuzzing, constraint-solver (SMT) helpers
 │   ├── benchmark/        @term/benchmark        the `term benchmark compare` cross-backend benchmark runner
 │   └── audit/            @term/audit            dependency, code, and security advisory scanning
-├── test/                 cross-cutting .tree test suites (parser, check, compile, cli, native, server)
+├── test/                 cross-cutting .term test suites (parser, check, compile, cli, native, server)
 ├── task/                 bootstrap, fixpoint, floor, native build, and release scripts
 ├── host/                 generated CLI bundles (line.js, workers) and native binary (host/native/term)
-├── boot.tree             signed manifest pinning the stage0 bootstrap release
-└── deck.tree             workspace manifest
+├── boot.term             signed manifest pinning the stage0 bootstrap release
+└── deck.term             workspace manifest
 ```
 
 ## Editor support
@@ -521,7 +521,7 @@ Full documentation, runnable examples, and compiler architecture guides live at 
 | [Library](https://term.surf/guides/library) | `@term/base` module by module |
 | [Applications](https://term.surf/guides/applications) | web apps, `@term/interface`, `@term/native`, Compose, UIKit, terminal, backends |
 | [Parsers](https://term.surf/guides/parsers) | `@term/grammar` text and binary format readers and compiled grammars |
-| [Packages](https://term.surf/guides/packages) | `deck.tree`, `lock.tree`, signed OCI bundles, publishing |
+| [Packages](https://term.surf/guides/packages) | `deck.term`, `lock.term`, signed OCI bundles, publishing |
 | [Commands](https://term.surf/guides/commands) | one reference page per `term` command |
 | [Architecture](https://term.surf/guides/architecture) | compiler internals, kernel, IR passes, emitters, and runtime design |
 

@@ -73,11 +73,11 @@ const other = join(base, 'code', OTHER)
 mkdirSync(other, { recursive: true })
 execFileSync('tar', ['-xzf', PAYLOAD, '-C', other])
 writeFileSync(join(other, 'term', 'package.json'), `${JSON.stringify({ name: '@cluesurf/term', version: OTHER, type: 'module', private: true })}\n`)
-writeFileSync(join(other, 'install.tree'), `install\n  code <${OTHER}>\n  form <${PLATFORM}>\n  hash <sha256:${'0'.repeat(64)}>\n`)
+writeFileSync(join(other, 'install.term'), `install\n  code <${OTHER}>\n  form <${PLATFORM}>\n  hash <sha256:${'0'.repeat(64)}>\n`)
 
 for (const [dir, need] of [[outside, undefined], [satisfied, VERSION], [handoff, OTHER]] as const) {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'deck.tree'), `deck @bench/app\n  mark <1.0.0>\n${need ? `  need @term/code, mark <${need}>\n` : ''}`)
+  writeFileSync(join(dir, 'deck.term'), `deck @bench/app\n  mark <1.0.0>\n${need ? `  need @term/code, mark <${need}>\n` : ''}`)
 }
 
 mkdirSync(empty, { recursive: true })

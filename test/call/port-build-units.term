@@ -1,0 +1,992 @@
+note <port-build --units on a built tree takes the fast path, verifies soundly, and leaves no output without a source>
+
+# Ported from port-build-units.ts by statement (item term-self-host-001-1827, step S4 of 1426, decision 1823 of
+# term/self-host/change/001-finish-self-host), one test per `expect` in its order. port-build is the subject, run as
+# `node task/launch.mjs port-build`, the program task/port-build.tree (items 1824 to 1826), never task/port-build.ts.
+# Run after make:port has built every port as units (item term-self-host-001-1343, spec-1339 section 6):
+#
+#   1. port-build --units again takes the fast path: 0 built, the engine never loaded, under 30 seconds. Left out when
+#      TERM_PORT_BUILD_UNITS_VERIFY_ONLY=1 (the original's --verify-only: a run of an altered port-build moves the
+#      fingerprint, so only the compiler-free steps 2 to 4 hold)
+#   2. --verify reads every entry current, and the manifest is schema 3
+#   3. --verify of a copy of the manifest where one unit was built against another interface of a unit it imports
+#      reads that unit's entries stale, by the imports check
+#   4. --verify of a copy where one unit's source hash differs reads its entries stale
+#   6. every file under host/unit/ and the decks' host/port/ is one the manifest names (no shim, run entry, unit or temp
+#      file of a shelved or deleted port left, item 1370)
+#
+# THE BIND CASE, step 5 (spec-1339 section 4, 1343 (d), item 1364), runs ONLY when TERM_PORT_BUILD_UNITS_BIND is set,
+# as the original's `--bind [<file>#<name>]` ran only it: the variable names `<file>#<name>`, or `1` for
+# deck/base/code/float.tree#truncate. Then steps 1 to 6 skip, and unset, the bind tests skip. A bind's text is inlined
+# at each use, so a change to it must reach every unit that inlines it. Its `case node` text gets its first parameter
+# wrapped, `Math.trunc($value)` to `Math.trunc(($value))`, the bind found by its own `bind <name>` line (T-1364). Then
+# port-build --units --explain, and every unit whose module loads the bind's module, finds the name and inlined it
+# holds MORE of the wrapped form than before, the files that changed are exactly those units, and with the edit undone
+# a second run puts every unit and shim back to its bytes before.
+#   THE PRIVATE TREE (item 1369): the bind step never edits the tree it was started in. It clones the tree into a
+# temporary folder by APFS clone (`cp -c`: tmp/ and .git/ left out, of .base/ only port-build's manifest and units
+# store), says every path of the copy's manifest under the copy, re-points the copy's symlinks that name the tree, and
+# does every edit and build in the copy, with TERM_STDLIB (and TERM_ROOT where it was set) naming the copy. The line
+# lock variable is removed from this process's environment first, so the copy's port-build takes its own lock. The
+# copy is a temp-folder, removed when the suite's process ends (the original's TERM_BIND_KEEP has no twin).
+#
+# Each sequence runs once, by the first test that asks, and each test reads one fact of it. A step that raises ends
+# its sequence, and every test past it fails with what the raise said. Writes only tmp/port-build-units/ and the copy.
+
+load ../support/temp
+  find temp-folder
+
+load ../support/cli
+  find term-root
+
+load ../support/reading
+  find lines-of
+
+load @term/base/process/run
+  find run
+
+load @term/base/file
+  find read, name read-file
+  find write, name write-file
+  find exists, name path-exists
+
+load @term/base/file/directory
+  find make, name make-folder
+  find list, name list-folder
+  find walk, name walk-folder
+  find exists, name folder-exists
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field, name json-field
+  find set-field, name json-set
+  find from-text, name json-from-text
+  find as-text, name json-text
+  find as-number, name json-number
+  find object-keys, name json-keys
+  find is-text, name json-is-text
+
+load @term/base/environment
+  find variable
+  find remove-variable
+
+load @term/base/clock
+  find now, name clock-now
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/pattern
+  find pattern
+  find matches
+  find find-match
+  find match-group
+
+load @term/base/list
+  find contains, name list-contains
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find contains, name text-contains
+  find starts-with
+  find ends-with
+  find substring
+  find index-of
+  find char-count
+  find split, name text-split
+
+dock load
+  load <node:fs>, name units-fs
+  load <node:path>, name units-path
+
+# host value: the node running this suite, which runs the launcher as the original's spawnSync('node') did
+bind units-node
+  take seed, like number
+  like text
+  case node
+    text <process.execPath>
+
+# host value: mkdirSync's options for a folder and the folders above it
+bind units-recursive
+  take seed, like number
+  like dynamic
+  case node
+    text <(\{ recursive: true \})>
+
+# the fast path's bound, in milliseconds
+host limit, 30000
+
+host fast-pattern, make(pattern, <<fast path, \d+ entries>>)
+host load-pattern, make(pattern, <<^load (\S+)$>>)
+host case-text-pattern, make(pattern, <<^ {4}text <(.*)>$>>)
+host parameter-pattern, make(pattern, <<\$[A-Za-z_][\w-]*>>)
+host built-pattern, make(pattern, <<^  unit built (\S+)>>)
+
+# one port-build run: its exit code, all it printed, and the milliseconds it took
+form units-run
+  link code, like number
+  link out, like text
+  link took, like number
+
+task no-run
+  like units-run
+
+  back make(units-run, bind(code, -1), bind(out, <>), bind(took, -1))
+
+# ---- steps 1 to 4 and 6 ----
+
+form units-state
+  mark shared
+  link made, like boolean
+  link reached, like list, like text
+  link raised, like text
+  link verify-only, like boolean
+  link fast, like units-run
+  link verify, like units-run
+  link schema, like float
+  link importer, like text
+  link dep, like text
+  link faced, like units-run
+  link faced-named, like number
+  link source-file, like text
+  link sourced, like units-run
+  link sourced-stale, like number
+  link outputs, like number
+  link stray, like list, like text
+
+host held, make(units-state, bind(made, false), bind(reached, make list), bind(raised, <>), bind(verify-only, false), bind(fast, no-run()), bind(verify, no-run()), bind(schema, -1.0), bind(importer, <>), bind(dep, <>), bind(faced, no-run()), bind(faced-named, 0), bind(source-file, <>), bind(sourced, no-run()), bind(sourced-stale, 0), bind(outputs, 0), bind(stray, make list))
+
+# port-build through the launcher in `root` with `arguments`, its environment the inherited one with `environment` over it
+task units-port-build
+  mark async
+  take root, like text
+  take arguments, like list, like text
+  take environment, like hash, like text, like text
+  like units-run
+
+  # the test runner's own variables (TERM_TEST_REPORT, TERM_TEST_SELF, TERM_TEST_SELF_ENTRY) are TERM_ names, so in
+  # port-build's print they would make every run of this suite another print, a cold namespace and no fast path. `env
+  # -u` leaves them out of the child alone: no compile reads them
+  save words, make list(<-u>, <TERM_TEST_REPORT>, <-u>, <TERM_TEST_SELF>, <-u>, <TERM_TEST_SELF_ENTRY>, units-node(0), <task/launch.mjs>, <port-build>)
+  walk arguments
+    take one, like text
+    words/push(one)
+  save started, clock-now()
+  save ran, run(<env>, words, root, environment)
+  back make(units-run, bind(code, ran/code), bind(out, <{ran/output}{ran/error}>), bind(took, subtract(clock-now(), started)))
+
+task manifest-path
+  take root, like text
+  like text
+
+  back units-path/join(root, <.base>, <@term>, <code>, <port-build.json>)
+
+# how many lines of a run's output hold a text
+task lines-holding
+  take out, like text
+  take needle, like text
+  like number
+
+  save count, 0
+  walk lines-of(out)
+    take line, like text
+    fork test, text-contains(line, needle)
+      hold
+        save count, add(count, 1)
+  back count
+
+# the keys of a JSON object, sorted
+task sorted-keys
+  take value, like dynamic
+  like list, like text
+
+  back list-sort(json-keys(value), from-texts)
+
+# every file under a folder, at any depth, from the root (none when the folder is absent)
+task files-under
+  take root, like text
+  take dir, like text
+  take out, like list, like text
+  like void
+
+  fork test, not(folder-exists(dir))
+    hold
+      back
+  walk walk-folder(dir)
+    take full, like text
+    fork test, not(folder-exists(full))
+      hold
+        out/push(units-path/relative(root, full))
+
+# every file under host/unit/ and each package's host/port/
+task output-files
+  take root, like text
+  like list, like text
+
+  save out, make list
+  files-under(root, units-path/join(root, <host>, <unit>), out)
+  walk list-folder(units-path/join(root, <deck>))
+    take pack, like text
+    files-under(root, units-path/join(root, <deck>, pack, <host>, <port>), out)
+  back out
+
+task reach
+  take step, like text
+  like void
+
+  held/reached/push(step)
+
+# host value: what a raise said, its note and thing for a Term exception, its message for a host one
+bind units-cause
+  take cause, like dynamic
+  like text
+  case node
+    text <String($cause?.note ?? $cause?.message ?? $cause) + ($cause?.thing ? ": " + $cause.thing : "")>
+
+# steps 1 to 4 and 6, in the original's order
+task units-sequence
+  mark async
+  like void
+
+  save root, term-root()
+  save none, make hash
+  save scratch, units-path/join(root, <tmp>, <port-build-units>)
+
+  # ---- 1. the fast path ----
+  save held/verify-only, is-equal(variable(<TERM_PORT_BUILD_UNITS_VERIFY_ONLY>), <1>)
+  fork test, not(held/verify-only)
+    hold
+      save held/fast, units-port-build(root, make(list, <--units>), none)
+  reach(<fast>)
+
+  # ---- 2. --verify, and the manifest's schema ----
+  save held/verify, units-port-build(root, make(list, <--verify>), none)
+  reach(<verify>)
+  save manifest-text, read-file(manifest-path(root))
+  save manifest, json-parse(manifest-text)
+  save held/schema, json-number(json-field(manifest, <schema>))
+  reach(<schema>)
+  make-folder(scratch)
+
+  # ---- 3. the imports check: a unit that imports another the manifest records, the first by slug, so a rerun alters
+  # the same row ----
+  save units, json-field(manifest, <units>)
+  walk sorted-keys(units)
+    take slug, like text
+    fork test, is-equal(held/importer, <>)
+      hold
+        walk sorted-keys(json-field(json-field(units, slug), <imports>))
+          take one, like text
+          fork test, and(is-equal(held/dep, <>), list-contains(json-keys(units), one))
+            hold
+              save held/importer, slug
+              save held/dep, one
+  reach(<importer>)
+  fork test, is-unequal(held/importer, <>)
+    hold
+      save faced, json-parse(manifest-text)
+      save faced-imports, json-field(json-field(json-field(faced, <units>), held/importer), <imports>)
+      json-set(faced-imports, held/dep, json-from-text(<moved-{json-text(json-field(faced-imports, held/dep))}>))
+      save faced-path, units-path/join(scratch, <interface.json>)
+      write-file(faced-path, json-stringify(faced))
+      save held/faced, units-port-build(root, make(list, <--verify>, <--manifest>, faced-path), none)
+      save held/faced-named, lines-holding(held/faced/out, <was built against another interface of host/unit/{held/dep}.ts>)
+  reach(<imports>)
+
+  # ---- 4. the source check: that import's source hash moved ----
+  fork test, is-unequal(held/importer, <>)
+    hold
+      save sourced, json-parse(manifest-text)
+      save sources, json-field(json-field(json-field(sourced, <units>), held/dep), <sources>)
+      save source-keys, json-keys(sources)
+      save held/source-file, source-keys/get(0)
+      json-set(sources, held/source-file, json-from-text(<moved-{json-text(json-field(sources, held/source-file))}>))
+      save sourced-path, units-path/join(scratch, <source.json>)
+      write-file(sourced-path, json-stringify(sourced))
+      save held/sourced, units-port-build(root, make(list, <--verify>, <--manifest>, sourced-path), none)
+      save held/sourced-stale, lines-holding(held/sourced/out, <{held/source-file} changed after host/unit/{held/dep}.ts was built>)
+  reach(<sources>)
+
+  # ---- 6. NO OUTPUT WITHOUT A SOURCE (item 1370, T-0425): every file under host/unit/ and a deck's host/port/ is one
+  # the manifest names (a unit's file, a shim, a shim's -run.ts) ----
+  save named, make list
+  walk json-keys(units)
+    take slug, like text
+    named/push(units-path/join(<host>, <unit>, <{slug}.ts>))
+  save shims, json-field(manifest, <shims>)
+  walk json-keys(shims)
+    take key, like text
+    named/push(key)
+    fork test, json-is-text(json-field(json-field(shims, key), <run>))
+      hold
+        named/push(<{substring(key, 0, subtract(char-count(key), 3))}-run.ts>)
+  save all, output-files(root)
+  save held/outputs, all/length
+  walk list-sort(all, from-texts)
+    take path, like text
+    fork test, not(list-contains(named, path))
+      hold
+        held/stray/push(path)
+  reach(<outputs>)
+
+# the default sequence, once, by the first test that asks
+task the-units
+  mark async
+  like units-state
+
+  fork test, held/made
+    hold
+      back held
+  save held/made, true
+  fork
+    mark unsafe
+    units-sequence()
+  halt take
+    take cause
+    save held/raised, units-cause(cause)
+  back held
+
+# the bind run asks only the bind tests, as the original's --bind ran only step 5
+host wants-bind, is-unequal(variable(<TERM_PORT_BUILD_UNITS_BIND>), <>)
+
+# a test of a step the sequence never reached fails with what ended it
+task reached
+  take state, like units-state
+  take step, like text
+  like void
+
+  fork test, not(list-contains(state/reached, step))
+    hold
+      halt <the run raised before the {step} step: {state/raised}>
+
+test <fast path>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  fork test, state/verify-only
+    hold
+      skip <TERM_PORT_BUILD_UNITS_VERIFY_ONLY=1>
+  reached(state, <fast>)
+  save fast, state/fast
+  want hold, and(is-equal(fast/code, 0), and(matches(fast-pattern, fast/out), and(text-contains(fast/out, <term port-build: 0 built>), is-below(fast/took, limit))))
+
+test <verify current>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  reached(state, <verify>)
+  want hold, and(is-equal(state/verify/code, 0), text-contains(state/verify/out, < 0 stale>))
+
+test <schema 3>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  reached(state, <schema>)
+  want hold, is-equal(state/schema, 3.0)
+
+# a manifest with no unit that imports another fails both checks by name, as the original's own expect did
+test <imports check>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  reached(state, <imports>)
+  fork test, is-equal(state/importer, <>)
+    hold
+      halt <no unit in the manifest imports another unit it records>
+  want hold, and(is-equal(state/faced/code, 1), is-above(state/faced-named, 0))
+
+test <source check>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  reached(state, <sources>)
+  fork test, is-equal(state/importer, <>)
+    hold
+      halt <no unit in the manifest imports another unit it records>
+  want hold, and(is-equal(state/sourced/code, 1), is-above(state/sourced-stale, 0))
+
+test <no output without a source>
+  fork test, wants-bind
+    hold
+      skip <the bind run (TERM_PORT_BUILD_UNITS_BIND is set) asks only the bind tests>
+  save state, the-units()
+  reached(state, <outputs>)
+  want hold, is-equal(state/stray/length, 0)
+
+# ---- step 5, the bind case ----
+
+# every unit file and every entry shim, from the root, with its hash
+form output-snapshot
+  link paths, like list, like text
+  link hashes, like hash, like text, like text
+
+task output-hashes
+  take root, like text
+  like output-snapshot
+
+  save snap, make(output-snapshot, bind(paths, make list), bind(hashes, make hash))
+  walk output-files(root)
+    take path, like text
+    fork test, ends-with(path, <.ts>)
+      hold
+        snap/paths/push(path)
+        save snap/hashes/{path}, digest-sha256-text(read-file(units-path/join(root, path)))
+  back snap
+
+# the paths whose hash differs between two snapshots, or which only one holds, sorted
+task changed-between
+  take first, like output-snapshot
+  take second, like output-snapshot
+  like list, like text
+
+  save out, make list
+  walk first/paths
+    take at, like text
+    fork test, or(not(second/hashes/has(at)), and(second/hashes/has(at), is-unequal(first/hashes/{at}, second/hashes/{at})))
+      hold
+        out/push(at)
+  walk second/paths
+    take at, like text
+    fork test, not(first/hashes/has(at))
+      hold
+        out/push(at)
+  back list-sort(out, from-texts)
+
+# how many times `needle` stands in a text
+task count-of
+  take source-text, like text
+  take needle, like text
+  like number
+
+  back subtract(text-split(source-text, needle)/length, 1)
+
+# the bind's edit: the line of its `case node` text, that line with its first parameter wrapped, and the text before the
+# parameter. `at` is -1 when the file has no `bind <name>` at the top level (or two), or that bind no node case text
+# with a `$` parameter, or the parameter stands first
+form bind-edit
+  link at, like number
+  link after, like text
+  link prefix, like text
+
+task no-edit
+  like bind-edit
+
+  back make(bind-edit, bind(at, -1), bind(after, <>), bind(prefix, <>))
+
+task edit-of
+  take source-text, like text
+  take name, like text
+  like bind-edit
+
+  save lines, text-split(source-text, <\n>)
+  save head, -1
+  save heads, 0
+  save k, 0
+  walk lines
+    take line, like text
+    fork test, is-equal(line, <bind {name}>)
+      hold
+        fork test, is-below(head, 0)
+          hold
+            save head, k
+        save heads, add(heads, 1)
+    save k, add(k, 1)
+  fork test, or(is-below(head, 0), is-above(heads, 1))
+    hold
+      back no-edit()
+  save at, add(head, 1)
+  walk test
+    hook test, and(is-below(at, lines/length), or(is-equal(lines/get(at), <>), starts-with(lines/get(at), < >)))
+    hook hold
+      fork test, is-equal(lines/get(at), <  case node>)
+        hold
+          save line, <>
+          fork test, is-below(add(at, 1), lines/length)
+            hold
+              save line, lines/get(add(at, 1))
+          sift find-match(case-text-pattern, line)
+            case none
+              back no-edit()
+            case some
+              link value
+              sift match-group(value, 1)
+                case none
+                  back no-edit()
+                case some
+                  link value
+                  save inner, value
+                  sift find-match(parameter-pattern, inner)
+                    case none
+                      back no-edit()
+                    case some
+                      link value
+                      save parameter, value/text
+                      save where, index-of(inner, parameter)
+                      save prefix, substring(inner, 0, where)
+                      fork test, is-equal(prefix, <>)
+                        hold
+                          back no-edit()
+                      save rest, substring(inner, add(where, char-count(parameter)), char-count(inner))
+                      back make(bind-edit, bind(at, add(at, 1)), bind(after, <    text \<{prefix}({parameter}){rest}\>>), bind(prefix, prefix))
+      save at, add(at, 1)
+  back no-edit()
+
+# whether a module's load specifier names `file`: its package path `@term/<deck>/<path>`, or a relative one from `from`
+task names-file
+  take root, like text
+  take spec, like text
+  take from, like text
+  take file, like text
+  like boolean
+
+  # deck/<deck>/code/<path>.term is @term/<deck>/<path>
+  fork test, and(starts-with(file, <deck/>), or(ends-with(file, <.term>), ends-with(file, <.tree>)))
+    hold
+      save rest, substring(file, 5, char-count(file))
+      save slash, index-of(rest, </>)
+      fork test, is-above(slash, 0)
+        hold
+          save pack, substring(rest, 0, slash)
+          save inside, substring(rest, add(slash, 1), char-count(rest))
+          fork test, and(starts-with(inside, <code/>), is-equal(spec, <@term/{pack}/{substring(inside, 5, subtract(char-count(inside), 5))}>))
+            hold
+              back true
+  fork test, not(starts-with(spec, <.>))
+    hold
+      back false
+  save target, units-path/resolve(root, units-path/dirname(from), spec)
+  save wanted, units-path/join(root, file)
+  back or(or(is-equal(<{target}.term>, wanted), is-equal(units-path/join(target, <base.term>), wanted)), or(is-equal(<{target}.tree>, wanted), is-equal(units-path/join(target, <base.tree>), wanted)))
+
+# whether a module's text loads `file` and finds `name` from it: a `load` line, then its indented `find` lines
+task finds-from
+  take root, like text
+  take source-text, like text
+  take from, like text
+  take file, like text
+  take name, like text
+  like boolean
+
+  save find-line, make(pattern, <^ +find {name}(,|$)>)
+  save lines, text-split(source-text, <\n>)
+  save at, 0
+  walk test
+    hook test, is-below(at, lines/length)
+    hook hold
+      sift find-match(load-pattern, lines/get(at))
+        case some
+          link value
+          sift match-group(value, 1)
+            case some
+              link value
+              fork test, names-file(root, value, from, file)
+                hold
+                  save next, add(at, 1)
+                  walk test
+                    hook test, and(is-below(next, lines/length), starts-with(lines/get(next), < >))
+                    hook hold
+                      fork test, matches(find-line, lines/get(next))
+                        hold
+                          back true
+                      save next, add(next, 1)
+            case none
+              save ignored, 0
+        case none
+          save ignored, 0
+      save at, add(at, 1)
+  back false
+
+form bind-state
+  mark shared
+  link made, like boolean
+  link reached, like list, like text
+  link raised, like text
+  link tree-why, like text
+  link named-why, like text
+  link found-why, like text
+  link inliners, like list, like text
+  link kept-new, like boolean
+  link moved, like units-run
+  link changed, like list, like text
+  link rose, like list, like text
+  link stale, like list, like text
+  link built, like list, like text
+  link back, like units-run
+  link differ, like list, like text
+
+host bound, make(bind-state, bind(made, false), bind(reached, make list), bind(raised, <>), bind(tree-why, <>), bind(named-why, <>), bind(found-why, <>), bind(inliners, make list), bind(kept-new, false), bind(moved, no-run()), bind(changed, make list), bind(rose, make list), bind(stale, make list), bind(built, make list), bind(back, no-run()), bind(differ, make list))
+
+task bind-reach
+  take step, like text
+  like void
+
+  bound/reached/push(step)
+
+# every symlink under a folder of the copy that names the started tree, re-pointed at the same place in the copy when
+# `move` holds, else counted. node_modules/ at the copy's top is left alone: pnpm's links there are relative
+task repoint-links
+  take from, like text
+  take root, like text
+  take dir, like text
+  take move, like boolean
+  like number
+
+  save count, 0
+  walk units-fs/readdir-sync(dir)
+    take name, like text
+    save path, units-path/join(dir, name)
+    save info, units-fs/lstat-sync(path)
+    fork test, info/is-symbolic-link()
+      hold
+        save target, units-fs/readlink-sync(path)
+        fork test, or(is-equal(target, from), starts-with(target, <{from}/>))
+          hold
+            fork test, move
+              hold
+                units-fs/unlink-sync(path)
+                units-fs/symlink-sync(units-path/join(root, units-path/relative(from, target)), path)
+            save count, add(count, 1)
+      miss
+        fork test, and(info/is-directory(), not(and(is-equal(dir, root), is-equal(name, <node_modules>))))
+          hold
+            save count, add(count, repoint-links(from, root, path, move))
+  back count
+
+# one APFS clone, `cp -c -R -p`: <> when it was made, else why not
+task clone-one
+  mark async
+  take from, like text
+  take source, like text
+  take target, like text
+  like text
+
+  units-fs/mkdir-sync(units-path/dirname(target), units-recursive(0))
+  save done, run(<cp>, make list(<-c>, <-R>, <-p>, source, target))
+  fork test, is-equal(done/code, 0)
+    hold
+      back <>
+  back <cp -c {units-path/relative(from, source)}: exit {done/code} {done/error}>
+
+# THE PRIVATE TREE: a copy of `from` in a new temporary folder, by APFS clone. The copy's root, or bound/tree-why set
+task private-tree
+  mark async
+  take from, like text
+  like text
+
+  # the real path: port-build's root is its process's working folder, which macOS answers through /private
+  save base, units-fs/realpath-sync(temp-folder(<port-build-units-bind->))
+  save root, units-path/join(base, <tree>)
+  fork test, starts-with(root, <{from}/>)
+    hold
+      save bound/tree-why, <the temporary folder {base} is inside the tree {from}: set TMPDIR outside it>
+      back <>
+  units-fs/mkdir-sync(root)
+  walk units-fs/readdir-sync(from)
+    take entry, like text
+    fork test, not(or(is-equal(entry, <tmp>), or(is-equal(entry, <.git>), is-equal(entry, <.base>))))
+      hold
+        save failed, clone-one(from, units-path/join(from, entry), units-path/join(root, entry))
+        fork test, is-unequal(failed, <>)
+          hold
+            save bound/tree-why, failed
+            back <>
+  walk make(list, <port-build.json>, <port-unit>)
+    take kept, like text
+    save source, units-path/join(from, <.base>, <@term>, <code>, kept)
+    fork test, path-exists(source)
+      hold
+        save failed, clone-one(from, source, units-path/join(root, <.base>, <@term>, <code>, kept))
+        fork test, is-unequal(failed, <>)
+          hold
+            save bound/tree-why, failed
+            back <>
+  # the manifest's table names every file it observed by its absolute path, so the copy's would key its fast path on
+  # the STARTED tree's files (l1368a). Every path under the started tree is said under the copy instead, by prefix
+  save copied, manifest-path(root)
+  fork test, path-exists(copied)
+    hold
+      save parts, text-split(read-file(copied), <{from}/>)
+      save rooted, parts/join(<{root}/>)
+      write-file(copied, rooted)
+      fork test, text-contains(rooted, <{from}/>)
+        hold
+          save bound/tree-why, <the copy's manifest still names {from}>
+          back <>
+  save moved, repoint-links(from, root, root, true)
+  save left, repoint-links(from, root, root, false)
+  fork test, is-above(left, 0)
+    hold
+      save bound/tree-why, <{left} symlinks in the copy still name the started tree>
+      back <>
+  back root
+
+# the bind sequence, in the original's order
+task bind-sequence
+  mark async
+  like void
+
+  save from, term-root()
+  save given, variable(<TERM_PORT_BUILD_UNITS_BIND>)
+  fork test, is-equal(given, <1>)
+    hold
+      save given, <deck/base/code/float.term#truncate>
+  save root, private-tree(from)
+  bind-reach(<tree>)
+  fork test, is-equal(root, <>)
+    hold
+      back
+  # TERM_STDLIB and TERM_ROOT name the copy where they named anything (port-build's print reads each as `<root>/...`,
+  # so the copy's print is the started tree's and its units store is warm). One that was unset stays unset. The line
+  # lock variable goes: the copy takes its own lock
+  save environment, make hash
+  save stdlib-key, <TERM_STDLIB>
+  save root-key, <TERM_ROOT>
+  save environment/{stdlib-key}, units-path/join(root, <deck>, <base>)
+  fork test, is-unequal(variable(root-key), <>)
+    hold
+      save environment/{root-key}, root
+  remove-variable(<TERM_LINE_LOCK>)
+
+  save cut, index-of(given, <#>)
+  fork test, is-below(cut, 0)
+    hold
+      save bound/named-why, <TERM_PORT_BUILD_UNITS_BIND={given}: want <file>#<name> of a file under the root>
+      back
+  save file, substring(given, 0, cut)
+  save name, substring(given, add(cut, 1), char-count(given))
+  fork test, or(is-equal(name, <>), not(path-exists(units-path/join(root, file))))
+    hold
+      save bound/named-why, <TERM_PORT_BUILD_UNITS_BIND={given}: want <file>#<name> of a file under the root>
+      back
+  bind-reach(<named>)
+  save original, read-file(units-path/join(root, file))
+  save edit, edit-of(original, name)
+  fork test, is-below(edit/at, 0)
+    hold
+      save bound/found-why, <no top-level bind {name} with a node case text and a $ parameter in {file}>
+      back
+  bind-reach(<found>)
+
+  save manifest, json-parse(read-file(manifest-path(root)))
+  save units, json-field(manifest, <units>)
+  save wrapped, <{edit/prefix}(>
+  save unit-of
+    task
+      take slug, like text
+      like text
+      back units-path/join(root, <host>, <unit>, <{slug}.ts>)
+  save before-counts, make hash
+  save slugs, make list
+  walk json-keys(units)
+    take slug, like text
+    fork test, path-exists(unit-of(slug))
+      hold
+        slugs/push(slug)
+        save before-counts/{slug}, count-of(read-file(unit-of(slug)), wrapped)
+  # the units whose own module finds the bind and whose file holds its text: each inlines it
+  save inliners, make list
+  walk json-keys(units)
+    take slug, like text
+    save sources, json-keys(json-field(json-field(units, slug), <sources>))
+    fork test, is-above(sources/length, 0)
+      hold
+        save module, sources/get(0)
+        fork test, and(is-unequal(module, file), and(path-exists(units-path/join(root, module)), path-exists(unit-of(slug))))
+          hold
+            fork test, and(finds-from(root, read-file(units-path/join(root, module)), module, file, name), text-contains(read-file(unit-of(slug)), edit/prefix))
+              hold
+                inliners/push(slug)
+  save bound/inliners, list-sort(inliners, from-texts)
+  bind-reach(<inliners>)
+
+  save before, output-hashes(root)
+  # the source as it was, kept under the started tree's scratch folder
+  save kept-dir, units-path/join(from, <tmp>, <port-build-units>, <bind>)
+  make-folder(kept-dir)
+  save file-parts, text-split(file, </>)
+  save flat, file-parts/join(<_>)
+  save stamp, clock-now()
+  save kept, units-path/join(kept-dir, <{flat}.{stamp}.kept>)
+  save bound/kept-new, not(path-exists(kept))
+  fork test, not(bound/kept-new)
+    hold
+      back
+  write-file(kept, original)
+  bind-reach(<kept>)
+
+  save lines, text-split(original, <\n>)
+  save edited, make list
+  save k, 0
+  walk lines
+    take line, like text
+    fork test, is-equal(k, edit/at)
+      hold
+        edited/push(edit/after)
+      miss
+        edited/push(line)
+    save k, add(k, 1)
+  save source-path, units-path/join(root, file)
+  fork
+    mark unsafe
+    write-file(source-path, edited/join(<\n>))
+    save bound/moved, units-port-build(root, make(list, <--units>, <--explain>), environment)
+    save built, make list
+    walk lines-of(bound/moved/out)
+      take line, like text
+      sift find-match(built-pattern, line)
+        case some
+          link value
+          sift match-group(value, 1)
+            case some
+              link value
+              save pieces, text-split(value, <+>)
+              save one, units-path/relative(root, pieces/get(0))
+              fork test, not(list-contains(built, one))
+                hold
+                  built/push(one)
+            case none
+              save ignored, 0
+        case none
+          save ignored, 0
+    save bound/built, list-sort(built, from-texts)
+    save bound/changed, changed-between(before, output-hashes(root))
+  halt take
+    take cause
+    save bound/raised, units-cause(cause)
+  write-file(source-path, original)
+  bind-reach(<build>)
+
+  save rose, make list
+  walk slugs
+    take slug, like text
+    fork test, path-exists(unit-of(slug))
+      hold
+        fork test, is-above(count-of(read-file(unit-of(slug)), wrapped), before-counts/{slug})
+          hold
+            rose/push(<host/unit/{slug}.ts>)
+  save bound/rose, list-sort(rose, from-texts)
+  walk bound/inliners
+    take slug, like text
+    fork test, not(list-contains(bound/rose, <host/unit/{slug}.ts>))
+      hold
+        bound/stale/push(slug)
+  bind-reach(<rose>)
+
+  save bound/back, units-port-build(root, make(list, <--units>), environment)
+  save bound/differ, changed-between(before, output-hashes(root))
+  bind-reach(<undone>)
+
+task the-bind
+  mark async
+  like bind-state
+
+  fork test, bound/made
+    hold
+      back bound
+  save bound/made, true
+  fork
+    mark unsafe
+    bind-sequence()
+  halt take
+    take cause
+    save bound/raised, units-cause(cause)
+  back bound
+
+task bind-reached
+  take state, like bind-state
+  take step, like text
+  like void
+
+  fork test, not(list-contains(state/reached, step))
+    hold
+      halt <the bind run stopped before the {step} step: {state/tree-why}{state/named-why}{state/found-why}{state/raised}>
+
+test <bind: the private tree is made>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <tree>)
+  want hold, is-equal(state/tree-why, <>)
+
+test <bind named>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <tree>)
+  want hold, and(list-contains(state/reached, <named>), is-equal(state/named-why, <>))
+
+test <bind found>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <named>)
+  want hold, and(list-contains(state/reached, <found>), is-equal(state/found-why, <>))
+
+test <bind inliners>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <inliners>)
+  want hold, is-above(state/inliners/length, 0)
+
+test <bind copy>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <inliners>)
+  want hold, state/kept-new
+
+# an edited source can never take the fast path (in the private tree it did, while the manifest named the started tree's
+# files)
+test <bind build>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <build>)
+  want hold, and(is-equal(state/moved/code, 0), not(matches(make(pattern, <<: fast path, \d+ entries>>), state/moved/out)))
+
+# THE BIND CASE: the text reached every unit that inlines it, and moved nothing else
+test <bind reaches every inliner>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <rose>)
+  want hold, is-equal(state/stale/length, 0)
+
+test <bind moves only the inliners>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <rose>)
+  save other, 0
+  walk state/changed
+    take path, like text
+    fork test, not(list-contains(state/rose, path))
+      hold
+        save other, add(other, 1)
+  want hold, and(is-equal(state/changed/length, state/rose/length), is-equal(other, 0))
+
+test <bind undone>
+  fork test, not(wants-bind)
+    hold
+      skip <TERM_PORT_BUILD_UNITS_BIND is not set>
+  save state, the-bind()
+  bind-reached(state, <undone>)
+  want hold, and(is-equal(state/back/code, 0), is-equal(state/differ/length, 0))

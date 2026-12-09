@@ -69,7 +69,7 @@ function main(): void {
   mkdirSync(local, { recursive: true })
   mkdirSync(shared, { recursive: true })
 
-  const file = join(work, 'main.tree')
+  const file = join(work, 'main.term')
   writeFileSync(file, SOURCE)
   const source = { file, text: SOURCE }
 

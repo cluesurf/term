@@ -92,23 +92,23 @@ function walk(dir: string, out: string[]): void {
 
     if (isDir) {
       // `host/` is build output, except a package of that name (it has a manifest)
-      if (entry === 'host' && !statSync(join(full, 'deck.tree'), { throwIfNoEntry: false })) {
+      if (entry === 'host' && !statSync(join(full, 'deck.term'), { throwIfNoEntry: false }) && !statSync(join(full, 'deck.tree'), { throwIfNoEntry: false })) {
         continue
       }
 
       walk(full, out)
-    } else if (entry.endsWith('.tree')) {
+    } else if (entry.endsWith('.term') || entry.endsWith('.tree')) {
       out.push(full)
     }
   }
 }
 
-// the package a file builds in: the nearest directory above it with a deck.tree, as `term make` finds it
+// the package a file builds in: the nearest directory above it with a deck.term, as `term make` finds it
 function packageOf(file: string): string | undefined {
   let dir = dirname(file)
 
   for (;;) {
-    if (statSync(join(dir, 'deck.tree'), { throwIfNoEntry: false })) {
+    if (statSync(join(dir, 'deck.term'), { throwIfNoEntry: false }) || statSync(join(dir, 'deck.tree'), { throwIfNoEntry: false })) {
       return dir
     }
 

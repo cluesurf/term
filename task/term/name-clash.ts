@@ -54,7 +54,7 @@ function walk(dir: string, out: string[] = []): string[] {
 
     if (statSync(at).isDirectory()) {
       walk(at, out)
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       out.push(at)
     }
   }

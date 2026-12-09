@@ -308,12 +308,12 @@ function packagesUnder(deck: string): string[] {
 // Named skips: files whose `compile/mill.ts` Program is not a meaningful target to reproduce. Each one gets a
 // reason, the way the native gate names its platform gaps, so a skip can never quietly become a hiding place.
 const NAMED_SKIP: Record<string, string> = {
-  'seed/code/proof/absurd.tree': 'the kernel proof island',
-  'seed/code/proof/equal/refl.tree': 'the kernel proof island',
-  'seed/code/proof/equal/symmetry.tree': 'the kernel proof island',
-  'seed/code/proof/equal/transitivity.tree': 'the kernel proof island',
-  'seed/code/proof/equal/substitution.tree': 'the kernel proof island',
-  'seed/code/proof/equal/congruence.tree': 'the kernel proof island',
+  'seed/code/proof/absurd.term': 'the kernel proof island',
+  'seed/code/proof/equal/refl.term': 'the kernel proof island',
+  'seed/code/proof/equal/symmetry.term': 'the kernel proof island',
+  'seed/code/proof/equal/transitivity.term': 'the kernel proof island',
+  'seed/code/proof/equal/substitution.term': 'the kernel proof island',
+  'seed/code/proof/equal/congruence.term': 'the kernel proof island',
 }
 
 // A `code/proof/` module is a `rule` (a theorem) and a `test` (its proof term). `mill.ts` has no lowering for
@@ -481,7 +481,7 @@ function checkGrammar(
 // `draft.tree` since before this gate existed) were counted against the grammar as unbuilt constructs.
 // See `findTreeFiles` in deck/cli/code/make.ts.
 function walk(dir: string, into: string[] = []): string[] {
-  if (existsSync(join(dir, 'draft.tree'))) {
+  if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
     return into
   }
 
@@ -490,7 +490,7 @@ function walk(dir: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       walk(path, into)
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       into.push(path)
     }
   }

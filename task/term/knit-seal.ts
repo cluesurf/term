@@ -8,7 +8,7 @@
 //   (the library fixture: test/assurance/library, resealed whenever a library law's text changes)
 
 import path from 'node:path'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { checkInstances, fusesOf, libraryLaw, libraryNames, ownText, parse, sealed, seal } from '@term/cli/code/work/knit/law-library'
 import type { LibraryLaw } from '@term/cli/code/work/knit/law-library'
 import { packageRoot } from '@term/cli/code/work/knit/project-frame'
@@ -23,7 +23,8 @@ const laws: LibraryLaw[] = libraryNames(root).flatMap(name => {
   const found = libraryLaw(root, name)
   return found.form === 'some' ? [found.value] : []
 })
-const file = path.join(project, 'code/law.tree')
+const termLaw = path.join(project, 'code/law.term')
+const file = existsSync(termLaw) ? termLaw : path.join(project, 'code/law.tree')
 const stale = sealed(readFileSync(file, 'utf8'), laws) !== readFileSync(file, 'utf8')
 
 if (commit) {

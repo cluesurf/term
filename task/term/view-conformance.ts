@@ -87,7 +87,7 @@ const accessibility = new Map(
 )
 
 // what in the terminal painter draws each word: the face shape it reads (a tag, a style word, a node builder)
-const PAINTER = readFileSync(join(TERM_ROOT, 'deck/application/code/dom/native/terminal/paint.tree'), 'utf8')
+const PAINTER = readFileSync(join(TERM_ROOT, 'deck/application/code/dom/native/terminal/paint.term'), 'utf8')
 const CELLS: Record<string, string> = {
   text: 'task is-inline-tag',
   stack: 'text <display>',
@@ -109,8 +109,8 @@ const swift = readFileSync(join(TOOLKIT, 'native-view.swift'), 'utf8')
 const kotlin = readFileSync(join(TOOLKIT, 'native-view.kt'), 'utf8')
 const compose = readFileSync(COMPOSE_RUNTIME, 'utf8')
 const placedInTests =
-  readFileSync(join(TERM_ROOT, 'test/view/vocabulary.tree'), 'utf8') +
-  readFileSync(join(TERM_ROOT, 'deck/application/test/site/face/blog.tree'), 'utf8')
+  readFileSync(join(TERM_ROOT, 'test/view/vocabulary.term'), 'utf8') +
+  readFileSync(join(TERM_ROOT, 'deck/application/test/site/face/blog.term'), 'utf8')
 
 const builds = (runtime: string, tag: string): boolean =>
   DEFAULT_DRAWN.has(tag) || runtime.includes(`tag == "${tag}"`)
@@ -132,7 +132,7 @@ const rows: Row[] = words.map((word, i) => {
   const component = COMPONENT[word]
   const tags = DRAWS[word] ?? []
   const dom =
-    (component ? existsSync(join(FACE, `${component}.tree`)) : tags.length > 0 || word === 'list') &&
+    (component ? (existsSync(join(FACE, `${component}.term`)) || existsSync(join(FACE, `${component}.tree`))) : tags.length > 0 || word === 'list') &&
     (word === 'list' ? placedInTests.includes('walk list') : true)
 
   return {
@@ -173,10 +173,10 @@ console.log(`view-conformance: ${required} pass, ${total * 7 - required} fail`)
 // layout-golden.tree and from AppKit, UIKit and Android by toolkit-view.tree, plus toolkit-words.tree for the frame
 // bounds), the cell grid by test/view/cells.tree. A property is held where a held test sets it; a blank is a gap
 const TESTS = join(TERM_ROOT, 'test')
-const shared = ['support/device/layout-rows.tree', 'compile/toolkit-view.tree', 'compile/toolkit-words.tree']
+const shared = ['support/device/layout-rows.term', 'compile/toolkit-view.term', 'compile/toolkit-words.term']
   .map(file => readFileSync(join(TESTS, file), 'utf8'))
   .join('\n')
-const grid = readFileSync(join(TESTS, 'view/cells.tree'), 'utf8').replace(/\\([<>])/g, '$1')
+const grid = readFileSync(join(TESTS, 'view/cells.term'), 'utf8').replace(/\\([<>])/g, '$1')
 
 // each property of note/project/term/view/11-vocabulary.md "The layout model", as the CSS a test sets and as a cells.ts tree
 // writes it (a stack's arguments are direction, gap, align, justify, padding)

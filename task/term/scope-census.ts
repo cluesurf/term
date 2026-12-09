@@ -54,7 +54,7 @@ function drafted(file: string, top: string): boolean {
   }
 
   for (let dir = dirname(file); dir.startsWith(top); dir = dirname(dir)) {
-    if (existsSync(join(dir, 'draft.tree'))) {
+    if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
       return true
     }
 
@@ -76,7 +76,7 @@ function treeFiles(dir: string, top: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       treeFiles(path, top, into)
-    } else if (name.endsWith('.tree') && name !== 'deck.tree' && name !== 'lock.tree' && name !== 'role.tree' && !drafted(path, top)) {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'deck.term' && name !== 'deck.tree' && name !== 'lock.term' && name !== 'lock.tree' && name !== 'role.term' && name !== 'role.tree' && !drafted(path, top)) {
       into.push(path)
     }
   }
@@ -97,7 +97,7 @@ const memo = (unit: Source) => parseRemembered(parseMemo, unit)
 const short = (file: string) => relative(DECKS, file)
 
 const packages = readdirSync(DECKS)
-  .filter(name => existsSync(join(DECKS, name, 'deck.tree')) && existsSync(join(DECKS, name, 'code')))
+  .filter(name => (existsSync(join(DECKS, name, 'deck.term')) || existsSync(join(DECKS, name, 'deck.tree'))) && existsSync(join(DECKS, name, 'code')))
   .filter(name => !only || name === only)
   .sort()
 
@@ -133,8 +133,8 @@ function typeDefiners(program: Program): Map<string, Set<string>> {
 // turns into a generated reader, call/code/make.ts `buildable`) is not a program as written either, and is left out
 function programFor(top: string, files: string[], env: (typeof ENVS)[number], broken: Set<string>) {
   const project = makeProjectResolver(TERM, env)
-  const entryFile = join(top, 'scope-census-entry.tree')
-  const entryText = files.map(file => `load ./${relative(top, file).replace(/\.tree$/, '')}`).join('\n')
+  const entryFile = join(top, 'scope-census-entry.term')
+  const entryText = files.map(file => `load ./${relative(top, file).replace(/\.(?:term|tree)$/, '')}`).join('\n')
   const { sources, scope } = collectModules(
     { file: entryFile, text: entryText },
     (importPath, from, how) => resolveInProject(project, importPath, from, how),

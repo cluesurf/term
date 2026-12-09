@@ -1,6 +1,6 @@
 # tree-sitter-tree
 
-Tree-sitter grammar for the [Term](https://term.surf) (`.tree`) programming language.
+Tree-sitter grammar for the [Term](https://term.surf) (`.term` and `.tree`) programming language.
 
 Supports indentation-scoped blocks via a zero-UB C99 external scanner (`src/scanner.c`), `<...>` text literals with `{expr}` interpolation and escapes, raw/multiline `<<...>>` literals, slash paths (`/`, `@scope/pkg/path`, `./rel`, `grid/cells`, `/api/todos/:id`), inline calls, proofs (`have`, `must`, `rule`, `want`), declarative views (`view`), stylesheets (`look`, `face`), and package manifests (`deck`, `dock`, `hook`).
 
@@ -24,6 +24,15 @@ path = "deck/tree-sitter"
 rev = "make"
 ```
 
+And declare both `.term` and `.tree` in `languages/term/config.toml`:
+
+```toml
+name = "Term"
+grammar = "tree"
+path_suffixes = ["term", "tree"]
+line_comments = ["# "]
+```
+
 ### Neovim (`nvim-treesitter`)
 
 Register the parser in your Neovim configuration:
@@ -39,7 +48,7 @@ parser_config.tree = {
   },
   filetype = "tree",
 }
-vim.filetype.add({ extension = { tree = "tree" } })
+vim.filetype.add({ extension = { term = "tree", tree = "tree" } })
 ```
 
 Copy or symlink `queries/*.scm` into your Neovim `queries/tree/` runtime directory.
@@ -64,10 +73,10 @@ Add the language and grammar entries to `$XDG_CONFIG_HOME/helix/languages.toml` 
 name = "tree"
 scope = "source.tree"
 injection-regex = "^(tree|term)$"
-file-types = ["tree"]
+file-types = ["term", "tree"]
 comment-token = "#"
 indent = { tab-width = 2, unit = "  " }
-roots = ["deck.tree"]
+roots = ["deck.term", "deck.tree"]
 
 [[grammar]]
 name = "tree"
@@ -78,7 +87,7 @@ Then run `hx --grammar fetch && hx --grammar build`.
 
 ### GitHub Linguist
 
-The grammar declares scope `source.tree` and file extension `.tree` in `tree-sitter.json` and `package.json`, with query paths for `highlights.scm`, `indents.scm`, `locals.scm`, `folds.scm`, and `injections.scm`.
+The grammar declares scope `source.tree` and file extensions `.term` and `.tree` in `tree-sitter.json` and `package.json`, with query paths for `highlights.scm`, `indents.scm`, `locals.scm`, `folds.scm`, and `injections.scm`.
 
 ## License
 

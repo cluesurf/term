@@ -44,7 +44,7 @@ import { dirname, join, resolve } from 'node:path'
 import { CALLER_CWD, TERM_ROOT } from './root'
 
 const PACKAGE = '@term/code'
-const USAGE = 'usage: boot.ts [--boot <boot.tree>] [--fetch-only | --install] [--only <text>] [--out <dir>] [--jobs <n>] [--targets ts,rust]'
+const USAGE = 'usage: boot.ts [--boot <boot.term>] [--fetch-only | --install] [--only <text>] [--out <dir>] [--jobs <n>] [--targets ts,rust]'
 // the stage0 pin port-build and task/launch.mjs read, by its id
 const PIN_FILE = join(TERM_ROOT, 'task', 'stage0.json')
 // the flags handed to term:fixpoint, each with its value
@@ -77,15 +77,18 @@ type MillCapture = { kind: string; value?: unknown; match?: Map<string, MillCapt
 async function readBoot(file: string): Promise<Pin> {
   const { parse } = await import('@term/compiler/host/port/code/parser/tree')
   const { readMineGrammar, runMine } = await import('@term/compiler/host/port/code/compile/mill-running')
-  const grammarFile = join(TERM_ROOT, 'deck', 'grammar', 'code', 'tree', 'boot', 'mine.tree')
-  const grammarParsed = parse({ file: 'boot-mine.tree', text: readFileSync(grammarFile, 'utf8') })
+  const grammarTerm = join(TERM_ROOT, 'deck', 'grammar', 'code', 'tree', 'boot', 'mine.term')
+  const grammarFile = existsSync(grammarTerm)
+    ? grammarTerm
+    : join(TERM_ROOT, 'deck', 'grammar', 'code', 'tree', 'boot', 'mine.tree')
+  const grammarParsed = parse({ file: 'boot-mine.term', text: readFileSync(grammarFile, 'utf8') })
   const grammar = readMineGrammar(grammarParsed.tree)
 
   if (!existsSync(file)) {
-    throw new Refusal(`${file}: there is no boot.tree`)
+    throw new Refusal(`${file}: there is no boot.term`)
   }
 
-  const parsed = parse({ file: 'boot.tree', text: readFileSync(file, 'utf8') })
+  const parsed = parse({ file: 'boot.term', text: readFileSync(file, 'utf8') })
   const mined = parsed.ok ? runMine(grammar, 'boot-file', parsed.tree) : { ok: false as const }
 
   if (!mined.ok) {
@@ -301,7 +304,10 @@ async function main(): Promise<void> {
     return
   }
 
-  const file = resolve(CALLER_CWD, flag('--boot') ?? join(TERM_ROOT, 'boot.tree'))
+  const defaultBoot = existsSync(join(TERM_ROOT, 'boot.term'))
+    ? join(TERM_ROOT, 'boot.term')
+    : join(TERM_ROOT, 'boot.tree')
+  const file = resolve(CALLER_CWD, flag('--boot') ?? defaultBoot)
   const passed: string[] = []
 
   for (const name of PASSED) {
@@ -328,7 +334,7 @@ async function main(): Promise<void> {
     const pin = await readBoot(file)
 
     if (pin.digest === undefined) {
-      throw new Refusal(`${pin.site}: boot.tree pins no image index digest, so it anchors no release`)
+      throw new Refusal(`${pin.site}: boot.term pins no image index digest, so it anchors no release`)
     }
 
     const pinned = { ...pin, digest: pin.digest }

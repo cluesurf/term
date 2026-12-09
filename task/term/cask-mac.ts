@@ -54,7 +54,7 @@ async function main(): Promise<void> {
 
   await buildPage({
     root: TERM,
-    page: join(BLOG, 'face/base.tree'),
+    page: join(BLOG, 'face/base.term'),
     entry: `import { boot } from './app'\nboot()\n`,
     into: pageDir,
     title: 'Term blog',
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
   })
   await buildProgram({
     root: CASK,
-    entry: join(CASK, 'test/app/main.tree'),
+    entry: join(CASK, 'test/app/main.term'),
     driver: `boot(${JSON.stringify(pageDir)}, true, ${JSON.stringify(shotFile)})`,
     exe: bundle.exe,
     work: join(OUT, 'work'),

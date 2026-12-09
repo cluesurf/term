@@ -440,7 +440,7 @@ function walk(root: { name: string; dir: string }, dir: string, out: Found[], ap
 
     const path = relative(TERM, full)
 
-    if (name.endsWith('.tree')) {
+    if (name.endsWith('.term') || name.endsWith('.tree')) {
       continue
     }
 
@@ -465,7 +465,7 @@ function printStays(): void {
   const tracked = execFileSync('git', ['-C', TERM, 'ls-files', '-z'], { maxBuffer: 256 * 1024 * 1024 })
     .toString('utf8')
     .split('\0')
-    .filter(path => path !== '' && !path.endsWith('.tree'))
+    .filter(path => path !== '' && !path.endsWith('.term') && !path.endsWith('.tree'))
   const kinds: Stay[] = ['shim', 'manifest', 'script', 'oracle', 'data', 'docs', 'config', 'stray', 'port']
 
   console.log(`term floor: ${tracked.length} tracked files are not .tree`)

@@ -33,7 +33,10 @@ function packageRootOf(file: string, root: string): string {
   let dir = path.dirname(file)
 
   for (;;) {
-    if (existsSync(path.join(dir, 'deck.tree'))) {
+    if (
+      existsSync(path.join(dir, 'deck.term')) ||
+      existsSync(path.join(dir, 'deck.tree'))
+    ) {
       return dir
     }
 
@@ -117,11 +120,15 @@ function readRoles(root: string): RoleConfig | undefined {
   //
   // A manifest that DOES declare `role <path>` wins over both, and is unshifted in front below.
   const candidates = [
+    path.join(root, 'base', 'role.term'),
     path.join(root, 'base', 'role.tree'),
+    path.join(root, 'role.term'),
     path.join(root, 'role.tree'),
   ]
 
-  const manifestPath = path.join(root, 'deck.tree')
+  const manifestPath = existsSync(path.join(root, 'deck.term'))
+    ? path.join(root, 'deck.term')
+    : path.join(root, 'deck.tree')
 
   if (existsSync(manifestPath)) {
     const declared = manifestValueOf(manifestPath, 'role')
@@ -129,21 +136,19 @@ function readRoles(root: string): RoleConfig | undefined {
     if (declared) {
       const at = path.resolve(root, declared)
 
-      // A DIRECTORY RESOLVES THE WAY EVERY OTHER TERM PATH DOES: `<dir>.tree`, then `<dir>/base.tree`, then
-      // `<dir>/note.tree`. Only `<dir>/role.tree` was tried, so this package's own `role ./role` pointing at
-      // `role/base.tree` found NOTHING, and `readRoles` returned undefined: every file answered null and content
-      // decided everything. The role system was inert here and said so to nobody.
-      //
-      // Spelled out rather than shared with `resolveTreeFile` in call/code/make.ts, which imports this module:
-      // reaching back the other way would be a cycle. The order is the one in CLAUDE.md's file_resolution rules.
+      // A DIRECTORY RESOLVES THE WAY EVERY OTHER TERM PATH DOES: `<dir>.term`, `<dir>/base.term`, `<dir>/note.term`,
+      // then `<dir>.tree`, `<dir>/base.tree`, `<dir>/note.tree`.
       if (existsSync(at) && statSync(at).isDirectory()) {
         candidates.unshift(
+          path.join(at, 'role.term'),
+          path.join(at, 'base.term'),
+          path.join(at, 'note.term'),
           path.join(at, 'role.tree'),
           path.join(at, 'base.tree'),
           path.join(at, 'note.tree'),
         )
       } else {
-        candidates.unshift(at, `${at}.tree`)
+        candidates.unshift(at, `${at}.term`, `${at}.tree`)
       }
     }
   }

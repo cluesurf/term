@@ -1,0 +1,549 @@
+# `term load`: a project's links resolved, installed and linked, its toolchain pinned and its lockfile written; a link
+# added or removed and the project loaded again; and a check that every locked deck is there. Ported from
+# deck/package/code/install.ts (term-cli-in-term-0078): install, hostScopeRegistries, addDependency, removeDependency,
+# verifyInstall.
+#
+# The decisions:
+#   - every mill read takes the grammars record last, so `install`, `add-dependency` and `remove-dependency` take it
+#   - `host-scope-registries` answers a hash (scope to registry) where the original answered an object, and the fetch
+#     config, a host value the docked readers share, takes the routes merged over its own as the original's spread
+#   - the lockfile, the workspaces, the toolchain pin, the fetch config, the store and the name rules are their ports,
+#     loaded (term-cli-in-term-0233, where the faces lock.ts, workspace.ts, oci/need.ts, fetch.ts, store.ts and name.ts
+#     were docked): lockfile-reading, workspace-finding, toolchain-pin, registry-fetching, file-store, registry-naming.
+#     The fetch config is config-shape.tree's `fetch-config`, its scope routes a hash, the shape oci-route-of and the
+#     resolution read (term-self-host-001-1402). `verify-install` takes no grammars record, so it reads the lockfile
+#     with one of its own
+#   - the toolchain pin is toolchain-pin's typed pin-answer, its pin a lock-need written into the lockfile as it is,
+#     and the count's `need` is that answer. An OCI refusal while pinning is oci-failure (decision 007), passed on as
+#     raised
+#   - every file read and path is @term/base's: path join, file/blocking exists (a store entry or a link is there when
+#     it reaches something, as the original's `access` and `existsSync` asked), so nothing here is node's alone
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/text
+  find split
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/uuid
+  find version4
+
+load @term/base/path
+  find join, name manifest-path-join
+
+load @term/base/file/blocking
+  find exists, name manifest-file-there
+  find resolve-real, name manifest-real-path
+  find write-path, name write-manifest-whole
+  find rename-path, name rename-manifest-file
+
+load @term/base/file
+  find remove, name remove-manifest-file
+
+load ../version
+  find code
+  find code-hold
+  find parse-code-hold
+  find show-code
+
+load ./manifest-shape
+  find deck-manifest
+  find deck-link
+
+load ./lockfile-shape
+  find lock-link
+  find lock-entry
+  find lock-need
+  find lockfile
+
+load ./grammar-reading
+  find manifest-grammars
+  find make-grammars
+
+load ./manifest-reading
+  find load-manifest
+  find parse-manifest
+
+load ./lockfile-reading
+  find load-lockfile
+  find save-lockfile
+
+load ./workspace-finding
+  find find-workspaces
+
+load ./config-shape
+  find fetch-config
+
+load ./registry-fetching
+  find make-default-fetch-config
+
+load ./file-store
+  find init-store
+
+load ./registry-naming
+  find normalize-registry
+  find parse-scope
+  find root-scope
+
+load ../oci/toolchain-pin
+  find pin-need
+
+load ../oci/oci-routing
+  find oci-route
+  find oci-route-of
+
+load ./manifest-text
+  find write-manifest
+
+load ./resolution
+  find resolution
+  find workspace-deck
+  find resolve
+  find build-lockfile
+
+load ./linking
+  find link-packages-into
+  find project-links
+  find project-store
+  find clean-links
+  find dev-unlink
+
+# what `install` answers: how many decks it installed, and the toolchain pin when the manifest asks for one. `need` is
+# toolchain-pin's pin-answer, kept as the caller's host record (dependency-load.tree reads its pin, kept and reason)
+form install-answer
+  link decks, like number
+  link need
+    like dynamic
+    need false
+
+form verify-answer
+  link ok, like boolean
+  link missing, like list, like text
+  link outdated, like list, like text
+
+# The scope to registry routes a manifest declares: its `base` lines, and its `host` groups, where every link in a
+# group names the scope it routes. The routes are this project's alone and are never stored anywhere else. One scope
+# routed to two registries is refused rather than decided by file order
+task host-scope-registries
+  take manifest, like deck-manifest
+  like hash, like text, like text
+
+  save routes, make hash
+  walk manifest/base
+    take entry
+    fork test, or(is-equal(entry/scope, <>), is-equal(entry/registry, <>))
+      hold
+        halt <base {entry/scope}: a base line names a scope and a registry, `base alice, \<ghcr.io/alice/term\>`>
+    save registry, normalize-registry(entry/registry)
+    route-once(routes, entry/scope, registry)
+
+  walk manifest/host-link
+    take group
+    walk group/link
+      take one
+      save parsed, parse-scope(one/name)
+      save scope, root-scope(parsed/scope)
+      fork test, is-equal(scope, <>)
+        hold
+          halt <host {group/registry}: {one/name} has no scope, so it cannot be routed to a registry>
+      save registry, normalize-registry(group/registry)
+      route-once(routes, scope, registry)
+  back routes
+
+# a scope routed to a registry, refused when an earlier line routed it elsewhere
+task route-once
+  take routes, like hash, like text, like text
+  take scope, like text
+  take registry, like text
+  like void
+  mark private
+
+  fork test, routes/has(scope)
+    hold
+      save earlier, routes/get(scope)
+      fork test, and(not(is-equal(earlier, <>)), not(is-equal(earlier, registry)))
+        hold
+          halt <{scope} is routed to two registries in deck.term: {earlier} and {registry}>
+  routes/set(scope, registry)
+
+# The fetch config a project reads every registry through: the default config, with the manifest's own routes (its
+# `base` lines and `host <registry>` groups) laid over the defaults, a scope the defaults route keeping its place as
+# `\{...a, ...b\}` keeps it. `term load` installs under it and `term host` publishes under it (`host-route-of`), so the
+# two never disagree on where a scope lives
+task project-fetch-config
+  take manifest, like deck-manifest
+  like fetch-config
+
+  save config, make-default-fetch-config()
+  save routes, config/scope-registries
+  save own, host-scope-registries(manifest)
+  walk own/keys()
+    take scope
+    routes/set(scope, own/get-or-default(scope, <>))
+  save config/scope-registries, routes
+  back config
+
+# The route `term host` publishes a package to: the route `term load` fetches it from, under the project's fetch
+# config, so a `base` line keeps a scope off ghcr.io. A given `registry` (`--registry`) routes the package's own scope
+# there instead, over any base line, and the empty text is no registry, as the command line hands an option it was
+# not given. None when the package is not on an OCI registry
+task host-route-of
+  take name, like text
+  take registry, like text
+  take manifest, like deck-manifest
+  like maybe, like oci-route
+
+  save config, project-fetch-config(manifest)
+  fork test, not(is-equal(registry, <>))
+    hold
+      # every package of the scope routed to the one registry, and the bare registry that registry too, so the scope's
+      # own route wins over every route a base line or a host group laid down. An unscoped package, an empty space, has
+      # the bare registry alone
+      save space, root-scope(parse-scope(name)/scope)
+      save target, normalize-registry(registry)
+      save routes, make hash
+      fork test, not(is-equal(space, <>))
+        hold
+          routes/set(space, target)
+      save config, make(fetch-config, bind(registry, target), bind(scope-registries, routes), bind(concurrency, config/concurrency), bind(offline, config/offline))
+  back oci-route-of(name, config)
+
+# `term load` in a project: its links in `<root>/link`, each version unpacked under `<root>/link/.base/@term/code`
+task install
+  take root, like text
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  back install-into(root, project-links(root), project-store(root), clean, offline, grammars)
+
+# The ONE install (decisions term/package-manager/001 and 002): the manifest and lock.tree at `root`, a link at
+# `<link-dir>/<name>` for every deck chosen, each version unpacked under `store-dir`. A project installs into its own
+# `link/` folder (`install`). `term save --global` gives NO link folder (the empty text) and the user folder,
+# `~/.base`, as both root and store: each deck is then unpacked at `~/.base/<scope>/<name>/code/<version>`, as term
+# keeps itself, and nothing is linked over the user's own folder. `clean` empties `<root>/link`, the project's, and
+# nothing else
+task install-into
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  init-store()
+
+  # step 1: read the manifest
+  save loaded, load-manifest(root, grammars)
+  back install-manifest(root, link-dir, store-dir, loaded, clean, offline, grammars)
+
+# The rest of the ONE install, for a manifest already read: `install-into` reads it from `root`, and `add-dependency`
+# hands in the manifest it will write, so deck.tree is written only once the install went through (item 1622). The
+# workspaces and lock.tree are still read from `root`
+task install-manifest
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take loaded, like deck-manifest
+  take clean, like boolean
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+  mark private
+
+  # a `base` line or a `host <registry>` group routes its scope to that registry, so a third-party scope on its own
+  # OCI namespace installs, and its links resolve beside the plain ones
+  save config, project-fetch-config(loaded)
+  fork test, offline
+    hold
+      save config/offline, true
+
+  save links, make list
+  walk loaded/link
+    take one
+    links/push(one)
+  walk loaded/host-link
+    take group
+    walk group/link
+      take one
+      links/push(one)
+  save manifest, loaded
+  save manifest/link, links
+
+  # step 2: the workspaces
+  save workspaces, find-workspaces(root, grammars)
+
+  # step 3: the lockfile
+  save lock, load-lockfile(root, grammars)
+
+  # step 4: clean when asked
+  fork test, clean
+    hold
+      clean-links(root)
+
+  # step 5: resolve
+  save resolved, resolve(manifest, config, lock, workspaces)
+
+  # step 6: link
+  link-packages-into(link-dir, store-dir, resolved, config)
+
+  # step 7: pin the toolchain the manifest's `need` asks for, keeping the previous pin while it still satisfies the
+  # request. A manifest with no `need` writes none, and drops a stale one
+  save previous, like maybe, like lock-need
+    make none
+  sift lock
+    case some
+      link locked
+      save previous, locked/need
+    case none
+      save nothing, 0
+  # toolchain-pin's pin-answer, when the manifest asks for a toolchain
+  save need, like maybe, like pin-answer
+    make none
+  sift loaded/need
+    case some
+      link asked
+      save asked-pin, pin-need(asked, previous, offline)
+      save need, make(some, asked-pin)
+    case none
+      save nothing, 0
+
+  # step 8: write the lockfile
+  save written, build-lockfile(resolved)
+  save pinned, like maybe, like lock-need
+    make none
+  sift need
+    case some
+      link answered
+      sift answered/pin
+        case some
+          link pin
+          save pinned, make(some, pin)
+        case none
+          save nothing, 0
+    case none
+      save nothing, 0
+  sift pinned
+    case none
+      sift loaded/need
+        case some
+          save pinned, previous
+        case none
+          save nothing, 0
+    case some
+      save nothing, 0
+  sift pinned
+    case some
+      link pin
+      save written/need, make(some, pin)
+    case none
+      save nothing, 0
+  save-lockfile(root, written)
+
+  # the count goes back to the caller, which prints it as a fact of its run
+  save count, 0
+  walk resolved/decks/keys()
+    take key
+    save count, add(count, 1)
+  save answer, make(install-answer, bind(decks, count))
+  sift need
+    case some
+      link answered
+      save answer/need, answered
+    case none
+      save nothing, 0
+  back answer
+
+task add-dependency
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like void
+
+  save-link-into(root, project-links(root), project-store(root), name, constraint, false, grammars)
+
+# The link for `name` added to the manifest at `root` and installed, the manifest installed from memory and deck.tree
+# written only once the install went through: a link nothing can meet, or a fetch that is refused, raises with
+# deck.tree as it was (items 1622, 1641). The new manifest is read back from its own text, as the install read the
+# written file before. A project saves into its own `link/` (`add-dependency`), and `term save --global` into the user
+# folder with no link folder, as `install-into` takes them
+task save-link-into
+  take root, like text
+  take link-dir, like text
+  take store-dir, like text
+  take name, like text
+  take constraint, like text
+  take offline, like boolean
+  take grammars, like manifest-grammars
+  like install-answer
+
+  save body, manifest-with-link(root, name, constraint, grammars)
+  init-store()
+  save answer, install-manifest(root, link-dir, store-dir, parse-manifest(body, grammars), false, offline, grammars)
+  replace-manifest-file(root, body)
+  back answer
+
+# deck.tree at `root` replaced by `body` in one step (item 1641): the text is written whole to a fresh file beside the
+# manifest's real file and renamed onto it, with @term/base/file/blocking's write-path and rename-path, so no reader
+# sees half a manifest and a write that fails leaves the old one whole. A deck.tree that is a symbolic link stays one,
+# since the rename lands on the file it points at. A temporary that could not be written or moved is taken away
+task replace-manifest-file
+  take root, like text
+  take body, like text
+  like void
+  mark private
+
+  save place, manifest-path-join(root, <deck.term>)
+  save tree-place, manifest-path-join(root, <deck.tree>)
+  fork test, and(not(manifest-file-there(place)), manifest-file-there(tree-place))
+    hold
+      save place, tree-place
+  save target, place
+  fork test, manifest-file-there(place)
+    hold
+      save target, manifest-real-path(place)
+  save temporary, <{target}.tmp-{version4()}>
+  fork test, not(write-manifest-whole(temporary, body))
+    hold
+      drop-manifest-temporary(temporary)
+      halt <could not write {temporary}>
+  fork test, not(rename-manifest-file(temporary, target))
+    hold
+      drop-manifest-temporary(temporary)
+      halt <could not move {temporary} onto {target}>
+
+# a temporary manifest removed, quietly: a file that is not there, or will not go, is left as it is
+task drop-manifest-temporary
+  take place, like text
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    remove-manifest-file(place)
+  halt take
+    take problem
+    save left, place
+
+# the manifest at `root` with a `link` line for `name`, accepting the versions `constraint` names (`0.x.x` for the
+# empty text), the line already there rewritten in place. A constraint that is no version is refused before the file
+# is touched. Nothing is installed: `save-link-into` installs first and writes after
+task write-link
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like void
+
+  replace-manifest-file(root, manifest-with-link(root, name, constraint, grammars))
+
+# the text of the manifest at `root` with the `link` line for `name` that `write-link` writes. Nothing is written
+task manifest-with-link
+  take root, like text
+  take name, like text
+  take constraint, like text
+  take grammars, like manifest-grammars
+  like text
+
+  save manifest, load-manifest(root, grammars)
+  save hold, make(wild, bind(major, 0), bind(minor, -1), bind(patch, -1))
+  fork test, not(is-equal(constraint, <>))
+    hold
+      save hold, parse-code-hold(constraint)
+
+  save links, make list
+  save found, false
+  walk manifest/link
+    take one
+    fork test, and(not(found), is-equal(one/name, name))
+      hold
+        links/push(make(deck-link, bind(name, name), bind(mark, hold)))
+        save found, true
+      miss
+        links/push(one)
+  fork test, not(found)
+    hold
+      links/push(make(deck-link, bind(name, name), bind(mark, hold)))
+  save manifest/link, links
+  back write-manifest(manifest)
+
+task remove-dependency
+  take root, like text
+  take name, like text
+  take grammars, like manifest-grammars
+  like void
+
+  drop-link(root, name, grammars)
+  # the deck's link in `link/` goes too, before the install, which links it again only when another deck still needs
+  # it (term-self-host-001-1622). Its store folder under `link/.base` stays, as `term load` keeps every version it holds
+  dev-unlink(root, name)
+  install(root, false, false, grammars)
+
+# the manifest at `root` without the `link` line for `name`. Nothing is installed, as with `write-link`
+task drop-link
+  take root, like text
+  take name, like text
+  take grammars, like manifest-grammars
+  like void
+
+  save manifest, load-manifest(root, grammars)
+  save links, make list
+  walk manifest/link
+    take one
+    fork test, not(is-equal(one/name, name))
+      hold
+        links/push(one)
+  save manifest/link, links
+
+  replace-manifest-file(root, write-manifest(manifest))
+
+task verify-install
+  take root, like text
+  like verify-answer
+
+  save missing, make list
+  save outdated, make list
+  # saved before the sift: a sift on a call's answer tests the type's own tag (self-host traps T008). The face held
+  # one grammar record for the process, and verify-install is not handed one, so it reads with its own
+  save grammars, make-grammars()
+  save lock, load-lockfile(root, grammars)
+  sift lock
+    case none
+      missing/push(<lock.term not found>)
+      back make(verify-answer, bind(ok, false), bind(missing, missing), bind(outdated, outdated))
+    case some
+      link locked
+      walk locked/decks
+        take entry
+        save code-text, show-code(entry/code)
+        # the link folder's name since 2026-10-05, else the one before it: a project's `link/` made by an older
+        # load is still a whole, working install until its next `term load`
+        save current, manifest-path-join(root, <link/.base/@term/code/{entry/name}@{code-text}>)
+        save older, manifest-path-join(root, <link/.base/@cluesurf/term/{entry/name}@{code-text}>)
+        save link-path, current
+        fork test, and(not(manifest-file-there(current)), manifest-file-there(older))
+          hold
+            save link-path, older
+        # the store entry, or else the project's own `link/<name>` reaching a deck: a deck from the project's
+        # `deck/` folder, or one `term link` points at, is never in the store. A path is there when it reaches
+        # something, through any link on the way, as the original's `access` asked
+        save top-term-link, manifest-path-join(root, <link/{entry/name}/deck.term>)
+        save top-tree-link, manifest-path-join(root, <link/{entry/name}/deck.tree>)
+        save present, manifest-file-there(link-path)
+        fork test, not(present)
+          hold
+            save present, or(manifest-file-there(top-term-link), manifest-file-there(top-tree-link))
+        fork test, not(present)
+          hold
+            missing/push(<{entry/name}@{code-text}>)
+  back make(verify-answer, bind(ok, and(is-equal(missing/length, 0), is-equal(outdated/length, 0))), bind(missing, missing), bind(outdated, outdated))

@@ -20,11 +20,17 @@ import { projectDeckOf } from '@term/cli/code/deck-of'
 import { reachGraph, siteFile } from '@term/cli/code/reach'
 import * as port from '@term/cli/code/roll-delta'
 
+function manifestIn(root: string): string {
+  const termPath = path.join(root, 'deck.term')
+
+  return existsSync(termPath) ? termPath : path.join(root, 'deck.tree')
+}
+
 // every task of the project's own deck with the native modules it can reach, as `reach`, sorted. A dependency's task
 // is left as it is: what a deck the project loads can do is that deck's roll, and its tasks are reached through the
 // project's own
 export function addReach(roll: Roll, root: string): void {
-  const own = projectDeckOf()(path.join(root, 'deck.tree'))
+  const own = projectDeckOf()(manifestIn(root))
   const host = ownHost(root)
   const base = own?.root ?? root
   const graph = reachGraph(root)
@@ -82,7 +88,7 @@ export type RollDiff = {
 
 // the project's own deck, as its tasks are listed on the roll
 export function ownHost(root: string): string {
-  return projectDeckOf()(path.join(root, 'deck.tree'))?.name ?? '@local'
+  return projectDeckOf()(manifestIn(root))?.name ?? '@local'
 }
 
 // a roll as it stood at `before`: a JSON file a run wrote, else a git ref, rolled where its tree is read out

@@ -68,14 +68,14 @@ function treeFiles(dir: string, out: string[] = []): string[] {
     // `host` is normally BUILD OUTPUT and must be skipped, but `deck/data` is a real package. A package carries
     // a deck.tree; build output does not. Skipping by name alone silently excluded the whole @term/data package
     // from this walk, which is how ten of its files were missed by the comma migration.
-    if (entry === 'host' && !existsSync(join(path, 'deck.tree'))) {
+    if (entry === 'host' && !existsSync(join(path, 'deck.term')) && !existsSync(join(path, 'deck.tree'))) {
       continue
     }
     const stat = statSync(path)
 
     if (stat.isDirectory()) {
       treeFiles(path, out)
-    } else if (entry.endsWith('.tree')) {
+    } else if (entry.endsWith('.term') || entry.endsWith('.tree')) {
       out.push(path)
     }
   }

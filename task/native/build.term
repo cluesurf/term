@@ -1,0 +1,456 @@
+# How a Term app becomes a native macOS or Rust cask in three shared steps:
+#   1. build-page            compile the page for `webview` via host/native/term, bundle it for the browser, write index.html
+#   2. build-app             compile the cask entry for `swift` via host/native/term, append driver, compile with swiftc -O
+#   3. assemble-bundle       write the macOS `.app` bundle layout (`Contents/Info.plist`, `MacOS/`, `Resources/`)
+#
+# Pure Term port of task/term/cask/build.ts using @term/base/*, task/lib/root.tree, and task/native/native-flags.tree.
+# Drives `host/native/term` (or `term` on PATH) with zero Node/JS dependencies.
+# Run via `term run task/native/build.tree -- build --page <page.tree> --app <main.tree> --name <Name> --id <bundle-id> [--driver <swift>] [--title <title>]`.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run
+  find run-attached
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+
+load @term/base/environment
+  find directory
+  find variable
+  find has-variable
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/text
+  find trim
+  find to-lower-case
+  find replace-all
+
+load @term/base/list
+  find list
+  find join, name list-join
+
+load ../lib/root
+  find term-root
+  find term-path
+  find host-native-term
+
+load ./native-flags
+  find native-flags
+
+# Assembled application bundle locations on disk
+form app-bundle
+  link app, like text
+  link exe, like text
+  link resources, like text
+
+task cask-root
+  like text
+
+  back term-path(<deck/native>)
+
+task cask-out
+  like text
+
+  back term-path(<tmp/cask>)
+
+task say
+  take message, like text
+  like void
+
+  log(<cask  {message}>)
+
+task fail
+  take message, like text
+  like void
+
+  error(<cask  {message}>)
+  log(<cask: 0 pass, 1 fail>)
+  exit(1)
+
+task write-or-fail
+  take file, like text
+  take body, like text
+  like void
+  mark private
+
+  make-folder(path-directory(file))
+  fork test, not(write-path(file, body))
+    hold
+      fail(<could not write {file}>)
+
+# Snake-case Rust crate name derived from an app display name
+task crate-of
+  take name, like text
+  like text
+
+  save lowered, to-lower-case(trim(name))
+  save dashed, replace-all(lowered, <->, <_>)
+  save spaced, replace-all(dashed, < >, <_>)
+  fork test, is-equal(spaced, <>)
+    hold
+      back <term_app>
+  back spaced
+
+# Locate a standalone bundler binary (TERM_BUNDLER env var or `esbuild` on PATH)
+task bundler-command
+  like text
+  mark private
+
+  fork test, has-variable(<TERM_BUNDLER>)
+    hold
+      save given, trim(variable(<TERM_BUNDLER>))
+      fork test, is-unequal(given, <>)
+        hold
+          back given
+  back <esbuild>
+
+# 1. Compile the page in the `webview` environment via host/native/term, bundle to app.js, and write index.html
+task build-page
+  take page, like text
+  take entry, like text
+  take into, like text
+  take title, like text
+  take work
+    like text
+    fall <>
+  like number
+
+  save work-dir, work
+  fork test, is-equal(work-dir, <>)
+    hold
+      save work-dir, path-join(cask-out(), <page>)
+
+  remove-all(work-dir)
+  make-folder(work-dir)
+
+  save app-ts, path-join(work-dir, <app.ts>)
+  save term-bin, host-native-term()
+  save emit-args, make list
+  emit-args/push(<build>)
+  emit-args/push(page)
+  emit-args/push(<--emit>)
+  emit-args/push(<webview>)
+  emit-args/push(<--output>)
+  emit-args/push(app-ts)
+
+  save emitted, run-wait(term-bin, emit-args, <>, term-root())
+  fork test, is-unequal(emitted/code, 0)
+    hold
+      fail(<page failed to compile: {trim(bytes-to-text(emitted/error))}>)
+
+  save entry-ts, path-join(work-dir, <entry.ts>)
+  write-or-fail(entry-ts, entry)
+
+  save stub-js, path-join(work-dir, <floating-stub.js>)
+  save stub-lines, make list
+  stub-lines/push(<<const missing = () => { throw new Error("@floating-ui/dom is not in this bundle") }>>)
+  stub-lines/push(<export const computePosition = missing>)
+  stub-lines/push(<export const offset = missing>)
+  stub-lines/push(<export const flip = missing>)
+  stub-lines/push(<export const shift = missing>)
+  stub-lines/push(<export const autoUpdate = missing>)
+  write-or-fail(stub-js, <{list-join(stub-lines, <\n>)}\n>)
+
+  make-folder(into)
+  save out-js, path-join(into, <app.js>)
+  save bundle-args, make list
+  bundle-args/push(entry-ts)
+  bundle-args/push(<--bundle>)
+  bundle-args/push(<--format=esm>)
+  bundle-args/push(<--platform=browser>)
+  bundle-args/push(<--alias:@floating-ui/dom={stub-js}>)
+  bundle-args/push(<--outfile={out-js}>)
+
+  save bundled-ok, false
+  save bundle-err, <>
+  fork
+    mark unsafe
+    save ran, run-wait(bundler-command(), bundle-args, <>, work-dir)
+    fork test, is-equal(ran/code, 0)
+      hold
+        save bundled-ok, true
+      miss
+        save bundle-err, trim(bytes-to-text(ran/error))
+  halt take
+    take problem
+    save bundle-err, <{problem}>
+
+  fork test, not(bundled-ok)
+    hold
+      fail(<page bundling failed: {bundle-err}>)
+
+  save html-parts, make list
+  html-parts/push(<<!doctype html>>)
+  html-parts/push(<<html><head><meta charset="utf-8"><title>{title}</title>>)
+  html-parts/push(<<style>body{font:16px system-ui;margin:24px}input,textarea,button{font:inherit;display:block;margin:8px 0}</style>>>)
+  html-parts/push(<</head><body><script type="module" src="./app.js"></script></body></html>>>)
+  write-or-fail(path-join(into, <index.html>), <{list-join(html-parts, <\n>)}\n>)
+
+  save js-text, read-file(out-js)
+  say(<page bundled: {js-text/length} bytes>)
+  back js-text/length
+
+# 2. Compile the cask program to Swift via host/native/term, append `driver`, and build with swiftc -O
+task build-app
+  mark async
+  take app, like text
+  take driver, like text
+  take exe, like text
+  take work
+    like text
+    fall <>
+  like text
+
+  save work-dir, work
+  fork test, is-equal(work-dir, <>)
+    hold
+      save work-dir, cask-out()
+  make-folder(work-dir)
+
+  save swift-file, path-join(work-dir, <app.swift>)
+  save term-bin, host-native-term()
+  save emit-args, make list
+  emit-args/push(<build>)
+  emit-args/push(app)
+  emit-args/push(<--emit>)
+  emit-args/push(<swift>)
+  emit-args/push(<--output>)
+  emit-args/push(swift-file)
+
+  save emitted, run-wait(term-bin, emit-args, <>, cask-root())
+  fork test, is-unequal(emitted/code, 0)
+    hold
+      fail(<app failed to compile: {trim(bytes-to-text(emitted/error))}>)
+
+  save emitted-swift, read-file(swift-file)
+  save parts, make list
+  parts/push(emitted-swift)
+  parts/push(driver)
+  parts/push(<>)
+  save full-swift, list-join(parts, <\n>)
+  write-or-fail(swift-file, full-swift)
+  say(<swift emitted: {full-swift/length} bytes at {swift-file}>)
+
+  make-folder(path-directory(exe))
+  save swift-args, make list
+  walk native-flags(<swift>)
+    take flag
+    swift-args/push(flag)
+  swift-args/push(<-O>)
+  swift-args/push(<-wmo>)
+  swift-args/push(<-enforce-exclusivity=unchecked>)
+  swift-args/push(<-module-name>)
+  swift-args/push(<TermApp>)
+  swift-args/push(<-o>)
+  swift-args/push(exe)
+  swift-args/push(swift-file)
+
+  save code, wait run-attached(<swiftc>, swift-args)
+  fork test, is-unequal(code, 0)
+    hold
+      fail(<swiftc exited with code {code}>)
+  say(<built {exe}>)
+  back swift-file
+
+# 3. Assemble the macOS `.app` bundle layout (`Contents/Info.plist`, `MacOS/`, `Resources/`)
+task assemble-bundle
+  take name, like text
+  take identifier, like text
+  take out
+    like text
+    fall <>
+  take version
+    like text
+    fall <0.0.2>
+  like app-bundle
+
+  save out-dir, out
+  fork test, is-equal(out-dir, <>)
+    hold
+      save out-dir, cask-out()
+
+  save app, path-join(out-dir, <{name}.app>)
+  save contents, path-join(app, <Contents>)
+  save macos, path-join(contents, <MacOS>)
+  save resources, path-join(contents, <Resources>)
+  remove-all(app)
+  make-folder(macos)
+  make-folder(resources)
+
+  save plist, make list
+  plist/push(<<?xml version="1.0" encoding="UTF-8"?>>)
+  plist/push(<<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">>)
+  plist/push(<<plist version="1.0"><dict>>>)
+  plist/push(<  <key>CFBundleName</key><string>{name}</string>>)
+  plist/push(<  <key>CFBundleExecutable</key><string>{name}</string>>)
+  plist/push(<  <key>CFBundleIdentifier</key><string>{identifier}</string>>)
+  plist/push(<<  <key>CFBundlePackageType</key><string>APPL</string>>>)
+  plist/push(<  <key>CFBundleShortVersionString</key><string>{version}</string>>)
+  plist/push(<<  <key>LSMinimumSystemVersion</key><string>14.0</string>>>)
+  plist/push(<<  <key>NSHighResolutionCapable</key><true/>>>)
+  plist/push(<</dict></plist>>)
+  plist/push(<>)
+  write-or-fail(path-join(contents, <Info.plist>), list-join(plist, <\n>))
+
+  back
+    make app-bundle
+      bind app, app
+      bind exe, path-join(macos, name)
+      bind resources, resources
+
+# Assemble a Linux or Windows Rust cask bundle layout
+task assemble-rust-bundle
+  take out, like text
+  take name, like text
+  take target, like text
+  like app-bundle
+
+  save app, path-join(out, name)
+  save resources, path-join(app, <resources>)
+  remove-all(app)
+  make-folder(resources)
+  fork test, is-equal(target, <windows>)
+    hold
+      back
+        make app-bundle
+          bind app, app
+          bind exe, path-join(app, <{name}.exe>)
+          bind resources, resources
+  make-folder(path-join(app, <bin>))
+  back
+    make app-bundle
+      bind app, app
+      bind exe, path-join(path-join(app, <bin>), crate-of(name))
+      bind resources, resources
+
+# Sign and strictly verify a macOS `.app` bundle (ad hoc `-` when identity is empty)
+task sign-bundle
+  take app, like text
+  take identity
+    like text
+    fall <>
+  like void
+
+  save id, identity
+  fork test, is-equal(id, <>)
+    hold
+      save id, <->
+
+  save sign-args, make list
+  sign-args/push(<--force>)
+  sign-args/push(<--deep>)
+  sign-args/push(<--sign>)
+  sign-args/push(id)
+  sign-args/push(app)
+  save signed, run-wait(<codesign>, sign-args)
+  fork test, is-unequal(signed/code, 0)
+    hold
+      fail(<codesign failed: {trim(bytes-to-text(signed/error))}>)
+
+  save verify-args, make list
+  verify-args/push(<--verify>)
+  verify-args/push(<--deep>)
+  verify-args/push(<--strict>)
+  verify-args/push(app)
+  save verified, run-wait(<codesign>, verify-args)
+  fork test, is-unequal(verified/code, 0)
+    hold
+      fail(<codesign verify failed: {trim(bytes-to-text(verified/error))}>)
+
+task build-command
+  mark async
+  take page, like text
+  take app, like text
+  take name, like text
+  take id, like text
+  take title, like text
+  take driver, like text
+  take sign, like boolean
+  like void
+
+  fork test, or(is-equal(page, <>), is-equal(app, <>))
+    hold
+      error(<usage: term run task/native/build.term -- build --page \<page.term\> --app \<main.term\> --name \<Name\> --id \<bundle-id\> [--title \<title\>] [--driver \<swift\>] [--sign]>)
+      exit(2)
+
+  save cwd, directory()
+  save page-path, resolve-path(cwd, page)
+  save app-path, resolve-path(cwd, app)
+  save bundle, assemble-bundle(name, id)
+  save page-dir, path-join(bundle/resources, <webview>)
+  save entry-text, <import \{ boot \} from './app'\nboot()\n>
+  save page-bytes, build-page(page-path, entry-text, page-dir, title)
+  fork test, is-below(page-bytes, 0)
+    hold
+      fail(<invalid page size>)
+
+  save run-driver, driver
+  fork test, is-equal(run-driver, <>)
+    hold
+      save run-driver, <boot("{page-dir}")>
+
+  save built-swift, wait build-app(app-path, run-driver, bundle/exe)
+  fork test, is-equal(built-swift, <>)
+    hold
+      fail(<swift build returned empty source path>)
+
+  fork test, sign
+    hold
+      sign-bundle(bundle/app)
+  say(<assembled {bundle/app}>)
+
+# Build a macOS native cask bundle (page + Swift program + .app layout)
+hook build
+  # Path to the page.tree entry file
+  take page
+    like text
+    bind <>
+  # Path to the native app main.tree entry file
+  take app
+    like text
+    bind <>
+  # macOS application bundle name
+  take name
+    like text
+    bind <TermApp>
+  # Apple CFBundleIdentifier
+  take id
+    like text
+    bind <surf.term.app>
+  # HTML page title
+  take title
+    like text
+    bind <Term app>
+  # Top-level Swift driver line (defaults to boot("<webview-dir>"))
+  take driver
+    like text
+    bind <>
+  # Ad-hoc codesign and verify the .app bundle
+  take sign
+    like boolean
+    bind code false
+  task build-command

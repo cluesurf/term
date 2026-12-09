@@ -14,7 +14,7 @@ const skipped = new Set(['native', 'hold', 'proof', '.build', 'node_modules'])
 
 function shelvedDirectory(dir: string): boolean {
   for (let at = dir; at.startsWith(code); at = dirname(at)) {
-    if (existsSync(join(at, 'draft.tree'))) {
+    if (existsSync(join(at, 'draft.term')) || existsSync(join(at, 'draft.tree'))) {
       return true
     }
   }
@@ -34,7 +34,7 @@ function walk(dir: string, into: string[] = []): string[] {
       if (!skipped.has(name)) {
         walk(path, into)
       }
-    } else if (name.endsWith('.tree') && name !== 'draft.tree') {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
       into.push(path)
     }
   }

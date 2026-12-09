@@ -61,7 +61,7 @@ const OMITTED = DIVISIONS ? new Set(['platform']) : new Set<string>()
 const roots = [
   ...readdirSync(path.join(TERM, 'deck'))
     .map(name => path.join(TERM, 'deck', name))
-    .filter(dir => existsSync(path.join(dir, 'deck.tree'))),
+    .filter(dir => existsSync(path.join(dir, 'deck.term')) || existsSync(path.join(dir, 'deck.tree'))),
   ...parentPaths('deck/zone'),
 ].filter(root => (wanted.length === 0 && !OMITTED.has(path.basename(root))) || wanted.includes(path.basename(root)))
 

@@ -33,7 +33,7 @@ function walk(dir: string, into: string[] = []): string[] {
 
     if (statSync(path).isDirectory()) {
       walk(path, into)
-    } else if (name === 'mint.tree') {
+    } else if (name === 'mint.term' || name === 'mint.tree') {
       into.push(path)
     }
   }
@@ -171,7 +171,7 @@ function render(role: string, header: string[]): string {
 const TARGETS: { role: string; out: string; header: string[] }[] = [
   {
     role: 'note',
-    out: join(TERM, 'deck/base/code/book.tree'),
+    out: join(TERM, 'deck/base/code/book.term'),
     header: [
       "# The note dialect's forms: what deck/grammar/code/tree/note mints (one form per `mint <x>, like <form>`). A book is the",
       '# document a `.tree` note is, and every head of the note grammar (head, flow, list, code, surf, view, tell, cast,',
@@ -181,7 +181,7 @@ const TARGETS: { role: string; out: string; header: string[] }[] = [
   },
   {
     role: 'code',
-    out: join(TERM, 'deck/base/code/lang.tree'),
+    out: join(TERM, 'deck/base/code/lang.term'),
     header: [
       "# The language's own AST as forms: what deck/grammar/code/tree/code mints (one form per `mint <x>, like <form>`).",
       '# Every head of Term (task, form, hold, fork, call, ...) that the self-hosting mill builds is one of these,',

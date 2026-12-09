@@ -386,7 +386,7 @@ const body = lines.splice(bodyStart)
 header()
 for (const line of body) put(line)
 
-const target = join(root, 'compile/node-rebuild.tree')
+const target = join(root, 'compile/node-rebuild.term')
 const text = lines.join('\n').replace(/\n+$/, '\n')
 
 if (process.argv.includes('--check')) {

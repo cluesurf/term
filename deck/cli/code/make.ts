@@ -160,7 +160,9 @@ function feedGrammarOf(
       faults: string[]
     }
   | undefined {
-  if (path.basename(file) !== 'mine.tree') {
+  const baseName = path.basename(file)
+
+  if (baseName !== 'mine.term' && baseName !== 'mine.tree') {
     return undefined
   }
 
@@ -290,36 +292,30 @@ export function findTreeFiles(
     }
 
     if (stat.isDirectory()) {
-      // a whole module can be shelved at once: a `draft.tree` in a directory takes that directory and everything
+      // a whole module can be shelved at once: a `draft.term` or `draft.tree` in a directory takes that directory and everything
       // under it out of the build, so an unfinished subtree is declared in one place instead of per file
-      if (existsSync(path.join(full, 'draft.tree'))) {
+      if (
+        existsSync(path.join(full, 'draft.term')) ||
+        existsSync(path.join(full, 'draft.tree'))
+      ) {
         continue
       }
 
-      // a subdirectory holding its own package MANIFEST is a DIFFERENT package, and builds itself. Compiling its
-      // sources into this one resolves its imports against the wrong root: the blog sample app in deck/application/test/site
-      // declares `deck @term/blog` and loads `@term/application/...`, which is a foreign package from there and needs a
-      // `link/` entry, so every one of its imports came back undefined and site's build reported five phantom unknown
-      // names. The same files compile clean from the term root, which is how test/site/{serve,router,blog}.ts build.
-      //
-      // It has to be a MANIFEST, not merely a file called deck.tree. The stdlib has a code module at
-      // deck/base/code/deck.tree (`load ./text ...`, the manifest's own shape as Term), so a filename test skipped
-      // the whole of deck/base/code — 803 files, the entire stdlib — and the build cheerfully reported success on
-      // the 20 that were left. manifestNameOf parses it and answers only for a real top-level `deck <name>`.
-      if (isPackageManifest(path.join(full, 'deck.tree'))) {
+      // a subdirectory holding its own package MANIFEST is a DIFFERENT package, and builds itself.
+      if (
+        isPackageManifest(path.join(full, 'deck.term')) ||
+        isPackageManifest(path.join(full, 'deck.tree'))
+      ) {
         continue
       }
 
       findTreeFiles(full, out, platform, root)
-    } else if (entry.endsWith('.tree')) {
-      // a package MANIFEST is read by the package manager and is not Term code. Compiling one emitted an empty
-      // module that nothing imports, and only ever produced misleading errors: a manifest head the code mill does not
-      // know (`boot`, `back`, `hook`, `face`, `book` in test/site/deck.tree) was reported as an undefined NAME. A
-      // root manifest happened to compile clean because its heads (`deck`, `load`, `bear`) are also code heads, so
-      // the rule looked like it worked. The manifest grammar is checked where it is read, not here.
-      //
+    } else if (entry.endsWith('.term') || entry.endsWith('.tree')) {
       // Again: MANIFEST, not filename. deck/base/code/deck.tree is an ordinary stdlib module.
-      if (entry === 'deck.tree' && isPackageManifest(full)) {
+      if (
+        (entry === 'deck.term' || entry === 'deck.tree') &&
+        isPackageManifest(full)
+      ) {
         continue
       }
 
@@ -334,7 +330,10 @@ export function findTreeFiles(
       // the LOCKFILE is data the package manager writes, not Term code. `lock <1>` is not a statement, so before
       // this a project failed to build with `the name "lock" is not defined` the moment any dependency verb ran.
       // Content, not filename: deck/base/code/task/lock.tree is an ordinary module.
-      if (entry === 'lock.tree' && isLockfileAt(full)) {
+      if (
+        (entry === 'lock.term' || entry === 'lock.tree') &&
+        isLockfileAt(full)
+      ) {
         continue
       }
 
@@ -352,10 +351,13 @@ export function findTreeFiles(
   return out
 }
 
-// the on-disk file a bare module path points at, applying Seed's candidate order (`foo.tree`, then `foo/base.tree`,
-// then `foo/note.tree`). Returns the first that exists, else undefined. Shared by the build resolver and `term boot`.
+// the on-disk file a bare module path points at, checking `.term` first (`foo.term`, `foo/base.term`, `foo/note.term`)
+// then `.tree` (`foo.tree`, `foo/base.tree`, `foo/note.tree`). Returns the first that exists, else undefined.
 export function resolveTreeFile(base: string): string | undefined {
   for (const candidate of [
+    `${base}.term`,
+    path.join(base, 'base.term'),
+    path.join(base, 'note.term'),
     `${base}.tree`,
     path.join(base, 'base.tree'),
     path.join(base, 'note.tree'),
@@ -705,7 +707,10 @@ export function projectResolver(
     let found = rootReal
 
     for (;;) {
-      if (existsSync(path.join(dir, 'deck.tree'))) {
+      if (
+        existsSync(path.join(dir, 'deck.term')) ||
+        existsSync(path.join(dir, 'deck.tree'))
+      ) {
         found = safeReal(dir)
         break
       }
@@ -724,7 +729,7 @@ export function projectResolver(
     return found
   }
 
-  // the package NAME of a file, read from the `deck @scope/name` line of its nearest `deck.tree`. This makes `@/sub/path`
+  // the package NAME of a file, read from the `deck @scope/name` line of its nearest `deck.term` or `deck.tree`. This makes `@/sub/path`
   // a LOCAL-PACKAGE alias: it expands to `@scope/name/sub/path`, so a module refers to its own package without naming it,
   // and each sub-package in a monorepo resolves `@/x` relative to its own nearest manifest.
   const packageNameCache = new Map<string, string | undefined>()
@@ -737,9 +742,11 @@ export function projectResolver(
       return cached
     }
 
-    let name: string | undefined
+    const manifestFile = existsSync(path.join(dir, 'deck.term'))
+      ? path.join(dir, 'deck.term')
+      : path.join(dir, 'deck.tree')
 
-    name = manifestNameOf(path.join(dir, 'deck.tree'))
+    const name = manifestNameOf(manifestFile)
 
     packageNameCache.set(dir, name)
 
@@ -906,7 +913,9 @@ export function projectResolver(
     '@term/interface/code/component/native/',
   ]
 
-  const rootFace = path.join(rootReal, 'deck.tree')
+  const rootFace = existsSync(path.join(rootReal, 'deck.term'))
+    ? path.join(rootReal, 'deck.term')
+    : path.join(rootReal, 'deck.tree')
 
   const shadowed: Resolver = (importPath, fromFile, how) => {
     if (
@@ -1074,7 +1083,7 @@ export function compileProject(
       'host',
       path
         .relative(root, file)
-        .replace(/\.tree$/, isCss ? '.css' : '.ts'),
+        .replace(/\.(term|tree)$/, isCss ? '.css' : '.ts'),
     )
 
     const content = isCss ? result.css! : result.typescript
@@ -1154,7 +1163,9 @@ function appShadowFindings(
   resolve: Resolver,
 ): ContractFinding[] {
   const own = path.join(root, FACE_NATIVE_PATH)
-  const manifest = path.join(root, 'deck.tree')
+  const manifest = existsSync(path.join(root, 'deck.term'))
+    ? path.join(root, 'deck.term')
+    : path.join(root, 'deck.tree')
 
   if (
     !existsSync(own) ||
@@ -1166,7 +1177,7 @@ function appShadowFindings(
   // face's generics, found the way an import finds them
   const generic = resolve(
     '@term/interface/code/component/switch',
-    path.join(root, 'deck.tree'),
+    manifest,
   )
 
   if (!generic) {
@@ -1216,7 +1227,7 @@ export function entryShim(
   const outPath = path.join(
     root,
     'host',
-    path.relative(root, file).replace(/\.tree$/, '.ts'),
+    path.relative(root, file).replace(/\.(term|tree)$/, '.ts'),
   )
 
   const unitOf = (module: string): string => {
@@ -1506,7 +1517,7 @@ export function watchTreeFiles(
       const name = typeof filename === 'string' ? filename : ''
 
       if (
-        !name.endsWith('.tree') ||
+        (!name.endsWith('.term') && !name.endsWith('.tree')) ||
         ignore.some(dir => name.includes(dir))
       ) {
         return
@@ -1834,7 +1845,7 @@ export async function callMake(input: {
       if (compiled === 0) {
         closeRun({
           verdict: 'Nothing to build',
-          message: ['There is no .tree file here.'],
+          message: ['There is no .term file here.'],
         })
 
         return

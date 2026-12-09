@@ -65,7 +65,7 @@ function treeFiles(dir: string, out: string[]): void {
     if (name === 'node_modules' || name === 'host' || name === 'tmp' || name.startsWith('.')) continue
     const full = join(dir, name)
     if (statSync(full).isDirectory()) treeFiles(full, out)
-    else if (name.endsWith('.tree')) out.push(full)
+    else if (name.endsWith('.term') || name.endsWith('.tree')) out.push(full)
   }
 }
 
@@ -132,7 +132,7 @@ function rootOf(file: string): string {
   let dir = dirname(resolvePath(file))
   const top = process.cwd()
   while (dir.startsWith(top) && dir !== top) {
-    if (existsSync(join(dir, 'deck.tree'))) return dir
+    if (existsSync(join(dir, 'deck.term')) || existsSync(join(dir, 'deck.tree'))) return dir
     dir = dirname(dir)
   }
   return top

@@ -81,7 +81,7 @@ function treeFiles(root) {
         if (!walk(full)) {
           return false
         }
-      } else if (name.endsWith('.tree')) {
+      } else if (name.endsWith('.term') || name.endsWith('.tree')) {
         files.push({ path: path.relative(root, full).split(path.sep).join('/'), text: fs.readFileSync(full, 'utf8') })
 
         if (files.length > MOST_FILES) {
@@ -121,7 +121,7 @@ function project(root, verb) {
 
 function sources(entry, list) {
   try {
-    if (typeof entry !== 'string' || inPackages(entry) || !entry.endsWith('.tree')) {
+    if (typeof entry !== 'string' || inPackages(entry) || (!entry.endsWith('.term') && !entry.endsWith('.tree'))) {
       return
     }
 
@@ -133,7 +133,7 @@ function sources(entry, list) {
         continue
       }
 
-      if (inPackages(source.file) || !source.file.endsWith('.tree')) {
+      if (inPackages(source.file) || (!source.file.endsWith('.term') && !source.file.endsWith('.tree'))) {
         continue
       }
 
@@ -165,7 +165,7 @@ function command() {
     return
   }
 
-  const named = process.argv.slice(3).find(word => word.endsWith('.tree'))
+  const named = process.argv.slice(3).find(word => word.endsWith('.term') || word.endsWith('.tree'))
 
   project(named !== undefined ? path.dirname(path.resolve(named)) : process.cwd(), 'make')
 }

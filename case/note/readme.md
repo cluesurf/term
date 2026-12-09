@@ -12,14 +12,14 @@ A full-stack todo application and REST API written in pure Term, sharing one typ
 
 ## Project layout
 
-- [`code/model.tree`](./code/model.tree) defines the task domain types, filters, sorting, bounds checks, and compile-time proofs.
-- [`code/store.tree`](./code/store.tree) handles JSON persistence, timestamps, and CRUD operations.
-- [`code/view.tree`](./code/view.tree) and [`code/style/look.tree`](./code/style/look.tree) define the reactive web UI and light/dark stylesheet.
-- [`code/api.tree`](./code/api.tree) handles REST routing, query parsing, JSON validation, and error responses.
-- [`code/boot.tree`](./code/boot.tree) wires the HTTP server, REST API, and server-rendered pages together.
-- [`code/screen.tree`](./code/screen.tree) and [`code/app.tree`](./code/app.tree) define the shared native screen for iOS, Android, and desktop.
-- [`face/base.tree`](./face/base.tree) and [`code/cask.tree`](./code/cask.tree) mount the same reactive screen inside a native Cask WebView desktop window.
-- [`test/todo.tree`](./test/todo.tree) runs unit tests, HTML escaping checks, persistence tests, and live HTTP integration tests.
+- [`code/model.term`](./code/model.term) defines the task domain types, filters, sorting, bounds checks, and compile-time proofs.
+- [`code/store.term`](./code/store.term) handles JSON persistence, timestamps, and CRUD operations.
+- [`code/view.term`](./code/view.term) and [`code/style/look.term`](./code/style/look.term) define the reactive web UI and light/dark stylesheet.
+- [`code/api.term`](./code/api.term) handles REST routing, query parsing, JSON validation, and error responses.
+- [`code/boot.term`](./code/boot.term) wires the HTTP server, REST API, and server-rendered pages together.
+- [`code/screen.term`](./code/screen.term) and [`code/app.term`](./code/app.term) define the shared native screen for iOS, Android, and desktop.
+- [`face/base.term`](./face/base.term) and [`code/cask.term`](./code/cask.term) mount the same reactive screen inside a native Cask WebView desktop window.
+- [`test/todo.term`](./test/todo.term) runs unit tests, HTML escaping checks, persistence tests, and live HTTP integration tests.
 
 ## Sample commands
 
@@ -39,8 +39,8 @@ NOTE_DATA=/tmp/note-demo.json term run --port 3456
 Check types, sandbox purity, formatting, linting, proofs, and tests:
 
 ```sh
-term check code/model.tree
-term check --sandbox pure code/model.tree
+term check code/model.term
+term check --sandbox pure code/model.term
 term format --check
 term lint
 term prove
@@ -50,9 +50,9 @@ term test
 Build native mobile and desktop targets from the shared screen:
 
 ```sh
-term build --target uikit --entry code/app.tree
-term build --target compose --entry code/app.tree
-term build --target compose-android --entry code/app.tree
+term build --target uikit --entry code/app.term
+term build --target compose --entry code/app.term
+term build --target compose-android --entry code/app.term
 ```
 
 ## Live device and desktop runbook
@@ -67,10 +67,10 @@ term develop --port 3456
 
 ### Expo (iOS and Android)
 
-Emit the React Native + Expo project from `code/view.tree` and `code/style/look.tree`, then install packages and boot the iOS simulator or Android emulator:
+Emit the React Native + Expo project from `code/view.term` and `code/style/look.term`, then install packages and boot the iOS simulator or Android emulator:
 
 ```sh
-term build --target expo --entry code/view.tree --output host/expo
+term build --target expo --entry code/view.term --output host/expo
 pnpm --dir host/expo install
 pnpm --dir host/expo run ios
 pnpm --dir host/expo run android
@@ -87,14 +87,14 @@ pnpm --dir host/expo start
 Build the relocatable macOS `.app` bundle (`host/macos/Note.app`) and open it:
 
 ```sh
-term build --target macos --page face/base.tree --entry code/cask.tree
+term build --target macos --page face/base.term --entry code/cask.term
 open host/macos/Note.app
 ```
 
 Develop with live WebView hot swaps inside the native macOS window:
 
 ```sh
-term develop --target macos --page face/base.tree --entry code/cask.tree
+term develop --target macos --page face/base.term --entry code/cask.term
 ```
 
 ## REST API examples

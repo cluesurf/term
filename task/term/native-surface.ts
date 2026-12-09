@@ -54,7 +54,7 @@ function modulesOf(platform: string): Set<string> {
   }
 
   const walk = (at: string): void => {
-    if (existsSync(join(at, 'draft.tree'))) {
+    if (existsSync(join(at, 'draft.term')) || existsSync(join(at, 'draft.tree'))) {
       return
     }
 
@@ -70,7 +70,7 @@ function modulesOf(platform: string): Set<string> {
         continue
       }
 
-      if (!name.endsWith('.tree') || name === 'draft.tree') {
+      if ((!name.endsWith('.term') && !name.endsWith('.tree')) || name === 'draft.term' || name === 'draft.tree') {
         continue
       }
 
@@ -82,7 +82,7 @@ function modulesOf(platform: string): Set<string> {
         continue
       }
 
-      found.add(relative(root, full).replace(/\.tree$/, ''))
+      found.add(relative(root, full).replace(/\.(?:term|tree)$/, ''))
     }
   }
 

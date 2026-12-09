@@ -89,7 +89,7 @@ function nativePrelude(
   return answer.text
 }
 
-const ENTRY = 'deck/cli/code/line/base.tree'
+const ENTRY = 'deck/cli/code/line/base.term'
 const argv = process.argv.slice(2)
 const flag = (name: string): boolean => argv.includes(name)
 const valueOf = (name: string): string | undefined => {
@@ -210,7 +210,7 @@ function groupsOf(entry: string): Map<string, Set<string>> {
     const found: string[] = []
     for (const path of topLoadsOf(file)) {
       const target = resolve(path.replaceAll('{platform}', 'rust'), file) as { file: string } | undefined
-      if (target?.file?.endsWith('.tree')) found.push(target.file)
+      if (target?.file?.endsWith('.term') || target?.file?.endsWith('.tree')) found.push(target.file)
     }
     loadsOf.set(file, found)
     return found

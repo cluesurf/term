@@ -171,37 +171,37 @@ const NATIVES: Native[] = ['rust', 'swift', 'kotlin']
 // file/stream/reader, and deck/compiler/test/kotlin-bare-error.tree walks the runtimes' folders through file/blocking and
 // file/directory, which a page has none of (item term-self-host-001-1899)
 const BROWSER_GAP = [
-  'test/worker.tree',
+  'test/worker.term',
   'test/network/',
-  'deck/base/test/http-header.tree',
-  'deck/compiler/test/stream-blocks.tree',
-  'deck/compiler/test/kotlin-bare-error.tree',
+  'deck/base/test/http-header.term',
+  'deck/compiler/test/stream-blocks.term',
+  'deck/compiler/test/kotlin-bare-error.term',
   'test/file/',
-  'test/tree/file.tree',
-  'tcp.tree',
-  'udp.tree',
+  'test/tree/file.term',
+  'tcp.term',
+  'udp.term',
   'process-run',
-  'edge-os.tree',
+  'edge-os.term',
   'test/find/',
-  'test/machine.tree',
-  'deck/test/test/corpus.tree',
-  'deck/test/test/self.tree',
+  'test/machine.term',
+  'deck/test/test/corpus.term',
+  'deck/test/test/self.term',
 ]
 // a file one native target cannot answer, each a named skip there with its reason, never a pass (D025, item 0190)
 const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   // @term/base/find reaches its driver through native/node/find/send only; the native hosts come with the OS backends
   // (note/project/term/find, spec section 2, decision 006: find/send is absent on rust, swift and kotlin on purpose).
-  // Every test of find loads it: find.tree through the engine, iterm.tree through find/tool/iterm, whose program the
+  // Every test of find loads it: find.term through the engine, iterm.term through find/tool/iterm, whose program the
   // front end refuses for want of find/send on each native (item term-self-host-001-1896)
   ...(['rust', 'swift', 'kotlin'] as Native[]).flatMap(env => ['find', 'iterm'].map(name => ({
     env,
-    file: `deck/base/test/find/${name}.tree`,
+    file: `deck/base/test/find/${name}.term`,
     reason: 'find has a node driver host only so far (native/node/find/send), the native hosts are a later item',
   }))),
   // one DispatchSource kqueue source on the watched path (note/project/term/stdlib/native-async-file-and-server.md)
   {
     env: 'swift',
-    file: 'deck/base/test/file/watch.tree',
+    file: 'deck/base/test/file/watch.term',
     reason: 'watch.swift reports the directory, not the file, and ignores deep (D026)',
   },
   // network/server's swift runtime is Hummingbird over swift-nio: the flags here make those modules importable, and
@@ -213,7 +213,7 @@ const NATIVE_FILE_GAP: { env: Native; file: string; reason: string }[] = [
   // term-self-host-001-2064)
   ...['http-exchange', 'http-json-place', 'server-stream'].map(name => ({
     env: 'swift' as Native,
-    file: `deck/base/test/network/${name}.tree`,
+    file: `deck/base/test/network/${name}.term`,
     reason: 'network/server links Hummingbird and swift-nio, which the gate imports but does not link: term test --environment swift runs it',
   })),
 ]
@@ -291,14 +291,14 @@ process.on('exit', () => {
 // the stdlib, by the package path rule every resolver calls (`stdlibResolverFrom` in deck/compiler/host/port/code/package-paths-disk), the
 // repository's other `@term/<name>` packages by the same rule, and a relative path beside its importer
 const codeRoots = makeCodeRoots()
-const stdlibFound = stdlibResolverFrom(join(BASE, 'base.tree'), dir =>
+const stdlibFound = stdlibResolverFrom(join(BASE, 'base.term'), dir =>
   codeRootOnDisk(codeRoots, dir),
 )
 const stdlibPackages =
   stdlibFound.form === 'some' ? stdlibFound.value : undefined
 const stdlibBase = () => {
   const found = stdlibBaseFrom(import.meta.url)
-  return found.form === 'some' ? found : stdlibBaseFrom(join(BASE, 'base.tree'))
+  return found.form === 'some' ? found : stdlibBaseFrom(join(BASE, 'base.term'))
 }
 
 const resolver = (
@@ -344,7 +344,7 @@ const resolver = (
 
   const base = resolvePath(dirname(from), path)
 
-  for (const candidate of [`${base}.tree`, join(base, 'base.tree')]) {
+  for (const candidate of [`${base}.term`, `${base}.tree`, join(base, 'base.term'), join(base, 'base.tree')]) {
     if (existsSync(candidate)) {
       return {
         form: 'some',
@@ -475,10 +475,15 @@ function walk(dir: string, into: string[] = []): string[] {
         continue
       }
 
-      if (!existsSync(join(path, 'draft.tree')) && !existsSync(join(path, 'deck.tree'))) {
+      if (
+        !existsSync(join(path, 'draft.term')) &&
+        !existsSync(join(path, 'draft.tree')) &&
+        !existsSync(join(path, 'deck.term')) &&
+        !existsSync(join(path, 'deck.tree'))
+      ) {
         walk(path, into)
       }
-    } else if (name.endsWith('.tree')) {
+    } else if (name.endsWith('.term') || name.endsWith('.tree')) {
       into.push(path)
     }
   }

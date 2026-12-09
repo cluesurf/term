@@ -194,7 +194,7 @@ async function main(): Promise<void> {
 
     // a project: `callWash` refuses a folder without one since 2026-10-04, because `make/` and `hold/` are ordinary
     // folder names anywhere else
-    writeFileSync(join(dir, 'deck.tree'), 'deck @probe/wash\n  mark <0.0.1>\n')
+    writeFileSync(join(dir, 'deck.term'), 'deck @probe/wash\n  mark <0.0.1>\n')
 
     await run(dir)
 
@@ -234,7 +234,8 @@ async function main(): Promise<void> {
   // real manifests, including this package's own, which declares `role ./role` as a CHILD of `deck` -- the case a
   // top-level-only reader silently missed
   for (const pkg of ['cli', 'base', 'application', ...(PARENT_ROOT ? ['zone'] : [])]) {
-    const file = join(packageDir(pkg), 'deck.tree')
+    const termFile = join(packageDir(pkg), 'deck.term')
+    const file = existsSync(termFile) ? termFile : join(packageDir(pkg), 'deck.tree')
 
     let text: string
 
@@ -284,7 +285,7 @@ async function main(): Promise<void> {
     projectRoleOf: (root: string) => (file: string) => string | null | undefined
     projectLeanOf: (root: string) => (file: string) => boolean
   }
-  const treeFile = join(CALL, 'code/line/base.tree')
+  const treeFile = join(CALL, 'code/line/base.term')
   const built = compile(
     {
       file: treeFile,

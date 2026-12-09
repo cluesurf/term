@@ -1,6 +1,6 @@
 # Term for VS Code
 
-The official VS Code extension for the Term programming language. It brings `.tree` syntax highlighting, markdown code block highlighting (`tree` and `term`), lean-syntax snippets, the bundled Term language server, an interactive Proof View, integrated terminal runners for `term run` and `term test`, a status bar indicator, a `$term` problem matcher, and an opt-in `.tree` file icon theme.
+The official VS Code extension for the Term programming language. It brings `.term` and `.tree` syntax highlighting, markdown code block highlighting (`term` and `tree`), lean-syntax snippets, the bundled Term language server, an interactive Proof View, integrated terminal runners for `term run` and `term test`, a status bar indicator, a `$term` problem matcher, and an opt-in `.term`/`.tree` file icon theme.
 
 ## Install
 
@@ -10,7 +10,7 @@ Install from the [Visual Studio Code Marketplace](https://marketplace.visualstud
 code --install-extension cluesurf.term-code
 ```
 
-To run and test `.tree` files from the editor, install the Term CLI from [term.surf](https://term.surf):
+To run and test `.term` or `.tree` files from the editor, install the Term CLI from [term.surf](https://term.surf):
 
 ```bash
 term --version
@@ -18,7 +18,7 @@ term --version
 
 ## Features
 
-- Syntax highlighting for `.tree` files and fenced `tree` or `term` code blocks inside Markdown documents
+- Syntax highlighting for `.term` and `.tree` files and fenced `term` or `tree` code blocks inside Markdown documents
 - Auto-indent, off-side folding, bracket matching, and `#` line comments
 - Full language server support: live diagnostics, hover signatures, completion, go-to-definition, type definition, implementation lookup, references, rename, document symbols, folding ranges, selection ranges, semantic tokens, inlay hints, CodeLens, formatting, and quick-fix code actions
 - Interactive Proof View displaying proved, refuted, and open verification `rule` blocks beside the editor with pin, pause, refresh, jump-to-line, and copy actions
@@ -37,12 +37,12 @@ term --version
 
 ## CLI integration
 
-Terminal actions run from the nearest `deck.tree` package root using the unified Term CLI:
+Terminal actions run from the nearest `deck.term` or `deck.tree` package root using the unified Term CLI:
 
 ```bash
-term run code/main.tree
-term test test/main.tree
-term test test/main.tree --case "parses input"
+term run code/main.term
+term test test/main.term
+term test test/main.term --case "parses input"
 term check
 term format
 term build
