@@ -6,6 +6,10 @@ load @term/base/maybe
   find some
   find none
 
+load @term/base/text
+  find starts-with
+  find contains, name text-contains
+
 load @term/cli/work/tint
   find log-good
   find log-fail
@@ -165,6 +169,158 @@ task words-after-dashes
             save seen, true
   back after
 
+# pre-dash summary for `term run [mode] [entry] -- ...`: whether a literal `--` appeared, how many positional words
+# stood between the `run`/`r`/`boot` verb and `--`, and whether `--mode` or `--entry` was explicitly named by flag
+form boot-pre-dash
+  link has-dash, like boolean
+  link positionals, like number
+  link mode-flag, like boolean
+  link entry-flag, like boolean
+
+# resolved `mode` and `entry` slots for `task boot` after stripping any words past `--` that the dispatcher bound into
+# optional positional slots
+form boot-slot-pair
+  link mode, like maybe, like text
+  link entry, like maybe, like text
+
+# whether a flag accepted on `term` or `term run` consumes the following word as its value
+task is-boot-value-flag
+  take token, like text
+  like boolean
+  mark private
+
+  fork test, or(is-equal(token, <--mode>), or(is-equal(token, <--entry>), or(is-equal(token, <--port>), is-equal(token, <-p>))))
+    hold
+      back true
+  fork test, or(is-equal(token, <--environment>), or(is-equal(token, <--env>), or(is-equal(token, <-e>), is-equal(token, <--remote>))))
+    hold
+      back true
+  fork test, or(is-equal(token, <--remote-token>), or(is-equal(token, <--output>), or(is-equal(token, <--out>), is-equal(token, <-o>))))
+    hold
+      back true
+  fork test, or(is-equal(token, <--format>), or(is-equal(token, <-F>), or(is-equal(token, <--log-format>), is-equal(token, <--color>))))
+    hold
+      back true
+  fork test, or(is-equal(token, <--timezone>), or(is-equal(token, <--answer>), or(is-equal(token, <--child-output>), or(is-equal(token, <--service>), is-equal(token, <--limit>)))))
+    hold
+      back true
+  back false
+
+# advance past one flag token (and its value word when present before `limit`)
+task next-after-flag
+  take words, like list, like text
+  take at, like number
+  take limit, like number
+  like number
+  mark private
+
+  save token, words/{at}
+  fork test, or(text-contains(token, <=>), starts-with(token, <--no->))
+    hold
+      back add(at, 1)
+  save next-at, add(at, 1)
+  fork test, is-below(next-at, limit)
+    hold
+      save next-word, words/{next-at}
+      fork test, is-boot-value-flag(token)
+        hold
+          fork test, not(starts-with(next-word, <->))
+            hold
+              back add(at, 2)
+        miss
+          fork test, or(is-equal(next-word, <true>), is-equal(next-word, <false>))
+            hold
+              back add(at, 2)
+  back add(at, 1)
+
+# scan `words` before the first literal `--` to count positional arguments given to `term run` / `term r` / `term boot`
+task scan-boot-before-dashes
+  take words, like list, like text
+  like boot-pre-dash
+
+  save count, words/length
+  save dash, -1
+  save i, 0
+  walk test
+    hook test, and(is-equal(dash, -1), is-below(i, count))
+    hook hold
+      fork test, is-equal(words/{i}, <-->)
+        hold
+          save dash, i
+      save i, add(i, 1)
+  fork test, is-equal(dash, -1)
+    hold
+      back make(boot-pre-dash, bind(has-dash, false), bind(positionals, 0), bind(mode-flag, false), bind(entry-flag, false))
+
+  # skip leading global flags and the `run` / `r` / `boot` verb itself
+  save at, 0
+  save found-verb, false
+  walk test
+    hook test, and(not(found-verb), is-below(at, dash))
+    hook hold
+      save token, words/{at}
+      fork test, or(is-equal(token, <run>), or(is-equal(token, <r>), is-equal(token, <boot>)))
+        hold
+          save found-verb, true
+          save at, add(at, 1)
+        miss
+          fork test, and(starts-with(token, <->), is-unequal(token, <->))
+            hold
+              save at, next-after-flag(words, at, dash)
+            miss
+              save at, add(at, 1)
+
+  # count positionals and detect explicit `--mode` / `--entry` flags between the verb and `--`
+  save positionals, 0
+  save mode-flag, false
+  save entry-flag, false
+  walk test
+    hook test, is-below(at, dash)
+    hook hold
+      save token, words/{at}
+      fork test, and(starts-with(token, <->), is-unequal(token, <->))
+        hold
+          fork test, or(is-equal(token, <--mode>), starts-with(token, <--mode=>))
+            hold
+              save mode-flag, true
+          fork test, or(is-equal(token, <--entry>), starts-with(token, <--entry=>))
+            hold
+              save entry-flag, true
+          save at, next-after-flag(words, at, dash)
+        miss
+          save positionals, add(positionals, 1)
+          save at, add(at, 1)
+
+  back make(boot-pre-dash, bind(has-dash, true), bind(positionals, positionals), bind(mode-flag, mode-flag), bind(entry-flag, entry-flag))
+
+# keep only the `mode` and `entry` values that appeared before `--` (or by flag), clearing anything bound from past `--`
+task boot-slots-for
+  take words, like list, like text
+  take mode, like maybe, like text
+  take entry, like maybe, like text
+  like boot-slot-pair
+
+  save scanned, scan-boot-before-dashes(words)
+  fork test, not(scanned/has-dash)
+    hold
+      back make(boot-slot-pair, bind(mode, mode), bind(entry, entry))
+
+  save effective-mode, like maybe, like text
+    read mode
+  save effective-entry, like maybe, like text
+    read entry
+  fork test, and(not(scanned/mode-flag), is-equal(scanned/positionals, 0))
+    hold
+      save effective-mode, make none
+  save need-for-entry, 2
+  fork test, scanned/mode-flag
+    hold
+      save need-for-entry, 1
+  fork test, and(not(scanned/entry-flag), is-below(scanned/positionals, need-for-entry))
+    hold
+      save effective-entry, make none
+  back make(boot-slot-pair, bind(mode, effective-mode), bind(entry, effective-entry))
+
 # `term boot [mode] [entry]`: compile and run the app, in development (`moon`, `dev`, `development`, the default) or
 # production (`star`, `prod`, `production`). line.ts's mapping: the program's arguments are every word after a
 # literal `--` in the process argument vector, and `callBoot` reads the mode and the entry itself (`bootMode`). The
@@ -193,11 +349,12 @@ task boot
   # the project root is READ, not taken: a hook has no `root` argument to pass
   save root, call project-root
   save booted, inspect-verbs-process()
+  save slots, boot-slots-for(booted/arguments, mode, entry)
   call call-boot
     make boot-ask
       bind root, read root
-      bind mode, read mode
-      bind entry, read entry
+      bind mode, read slots/mode
+      bind entry, read slots/entry
       bind env, read env
       bind port, read port
       bind remote, read remote

@@ -1,0 +1,285 @@
+# Composable HTTP middleware pipeline and built-in CORS, CSRF, and security-headers middleware.
+# Pure-Term onion composer and non-clobbering defensive header defaults differentially verified against
+# `hono/secure-headers` (`overwrite: false`) and `tower-http`; platform-native wrappers are tracked in
+# `note/practices/security.md`.
+
+mark draft
+
+load @term/base/list
+  find list
+  find length
+  find get
+
+load @term/base/hash
+  find keys
+
+load @term/base/text
+  find to-lower-case
+
+load ./http
+  find request
+  find response
+  find set-header
+
+load ./cors
+  find cors-options
+  find apply-cors
+  find handle-cors-preflight
+
+load ./csrf
+  find require-csrf
+
+# One middleware layer: receives the incoming `req` and `next` downstream handler, returning a `response`.
+form http-middleware
+  link run
+    like task
+      mark async
+      take req, like request
+      take next
+        like task
+          mark async
+          take incoming, like request
+          like response
+      like response
+
+# Bind one middleware layer around `next` in its own frame so composed closures never share a loop variable.
+task wrap-middleware
+  mark private
+  take layer, like http-middleware
+  take next
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+  send back
+    task run-layer
+      mark async
+      take req, like request
+      like response
+      send back
+        call layer/run
+          read req
+          read next
+          wait true
+
+# Compose `middlewares` around `handler` in onion order: `middlewares[0]` runs first on the request and last on the response.
+task compose-middleware
+  take middlewares
+    like list
+      like http-middleware
+  take handler
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+  save current, read handler
+  save index
+    call subtract
+      call length
+        read middlewares
+      code 1
+  walk test
+    hook test
+      call is-minimum
+        read index
+        code 0
+    hook hold
+      save layer
+        call get
+          read middlewares
+          read index
+      save current
+        call wrap-middleware
+          read layer
+          read current
+      save index
+        call subtract
+          read index
+          code 1
+  send back, read current
+
+# Whether `res/headers` already contains a header matching `name` case-insensitively.
+task has-response-header
+  mark private
+  take res, like response
+  take name, like text
+  like boolean
+  save needle
+    call to-lower-case
+      read name
+  walk list
+    call keys
+      read res/headers
+    hook next
+      take site, name key
+      fork test
+        hook test
+          call is-equal
+            call to-lower-case
+              read key
+            read needle
+        hook hold
+          send back, true
+  send back, false
+
+# Set response header `name` to `value` only when `res/headers` does not already define it (case-insensitively).
+task set-header-if-missing
+  mark private
+  take res, like response
+  take name, like text
+  take value, like text
+  like response
+  fork test
+    hook test
+      call has-response-header
+        read res
+        read name
+    hook hold
+      send back, read res
+  send back
+    call set-header
+      read res
+      read name
+      read value
+
+# Apply standard defensive HTTP response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`)
+# without clobbering headers already set explicitly by a downstream handler or altering `extra-headers`.
+task apply-security-headers
+  take res, like response
+  like response
+  save out
+    call set-header-if-missing
+      read res
+      text <X-Content-Type-Options>
+      text <nosniff>
+  save out
+    call set-header-if-missing
+      read out
+      text <X-Frame-Options>
+      text <DENY>
+  send back
+    call set-header-if-missing
+      read out
+      text <Referrer-Policy>
+      text <strict-origin-when-cross-origin>
+
+# Middleware that attaches `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+# `Referrer-Policy: strict-origin-when-cross-origin` to every downstream response.
+task security-headers-middleware
+  like http-middleware
+  send back
+    make http-middleware
+      bind run
+        task run-security-headers
+          mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+          save answered
+            call next
+              read req
+              wait true
+          send back
+            call apply-security-headers
+              read answered
+
+# Middleware enforcing CORS policy: short-circuits `OPTIONS` preflights and attaches CORS response headers otherwise.
+task cors-middleware
+  take options, like cors-options
+  like http-middleware
+  send back
+    make http-middleware
+      bind run
+        task run-cors
+          mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+          save preflight
+            call handle-cors-preflight
+              read req
+              read options
+          fork case, read preflight
+            case some
+              link early
+              send back, read early
+            case none
+              save answered
+                call next
+                  read req
+                  wait true
+              send back
+                call apply-cors
+                  read req
+                  read answered
+                  read options
+
+# Middleware enforcing signed double-submit CSRF protection on state-changing requests, returning 403 on failure.
+task csrf-middleware
+  take secret, like text
+  take cookie-name
+    like text
+    fall text <__Host-csrf>
+  take header-name
+    like text
+    fall text <x-csrf-token>
+  like http-middleware
+  send back
+    make http-middleware
+      bind run
+        task run-csrf
+          mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+          save allowed, false
+          fork
+            mark unsafe
+            save allowed
+              call require-csrf
+                read req
+                read secret
+                read cookie-name
+                read header-name
+                wait true
+          halt take
+            take problem
+            read problem
+          fork test
+            hook test
+              call not
+                read allowed
+            hook hold
+              save denied
+                make response
+                  bind status, code 403
+                  bind body, text <invalid csrf token>
+              send back
+                call set-header
+                  read denied
+                  text <Content-Type>
+                  text <text/plain; charset=utf-8>
+          send back
+            call next
+              read req
+              wait true

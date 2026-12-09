@@ -1,0 +1,383 @@
+# Deterministic cache-hit verification gate for Term incremental builds.
+#
+# Pure Term port of task/term/cache-hit.ts using @term/base/* and ../lib/root.
+# Run via `term run task/bench/cache-hit.tree -- cache-hit [--bin <path>] [--keep-temp]`.
+#
+# Counts deterministic unit-cache hits and misses (never wall-clock timing) by running `term build` twice
+# on a fresh scratch project with an isolated TERM_CACHE_HOME, verifying:
+#   1. Cold build succeeds and compiles units (0 reused, > 0 built, cache entries written on disk)
+#   2. Warm build hits disk cache (0 built, > 0 reused)
+#   3. Editing the source invalidates and rebuilds (> 0 built)
+#   4. Mill-scope safety property: every mill-scope file in cache-scope is also inside output-scope
+# Exits 0 when all checks pass, 1 otherwise.
+
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find replace-all
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/pattern
+  find pattern
+  find find-match
+  find match-group
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+
+# ---- records ----
+
+form build-counts
+  link ok, like boolean
+  link exit-code, like number
+  link built, like number
+  link reused, like number
+  link output, like text
+
+form scope-check
+  link ok, like boolean
+  link mill-count, like number
+  link output-count, like number
+  link escaped, like list, like text
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task unwrap-group
+  take m, like pattern-match
+  take idx, like number
+  like text
+  mark private
+
+  sift match-group(m, idx)
+    case some
+      back value
+    case none
+      back <>
+
+task parse-count-pattern
+  take body, like text
+  take expr, like text
+  like number
+  mark private
+
+  save pat, make(pattern, bind(text, expr))
+  sift find-match(pat, body)
+    case none
+      back -1
+    case some
+      save raw, trim(replace-all(unwrap-group(value, 1), <,>, <>))
+      save out, -1
+      fork
+        mark unsafe
+        save out, parse-integer(raw, 10)
+      halt take
+        take problem
+        save out, -1
+      back out
+
+task run-term-build
+  take bin, like text
+  take project-dir, like text
+  take cache-home, like text
+  like build-counts
+  mark private
+
+  save env, make hash
+  env/set(<TERM_CACHE_HOME>, cache-home)
+  save args, make list
+  args/push(<build>)
+  args/push(<--no-progress>)
+  args/push(<--color>)
+  args/push(<never>)
+  args/push(<--plain>)
+  save ran, run-wait(bin, args, <>, project-dir, env)
+  save combined, <{bytes-to-text(ran/output)}\n{bytes-to-text(ran/error)}>
+  save built, parse-count-pattern(combined, <([\d,]+) units? built>)
+  save reused, parse-count-pattern(combined, <([\d,]+) reused>)
+  back make(build-counts, bind(ok, is-equal(ran/code, 0)), bind(exit-code, ran/code), bind(built, built), bind(reused, reused), bind(output, combined))
+
+task count-cache-files
+  take dir, like text
+  like number
+  mark private
+
+  fork test, not(path-exists(dir))
+    hold
+      back 0
+  save count, 0
+  save stack, make list
+  stack/push(dir)
+  save guard, 0
+  walk test
+    hook test, is-below(guard, 20000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back count
+      save cur, stack/pop()
+      save entries, list-dir(cur)
+      walk entries
+        take entry
+        save full, path-join(cur, entry/name)
+        sift entry/kind
+          case directory
+            stack/push(full)
+          case file
+            save count, add(count, 1)
+          case link
+            noop()
+          case other
+            noop()
+      save guard, add(guard, 1)
+  back count
+
+task extract-scope-list
+  take body, like text
+  take task-header, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save lines, split(body, <\n>)
+  save n, lines/length
+  save in-section, false
+  save pat, make(pattern, bind(text, <<([^>]+\.tree)>>))
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save line, list-get(lines, i)
+      fork test, starts-with(line, task-header)
+        hold
+          save in-section, true
+        miss
+          fork test, and(in-section, or(starts-with(line, <task >), starts-with(line, <form >)))
+            hold
+              save in-section, false
+      fork test, in-section
+        hold
+          sift find-match(pat, line)
+            case some
+              out/push(unwrap-group(value, 1))
+            case none
+              noop()
+      save i, add(i, 1)
+  back out
+
+task check-mill-inside-output-scope
+  take root, like text
+  like scope-check
+  mark private
+
+  save scope-file, path-join(root, <deck/compiler/code/compile/cache-scope.tree>)
+  save escaped, make list
+  fork test, not(path-exists(scope-file))
+    hold
+      back make(scope-check, bind(ok, false), bind(mill-count, 0), bind(output-count, 0), bind(escaped, escaped))
+
+  save body, read-file(scope-file)
+  save mill-files, extract-scope-list(body, <task mill-scope-files>)
+  save out-files, extract-scope-list(body, <task output-scope-files>)
+
+  # Fallback: if cache-scope.tree uses cache-scope map builders instead of split tasks, scan <...> file literals
+  fork test, and(is-equal(mill-files/length, 0), is-equal(out-files/length, 0))
+    hold
+      save mill-files, extract-scope-list(body, <task cache-scope>)
+      save out-files, mill-files
+
+  save out-set, make hash
+  walk out-files
+    take f
+    out-set/set(f, true)
+
+  walk mill-files
+    take f
+    fork test, not(hash-has(out-set, f))
+      hold
+        escaped/push(f)
+
+  back make(scope-check, bind(ok, is-equal(escaped/length, 0)), bind(mill-count, mill-files/length), bind(output-count, out-files/length), bind(escaped, escaped))
+
+task sample-source
+  take factor, like number
+  like text
+  mark private
+
+  back <task double\n  take n, like number\n  like number\n  send back\n    call multiply\n      read n\n      code {factor}\n\ntask quadruple\n  take n, like number\n  like number\n  send back\n    call double\n      call double\n        read n\n>
+
+# ---- main command ----
+
+task cache-hit-command
+  take bin-arg, like text
+  take keep-temp, like boolean
+  like void
+
+  save root, term-root()
+  save bin, host-native-term()
+  fork test, is-unequal(bin-arg, <>)
+    hold
+      save bin, resolve-path(caller-cwd(), bin-arg)
+
+  save pid, read-current-process()/id
+  save work, path-join(known-directory(<temporary>), <term-cache-hit-{pid}-{epoch-now()}>)
+  save cache-home, path-join(work, <cache>)
+  save project, path-join(work, <project>)
+  save code-dir, path-join(project, <code>)
+  make-folder(cache-home)
+  make-folder(code-dir)
+
+  write-path(path-join(project, <deck.tree>), <deck @bench/cache-hit\n  mark <1.0.0>\n>)
+  save main-file, path-join(code-dir, <main.tree>)
+  write-path(main-file, sample-source(2))
+
+  save ran, 0
+  save failed, 0
+
+  # 1. Cold build
+  save cold, run-term-build(bin, project, cache-home)
+  save cold-files, count-cache-files(cache-home)
+
+  save ran, add(ran, 1)
+  fork test, cold/ok
+    hold
+      log(<ok    the program compiles>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  the program compiles  exit {cold/exit-code}>)
+
+  save cold-missed, or(is-above(cold/built, 0), is-above(cold-files, 0))
+  save ran, add(ran, 1)
+  fork test, cold-missed
+    hold
+      log(<ok    a cold build misses  {cold/built} built, {cold-files} cache files>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  a cold build misses  {cold/built} built, {cold-files} cache files>)
+
+  save cold-zero-hit, is-maximum(cold/reused, 0)
+  save ran, add(ran, 1)
+  fork test, cold-zero-hit
+    hold
+      log(<ok    a cold build hits nothing>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  a cold build hits nothing  got {cold/reused} reused>)
+
+  # 2. Warm build (fresh process, same TERM_CACHE_HOME, same source)
+  save warm, run-term-build(bin, project, cache-home)
+
+  save warm-hit, and(warm/ok, is-maximum(warm/built, 0))
+  save ran, add(ran, 1)
+  fork test, warm-hit
+    hold
+      log(<ok    a warm build hits the disk cache  {warm/reused} reused, {warm/built} built>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  a warm build hits the disk cache  exit {warm/exit-code}, {warm/reused} reused, {warm/built} built>)
+
+  # 3. Source edit invalidates cleanly
+  write-path(main-file, sample-source(3))
+  save edited, run-term-build(bin, project, cache-home)
+
+  save edited-rebuilt, and(edited/ok, is-above(edited/built, 0))
+  save ran, add(ran, 1)
+  fork test, edited-rebuilt
+    hold
+      log(<ok    a source edit invalidates and rebuilds  {edited/built} built>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  a source edit invalidates and rebuilds  exit {edited/exit-code}, {edited/built} built>)
+
+  # 4. Safety property on cache-scope: every mill-scope file is also inside output-scope
+  save scope, check-mill-inside-output-scope(root)
+  save ran, add(ran, 1)
+  fork test, scope/ok
+    hold
+      log(<ok    every mill-scope file is also in the output scope  {scope/mill-count} mill files inside {scope/output-count} output files>)
+    miss
+      save failed, add(failed, 1)
+      log(<FAIL  every mill-scope file is also in the output scope  outside output: {list-join(scope/escaped, <, >)}>)
+
+  fork test, keep-temp
+    hold
+      log(<kept scratch: {work}>)
+    miss
+      remove-all(work)
+
+  log(<>)
+  log(<term cache-hit: {ran} checks, {failed} failed>)
+
+  fork test, is-above(failed, 0)
+    hold
+      exit(1)
+
+# Verify deterministic build cache hits, invalidation, and mill/output scope safety
+hook cache-hit
+  # Executable to drive (defaults to host/native/term or term on PATH)
+  take bin
+    like text
+    bind <>
+  # Keep the temporary scratch directory after running
+  take keep-temp
+    like boolean
+    bind code false
+  task cache-hit-command

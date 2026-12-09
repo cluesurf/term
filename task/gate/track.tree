@@ -1,0 +1,651 @@
+# Pure Term input-tracking protocol and static `.tree` import-closure collector for the gate result cache.
+#
+# Pure Term port of task/term/gate/track.cjs using @term/base/*.
+# Run via `term run task/gate/track.tree -- inspect|closure|record [options]`.
+#
+# Tracking files live under `<TERM_GATE_TRACK>/<pid>-<thread>.txt`, one tab-separated record per line:
+#   h\t<path>\t<digest>   file read with SHA-256 digest of the bytes read
+#   r\t<path>             file read (hashed when stored)
+#   l\t<path>             directory listed
+#   a\t<path>             path checked and found absent
+#   w\t<path>             path written (treated as suite output, excluded from inputs)
+#   s\t<command>          external command spawned (basename)
+#   e\t<entry>            entry source file whose import closure is traced
+#   b\t<entry>            tracked process start marker
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/environment
+  find directory
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find read-bytes
+  find exists, name path-exists
+  find list, name list-dir
+  find write-path
+  find entry-kind
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find char-count
+  find index-of
+  find trim
+  find trim-start
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/json
+  find make-object
+  find make-array
+  find set-field
+  find push-item
+  find from-number
+  find from-text
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+
+# ---- records ----
+
+form track-event
+  link kind, like text
+  link path, like text
+  link digest, like text
+
+form track-summary
+  link ok, like boolean
+  link processes, like number
+  link written, like hash, like text, like boolean
+  link spawned, like list, like text
+  link entries, like list, like text
+  link events, like list, like track-event
+
+form track-writer
+  link dir, like text
+  link file, like text
+  link seen, like hash, like text, like boolean
+  link pending, like list, like text
+  link broken, like boolean
+  link skip-hash, like boolean
+  link skip-exists, like boolean
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task tab-char
+  like text
+  mark private
+  back rune-to-text(9)
+
+task is-off-flag
+  take flag, like text
+  like boolean
+  mark private
+
+  fork test, not(has-variable(<TERM_GATE_TRACK_OFF>))
+    hold
+      back false
+  walk split(variable(<TERM_GATE_TRACK_OFF>), <,>)
+    take item
+    fork test, is-equal(trim(item), flag)
+      hold
+        back true
+  back false
+
+# Format one tracking protocol line (`kind\tresolved` or `kind\tresolved\tdigest`)
+task format-track-line
+  take kind, like text
+  take target, like text
+  take digest, like text
+  like text
+
+  save tab, tab-char()
+  save resolved, target
+  fork test, and(is-unequal(kind, <s>), is-unequal(target, <>))
+    hold
+      save resolved, resolve-path(directory(), target)
+  fork test, is-equal(digest, <>)
+    hold
+      back <{kind}{tab}{resolved}>
+  back <{kind}{tab}{resolved}{tab}{digest}>
+
+# Open a buffered tracker writer for `dir` (creates `<dir>/<pid>-0.txt` on flush)
+task open-track-writer
+  take dir, like text
+  like track-writer
+
+  save info, read-current-process()
+  save file, path-join(dir, <{info/id}-0.txt>)
+  save broken, false
+  fork
+    mark unsafe
+    make-folder(dir)
+  halt take
+    take problem
+    save broken, true
+
+  save seen, make hash
+  save pending, make list
+  back make(track-writer, bind(dir, dir), bind(file, file), bind(seen, seen), bind(pending, pending), bind(broken, broken), bind(skip-hash, is-off-flag(<hash>)), bind(skip-exists, is-off-flag(<exists>)))
+
+# Record one event line into a track-writer (deduplicated; returns updated writer)
+task record-track-event
+  take writer, like track-writer
+  take kind, like text
+  take target, like text
+  take digest, like text
+  like track-writer
+
+  fork test, writer/broken
+    hold
+      back writer
+
+  save use-kind, kind
+  save use-digest, digest
+  fork test, and(is-equal(kind, <h>), writer/skip-hash)
+    hold
+      save use-kind, <r>
+      save use-digest, <>
+  fork test, and(is-equal(kind, <a>), writer/skip-exists)
+    hold
+      back writer
+
+  save line, format-track-line(use-kind, target, use-digest)
+  fork test, hash-has(writer/seen, line)
+    hold
+      back writer
+
+  save next-seen, make hash
+  walk writer/seen/keys()
+    take k
+    next-seen/set(k, true)
+  next-seen/set(line, true)
+
+  save next-pending, make list
+  walk writer/pending
+    take p
+    next-pending/push(p)
+  next-pending/push(line)
+
+  back make(track-writer, bind(dir, writer/dir), bind(file, writer/file), bind(seen, next-seen), bind(pending, next-pending), bind(broken, writer/broken), bind(skip-hash, writer/skip-hash), bind(skip-exists, writer/skip-exists))
+
+# Flush all buffered tracking lines to `<dir>/<pid>-0.txt` (appending to any prior content)
+task flush-track-writer
+  take writer, like track-writer
+  like boolean
+
+  fork test, or(writer/broken, is-equal(writer/pending/length, 0))
+    hold
+      back not(writer/broken)
+
+  save prior, <>
+  fork test, path-exists(writer/file)
+    hold
+      fork
+        mark unsafe
+        save prior, read-file(writer/file)
+      halt take
+        take problem
+        save prior, <>
+
+  save body, <{prior}{list-join(writer/pending, <\n>)}\n>
+  back write-path(writer/file, body)
+
+# ---- reading and parsing track directories ----
+
+task parse-track-line
+  take line, like text
+  like maybe, like track-event
+
+  fork test, is-equal(line, <>)
+    hold
+      back make none
+  save parts, split(line, tab-char())
+  fork test, is-below(parts/length, 2)
+    hold
+      back make none
+  save kind, list-get(parts, 0)
+  save target, list-get(parts, 1)
+  save digest, <>
+  fork test, is-above(parts/length, 2)
+    hold
+      save digest, list-get(parts, 2)
+  fork test, is-equal(kind, <>)
+    hold
+      back make none
+  save ev, make(track-event, bind(kind, kind), bind(path, target), bind(digest, digest))
+  back make(some, ev)
+
+# Read every tracking file under `dir` and return all parsed events, written paths, spawned tools, and entry scripts
+task read-track-directory
+  take dir, like text
+  like track-summary
+
+  save written, make hash
+  save spawned-set, make hash
+  save entries-set, make hash
+  save events, make list
+  save processes, 0
+
+  fork test, not(path-exists(dir))
+    hold
+      save empty-s, make list
+      save empty-e, make list
+      back make(track-summary, bind(ok, false), bind(processes, 0), bind(written, written), bind(spawned, empty-s), bind(entries, empty-e), bind(events, events))
+
+  save dir-entries, make list
+  save ok-read, true
+  fork
+    mark unsafe
+    save dir-entries, list-dir(dir)
+  halt take
+    take problem
+    save ok-read, false
+
+  fork test, not(ok-read)
+    hold
+      save empty-s, make list
+      save empty-e, make list
+      back make(track-summary, bind(ok, false), bind(processes, 0), bind(written, written), bind(spawned, empty-s), bind(entries, empty-e), bind(events, events))
+
+  walk dir-entries
+    take entry
+    sift entry/kind
+      case file
+        save full, path-join(dir, entry/name)
+        save raw, <>
+        fork
+          mark unsafe
+          save raw, read-file(full)
+        halt take
+          take problem
+          save raw, <>
+        walk split(raw, <\n>)
+          take line
+          sift parse-track-line(line)
+            case some
+              save ev, value
+              fork test, is-equal(ev/kind, <w>)
+                hold
+                  written/set(ev/path, true)
+                miss
+                  fork test, is-equal(ev/kind, <b>)
+                    hold
+                      save processes, add(processes, 1)
+                    miss
+                      fork test, is-equal(ev/kind, <s>)
+                        hold
+                          spawned-set/set(ev/path, true)
+                        miss
+                          fork test, is-equal(ev/kind, <e>)
+                            hold
+                              entries-set/set(ev/path, true)
+                            miss
+                              events/push(ev)
+            case none
+              noop()
+      case directory
+        noop()
+      case link
+        noop()
+      case other
+        noop()
+
+  save spawned, list-sort(spawned-set/keys(), from-texts)
+  save entries, list-sort(entries-set/keys(), from-texts)
+  back make(track-summary, bind(ok, true), bind(processes, processes), bind(written, written), bind(spawned, spawned), bind(entries, entries), bind(events, events))
+
+# ---- pure Term .tree static import closure (replaces esbuild metafile) ----
+
+task extract-load-spec
+  take raw-line, like text
+  like text
+  mark private
+
+  save line, trim-start(raw-line)
+  fork test, not(starts-with(line, <load >))
+    hold
+      back <>
+  save rest, trim(substring(line, 5))
+  fork test, starts-with(rest, <\<> )
+    hold
+      back <>
+  save comma, index-of(rest, <,>)
+  fork test, is-minimum(comma, 0)
+    hold
+      save rest, trim(substring(rest, 0, comma))
+  save space, index-of(rest, < >)
+  fork test, is-minimum(space, 0)
+    hold
+      save rest, trim(substring(rest, 0, space))
+  back rest
+
+task try-tree-candidate
+  take base, like text
+  like text
+  mark private
+
+  save f1, <{base}.tree>
+  fork test, path-exists(f1)
+    hold
+      back f1
+  save f2, path-join(base, <base.tree>)
+  fork test, path-exists(f2)
+    hold
+      back f2
+  fork test, and(ends-with(base, <.tree>), path-exists(base))
+    hold
+      back base
+  back <>
+
+task resolve-tree-import
+  take term, like text
+  take from-file, like text
+  take spec, like text
+  like text
+
+  fork test, is-equal(spec, <>)
+    hold
+      back <>
+
+  # Relative import (`./...` or `../...`)
+  fork test, starts-with(spec, <.>)
+    hold
+      save base, resolve-path(path-directory(from-file), spec)
+      back try-tree-candidate(base)
+
+  # Workspace package import (`@term/<pkg>` or `@term/<pkg>/<subpath>`)
+  fork test, starts-with(spec, <@term/>)
+    hold
+      save after, substring(spec, 6)
+      save slash, index-of(after, </>)
+      save pkg, after
+      save sub, <>
+      fork test, is-minimum(slash, 0)
+        hold
+          save pkg, substring(after, 0, slash)
+          save sub, substring(after, add(slash, 1))
+      save pkg-dir, path-join(path-join(term, <deck>), pkg)
+      fork test, not(path-exists(pkg-dir))
+        hold
+          back <>
+      fork test, is-equal(sub, <>)
+        hold
+          save hit, try-tree-candidate(path-join(pkg-dir, <base>))
+          fork test, is-unequal(hit, <>)
+            hold
+              back hit
+          back try-tree-candidate(path-join(pkg-dir, <code>))
+      # Try `deck/<pkg>/code/<sub>` then `deck/<pkg>/<sub>`
+      save hit-code, try-tree-candidate(path-join(path-join(pkg-dir, <code>), sub))
+      fork test, is-unequal(hit-code, <>)
+        hold
+          back hit-code
+      back try-tree-candidate(path-join(pkg-dir, sub))
+
+  back <>
+
+# Walk every static `load` reachable from `entry-file` and return sorted absolute paths of every `.tree` file found
+task collect-tree-closure
+  take term, like text
+  take entry-file, like text
+  like list, like text
+
+  save visited, make hash
+  save queue, make list
+  save abs-entry, resolve-path(term, entry-file)
+  fork test, path-exists(abs-entry)
+    hold
+      visited/set(abs-entry, true)
+      queue/push(abs-entry)
+
+  save idx, 0
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-minimum(idx, queue/length)
+        hold
+          back list-sort(visited/keys(), from-texts)
+      save cur, list-get(queue, idx)
+      save idx, add(idx, 1)
+      save content, <>
+      fork
+        mark unsafe
+        save content, read-file(cur)
+      halt take
+        take problem
+        save content, <>
+      walk split(content, <\n>)
+        take line
+        save spec, extract-load-spec(line)
+        fork test, is-unequal(spec, <>)
+          hold
+            save target, resolve-tree-import(term, cur, spec)
+            fork test, and(is-unequal(target, <>), not(hash-has(visited, target)))
+              hold
+                visited/set(target, true)
+                queue/push(target)
+      save budget, add(budget, 1)
+
+  back list-sort(visited/keys(), from-texts)
+
+# ---- CLI commands ----
+
+task inspect-command
+  take dir, like text
+  take as-json, like boolean
+  like void
+
+  save summary, read-track-directory(dir)
+  fork test, not(summary/ok)
+    hold
+      error(<track: cannot read tracking directory {dir}>)
+      exit(1)
+
+  fork test, as-json
+    hold
+      save obj, make-object()
+      save obj, set-field(obj, <processes>, from-number(summary/processes))
+      save obj, set-field(obj, <events>, from-number(summary/events/length))
+      save obj, set-field(obj, <written>, from-number(summary/written/length))
+      save s-arr, make-array()
+      walk summary/spawned
+        take s
+        save s-arr, push-item(s-arr, from-text(s))
+      save obj, set-field(obj, <spawned>, s-arr)
+      save e-arr, make-array()
+      walk summary/entries
+        take e
+        save e-arr, push-item(e-arr, from-text(e))
+      save obj, set-field(obj, <entries>, e-arr)
+      log(stringify-indented(obj, 2))
+    miss
+      log(<track dir: {dir}>)
+      log(<processes: {summary/processes}, events: {summary/events/length}, written: {summary/written/length}>)
+      fork test, is-above(summary/spawned/length, 0)
+        hold
+          log(<spawned: {list-join(summary/spawned, <, >)}>)
+      fork test, is-above(summary/entries/length, 0)
+        hold
+          log(<entries: {list-join(summary/entries, <, >)}>)
+
+task closure-command
+  take file, like text
+  take dir, like text
+  take commit, like boolean
+  like void
+
+  save term, term-root()
+  save files, collect-tree-closure(term, file)
+  fork test, is-equal(files/length, 0)
+    hold
+      error(<track: entry file not found: {file}>)
+      exit(2)
+
+  fork test, is-unequal(dir, <>)
+    hold
+      fork test, not(commit)
+        hold
+          log(<dry-run: would record {files/length} closure file(s) to {dir} (pass --commit to write)>)
+        miss
+          save writer, open-track-writer(dir)
+          save writer, record-track-event(writer, <b>, file, <>)
+          save writer, record-track-event(writer, <e>, file, <>)
+          walk files
+            take f
+            save digest, <>
+            fork
+              mark unsafe
+              save digest, digest-sha256-bytes-text(read-bytes(f))
+            halt take
+              take problem
+              save digest, <>
+            fork test, is-unequal(digest, <>)
+              hold
+                save writer, record-track-event(writer, <h>, f, digest)
+              miss
+                save writer, record-track-event(writer, <r>, f, <>)
+          save ok, flush-track-writer(writer)
+          fork test, not(ok)
+            hold
+              error(<track: failed to write tracking record in {dir}>)
+              exit(1)
+          log(<recorded {files/length} closure file(s) to {writer/file}>)
+    miss
+      walk files
+        take f
+        log(relative-path(term, f))
+
+task record-command
+  take dir, like text
+  take kind, like text
+  take target, like text
+  take digest, like text
+  take commit, like boolean
+  like void
+
+  save line, format-track-line(kind, target, digest)
+  fork test, not(commit)
+    hold
+      log(<dry-run: {line}>)
+      back
+  save out-dir, dir
+  fork test, is-equal(out-dir, <>)
+    hold
+      fork test, has-variable(<TERM_GATE_TRACK>)
+        hold
+          save out-dir, trim(variable(<TERM_GATE_TRACK>))
+  fork test, is-equal(out-dir, <>)
+    hold
+      error(<track: pass --dir or set TERM_GATE_TRACK to write a tracking record>)
+      exit(2)
+  save writer, open-track-writer(out-dir)
+  save writer, record-track-event(writer, kind, target, digest)
+  save ok, flush-track-writer(writer)
+  fork test, not(ok)
+    hold
+      error(<track: failed to flush record to {writer/file}>)
+      exit(1)
+  log(<wrote {writer/file}>)
+
+# Gate input tracker: inspect track directories, trace .tree closures, or emit tracking records
+hook track
+  # Summarize all tracking files recorded under a tracking directory
+  hook inspect
+    # Path to the tracking directory
+    slot dir
+      like text
+    # Emit JSON summary
+    take json
+      like boolean
+      bind code false
+    task inspect-command
+
+  # Trace the static `.tree` import closure of an entry file
+  hook closure
+    # Entry `.tree` file path
+    slot file
+      like text
+    # Optional tracking directory to emit `h` records into (requires --commit)
+    take dir
+      like text
+      bind <>
+    # Write tracking records into --dir (dry-run reports by default)
+    take commit
+      like boolean
+      bind code false
+    task closure-command
+
+  # Format or append a single tracking protocol line (`h`, `r`, `l`, `a`, `w`, `s`, `e`, `b`)
+  hook record
+    # Tracking directory (defaults to TERM_GATE_TRACK)
+    take dir
+      like text
+      bind <>
+    # Record kind (h, r, l, a, w, s, e, b)
+    take kind
+      like text
+    # Path or command name
+    take target
+      like text
+    # Optional SHA-256 hex digest (for kind `h`)
+    take digest
+      like text
+      bind <>
+    # Actually append to the tracking file (dry-run reports by default)
+    take commit
+      like boolean
+      bind code false
+    task record-command

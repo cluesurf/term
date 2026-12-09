@@ -1591,11 +1591,13 @@ task text-keys-of
 
 # ---- the analyses of one body ----
 
-# the names a function must box in `Rc<RefCell>` because a nested closure assigns to them: an assignment target in a
-# closure body (a variable, or the root of a member target), not one the closure declares or takes, nor a function
+# the names a function must box in `Rc<RefCell>` because a nested closure assigns to them OR because outer scope
+# mutates them after a closure captures them: an assignment target (a variable, or the root of a non-indexed member
+# chain), not one the closure declares or takes, nor a function, nor a non-boxable loop/guard/match binder
 form capture-scan
   mark shared
   link out, like list, like text
+  link captured, like list, like text
 
 task capture-add
   take st, like capture-scan
@@ -1605,6 +1607,15 @@ task capture-add
   fork test, not(has-text(st/out, name))
     hold
       push(st/out, name)
+
+task capture-read-add
+  take st, like capture-scan
+  take name, like text
+  mark private
+
+  fork test, not(has-text(st/captured, name))
+    hold
+      push(st/captured, name)
 
 task no-locals
   like list, like text
@@ -1624,6 +1635,60 @@ task copy-locals
     push(out, one)
   back out
 
+task add-local
+  take locals, like list, like text
+  take name, like text
+  mark private
+
+  fork test, and(is-unequal(name, <>), not(has-text(locals, name)))
+    hold
+      push(locals, name)
+
+task merge-captured
+  take into, like list, like text
+  take added, like list, like text
+  mark private
+
+  walk added
+    take name
+    fork test, not(has-text(into, name))
+      hold
+        push(into, name)
+
+task is-function-type
+  take given, like maybe, like type
+  like boolean
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case function
+          back true
+        miss
+          back false
+    case none
+      back false
+
+task is-plain-member
+  take node, like expression
+  like boolean
+  mark private
+
+  sift node
+    case member
+      link member-target
+      link member-name
+      link member-index
+      sift member-index
+        case some
+          back false
+        case none
+          back true
+    miss
+      back false
+
 task inside-closure
   take st, like capture-scan
   take statements, like list, like statement
@@ -1636,9 +1701,7 @@ task inside-closure
       case let
         link let-name
         link let-init
-        fork test, not(has-text(locals, let-name))
-          hold
-            push(locals, let-name)
+        add-local(locals, let-name)
         capture-expression(st, let-init, locals, true)
       case assign
         link assign-target
@@ -1654,22 +1717,14 @@ task inside-closure
             link variable-name
             link variable-span
             link variable-type
-            save is-function, false
-            sift variable-type
-              case some
-                link known
-                sift known
-                  case function
-                    save is-function, true
-                  miss
-                    save nothing, 0
-              case none
-                save nothing, 0
+            save is-function, is-function-type(variable-type)
             fork test, and(not(has-text(locals, variable-name)), not(is-function))
               hold
                 capture-add(st, variable-name)
+                capture-read-add(st, variable-name)
           miss
             save nothing, 0
+        capture-expression(st, assign-target, locals, true)
         capture-expression(st, assign-value, locals, true)
       case expression
         link expression-expr
@@ -1691,11 +1746,11 @@ task inside-closure
         walk if-branches
           take branch
           capture-expression(st, branch/cond, locals, true)
-          inside-closure(st, branch/body, locals)
+          inside-closure(st, branch/body, copy-locals(locals))
         sift if-otherwise
           case some
             link known
-            inside-closure(st, known, locals)
+            inside-closure(st, known, copy-locals(locals))
           case none
             save nothing, 0
       case match
@@ -1705,35 +1760,44 @@ task inside-closure
         capture-expression(st, match-subject, locals, true)
         walk match-cases
           take arm
-          inside-closure(st, arm/body, locals)
+          save arm-locals, copy-locals(locals)
+          walk arm/binds
+            take bound
+            add-local(arm-locals, bound)
+          inside-closure(st, arm/body, arm-locals)
         sift match-otherwise
           case some
             link known
-            inside-closure(st, known, locals)
+            inside-closure(st, known, copy-locals(locals))
           case none
             save nothing, 0
       case guard
         link guard-body
         link guard-catch
-        inside-closure(st, guard-body, locals)
+        inside-closure(st, guard-body, copy-locals(locals))
         sift guard-catch
           case some
             link clause
-            inside-closure(st, clause/body, locals)
+            save catch-locals, copy-locals(locals)
+            add-local(catch-locals, clause/name)
+            inside-closure(st, clause/body, catch-locals)
           case none
             save nothing, 0
       case while
         link while-cond
         link while-body
         capture-expression(st, while-cond, locals, true)
-        inside-closure(st, while-body, locals)
+        inside-closure(st, while-body, copy-locals(locals))
       case for-each
         link for-item
         link for-index
         link for-iterable
         link for-body
         capture-expression(st, for-iterable, locals, true)
-        inside-closure(st, for-body, locals)
+        save loop-locals, copy-locals(locals)
+        add-local(loop-locals, for-item)
+        add-local(loop-locals, for-index)
+        inside-closure(st, for-body, loop-locals)
       miss
         save nothing, 0
 
@@ -1768,6 +1832,30 @@ task capture-expression
   mark private
 
   sift node
+    case variable
+      link variable-name
+      link variable-span
+      link variable-type
+      fork test, and(in-closure, and(not(has-text(locals, variable-name)), not(is-function-type(variable-type))))
+        hold
+          capture-read-add(st, variable-name)
+    case hole
+      link hole-name
+      link hole-span
+      link hole-type
+      fork test, and(in-closure, and(not(has-text(locals, hole-name)), not(is-function-type(hole-type))))
+        hold
+          capture-read-add(st, hole-name)
+    case template
+      link template-parts
+      walk template-parts
+        take part
+        sift part
+          case value
+            link part-value
+            capture-expression(st, part-value, locals, in-closure)
+          miss
+            save nothing, 0
     case closure
       link closure-params
       link closure-body
@@ -1777,9 +1865,7 @@ task capture-expression
           save inner, copy-locals(locals)
       walk closure-params
         take param
-        fork test, not(has-text(inner, param/name))
-          hold
-            push(inner, param/name)
+        add-local(inner, param/name)
       inside-closure(st, closure-body, inner)
     case call
       link call-callee
@@ -1812,12 +1898,26 @@ task capture-expression
     case record
       link record-name
       link record-fields
+      link record-span
+      link record-type
+      link record-positional
       walk record-fields
         take field
         capture-expression(st, field/value, locals, in-closure)
+      walk record-positional
+        take item
+        capture-expression(st, item, locals, in-closure)
     case member
       link member-target
+      link member-name
+      link member-index
       capture-expression(st, member-target, locals, in-closure)
+      sift member-index
+        case some
+          link idx
+          capture-expression(st, idx, locals, in-closure)
+        case none
+          save nothing, 0
     case await
       link await-expr
       capture-expression(st, await-expr, locals, in-closure)
@@ -1840,6 +1940,7 @@ task capture-expression
 task capture-top
   take st, like capture-scan
   take statements, like list, like statement
+  take blocked, like list, like text
   mark private
 
   walk statements
@@ -1855,6 +1956,23 @@ task capture-top
         link assign-value
         capture-expression(st, assign-target, no-locals(), false)
         capture-expression(st, assign-value, no-locals(), false)
+        # an outer-scope mutation of a variable already captured by an earlier closure boxes it in `Rc<RefCell>`
+        # so the closure observes the updated value (parity with TS lexical closures)
+        save target, assign-target
+        walk test
+          hook test, is-plain-member(target)
+          hook hold
+            save target, member-target-of(target)
+        sift target
+          case variable
+            link variable-name
+            link variable-span
+            link variable-type
+            fork test, and(and(has-text(st/captured, variable-name), not(has-text(blocked, variable-name))), not(is-function-type(variable-type)))
+              hold
+                capture-add(st, variable-name)
+          miss
+            save nothing, 0
       case expression
         link expression-expr
         capture-expression(st, expression-expr, no-locals(), false)
@@ -1872,52 +1990,143 @@ task capture-top
       case if
         link if-branches
         link if-otherwise
+        save before, copy-locals(st/captured)
+        save joined, copy-locals(before)
         walk if-branches
           take branch
+          save st/captured, copy-locals(before)
           capture-expression(st, branch/cond, no-locals(), false)
-          capture-top(st, branch/body)
+          capture-top(st, branch/body, blocked)
+          merge-captured(joined, st/captured)
         sift if-otherwise
           case some
             link known
-            capture-top(st, known)
+            save st/captured, copy-locals(before)
+            capture-top(st, known, blocked)
+            merge-captured(joined, st/captured)
           case none
             save nothing, 0
+        save st/captured, joined
       case match
         link match-subject
         link match-cases
         link match-otherwise
         capture-expression(st, match-subject, no-locals(), false)
+        save before, copy-locals(st/captured)
+        save joined, copy-locals(before)
         walk match-cases
           take arm
-          capture-top(st, arm/body)
+          save st/captured, copy-locals(before)
+          save arm-blocked, copy-locals(blocked)
+          walk arm/binds
+            take bound
+            add-local(arm-blocked, bound)
+          capture-top(st, arm/body, arm-blocked)
+          merge-captured(joined, st/captured)
         sift match-otherwise
           case some
             link known
-            capture-top(st, known)
+            save st/captured, copy-locals(before)
+            capture-top(st, known, blocked)
+            merge-captured(joined, st/captured)
           case none
             save nothing, 0
+        save st/captured, joined
       case guard
         link guard-body
         link guard-catch
-        capture-top(st, guard-body)
+        capture-top(st, guard-body, blocked)
         sift guard-catch
           case some
             link clause
-            capture-top(st, clause/body)
+            save catch-blocked, copy-locals(blocked)
+            add-local(catch-blocked, clause/name)
+            capture-top(st, clause/body, catch-blocked)
           case none
             save nothing, 0
       case while
         link while-cond
         link while-body
+        # two passes over a loop body so a closure created in one turn sees outer mutations from the next turn
         capture-expression(st, while-cond, no-locals(), false)
-        capture-top(st, while-body)
+        capture-top(st, while-body, blocked)
+        capture-expression(st, while-cond, no-locals(), false)
+        capture-top(st, while-body, blocked)
       case for-each
         link for-item
         link for-index
         link for-iterable
         link for-body
         capture-expression(st, for-iterable, no-locals(), false)
-        capture-top(st, for-body)
+        save loop-blocked, copy-locals(blocked)
+        add-local(loop-blocked, for-item)
+        add-local(loop-blocked, for-index)
+        capture-top(st, for-body, loop-blocked)
+        capture-top(st, for-body, loop-blocked)
+      miss
+        save nothing, 0
+
+# collect variable names bound by non-cell constructs (`match` arms, `for-each`, `guard` catch) anywhere in a function
+# so function-wide `cell-vars` never boxes a name that also appears as an unboxed pattern/loop/catch binder
+task collect-non-boxable
+  take statements, like list, like statement
+  take out, like list, like text
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case if
+        link if-branches
+        link if-otherwise
+        walk if-branches
+          take branch
+          collect-non-boxable(branch/body, out)
+        sift if-otherwise
+          case some
+            link known
+            collect-non-boxable(known, out)
+          case none
+            save nothing, 0
+      case match
+        link match-subject
+        link match-cases
+        link match-otherwise
+        walk match-cases
+          take arm
+          walk arm/binds
+            take bound
+            add-local(out, bound)
+          collect-non-boxable(arm/body, out)
+        sift match-otherwise
+          case some
+            link known
+            collect-non-boxable(known, out)
+          case none
+            save nothing, 0
+      case guard
+        link guard-body
+        link guard-catch
+        collect-non-boxable(guard-body, out)
+        sift guard-catch
+          case some
+            link clause
+            add-local(out, clause/name)
+            collect-non-boxable(clause/body, out)
+          case none
+            save nothing, 0
+      case while
+        link while-cond
+        link while-body
+        collect-non-boxable(while-body, out)
+      case for-each
+        link for-item
+        link for-index
+        link for-iterable
+        link for-body
+        add-local(out, for-item)
+        add-local(out, for-index)
+        collect-non-boxable(for-body, out)
       miss
         save nothing, 0
 
@@ -1925,11 +2134,20 @@ task mutated-captures
   take body, like list, like statement
   like list, like text
 
+  save blocked, make list
+  collect-non-boxable(body, blocked)
   save st
     make capture-scan
       bind out, make list
-  capture-top(st, body)
-  back st/out
+      bind captured, make list
+  capture-top(st, body, blocked)
+  save safe, make list
+  walk st/out
+    take name
+    fork test, not(has-text(blocked, name))
+      hold
+        push(safe, name)
+  back safe
 
 # every variable name read or written anywhere in a body, closures and guards included, in the order met
 task used-names

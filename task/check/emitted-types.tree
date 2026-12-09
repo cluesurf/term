@@ -1,0 +1,232 @@
+# Typecheck a directory of emitted TypeScript modules with `tsc --noEmit`.
+#
+# Pure Term port of task/term/check-emitted-types.ts using @term/base/*.
+# Run via `term run task/check/emitted-types.tree -- emitted-types <dir-of-emitted-ts>`.
+#
+# Reports by default and writes nothing, ever. Counts TS2304 undefined-name errors separately from other
+# TypeScript diagnostics, prints up to 40 of each, and exits 0 when clean, 1 on errors, 2 on bad invocation.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/machine
+  find read-platform
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find list, name list-dir
+  find entry-kind
+
+load @term/base/bytes
+  find to-text
+
+load @term/base/text
+  find split
+  find ends-with
+  find contains, name text-contains
+  find index-of
+  find substring
+
+load @term/base/list
+  find list
+  find get, name list-get
+
+load @term/base/hash
+  find hash
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task walk-emitted-ts
+  take start-dir, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork test, not(path-exists(start-dir))
+    hold
+      back out
+
+  save stack, make list
+  stack/push(start-dir)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back out
+      save dir, stack/pop()
+      save entries, list-dir(dir)
+      walk entries
+        take entry
+        save full, path-join(dir, entry/name)
+        sift entry/kind
+          case directory
+            stack/push(full)
+          case file
+            fork test, and(ends-with(entry/name, <.ts>), not(ends-with(entry/name, <.d.ts>)))
+              hold
+                out/push(full)
+          case link
+            fork test, and(ends-with(entry/name, <.ts>), not(ends-with(entry/name, <.d.ts>)))
+              hold
+                out/push(full)
+          case other
+            noop()
+      save budget, add(budget, 1)
+  back out
+
+task tsc-binary
+  take root, like text
+  like text
+  mark private
+
+  save bin-name, <tsc>
+  fork test, is-equal(read-platform(), <win32>)
+    hold
+      save bin-name, <tsc.cmd>
+  save local-tsc, path-join(path-join(path-join(root, <node_modules>), <.bin>), bin-name)
+  fork test, path-exists(local-tsc)
+    hold
+      back local-tsc
+  back <tsc>
+
+task before-open-paren
+  take line, like text
+  like text
+  mark private
+
+  save at, index-of(line, <(>)
+  fork test, is-below(at, 0)
+    hold
+      back line
+  back substring(line, 0, at)
+
+task print-capped
+  take items, like list, like text
+  take cap, like number
+  like void
+  mark private
+
+  save n, items/length
+  save shown, n
+  fork test, is-above(shown, cap)
+    hold
+      save shown, cap
+  save i, 0
+  walk test
+    hook test, is-below(i, shown)
+    hook hold
+      log(<  {list-get(items, i)}>)
+      save i, add(i, 1)
+  fork test, is-above(n, cap)
+    hold
+      log(<  ... and {subtract(n, cap)} more>)
+
+# ---- main command ----
+
+task emitted-types-command
+  take target, like text
+  like void
+
+  fork test, is-equal(target, <>)
+    hold
+      error(<usage: term run task/check/emitted-types.tree -- emitted-types \<dir of emitted .ts\>>)
+      exit(2)
+
+  save resolved, resolve-path(caller-cwd(), target)
+  fork test, not(path-exists(resolved))
+    hold
+      error(<emitted-types: directory not found: {resolved}>)
+      exit(2)
+
+  save files, walk-emitted-ts(resolved)
+  fork test, is-equal(files/length, 0)
+    hold
+      log(<no emitted modules found>)
+      exit(0)
+
+  save root, term-root()
+  save tsc, tsc-binary(root)
+  save args, make list
+  args/push(<--noEmit>)
+  args/push(<--skipLibCheck>)
+  args/push(<--target>)
+  args/push(<es2023>)
+  args/push(<--moduleResolution>)
+  args/push(<bundler>)
+  args/push(<--module>)
+  args/push(<esnext>)
+  walk files
+    take f
+    args/push(f)
+
+  save output, <>
+  fork
+    mark unsafe
+    save ran, run-wait(tsc, args, <>, <>)
+    fork test, is-unequal(ran/code, 0)
+      hold
+        save output, <{to-text(ran/output)}{to-text(ran/error)}>
+  halt take
+    take problem
+    error(<emitted-types: failed to execute {tsc}: install TypeScript or put tsc on PATH>)
+    exit(2)
+
+  save err-lines, make list
+  save missing, make list
+  save other, make list
+  save places, make hash
+
+  walk split(output, <\n>)
+    take line
+    fork test, text-contains(line, <error TS>)
+      hold
+        err-lines/push(line)
+        fork test, text-contains(line, <TS2304>)
+          hold
+            missing/push(line)
+            places/set(before-open-paren(line), true)
+          miss
+            other/push(line)
+
+  log(<{files/length} emitted modules typechecked>)
+  fork test, is-equal(err-lines/length, 0)
+    hold
+      log(<no errors>)
+      exit(0)
+
+  print-capped(missing, 40)
+  print-capped(other, 40)
+
+  log(<>)
+  log(<{missing/length} undefined name(s) across {places/length} module(s), {err-lines/length} error(s) in total>)
+  exit(1)
+
+# Typecheck a directory of emitted TypeScript modules with tsc --noEmit
+hook emitted-types
+  # Directory containing emitted .ts files to check
+  slot target
+    like text
+    bind <>
+  task emitted-types-command

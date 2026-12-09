@@ -1,0 +1,351 @@
+# Fail-open loopback client for the warm compile daemon (`work/serve/compile-daemon.tree`).
+#
+# Reads `<project-root>/.base/@term/code/daemon.json`, verifies the compiler version and project root match, and sends
+# loopback HTTP requests to `http://127.0.0.1:<port>`. Every entry point is strictly fail-open: missing discovery file,
+# `TERM_NO_DAEMON=1`, version mismatch, connection refusal, timeout, non-200 status, or malformed JSON all return `none`,
+# so CLI commands (`term check`, `term build`) fall straight through to normal in-process compilation with zero failure.
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/base/file/blocking
+  find exists, name file-exists
+  find read, name read-file
+
+load @term/base/float
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field, name json-field
+  find set-field, name json-set-field
+  find make-object, name json-make-object
+  find from-text, name json-from-text
+  find from-boolean, name json-from-boolean
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find json-kind
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/network/http
+  find post, name http-post
+
+load @term/base/path
+  find resolve-path
+
+load @term/base/text
+  find to-lower-case
+  find trim
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find severity
+
+load @term/compiler/check/holding
+  find owed
+
+load ../small/home-folder
+  find project-home
+
+load ../tool/show-command
+  find term-version
+
+load ../workers/worker-codec
+  find decode-diagnostics
+  find decode-owed
+  find decode-text-list
+  find json-bool-or
+  find json-int-or
+
+# Discovery record written by a running compile daemon at `<project-root>/.base/@term/code/daemon.json`
+form daemon-info
+  link port, like number
+  link pid, like number
+  link version, like text
+  link root, like text
+
+# Warm single-file check answer from `POST /analyze`
+form daemon-check-result
+  link ok, like boolean
+  link diagnostics, like list, like diagnostic
+
+# Warm incremental project build answer from `POST /build`
+form daemon-build-result
+  link ok, like boolean
+  link compiled, like number
+  link failed, like number
+  link files, like number
+  link built, like number
+  link reused, like number
+  link written, like number
+  link errors, like number
+  link warnings, like number
+  link diagnostics, like list, like diagnostic
+  link open, like list, like text
+  link obligations, like owed
+  link roll-ok, like boolean
+  link roll-exceptions, like number
+  link roll-tasks, like number
+  link roll-routes, like number
+  link roll-tells, like number
+
+# `<project-root>/.base/@term/code/daemon.json`
+task daemon-info-path
+  take root, like text
+  like text
+
+  save parts, like list, like text
+    make list
+  parts/push(<daemon.json>)
+  back project-home(root, parts)
+
+# True when `TERM_NO_DAEMON` opts out of talking to the compile daemon
+task daemon-disabled
+  like boolean
+
+  fork test, not(has-variable(<TERM_NO_DAEMON>))
+    hold
+      back false
+  save raw, to-lower-case(trim(variable(<TERM_NO_DAEMON>)))
+  back or(is-equal(raw, <1>), is-equal(raw, <true>))
+
+# Read a JSON integer field, or -1 when absent or not a number
+task json-whole
+  take obj, like dynamic
+  take key, like text
+  like number
+  mark private
+
+  save val, json-field(obj, key)
+  fork test, is-equal(json-kind(val), <number>)
+    hold
+      back to-number(json-as-number(val))
+  back -1
+
+# Read and validate `<root>/.base/@term/code/daemon.json` against `expected-version` (default `term-version()`) and `root`
+task read-daemon-info-for
+  take root, like text
+  take expected-version, like text
+  like maybe, like daemon-info
+
+  fork
+    mark unsafe
+    save info-path, daemon-info-path(root)
+    fork test, not(file-exists(info-path))
+      hold
+        back make none
+    save raw, read-file(info-path)
+    save parsed, json-parse(raw)
+    fork test, not(json-is-object(parsed))
+      hold
+        back make none
+    save port, json-whole(parsed, <port>)
+    save pid, json-whole(parsed, <pid>)
+    save raw-version, json-field(parsed, <version>)
+    save raw-root, json-field(parsed, <root>)
+    fork test, or(is-below(port, 1), is-above(port, 65535))
+      hold
+        back make none
+    fork test, is-below(pid, 1)
+      hold
+        back make none
+    fork test, or(not(json-is-text(raw-version)), not(json-is-text(raw-root)))
+      hold
+        back make none
+    save version, json-as-text(raw-version)
+    save stored-root, json-as-text(raw-root)
+    fork test, is-unequal(version, expected-version)
+      hold
+        back make none
+    fork test, is-unequal(resolve-path(root, <>), resolve-path(stored-root, <>))
+      hold
+        back make none
+    save info
+      make daemon-info
+        bind port, port
+        bind pid, pid
+        bind version, version
+        bind root, stored-root
+    back make(some, info)
+  halt take
+    take problem
+    back make none
+
+# Read and validate `<root>/.base/@term/code/daemon.json` against the running compiler's `term-version()`
+task read-daemon-info
+  take root, like text
+  like maybe, like daemon-info
+
+  back read-daemon-info-for(root, term-version())
+
+task json-headers
+  like hash, like text, like text
+  mark private
+
+  save headers, like hash, like text, like text
+    make hash
+  headers/set(<content-type>, <application/json>)
+  back headers
+
+task has-error-diagnostic
+  take diagnostics, like list, like diagnostic
+  like boolean
+  mark private
+
+  walk diagnostics
+    take one, like diagnostic
+    sift one/severity
+      case error
+        back true
+      case warning
+        turn next
+      case info
+        turn next
+  back false
+
+# Send loopback `POST http://127.0.0.1:<port>/analyze` for one file on disk; returns `none` on any error or timeout
+task daemon-check-file-at
+  take port, like number
+  take file, like text
+  take timeout-ms, like number, fall 5000
+  like maybe, like daemon-check-result
+  mark async
+
+  fork
+    mark unsafe
+    save payload, json-set-field(json-make-object(), <file>, json-from-text(file))
+    save body, json-stringify(payload)
+    save url, <http://127.0.0.1:{port}/analyze>
+    save res, http-post(url, body, json-headers(), timeout-ms)
+    fork test, is-unequal(res/status, 200)
+      hold
+        back make none
+    save parsed, json-parse(res/body)
+    fork test, not(json-is-object(parsed))
+      hold
+        back make none
+    save raw-diags, json-field(parsed, <diagnostics>)
+    fork test, not(json-is-array(raw-diags))
+      hold
+        back make none
+    save diagnostics, decode-diagnostics(raw-diags)
+    save raw-ok, json-field(parsed, <ok>)
+    save ok, not(has-error-diagnostic(diagnostics))
+    fork test, json-is-boolean(raw-ok)
+      hold
+        save ok, json-as-boolean(raw-ok)
+    save out
+      make daemon-check-result
+        bind ok, ok
+        bind diagnostics, diagnostics
+    back make(some, out)
+  halt take
+    take problem
+    back make none
+
+# Fail-open warm file check via the project's running compile daemon
+task daemon-check-file
+  take root, like text
+  take file, like text
+  like maybe, like daemon-check-result
+  mark async
+
+  fork test, daemon-disabled()
+    hold
+      back make none
+  sift read-daemon-info(root)
+    case some
+      link info
+      back daemon-check-file-at(info/port, file)
+    case none
+      back make none
+
+# Send loopback `POST http://127.0.0.1:<port>/build` for a warm separate incremental build; returns `none` on any error
+task daemon-build-project-at
+  take port, like number
+  take timeout-ms, like number, fall 15000
+  like maybe, like daemon-build-result
+  mark async
+
+  fork
+    mark unsafe
+    save payload, json-set-field(json-make-object(), <separate>, json-from-boolean(true))
+    save body, json-stringify(payload)
+    save url, <http://127.0.0.1:{port}/build>
+    save res, http-post(url, body, json-headers(), timeout-ms)
+    fork test, is-unequal(res/status, 200)
+      hold
+        back make none
+    save parsed, json-parse(res/body)
+    fork test, not(json-is-object(parsed))
+      hold
+        back make none
+    save raw-ok, json-field(parsed, <ok>)
+    save raw-diags, json-field(parsed, <diagnostics>)
+    fork test, or(not(json-is-boolean(raw-ok)), not(json-is-array(raw-diags)))
+      hold
+        back make none
+    save ok, json-as-boolean(raw-ok)
+    save diagnostics, decode-diagnostics(raw-diags)
+    save open, decode-text-list(json-field(parsed, <open>))
+    save obligations, make(owed, bind(total, 0), bind(proven, 0))
+    sift decode-owed(json-field(parsed, <obligations>))
+      case some
+        link decoded-owed
+        save obligations, decoded-owed
+      case none
+        save obligations, obligations
+    save out
+      make daemon-build-result
+        bind ok, ok
+        bind compiled, json-int-or(parsed, <compiled>, 0)
+        bind failed, json-int-or(parsed, <failed>, 0)
+        bind files, json-int-or(parsed, <files>, 0)
+        bind built, json-int-or(parsed, <built>, 0)
+        bind reused, json-int-or(parsed, <reused>, 0)
+        bind written, json-int-or(parsed, <written>, 0)
+        bind errors, json-int-or(parsed, <errors>, 0)
+        bind warnings, json-int-or(parsed, <warnings>, 0)
+        bind diagnostics, diagnostics
+        bind open, open
+        bind obligations, obligations
+        bind roll-ok, json-bool-or(parsed, <rollOk>, false)
+        bind roll-exceptions, json-int-or(parsed, <rollExceptions>, 0)
+        bind roll-tasks, json-int-or(parsed, <rollTasks>, 0)
+        bind roll-routes, json-int-or(parsed, <rollRoutes>, 0)
+        bind roll-tells, json-int-or(parsed, <rollTells>, 0)
+    back make(some, out)
+  halt take
+    take problem
+    back make none
+
+# Fail-open warm incremental project build via the project's running compile daemon
+task daemon-build-project
+  take root, like text
+  like maybe, like daemon-build-result
+  mark async
+
+  fork test, daemon-disabled()
+    hold
+      back make none
+  sift read-daemon-info(root)
+    case some
+      link info
+      back daemon-build-project-at(info/port)
+    case none
+      back make none

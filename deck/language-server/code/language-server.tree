@@ -186,6 +186,10 @@ form document
   # imported closure statements from the last clean compile, kept so error-tolerant partial typing resolves imported
   # forms and task signatures while this file has a syntax or type error
   link last-surface, like list, like statement
+  # import-preamble / body-edit firewall: hash of the contiguous top load/find/comment header and cached resolved
+  # import entries from the last preamble resolution so body-only edits skip re-resolving workspace imports
+  link last-preamble-hash, like text
+  link cached-imports, like hash, like text, like dynamic
 
 # ONE BUILD GRAPH OF A PACKAGE ROOT (decision 098 rule 4): the graph (work/build/build-graph.tree, its memos, its overlay
 # of the editor's unsaved texts, its readers), its store (the machine store, `project-cache`), when it was last asked
@@ -768,11 +772,22 @@ task graph-asked
       save entry/graph/turned, true
       save entry/turned-at, now-ms()
 
+# drop every open document's cached preamble import entries when workspace files or config change on disk
+task clear-preamble-caches
+  take server, like language-server
+  like void
+
+  walk server/documents/values()
+    take open
+    save open/last-preamble-hash, <>
+    open/cached-imports/clear()
+
 # every graph made to turn (a file event reached the server, decision 098 rule 1)
 task turn-graphs
   take server, like language-server
   like void
 
+  clear-preamble-caches(server)
   save entries, make list
   walk server/graphs/values()
     take one
@@ -788,6 +803,7 @@ task turn-graphs-for
   take config-roots, like list, like text
   like void
 
+  clear-preamble-caches(server)
   save entries, make list
   walk server/graphs/values()
     take one
@@ -818,6 +834,7 @@ task renew-graph-readers
   take server, like language-server
   like void
 
+  clear-preamble-caches(server)
   walk server/graphs/values()
     take one
     graph-module/renewReaders(one/graph)
@@ -866,8 +883,9 @@ task matches-disk
     back false
   back is-equal(held, text)
 
-task editor-node-resolver
+task editor-env-resolver
   take at, like text
+  take target-env, like text
   like dynamic
   mark private
 
@@ -878,7 +896,7 @@ task editor-node-resolver
       like text
       back code-root-on-disk(roots, dir)
   save pkg, editor-resolver-of(at, own-module-url(), code-root-of)
-  save env, native-env-of(<node>)
+  save env, native-env-of(target-env)
   back
     task
       take import-path, like text
@@ -892,7 +910,7 @@ task editor-node-resolver
           link known
           save candidates, native-candidates(known, import-path)
         case none
-          save alone, make list(<node>)
+          save alone, make list(target-env)
           save candidates, named-candidates(alone, import-path)
       walk candidates
         take candidate
@@ -904,12 +922,20 @@ task editor-node-resolver
             save skipped, true
       back no-value()
 
-# the build resolver a document's package gives, or for a file outside every package (and a buffer with no file at
-# all, `untitled:`), the stdlib's with its `{platform}` slots filled for node, as `projectResolver` fills them
-task base-resolver
+task editor-node-resolver
+  take at, like text
+  like dynamic
+  mark private
+
+  back editor-env-resolver(at, <node>)
+
+# the build resolver a document's package gives for a chosen target env (`node`, `rust`, `swift`, `kotlin`), or for a
+# file outside every package the stdlib's with `{platform}` slots filled for `target-env`
+task base-resolver-for-env
   take server, like language-server
   take doc, like document
   take root, like text
+  take target-env, like text
   like dynamic
   mark private
 
@@ -922,17 +948,28 @@ task base-resolver
     mark unsafe
     fork test, is-unequal(root, <>)
       hold
-        save made, faces-module/faceProjectResolver(project-module/makeProjectResolver(root, <node>, <>))
+        save made, faces-module/faceProjectResolver(project-module/makeProjectResolver(root, target-env, <>))
       miss
         save at, doc/path
         fork test, is-equal(at, <>)
           hold
             save at, </>
-        save made, editor-node-resolver(at)
+        save made, editor-env-resolver(at, target-env)
   halt take
     take problem
     save made, no-value()
   back made
+
+# the build resolver a document's package gives, or for a file outside every package (and a buffer with no file at
+# all, `untitled:`), the stdlib's with its `{platform}` slots filled for node, as `projectResolver` fills them
+task base-resolver
+  take server, like language-server
+  take doc, like document
+  take root, like text
+  like dynamic
+  mark private
+
+  back base-resolver-for-env(server, doc, root, <node>)
 
 bind is-truthy
   take value, like dynamic
@@ -955,6 +992,52 @@ task resolver-for
 
   back resolver-over(server, doc, base-resolver(server, doc, root))
 
+# Target-aware resolver for on-demand emit previews (`node`, `rust`, `swift`, `kotlin`), without touching `doc/closure`
+task resolver-for-env
+  take server, like language-server
+  take doc, like document
+  take root, like text
+  take target-env, like text
+  like maybe
+    like task
+      take import-path, like text
+      take origin, like text
+      take how, like dynamic
+      like dynamic
+
+  save base, base-resolver-for-env(server, doc, root, target-env)
+  fork test, is-truthy(base)
+    miss
+      back make none
+  save copy
+    make document
+      bind uri, doc/uri
+      bind file, doc/file
+      bind path, doc/path
+      bind text, doc/text
+      bind version, doc/version
+      bind revision, doc/revision
+      bind analyzed, doc/analyzed
+      bind stale, doc/stale
+      bind timer, doc/timer
+      bind view, doc/view
+      bind closure, make hash
+      bind direct, make hash
+      bind published, doc/published
+      bind result-id, doc/result-id
+      bind tokens, doc/tokens
+      bind last-surface, doc/last-surface
+      bind last-preamble-hash, <>
+      bind cached-imports, make hash
+  save resolved
+    task
+      take import-path, like text
+      take origin, like text
+      take how, like dynamic
+      like dynamic
+      back resolve-through(server, copy, base, import-path, origin, how)
+  back make(some, resolved)
+
 # The resolver an analysis compiles with: a caller's own (`ServerOptions.resolve`), else the package graph's kept
 # answers with every unsaved text over its file (decision 098), else, outside every package, the stdlib's as
 # `base-resolver` makes it. Recorded in the document's closure as `resolver-for` records it
@@ -962,6 +1045,23 @@ task analysis-resolver
   take server, like language-server
   take doc, like document
   take entry, like graph-entry
+  like maybe
+    like task
+      take import-path, like text
+      take origin, like text
+      take how, like dynamic
+      like dynamic
+
+  back analysis-resolver-for-preamble(server, doc, entry, false)
+
+# Preamble-aware analysis resolver: when `keep-cached` is true (body-only edit with unchanged preamble hash and no
+# stale dependencies), serves previously resolved import metadata directly from `doc/cached-imports` (still honoring
+# live open editor buffers) without re-running workspace package resolution. When false, refreshes full import resolution.
+task analysis-resolver-for-preamble
+  take server, like language-server
+  take doc, like document
+  take entry, like graph-entry
+  take keep-cached, like boolean
   like maybe
     like task
       take import-path, like text
@@ -977,7 +1077,75 @@ task analysis-resolver
           save base, graph-module/graphResolver(entry/graph, true)
         miss
           save base, base-resolver(server, doc, <>)
-  back resolver-over(server, doc, base)
+  back resolver-over-preamble(server, doc, base, keep-cached)
+
+task import-cache-key
+  take origin, like text
+  take import-path, like text
+  take how, like dynamic
+  like text
+  mark private
+
+  save base-text, <>
+  sift how-base-maybe(how)
+    case some
+      link given
+      save base-text, given
+    case none
+      save nothing, 0
+  back <{origin/length}:{origin}:{import-path/length}:{import-path}:{base-text}>
+
+# a base resolver recorded in a document's closure and direct loads, with optional import-preamble memoization
+task resolver-over-preamble
+  take server, like language-server
+  take doc, like document
+  take base, like dynamic
+  take keep-cached, like boolean
+  like maybe
+    like task
+      take import-path, like text
+      take origin, like text
+      take how, like dynamic
+      like dynamic
+  mark private
+
+  fork test, is-truthy(base)
+    miss
+      back make none
+  fork test, not(keep-cached)
+    hold
+      save doc/closure, make hash
+      save doc/direct, make hash
+      save doc/cached-imports, make hash
+  save wrapped
+    task
+      take import-path, like text
+      take origin, like text
+      take how, like dynamic
+      like dynamic
+      save key, import-cache-key(origin, import-path, how)
+      fork test, and(keep-cached, doc/cached-imports/has(key))
+        hold
+          save cached, doc/cached-imports/get(key)
+          fork test, is-given(cached)
+            miss
+              back no-value()
+          save found-file, source-file(cached)
+          doc/closure/set(found-file, true)
+          fork test, and(is-equal(origin, doc/file), is-equal(doc/direct/has(found-file), false))
+            hold
+              doc/direct/set(found-file, import-path)
+          fork test, server/by-file/has(found-file)
+            hold
+              save open, server/by-file/get(found-file)
+              fork test, is-same(open, doc)
+                miss
+                  back make(source, bind(file, found-file), bind(text, open/text))
+          back cached
+      save resolved, resolve-through(server, doc, base, import-path, origin, how)
+      doc/cached-imports/set(key, resolved)
+      back resolved
+  back make(some, wrapped)
 
 # a base resolver recorded in a document's closure and direct loads, which start over, with every open document's text
 # in place of its file's
@@ -993,19 +1161,7 @@ task resolver-over
       like dynamic
   mark private
 
-  fork test, is-truthy(base)
-    miss
-      back make none
-  save doc/closure, make hash
-  save doc/direct, make hash
-  back
-    make some
-      task
-        take import-path, like text
-        take origin, like text
-        take how, like dynamic
-        like dynamic
-        back resolve-through(server, doc, base, import-path, origin, how)
+  back resolver-over-preamble(server, doc, base, false)
 
 # one question to a document's resolver: the disk's answer, else an open document not yet saved, recorded in the
 # document's closure, and an open document's text in place of its file's
@@ -1092,6 +1248,8 @@ task file-doc
       bind result-id, 0
       bind tokens, make none
       bind last-surface, make list
+      bind last-preamble-hash, <>
+      bind cached-imports, make hash
 
 # THE ONE PLACE A PATH BECOMES A FILE, for every editor feature: definition, document links, `find` targets, a
 # manifest's `code` and `link`. It asks the resolver the compiler is given for this document (the package's
@@ -1122,6 +1280,8 @@ task resolve-module
       bind result-id, doc/result-id
       bind tokens, doc/tokens
       bind last-surface, doc/last-surface
+      bind last-preamble-hash, <>
+      bind cached-imports, make hash
   save entry, ready-graph(server, doc/file)
   save asked, analysis-resolver(server, copy, entry)
   sift asked
@@ -1172,6 +1332,8 @@ task open-document
       bind result-id, 0
       bind tokens, make none
       bind last-surface, make list
+      bind last-preamble-hash, <>
+      bind cached-imports, make hash
   close-document(server, uri)
   server/documents/set(uri, doc)
   fork test, is-unequal(path, <>)

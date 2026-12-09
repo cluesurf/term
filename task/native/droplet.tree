@@ -1,0 +1,305 @@
+# The work droplet as the Linux box a native cask is built and run on.
+#
+# Pure Term port of task/term/cask/droplet.ts using @term/base/* and task/lib/root.tree.
+# Run via `term run task/native/droplet.tree -- droplet --check`.
+#
+# The droplet's address comes from tofu (through zone as land/makefile reads it) or
+# WORK_DROPLET_IP, and is never printed: every returned stream has the droplet address
+# redacted. The SSH key defaults to ~/.ssh/cs-work-droplet-deploy (DROPLET_KEY overrides).
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run
+  find run, name run-command
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/text
+  find split
+  find trim
+  find replace-all
+
+load @term/base/list
+  find list
+  find join, name list-join
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name json-parse
+  find is-array
+  find array-size
+  find array-item
+  find as-text
+
+load ../lib/root
+  find parent-root-required
+  find zone-command
+
+# Cached `root@<address>` once resolved
+host cached-host, make hash
+
+# Result of one remote SSH command with the droplet IP redacted
+form remote-result
+  link status, like number
+  link stdout, like text
+  link stderr, like text
+
+# Where the droplet keeps what this sends it
+task remote-root
+  like text
+
+  back <\$HOME/term-cask>
+
+task droplet-key
+  like text
+  mark private
+
+  fork test, has-variable(<DROPLET_KEY>)
+    hold
+      save given, trim(variable(<DROPLET_KEY>))
+      fork test, is-unequal(given, <>)
+        hold
+          back given
+  save home, <>
+  fork test, has-variable(<HOME>)
+    hold
+      save home, variable(<HOME>)
+  back path-join(home, <.ssh/cs-work-droplet-deploy>)
+
+task land-dir
+  like text
+  mark private
+
+  back resolve-path(parent-root-required(), <land>)
+
+task current-address
+  like text
+  mark private
+
+  save host-key, <host>
+  fork test, cached-host/has(host-key)
+    hold
+      save full, cached-host/{host-key}
+      save parts, split(full, <@>)
+      fork test, is-above(parts/length, 1)
+        hold
+          back parts/{subtract(parts/length, 1)}
+      back full
+  fork test, has-variable(<WORK_DROPLET_IP>)
+    hold
+      back trim(variable(<WORK_DROPLET_IP>))
+  back <>
+
+# Redact only the droplet's own IP address from output text
+task redact
+  take source, like text
+  like text
+
+  save address, current-address()
+  fork test, is-equal(address, <>)
+    hold
+      back source
+  back replace-all(source, address, <<ip\>>)
+
+# Resolve `root@<address>` once from WORK_DROPLET_IP or OpenTofu via zone
+task droplet-host
+  like text
+
+  save host-key, <host>
+  fork test, cached-host/has(host-key)
+    hold
+      back cached-host/{host-key}
+
+  fork test, has-variable(<WORK_DROPLET_IP>)
+    hold
+      save override, trim(variable(<WORK_DROPLET_IP>))
+      fork test, is-unequal(override, <>)
+        hold
+          save found-host, <root@{override}>
+          save cached-host/{host-key}, found-host
+          back found-host
+
+  save land, land-dir()
+  fork test, not(path-exists(land))
+    hold
+      halt <the land directory is not here, so the work droplet cannot be resolved. Set WORK_DROPLET_IP>
+
+  save zcmd, zone-command()
+  save zargs, make list
+  zargs/push(<load>)
+  save p1, <clue>
+  save p2, <surf>
+  save tf-zone, <{p1}{p2}/land/tf>
+  zargs/push(tf-zone)
+  zargs/push(<-->)
+  zargs/push(<sh>)
+  zargs/push(<task/tofu.sh>)
+  zargs/push(<output>)
+  zargs/push(<-json>)
+  zargs/push(<work_droplet_ips>)
+
+  save raw, <>
+  fork
+    mark unsafe
+    save found, run-wait(zcmd, zargs, <>, land)
+    save raw, trim(bytes-to-text(found/output))
+  halt take
+    take problem
+    save raw, <>
+
+  save address, <>
+  fork test, is-unequal(raw, <>)
+    hold
+      fork
+        mark unsafe
+        save parsed, json-parse(raw)
+        fork test, and(is-array(parsed), is-above(array-size(parsed), 0))
+          hold
+            save address, trim(as-text(array-item(parsed, 0)))
+      halt take
+        take problem
+        save address, <>
+
+  fork test, is-equal(address, <>)
+    hold
+      halt <could not resolve the work droplet from tofu. Set WORK_DROPLET_IP>
+
+  save resolved, <root@{address}>
+  save cached-host/{host-key}, resolved
+  back resolved
+
+# Standard non-interactive SSH options using the droplet deploy key
+task ssh-options
+  like list, like text
+
+  save key, droplet-key()
+  fork test, not(path-exists(key))
+    hold
+      halt <the droplet key is not at {key}. Set DROPLET_KEY>
+
+  save opts, make list
+  opts/push(<-i>)
+  opts/push(key)
+  opts/push(<-o>)
+  opts/push(<IdentitiesOnly=yes>)
+  opts/push(<-o>)
+  opts/push(<BatchMode=yes>)
+  opts/push(<-o>)
+  opts/push(<ConnectTimeout=20>)
+  opts/push(<-o>)
+  opts/push(<StrictHostKeyChecking=accept-new>)
+  back opts
+
+# Run one command on the droplet with cargo on PATH; timeout is in milliseconds (default 600000)
+task remote
+  mark async
+  take command, like text
+  take timeout
+    like number
+    fall 600000
+  like remote-result
+
+  save args, ssh-options()
+  args/push(droplet-host())
+  args/push(<export PATH=\$HOME/.cargo/bin:\$PATH; {command}>)
+  save ran, wait run-command(<ssh>, args, bind(directory, <>), bind(limit, timeout))
+  back
+    make remote-result
+      bind status, ran/code
+      bind stdout, redact(ran/output)
+      bind stderr, redact(ran/error)
+
+# Stream a local directory to the droplet as a compressed tar archive over SSH
+task ship
+  mark async
+  take local, like text
+  take remote-dir, like text
+  like void
+
+  save args, make list
+  args/push(<-c>)
+  args/push(<tar -C "\$1" -czf - . | ssh "\$\{@:2\}">)
+  args/push(<_>)
+  args/push(local)
+  walk ssh-options()
+    take opt
+    args/push(opt)
+  args/push(droplet-host())
+  args/push(<mkdir -p {remote-dir} && tar -C {remote-dir} -xzf ->)
+
+  save sent, wait run-command(<sh>, args, bind(directory, <>), bind(limit, 600000))
+  fork test, is-unequal(sent/code, 0)
+    hold
+      halt <shipping {local} to the droplet failed: {redact(sent/error)}>
+
+# Copy one file back from the droplet to `local` via scp; returns true when it succeeded
+task fetch-file
+  mark async
+  take remote-path, like text
+  take local, like text
+  like boolean
+
+  save args, ssh-options()
+  args/push(<{droplet-host()}:{remote-path}>)
+  args/push(local)
+  save got, wait run-command(<scp>, args, bind(directory, <>), bind(limit, 120000))
+  back is-equal(got/code, 0)
+
+task droplet-command
+  mark async
+  take check, like boolean
+  like void
+
+  fork test, not(check)
+    hold
+      log(<usage: term run task/native/droplet.tree -- droplet --check>)
+      back
+
+  save checks, make list
+  checks/push(<<echo "cargo: $(cargo --version 2>/dev/null || echo missing)">>)
+  checks/push(<<echo "gtk4: $(pkg-config --modversion gtk4 2>/dev/null || echo missing)">>)
+  checks/push(<<echo "webkitgtk-6.0: $(pkg-config --modversion webkitgtk-6.0 2>/dev/null || echo missing)">>)
+  checks/push(<<echo "xvfb-run: $(which xvfb-run 2>/dev/null || echo missing)">>)
+  checks/push(<<echo "cores: $(nproc)">>)
+  checks/push(<<echo "memory: $(free -g | awk '/Mem:/ { print $2 }') GB">>)
+  checks/push(<<echo "disk free: $(df -h /root | awk 'NR == 2 { print $4 }')">>)
+
+  save ran, wait remote(list-join(checks, <; >), 60000)
+  save out, trim(ran/stdout)
+  fork test, is-equal(out, <>)
+    hold
+      save out, trim(ran/stderr)
+  log(out)
+  fork test, is-unequal(ran/status, 0)
+    hold
+      exit(1)
+
+# Probe or operate the Linux work droplet used for native cask builds
+hook droplet
+  # Check what Linux cask toolchain packages are installed on the work droplet
+  take check
+    like boolean
+    bind code false
+  task droplet-command
