@@ -47,4 +47,4 @@
 ] @indent.branch
 
 (comment) @indent.ignore
-(raw_text_literal) @indent.ignore
+(grammar_body) @indent.ignore

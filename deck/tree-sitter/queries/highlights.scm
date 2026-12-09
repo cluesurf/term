@@ -8,10 +8,17 @@
 ; ---- Literals ----
 
 (text_literal) @string
-(raw_text_literal) @string
 (escape_sequence) @string.escape
+(rune_literal) @character
 (number_literal) @number
 (boolean_literal) @boolean
+
+(math_literal "$" @punctuation.special)
+(math_literal body: (grammar_body) @string.special)
+
+(grammar_literal "role" @keyword)
+(grammar_literal name: (identifier) @function.builtin)
+(grammar_literal body: (grammar_body) @string)
 
 ((identifier) @constant.builtin
   (#eq? @constant.builtin "void"))

@@ -22,5 +22,5 @@
   (walk_statement)
   (sift_statement)
   (case_clause)
-  (raw_text_literal)
+  (grammar_literal)
 ] @fold
