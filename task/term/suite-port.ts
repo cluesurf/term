@@ -2569,12 +2569,12 @@ function main(): void {
   const file = files[0]
 
   if (!file || files.length > 1) {
-    console.error('usage: suite-port.ts <file.ts> [--out <file.tree>] [--commit] [--json]')
+    console.error('usage: suite-port.ts <file.ts> [--out <file.term>] [--commit] [--json]')
     process.exit(2)
   }
 
   const treeFile =
-    outAt >= 0 ? args[outAt + 1]! : file.replace(/\.ts$/, '.tree')
+    outAt >= 0 ? args[outAt + 1]! : file.replace(/\.ts$/, '.term')
   const converter = new Converter(file, readFileSync(file, 'utf8'))
 
   converter.run()

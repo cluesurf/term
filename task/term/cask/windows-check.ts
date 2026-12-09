@@ -37,11 +37,11 @@ async function main(): Promise<void> {
   }
 
   mkdirSync(OUT, { recursive: true })
-  generateBridge({ page: join(APP, 'page.tree'), out: APP, commit: false })
+  generateBridge({ page: join(APP, 'page.term'), out: APP, commit: false })
   assembleRustBundle({ out: join(OUT, 'windows'), name: 'TermData', target: 'windows' })
   const { project } = await buildRustProgram({
     root: CASK,
-    entry: join(APP, 'main.tree'),
+    entry: join(APP, 'main.term'),
     driver: 'boot(format!("{}/webview", cask::bundle_path()));',
     work: join(OUT, 'work-data-windows'),
     crate: crateOf('TermData'),

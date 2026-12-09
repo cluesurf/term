@@ -1259,8 +1259,8 @@ const NATIVE_ENVS: Record<NativeName, Env> = {
 function packagePath(candidate: string, work: string): string {
   const stdlib = 'deck/base/code/'
   const path = relative(TERM_ROOT, candidate)
-  if (path.startsWith(stdlib)) return `@term/base/${path.slice(stdlib.length).replace(/\.tree$/, '')}`
-  const near = relative(work, candidate).replace(/\.tree$/, '')
+  if (path.startsWith(stdlib)) return `@term/base/${path.slice(stdlib.length).replace(/\.(?:term|tree)$/, '')}`
+  const near = relative(work, candidate).replace(/\.(?:term|tree)$/, '')
   return near.startsWith('.') ? near : `./${near}`
 }
 
@@ -1273,7 +1273,7 @@ const ENVS: Record<string, Env> = {
       const text = readFileSync(candidate, 'utf8')
       const near = relativeLoadOf(candidate, text)
       if (near) fail(`${candidate} loads a relative module (${near}): a browser copy cannot follow it`)
-      writeFileSync(join(work, 'candidate.tree'), text.replace(/^(\s*)case browser$/gm, '$1case node'))
+      writeFileSync(join(work, 'candidate.term'), text.replace(/^(\s*)case browser$/gm, '$1case node'))
       // a browser shim whose code is the node one's (only comments differ) is not copied: a stdlib module in the
       // program's closure that docks the same global would bring the node file in beside the copy, and the two
       // declare every name twice (bit: "The symbol __bitSigned32 has already been declared")
@@ -1391,7 +1391,7 @@ const record = join(work, 'build.json')
 let built: Built | undefined
 if (LOGS.length === 0) {
   const load = env.place(candidate, spec, work)
-  const file = join(work, 'bench.tree')
+  const file = join(work, 'bench.term')
   const typed = env.native !== undefined && !isFloatSpec(spec)
   writeFileSync(
     file,

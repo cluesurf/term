@@ -84,9 +84,9 @@ const CASES: Case[] = [
   { name: 'clean nope', args: ['clean', 'nope'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // unlink and check, native since items term-self-host-001-1411 and 1412: fast non-mutating refusals
   { name: 'unlink', args: ['unlink'], cwd: TERM, runs: RUNS, budget: [10, 15] },
-  { name: 'check missing', args: ['check', 'missing.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'check missing', args: ['check', 'missing.term'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   // build and develop, native since items term-self-host-001-1414 and 1415: fast non-mutating refusals
-  { name: 'build demo.tree', args: ['build', 'demo.tree'], cwd: TERM, runs: RUNS, budget: [10, 15] },
+  { name: 'build demo.term', args: ['build', 'demo.term'], cwd: TERM, runs: RUNS, budget: [10, 15] },
   { name: 'develop --help', args: ['develop', '--help'], cwd: TERM, runs: RUNS, budget: [5, 10] },
   // final 9 native verbs, items term-self-host-001-1413 and 1416: fast non-mutating refusals in empty/root dirs
   { name: 'install --offline', args: ['install', '--offline'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
@@ -94,9 +94,9 @@ const CASES: Case[] = [
   { name: 'remove', args: ['remove'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
   { name: 'audit', args: ['audit'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
   { name: 'publish', args: ['publish'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'test missing', args: ['test', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'run missing', args: ['run', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
-  { name: 'prove missing', args: ['prove', 'missing.tree'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'test missing', args: ['test', 'missing.term'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'run missing', args: ['run', 'missing.term'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
+  { name: 'prove missing', args: ['prove', 'missing.term'], cwd: EMPTY, runs: RUNS, budget: [10, 15] },
   { name: 'synthesize', args: ['synthesize'], cwd: TERM, runs: RUNS, budget: [10, 15] },
 ]
 

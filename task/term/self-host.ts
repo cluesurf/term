@@ -54,7 +54,7 @@ function treeFiles(): string[] {
   const found: string[] = []
 
   const walk = (at: string): void => {
-    if (existsSync(join(at, 'draft.tree'))) {
+    if (existsSync(join(at, 'draft.term')) || existsSync(join(at, 'draft.tree'))) {
       return
     }
 
@@ -86,7 +86,7 @@ function treeFiles(): string[] {
         continue
       }
 
-      if (name.endsWith('.tree')) {
+      if (name.endsWith('.term') || name.endsWith('.tree')) {
         found.push(full)
       }
     }
@@ -165,17 +165,19 @@ function namesInCorpus(): string[] {
 // must treat as ordinary text. The PATHS are the real corpus, so each pattern is answered thousands of times.
 function globCalls(): Call[] {
   const patterns = [
+    '**/*.term',
     '**/*.tree',
     '**/*.ts',
+    '*.term',
     '*.tree',
     'deck/**',
     'deck/*/code/**',
-    'deck/base/code/*.tree',
-    '**/native/**/*.tree',
+    'deck/base/code/*.term',
+    '**/native/**/*.term',
     '**/host/**',
     '?ode/**',
     'deck/????/code/**',
-    '**/draft.tree',
+    '**/draft.term',
     'deck/compiler/code/parser/tree.ts',
     // regular-expression punctuation a glob must NOT interpret
     'deck/compiler+code/**',
@@ -186,7 +188,7 @@ function globCalls(): Call[] {
     // the empty-segment case `**/` exists for
     '**/tree.ts',
     '**',
-    '**/**/*.tree',
+    '**/**/*.term',
   ]
 
   const paths = treeFiles().map(file => relative(TERM, file))

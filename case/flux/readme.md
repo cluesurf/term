@@ -14,12 +14,12 @@ Conway's Game of Life and configurable cellular automata written in pure Term, w
 
 ## Project layout
 
-- [`code/grid.tree`](./code/grid.tree) defines the grid model, rule parser, neighbor step engine, presets, and compile-time proofs.
-- [`code/render.tree`](./code/render.tree) renders ASCII and Unicode half-block frames.
-- [`code/boot.tree`](./code/boot.tree) defines the CLI schema and simulation runner.
-- [`code/view.tree`](./code/view.tree) and [`code/style/look.tree`](./code/style/look.tree) define the interactive web UI and stylesheet.
-- [`code/web.tree`](./code/web.tree) serves the interactive web view.
-- [`test/flux.tree`](./test/flux.tree) tests oscillators, gliders, custom rules, presets, renderers, and reactive views.
+- [`code/grid.term`](./code/grid.term) defines the grid model, rule parser, neighbor step engine, presets, and compile-time proofs.
+- [`code/render.term`](./code/render.term) renders ASCII and Unicode half-block frames.
+- [`code/boot.term`](./code/boot.term) defines the CLI schema and simulation runner.
+- [`code/view.term`](./code/view.term) and [`code/style/look.term`](./code/style/look.term) define the interactive web UI and stylesheet.
+- [`code/web.term`](./code/web.term) serves the interactive web view.
+- [`test/flux.term`](./test/flux.term) tests oscillators, gliders, custom rules, presets, renderers, and reactive views.
 
 ## Sample commands
 
@@ -61,17 +61,17 @@ term run -- flux --preset r-pentomino --steps 60 --animate --delay 80
 Start the interactive web UI:
 
 ```sh
-term run code/web.tree --port 4901
+term run code/web.term --port 4901
 ```
 
 Check types, sandbox purity, formatting, linting, tests, proofs, and compile a native Rust binary:
 
 ```sh
-term check code/grid.tree
-term check --sandbox pure code/grid.tree
+term check code/grid.term
+term check --sandbox pure code/grid.term
 term format --check
 term lint
 term test
 term prove
-term build code/boot.tree --emit rust --compile
+term build code/boot.term --emit rust --compile
 ```

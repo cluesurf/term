@@ -13,7 +13,7 @@ import { compileText, emitTypescript, textRequest } from '@term/compiler/host/po
 import { TERM_ROOT } from './root'
 
 const AT =
-  `${TERM_ROOT}/deck/base/code/range.tree`
+  `${TERM_ROOT}/deck/base/code/range.term`
 
 const LONG = readFileSync(AT, 'utf8')
 
@@ -51,7 +51,7 @@ form range
 
 function emit(text: string, lean: boolean): string {
   const out = compileText({
-    ...textRequest('/gate/code/range.tree', text),
+    ...textRequest('/gate/code/range.term', text),
     leanOf: () => lean,
   })
 

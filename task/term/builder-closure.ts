@@ -93,7 +93,7 @@ function recordPath(raw: string, unitSources: Map<string, string[]>, loaded: Set
   const candidate = normalized.replace(/^deck\/compiler\/host\/port\/code\//, `${code}/`)
 
   if (candidate.startsWith(`${code}/`)) {
-    loaded.add(candidate.slice(code.length + 1).replace(/\.tree$|\.ts$/, ''))
+    loaded.add(candidate.slice(code.length + 1).replace(/\.(?:term|tree)$|\.ts$/, ''))
   }
 }
 
@@ -114,14 +114,14 @@ async function report(): Promise<void> {
   }
 
   const stage0 = (await import(pathToFileURL(bundle).href)) as Stage0Module
-  const file = join(ROOT, 'task', 'port-build.tree')
+  const file = join(ROOT, 'task', 'port-build.term')
   const entry = { file, text: readFileSync(file, 'utf8') }
   const resolve = stage0.projectResolver(ROOT)
   const collected = stage0.collectModules(entry, resolve)
   const compiled = stage0.compile(entry, { resolve, leanOf: stage0.projectLeanOf(ROOT) })
 
   if (!compiled.ok) {
-    console.error('builder-closure: task/port-build.tree does not compile')
+    console.error('builder-closure: task/port-build.term does not compile')
 
     for (const diagnostic of compiled.diagnostics.slice(0, 5)) {
       const at = diagnostic.file
@@ -219,7 +219,7 @@ async function report(): Promise<void> {
 
   const all = walk(code)
   const shown = all.filter(path => loaded.has(path) === inside).sort()
-  const ported = (path: string): boolean => existsSync(join(code, `${path}.tree`))
+  const ported = (path: string): boolean => existsSync(join(code, `${path}.term`)) || existsSync(join(code, `${path}.tree`))
 
   console.log(`the builder loads ${all.filter(path => loaded.has(path)).length} of ${all.length} ${code} .ts files`)
   console.log(`${inside ? 'inside' : 'outside'} the builder (${shown.length}):`)

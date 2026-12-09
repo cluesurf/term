@@ -60,12 +60,12 @@ function walk(dir: string, out: string[]): void {
 
     if (isDir) {
       // `host/` is build output, EXCEPT the @term/data package, which is a directory with its own manifest
-      if (entry === 'host' && !statSync(join(full, 'deck.tree'), { throwIfNoEntry: false })) {
+      if (entry === 'host' && !statSync(join(full, 'deck.term'), { throwIfNoEntry: false }) && !statSync(join(full, 'deck.tree'), { throwIfNoEntry: false })) {
         continue
       }
 
       walk(full, out)
-    } else if (entry === 'deck.tree') {
+    } else if (entry === 'deck.term' || entry === 'deck.tree') {
       out.push(full)
     }
   }

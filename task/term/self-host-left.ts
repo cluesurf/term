@@ -470,13 +470,13 @@ function dockedModules(nodes: ParseNode[]): string[] {
 // SUBJECT: the target's own suite (the header above). Decision 157's census reads so: the deck/package/test suites are the
 // faces' own, and test/compile, test/call, test/deck, test/view and task/ use a face as a helper
 function subjectOf(tree: string, target: string): boolean {
-  const suite = /^deck\/([^/]+)\/test\/.*\.test\.tree$/.exec(tree)
+  const suite = /^deck\/([^/]+)\/test\/.*\.test\.(?:term|tree)$/.exec(tree)
 
   if (suite !== null) {
     return target.startsWith(`deck/${suite[1]}/`)
   }
 
-  const own = /^test\/(.+)\.tree$/.exec(tree)
+  const own = /^test\/(.+)\.(?:term|tree)$/.exec(tree)
   const module = /^deck\/[^/]+\/code\/(.+)\.ts$/.exec(target)
 
   return own !== null && module !== null && own[1] === module[1]
@@ -795,8 +795,8 @@ function walk(root: Root, dir: string, out: File[], apart: Array<{ path: string;
       continue
     }
 
-    // a `.tree` is never counted, but its docks are importer edges
-    if (name.endsWith('.tree')) {
+    // a `.term` / `.tree` is never counted, but its docks are importer edges
+    if (name.endsWith('.term') || name.endsWith('.tree')) {
       trees.push(full)
       continue
     }
@@ -983,7 +983,7 @@ function resolveImport(spec: string, from: string): Resolved {
   for (const base of bases) {
     const stem = base.replace(/\.(m?js|ts)$/, '')
 
-    if (base.endsWith('.tree') ? existsSync(base) : existsSync(`${stem}.tree`)) {
+    if ((base.endsWith('.term') || base.endsWith('.tree')) ? existsSync(base) : (existsSync(`${stem}.term`) || existsSync(`${stem}.tree`))) {
       return { file: null, port: true, target: base }
     }
   }
@@ -1123,7 +1123,8 @@ function classify(file: File): Bucket {
     return floor ?? 'unported'
   }
 
-  const tree = file.abs.replace(/\.(ts|mts|mjs|js)$/, '.tree')
+  const termTwin = file.abs.replace(/\.(ts|mts|mjs|js)$/, '.term')
+  const tree = existsSync(termTwin) ? termTwin : file.abs.replace(/\.(ts|mts|mjs|js)$/, '.tree')
 
   if (existsSync(tree) && !isDraft(tree)) {
     return 'twin'

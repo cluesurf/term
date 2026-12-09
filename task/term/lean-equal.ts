@@ -101,8 +101,8 @@ function trees(dir: string, out: string[]): void {
     return
   }
 
-  // a draft.tree shelves its directory and everything under it
-  if (existsSync(join(dir, 'draft.tree'))) {
+  // a draft.term shelves its directory and everything under it
+  if (existsSync(join(dir, 'draft.term')) || existsSync(join(dir, 'draft.tree'))) {
     return
   }
 
@@ -120,18 +120,18 @@ function trees(dir: string, out: string[]): void {
 
     if (stat.isDirectory()) {
       trees(full, out)
-    } else if (name.endsWith('.tree') && name !== 'draft.tree') {
+    } else if ((name.endsWith('.term') || name.endsWith('.tree')) && name !== 'draft.term' && name !== 'draft.tree') {
       out.push(full)
     }
   }
 }
 
-// the package a file builds in: the nearest directory above it with a deck.tree
+// the package a file builds in: the nearest directory above it with a deck.term
 function rootOf(file: string): string {
   let dir = dirname(file)
 
   while (dir !== dirname(dir)) {
-    if (existsSync(join(dir, 'deck.tree'))) {
+    if (existsSync(join(dir, 'deck.term')) || existsSync(join(dir, 'deck.tree'))) {
       return dir
     }
 

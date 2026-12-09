@@ -19,7 +19,7 @@ const commit = argv.includes('--commit')
 const check = argv.includes('--check')
 
 if (!pageArg) {
-  console.error('usage: pnpm term:cask-generate --page <page.tree> [--out <dir>] [--commit | --check]')
+  console.error('usage: pnpm term:cask-generate --page <page.term> [--out <dir>] [--commit | --check]')
   process.exit(2)
 }
 

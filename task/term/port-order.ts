@@ -213,7 +213,7 @@ const order = groups
   .map((group, i) => ({ group, level: level[i] }))
   .sort((a, b) => a.level - b.level || a.group[0].localeCompare(b.group[0]))
 
-const ported = (file: string): boolean => existsSync(file.replace(/\.tsx?$/, '.tree'))
+const ported = (file: string): boolean => existsSync(file.replace(/\.tsx?$/, '.term')) || existsSync(file.replace(/\.tsx?$/, '.tree'))
 
 if (flat) {
   for (const { group } of order) {
