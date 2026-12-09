@@ -1,0 +1,404 @@
+# Measure version-dispatch startup overhead for `term --version` across bare, no-request, satisfied, and handoff cases.
+#
+# Pure Term port of task/term/need-bench.ts using @term/base/* and ../lib/root.
+# Run via `term run task/bench/need.tree -- need-bench [--runs <n>] [--bin <path>] [--payload <tar.gz>]`.
+#
+# Runs interleaved rounds (1 unmeasured warmup + N measured starts per case) inside isolated scratch HOME
+# directories, judging fastest and median latency against budgets (+5 ms no-request, +15 ms satisfied, +150 ms handoff).
+# Cleans up scratch directories on exit. Exits 1 when any case exceeds its budget or mismatches expected version.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/machine
+  find count-cores
+  find read-platform
+  find read-architecture
+  find read-load-average
+  find read-processor-model
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find trim
+  find pad-right
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-numbers
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name json-parse
+  find field-text
+  find make-object
+  find set-field
+  find from-text
+  find from-boolean
+  find stringify, name json-stringify
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+
+# ---- records ----
+
+form dispatch-case
+  link name, like text
+  link bin, like text
+  link cwd, like text
+  link home, like text
+  link expect, like text
+  link budget-ms, like number
+
+# ---- helpers ----
+
+task format-tenths
+  take value, like float
+  like text
+  mark private
+
+  save scaled, to-number(round(multiply(value, 10.0)))
+  save sign, <>
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, <->
+      save scaled, subtract(0, scaled)
+  save whole, divide(scaled, 10)
+  save frac, modulo(scaled, 10)
+  back <{sign}{whole}.{frac}>
+
+task platform-tag
+  like text
+  mark private
+
+  save p, read-platform()
+  fork test, is-equal(p, <win32>)
+    hold
+      save p, <windows>
+  back <{p}-{read-architecture()}>
+
+task read-package-version
+  take root, like text
+  like text
+  mark private
+
+  save pkg-path, path-join(root, <package.json>)
+  fork test, path-exists(pkg-path)
+    hold
+      save parsed, json-parse(read-file(pkg-path))
+      save v, trim(field-text(parsed, <version>))
+      fork test, is-unequal(v, <>)
+        hold
+          back v
+  back <3.0.0>
+
+task run-tar-extract
+  take archive, like text
+  take dest, like text
+  like boolean
+  mark private
+
+  make-folder(dest)
+  save args, make list
+  args/push(<-xzf>)
+  args/push(archive)
+  args/push(<-C>)
+  args/push(dest)
+  save ran, run-wait(<tar>, args, <>, <>)
+  back is-equal(ran/code, 0)
+
+task write-project-deck
+  take dir, like text
+  take need-version, like text
+  like void
+  mark private
+
+  make-folder(dir)
+  save body, <deck @bench/app\n  mark <1.0.0>\n>
+  fork test, is-unequal(need-version, <>)
+    hold
+      save body, <{body}  need @term/code, mark <{need-version}>\n>
+  write-path(path-join(dir, <deck.tree>), body)
+
+task fastest-ns
+  take times, like list, like number
+  like number
+  mark private
+
+  save sorted, list-sort(times, from-numbers)
+  fork test, is-equal(sorted/length, 0)
+    hold
+      back 0
+  back list-get(sorted, 0)
+
+task median-ns
+  take times, like list, like number
+  like number
+  mark private
+
+  save sorted, list-sort(times, from-numbers)
+  save n, sorted/length
+  fork test, is-equal(n, 0)
+    hold
+      back 0
+  back list-get(sorted, divide(n, 2))
+
+task measure-case-once
+  take c, like dispatch-case
+  like number
+  mark private
+
+  save env, make hash
+  env/set(<HOME>, c/home)
+  env/set(<TERM_NEED>, <local>)
+  env/set(<TERM_VERSION>, <>)
+  save args, make list
+  args/push(<--version>)
+  save started, read-nanoseconds()
+  save ran, run-wait(c/bin, args, <>, c/cwd, env)
+  save elapsed, subtract(read-nanoseconds(), started)
+  save out, trim(bytes-to-text(ran/output))
+  fork test, and(is-unequal(c/expect, <>), is-unequal(out, c/expect))
+    hold
+      save err, trim(bytes-to-text(ran/error))
+      error(<need-bench: {c/name}: printed "{out}" (stderr: "{err}"), expected "{c/expect}">)
+      exit(1)
+  back elapsed
+
+# ---- main command ----
+
+task need-bench-command
+  take runs, like number
+  take bin-arg, like text
+  take payload-arg, like text
+  like void
+
+  save root, term-root()
+  save version, read-package-version(root)
+  save other-version, <99.0.0>
+  save plat, platform-tag()
+
+  save bin, host-native-term()
+  fork test, is-unequal(bin-arg, <>)
+    hold
+      save bin, resolve-path(caller-cwd(), bin-arg)
+
+  save pid, read-current-process()/id
+  save scratch, path-join(known-directory(<temporary>), <term-need-bench-{pid}-{epoch-now()}>)
+  save empty-home, path-join(scratch, <empty>)
+  save handoff-home, path-join(scratch, <home>)
+  save outside, path-join(scratch, <outside>)
+  save satisfied, path-join(scratch, <satisfied>)
+  save handoff, path-join(scratch, <handoff>)
+  make-folder(empty-home)
+  make-folder(handoff-home)
+
+  save payload, path-join(path-join(path-join(root, <tmp>), <release>), path-join(version, <term-{plat}.tar.gz>))
+  fork test, is-unequal(payload-arg, <>)
+    hold
+      save payload, resolve-path(caller-cwd(), payload-arg)
+
+  save active-bin, bin
+  save active-version, version
+  save handoff-expect, version
+
+  fork test, path-exists(payload)
+    hold
+      save here-dir, path-join(scratch, <payload>)
+      fork test, run-tar-extract(payload, here-dir)
+        hold
+          save unpacked-bin, path-join(path-join(here-dir, <term>), <term>)
+          fork test, path-exists(unpacked-bin)
+            hold
+              save active-bin, unpacked-bin
+          save other-dir, path-join(path-join(handoff-home, <.base/@term/code/code>), other-version)
+          run-tar-extract(payload, other-dir)
+          save pkg-obj, make-object()
+          save pkg-obj, set-field(pkg-obj, <name>, from-text(<@cluesurf/term>))
+          save pkg-obj, set-field(pkg-obj, <version>, from-text(other-version))
+          save pkg-obj, set-field(pkg-obj, <type>, from-text(<module>))
+          save pkg-obj, set-field(pkg-obj, <private>, from-boolean(true))
+          make-folder(path-join(other-dir, <term>))
+          write-path(path-join(path-join(other-dir, <term>), <package.json>), <{json-stringify(pkg-obj)}\n>)
+          save zeros, repeat(<0>, 64)
+          write-path(path-join(other-dir, <install.tree>), <install\n  code <{other-version}>\n  form <{plat}>\n  hash <sha256:{zeros}>\n>)
+          save handoff-expect, other-version
+
+  # Probe live --version output from active-bin so version check stays truthful for any binary
+  save vargs, make list
+  vargs/push(<--version>)
+  save vran, run-wait(active-bin, vargs, <>, root)
+  save live-version, trim(bytes-to-text(vran/output))
+  fork test, is-unequal(live-version, <>)
+    hold
+      save active-version, live-version
+      fork test, is-equal(handoff-expect, version)
+        hold
+          save handoff-expect, live-version
+
+  write-project-deck(outside, <>)
+  write-project-deck(satisfied, active-version)
+  write-project-deck(handoff, handoff-expect)
+
+  save bare-case, make(dispatch-case, bind(name, <bare>), bind(bin, active-bin), bind(cwd, outside), bind(home, empty-home), bind(expect, active-version), bind(budget-ms, 0))
+  save no-req-case, make(dispatch-case, bind(name, <no request>), bind(bin, active-bin), bind(cwd, outside), bind(home, empty-home), bind(expect, active-version), bind(budget-ms, 5))
+  save sat-case, make(dispatch-case, bind(name, <satisfied>), bind(bin, active-bin), bind(cwd, satisfied), bind(home, empty-home), bind(expect, active-version), bind(budget-ms, 15))
+  save hand-case, make(dispatch-case, bind(name, <handoff>), bind(bin, active-bin), bind(cwd, handoff), bind(home, handoff-home), bind(expect, handoff-expect), bind(budget-ms, 150))
+
+  save bare-times, make list
+  save no-req-times, make list
+  save sat-times, make list
+  save hand-times, make list
+
+  save total-rounds, add(runs, 1)
+  save round, 0
+  walk test
+    hook test, is-below(round, total-rounds)
+    hook hold
+      save t0, measure-case-once(bare-case)
+      save t1, measure-case-once(no-req-case)
+      save t2, measure-case-once(sat-case)
+      save t3, measure-case-once(hand-case)
+      fork test, is-above(round, 0)
+        hold
+          bare-times/push(t0)
+          no-req-times/push(t1)
+          sat-times/push(t2)
+          hand-times/push(t3)
+      save round, add(round, 1)
+
+  save floor-ms, divide(to-decimal(fastest-ns(bare-times)), 1000000.0)
+  save bare-med, divide(to-decimal(median-ns(bare-times)), 1000000.0)
+  save load-str, format-tenths(read-load-average())
+  save cpu-model, read-processor-model()
+
+  log(<term need-bench: term {active-version}, {active-bin}, {cpu-model}, {runs} starts each>)
+  log(<  load average {load-str} on {count-cores()} cores>)
+  log(<  bare        fastest {format-tenths(floor-ms)} ms, median {format-tenths(bare-med)} ms  {active-bin} --version>)
+
+  save over, 0
+
+  # no request
+  save nr-fast, divide(to-decimal(fastest-ns(no-req-times)), 1000000.0)
+  save nr-med, divide(to-decimal(median-ns(no-req-times)), 1000000.0)
+  save nr-add, subtract(nr-fast, floor-ms)
+  save nr-sign, <>
+  fork test, is-minimum(nr-add, 0.0)
+    hold
+      save nr-sign, <+>
+  save nr-ok, is-maximum(nr-add, 5.0)
+  save nr-tag, <ok>
+  fork test, not(nr-ok)
+    hold
+      save over, add(over, 1)
+      save nr-tag, <OVER>
+  log(<  {pad-right(<no request>, 10, < >)}  fastest {format-tenths(nr-fast)} ms, median {format-tenths(nr-med)} ms  {nr-sign}{format-tenths(nr-add)} ms over bare, budget 5 ms  {nr-tag}>)
+
+  # satisfied
+  save st-fast, divide(to-decimal(fastest-ns(sat-times)), 1000000.0)
+  save st-med, divide(to-decimal(median-ns(sat-times)), 1000000.0)
+  save st-add, subtract(st-fast, floor-ms)
+  save st-sign, <>
+  fork test, is-minimum(st-add, 0.0)
+    hold
+      save st-sign, <+>
+  save st-ok, is-maximum(st-add, 15.0)
+  save st-tag, <ok>
+  fork test, not(st-ok)
+    hold
+      save over, add(over, 1)
+      save st-tag, <OVER>
+  log(<  {pad-right(<satisfied>, 10, < >)}  fastest {format-tenths(st-fast)} ms, median {format-tenths(st-med)} ms  {st-sign}{format-tenths(st-add)} ms over bare, budget 15 ms  {st-tag}>)
+
+  # handoff
+  save ho-fast, divide(to-decimal(fastest-ns(hand-times)), 1000000.0)
+  save ho-med, divide(to-decimal(median-ns(hand-times)), 1000000.0)
+  save ho-add, subtract(ho-fast, floor-ms)
+  save ho-sign, <>
+  fork test, is-minimum(ho-add, 0.0)
+    hold
+      save ho-sign, <+>
+  save ho-ok, is-maximum(ho-add, 150.0)
+  save ho-tag, <ok>
+  fork test, not(ho-ok)
+    hold
+      save over, add(over, 1)
+      save ho-tag, <OVER>
+  log(<  {pad-right(<handoff>, 10, < >)}  fastest {format-tenths(ho-fast)} ms, median {format-tenths(ho-med)} ms  {ho-sign}{format-tenths(ho-add)} ms over bare, budget 150 ms  {ho-tag}>)
+
+  save within, subtract(3, over)
+  log(<>)
+  log(<term need-bench: {within} of 3 within budget>)
+
+  remove-all(scratch)
+
+  fork test, is-above(over, 0)
+    hold
+      exit(1)
+
+# Benchmark version-dispatch startup latency for `term --version`
+hook need-bench
+  # Measured starts per case after one warmup round
+  take runs
+    like number
+    bind code 40
+  # Executable to benchmark (defaults to host/native/term or term on PATH)
+  take bin
+    like text
+    bind <>
+  # Optional release tarball payload to unpack and test against
+  take payload
+    like text
+    bind <>
+  task need-bench-command

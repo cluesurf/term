@@ -22,6 +22,7 @@
 load @term/base/list
   find list
   find get
+  find join
 
 load @term/base/maybe
   find maybe
@@ -127,6 +128,10 @@ load ./language-server
 
 load ./document-analysis
   find settled
+
+load ./proof-state
+  find rule-statuses
+  find proof-badge
 
 load ./server-reply
   find respond
@@ -305,11 +310,15 @@ task is-keyword
 
 # The hover popover as markdown. A definition under the cursor renders its full signature (a call shows
 # `greet(name: text) -> text`, a form or mask its head and members); any other expression renders its inferred type.
+# Optional semantic metadata (proof status, effects, sole ownership) and doc prose follow concisely.
 # The `tree` fence (the language id this extension registers) lets the editor color the popover.
 task hover-markdown
   take def, like maybe, like shown-definition
   take type, like maybe, like text
   take note, like maybe, like text
+  take extra
+    like maybe, like text
+    fall make none
   like maybe, like text
 
   sift def
@@ -321,15 +330,24 @@ task hover-markdown
         hold
           save value, <{name}: {shown/detail}>
       save tail, <>
+      sift extra
+        case some
+          link meta
+          fork test, is-unequal(meta, <>)
+            hold
+              save tail, <\n\n{meta}>
+        case none
+          save skipped, true
       sift note
         case some
           link prose
           fork test, is-unequal(prose, <>)
             hold
-              save tail, <\n\n{prose}>
+              save tail, <{tail}\n\n{prose}>
         case none
           save skipped, true
-      back make(some, <```tree\n{value}\n```{tail}>)
+      save rendered, <```tree\n{value}\n```{tail}>
+      back make(some, rendered)
     case none
       save skipped, true
   sift type
@@ -337,10 +355,144 @@ task hover-markdown
       link shown-type
       fork test, is-unequal(shown-type, <>)
         hold
-          back make(some, <```tree\n{shown-type}\n```>)
+          save rendered, <```tree\n{shown-type}\n```>
+          back make(some, rendered)
     case none
       save skipped, true
   back make none
+
+task collect-sole-forms
+  take program, like list, like statement
+  like hash, like text, like boolean
+  mark private
+
+  save out, make hash
+  walk program
+    take stmt
+    sift stmt
+      case record-type
+        fork test, is-equal(sole, true)
+          hold
+            out/set(name, true)
+      miss
+        save nothing, 0
+  back out
+
+task push-unique-text
+  take items, like list, like text
+  take seen, like hash, like text, like boolean
+  take value, like text
+  like void
+  mark private
+
+  fork test, or(is-equal(value, <>), seen/has(value))
+    hold
+      send back
+  seen/set(value, true)
+  push(items, value)
+
+# Concise semantic metadata for hover: live proof status on `rule`, declared effects (`async`, `halt <exc>`,
+# `mark roam`) and `mark sole` ownership info on `task` and `form`.
+task semantic-hover-extra
+  take view, like document-view
+  take def, like maybe, like shown-definition
+  like maybe, like text
+  mark private
+
+  sift def
+    case none
+      back make none
+    case some
+      link shown
+      save lines, make list
+      fork test, is-equal(shown/kind, <function>)
+        hold
+          fork test, or(view/typed, is-above(view/diagnostics/length, 0))
+            hold
+              save statuses, rule-statuses(view/program, view/inner, view/map, view/diagnostics)
+              save rule-key, written-name(shown/name)
+              fork test, statuses/has(rule-key)
+                hold
+                  save found-status, statuses/get(rule-key)
+                  save maybe-status, make(some, found-status)
+                  sift proof-badge(maybe-status)
+                    case some
+                      link badge
+                      push(lines, <Proof: {badge}>)
+                    case none
+                      save nothing, 0
+          save sole-forms, collect-sole-forms(view/program)
+          walk view/program
+            take stmt
+            sift stmt
+              case function
+                fork test, is-equal(name, shown/name)
+                  hold
+                    save effects, make list
+                    save seen-effects, make hash
+                    fork test, is-equal(async, true)
+                      hold
+                        push-unique-text(effects, seen-effects, <async>)
+                    walk raises
+                      take exc
+                      push-unique-text(effects, seen-effects, <halt {written-name(exc)}>)
+                    fork test, is-equal(roam, true)
+                      hold
+                        push-unique-text(effects, seen-effects, <mark roam>)
+                    fork test, is-above(effects/length, 0)
+                      hold
+                        push(lines, <Effects: {join(effects, <, >)}>)
+                    save sole-used, make list
+                    save seen-sole, make hash
+                    walk params
+                      take param
+                      sift param/type
+                        case some
+                          link given
+                          save referenced, make list
+                          collect-type-names(given, referenced)
+                          walk referenced
+                            take type-name
+                            fork test, sole-forms/has(type-name)
+                              hold
+                                push-unique-text(sole-used, seen-sole, written-name(type-name))
+                        case none
+                          save nothing, 0
+                    sift result
+                      case some
+                        link given
+                        save referenced, make list
+                        collect-type-names(given, referenced)
+                        walk referenced
+                          take type-name
+                          fork test, sole-forms/has(type-name)
+                            hold
+                              push-unique-text(sole-used, seen-sole, written-name(type-name))
+                      case none
+                        save nothing, 0
+                    fork test, is-above(sole-used/length, 0)
+                      hold
+                        push(lines, <Ownership: mark sole ({join(sole-used, <, >)})>)
+                    halt
+              miss
+                save nothing, 0
+      fork test, is-equal(shown/kind, <type>)
+        hold
+          walk view/program
+            take stmt
+            sift stmt
+              case record-type
+                fork test, and(is-equal(name, shown/name), is-equal(sole, true))
+                  hold
+                    push(lines, <Ownership: mark sole>)
+                    halt
+              miss
+                save nothing, 0
+      fork test, is-equal(lines/length, 0)
+        hold
+          back make none
+      save joined, join(lines, <\n\n>)
+      back make(some, joined)
 
 task local-named
   take named, like named-symbol
@@ -1214,7 +1366,8 @@ task hover
                   save skipped, true
             case none
               save skipped, true
-          sift hover-markdown(def, type, note)
+          save extra, semantic-hover-extra(view, def)
+          sift hover-markdown(def, type, note, extra)
             case some
               link value
               save answer, make(hover-answer, bind(contents, make(markdown-content, bind(kind, <markdown>), bind(value, value))))

@@ -1,0 +1,718 @@
+# Canonical text of a value, the first differing path of two values, and a unified diff of two texts.
+# The pair runner (task/pair/pair.tree) and pair-diff-check (task/pair/diff-check.tree) compare through these,
+# so one definition of equal holds for every pair.
+#
+# Pure Term port of task/term/pair/canon.ts using @term/base/*.
+#
+# Canonical text is JSON with keys sorted by code unit order at every level, written one leaf per line
+# so a diff points directly at the leaf. Past diff-limit (1,000,000 chars) on either side, unified-diff
+# emits SHA-256 digests, line/char counts, first differing path, and clipped first differing lines.
+
+load @term/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+  find to-hex, name bytes-to-hex
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find get, name bytes-get
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/text
+  find split
+  find substring
+  find char-count
+  find ends-with
+  find index-of
+
+load @term/base/text/string
+  find repeat
+
+load @term/base/pattern
+  find pattern
+  find matches
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/json
+  find stringify, name json-stringify
+  find json-kind
+  find object-keys
+  find array-size
+  find array-item
+  find get-field
+  find as-text
+  find as-boolean
+  find from-text
+
+# ---- constants ----
+
+# Past this many characters on either side a diff holds each side's digest and the first differing path and line
+task diff-limit
+  like number
+
+  back 1000000
+
+# Longest line shown in the large diff form
+task line-shown
+  like number
+
+  back 2000
+
+# Maximum structural nesting depth guarded in canonicalization and first-diff
+task max-depth
+  like number
+
+  back 200
+
+# ---- records ----
+
+form diff-edit
+  link mark, like text
+  link line, like text
+
+# ---- helpers ----
+
+task sorted-keys
+  take obj, like dynamic
+  like list, like text
+
+  save raw, object-keys(obj)
+  back list-sort(raw, from-texts)
+
+task trim-trailing-newline
+  take s, like text
+  like text
+
+  fork test, ends-with(s, <\n>)
+    hold
+      back substring(s, 0, subtract(char-count(s), 1))
+  back s
+
+task path-segment
+  take base-path, like text
+  take key, like text
+  like text
+
+  save pat, make(pattern, bind(text, <^[A-Za-z_$][A-Za-z0-9_$]*$>))
+  fork test, matches(pat, key)
+    hold
+      back <{base-path}.{key}>
+  save quoted, json-stringify(from-text(key))
+  back <{base-path}[{quoted}]>
+
+task clip-line
+  take present, like boolean
+  take line, like text
+  like text
+
+  fork test, not(present)
+    hold
+      back <(no line)>
+  save limit, line-shown()
+  save len, char-count(line)
+  fork test, is-above(len, limit)
+    hold
+      back <{substring(line, 0, limit)}... ({len} chars)>
+  back line
+
+# ---- canonical formatting ----
+
+# Canonical hex representation of raw bytes (32 bytes per line)
+task canon-bytes
+  take data, like bytes
+  take depth, like number
+  like text
+
+  save total, bytes-length(data)
+  fork test, is-equal(total, 0)
+    hold
+      back <bytes[]>
+  save pad, repeat(<  >, add(depth, 1))
+  save end-pad, repeat(<  >, depth)
+  save rows, make list
+  save at, 0
+  walk test
+    hook test, is-below(at, total)
+    hook hold
+      save stop, add(at, 32)
+      fork test, is-above(stop, total)
+        hold
+          save stop, total
+      save chunk, bytes-slice(data, at, stop)
+      rows/push(<{pad}{bytes-to-hex(chunk)}>)
+      save at, add(at, 32)
+  back <bytes[\n{list-join(rows, <\n>)}\n{end-pad}]>
+
+form canon-frame
+  link kind, like text
+  link val, like dynamic
+  link depth, like number
+  link prefix, like text
+  link comma, like boolean
+
+form diff-frame
+  link a, like dynamic
+  link b, like dynamic
+  link path, like text
+  link depth, like number
+
+task noop
+  like void
+  back
+
+# Canonical sorted-key JSON text of a dynamic JSON value (iterative stack, zero recursion)
+task canon
+  take root-val, like dynamic
+  like text
+
+  save limit, max-depth()
+  save stack, make list
+  stack/push(make(canon-frame, bind(kind, <val>), bind(val, root-val), bind(depth, 0), bind(prefix, <>), bind(comma, false)))
+  save out, make list
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 5000000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          halt
+      save fr, stack/pop()
+      fork test, is-equal(fr/kind, <raw>)
+        hold
+          out/push(fr/prefix)
+        miss
+          save val, fr/val
+          save depth, fr/depth
+          save kind, json-kind(val)
+          save trail, <>
+          fork test, fr/comma
+            hold
+              save trail, <,>
+          fork test, is-equal(kind, <null>)
+            hold
+              out/push(<{fr/prefix}null{trail}>)
+            miss
+              fork test, is-equal(kind, <boolean>)
+                hold
+                  fork test, as-boolean(val)
+                    hold
+                      out/push(<{fr/prefix}true{trail}>)
+                    miss
+                      out/push(<{fr/prefix}false{trail}>)
+                miss
+                  fork test, or(is-equal(kind, <number>), is-equal(kind, <text>))
+                    hold
+                      out/push(<{fr/prefix}{json-stringify(val)}{trail}>)
+                    miss
+                      fork test, is-above(depth, limit)
+                        hold
+                          out/push(<{fr/prefix}[Circular]{trail}>)
+                        miss
+                          save pad, repeat(<  >, add(depth, 1))
+                          save end-pad, repeat(<  >, depth)
+                          save next-depth, add(depth, 1)
+                          fork test, is-equal(kind, <array>)
+                            hold
+                              save n, array-size(val)
+                              fork test, is-equal(n, 0)
+                                hold
+                                  out/push(<{fr/prefix}[]{trail}>)
+                                miss
+                                  out/push(<{fr/prefix}[\n>)
+                                  stack/push(make(canon-frame, bind(kind, <raw>), bind(val, val), bind(depth, depth), bind(prefix, <{end-pad}]{trail}>), bind(comma, false)))
+                                  save i, subtract(n, 1)
+                                  walk test
+                                    hook test, is-minimum(i, 0)
+                                    hook hold
+                                      save has-comma, is-below(i, subtract(n, 1))
+                                      stack/push(make(canon-frame, bind(kind, <raw>), bind(val, val), bind(depth, depth), bind(prefix, <\n>), bind(comma, false)))
+                                      stack/push(make(canon-frame, bind(kind, <val>), bind(val, array-item(val, i)), bind(depth, next-depth), bind(prefix, pad), bind(comma, has-comma)))
+                                      save i, subtract(i, 1)
+                            miss
+                              save keys, sorted-keys(val)
+                              save kn, keys/length
+                              fork test, is-equal(kn, 0)
+                                hold
+                                  out/push(<{fr/prefix}\{\}{trail}>)
+                                miss
+                                  out/push(<{fr/prefix}\{\n>)
+                                  stack/push(make(canon-frame, bind(kind, <raw>), bind(val, val), bind(depth, depth), bind(prefix, <{end-pad}\}{trail}>), bind(comma, false)))
+                                  save ki, subtract(kn, 1)
+                                  walk test
+                                    hook test, is-minimum(ki, 0)
+                                    hook hold
+                                      save k, list-get(keys, ki)
+                                      save quoted, json-stringify(from-text(k))
+                                      save has-comma, is-below(ki, subtract(kn, 1))
+                                      stack/push(make(canon-frame, bind(kind, <raw>), bind(val, val), bind(depth, depth), bind(prefix, <\n>), bind(comma, false)))
+                                      stack/push(make(canon-frame, bind(kind, <val>), bind(val, get-field(val, k)), bind(depth, next-depth), bind(prefix, <{pad}{quoted}: >), bind(comma, has-comma)))
+                                      save ki, subtract(ki, 1)
+      save budget, add(budget, 1)
+  back list-join(out, <>)
+
+# UTF-8 bytes of a canonicalized dynamic JSON value (or raw string if text)
+task bytes-of
+  take val, like dynamic
+  like bytes
+
+  fork test, is-equal(json-kind(val), <text>)
+    hold
+      back bytes-from-text(as-text(val))
+  back bytes-from-text(canon(val))
+
+# ---- structural first-diff ----
+
+# First place two dynamic JSON values differ (e.g. `$.a[2].b`), or none when equal (iterative stack)
+task first-diff
+  take root-a, like dynamic
+  take root-b, like dynamic
+  like maybe, like text
+
+  save limit, max-depth()
+  save stack, make list
+  stack/push(make(diff-frame, bind(a, root-a), bind(b, root-b), bind(path, <$>), bind(depth, 0)))
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 5000000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          halt
+      save fr, stack/pop()
+      save a, fr/a
+      save b, fr/b
+      save current-path, fr/path
+      save depth, fr/depth
+      save ka, json-kind(a)
+      save kb, json-kind(b)
+      fork test, is-unequal(ka, kb)
+        hold
+          back make(some, current-path)
+
+      fork test, is-equal(ka, <array>)
+        hold
+          fork test, is-above(depth, limit)
+            hold
+              back make(some, current-path)
+          save na, array-size(a)
+          save nb, array-size(b)
+          save min-len, na
+          fork test, is-below(nb, min-len)
+            hold
+              save min-len, nb
+          # push trailing length mismatch first (popped last) if lengths differ
+          fork test, is-unequal(na, nb)
+            hold
+              save diff-at, <{current-path}[{min-len}]>
+              stack/push(make(diff-frame, bind(a, from-text(<left>)), bind(b, a), bind(path, diff-at), bind(depth, add(limit, 1))))
+          save pi, subtract(min-len, 1)
+          walk test
+            hook test, is-minimum(pi, 0)
+            hook hold
+              save elem-path, <{current-path}[{pi}]>
+              stack/push(make(diff-frame, bind(a, array-item(a, pi)), bind(b, array-item(b, pi)), bind(path, elem-path), bind(depth, add(depth, 1))))
+              save pi, subtract(pi, 1)
+        miss
+          fork test, is-equal(ka, <object>)
+            hold
+              fork test, is-above(depth, limit)
+                hold
+                  back make(some, current-path)
+              save ka-list, sorted-keys(a)
+              save kb-list, sorted-keys(b)
+              save has-a, make hash
+              walk ka-list
+                take k
+                has-a/set(k, true)
+              save has-b, make hash
+              walk kb-list
+                take k
+                has-b/set(k, true)
+              save seen, make hash
+              save merged, make list
+              walk ka-list
+                take k
+                fork test, not(hash-has(seen, k))
+                  hold
+                    seen/set(k, true)
+                    merged/push(k)
+              walk kb-list
+                take k
+                fork test, not(hash-has(seen, k))
+                  hold
+                    seen/set(k, true)
+                    merged/push(k)
+              save all-keys, list-sort(merged, from-texts)
+              save ki, subtract(all-keys/length, 1)
+              walk test
+                hook test, is-minimum(ki, 0)
+                hook hold
+                  save k, list-get(all-keys, ki)
+                  save in-a, hash-has(has-a, k)
+                  save in-b, hash-has(has-b, k)
+                  save next-path, path-segment(current-path, k)
+                  fork test, is-unequal(in-a, in-b)
+                    hold
+                      stack/push(make(diff-frame, bind(a, from-text(<present>)), bind(b, a), bind(path, next-path), bind(depth, add(limit, 1))))
+                    miss
+                      stack/push(make(diff-frame, bind(a, get-field(a, k)), bind(b, get-field(b, k)), bind(path, next-path), bind(depth, add(depth, 1))))
+                  save ki, subtract(ki, 1)
+            miss
+              fork test, is-unequal(canon(a), canon(b))
+                hold
+                  back make(some, current-path)
+      save budget, add(budget, 1)
+  back make none
+
+# First byte index where two byte buffers differ, or none when equal
+task first-diff-bytes
+  take a, like bytes
+  take b, like bytes
+  like maybe, like text
+
+  save na, bytes-length(a)
+  save nb, bytes-length(b)
+  save limit, na
+  fork test, is-above(nb, limit)
+    hold
+      save limit, nb
+  save i, 0
+  walk test
+    hook test, is-below(i, limit)
+    hook hold
+      fork test, or(is-minimum(i, na), is-minimum(i, nb))
+        hold
+          save at-path, <$[{i}]>
+          back make(some, at-path)
+      fork test, is-unequal(bytes-get(a, i), bytes-get(b, i))
+        hold
+          save at-path, <$[{i}]>
+          back make(some, at-path)
+      save i, add(i, 1)
+  back make none
+
+# ---- unified diff ----
+
+# Diff of two texts too large to match line by line: digests, sizes, first differing path and line
+task large-diff
+  take left, like text
+  take right, like text
+  take left-name, like text
+  take right-name, like text
+  take diff-path, like text
+  like text
+
+  save a, split(trim-trailing-newline(left), <\n>)
+  save b, split(trim-trailing-newline(right), <\n>)
+  save na, a/length
+  save nb, b/length
+  save min-len, na
+  fork test, is-below(nb, min-len)
+    hold
+      save min-len, nb
+  save head, 0
+  walk test
+    hook test, is-below(head, min-len)
+    hook hold
+      fork test, is-unequal(list-get(a, head), list-get(b, head))
+        hold
+          halt
+      save head, add(head, 1)
+
+  save shown-path, <(not given)>
+  fork test, is-unequal(diff-path, <>)
+    hold
+      save shown-path, diff-path
+
+  save left-has, is-below(head, a/length)
+  save left-line, <>
+  fork test, left-has
+    hold
+      save left-line, list-get(a, head)
+
+  save right-has, is-below(head, b/length)
+  save right-line, <>
+  fork test, right-has
+    hold
+      save right-line, list-get(b, head)
+
+  save lines, make list
+  lines/push(<--- {left-name}>)
+  lines/push(<+++ {right-name}>)
+  lines/push(<@@ too large to diff (over {diff-limit()} chars) @@>)
+  lines/push(<{left-name}: {a/length} lines, {char-count(left)} chars, sha256 {digest-sha256-text(left)}>)
+  lines/push(<{right-name}: {b/length} lines, {char-count(right)} chars, sha256 {digest-sha256-text(right)}>)
+  lines/push(<first differing path: {shown-path}>)
+  lines/push(<first differing line: {add(head, 1)}>)
+  lines/push(<-{clip-line(left-has, left-line)}>)
+  lines/push(<+{clip-line(right-has, right-line)}>)
+  lines/push(<>)
+  back list-join(lines, <\n>)
+
+# Unified diff of two texts with three lines of context. Common prefix/suffix trimmed first; middle matched
+# by LCS up to 4,000,000 cells, else replaced whole. Texts past diff-limit() use large-diff.
+task unified-diff
+  take left, like text
+  take right, like text
+  take left-name, like text
+  take right-name, like text
+  take diff-path, like text
+  like text
+
+  fork test, is-equal(left, right)
+    hold
+      back <>
+
+  save limit, diff-limit()
+  fork test, or(is-above(char-count(left), limit), is-above(char-count(right), limit))
+    hold
+      back large-diff(left, right, left-name, right-name, diff-path)
+
+  save a, split(trim-trailing-newline(left), <\n>)
+  save b, split(trim-trailing-newline(right), <\n>)
+  save na, a/length
+  save nb, b/length
+
+  save min-len, na
+  fork test, is-below(nb, min-len)
+    hold
+      save min-len, nb
+  save head, 0
+  walk test
+    hook test, is-below(head, min-len)
+    hook hold
+      fork test, is-unequal(list-get(a, head), list-get(b, head))
+        hold
+          halt
+      save head, add(head, 1)
+
+  save tail-limit, subtract(na, head)
+  save nb-rem, subtract(nb, head)
+  fork test, is-below(nb-rem, tail-limit)
+    hold
+      save tail-limit, nb-rem
+  save tail, 0
+  walk test
+    hook test, is-below(tail, tail-limit)
+    hook hold
+      fork test, is-unequal(list-get(a, subtract(subtract(na, 1), tail)), list-get(b, subtract(subtract(nb, 1), tail)))
+        hold
+          halt
+      save tail, add(tail, 1)
+
+  save mid-a-len, subtract(subtract(na, tail), head)
+  save mid-b-len, subtract(subtract(nb, tail), head)
+
+  save script, make list
+  fork test, is-maximum(multiply(mid-a-len, mid-b-len), 4000000)
+    hold
+      save width, add(mid-b-len, 1)
+      save total-cells, multiply(add(mid-a-len, 1), width)
+      save table, make list
+      save ti, 0
+      walk test
+        hook test, is-below(ti, total-cells)
+        hook hold
+          table/push(0)
+          save ti, add(ti, 1)
+
+      save i, subtract(mid-a-len, 1)
+      walk test
+        hook test, is-minimum(i, 0)
+        hook hold
+          save j, subtract(mid-b-len, 1)
+          walk test
+            hook test, is-minimum(j, 0)
+            hook hold
+              save idx, add(multiply(i, width), j)
+              save la, list-get(a, add(head, i))
+              save lb, list-get(b, add(head, j))
+              fork test, is-equal(la, lb)
+                hold
+                  save diag, list-get(table, add(multiply(add(i, 1), width), add(j, 1)))
+                  table/set(idx, add(diag, 1))
+                miss
+                  save down-val, list-get(table, add(multiply(add(i, 1), width), j))
+                  save right-val, list-get(table, add(multiply(i, width), add(j, 1)))
+                  fork test, is-minimum(down-val, right-val)
+                    hold
+                      table/set(idx, down-val)
+                    miss
+                      table/set(idx, right-val)
+              save j, subtract(j, 1)
+          save i, subtract(i, 1)
+
+      save pi, 0
+      save pj, 0
+      save max-steps, add(mid-a-len, mid-b-len)
+      save iter, 0
+      walk test
+        hook test, is-below(iter, max-steps)
+        hook hold
+          fork test, or(is-minimum(pi, mid-a-len), is-minimum(pj, mid-b-len))
+            hold
+              halt
+          save la, list-get(a, add(head, pi))
+          save lb, list-get(b, add(head, pj))
+          fork test, is-equal(la, lb)
+            hold
+              script/push(make(diff-edit, bind(mark, < >), bind(line, la)))
+              save pi, add(pi, 1)
+              save pj, add(pj, 1)
+            miss
+              save down-val, list-get(table, add(multiply(add(pi, 1), width), pj))
+              save right-val, list-get(table, add(multiply(pi, width), add(pj, 1)))
+              fork test, is-minimum(down-val, right-val)
+                hold
+                  script/push(make(diff-edit, bind(mark, <->), bind(line, la)))
+                  save pi, add(pi, 1)
+                miss
+                  script/push(make(diff-edit, bind(mark, <+>), bind(line, lb)))
+                  save pj, add(pj, 1)
+          save iter, add(iter, 1)
+      walk test
+        hook test, is-below(pi, mid-a-len)
+        hook hold
+          script/push(make(diff-edit, bind(mark, <->), bind(line, list-get(a, add(head, pi)))))
+          save pi, add(pi, 1)
+      walk test
+        hook test, is-below(pj, mid-b-len)
+        hook hold
+          script/push(make(diff-edit, bind(mark, <+>), bind(line, list-get(b, add(head, pj)))))
+          save pj, add(pj, 1)
+    miss
+      save pi, 0
+      walk test
+        hook test, is-below(pi, mid-a-len)
+        hook hold
+          script/push(make(diff-edit, bind(mark, <->), bind(line, list-get(a, add(head, pi)))))
+          save pi, add(pi, 1)
+      save pj, 0
+      walk test
+        hook test, is-below(pj, mid-b-len)
+        hook hold
+          script/push(make(diff-edit, bind(mark, <+>), bind(line, list-get(b, add(head, pj)))))
+          save pj, add(pj, 1)
+
+  save all, make list
+  save hi, 0
+  walk test
+    hook test, is-below(hi, head)
+    hook hold
+      all/push(make(diff-edit, bind(mark, < >), bind(line, list-get(a, hi))))
+      save hi, add(hi, 1)
+  walk script
+    take item
+    all/push(item)
+  save ti2, subtract(na, tail)
+  walk test
+    hook test, is-below(ti2, na)
+    hook hold
+      all/push(make(diff-edit, bind(mark, < >), bind(line, list-get(a, ti2))))
+      save ti2, add(ti2, 1)
+
+  save context, 3
+  save changed, make list
+  save ci, 0
+  save all-len, all/length
+  walk test
+    hook test, is-below(ci, all-len)
+    hook hold
+      save item, list-get(all, ci)
+      fork test, is-unequal(item/mark, < >)
+        hold
+          changed/push(ci)
+      save ci, add(ci, 1)
+
+  save out, make list
+  out/push(<--- {left-name}>)
+  out/push(<+++ {right-name}>)
+
+  save ch-len, changed/length
+  save from, 0
+  save hunk-iter, 0
+  walk test
+    hook test, is-below(hunk-iter, ch-len)
+    hook hold
+      fork test, is-minimum(from, ch-len)
+        hold
+          halt
+      save to, from
+      save span-iter, add(from, 1)
+      walk test
+        hook test, is-below(span-iter, ch-len)
+        hook hold
+          fork test, is-above(subtract(list-get(changed, span-iter), list-get(changed, to)), add(multiply(context, 2), 1))
+            hold
+              halt
+          save to, span-iter
+          save span-iter, add(span-iter, 1)
+
+      save start, subtract(list-get(changed, from), context)
+      fork test, is-below(start, 0)
+        hold
+          save start, 0
+      save stop, add(list-get(changed, to), context)
+      save last-idx, subtract(all-len, 1)
+      fork test, is-above(stop, last-idx)
+        hold
+          save stop, last-idx
+
+      save left-start, 1
+      save right-start, 1
+      save k, 0
+      walk test
+        hook test, is-below(k, start)
+        hook hold
+          save item, list-get(all, k)
+          fork test, is-unequal(item/mark, <+>)
+            hold
+              save left-start, add(left-start, 1)
+          fork test, is-unequal(item/mark, <->)
+            hold
+              save right-start, add(right-start, 1)
+          save k, add(k, 1)
+
+      save left-count, 0
+      save right-count, 0
+      save body, make list
+      save k2, start
+      walk test
+        hook test, is-maximum(k2, stop)
+        hook hold
+          save item, list-get(all, k2)
+          fork test, is-unequal(item/mark, <+>)
+            hold
+              save left-count, add(left-count, 1)
+          fork test, is-unequal(item/mark, <->)
+            hold
+              save right-count, add(right-count, 1)
+          body/push(<{item/mark}{item/line}>)
+          save k2, add(k2, 1)
+
+      out/push(<@@ -{left-start},{left-count} +{right-start},{right-count} @@>)
+      walk body
+        take line
+        out/push(line)
+
+      save from, add(to, 1)
+      save hunk-iter, add(hunk-iter, 1)
+
+  back <{list-join(out, <\n>)}\n>

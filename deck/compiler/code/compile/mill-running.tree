@@ -159,6 +159,26 @@ form mine-run
     like maybe, like node
     need false
 
+form mill-warning
+  link kind, like text
+  link name, like text
+  link message, like text
+  link span
+    like maybe, like span
+    need false
+
+form mine-grammar-read
+  link grammar, like hash, like text, like list, like mine-rule
+  link warnings, like list, like mill-warning
+
+form mint-grammar-read
+  link mints, like hash, like text, like mint-rule
+  link warnings, like list, like mill-warning
+
+form mint-run
+  link values, like list, like minted
+  link warnings, like list, like mill-warning
+
 form mint-case
   link name, like text
   link mint
@@ -590,8 +610,25 @@ task headed-after
       save at, add(at, 1)
   back make none
 
+task record-mill-warning
+  take warnings, like list, like mill-warning
+  take kind, like text
+  take name, like text
+  take message, like text
+  take at-span, like maybe, like span
+  mark private
+
+  save made
+    make mill-warning
+      bind kind, kind
+      bind name, name
+      bind message, message
+      bind span, at-span
+  push(warnings, made)
+
 task child-rules
   take group, like node
+  take warnings, like list, like mill-warning
   like list, like mine-rule
   mark private
 
@@ -600,7 +637,7 @@ task child-rules
     take child
     fork test, is-group-node(child)
       hold
-        sift read-mine-rule(child)
+        sift read-mine-rule(child, warnings)
           case some
             link rule
             push(rules, rule)
@@ -610,6 +647,7 @@ task child-rules
 
 task read-mine-rule
   take group, like node
+  take warnings, like list, like mill-warning
   like maybe, like mine-rule
   mark private
 
@@ -643,7 +681,7 @@ task read-mine-rule
         take child
         fork test, head-is(child, <mine>)
           hold
-            sift read-mine-rule(child)
+            sift read-mine-rule(child, warnings)
               case some
                 link rule
                 push(children, rule)
@@ -703,7 +741,7 @@ task read-mine-rule
       # a group with ANY head word: the word is captured at the site, and the child rules run over the rest
       save made
         make open
-          bind children, child-rules(group)
+          bind children, child-rules(group, warnings)
           bind site, site
       back make(some, made)
   # `mine case` marks an optional part the mint later cases on: match-wise it is a maybe
@@ -711,19 +749,19 @@ task read-mine-rule
     hold
       save made
         make maybe
-          bind children, child-rules(group)
+          bind children, child-rules(group, warnings)
       back make(some, made)
   fork test, is-equal(kind-text, <list>)
     hold
       save made
         make list
-          bind children, child-rules(group)
+          bind children, child-rules(group, warnings)
       back make(some, made)
   fork test, is-equal(kind-text, <any>)
     hold
       save made
         make any
-          bind children, child-rules(group)
+          bind children, child-rules(group, warnings)
       back make(some, made)
   fork test, is-equal(kind-text, <form>)
     hold
@@ -747,11 +785,14 @@ task read-mine-rule
               back make(some, made)
         case none
           save nothing, 0
+      record-mill-warning(warnings, <unknown-mine-kind>, <form>, <`mine form` is missing a `like <name>` target>, span-of-node(group))
       back make none
+  record-mill-warning(warnings, <unknown-mine-kind>, kind-text, <unknown `mine` rule kind "{kind-text}">, span-of-node(group))
   back make none
 
 task rules-under
   take group, like node
+  take warnings, like list, like mill-warning
   like list, like mine-rule
   mark private
 
@@ -760,7 +801,7 @@ task rules-under
     take child
     fork test, is-group-node(child)
       hold
-        sift read-mine-rule(child)
+        sift read-mine-rule(child, warnings)
           case some
             link rule
             push(rules, rule)
@@ -768,11 +809,12 @@ task rules-under
             save nothing, 0
   back rules
 
-task read-mine-grammar
+task read-mine-grammar-checked
   take tree, like root-node
-  like hash, like text, like list, like mine-rule
+  like mine-grammar-read
 
   save grammar, empty-mine-grammar()
+  save warnings, make list
   walk root-nodes(tree)
     take group
     fork test, not(head-is(group, <mine>))
@@ -789,8 +831,20 @@ task read-mine-grammar
         save name, known
       case none
         save nothing, 0
-    save grammar/{name}, rules-under(group)
-  back grammar
+    fork test, grammar/has(name)
+      hold
+        record-mill-warning(warnings, <duplicate-mine-rule>, name, <duplicate `mine` rule "{name}" overrides an earlier definition>, span-of-node(group))
+    save grammar/{name}, rules-under(group, warnings)
+  back
+    make mine-grammar-read
+      bind grammar, grammar
+      bind warnings, warnings
+
+task read-mine-grammar
+  take tree, like root-node
+  like hash, like text, like list, like mine-rule
+
+  back read-mine-grammar-checked(tree)/grammar
 
 task empty-mine-grammar
   like hash, like text, like list, like mine-rule
@@ -1019,7 +1073,9 @@ task rule-word
     miss
       back make none
 
-# run one rule sequence against a node cursor: the new cursor position, -1 on no match, or -2 past the recursion cap
+# run one rule sequence against a node cursor: the new cursor position, -1 on no match, or -2 past the recursion cap.
+# Captures stage into a local `trial` and commit to `into` only on match success, so failed speculative branches
+# never pollute parent captures.
 task match-sequence
   take grammar, like hash, like text, like list, like mine-rule
   take rules, like list, like mine-rule
@@ -1033,13 +1089,14 @@ task match-sequence
   fork test, is-above(depth, 512)
     hold
       back -2
+  save trial, empty-match()
   save cursor, at
   save i, 0
   walk test
     hook test, is-below(i, rules/length)
     hook hold
       save rule, get(rules, i)
-      save next, match-rule(grammar, rule, kids, cursor, into, depth)
+      save next, match-rule(grammar, rule, kids, cursor, trial, depth)
       fork test, is-equal(next, -2)
         hold
           back -2
@@ -1048,10 +1105,14 @@ task match-sequence
           # paren splice: `send back(false)` and `send back, false` are one tree, but the paren nests the value under
           # `back`. A worded term rule facing a group headed by its own word matches its child rules as a PREFIX of
           # the group, then hands the group's leftover nodes to the REST of the sequence
-          save spliced-end, splice(grammar, rules, i, kids, cursor, into, depth)
+          save spliced-end, splice(grammar, rules, i, kids, cursor, trial, depth)
+          fork test, is-minimum(spliced-end, 0)
+            hold
+              capture-all(into, trial)
           back spliced-end
       save cursor, next
       save i, add(i, 1)
+  capture-all(into, trial)
   back cursor
 
 task splice
@@ -1159,13 +1220,15 @@ task match-rule
               link one
               fork test, head-is(one, wanted)
                 hold
-                  save inner, match-sequence(grammar, term-children, kids-of(one), 1, into, add(depth, 1))
+                  save trial, empty-match()
+                  save inner, match-sequence(grammar, term-children, kids-of(one), 1, trial, add(depth, 1))
                   fork test, is-equal(inner, -2)
                     hold
                       back -2
                   fork test, or(is-equal(inner, -1), is-below(inner, kids-of(one)/length))
                     hold
                       back -1
+                  capture-all(into, trial)
                   capture(into, term-site, word-capture(wanted, one, at))
                   back next-at
               save one-word, word-of(one)
@@ -1317,8 +1380,6 @@ task match-rule
                   back -2
               fork test, or(is-equal(inner, -1), is-below(inner, kids-of(one)/length))
                 hold
-                  # what a failed match captured stays where it landed before, as every other failing rule leaves it
-                  capture-all(into, trial)
                   back -1
               capture-all(into, stamped-within(trial, at))
               capture(into, open-site, word-capture(head, one, at))
@@ -1467,11 +1528,12 @@ task run-mine
 
 # ---- the mint grammar ----
 
-task read-mint-grammar
+task read-mint-grammar-checked
   take tree, like root-node
-  like hash, like text, like mint-rule
+  like mint-grammar-read
 
   save grammar, empty-mint-grammar()
+  save warnings, make list
   walk root-nodes(tree)
     take group
     fork test, not(head-is(group, <mint>))
@@ -1519,11 +1581,13 @@ task read-mint-grammar
               save site-name, word-at(kids-of(site-group), 1)
             case none
               save nothing, 0
+          save case-valid, false
           sift case-name
             case some
               link known-case
               fork test, is-unequal(known-case, <>)
                 hold
+                  save case-valid, true
                   save one-case
                     make mint-case
                       bind name, known-case
@@ -1532,6 +1596,9 @@ task read-mint-grammar
                   push(cases, one-case)
             case none
               save nothing, 0
+          fork test, not(case-valid)
+            hold
+              record-mill-warning(warnings, <invalid-mint-case>, name, <`mint {name}` has a `case` with no name>, span-of-node(child))
           turn next
       fork test, head-is(child, <hook>)
         hold
@@ -1551,6 +1618,9 @@ task read-mint-grammar
                       save nothing, 0
             case none
               save nothing, 0
+    fork test, grammar/has(name)
+      hold
+        record-mill-warning(warnings, <duplicate-mint-rule>, name, <duplicate `mint` rule "{name}" overrides an earlier definition>, span-of-node(group))
     save rule
       make mint-rule
         bind name, name
@@ -1558,7 +1628,16 @@ task read-mint-grammar
         bind cases, cases
         bind make, made-make
     save grammar/{name}, rule
-  back grammar
+  back
+    make mint-grammar-read
+      bind mints, grammar
+      bind warnings, warnings
+
+task read-mint-grammar
+  take tree, like root-node
+  like hash, like text, like mint-rule
+
+  back read-mint-grammar-checked(tree)/mints
 
 task empty-mint-grammar
   like hash, like text, like mint-rule
@@ -1715,6 +1794,21 @@ task place-of
   save memo/places/{key}, number
   back number
 
+task run-mint-checked
+  take mints, like hash, like text, like mint-rule
+  take name, like text
+  take match, like hash, like text, like list, like mill-capture
+  take from, like maybe, like node
+  take from-at, like maybe, like number
+  like mint-run
+
+  save warnings, make list
+  save values, mint-in(mints, name, match, 0, from, from-at, no-within(), empty-memo(), warnings)
+  back
+    make mint-run
+      bind values, values
+      bind warnings, warnings
+
 task run-mint
   take mints, like hash, like text, like mint-rule
   take name, like text
@@ -1724,7 +1818,7 @@ task run-mint
   take from-at, like maybe, like number
   like list, like minted
 
-  back mint-in(mints, name, match, 0, from, from-at, no-within(), empty-memo())
+  back run-mint-checked(mints, name, match, from, from-at)/values
 
 # a match handed to `run-mint` was enumerated inside no group of its own
 task no-within
@@ -1814,6 +1908,7 @@ task mint-in
   # the `within` of the capture `match` came from
   take from-within, like maybe, like number
   take memo, like mint-memo
+  take warnings, like list, like mill-warning
   like list, like minted
   mark private
 
@@ -1825,6 +1920,14 @@ task mint-in
           back for-match/get(name)
   fork test, not(mints/has(name))
     hold
+      save missing-span, make none
+      sift from
+        case some
+          link from-node
+          save missing-span, span-of-node(from-node)
+        case none
+          save nothing, 0
+      record-mill-warning(warnings, <missing-mint-handler>, name, <no `mint` handler defined for "{name}">, missing-span)
       save none-minted, make list
       back none-minted
   save mint, mints/get(name)
@@ -1863,7 +1966,7 @@ task mint-in
                   save sub, named-sub
                 case none
                   save nothing, 0
-              walk mint-in(mints, sub, cap-match, cap-id, make(some, cap-node), cap-at, cap-within, memo)
+              walk mint-in(mints, sub, cap-match, cap-id, make(some, cap-node), cap-at, cap-within, memo, warnings)
                 take one
                 push(values, one)
             miss

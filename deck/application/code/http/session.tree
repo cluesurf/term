@@ -1,0 +1,426 @@
+# Tamper-proof HMAC-SHA256 signed cookie sessions with expiry checks and key rotation.
+#
+# Wire format: `v1.{expires-unix-seconds}.{base64url-payload}.{hmac-sha256-hex}`.
+# The MAC binds version, expiry timestamp, and encoded payload together and is verified in constant time.
+# All cryptographic and byte-encoding primitives (`sha256`, `is-equal-secret`, `to-base64`, `from-base64`, `to-hex`)
+# delegate to platform standard libraries (`node:crypto` + `Buffer`, Web Crypto, Rust `hmac`/`sha2`) via `@term/base`.
+
+mark draft
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find length
+  find get
+
+load @term/base/bytes
+  find from-text
+  find to-text
+  find to-hex
+  find to-base64
+  find from-base64
+
+load @term/base/cryptography/hmac
+  find sha256
+  find is-equal-secret
+
+load @term/base/text
+  find split
+  find replace-all
+  find char-count
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/exception
+  find defect
+
+load ./http
+  find request
+  find response
+
+load ./cookie
+  find cookie-options
+  find with-cookie
+  find read-cookie
+
+# Encode UTF-8 text as unpadded URL-safe base64 (safe for cookie values with no `=`, `+`, `/`, or `;`).
+task to-base64url
+  mark private
+  take value, like text
+  like text
+  save std
+    call to-base64
+      call from-text
+        read value
+  save step-a
+    call replace-all
+      read std
+      text <+>
+      text <->
+  save step-b
+    call replace-all
+      read step-a
+      text </>
+      text <_>
+  send back
+    call replace-all
+      read step-b
+      text <=>
+      text <>
+
+# Decode unpadded URL-safe base64 back to UTF-8 text.
+task from-base64url
+  mark private
+  take encoded, like text
+  like text
+  save step-a
+    call replace-all
+      read encoded
+      text <->
+      text <+>
+  save padded
+    call replace-all
+      read step-a
+      text <_>
+      text </>
+  save count
+    call char-count
+      read padded
+  save rem
+    call subtract
+      read count
+      call multiply
+        call divide
+          read count
+          code 4
+        code 4
+  fork test
+    hook test
+      call is-equal
+        read rem
+        code 1
+    hook hold
+      halt defect
+        bind thing, text <session-payload>
+        bind expected, text <valid base64url length (mod 4 cannot be 1)>
+    hook test
+      call is-equal
+        read rem
+        code 2
+    hook hold
+      save padded, text <{padded}==>
+    hook test
+      call is-equal
+        read rem
+        code 3
+    hook hold
+      save padded, text <{padded}=>
+  send back
+    call to-text
+      call from-base64
+        read padded
+
+# Sign `payload` with `secret` and an expiry of `now-seconds + ttl-seconds`.
+task sign-session
+  mark async
+  take payload, like text
+  take secret, like text
+  take ttl-seconds, like number
+  take now-seconds, like number
+  like text
+  fork test
+    hook test
+      call is-equal
+        read secret
+        text <>
+    hook hold
+      halt defect
+        bind thing, text <session-secret>
+        bind expected, text <non-empty signing secret>
+  fork test
+    hook test
+      call is-maximum
+        read ttl-seconds
+        code 0
+    hook hold
+      halt defect
+        bind thing, text <ttl-seconds>
+        bind expected, text <positive session lifetime in seconds>
+  save exp
+    call add
+      read now-seconds
+      read ttl-seconds
+  save encoded
+    call to-base64url
+      read payload
+  save body, text <v1.{exp}.{encoded}>
+  save digest
+    call sha256
+      call from-text
+        read secret
+      call from-text
+        read body
+      wait true
+  save sig
+    call to-hex
+      read digest
+  send back, text <{body}.{sig}>
+
+# Verify a signed session cookie value against `secret` and `now-seconds`. Returns `some(payload)` when the signature
+# is valid (constant-time) and `now-seconds < expires`, or `none` when malformed, tampered, or expired.
+task verify-session
+  mark async
+  take cookie-value, like text
+  take secret, like text
+  take now-seconds, like number
+  like maybe
+    like text
+  fork test
+    hook test
+      call or
+        call is-equal
+          read secret
+          text <>
+        call is-equal
+          read cookie-value
+          text <>
+    hook hold
+      send back
+        make none
+  save parts
+    call split
+      read cookie-value
+      text <.>
+  fork test
+    hook test
+      call is-unequal
+        call length
+          read parts
+        code 4
+    hook hold
+      send back
+        make none
+  save version
+    call get
+      read parts
+      code 0
+  save exp-text
+    call get
+      read parts
+      code 1
+  save encoded
+    call get
+      read parts
+      code 2
+  save given-sig
+    call get
+      read parts
+      code 3
+  fork test
+    hook test
+      call or
+        call is-unequal
+          read version
+          text <v1>
+        call is-unequal
+          call char-count
+            read given-sig
+          code 64
+    hook hold
+      send back
+        make none
+  save body, text <{version}.{exp-text}.{encoded}>
+  save expected-digest
+    call sha256
+      call from-text
+        read secret
+      call from-text
+        read body
+      wait true
+  save expected-sig
+    call to-hex
+      read expected-digest
+  fork test
+    hook test
+      call not
+        call is-equal-secret
+          call from-text
+            read expected-sig
+          call from-text
+            read given-sig
+    hook hold
+      send back
+        make none
+  save exp-ok, false
+  save exp, code 0
+  fork
+    mark unsafe
+    save exp
+      call parse-integer
+        read exp-text
+        code 10
+    save exp-ok, true
+  halt take
+    take parse-problem
+    read parse-problem
+  fork test
+    hook test
+      call or
+        call not
+          read exp-ok
+        call is-minimum
+          read now-seconds
+          read exp
+    hook hold
+      send back
+        make none
+  save decode-ok, false
+  save decoded, text <>
+  fork
+    mark unsafe
+    save decoded
+      call from-base64url
+        read encoded
+    save decode-ok, true
+  halt take
+    take decode-problem
+    read decode-problem
+  fork test
+    hook test
+      call not
+        read decode-ok
+    hook hold
+      send back
+        make none
+  send back
+    make some
+      bind value, read decoded
+
+# Verify a signed session cookie against a prioritized list of secrets (for zero-downtime key rotation).
+task verify-session-with-keys
+  mark async
+  take cookie-value, like text
+  take secrets
+    like list
+      like text
+  take now-seconds, like number
+  like maybe
+    like text
+  walk list, read secrets
+    hook next
+      take site, name secret
+      save checked
+        call verify-session
+          read cookie-value
+          read secret
+          read now-seconds
+          wait true
+      fork case, read checked
+        case some
+          link payload
+          send back
+            make some
+              bind value, read payload
+        case none
+          code 0
+  send back
+    make none
+
+# Sign `payload` and append it as a `Set-Cookie` header on `res`. Uses `options/max-age` as the token TTL when positive,
+# defaulting to 86400 seconds (24 hours) for session cookies (`max-age < 0`).
+task set-session-cookie
+  mark async
+  take res, like response
+  take name, like text
+  take payload, like text
+  take secret, like text
+  take options, like cookie-options
+  take now-seconds, like number
+  like response
+  fork test
+    hook test
+      call is-equal
+        read options/max-age
+        code 0
+    hook hold
+      halt defect
+        bind thing, text <session-max-age>
+        bind expected, text <positive max-age or negative value for session cookie (use clear-cookie to expire)>
+  save ttl, code 86400
+  fork test
+    hook test
+      call is-above
+        read options/max-age
+        code 0
+    hook hold
+      save ttl, read options/max-age
+  save token
+    call sign-session
+      read payload
+      read secret
+      read ttl
+      read now-seconds
+      wait true
+  send back
+    call with-cookie
+      read res
+      read name
+      read token
+      read options
+
+# Read and verify a signed session cookie from `req`.
+task read-session-cookie
+  mark async
+  take req, like request
+  take name, like text
+  take secret, like text
+  take now-seconds, like number
+  like maybe
+    like text
+  save cookie-maybe
+    call read-cookie
+      read req
+      read name
+  fork case, read cookie-maybe
+    case none
+      send back
+        make none
+    case some
+      link raw-cookie
+      send back
+        call verify-session
+          read raw-cookie
+          read secret
+          read now-seconds
+          wait true
+
+# Read and verify a signed session cookie from `req` against a prioritized list of secrets (for key rotation).
+task read-session-cookie-with-keys
+  mark async
+  take req, like request
+  take name, like text
+  take secrets
+    like list
+      like text
+  take now-seconds, like number
+  like maybe
+    like text
+  save cookie-maybe
+    call read-cookie
+      read req
+      read name
+  fork case, read cookie-maybe
+    case none
+      send back
+        make none
+    case some
+      link raw-cookie
+      send back
+        call verify-session-with-keys
+          read raw-cookie
+          read secrets
+          read now-seconds
+          wait true

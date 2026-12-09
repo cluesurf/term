@@ -8,6 +8,7 @@ load ../../http
   find server
   find request
   find response
+  find header-pair
   find handle-request
 
 load ../answer-kind
@@ -19,6 +20,9 @@ load ../answer-kind
   find answer-is-redirect
   find asset-type
   find asset-is-binary
+
+load @term/base/list
+  find list
 
 load @term/base/hash
   find hash
@@ -201,17 +205,18 @@ bind node-headers-over
   case node
     text <new Map([...$first, ...$second])>
 
-# the answer written as @hono/node-server wrote hono's: the headers in the order given, the body's length unless one
-# was given, then the body (text as UTF-8, or bytes). A HEAD is answered with the headers alone, as hono answers one
-# (its body null, so no length)
+# the answer written as @hono/node-server wrote hono's: the headers in the order given, then any extra repeated header
+# pairs (such as multiple `Set-Cookie` headers, turned into a string[] for Node's writeHead), the body's length unless
+# one was given, then the body (text as UTF-8, or bytes). A HEAD is answered with the headers alone (body null, so no length)
 bind node-write
   take outgoing, like dynamic
   take status, like number
   take headers, like hash, like text, like text
+  take extra, like list, like header-pair
   take body, like dynamic
   like void
   case node
-    text <((outgoing: \{ req?: \{ method?: string \}; writeHead: (status: number, headers: Record\<string, string\>) =\> void; end: (body?: string | Uint8Array) =\> void \}, status: number, headers: Map\<string, string\>, given: string | Uint8Array | null): void =\> \{ const body = outgoing.req?.method === 'HEAD' ? null : given; const record: Record\<string, string\> = \{\}; for (const [name, value] of headers) record[name] = value; if (body !== null && !Object.keys(record).some((name) =\> name.toLowerCase() === 'content-length')) record['content-length'] = String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength); outgoing.writeHead(status, record); if (body === null) outgoing.end(); else outgoing.end(body) \})($outgoing, $status, $headers, $body)>
+    text <((outgoing: \{ req?: \{ method?: string \}; writeHead: (status: number, headers: Record\<string, string | string[]\>) =\> void; end: (body?: string | Uint8Array) =\> void \}, status: number, headers: Map\<string, string\>, extra: Array\<\{ name: string; value: string \}\>, given: string | Uint8Array | null): void =\> \{ const body = outgoing.req?.method === 'HEAD' ? null : given; const record: Record\<string, string | string[]\> = \{\}; const pushHeader = (name: string, value: string): void =\> \{ const lower = name.toLowerCase(); const found = Object.keys(record).find((k) =\> k.toLowerCase() === lower); if (found !== undefined) \{ const prev = record[found]!; record[found] = Array.isArray(prev) ? [...prev, value] : [prev, value] \} else \{ record[name] = value \} \}; for (const [name, value] of headers) record[name] = value; for (const pair of extra) pushHeader(pair.name, pair.value); if (body !== null && !Object.keys(record).some((name) =\> name.toLowerCase() === 'content-length')) record['content-length'] = String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength); outgoing.writeHead(status, record); if (body === null) outgoing.end(); else outgoing.end(body) \})($outgoing, $status, $headers, $extra, $body)>
 
 # the dev header alone, or nothing in production
 task dev-headers
@@ -287,10 +292,15 @@ task answer-incoming
     call plain/set
       text <content-type>
       text <text/plain; charset=UTF-8>
+    save no-extra
+      like list
+        like header-pair
+      make list
     call node-write
       read outgoing
       code 500
       read plain
+      read no-extra
       call node-text-body
         text <Internal Server Error>
 
@@ -380,10 +390,15 @@ task answer-request
         read refused
         code 0
     hook hold
+      save no-extra
+        like list
+          like header-pair
+        make list
       call node-write
         read outgoing
         read refused
         call dev-headers
+        read no-extra
         call node-text-body
           text <>
     hook miss
@@ -422,6 +437,7 @@ task write-answer
   save out, read answer/body
   save code, read answer/status
   save given, read answer/headers
+  save extra, read answer/extra-headers
   save redirect
     call answer-is-redirect
       read code
@@ -452,6 +468,7 @@ task write-answer
         read outgoing
         read code
         read given
+        read extra
         read out
         call get-or-default
           read asked
@@ -477,6 +494,7 @@ task write-answer
         read code
         call with-dev
           read given
+        read extra
         call node-text-body
           read out
     # a proxy resource route (e.g. /vibe.pdf) answers the sentinel status 1 with the source address as its body: its
@@ -497,9 +515,11 @@ task write-answer
         call typed-dev
           call node-upstream-type
             read upstream
+        read extra
         call node-upstream-bytes
           read upstream
-    # a redirect resource route answers a 3xx with the target address as its body: a real redirect
+    # a redirect resource route answers a 3xx with the target address as its body: a real redirect, preserving any
+    # handler headers and extra multi-value headers (such as Set-Cookie on login redirects) alongside Location
     hook test
       call and
         read redirect
@@ -507,15 +527,20 @@ task write-answer
           read out
           text <>
     hook hold
-      save sent
+      save loc
         make hash
-      call sent/set
+      call loc/set
         text <Location>
         read out
+      save sent
+        call node-headers-over
+          read given
+          read loc
       call node-write
         read outgoing
         read code
         read sent
+        read extra
         call node-no-body
     # a static asset (served from /base/...) gets a content type by extension, so a browser accepts a `.js` module
     # script and applies a `.css`; a binary one was carried as base64 and goes out as its bytes
@@ -532,16 +557,22 @@ task write-answer
           call node-write
             read outgoing
             read code
-            call typed-dev
-              read type
+            call node-headers-over
+              call typed-dev
+                read type
+              read given
+            read extra
             call node-base64-bytes
               read out
         hook miss
           call node-write
             read outgoing
             read code
-            call typed-dev
-              read type
+            call node-headers-over
+              call typed-dev
+                read type
+              read given
+            read extra
             call node-text-body
               read out
     # an HTML body goes out as text/html so a browser renders it
@@ -556,6 +587,7 @@ task write-answer
           call typed-dev
             text <text/html; charset=UTF-8>
           read given
+        read extra
         call node-text-body
           read out
     # JSON and plain text go out as text/plain
@@ -565,6 +597,7 @@ task write-answer
         read code
         call with-dev
           read given
+        read extra
         call node-text-body
           read out
 
@@ -575,6 +608,7 @@ task write-tree-code
   take outgoing, like dynamic
   take code, like number
   take given, like hash, like text, like text
+  take extra, like list, like header-pair
   take out, like text
   take accept, like text
   save plain
@@ -618,4 +652,5 @@ task write-tree-code
     read outgoing
     read code
     read sent
+    read extra
     read body

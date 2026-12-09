@@ -1,0 +1,679 @@
+# Machine-wide device hold for shared devices (`simulator`, `emulator`, `pasteboard`).
+#
+# Pure Term port of task/term/gate/device-hold.ts using @term/base/*.
+# Run via `term run task/gate/device-hold.tree -- show|take|free [options]`.
+#
+# The hold is an atomic directory `<home>/<device>/` created with `make-new-folder` (`mkdir` without recursive)
+# containing an atomically renamed `owner.json` (`pid`, `who`, `since`). A holder whose process is gone holds nothing.
+# Devices listed in comma-separated `TERM_HELD` are considered already held by an ancestor process.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+  find listen
+  find stop-listening
+
+load @term/base/process/probe
+  find is-alive
+
+load @term/base/process/signal
+  find send-signal
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find rename-path
+  find write-path
+
+load @term/base/file/create
+  find make-folder
+  find make-new-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/date
+  find now-text
+
+load @term/base/clock
+  find sleep
+
+load @term/base/float
+  find round
+  find to-number
+
+load @term/base/text
+  find split
+  find trim
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+  find get-or-default
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find get-field
+  find is-null
+  find is-text
+  find as-number
+  find as-text
+  find make-object
+  find set-field
+  find from-number
+  find from-text
+
+load @term/base/json/indent
+  find stringify-indented
+
+# ---- records ----
+
+form hold-owner
+  link pid, like number
+  link who, like text
+  link since, like text
+
+form device-lock
+  link device, like text
+  link dir, like text
+  link pid, like number
+  link key, like text
+  link inherited, like boolean
+  link exit-id, like number
+  link int-id, like number
+  link term-id, like number
+
+# ---- module state for idempotent release without mutating borrowed parameters ----
+
+host released-holds
+  like hash, like text, like boolean
+  make hash
+
+host active-hold-dirs
+  like hash, like text, like text
+  make hash
+
+host active-hold-pids
+  like hash, like text, like number
+  make hash
+
+# ---- constants & helpers ----
+
+task orphan-ms
+  like number
+  mark private
+  back 10000
+
+task noop
+  like void
+  mark private
+  back
+
+# Machine-wide hold home: TERM_HOLD_HOME when set, else ~/.base/hold (never TMPDIR, which varies per session)
+task hold-home
+  like text
+
+  fork test, has-variable(<TERM_HOLD_HOME>)
+    hold
+      save given, trim(variable(<TERM_HOLD_HOME>))
+      fork test, is-unequal(given, <>)
+        hold
+          back given
+  back path-join(path-join(known-directory(<home>), <.base>), <hold>)
+
+task is-valid-device
+  take device, like text
+  like boolean
+
+  back or(is-equal(device, <simulator>), or(is-equal(device, <emulator>), is-equal(device, <pasteboard>)))
+
+task is-device-inherited
+  take device, like text
+  like boolean
+  mark private
+
+  fork test, not(has-variable(<TERM_HELD>))
+    hold
+      back false
+  save raw, variable(<TERM_HELD>)
+  walk split(raw, <,>)
+    take item
+    fork test, is-equal(trim(item), device)
+      hold
+        back true
+  back false
+
+# Read owner.json inside `dir`, returning none when absent, half-written, or malformed
+task read-hold-owner
+  take dir, like text
+  like maybe, like hold-owner
+
+  save owner-file, path-join(dir, <owner.json>)
+  fork test, not(path-exists(owner-file))
+    hold
+      back make none
+  save out, make none
+  fork
+    mark unsafe
+    save doc, json-parse(read-file(owner-file))
+    save pid-val, get-field(doc, <pid>)
+    save who-val, get-field(doc, <who>)
+    save since-val, get-field(doc, <since>)
+    fork test, and(not(is-null(pid-val)), and(is-text(who-val), is-text(since-val)))
+      hold
+        save pid-num, to-number(round(as-number(pid-val)))
+        save who-txt, as-text(who-val)
+        save since-txt, as-text(since-val)
+        save parsed, make(hold-owner, bind(pid, pid-num), bind(who, who-txt), bind(since, since-txt))
+        save out, make(some, parsed)
+  halt take
+    take problem
+    save out, make none
+  back out
+
+# Who holds `device` now; a holder whose process is gone holds nothing
+task holder-of
+  take device, like text
+  like maybe, like hold-owner
+
+  save dir, path-join(hold-home(), device)
+  sift read-hold-owner(dir)
+    case none
+      back make none
+    case some
+      save owner, value
+      fork test, is-alive(owner/pid)
+        hold
+          back make(some, owner)
+      back make none
+
+# True when `dir` is a lock nobody holds: dead owner pid, or no owner.json and mtime older than 10s
+task is-lock-stale
+  take dir, like text
+  like boolean
+
+  sift read-hold-owner(dir)
+    case some
+      back not(is-alive(value/pid))
+    case none
+      save stale-age, false
+      fork
+        mark unsafe
+        save st, path-stat-of(dir)
+        save mtime-ms, to-number(round(st/changed))
+        save age, subtract(epoch-now(), mtime-ms)
+        save stale-age, is-above(age, orphan-ms())
+      halt take
+        take problem
+        save stale-age, false
+      back stale-age
+
+# Atomically rename away a stale lock folder; restore it if a live holder raced in between judgment and rename
+task clear-stale-lock
+  take dir, like text
+  like void
+
+  save judged-pid, 0
+  sift read-hold-owner(dir)
+    case some
+      save judged-pid, value/pid
+    case none
+      noop()
+
+  save moved, <{dir}.stale-{judged-pid}-{epoch-now()}>
+  save renamed, rename-path(dir, moved)
+  fork test, not(renamed)
+    hold
+      back
+
+  sift read-hold-owner(moved)
+    case some
+      save now-owner, value
+      fork test, and(is-unequal(now-owner/pid, judged-pid), is-alive(now-owner/pid))
+        hold
+          rename-path(moved, dir)
+          back
+    case none
+      noop()
+
+  fork
+    mark unsafe
+    remove-all(moved)
+  halt take
+    take problem
+    noop()
+
+task write-lock-owner
+  take dir, like text
+  take pid, like number
+  take who, like text
+  like boolean
+  mark private
+
+  save obj, make-object()
+  save obj, set-field(obj, <pid>, from-number(pid))
+  save obj, set-field(obj, <who>, from-text(who))
+  save obj, set-field(obj, <since>, from-text(now-text()))
+  save body, <{json-stringify(obj)}\n>
+  save tmp-file, path-join(dir, <owner.json.{pid}>)
+  save final-file, path-join(dir, <owner.json>)
+  save wrote, write-path(tmp-file, body)
+  fork test, not(wrote)
+    hold
+      back false
+  back rename-path(tmp-file, final-file)
+
+task announce-waiting
+  take device, like text
+  like void
+  mark private
+
+  sift holder-of(device)
+    case some
+      error(<hold  {device} is held by {value/who} (pid {value/pid}, since {value/since}), waiting>)
+    case none
+      error(<hold  {device} is held by another process, waiting>)
+
+task release-by-key
+  take key, like text
+  like void
+  mark private
+
+  fork test, hash-has(released-holds, key)
+    hold
+      back
+  released-holds/set(key, true)
+  fork test, not(and(hash-has(active-hold-dirs, key), hash-has(active-hold-pids, key)))
+    hold
+      back
+  save dir, get-or-default(active-hold-dirs, key, <>)
+  save my-pid, get-or-default(active-hold-pids, key, 0)
+  fork test, or(is-equal(dir, <>), is-maximum(my-pid, 0))
+    hold
+      back
+  sift read-hold-owner(dir)
+    case some
+      fork test, is-equal(value/pid, my-pid)
+        hold
+          fork
+            mark unsafe
+            remove-all(dir)
+          halt take
+            take problem
+            noop()
+    case none
+      noop()
+
+task release-all-active
+  like void
+  mark private
+
+  walk active-hold-dirs/keys()
+    take k
+    release-by-key(k)
+
+# Release a previously acquired device-lock (idempotent; only removes the lock folder if owner.json still names this pid)
+task release-device-hold
+  take lock, like device-lock
+  like void
+
+  fork test, lock/inherited
+    hold
+      back
+  fork test, is-above(lock/exit-id, 0)
+    hold
+      stop-listening(lock/exit-id)
+  fork test, is-above(lock/int-id, 0)
+    hold
+      stop-listening(lock/int-id)
+  fork test, is-above(lock/term-id, 0)
+    hold
+      stop-listening(lock/term-id)
+  release-by-key(lock/key)
+
+task on-exit-release
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    release-all-active()
+  halt take
+    take problem
+    noop()
+
+task on-sigint-release
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    release-all-active()
+    save info, read-current-process()
+    send-signal(info/id, <interrupt>)
+    exit(130)
+  halt take
+    take problem
+    noop()
+
+task on-sigterm-release
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    release-all-active()
+    save info, read-current-process()
+    send-signal(info/id, <terminate>)
+    exit(143)
+  halt take
+    take problem
+    noop()
+
+task finish-lock
+  take device, like text
+  take dir, like text
+  take who, like text
+  take with-signals, like boolean
+  like device-lock
+  mark private
+
+  save info, read-current-process()
+  save pid, info/id
+  write-lock-owner(dir, pid, who)
+  save key, <{dir}:{pid}:{epoch-now()}>
+  active-hold-dirs/set(key, dir)
+  active-hold-pids/set(key, pid)
+
+  save exit-id, listen(<exit>, on-exit-release)
+  save int-id, 0
+  save term-id, 0
+  fork test, with-signals
+    hold
+      save int-id, listen(<interrupt>, on-sigint-release)
+      save term-id, listen(<terminate>, on-sigterm-release)
+
+  back make(device-lock, bind(device, device), bind(dir, dir), bind(pid, pid), bind(key, key), bind(inherited, false), bind(exit-id, exit-id), bind(int-id, int-id), bind(term-id, term-id))
+
+task try-take-once
+  take dir, like text
+  like boolean
+  mark private
+
+  save made, false
+  fork
+    mark unsafe
+    save made, make-new-folder(dir)
+  halt take
+    take problem
+    save made, false
+  back made
+
+# Blocking sleep for `ms` milliseconds using OS sleep (zero CPU, interruptible by SIGTERM)
+task block-ms
+  take ms, like number
+  like void
+
+  fork test, is-maximum(ms, 0)
+    hold
+      back
+  save whole, divide(ms, 1000)
+  save rem, subtract(ms, multiply(whole, 1000))
+  save arg, <{whole}>
+  fork test, is-above(rem, 0)
+    hold
+      save tenths, divide(rem, 100)
+      fork test, is-below(tenths, 1)
+        hold
+          save tenths, 1
+      save arg, <{whole}.{tenths}>
+  save args, make list
+  args/push(arg)
+  fork
+    mark unsafe
+    run-wait(<sleep>, args, <>, <>)
+  halt take
+    take problem
+    noop()
+
+# Acquire the machine-wide hold on `device` asynchronously (waits with 1s sleep, installs exit + signal cleanup)
+task hold-device
+  mark async
+  take device, like text
+  take who, like text
+  like device-lock
+
+  fork test, is-device-inherited(device)
+    hold
+      back make(device-lock, bind(device, device), bind(dir, <>), bind(pid, 0), bind(key, <>), bind(inherited, true), bind(exit-id, 0), bind(int-id, 0), bind(term-id, 0))
+
+  save base, hold-home()
+  save dir, path-join(base, device)
+  make-folder(base)
+
+  save told, false
+  save tries, 0
+  walk test
+    hook test, is-below(tries, 86400)
+    hook hold
+      fork test, try-take-once(dir)
+        hold
+          back finish-lock(device, dir, who, true)
+      fork test, is-lock-stale(dir)
+        hold
+          clear-stale-lock(dir)
+        miss
+          fork test, not(told)
+            hold
+              announce-waiting(device)
+              save told, true
+          sleep(1000)
+      save tries, add(tries, 1)
+
+  back finish-lock(device, dir, who, true)
+
+# Acquire the machine-wide hold on `device` synchronously (blocks thread with OS sleep, exit cleanup only)
+task hold-device-sync
+  take device, like text
+  take who, like text
+  like device-lock
+
+  fork test, is-device-inherited(device)
+    hold
+      back make(device-lock, bind(device, device), bind(dir, <>), bind(pid, 0), bind(key, <>), bind(inherited, true), bind(exit-id, 0), bind(int-id, 0), bind(term-id, 0))
+
+  save base, hold-home()
+  save dir, path-join(base, device)
+  make-folder(base)
+
+  save told, false
+  save tries, 0
+  walk test
+    hook test, is-below(tries, 86400)
+    hook hold
+      fork test, try-take-once(dir)
+        hold
+          back finish-lock(device, dir, who, false)
+      fork test, is-lock-stale(dir)
+        hold
+          clear-stale-lock(dir)
+        miss
+          fork test, not(told)
+            hold
+              announce-waiting(device)
+              save told, true
+          block-ms(1000)
+      save tries, add(tries, 1)
+
+  back finish-lock(device, dir, who, false)
+
+# ---- CLI commands ----
+
+task show-one-device
+  take device, like text
+  like void
+  mark private
+
+  sift holder-of(device)
+    case none
+      log(<{device}: free>)
+    case some
+      log(<{device}: held by {value/who} (pid {value/pid}, since {value/since})>)
+
+task show-command
+  take device, like text
+  take as-json, like boolean
+  like void
+
+  save devices, make list
+  fork test, is-unequal(device, <>)
+    hold
+      devices/push(device)
+    miss
+      devices/push(<simulator>)
+      devices/push(<emulator>)
+      devices/push(<pasteboard>)
+
+  fork test, as-json
+    hold
+      save obj, make-object()
+      walk devices
+        take d
+        sift holder-of(d)
+          case none
+            save obj, set-field(obj, d, from-text(<free>))
+          case some
+            save entry, make-object()
+            save entry, set-field(entry, <pid>, from-number(value/pid))
+            save entry, set-field(entry, <who>, from-text(value/who))
+            save entry, set-field(entry, <since>, from-text(value/since))
+            save obj, set-field(obj, d, entry)
+      log(stringify-indented(obj, 2))
+    miss
+      walk devices
+        take d
+        show-one-device(d)
+
+task take-command
+  mark async
+  take device, like text
+  take who, like text
+  take hold-ms, like number
+  take commit, like boolean
+  like void
+
+  fork test, not(is-valid-device(device))
+    hold
+      error(<device-hold: unknown device {device} (expected simulator, emulator, or pasteboard)>)
+      exit(2)
+  fork test, not(commit)
+    hold
+      log(<dry-run: would take {device} for {who} ({hold-ms} ms) under {hold-home()} (pass --commit to acquire)>)
+      back
+  save lock, hold-device(device, who)
+  log(<held {device} for {who} (pid {lock/pid})>)
+  fork test, is-above(hold-ms, 0)
+    hold
+      sleep(hold-ms)
+  release-device-hold(lock)
+  log(<released {device}>)
+
+task free-command
+  take device, like text
+  take commit, like boolean
+  like void
+
+  fork test, not(is-valid-device(device))
+    hold
+      error(<device-hold: unknown device {device} (expected simulator, emulator, or pasteboard)>)
+      exit(2)
+  save dir, path-join(hold-home(), device)
+  fork test, not(path-exists(dir))
+    hold
+      log(<{device}: already free>)
+      back
+  fork test, not(is-lock-stale(dir))
+    hold
+      show-one-device(device)
+      error(<device-hold: {device} is held by a live process; refusing to clear>)
+      exit(1)
+  fork test, not(commit)
+    hold
+      log(<dry-run: {device} lock at {dir} is stale (pass --commit to clear)>)
+      back
+  clear-stale-lock(dir)
+  log(<cleared stale lock for {device}>)
+
+# Machine-wide device hold for simulator, emulator, and pasteboard
+hook device-hold
+  # Inspect who currently holds a device (or all devices)
+  hook show
+    # Optional device name: simulator, emulator, or pasteboard
+    slot device
+      like text
+      bind <>
+    # Emit JSON output
+    take json
+      like boolean
+      bind code false
+    task show-command
+
+  # Acquire a device hold temporarily for testing or manual coordination
+  hook take
+    # Device name: simulator, emulator, or pasteboard
+    slot device
+      like text
+    # Label identifying who holds the device
+    take who
+      like text
+      bind <manual>
+    # Duration in milliseconds to hold before releasing
+    take hold-ms
+      like number
+      bind code 1000
+    # Actually acquire the hold (reports dry-run by default)
+    take commit
+      like boolean
+      bind code false
+    task take-command
+
+  # Clear a stale device lock left behind by a dead process
+  hook free
+    # Device name: simulator, emulator, or pasteboard
+    slot device
+      like text
+    # Actually remove the stale lock folder (reports dry-run by default)
+    take commit
+      like boolean
+      bind code false
+    task free-command

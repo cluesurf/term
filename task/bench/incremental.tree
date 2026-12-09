@@ -1,0 +1,976 @@
+# Incremental build benchmark and regression gate across workspace corpora.
+#
+# Pure Term port of task/term/incremental-bench.ts using @term/base/* and ../lib/root.
+# Run via `term run task/bench/incremental.tree -- incremental-bench [options]`.
+#
+# Measures fresh-process `term build` scenarios (`cold`, `noop-fresh`, `body-fresh`, `pure-fresh`, `shape-fresh`)
+# on isolated scratch copies of each corpus (zone when TERM_PARENT_ROOT is set, data, base, test, audit, and
+# platform under `--full`). Records p50 wall time, built unit counts, peak RSS via `/usr/bin/time`, and graph
+# snapshot KB. Verifies count predictions, compiler namespace stability, 1.5x p50 and 1.1x no-op RSS gates
+# against `task/term/incremental-bench.baseline.json`, and absolute targets under `--targets`.
+# Reports by default; writes the baseline only on `--commit`.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/date
+  find now-text
+
+load @term/base/machine
+  find count-cores
+  find read-platform
+  find read-load-average
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find stat, name path-stat-of
+  find list, name list-dir
+  find resolve-real
+  find write-path
+  find entry-kind
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+  find replace-all
+  find substring
+  find char-count
+  find pad-left
+  find pad-right
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/pattern
+  find pattern
+  find find-match
+  find match-group
+  find replace-matches
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find from-numbers
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find is-object
+  find object-keys
+  find field-number
+  find make-object
+  find set-field
+  find make-array
+  find push-item
+  find from-text
+  find from-number
+  find from-boolean
+
+load @term/base/json/indent
+  find stringify-indented
+
+load ../lib/root
+  find term-root
+  find caller-cwd
+  find host-native-term
+  find parent-paths
+
+# ---- records ----
+
+form corpus-def
+  link name, like text
+  link from, like text
+  link trees, like boolean
+  link full-only, like boolean
+  link stdlib, like boolean
+  link rows, like list, like text
+
+form run-sample
+  link ms, like number
+  link built, like number
+  link reused, like number
+  link rss-mb, like number
+  link exit-code, like number
+  link load, like float
+  link answers, like number
+
+form row-measured
+  link key, like text
+  link ms, like number
+  link built, like number
+  link rss-mb, like number
+  link snapshot-kb, like number
+  link not-measured, like boolean
+
+form target-bar
+  link has-target, like boolean
+  link max-ms, like number
+  link max-times, like float
+  link max-snap-kb, like number
+  link origin, like text
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task format-tenths
+  take value, like float
+  like text
+  mark private
+
+  save scaled, to-number(round(multiply(value, 10.0)))
+  save sign, <>
+  fork test, is-below(scaled, 0)
+    hold
+      save sign, <->
+      save scaled, subtract(0, scaled)
+  save whole, divide(scaled, 10)
+  save frac, modulo(scaled, 10)
+  back <{sign}{whole}.{frac}>
+
+task unwrap-group
+  take m, like pattern-match
+  take idx, like number
+  like text
+  mark private
+
+  sift match-group(m, idx)
+    case some
+      back value
+    case none
+      back <>
+
+task parse-count-in
+  take body, like text
+  take expr, like text
+  like number
+  mark private
+
+  save pat, make(pattern, bind(text, expr))
+  sift find-match(pat, body)
+    case none
+      back -1
+    case some
+      save clean, trim(replace-all(unwrap-group(value, 1), <,>, <>))
+      save out, -1
+      fork
+        mark unsafe
+        save out, parse-integer(clean, 10)
+      halt take
+        take problem
+        save out, -1
+      back out
+
+task copy-tree
+  take src, like text
+  take dst, like text
+  like void
+  mark private
+
+  make-folder(dst)
+  save src-stack, make list
+  save dst-stack, make list
+  src-stack/push(src)
+  dst-stack/push(dst)
+  save guard, 0
+  walk test
+    hook test, is-below(guard, 50000)
+    hook hold
+      fork test, is-equal(src-stack/length, 0)
+        hold
+          back
+      save cur-src, src-stack/pop()
+      save cur-dst, dst-stack/pop()
+      save entries, list-dir(cur-src)
+      walk entries
+        take entry
+        save s-path, path-join(cur-src, entry/name)
+        save d-path, path-join(cur-dst, entry/name)
+        sift entry/kind
+          case directory
+            make-folder(d-path)
+            src-stack/push(s-path)
+            dst-stack/push(d-path)
+          case file
+            copy-path(s-path, d-path)
+          case link
+            noop()
+          case other
+            noop()
+      save guard, add(guard, 1)
+
+task write-fixtures
+  take target-root, like text
+  like void
+  mark private
+
+  save fdir, path-join(path-join(target-root, <code>), <bench-fixture>)
+  make-folder(fdir)
+  write-path(path-join(fdir, <leaf.tree>), <task bench-leaf\n  take n, like number\n  like number\n  save a\n    call add\n      read n\n      code 1\n  send back\n    call add\n      read a\n      code 1000\n>)
+  write-path(path-join(fdir, <pure.tree>), <task bench-pure\n  take n, like number\n  like number\n  send back\n    call add\n      read n\n      code 1000\n>)
+  write-path(path-join(fdir, <shape.tree>), <task bench-shape\n  take n, like number\n  like number\n  send back, read n\n>)
+  write-path(path-join(fdir, <pure-user-1.tree>), <load ./pure\n  find bench-pure\n\ntask bench-pure-use-1\n  like number\n  hold is-above(bench-pure(1), 0)\n  send back\n    call bench-pure\n      code 1\n>)
+  write-path(path-join(fdir, <pure-user-2.tree>), <load ./pure\n  find bench-pure\n\ntask bench-pure-use-2\n  like number\n  send back\n    call bench-pure\n      code 2\n>)
+  write-path(path-join(fdir, <pure-user-3.tree>), <load ./pure\n  find bench-pure\n\ntask bench-pure-use-3\n  like number\n  send back\n    call bench-pure\n      code 3\n>)
+  write-path(path-join(fdir, <shape-user-1.tree>), <load ./shape\n  find bench-shape\n\ntask bench-shape-use-1\n  like number\n  send back\n    call bench-shape\n      code 1\n>)
+  write-path(path-join(fdir, <shape-user-2.tree>), <load ./shape\n  find bench-shape\n\ntask bench-shape-use-2\n  like number\n  send back\n    call bench-shape\n      code 2\n>)
+  write-path(path-join(fdir, <shape-user-3.tree>), <load ./shape\n  find bench-shape\n\ntask bench-shape-use-3\n  like number\n  send back\n    call bench-shape\n      code 3\n>)
+
+task copy-corpus
+  take root, like text
+  take corpus, like corpus-def
+  take dest-dir, like text
+  like text
+  mark private
+
+  save source, resolve-path(root, corpus/from)
+  save at, dest-dir
+  fork test, corpus/stdlib
+    hold
+      save at, path-join(path-join(dest-dir, <deck>), <base>)
+  make-folder(at)
+
+  save parts, make list
+  parts/push(<deck.tree>)
+  parts/push(<role.tree>)
+  parts/push(<role>)
+  parts/push(<code>)
+  parts/push(<test>)
+  parts/push(<test.tree>)
+
+  walk parts
+    take part
+    save src-part, path-join(source, part)
+    save dst-part, path-join(at, part)
+    fork test, path-exists(src-part)
+      hold
+        fork test, or(is-equal(part, <role>), or(is-equal(part, <code>), is-equal(part, <test>)))
+          hold
+            copy-tree(src-part, dst-part)
+          miss
+            copy-path(src-part, dst-part)
+
+  write-fixtures(at)
+  back resolve-real(at)
+
+task apply-edit
+  take row-name, like text
+  take target-root, like text
+  take stamp, like number
+  like void
+  mark private
+
+  save fdir, path-join(path-join(target-root, <code>), <bench-fixture>)
+  fork test, is-equal(row-name, <body-fresh>)
+    hold
+      save file, path-join(fdir, <leaf.tree>)
+      save body, read-file(file)
+      save pat, make(pattern, bind(text, <read a\n      code \d+>))
+      write-path(file, replace-matches(pat, body, <read a\n      code {stamp}>))
+  fork test, is-equal(row-name, <pure-fresh>)
+    hold
+      save file, path-join(fdir, <pure.tree>)
+      save body, read-file(file)
+      save pat, make(pattern, bind(text, <read n\n      code \d+>))
+      write-path(file, replace-matches(pat, body, <read n\n      code {stamp}>))
+  fork test, is-equal(row-name, <shape-fresh>)
+    hold
+      save file, path-join(fdir, <shape.tree>)
+      save body, read-file(file)
+      save strip-pat, make(pattern, bind(text, <  take extra-\d+, like number, fall 0\n>))
+      save cleaned, replace-matches(strip-pat, body, <>)
+      save next, replace-all(cleaned, <  like number\n>, <  take extra-{stamp}, like number, fall 0\n  like number\n>)
+      write-path(file, next)
+
+task namespaces-of
+  take home, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save unit-dir, path-join(home, <unit>)
+  fork test, not(path-exists(unit-dir))
+    hold
+      back out
+  walk list-dir(unit-dir)
+    take entry
+    sift entry/kind
+      case directory
+        out/push(entry/name)
+      case file
+        noop()
+      case link
+        noop()
+      case other
+        noop()
+  back out
+
+task answers-in
+  take home, like text
+  like number
+  mark private
+
+  save unit-dir, path-join(home, <unit>)
+  fork test, not(path-exists(unit-dir))
+    hold
+      back 0
+  save count, 0
+  save stack, make list
+  stack/push(unit-dir)
+  save guard, 0
+  walk test
+    hook test, is-below(guard, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back count
+      save cur, stack/pop()
+      walk list-dir(cur)
+        take entry
+        save full, path-join(cur, entry/name)
+        sift entry/kind
+          case directory
+            stack/push(full)
+          case file
+            fork test, ends-with(entry/name, <.json>)
+              hold
+                save body, read-file(full)
+                fork test, and(is-minimum(char-count(body), 200), and(not(text-contains(body, <\{\\"diagnostics\\">)), not(starts-with(body, <\{"portable":"trace:>))))
+                  hold
+                    save count, add(count, 1)
+          case link
+            noop()
+          case other
+            noop()
+      save guard, add(guard, 1)
+  back count
+
+task snapshot-kb-of
+  take target-root, like text
+  like number
+  mark private
+
+  save folder, path-join(target-root, <.base/@term/code/cache/graph>)
+  fork test, not(path-exists(folder))
+    hold
+      back -1
+  save best-time, -1.0
+  save best-size, -1
+  walk list-dir(folder)
+    take entry
+    sift entry/kind
+      case file
+        save st, path-stat-of(path-join(folder, entry/name))
+        fork test, is-above(st/changed, best-time)
+          hold
+            save best-time, st/changed
+            save best-size, st/size
+      case directory
+        noop()
+      case link
+        noop()
+      case other
+        noop()
+  fork test, is-below(best-size, 0)
+    hold
+      back -1
+  back to-number(round(divide(to-decimal(best-size), 1024.0)))
+
+task run-cli-once
+  take bin, like text
+  take corpus, like corpus-def
+  take target-root, like text
+  take cache-home, like text
+  like run-sample
+  mark private
+
+  save env, make hash
+  env/set(<TERM_CACHE_HOME>, cache-home)
+  fork test, corpus/stdlib
+    hold
+      env/set(<TERM_STDLIB>, target-root)
+
+  save is-darwin, is-equal(read-platform(), <darwin>)
+  save cmd, bin
+  save args, make list
+  fork test, and(is-darwin, path-exists(</usr/bin/time>))
+    hold
+      save cmd, </usr/bin/time>
+      args/push(<-l>)
+      args/push(bin)
+
+  args/push(<build>)
+  args/push(<--no-progress>)
+  args/push(<--color>)
+  args/push(<never>)
+  args/push(<--plain>)
+  fork test, corpus/trees
+    hold
+      args/push(<--trees>)
+
+  save started, read-nanoseconds()
+  save ran, run-wait(cmd, args, <>, target-root, env)
+  save ms, to-number(round(divide(to-decimal(subtract(read-nanoseconds(), started)), 1000000.0)))
+  save combined, <{bytes-to-text(ran/output)}\n{bytes-to-text(ran/error)}>
+  save built, parse-count-in(combined, <([\d,]+) units? built>)
+  save reused, parse-count-in(combined, <([\d,]+) reused>)
+  save rss-raw, parse-count-in(combined, <(\d+)\s+maximum resident set size>)
+  save rss-mb, 0
+  fork test, is-above(rss-raw, 0)
+    hold
+      save rss-mb, to-number(round(divide(to-decimal(rss-raw), 1048576.0)))
+  save load-now, divide(round(multiply(read-load-average(), 10.0)), 10.0)
+  back make(run-sample, bind(ms, ms), bind(built, built), bind(reused, reused), bind(rss-mb, rss-mb), bind(exit-code, ran/code), bind(load, load-now), bind(answers, -1))
+
+task median-number
+  take values, like list, like number
+  like number
+  mark private
+
+  save sorted, list-sort(values, from-numbers)
+  save n, sorted/length
+  fork test, is-equal(n, 0)
+    hold
+      back 0
+  back list-get(sorted, divide(n, 2))
+
+task predicted-built
+  take row-name, like text
+  like number
+  mark private
+
+  fork test, is-equal(row-name, <noop-fresh>)
+    hold
+      back 0
+  fork test, is-equal(row-name, <body-fresh>)
+    hold
+      back 1
+  fork test, is-equal(row-name, <pure-fresh>)
+    hold
+      back 2
+  back -1
+
+task target-for
+  take key, like text
+  take row-name, like text
+  take break-mode, like text
+  like target-bar
+  mark private
+
+  save has, false
+  save max-ms, -1
+  save max-times, 0.0
+  save max-snap, -1
+  save origin, <>
+
+  fork test, is-equal(key, <zone/noop-fresh>)
+    hold
+      save has, true
+      save max-ms, 300
+      save max-snap, 240
+      save origin, <D077 s11 no-op zone; D083 s7 snapshot>
+  fork test, is-equal(key, <test/noop-fresh>)
+    hold
+      save has, true
+      save max-ms, 1500
+      save origin, <D077 s11 no-op, D079 rule 2>
+  fork test, is-equal(key, <test/body-fresh>)
+    hold
+      save has, true
+      save max-ms, 1500
+      save origin, <D077 s11 body edit, D079 rule 2, D084 s3>
+  fork test, is-equal(key, <audit/noop-fresh>)
+    hold
+      save has, true
+      save max-ms, 1500
+      save origin, <D077 s11 no-op, D079 rule 2>
+  fork test, is-equal(key, <audit/body-fresh>)
+    hold
+      save has, true
+      save max-ms, 1500
+      save origin, <D079 rule 2, D084 s3>
+  fork test, is-equal(key, <platform/noop-fresh>)
+    hold
+      save has, true
+      save max-ms, 3000
+      save origin, <D077 s7 and s11 no-op platform>
+  fork test, is-equal(row-name, <cold>)
+    hold
+      save has, true
+      save max-times, 1.05
+      save origin, <D077 s11 cold build>
+
+  fork test, and(has, is-equal(break-mode, <target>))
+    hold
+      fork test, is-above(max-ms, 0)
+        hold
+          save max-ms, 0
+      fork test, is-above(max-times, 0.0)
+        hold
+          save max-times, 0.001
+      fork test, is-above(max-snap, 0)
+        hold
+          save max-snap, 0
+
+  back make(target-bar, bind(has-target, has), bind(max-ms, max-ms), bind(max-times, max-times), bind(max-snap-kb, max-snap), bind(origin, origin))
+
+task list-contains-text
+  take items, like list, like text
+  take wanted, like text
+  like boolean
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, wanted)
+      hold
+        back true
+  back false
+
+# ---- main command ----
+
+task incremental-bench-command
+  take only-arg, like text
+  take runs, like number
+  take full, like boolean
+  take gate-targets, like boolean
+  take target-load, like number
+  take break-mode, like text
+  take commit, like boolean
+  take keep-temp, like boolean
+  take bin-arg, like text
+  like void
+
+  fork test, and(commit, is-unequal(break-mode, <>))
+    hold
+      error(<incremental-bench: --break never writes a baseline>)
+      exit(2)
+
+  save root, term-root()
+  save bin, host-native-term()
+  fork test, is-unequal(bin-arg, <>)
+    hold
+      save bin, resolve-path(caller-cwd(), bin-arg)
+
+  save baseline-path, path-join(root, <task/term/incremental-bench.baseline.json>)
+  save has-baseline, path-exists(baseline-path)
+  save baseline-rows, make-object()
+  fork test, has-baseline
+    hold
+      save parsed-base, json-parse(read-file(baseline-path))
+      save rows-field, get-field(parsed-base, <rows>)
+      fork test, is-object(rows-field)
+        hold
+          save baseline-rows, rows-field
+
+  save full-rows, make list
+  full-rows/push(<cold>)
+  full-rows/push(<noop-fresh>)
+  full-rows/push(<body-fresh>)
+  full-rows/push(<pure-fresh>)
+  full-rows/push(<shape-fresh>)
+
+  save bar-rows, make list
+  bar-rows/push(<noop-fresh>)
+  bar-rows/push(<body-fresh>)
+
+  save all-corpora, make list
+  save zone-req, make list
+  zone-req/push(<deck/zone>)
+  save zone-paths, parent-paths(zone-req)
+  fork test, is-above(zone-paths/length, 0)
+    hold
+      all-corpora/push(make(corpus-def, bind(name, <zone>), bind(from, list-get(zone-paths, 0)), bind(trees, false), bind(full-only, false), bind(stdlib, false), bind(rows, full-rows)))
+  all-corpora/push(make(corpus-def, bind(name, <data>), bind(from, <deck/data>), bind(trees, false), bind(full-only, false), bind(stdlib, false), bind(rows, full-rows)))
+  all-corpora/push(make(corpus-def, bind(name, <base>), bind(from, <deck/base>), bind(trees, true), bind(full-only, false), bind(stdlib, true), bind(rows, full-rows)))
+  all-corpora/push(make(corpus-def, bind(name, <test>), bind(from, <deck/test>), bind(trees, false), bind(full-only, false), bind(stdlib, false), bind(rows, bar-rows)))
+  all-corpora/push(make(corpus-def, bind(name, <audit>), bind(from, <deck/audit>), bind(trees, false), bind(full-only, false), bind(stdlib, false), bind(rows, bar-rows)))
+  all-corpora/push(make(corpus-def, bind(name, <platform>), bind(from, <deck/platform>), bind(trees, false), bind(full-only, true), bind(stdlib, false), bind(rows, full-rows)))
+
+  save only-names, make list
+  fork test, is-unequal(trim(only-arg), <>)
+    hold
+      walk split(only-arg, <,>)
+        take part
+        save clean, trim(part)
+        fork test, is-unequal(clean, <>)
+          hold
+            only-names/push(clean)
+
+  save corpora, make list
+  save corpus-names, make list
+  walk all-corpora
+    take c
+    save include, false
+    fork test, is-above(only-names/length, 0)
+      hold
+        save include, list-contains-text(only-names, c/name)
+      miss
+        save include, or(full, not(c/full-only))
+    fork test, include
+      hold
+        corpora/push(c)
+        corpus-names/push(c/name)
+
+  save pid, read-current-process()/id
+  save scratch, path-join(known-directory(<temporary>), <term-inc-bench-{pid}-{epoch-now()}>)
+  make-folder(scratch)
+
+  save target-note, <>
+  fork test, gate-targets
+    hold
+      save target-note, <, targets gated at load {target-load} or less>
+  log(<incremental-bench: {list-join(corpus-names, <, >)}, {runs} runs a row, {count-cores()} cores, load {format-tenths(read-load-average())}{target-note}>)
+
+  save measured-list, make list
+  save failures, make list
+  save failed-keys, make hash
+  save verdicts, make list
+  save stamp, epoch-now()
+
+  walk corpora
+    take corpus
+    save warm-dir, copy-corpus(root, corpus, path-join(scratch, <{corpus/name}-warm>))
+    save home-dir, path-join(scratch, <{corpus/name}-home>)
+    make-folder(home-dir)
+    save first, run-cli-once(bin, corpus, warm-dir, home-dir)
+    fork test, and(is-unequal(first/exit-code, 0), is-below(first/built, 0))
+      hold
+        failures/push(<{corpus/name}: the first build failed (exit {first/exit-code})>)
+        failed-keys/set(corpus/name, true)
+      miss
+        save known-ns, make hash
+        walk namespaces-of(home-dir)
+          take ns
+          known-ns/set(ns, true)
+
+        walk corpus/rows
+          take row-name
+          save key, <{corpus/name}/{row-name}>
+          save samples, make list
+          save moved-ns, make list
+
+          save r-idx, 0
+          walk test
+            hook test, is-below(r-idx, runs)
+            hook hold
+              save sample, make(run-sample, bind(ms, 0), bind(built, -1), bind(reused, -1), bind(rss-mb, 0), bind(exit-code, 1), bind(load, 0.0), bind(answers, -1))
+              fork test, is-equal(row-name, <cold>)
+                hold
+                  save cold-copy, copy-corpus(root, corpus, path-join(scratch, <{corpus/name}-cold-{r-idx}>))
+                  save cold-home, path-join(scratch, <{corpus/name}-cold-home-{r-idx}>)
+                  make-folder(cold-home)
+                  save raw-s, run-cli-once(bin, corpus, cold-copy, cold-home)
+                  save ans, answers-in(cold-home)
+                  save sample, make(run-sample, bind(ms, raw-s/ms), bind(built, raw-s/built), bind(reused, raw-s/reused), bind(rss-mb, raw-s/rss-mb), bind(exit-code, raw-s/exit-code), bind(load, raw-s/load), bind(answers, ans))
+                  walk namespaces-of(cold-home)
+                    take ns
+                    fork test, not(hash-has(known-ns, ns))
+                      hold
+                        known-ns/set(ns, true)
+                        moved-ns/push(ns)
+                miss
+                  fork test, is-unequal(row-name, <noop-fresh>)
+                    hold
+                      save stamp, add(stamp, 1)
+                      apply-edit(row-name, warm-dir, stamp)
+                  save sample, run-cli-once(bin, corpus, warm-dir, home-dir)
+                  walk namespaces-of(home-dir)
+                    take ns
+                    fork test, not(hash-has(known-ns, ns))
+                      hold
+                        known-ns/set(ns, true)
+                        moved-ns/push(ns)
+
+              samples/push(sample)
+              save r-idx, add(r-idx, 1)
+
+          save ms-list, make list
+          save rss-list, make list
+          save load-strs, make list
+          save peak-load, 0.0
+          save first-built, list-get(samples, 0)/built
+          save counts-differ, false
+          save any-nonzero-exit, false
+          save cold-mismatch, <>
+
+          walk samples
+            take s
+            ms-list/push(s/ms)
+            rss-list/push(s/rss-mb)
+            load-strs/push(format-tenths(s/load))
+            fork test, is-above(s/load, peak-load)
+              hold
+                save peak-load, s/load
+            fork test, is-unequal(s/built, first-built)
+              hold
+                save counts-differ, true
+            fork test, is-unequal(s/exit-code, 0)
+              hold
+                save any-nonzero-exit, true
+            fork test, and(is-equal(row-name, <cold>), and(is-minimum(s/answers, 0), is-unequal(s/built, s/answers)))
+              hold
+                save cold-mismatch, <built {s/built}, distinct answers stored {s/answers}>
+
+          save p50-ms, median-number(ms-list)
+          save p50-rss, median-number(rss-list)
+          save snap-kb, -1
+          fork test, is-equal(row-name, <noop-fresh>)
+            hold
+              save snap-kb, snapshot-kb-of(warm-dir)
+
+          save is-moved, is-above(moved-ns/length, 0)
+          measured-list/push(make(row-measured, bind(key, key), bind(ms, p50-ms), bind(built, first-built), bind(rss-mb, p50-rss), bind(snapshot-kb, snap-kb), bind(not-measured, is-moved)))
+
+          fork test, is-moved
+            hold
+              save reason, <not measured: the compiler moved during the row>
+              verdicts/push(<  {pad-right(key, 20, < >)} NOT MEASURED  {reason}  loads {list-join(load-strs, < >)}>)
+              log(<  {pad-right(key, 20, < >)} p50 {pad-left(<{p50-ms}>, 7, < >)} ms  built {pad-left(<{first-built}>, 5, < >)}  loads {list-join(load-strs, < >)}  FAIL {reason}>)
+              failures/push(<{key}: {reason}>)
+              failed-keys/set(key, true)
+            miss
+              save has-was, false
+              save was-ms, 0
+              save was-built, -1
+              save was-rss, 0
+              save was-obj, get-field(baseline-rows, key)
+              fork test, is-object(was-obj)
+                hold
+                  save has-was, true
+                  save was-ms, to-number(round(field-number(was-obj, <ms>)))
+                  save was-built, to-number(round(field-number(was-obj, <built>)))
+                  save was-rss, to-number(round(field-number(was-obj, <rssMb>)))
+                  fork test, is-equal(break-mode, <rss>)
+                    hold
+                      save was-rss, 1
+
+              save pred, predicted-built(row-name)
+              fork test, is-below(pred, 0)
+                hold
+                  fork test, and(has-was, is-minimum(was-built, 0))
+                    hold
+                      save pred, was-built
+                    miss
+                      save pred, first-built
+
+              save said, make list
+              fork test, is-unequal(cold-mismatch, <>)
+                hold
+                  said/push(cold-mismatch)
+              fork test, counts-differ
+                hold
+                  said/push(<counts differ across runs>)
+              fork test, is-unequal(first-built, pred)
+                hold
+                  said/push(<built {first-built}, predicted {pred}>)
+              fork test, any-nonzero-exit
+                hold
+                  said/push(<non-zero exit code>)
+              fork test, and(has-was, is-above(to-decimal(p50-ms), multiply(1.5, to-decimal(was-ms))))
+                hold
+                  said/push(<p50 {p50-ms} ms above 1.5x baseline {was-ms} ms>)
+              fork test, and(is-equal(row-name, <noop-fresh>), and(has-was, and(is-above(was-rss, 0), is-above(to-decimal(p50-rss), multiply(1.1, to-decimal(was-rss))))))
+                hold
+                  said/push(<peak rss {p50-rss} MB above 1.1x baseline {was-rss} MB>)
+
+              save bar, target-for(key, row-name, break-mode)
+              save verdict-inline, <>
+              fork test, bar/has-target
+                hold
+                  save misses, make list
+                  fork test, and(is-minimum(bar/max-ms, 0), is-above(p50-ms, bar/max-ms))
+                    hold
+                      misses/push(<p50 {p50-ms} ms above {bar/max-ms} ms>)
+                  fork test, is-above(bar/max-times, 0.0)
+                    hold
+                      fork test, not(has-was)
+                        hold
+                          misses/push(<no baseline for {format-tenths(bar/max-times)}x>)
+                        miss
+                          fork test, is-above(to-decimal(p50-ms), multiply(bar/max-times, to-decimal(was-ms)))
+                            hold
+                              misses/push(<p50 {p50-ms} ms above {format-tenths(bar/max-times)}x baseline {was-ms} ms>)
+                  fork test, and(is-minimum(bar/max-snap-kb, 0), or(is-below(snap-kb, 0), is-above(snap-kb, bar/max-snap-kb)))
+                    hold
+                      misses/push(<snapshot {snap-kb} KB above {bar/max-snap-kb} KB>)
+
+                  save under-load, is-maximum(peak-load, to-decimal(target-load))
+                  fork test, is-equal(misses/length, 0)
+                    hold
+                      save verdict-inline, <  target met>
+                      verdicts/push(<  {pad-right(key, 20, < >)} met     p50 {p50-ms} ms  loads {list-join(load-strs, < >)}  [{bar/origin}]>)
+                    miss
+                      save tag, <MISSED>
+                      fork test, and(gate-targets, not(under-load))
+                        hold
+                          save tag, <warn  >
+                      save verdict-inline, <  target MISSED ({list-join(misses, <; >)})>
+                      verdicts/push(<  {pad-right(key, 20, < >)} {tag}  {list-join(misses, <; >)}  loads {list-join(load-strs, < >)}  [{bar/origin}]>)
+                      fork test, and(gate-targets, under-load)
+                        hold
+                          said/push(<target missed: {list-join(misses, <; >)}>)
+
+              save snap-txt, <>
+              fork test, is-minimum(snap-kb, 0)
+                hold
+                  save snap-txt, <, snapshot {snap-kb} KB>
+              save fail-txt, <>
+              fork test, is-above(said/length, 0)
+                hold
+                  save fail-txt, <  FAIL {list-join(said, <; >)}>
+                  failed-keys/set(key, true)
+                  walk said
+                    take s
+                    failures/push(<{key}: {s}>)
+
+              log(<  {pad-right(key, 20, < >)} p50 {pad-left(<{p50-ms}>, 7, < >)} ms  built {pad-left(<{first-built}>, 5, < >)}  rss {pad-left(<{p50-rss}>, 5, < >)} MB{snap-txt}  loads {list-join(load-strs, < >)}{verdict-inline}{fail-txt}>)
+
+  fork test, commit
+    hold
+      save merged-rows, make-object()
+      walk object-keys(baseline-rows)
+        take k
+        save merged-rows, set-field(merged-rows, k, get-field(baseline-rows, k))
+      walk measured-list
+        take m
+        fork test, not(m/not-measured)
+          hold
+            save robj, make-object()
+            save robj, set-field(robj, <ms>, from-number(to-decimal(m/ms)))
+            save robj, set-field(robj, <built>, from-number(to-decimal(m/built)))
+            save robj, set-field(robj, <rssMb>, from-number(to-decimal(m/rss-mb)))
+            fork test, is-minimum(m/snapshot-kb, 0)
+              hold
+                save robj, set-field(robj, <snapshotKb>, from-number(to-decimal(m/snapshot-kb)))
+            save merged-rows, set-field(merged-rows, m/key, robj)
+
+      save out-obj, make-object()
+      save out-obj, set-field(out-obj, <taken>, from-text(now-text()))
+      save out-obj, set-field(out-obj, <cores>, from-number(to-decimal(count-cores())))
+      save out-obj, set-field(out-obj, <rows>, merged-rows)
+      write-path(baseline-path, <{stringify-indented(out-obj, 2)}\n>)
+      log(<incremental-bench: baseline written, {baseline-path}>)
+    miss
+      fork test, not(has-baseline)
+        hold
+          log(<incremental-bench: no baseline yet; --commit writes this run as the baseline>)
+
+  fork test, is-above(verdicts/length, 0)
+    hold
+      log(<>)
+      log(<incremental-bench: targets>)
+      walk verdicts
+        take v
+        log(v)
+
+  fork test, keep-temp
+    hold
+      error(<kept: {scratch}>)
+    miss
+      remove-all(scratch)
+
+  save total-rows, measured-list/length
+  save fail-rows, failed-keys/keys()/length
+  save pass-rows, subtract(total-rows, fail-rows)
+  log(<>)
+  log(<incremental-bench: {pass-rows} pass, {fail-rows} fail>)
+
+  fork test, is-above(failures/length, 0)
+    hold
+      exit(1)
+
+# Run incremental build benchmarks and regression gates across workspace corpora
+hook incremental-bench
+  # Comma-separated corpora to measure (zone, data, base, test, audit, platform)
+  take only
+    like text
+    bind <>
+  # Runs per scenario row
+  take runs
+    like number
+    bind code 3
+  # Include the full platform corpus
+  take full
+    like boolean
+    bind code false
+  # Fail when an absolute target bar is missed at low load
+  take targets
+    like boolean
+    bind code false
+  # One-minute load ceiling above which target misses only warn
+  take target-load
+    like number
+    bind code 12
+  # Deliberate failure injection mode (target or rss)
+  take break
+    like text
+    bind <>
+  # Write measured results to task/term/incremental-bench.baseline.json
+  take commit
+    like boolean
+    bind code false
+  # Preserve temporary scratch directories after the run
+  take keep-temp
+    like boolean
+    bind code false
+  # Executable to drive (defaults to host/native/term or term on PATH)
+  take bin
+    like text
+    bind <>
+  task incremental-bench-command

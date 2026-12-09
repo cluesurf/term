@@ -1,0 +1,468 @@
+# The separate build against the merged build, package by package (note/project/term/compiler/incremental-compilation.md).
+#
+# Pure Term port of task/term/separate-diff.ts using @term/base/*, ../lib/root, and ../gate/compile-packages.
+# Drives `host/native/term` (zero Node): compiles each package both ways (`term build --merged` and
+# `term build --separate`) with isolated disk caches under tmp/separate-diff/, cold then warm, prints
+# cold/warm timings and per-file error/warning disagreements, and exits 1 on any difference.
+#
+# Run via `term run task/check/separate-diff.tree -- separate-diff [packages...]`.
+# Also reads SEPARATE_DIFF_PACKAGE and SEPARATE_DIFF_SHARD (`k/n`).
+
+load @term/base/console
+  find log
+
+load @term/base/process
+  find exit
+
+load @term/base/process/current
+  find read, name read-current-process
+
+load @term/base/process/run-wait
+  find run-wait
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find list, name list-dir
+  find entry-kind
+
+load @term/base/file/copy
+  find copy-path
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/file/remove
+  find remove-all
+
+load @term/base/bytes
+  find to-text, name bytes-to-text
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find char-count
+  find trim
+  find pad-left
+  find replace-all
+
+load @term/base/text/number
+  find parse-integer
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+  find contains, name list-contains
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find has, name hash-has
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find field-text
+  find is-object
+
+load ../lib/root
+  find term-root
+  find host-native-term
+
+load ../gate/compile-packages
+  find compile-packages
+
+# ---- records ----
+
+form copy-frame
+  link src, like text
+  link dst, like text
+
+form build-leg-result
+  link answers, like hash, like text, like list, like text
+  link cold-ms, like number
+  link warm-ms, like number
+
+# ---- helpers ----
+
+task noop
+  like void
+  back
+
+task rem
+  take value, like number
+  take modulus, like number
+  like number
+
+  fork test, is-maximum(modulus, 0)
+    hold
+      back 0
+  back subtract(value, multiply(divide(value, modulus), modulus))
+
+task copy-tree
+  take src-root, like text
+  take dst-root, like text
+  like void
+
+  make-folder(dst-root)
+  save stack, make list
+  stack/push(make(copy-frame, bind(src, src-root), bind(dst, dst-root)))
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          halt
+      save fr, stack/pop()
+      walk list-dir(fr/src)
+        take entry
+        save sfull, path-join(fr/src, entry/name)
+        save dfull, path-join(fr/dst, entry/name)
+        sift entry/kind
+          case directory
+            fork test, not(or(is-equal(entry/name, <node_modules>), or(is-equal(entry/name, <host>), or(is-equal(entry/name, <.base>), is-equal(entry/name, <tmp>)))))
+              hold
+                make-folder(dfull)
+                stack/push(make(copy-frame, bind(src, sfull), bind(dst, dfull)))
+          case file
+            copy-path(sfull, dfull)
+          case link
+            copy-path(sfull, dfull)
+          case other
+            noop()
+      save budget, add(budget, 1)
+
+task copy-package-sources
+  take source-dir, like text
+  take dest-dir, like text
+  like void
+
+  make-folder(dest-dir)
+  save parts, make list
+  parts/push(<deck.tree>)
+  parts/push(<role.tree>)
+  parts/push(<lock.tree>)
+  walk parts
+    take name
+    save sf, path-join(source-dir, name)
+    fork test, path-exists(sf)
+      hold
+        copy-path(sf, path-join(dest-dir, name))
+  save dirs, make list
+  dirs/push(<code>)
+  dirs/push(<test>)
+  walk dirs
+    take dname
+    save sd, path-join(source-dir, dname)
+    fork test, path-exists(sd)
+      hold
+        copy-tree(sd, path-join(dest-dir, dname))
+
+task collect-tree-rels
+  take root, like text
+  like list, like text
+
+  save out, make list
+  save code-dir, path-join(root, <code>)
+  fork test, not(path-exists(code-dir))
+    hold
+      back out
+  save stack, make list
+  stack/push(code-dir)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          halt
+      save dir, stack/pop()
+      walk list-dir(dir)
+        take entry
+        save full, path-join(dir, entry/name)
+        sift entry/kind
+          case directory
+            fork test, not(or(is-equal(entry/name, <node_modules>), or(is-equal(entry/name, <host>), is-equal(entry/name, <.base>))))
+              hold
+                stack/push(full)
+          case file
+            fork test, ends-with(entry/name, <.tree>)
+              hold
+                out/push(relative-path(root, full))
+          case link
+            fork test, ends-with(entry/name, <.tree>)
+              hold
+                out/push(relative-path(root, full))
+          case other
+            noop()
+      save budget, add(budget, 1)
+  back list-sort(out, from-texts)
+
+task parse-problems-by-file
+  take stdout-text, like text
+  take root, like text
+  like hash, like text, like list, like text
+
+  save out, make hash
+  walk split(stdout-text, <\n>)
+    take raw
+    save line, trim(raw)
+    fork test, starts-with(line, <\{>)
+      hold
+        save evt, json-parse(line)
+        fork test, is-equal(field-text(evt, <kind>), <problem>)
+          hold
+            save glyph, field-text(evt, <glyph>)
+            save subj, field-text(evt, <subject>)
+            save fields, get-field(evt, <fields>)
+            save file-loc, <>
+            fork test, is-object(fields)
+              hold
+                save file-loc, field-text(fields, <file>)
+            save norm-loc, replace-all(file-loc, root, <<root>>)
+            save file-key, norm-loc
+            save colon-parts, split(norm-loc, <:>)
+            fork test, is-above(colon-parts/length, 0)
+              hold
+                save file-key, list-get(colon-parts, 0)
+            save clip-subj, subj
+            fork test, is-above(char-count(clip-subj), 160)
+              hold
+                save clip-subj, substring(clip-subj, 0, 160)
+            save entry-line, <{glyph}: {clip-subj}>
+            fork test, not(hash-has(out, file-key))
+              hold
+                out/set(file-key, make list)
+            save bucket, out/get(file-key)
+            fork test, not(list-contains(bucket, entry-line))
+              hold
+                bucket/push(entry-line)
+
+  walk out/keys()
+    take k
+    out/set(k, list-sort(out/get(k), from-texts))
+  back out
+
+task run-timed-leg
+  take term-bin, like text
+  take stdlib-dir, like text
+  take pkg-dir, like text
+  take cache-dir, like text
+  take mode-flag, like text
+  like build-leg-result
+
+  save env, make hash
+  env/set(<TERM_CACHE_HOME>, cache-dir)
+  env/set(<TERM_STDLIB>, stdlib-dir)
+
+  save args, make list
+  args/push(<build>)
+  args/push(mode-flag)
+  args/push(<--trees>)
+  args/push(<--log-format>)
+  args/push(<json>)
+
+  save t0, epoch-now()
+  save cold-run, run-wait(term-bin, args, <>, pkg-dir, env)
+  save cold-ms, subtract(epoch-now(), t0)
+  save answers, parse-problems-by-file(bytes-to-text(cold-run/output), pkg-dir)
+
+  save t1, epoch-now()
+  save warm-run, run-wait(term-bin, args, <>, pkg-dir, env)
+  save warm-ms, subtract(epoch-now(), t1)
+  fork test, is-unequal(warm-run/code, cold-run/code)
+    hold
+      save warm-bucket, make list
+      warm-bucket/push(<warm exit {warm-run/code} differed from cold exit {cold-run/code}>)
+      answers/set(<__warm_exit__>, warm-bucket)
+
+  back make(build-leg-result, bind(answers, answers), bind(cold-ms, cold-ms), bind(warm-ms, warm-ms))
+
+task lists-equal
+  take a, like list, like text
+  take b, like list, like text
+  like boolean
+
+  fork test, is-unequal(a/length, b/length)
+    hold
+      back false
+  save n, a/length
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      fork test, is-unequal(list-get(a, i), list-get(b, i))
+        hold
+          back false
+      save i, add(i, 1)
+  back true
+
+# ---- main command ----
+
+task separate-diff-command
+  take named, like list, like text
+  like void
+
+  save repo, term-root()
+  save term-bin, host-native-term()
+  save stdlib-dir, path-join(path-join(repo, <deck>), <base>)
+
+  save packages, named
+  fork test, is-equal(packages/length, 0)
+    hold
+      fork test, and(has-variable(<SEPARATE_DIFF_PACKAGE>), is-unequal(trim(variable(<SEPARATE_DIFF_PACKAGE>)), <>))
+        hold
+          save single, make list
+          single/push(trim(variable(<SEPARATE_DIFF_PACKAGE>)))
+          save packages, single
+        miss
+          save packages, compile-packages()
+
+  save shard-at, 0
+  save shard-of, 1
+  fork test, and(has-variable(<SEPARATE_DIFF_SHARD>), is-unequal(trim(variable(<SEPARATE_DIFF_SHARD>)), <>))
+    hold
+      save sparts, split(trim(variable(<SEPARATE_DIFF_SHARD>)), </>)
+      fork test, is-minimum(sparts/length, 2)
+        hold
+          save shard-at, parse-integer(list-get(sparts, 0), 10)
+          save shard-of, parse-integer(list-get(sparts, 1), 10)
+          fork test, is-maximum(shard-of, 0)
+            hold
+              save shard-of, 1
+
+  save info, read-current-process()
+  save stamp, rem(epoch-now(), 1000000)
+  save scratch, path-join(path-join(path-join(repo, <tmp>), <separate-diff>), <run-{info/id}-{stamp}>)
+  make-folder(scratch)
+
+  save disagreeing, 0
+  save agreeing, 0
+  save pkg-idx, 0
+
+  walk packages
+    take pkg
+    save pkg-idx, add(pkg-idx, 1)
+    save src-root, resolve-path(repo, pkg)
+    save all-rels, collect-tree-rels(src-root)
+    save shard-rels, make list
+    save ri, 0
+    walk all-rels
+      take rel
+      fork test, is-equal(rem(ri, shard-of), shard-at)
+        hold
+          shard-rels/push(rel)
+      save ri, add(ri, 1)
+
+    save merged-copy, path-join(scratch, <merged-copy-{pkg-idx}>)
+    save sep-copy, path-join(scratch, <sep-copy-{pkg-idx}>)
+    save merged-cache, path-join(scratch, <merged-cache-{pkg-idx}>)
+    save sep-cache, path-join(scratch, <sep-cache-{pkg-idx}>)
+    make-folder(merged-cache)
+    make-folder(sep-cache)
+    copy-package-sources(src-root, merged-copy)
+    copy-package-sources(src-root, sep-copy)
+
+    save merged, run-timed-leg(term-bin, stdlib-dir, merged-copy, merged-cache, <--merged>)
+    save separate, run-timed-leg(term-bin, stdlib-dir, sep-copy, sep-cache, <--separate>)
+
+    save differ-files, make list
+    walk shard-rels
+      take rel
+      save a, make list
+      fork test, hash-has(merged/answers, rel)
+        hold
+          save a, merged/answers/get(rel)
+      save b, make list
+      fork test, hash-has(separate/answers, rel)
+        hold
+          save b, separate/answers/get(rel)
+      fork test, not(lists-equal(a, b))
+        hold
+          differ-files/push(rel)
+
+    save shard-tag, <>
+    fork test, is-above(shard-of, 1)
+      hold
+        save shard-tag, < shard {shard-at}/{shard-of}>
+
+    log(<{pkg}{shard-tag}>)
+    log(<  merged    cold {pad-left(<{merged/cold-ms}>, 7, < >)} ms   warm {pad-left(<{merged/warm-ms}>, 7, < >)} ms>)
+    log(<  separate  cold {pad-left(<{separate/cold-ms}>, 7, < >)} ms   warm {pad-left(<{separate/warm-ms}>, 7, < >)} ms>)
+    log(<  {subtract(shard-rels/length, differ-files/length)} of {shard-rels/length} agree>)
+
+    walk differ-files
+      take rel
+      save a, make list
+      fork test, hash-has(merged/answers, rel)
+        hold
+          save a, merged/answers/get(rel)
+      save b, make list
+      fork test, hash-has(separate/answers, rel)
+        hold
+          save b, separate/answers/get(rel)
+      save only-m, make list
+      walk a
+        take line
+        fork test, not(list-contains(b, line))
+          hold
+            only-m/push(line)
+      save only-s, make list
+      walk b
+        take line
+        fork test, not(list-contains(a, line))
+          hold
+            only-s/push(line)
+      save m-txt, <ok>
+      fork test, is-above(only-m/length, 0)
+        hold
+          save m-txt, list-join(only-m, <\n                   >)
+        miss
+          fork test, is-above(a/length, 0)
+            hold
+              save m-txt, <nothing>
+      save s-txt, <ok>
+      fork test, is-above(only-s/length, 0)
+        hold
+          save s-txt, list-join(only-s, <\n                   >)
+        miss
+          fork test, is-above(b/length, 0)
+            hold
+              save s-txt, <nothing>
+      log(<  {rel}>)
+      log(<    merged only:   {m-txt}>)
+      log(<    separate only: {s-txt}>)
+
+    save disagreeing, add(disagreeing, differ-files/length)
+    save agreeing, add(agreeing, subtract(shard-rels/length, differ-files/length))
+
+  remove-all(scratch)
+  log(<\nseparate-diff: {agreeing} pass, {disagreeing} fail>)
+  fork test, is-above(disagreeing, 0)
+    hold
+      exit(1)
+
+# Compare separate compilation against merged compilation across packages (cold and warm)
+hook separate-diff
+  # Optional repository-relative package paths (defaults to SEPARATE_DIFF_PACKAGE or COMPILE_PACKAGES)
+  slot packages
+    like list, like text
+  task separate-diff-command

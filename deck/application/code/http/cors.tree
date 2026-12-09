@@ -1,0 +1,522 @@
+# Cross-Origin Resource Sharing (CORS) policy enforcement and preflight handling.
+#
+# Never emits `Access-Control-Allow-Origin: *` when `credentials` is true: exact allowed origins are echoed alongside
+# `Vary: Origin`, while wildcard `*` paired with `credentials: true` fails closed with no allow headers.
+# Pure-Term Fetch Standard policy layer differentially verified against `hono/cors`; platform-native wrappers
+# (`hono/cors` on Node/Cloudflare, `tower-http::cors` on Rust) are tracked in `note/practices/security.md`.
+
+mark draft
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/list
+  find list
+  find length
+  find contains
+  find join
+  find push
+
+load @term/base/hash
+  find keys
+  find get-or-default
+
+load @term/base/text
+  find split
+  find trim
+  find to-lower-case
+  find to-upper-case
+
+load @term/base/text/unicode
+  find to-runes
+
+load ./http
+  find request
+  find response
+  find get-header
+  find set-header
+
+# Configuration for CORS response headers and `OPTIONS` preflight handling.
+form cors-options
+  link origins
+    like list
+      like text
+    fall make list
+  link methods
+    like list
+      like text
+    fall make list
+  link headers
+    like list
+      like text
+    fall make list
+  link expose-headers
+    like list
+      like text
+    fall make list
+  link credentials
+    like boolean
+    fall false
+  link max-age
+    like number
+    fall code 600
+
+# Whether `value` contains any ASCII control character (< 0x20), DEL (0x7f), or non-ASCII (> 0x7e) unsafe in HTTP headers.
+task has-header-ctl
+  mark private
+  take value, like text
+  like boolean
+  walk list
+    call to-runes
+      read value
+    hook next
+      take site, name rune
+      fork test
+        hook test
+          call or
+            call is-below
+              read rune
+              code 32
+            call is-above
+              read rune
+              code 126
+        hook hold
+          send back, true
+  send back, false
+
+# Whether this CORS policy is a pure public wildcard (`origins: ["*"]` with `credentials: false`).
+task is-static-wildcard
+  mark private
+  take options, like cors-options
+  like boolean
+  send back
+    call and
+      call not
+        read options/credentials
+      call and
+        call is-equal
+          call length
+            read options/origins
+          code 1
+        call contains
+          read options/origins
+          text <*>
+
+# Whether responses under `options` vary by the incoming `Origin` header (true whenever `origins` is non-empty and not
+# a static public wildcard).
+task policy-varies-by-origin
+  mark private
+  take options, like cors-options
+  like boolean
+  send back
+    call and
+      call is-above
+        call length
+          read options/origins
+        code 0
+      call not
+        call is-static-wildcard
+          read options
+
+# Resolve the `Access-Control-Allow-Origin` value for `origin`, or `none` when disallowed or unsafe.
+task resolve-allowed-origin
+  mark private
+  take origin, like text
+  take options, like cors-options
+  like maybe
+    like text
+  fork test
+    hook test
+      call or
+        call is-equal
+          read origin
+          text <>
+        call or
+          call is-equal
+            read origin
+            text <*>
+          call has-header-ctl
+            read origin
+    hook hold
+      send back
+        make none
+  fork test
+    hook test
+      call contains
+        read options/origins
+        read origin
+    hook hold
+      send back
+        make some
+          bind value, read origin
+  fork test
+    hook test
+      call contains
+        read options/origins
+        text <*>
+    hook hold
+      fork test
+        hook test
+          read options/credentials
+        hook hold
+          # never emit `*` when credentials are enabled
+          send back
+            make none
+        hook miss
+          save wildcard, text <*>
+          send back
+            make some
+              bind value, read wildcard
+  send back
+    make none
+
+# Check whether a comma-separated `Vary` header already lists `needle` (case-insensitively).
+task vary-has-token
+  mark private
+  take value, like text
+  take needle, like text
+  like boolean
+  save target
+    call to-lower-case
+      read needle
+  walk list
+    call split
+      read value
+      text <,>
+    hook next
+      take site, name token
+      fork test
+        hook test
+          call is-equal
+            call to-lower-case
+              call trim
+                read token
+            read target
+        hook hold
+          send back, true
+  send back, false
+
+# Ensure `Vary` includes `token` without overwriting or duplicating existing `Vary` tokens.
+task add-vary-token
+  mark private
+  take res, like response
+  take token, like text
+  like response
+  save existing, text <>
+  walk list
+    call keys
+      read res/headers
+    hook next
+      take site, name key
+      fork test
+        hook test
+          call is-equal
+            call to-lower-case
+              read key
+            text <vary>
+        hook hold
+          save existing
+            call get-or-default
+              read res/headers
+              read key
+              text <>
+  fork test
+    hook test
+      call is-equal
+        call trim
+          read existing
+        text <>
+    hook hold
+      send back
+        call set-header
+          read res
+          text <Vary>
+          read token
+  fork test
+    hook test
+      call vary-has-token
+        read existing
+        read token
+    hook hold
+      send back, read res
+  send back
+    call set-header
+      read res
+      text <Vary>
+      text <{existing}, {token}>
+
+# Clean a comma-separated `Access-Control-Request-Headers` header, dropping empty items and rejecting CR/LF/CTL smuggling.
+task sanitize-request-headers
+  mark private
+  take raw, like text
+  like text
+  fork test
+    hook test
+      call has-header-ctl
+        read raw
+    hook hold
+      send back, text <>
+  save cleaned
+    make list
+  walk list
+    call split
+      read raw
+      text <,>
+    hook next
+      take site, name item
+      save trimmed
+        call trim
+          read item
+      fork test
+        hook test
+          call is-unequal
+            read trimmed
+            text <>
+        hook hold
+          call push
+            bind list, read cleaned
+            bind item, read trimmed
+  send back
+    call join
+      read cleaned
+      text <, >
+
+# Apply CORS headers to `res` when `req` carries an allowed `Origin`. Disallowed or absent origins receive no allow
+# headers, while non-wildcard policies still attach `Vary: Origin` so shared caches never mix origin responses.
+task apply-cors
+  take req, like request
+  take res, like response
+  take options, like cors-options
+  like response
+  save out, read res
+  fork test
+    hook test
+      call policy-varies-by-origin
+        read options
+    hook hold
+      save out
+        call add-vary-token
+          read out
+          text <Origin>
+  save origin-header
+    call get-header
+      read req
+      text <origin>
+  fork case, read origin-header
+    case none
+      send back, read out
+    case some
+      link origin
+      save allowed
+        call resolve-allowed-origin
+          read origin
+          read options
+      fork case, read allowed
+        case none
+          send back, read out
+        case some
+          link allow-origin
+          save out
+            call set-header
+              read out
+              text <Access-Control-Allow-Origin>
+              read allow-origin
+          fork test
+            hook test
+              call is-unequal
+                read allow-origin
+                text <*>
+            hook hold
+              save out
+                call add-vary-token
+                  read out
+                  text <Origin>
+          fork test
+            hook test
+              read options/credentials
+            hook hold
+              save out
+                call set-header
+                  read out
+                  text <Access-Control-Allow-Credentials>
+                  text <true>
+          fork test
+            hook test
+              call is-above
+                call length
+                  read options/expose-headers
+                code 0
+            hook hold
+              save out
+                call set-header
+                  read out
+                  text <Access-Control-Expose-Headers>
+                  call join
+                    read options/expose-headers
+                    text <, >
+          send back, read out
+
+# Handle a CORS `OPTIONS` preflight request, returning `some(204)` for allowed origins, `some(403)` for disallowed
+# origins, or `none` when the request is not a CORS preflight.
+task handle-cors-preflight
+  take req, like request
+  take options, like cors-options
+  like maybe
+    like response
+  fork test
+    hook test
+      call is-unequal
+        call to-upper-case
+          read req/method
+        text <OPTIONS>
+    hook hold
+      send back
+        make none
+  save origin-header
+    call get-header
+      read req
+      text <origin>
+  fork case, read origin-header
+    case none
+      send back
+        make none
+    case some
+      link origin
+      save allowed
+        call resolve-allowed-origin
+          read origin
+          read options
+      fork case, read allowed
+        case none
+          save rejected
+            make response
+              bind status, code 403
+              bind body, text <>
+          fork test
+            hook test
+              call policy-varies-by-origin
+                read options
+            hook hold
+              save rejected
+                call add-vary-token
+                  read rejected
+                  text <Origin>
+          send back
+            make some
+              bind value, read rejected
+        case some
+          link allow-origin
+          save preflight
+            make response
+              bind status, code 204
+              bind body, text <>
+          save preflight
+            call set-header
+              read preflight
+              text <Access-Control-Allow-Origin>
+              read allow-origin
+          fork test
+            hook test
+              call or
+                call is-unequal
+                  read allow-origin
+                  text <*>
+                call policy-varies-by-origin
+                  read options
+            hook hold
+              save preflight
+                call add-vary-token
+                  read preflight
+                  text <Origin>
+          fork test
+            hook test
+              read options/credentials
+            hook hold
+              save preflight
+                call set-header
+                  read preflight
+                  text <Access-Control-Allow-Credentials>
+                  text <true>
+          save methods-value, text <GET, POST, PUT, PATCH, DELETE, OPTIONS>
+          fork test
+            hook test
+              call is-above
+                call length
+                  read options/methods
+                code 0
+            hook hold
+              save methods-value
+                call join
+                  read options/methods
+                  text <, >
+          save preflight
+            call set-header
+              read preflight
+              text <Access-Control-Allow-Methods>
+              read methods-value
+          save headers-value, text <>
+          save reflected-headers, false
+          fork test
+            hook test
+              call is-above
+                call length
+                  read options/headers
+                code 0
+            hook hold
+              save headers-value
+                call join
+                  read options/headers
+                  text <, >
+            hook miss
+              save requested
+                call get-header
+                  read req
+                  text <access-control-request-headers>
+              fork case, read requested
+                case some
+                  link req-headers
+                  save headers-value
+                    call sanitize-request-headers
+                      read req-headers
+                  fork test
+                    hook test
+                      call is-unequal
+                        read headers-value
+                        text <>
+                    hook hold
+                      save reflected-headers, true
+                case none
+                  save headers-value, text <>
+          fork test
+            hook test
+              call is-unequal
+                read headers-value
+                text <>
+            hook hold
+              save preflight
+                call set-header
+                  read preflight
+                  text <Access-Control-Allow-Headers>
+                  read headers-value
+          fork test
+            hook test
+              read reflected-headers
+            hook hold
+              save preflight
+                call add-vary-token
+                  read preflight
+                  text <Access-Control-Request-Headers>
+          fork test
+            hook test
+              call is-minimum
+                read options/max-age
+                code 0
+            hook hold
+              save preflight
+                call set-header
+                  read preflight
+                  text <Access-Control-Max-Age>
+                  text <{options/max-age}>
+          send back
+            make some
+              bind value, read preflight

@@ -20,13 +20,21 @@ load @term/base/hash
   find hash
   find set
   find has
+  find keys
+  find get-or-default
 
 load @term/base/text
   find split
+  find to-lower-case
 
 load @term/base/text/string
   find starts-with
   find replace
+
+# one repeated or extra response header pair (used for multi-value headers such as multiple `Set-Cookie` lines)
+form header-pair
+  link name, like text
+  link value, like text
 
 # `headers` by lower-case name and `query` the decoded query string, both filled by the transport, and empty in a
 # request built without them. A request had neither until 2026-10-04, so a handler could not read `Authorization` or
@@ -46,8 +54,8 @@ form request
       like text
     fall make hash
 
-# `headers` are written onto the wire as given, none when left out. A response had none, so a JSON body went out
-# with no `Content-Type` (guides: applications/web/routes, 2026-10-04)
+# `headers` are written onto the wire as given, none when left out. `extra-headers` holds additional header pairs
+# appended after `headers`, preserving repeated header names such as multiple `Set-Cookie` headers.
 form response
   link status, like u16
   link body, like text
@@ -56,6 +64,10 @@ form response
       like text
       like text
     fall make hash
+  link extra-headers
+    like list
+      like header-pair
+    fall make list
 
 # a registered route: a method, a path pattern (`/users/:id`, `/files/**`), and its handler. A handler may raise any
 # exception, which `handle-request` answers with a 500: the router keeps the handler for the server loop and guards
@@ -557,3 +569,195 @@ task handle-request
         make response
           bind status, code 404
           bind body, text <not found>
+
+# shallow-copy a text header hash so helpers never mutate a caller's response headers in place
+task clone-headers
+  mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+  save out
+    make hash
+  walk list
+    call keys
+      read source
+    hook next
+      take site, name key
+      call set
+        read out
+        read key
+        call get-or-default
+          read source
+          read key
+          text <>
+  send back, read out
+
+# shallow-copy a list of extra header pairs so helpers never mutate a caller's response list in place
+task clone-header-pairs
+  mark private
+  take source
+    like list
+      like header-pair
+  like list
+    like header-pair
+  save out
+    make list
+  walk list, read source
+    hook next
+      take site, name pair
+      call push
+        bind list, read out
+        bind item, read pair
+  send back, read out
+
+# return a new response with header `name` set to `value` (replacing any existing entry matching `name`
+# case-insensitively in `headers`), preserving `extra-headers` without mutating the input response
+task set-header
+  take res, like response
+  take name, like text
+  take value, like text
+  like response
+  save needle
+    call to-lower-case
+      read name
+  save next-headers
+    make hash
+  walk list
+    call keys
+      read res/headers
+    hook next
+      take site, name key
+      fork test
+        hook test
+          call is-unequal
+            call to-lower-case
+              read key
+            read needle
+        hook hold
+          call set
+            read next-headers
+            read key
+            call get-or-default
+              read res/headers
+              read key
+              text <>
+  call set
+    read next-headers
+    read name
+    read value
+  save next-extra
+    call clone-header-pairs
+      read res/extra-headers
+  send back
+    make response
+      bind status, read res/status
+      bind body, read res/body
+      bind headers, read next-headers
+      bind extra-headers, read next-extra
+
+# return a new response with an additional header pair appended to `extra-headers`, preserving repeated header names
+# such as multiple `Set-Cookie` lines without mutating the input response
+task append-header
+  take res, like response
+  take name, like text
+  take value, like text
+  like response
+  save next-headers
+    call clone-headers
+      read res/headers
+  save next-extra
+    call clone-header-pairs
+      read res/extra-headers
+  call push
+    bind list, read next-extra
+    bind item
+      make header-pair
+        bind name, read name
+        bind value, read value
+  send back
+    make response
+      bind status, read res/status
+      bind body, read res/body
+      bind headers, read next-headers
+      bind extra-headers, read next-extra
+
+# look up a request header case-insensitively, returning `some(value)` or `none`
+task get-header
+  take req, like request
+  take name, like text
+  like maybe
+    like text
+  save needle
+    call to-lower-case
+      read name
+  fork test
+    hook test
+      call has
+        read req/headers
+        read needle
+    hook hold
+      save direct
+        call get-or-default
+          read req/headers
+          read needle
+          text <>
+      send back
+        make some
+          bind value, read direct
+  walk list
+    call keys
+      read req/headers
+    hook next
+      take site, name key
+      fork test
+        hook test
+          call is-equal
+            call to-lower-case
+              read key
+            read needle
+        hook hold
+          save matched
+            call get-or-default
+              read req/headers
+              read key
+              text <>
+          send back
+            make some
+              bind value, read matched
+  send back
+    make none
+
+# return every response header pair in wire order: `headers` first, then `extra-headers`
+task all-response-headers
+  take res, like response
+  like list
+    like header-pair
+  save out
+    make list
+  walk list
+    call keys
+      read res/headers
+    hook next
+      take site, name key
+      save val
+        call get-or-default
+          read res/headers
+          read key
+          text <>
+      call push
+        bind list, read out
+        bind item
+          make header-pair
+            bind name, read key
+            bind value, read val
+  walk list, read res/extra-headers
+    hook next
+      take site, name pair
+      call push
+        bind list, read out
+        bind item, read pair
+  send back, read out

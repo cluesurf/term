@@ -19,6 +19,11 @@ load @term/base/text
   find char-count
   find char-code-at
 
+load @term/base/float
+  find to-decimal
+  find is-not-a-number
+  find is-finite
+
 load ./node
   find type
   find expression
@@ -27,13 +32,19 @@ load ./node
   find match-case
   find expression-type
 
+load ./node-rebuild
+  find place-row-of-expression
+
 load ./node-children
   find node-handle
   find node-children
   find block-handles
 
 load ./backend-shapes
+  find collection-call
   find collection-read
+  find string-call
+  find string-read
   find escaping-params
 
 load ./backend-names
@@ -1701,3 +1712,1355 @@ task let-types-into
   walk node-children(handle, type-and-span())
     take child
     let-types-into(child, out)
+
+# ---- interval-proven non-negative Int32 indexes ----
+
+# Flow-sensitive interval analysis for Kotlin index narrowing: every expression node proven inside [0, 2147483647]
+# (Java/Kotlin non-negative Int) can narrow with `.toInt()` directly instead of `Math.toIntExact(...)`. Mirrors
+# ir/facts/intervals.tree's abstract domain and loop fixpoint, specialized with JVM collection/string length bounds
+# `[0, 2147483647]` and `for-each` index bounds `[0, 2147483646]`.
+
+form int-span
+  case no-int
+  case any-int
+  case int-range
+    link lo, like float
+    link hi, like float
+
+form int-cond-fact
+  link name, like text
+  link op, like text
+  link bound, like expression
+  link shift, like float
+
+form int-loop-exits
+  mark shared
+  link breaks, like list, like maybe, like hash, like text, like int-span
+  link continues, like list, like maybe, like hash, like text, like int-span
+
+form int-loop-result
+  link head, like maybe, like hash, like text, like int-span
+  link breaks, like list, like maybe, like hash, like text, like int-span
+
+form int-walk-context
+  mark shared
+  link closure-writes, like hash, like text, like boolean
+  link recorded, like hash, like number, like int-span
+  link loops, like list, like int-loop-exits
+  link steps, like number
+  link spent, like boolean
+
+task int-max-limit
+  like float
+  mark private
+
+  back 2147483647.0
+
+task int-safe-limit
+  like float
+  mark private
+
+  back 9007199254740991.0
+
+task int-inf
+  like float
+  mark private
+
+  back divide(1.0, 0.0)
+
+task int-neg-inf
+  like float
+  mark private
+
+  back subtract(0.0, int-inf())
+
+task int-lesser
+  take a, like float
+  take b, like float
+  like float
+  mark private
+
+  fork test, is-below(b, a)
+    hold
+      back b
+  back a
+
+task int-greater
+  take a, like float
+  take b, like float
+  like float
+  mark private
+
+  fork test, is-above(b, a)
+    hold
+      back b
+  back a
+
+task int-abs
+  take a, like float
+  like float
+  mark private
+
+  fork test, is-below(a, 0.0)
+    hold
+      back subtract(0.0, a)
+  back a
+
+task make-int-span
+  take lo, like float
+  take hi, like float
+  like int-span
+  mark private
+
+  fork test, or(is-not-a-number(lo), is-not-a-number(hi))
+    hold
+      back make any-int
+  save low, lo
+  fork test, is-below(lo, subtract(0.0, int-safe-limit()))
+    hold
+      save low, int-neg-inf()
+  save high, hi
+  fork test, is-above(hi, int-safe-limit())
+    hold
+      save high, int-inf()
+  fork test, and(is-equal(low, int-neg-inf()), is-equal(high, int-inf()))
+    hold
+      back make any-int
+  back
+    make int-range
+      bind lo, low
+      bind hi, high
+
+task is-no-int
+  take v, like int-span
+  like boolean
+  mark private
+
+  sift v
+    case no-int
+      back true
+    miss
+      back false
+
+task is-int32-nonneg
+  take v, like int-span
+  like boolean
+  mark private
+
+  sift v
+    case int-range
+      link lo
+      link hi
+      back and(and(is-finite(lo), is-finite(hi)), and(is-minimum(lo, 0.0), is-maximum(hi, int-max-limit())))
+    miss
+      back false
+
+task join-int
+  take a, like int-span
+  take b, like int-span
+  like int-span
+  mark private
+
+  sift a
+    case no-int
+      back b
+    case any-int
+      sift b
+        case no-int
+          back a
+        miss
+          back make any-int
+    case int-range
+      link a-lo
+      link a-hi
+      sift b
+        case no-int
+          back a
+        case any-int
+          back make any-int
+        case int-range
+          link b-lo
+          link b-hi
+          back
+            make int-range
+              bind lo, int-lesser(a-lo, b-lo)
+              bind hi, int-greater(a-hi, b-hi)
+
+task same-int
+  take a, like int-span
+  take b, like int-span
+  like boolean
+  mark private
+
+  sift a
+    case no-int
+      back is-no-int(b)
+    case any-int
+      sift b
+        case any-int
+          back true
+        miss
+          back false
+    case int-range
+      link a-lo
+      link a-hi
+      sift b
+        case int-range
+          link b-lo
+          link b-hi
+          back and(is-equal(a-lo, b-lo), is-equal(a-hi, b-hi))
+        miss
+          back false
+
+task widen-int
+  take before, like int-span
+  take after, like int-span
+  like int-span
+  mark private
+
+  sift before
+    case int-range
+      link before-lo
+      link before-hi
+      sift after
+        case int-range
+          link after-lo
+          link after-hi
+          save lo, after-lo
+          fork test, is-below(after-lo, before-lo)
+            hold
+              save lo, int-neg-inf()
+          save hi, after-hi
+          fork test, is-above(after-hi, before-hi)
+            hold
+              save hi, int-inf()
+          back make-int-span(lo, hi)
+        miss
+          back after
+    miss
+      back after
+
+task int-times
+  take x, like float
+  take y, like float
+  like float
+  mark private
+
+  fork test, or(is-equal(x, 0.0), is-equal(y, 0.0))
+    hold
+      back 0.0
+  back multiply(x, y)
+
+task arith-int
+  take op, like text
+  take a, like int-span
+  take b, like int-span
+  like int-span
+  mark private
+
+  fork test, is-equal(op, <%>)
+    hold
+      sift b
+        case int-range
+          link d-lo
+          link d-hi
+          fork test, or(is-above(d-lo, 0.0), is-below(d-hi, 0.0))
+            hold
+              save m, subtract(int-greater(int-abs(d-lo), int-abs(d-hi)), 1.0)
+              sift a
+                case no-int
+                  back make no-int
+                case int-range
+                  link n-lo
+                  link n-hi
+                  fork test, is-minimum(n-lo, 0.0)
+                    hold
+                      back make-int-span(0.0, int-lesser(n-hi, m))
+                  fork test, is-maximum(n-hi, 0.0)
+                    hold
+                      back make-int-span(int-greater(n-lo, subtract(0.0, m)), 0.0)
+                  back make-int-span(subtract(0.0, m), m)
+                case any-int
+                  back make-int-span(subtract(0.0, m), m)
+        miss
+          save nothing, 0
+  sift a
+    case no-int
+      back make no-int
+    case any-int
+      sift b
+        case no-int
+          back make no-int
+        miss
+          back make any-int
+    case int-range
+      link a-lo
+      link a-hi
+      sift b
+        case no-int
+          back make no-int
+        case any-int
+          back make any-int
+        case int-range
+          link b-lo
+          link b-hi
+          fork test, is-equal(op, <+>)
+            hold
+              back make-int-span(add(a-lo, b-lo), add(a-hi, b-hi))
+          fork test, is-equal(op, <->)
+            hold
+              back make-int-span(subtract(a-lo, b-hi), subtract(a-hi, b-lo))
+          fork test, is-equal(op, <*>)
+            hold
+              save c1, int-times(a-lo, b-lo)
+              save c2, int-times(a-lo, b-hi)
+              save c3, int-times(a-hi, b-lo)
+              save c4, int-times(a-hi, b-hi)
+              back make-int-span(int-lesser(int-lesser(c1, c2), int-lesser(c3, c4)), int-greater(int-greater(c1, c2), int-greater(c3, c4)))
+          fork test, is-equal(op, </>)
+            hold
+              fork test, and(is-maximum(b-lo, 0.0), is-minimum(b-hi, 0.0))
+                hold
+                  back make any-int
+              fork test, and(is-minimum(a-lo, 0.0), is-above(b-lo, 0.0))
+                hold
+                  back make-int-span(0.0, a-hi)
+              save m, int-greater(int-abs(a-lo), int-abs(a-hi))
+              back make-int-span(subtract(0.0, m), m)
+          back make any-int
+
+task narrow-int
+  take v, like int-span
+  take op, like text
+  take bound, like int-span
+  like int-span
+  mark private
+
+  sift v
+    case no-int
+      back v
+    miss
+      save nothing, 0
+  save b-lo, 0.0
+  save b-hi, 0.0
+  sift bound
+    case int-range
+      link given-lo
+      link given-hi
+      save b-lo, given-lo
+      save b-hi, given-hi
+    miss
+      back v
+  save lo, int-neg-inf()
+  save hi, int-inf()
+  sift v
+    case int-range
+      link v-lo
+      link v-hi
+      save lo, v-lo
+      save hi, v-hi
+    miss
+      save nothing, 0
+  fork test, is-equal(op, <\<>)
+    hold
+      save hi, int-lesser(hi, subtract(b-hi, 1.0))
+  fork test, is-equal(op, <\<=>)
+    hold
+      save hi, int-lesser(hi, b-hi)
+  fork test, is-equal(op, <\>>)
+    hold
+      save lo, int-greater(lo, add(b-lo, 1.0))
+  fork test, is-equal(op, <\>=>)
+    hold
+      save lo, int-greater(lo, b-lo)
+  fork test, is-equal(op, <==>)
+    hold
+      save lo, int-greater(lo, b-lo)
+      save hi, int-lesser(hi, b-hi)
+  fork test, is-equal(op, <!=>)
+    hold
+      fork test, is-equal(b-lo, b-hi)
+        hold
+          fork test, is-equal(lo, b-lo)
+            hold
+              save lo, add(lo, 1.0)
+          fork test, is-equal(hi, b-hi)
+            hold
+              save hi, subtract(hi, 1.0)
+  fork test, is-above(lo, hi)
+    hold
+      back make no-int
+  back make-int-span(lo, hi)
+
+task int-expr-is-number
+  take e, like expression
+  like boolean
+  mark private
+
+  sift expression-type(e)
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss
+          back false
+    case none
+      sift e
+        case integer
+          back true
+        miss
+          back false
+
+task int-is-cmp
+  take op, like text
+  like boolean
+  mark private
+
+  back or(or(or(is-equal(op, <\<>), is-equal(op, <\<=>)), or(is-equal(op, <\>>), is-equal(op, <\>=>))), or(is-equal(op, <==>), is-equal(op, <!=>)))
+
+task int-negate-op
+  take op, like text
+  like text
+  mark private
+
+  fork test, is-equal(op, <\<>)
+    hold
+      back <\>=>
+  fork test, is-equal(op, <\<=>)
+    hold
+      back <\>>
+  fork test, is-equal(op, <\>>)
+    hold
+      back <\<=>
+  fork test, is-equal(op, <\>=>)
+    hold
+      back <\<>
+  fork test, is-equal(op, <==>)
+    hold
+      back <!=>
+  fork test, is-equal(op, <!=>)
+    hold
+      back <==>
+  back op
+
+task int-flip-op
+  take op, like text
+  like text
+  mark private
+
+  fork test, is-equal(op, <\<>)
+    hold
+      back <\>>
+  fork test, is-equal(op, <\<=>)
+    hold
+      back <\>=>
+  fork test, is-equal(op, <\>>)
+    hold
+      back <\<>
+  fork test, is-equal(op, <\>=>)
+    hold
+      back <\<=>
+  back op
+
+form int-name-set
+  mark shared
+  link flags, like hash, like text, like boolean
+
+# extract `var + c` / `var - c` shift into a condition fact (`shift` added to `bound`: `x + c < b` => `x < b - c`)
+task shifted-fact-of
+  take side, like expression
+  take op, like text
+  take bound, like expression
+  like maybe, like int-cond-fact
+  mark private
+
+  save vname, variable-name-of(side)
+  fork test, is-unequal(vname, <>)
+    hold
+      save fact
+        make int-cond-fact
+          bind name, vname
+          bind op, op
+          bind bound, bound
+          bind shift, 0.0
+      back make(some, fact)
+  sift side
+    case binary
+      link bin-op
+      link bin-left
+      link bin-right
+      save bop, to-text(bin-op)
+      save lname, variable-name-of(bin-left)
+      fork test, and(is-unequal(lname, <>), or(is-equal(bop, <+>), is-equal(bop, <->)))
+        hold
+          sift bin-right
+            case integer
+              link c-val
+              save delta, to-decimal(c-val)
+              fork test, is-equal(bop, <+>)
+                hold
+                  save delta, subtract(0.0, delta)
+              save fact
+                make int-cond-fact
+                  bind name, lname
+                  bind op, op
+                  bind bound, bound
+                  bind shift, delta
+              back make(some, fact)
+            miss
+              save nothing, 0
+    miss
+      save nothing, 0
+  back make none
+
+task int-cond-facts
+  take cond, like expression
+  take truth, like boolean
+  like list, like int-cond-fact
+  mark private
+
+  save out, make list
+  sift cond
+    case unary
+      link un-op
+      link operand
+      fork test, is-equal(to-text(un-op), <!>)
+        hold
+          back int-cond-facts(operand, not(truth))
+      back out
+    case binary
+      link bin-op
+      link left
+      link right
+      save op, to-text(bin-op)
+      fork test, or(and(is-equal(op, <&&>), truth), and(is-equal(op, <||>), not(truth)))
+        hold
+          save both, int-cond-facts(left, truth)
+          walk int-cond-facts(right, truth)
+            take f
+            push(both, f)
+          back both
+      fork test, or(not(int-is-cmp(op)), or(not(int-expr-is-number(left)), not(int-expr-is-number(right))))
+        hold
+          back out
+      save held, op
+      fork test, not(truth)
+        hold
+          save held, int-negate-op(op)
+      sift shifted-fact-of(left, held, right)
+        case some
+          link left-fact
+          push(out, left-fact)
+        case none
+          save nothing, 0
+      sift shifted-fact-of(right, int-flip-op(held), left)
+        case some
+          link right-fact
+          push(out, right-fact)
+        case none
+          save nothing, 0
+      back out
+    miss
+      back out
+
+task copy-int-vars
+  take vars, like hash, like text, like int-span
+  like hash, like text, like int-span
+  mark private
+
+  save out, make hash
+  walk vars/keys()
+    take key
+    save out/{key}, vars/get(key)
+  back out
+
+task copy-int-state
+  take state, like maybe, like hash, like text, like int-span
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  sift state
+    case none
+      back make none
+    case some
+      link vars
+      save copied, copy-int-vars(vars)
+      back make(some, copied)
+
+task int-var-value
+  take ctx, like int-walk-context
+  take name, like text
+  take val, like int-span
+  like int-span
+  mark private
+
+  fork test, ctx/closure-writes/has(name)
+    hold
+      back make any-int
+  back val
+
+task join-int-states
+  take states, like list, like maybe, like hash, like text, like int-span
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  save live, make list
+  walk states
+    take one
+    sift one
+      case some
+        link vars
+        push(live, vars)
+      case none
+        save nothing, 0
+  fork test, is-equal(live/length, 0)
+    hold
+      back make none
+  fork test, is-equal(live/length, 1)
+    hold
+      save first, copy-int-vars(get(live, 0))
+      back make(some, first)
+  save out, make hash
+  save names, make hash
+  walk live
+    take vars
+    walk vars/keys()
+      take key
+      save names/{key}, true
+  walk names/keys()
+    take key
+    save merged, make no-int
+    walk live
+      take vars
+      fork test, vars/has(key)
+        hold
+          save merged, join-int(merged, vars/get(key))
+        miss
+          save merged, make any-int
+    save out/{key}, merged
+  back make(some, out)
+
+task same-int-states
+  take a, like maybe, like hash, like text, like int-span
+  take b, like maybe, like hash, like text, like int-span
+  like boolean
+  mark private
+
+  sift a
+    case none
+      sift b
+        case none
+          back true
+        case some
+          back false
+    case some
+      link a-vars
+      sift b
+        case none
+          back false
+        case some
+          link b-vars
+          save a-keys, a-vars/keys()
+          fork test, is-unequal(a-keys/length, b-vars/keys()/length)
+            hold
+              back false
+          walk a-keys
+            take key
+            fork test, not(b-vars/has(key))
+              hold
+                back false
+            fork test, not(same-int(a-vars/get(key), b-vars/get(key)))
+              hold
+                back false
+          back true
+
+task widen-int-states
+  take before, like maybe, like hash, like text, like int-span
+  take after, like maybe, like hash, like text, like int-span
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  sift before
+    case none
+      back after
+    case some
+      link b-vars
+      sift after
+        case none
+          back make none
+        case some
+          link a-vars
+          save out, make hash
+          save names, make hash
+          walk b-vars/keys()
+            take key
+            save names/{key}, true
+          walk a-vars/keys()
+            take key
+            save names/{key}, true
+          walk names/keys()
+            take key
+            save b-val, make any-int
+            fork test, b-vars/has(key)
+              hold
+                save b-val, b-vars/get(key)
+            save a-val, make any-int
+            fork test, a-vars/has(key)
+              hold
+                save a-val, a-vars/get(key)
+            save out/{key}, widen-int(b-val, a-val)
+          back make(some, out)
+
+task step-int-budget
+  take ctx, like int-walk-context
+  mark private
+
+  save next, add(ctx/steps, 1)
+  save ctx/steps, next
+  fork test, is-above(next, 200000)
+    hold
+      save ctx/spent, true
+
+task record-int
+  take ctx, like int-walk-context
+  take e, like expression
+  take val, like int-span
+  mark private
+
+  fork test, ctx/spent
+    hold
+      back
+  save row, place-row-of-expression(e)
+  fork test, is-above(row, 0)
+    hold
+      save prev, make no-int
+      fork test, ctx/recorded/has(row)
+        hold
+          save prev, ctx/recorded/get(row)
+      save ctx/recorded/{row}, join-int(prev, val)
+
+task refine-int
+  take ctx, like int-walk-context
+  take state, like maybe, like hash, like text, like int-span
+  take cond, like expression
+  take truth, like boolean
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  sift state
+    case none
+      back make none
+    case some
+      link vars
+      save out, copy-int-vars(vars)
+      walk int-cond-facts(cond, truth)
+        take f
+        fork test, and(out/has(f/name), not(ctx/closure-writes/has(f/name)))
+          hold
+            save current, out/get(f/name)
+            save bound-val, eval-int-expr(ctx, f/bound, state, true)
+            fork test, is-unequal(f/shift, 0.0)
+              hold
+                save delta-span, make-int-span(f/shift, f/shift)
+                save bound-val, arith-int(<+>, bound-val, delta-span)
+            save narrowed, narrow-int(current, f/op, bound-val)
+            fork test, is-no-int(narrowed)
+              hold
+                back make none
+            save out/{f/name}, int-var-value(ctx, f/name, narrowed)
+      back make(some, out)
+
+task eval-int-expr
+  take ctx, like int-walk-context
+  take e, like expression
+  take state, like maybe, like hash, like text, like int-span
+  take quiet, like boolean
+  like int-span
+  mark private
+
+  fork test, ctx/spent
+    hold
+      back make any-int
+  sift state
+    case none
+      back make no-int
+    case some
+      link vars
+      step-int-budget(ctx)
+      fork test, ctx/spent
+        hold
+          back make any-int
+      save v, make any-int
+      sift e
+        case integer
+          link given
+          save d, to-decimal(given)
+          save v, make-int-span(d, d)
+        case variable
+          link name
+          fork test, vars/has(name)
+            hold
+              save v, vars/get(name)
+        case unary
+          link un-op
+          link operand
+          save inner, eval-int-expr(ctx, operand, state, quiet)
+          fork test, and(is-equal(to-text(un-op), <->), int-expr-is-number(operand))
+            hold
+              sift inner
+                case int-range
+                  link in-lo
+                  link in-hi
+                  save v, make-int-span(subtract(0.0, in-hi), subtract(0.0, in-lo))
+                miss
+                  save v, inner
+        case binary
+          link bin-op
+          link left
+          link right
+          save op, to-text(bin-op)
+          save a, eval-int-expr(ctx, left, state, quiet)
+          save right-state, state
+          fork test, is-equal(op, <&&>)
+            hold
+              save right-state, refine-int(ctx, state, left, true)
+          fork test, is-equal(op, <||>)
+            hold
+              save right-state, refine-int(ctx, state, left, false)
+          save b, eval-int-expr(ctx, right, right-state, quiet)
+          fork test, and(or(or(or(is-equal(op, <+>), is-equal(op, <->)), or(is-equal(op, <*>), is-equal(op, </>))), is-equal(op, <%>)), and(int-expr-is-number(left), int-expr-is-number(right)))
+            hold
+              save v, arith-int(op, a, b)
+        case member
+          link target
+          link field-name
+          link slot-index
+          eval-int-expr(ctx, target, state, quiet)
+          sift slot-index
+            case some
+              link idx
+              eval-int-expr(ctx, idx, state, quiet)
+            case none
+              save nothing, 0
+          sift collection-read(e)
+            case some
+              save v, make-int-span(0.0, int-max-limit())
+            case none
+              sift string-read(e)
+                case some
+                  save v, make-int-span(0.0, int-max-limit())
+                case none
+                  save nothing, 0
+        case call
+          link callee
+          link args
+          save cname, variable-name-of(callee)
+          fork test, is-equal(cname, <>)
+            hold
+              eval-int-expr(ctx, callee, state, quiet)
+          walk args
+            take arg
+            eval-int-expr(ctx, arg, state, quiet)
+          fork test, or(has-text(list-length-tasks(), cname), is-equal(cname, <char-count>))
+            hold
+              save v, make-int-span(0.0, int-max-limit())
+            miss
+              sift collection-call(callee)
+                case some
+                  link cop
+                  fork test, or(is-equal(cop/op, <push>), is-equal(cop/op, <unshift>))
+                    hold
+                      save v, make-int-span(0.0, int-max-limit())
+                  fork test, or(or(is-equal(cop/op, <indexOf>), is-equal(cop/op, <lastIndexOf>)), is-equal(cop/op, <findIndex>))
+                    hold
+                      save v, make-int-span(-1.0, int-max-limit())
+                case none
+                  sift string-call(callee)
+                    case some
+                      link sop
+                      fork test, or(is-equal(sop/op, <indexOf>), is-equal(sop/op, <lastIndexOf>))
+                        hold
+                          save v, make-int-span(-1.0, int-max-limit())
+                    case none
+                      save nothing, 0
+        case conditional
+          link branches
+          link otherwise
+          save rest, state
+          save joined, make no-int
+          walk branches
+            take branch
+            eval-int-expr(ctx, branch/cond, rest, quiet)
+            save taken, refine-int(ctx, rest, branch/cond, true)
+            save bval, eval-int-expr(ctx, branch/value, taken, quiet)
+            save joined, join-int(joined, bval)
+            save rest, refine-int(ctx, rest, branch/cond, false)
+          sift otherwise
+            case some
+              link other
+              save oval, eval-int-expr(ctx, other, rest, quiet)
+              save joined, join-int(joined, oval)
+            case none
+              save nothing, 0
+          save v, joined
+        case array
+          link items
+          walk items
+            take item
+            eval-int-expr(ctx, item, state, quiet)
+        case map
+          link entries
+          walk entries
+            take entry
+            eval-int-expr(ctx, entry/key, state, quiet)
+            eval-int-expr(ctx, entry/value, state, quiet)
+        case record
+          link fields
+          link positional
+          walk fields
+            take field
+            eval-int-expr(ctx, field/value, state, quiet)
+          walk positional
+            take item
+            eval-int-expr(ctx, item, state, quiet)
+        case template
+          link parts
+          walk parts
+            take part
+            sift part
+              case value
+                link inner
+                eval-int-expr(ctx, inner, state, quiet)
+              miss
+                save nothing, 0
+        case await
+          link inner
+          eval-int-expr(ctx, inner, state, quiet)
+        case closure
+          link body
+          fork test, not(quiet)
+            hold
+              save fresh, make hash
+              save closure-state, make(some, fresh)
+              run-int-block(ctx, body, closure-state)
+        miss
+          save nothing, 0
+      fork test, not(quiet)
+        hold
+          record-int(ctx, e, v)
+      back v
+
+task push-int-loop-exit
+  take ctx, like int-walk-context
+  take state, like maybe, like hash, like text, like int-span
+  take is-break, like boolean
+  mark private
+
+  fork test, is-above(ctx/loops/length, 0)
+    hold
+      save loop, get(ctx/loops, subtract(ctx/loops/length, 1))
+      fork test, is-break
+        hold
+          push(loop/breaks, copy-int-state(state))
+        miss
+          push(loop/continues, copy-int-state(state))
+
+task pop-int-loop
+  take ctx, like int-walk-context
+  mark private
+
+  save out, make list
+  save at, 0
+  save keep, subtract(ctx/loops/length, 1)
+  walk test
+    hook test, is-below(at, keep)
+    hook hold
+      push(out, get(ctx/loops, at))
+      save at, add(at, 1)
+  save ctx/loops, out
+
+task collect-assigned-vars
+  take handle, like node-handle
+  take out, like int-name-set
+  mark private
+
+  sift handle
+    case statement-handle
+      link node
+      sift node
+        case assign
+          link assign-target
+          save name, variable-name-of(assign-target)
+          fork test, is-unequal(name, <>)
+            hold
+              save out/flags/{name}, true
+        miss
+          save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    collect-assigned-vars(child, out)
+
+task collect-closure-writes
+  take handle, like node-handle
+  take in-closure, like boolean
+  take out, like int-name-set
+  mark private
+
+  save inside, in-closure
+  sift handle
+    case expression-handle
+      link node
+      sift node
+        case closure
+          save inside, true
+        miss
+          save nothing, 0
+    case statement-handle
+      link node
+      fork test, inside
+        hold
+          sift node
+            case assign
+              link assign-target
+              save name, variable-name-of(assign-target)
+              fork test, is-unequal(name, <>)
+                hold
+                  save out/flags/{name}, true
+            miss
+              save nothing, 0
+    miss
+      save nothing, 0
+  walk node-children(handle, type-and-span())
+    take child
+    collect-closure-writes(child, inside, out)
+
+task iterate-int-loop
+  take ctx, like int-walk-context
+  take entry, like hash, like text, like int-span
+  take cond, like maybe, like expression
+  take body, like list, like statement
+  take pinned-index, like text
+  like int-loop-result
+  mark private
+
+  save entry-copy, copy-int-vars(entry)
+  save head, make(some, entry-copy)
+  save breaks, make list
+  save turn, 0
+  walk test
+    hook test, and(not(ctx/spent), is-below(turn, 40))
+    hook hold
+      save exits
+        make int-loop-exits
+          bind breaks, make list
+          bind continues, make list
+      push(ctx/loops, exits)
+      save entered, copy-int-state(head)
+      sift cond
+        case some
+          link c
+          eval-int-expr(ctx, c, entered, false)
+          save entered, refine-int(ctx, entered, c, true)
+        case none
+          save nothing, 0
+      fork test, is-unequal(pinned-index, <>)
+        hold
+          sift entered
+            case some
+              link evars
+              save pinned, copy-int-vars(evars)
+              save pinned/{pinned-index}, int-var-value(ctx, pinned-index, make-int-span(0.0, subtract(int-max-limit(), 1.0)))
+              save entered, make(some, pinned)
+            case none
+              save nothing, 0
+      save end-state, run-int-block(ctx, body, entered)
+      pop-int-loop(ctx)
+      save breaks, exits/breaks
+      save backs, make list
+      push(backs, head)
+      push(backs, end-state)
+      walk exits/continues
+        take cont
+        push(backs, cont)
+      save next-head, join-int-states(backs)
+      fork test, is-minimum(turn, 6)
+        hold
+          save next-head, widen-int-states(head, next-head)
+      fork test, same-int-states(head, next-head)
+        hold
+          halt
+      save head, next-head
+      save turn, add(turn, 1)
+  back
+    make int-loop-result
+      bind head, head
+      bind breaks, breaks
+
+task run-int-block
+  take ctx, like int-walk-context
+  take body, like list, like statement
+  take state, like maybe, like hash, like text, like int-span
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  save current, state
+  walk body
+    take stmt
+    fork test, ctx/spent
+      hold
+        back make none
+    sift current
+      case none
+        back make none
+      case some
+        save current, run-int-stmt(ctx, stmt, current)
+  back current
+
+task run-int-stmt
+  take ctx, like int-walk-context
+  take stmt, like statement
+  take state, like maybe, like hash, like text, like int-span
+  like maybe, like hash, like text, like int-span
+  mark private
+
+  sift state
+    case none
+      back make none
+    case some
+      link vars
+      sift stmt
+        case let
+          link let-name
+          link let-init
+          save val, eval-int-expr(ctx, let-init, state, false)
+          save out, copy-int-vars(vars)
+          save out/{let-name}, int-var-value(ctx, let-name, val)
+          back make(some, out)
+        case assign
+          link assign-target
+          link assign-op
+          link assign-value
+          save val, eval-int-expr(ctx, assign-value, state, false)
+          sift assign-target
+            case member
+              link m-target
+              link m-name
+              link m-index
+              eval-int-expr(ctx, m-target, state, false)
+              sift m-index
+                case some
+                  link idx
+                  eval-int-expr(ctx, idx, state, false)
+                case none
+                  save nothing, 0
+              back state
+            case variable
+              link vname
+              save out, copy-int-vars(vars)
+              save op-text, to-text(assign-op)
+              fork test, is-equal(op-text, <=>)
+                hold
+                  save out/{vname}, int-var-value(ctx, vname, val)
+                miss
+                  save prev, make any-int
+                  fork test, out/has(vname)
+                    hold
+                      save prev, out/get(vname)
+                  save base-op, <+>
+                  fork test, is-equal(op-text, <-=>)
+                    hold
+                      save base-op, <->
+                  fork test, is-equal(op-text, <*=>)
+                    hold
+                      save base-op, <*>
+                  fork test, is-equal(op-text, </=>)
+                    hold
+                      save base-op, </>
+                  save out/{vname}, int-var-value(ctx, vname, arith-int(base-op, prev, val))
+              back make(some, out)
+            miss
+              eval-int-expr(ctx, assign-target, state, false)
+              back state
+        case expression
+          link expr
+          eval-int-expr(ctx, expr, state, false)
+          back state
+        case return
+          link ret-val
+          sift ret-val
+            case some
+              link inner
+              eval-int-expr(ctx, inner, state, false)
+            case none
+              save nothing, 0
+          back make none
+        case throw
+          link thrown
+          eval-int-expr(ctx, thrown, state, false)
+          back make none
+        case exit
+          back make none
+        case break
+          push-int-loop-exit(ctx, state, true)
+          back make none
+        case continue
+          push-int-loop-exit(ctx, state, false)
+          back make none
+        case if
+          link branches
+          link otherwise
+          save rest, state
+          save outs, make list
+          walk branches
+            take branch
+            eval-int-expr(ctx, branch/cond, rest, false)
+            save taken, refine-int(ctx, rest, branch/cond, true)
+            push(outs, run-int-block(ctx, branch/body, taken))
+            save rest, refine-int(ctx, rest, branch/cond, false)
+          sift otherwise
+            case some
+              link other
+              push(outs, run-int-block(ctx, other, rest))
+            case none
+              push(outs, rest)
+          back join-int-states(outs)
+        case while
+          link cond
+          link body
+          save wrapped-cond, make(some, cond)
+          save looped, iterate-int-loop(ctx, vars, wrapped-cond, body, <>)
+          save outs, make list
+          push(outs, refine-int(ctx, looped/head, cond, false))
+          walk looped/breaks
+            take b
+            push(outs, b)
+          back join-int-states(outs)
+        case for-each
+          link item
+          link index
+          link iterable
+          link body
+          eval-int-expr(ctx, iterable, state, false)
+          save no-cond, make none
+          save looped, iterate-int-loop(ctx, vars, no-cond, body, index)
+          save outs, make list
+          push(outs, looped/head)
+          walk looped/breaks
+            take b
+            push(outs, b)
+          back join-int-states(outs)
+        case match
+          link subject
+          link cases
+          link otherwise
+          link closed
+          eval-int-expr(ctx, subject, state, false)
+          save outs, make list
+          walk cases
+            take arm
+            push(outs, run-int-block(ctx, arm/body, copy-int-state(state)))
+          sift otherwise
+            case some
+              link other
+              push(outs, run-int-block(ctx, other, copy-int-state(state)))
+            case none
+              fork test, not(closed)
+                hold
+                  push(outs, state)
+          back join-int-states(outs)
+        case guard
+          link body
+          link handler
+          save done, run-int-block(ctx, body, copy-int-state(state))
+          save caught, copy-int-vars(vars)
+          save written
+            make int-name-set
+              bind flags, text-flags()
+          walk block-handles(body)
+            take handle
+            collect-assigned-vars(handle, written)
+          walk written/flags/keys()
+            take name
+            save caught/{name}, make any-int
+          save outs, make list
+          push(outs, done)
+          sift handler
+            case some
+              link clause
+              save caught-state, make(some, caught)
+              push(outs, run-int-block(ctx, clause/body, caught-state))
+            case none
+              save caught-state, make(some, caught)
+              push(outs, caught-state)
+          back join-int-states(outs)
+        miss
+          back state
+
+# every expression node (by place-row) proven inside [0, 2147483647] across the program
+task proven-int-indexes
+  take program, like list, like statement
+  like hash, like number, like boolean
+
+  save closure-set
+    make int-name-set
+      bind flags, text-flags()
+  walk block-handles(program)
+    take handle
+    collect-closure-writes(handle, false, closure-set)
+  save closure-writes, closure-set/flags
+  save proven, make hash
+  save top-stmts, make list
+  walk program
+    take one
+    sift one
+      case function
+        link fn-name
+        link fn-params
+        link fn-body
+        fork test, is-above(fn-body/length, 0)
+          hold
+            save ctx
+              make int-walk-context
+                bind closure-writes, closure-writes
+                bind recorded, make hash
+                bind loops, make list
+                bind steps, 0
+                bind spent, false
+            save entry, make hash
+            walk fn-params
+              take param
+              save entry/{param/name}, make any-int
+            save entry-state, make(some, entry)
+            run-int-block(ctx, fn-body, entry-state)
+            fork test, not(ctx/spent)
+              hold
+                walk ctx/recorded/keys()
+                  take row
+                  fork test, is-int32-nonneg(ctx/recorded/get(row))
+                    hold
+                      save proven/{row}, true
+      miss
+        push(top-stmts, one)
+  fork test, is-above(top-stmts/length, 0)
+    hold
+      save ctx
+        make int-walk-context
+          bind closure-writes, closure-writes
+          bind recorded, make hash
+          bind loops, make list
+          bind steps, 0
+          bind spent, false
+      save entry, make hash
+      save entry-state, make(some, entry)
+      run-int-block(ctx, top-stmts, entry-state)
+      fork test, not(ctx/spent)
+        hold
+          walk ctx/recorded/keys()
+            take row
+            fork test, is-int32-nonneg(ctx/recorded/get(row))
+              hold
+                save proven/{row}, true
+  back proven

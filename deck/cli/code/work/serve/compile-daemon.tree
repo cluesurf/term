@@ -1,25 +1,23 @@
 # The term daemon (Tier 4): a long-lived process holding a warm compiler, so several clients (the language server,
 # `term feed`, the command line) can share one instead of each cold-starting its own. The transport is HTTP on
-# @term/base network/server (decision 130 section 2, item term-self-host-001-1050), where it was hono (decision 002).
+# @term/base network/server (decision 130 section 2, item term-self-host-001-1050), bound to loopback `127.0.0.1` by
+# default, with a discovery file at `<project-root>/.base/@term/code/daemon.json` and configurable idle auto-shutdown.
 # Ported from call/code/dev/daemon.ts, term-cli-in-term-0064.
 #
 # IT BUILDS THROUGH THE BUILD'S OWN ENGINE (decision 077 section 3, item term-self-host-001-0414): one build graph for
-# the daemon's life (work/build/build-graph.tree), asked in document mode, with the machine store. A question's text is
-# the graph's overlay for its file, so a second question reads again only the unit that changed and what reads it, and
-# every unit no text moved is answered from the graph's memo or the store `term make` fills. The overlay entry stays
-# while the text differs from the disk (a client's unsaved text, which another question's import then reads), and is
-# dropped once the disk holds the same text, or when the client closes the file. Each question turns the graph's
-# session, so a loaded module edited on disk is read again (item term-self-host-001-0431).
+# the daemon's life (work/build/build-graph.tree), asked in document mode or project mode, with the machine store. A
+# question's text is the graph's overlay for its file, so a second question reads again only the unit that changed and
+# what reads it, and every unit no text moved is answered from the graph's memo or the store `term build` fills. The
+# overlay entry stays while the text differs from the disk (a client's unsaved text, which another question's import
+# then reads), and is dropped once the disk holds the same text, or when the client closes the file. Each question turns
+# the graph's session, so a loaded module edited on disk is read again (item term-self-host-001-0431).
 #
-# `POST /analyze {file, text}` answers that document's diagnostics, the build's errors or, when it builds, its own
-# warnings, placed as `term make` places them. `POST /close {file}` drops a document's warm state and its overlay
-# entry. `GET /health` reports liveness and how many documents are warm. Any other request is a 404. A body that is no
-# JSON object reads as one with no fields, so `/analyze` answers it 400 as it answers a missing field, and a build that
-# raises answers 500 with its note, where hono answered both 500. Every answer is JSON. The project root is found by the
-# boot lane's port (boot/entry-finding.tree, loaded since term-cli-in-term-0066), and a resolver for an env other than
-# node is the build lane's port (term-cli-in-term-0214).
+# `POST /analyze {file, text?}` answers `{ ok, diagnostics }` for that document (reading from disk when `text` is
+# omitted), `POST /build {separate?, merged?}` runs a warm incremental project build against the live graph + store,
+# `POST /close {file}` drops a document's warm state and its overlay entry, and `GET /health` reports liveness, warm
+# count, root, compiler version, and pid. Any other request is a 404. Every answer is JSON.
 #
-# The disk, paths, JSON and warm set are @term/base's, with no node docks or host binds (item term-self-host-001-1392).
+# The disk, paths, JSON, timers, process info and warm set are @term/base's, with no node docks or host binds.
 
 load ../boot/entry-finding
   find find-project-root
@@ -37,17 +35,61 @@ load ../build/build-graph
   find build-answer
   find make-build-graph
   find build-request
+  find project-ask
+  find project-built-of
+  find save-fast-build
+  find drop-fast-build
   find set-overlay
   find drop-overlay
+
+load ../build/build-session
+  find build-files
+
+load ../build/project-build
+  find compile-project
 
 load ../cache/compile-store
   find project-cache
 
+load ../roll/roll-making
+  find project-roll
+
+load ../tool/show-command
+  find term-version
+
+load ../workers/worker-codec
+  find encode-dynamic-diagnostics
+  find encode-owed
+  find encode-text-list
+  find json-int-or
+  find json-str-or
+
+load ./daemon-client
+  find daemon-info-path, name client-daemon-info-path
+
+load @term/compiler/parser/diagnostic
+  find severity
+
+load @term/base/clock/timer
+  find timer
+  find set-repeat
+  find cancel-timer
+
 load @term/base/file/blocking
   find exists, name file-exists
   find read, name read-file
+  find write-path
+  find rename-path
+
+load @term/base/file/create
+  find make-folder, name base-make-folder
+
+load @term/base/file/remove
+  find remove-all, name base-remove
 
 load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
   find resolve-path
 
 load @term/base/float
@@ -59,6 +101,18 @@ load @term/base/hash
   find set, name hash-set
   find remove, name hash-remove
   find length, name hash-length
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/time
+  find now, name epoch-now
+
+load @term/base/process/current
+  find read, name read-process
 
 load @term/base/json
   find parse, name json-parse
@@ -72,10 +126,18 @@ load @term/base/json
   find from-number, name json-from-number
   find from-boolean, name json-from-boolean
   find is-object, name json-is-object
+  find is-array, name json-is-array
   find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find array-size, name json-array-size
+  find array-item, name json-array-item
   find json-kind
   find as-text, name json-as-text
   find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+
+load @term/base/json/indent
+  find stringify-indented
 
 load @term/base/exception
   find exception
@@ -106,14 +168,106 @@ form daemon
       mark async
       like void
 
-# what every question reads: the project, the env, the one build graph and store, and the documents warm
+# what every question reads: the project, the env, the one build graph and store, the documents warm, and idle clock
 form daemon-state
   mark shared
   link project-root, like text
   link env, like text
+  link version, like text
+  link pid, like number
   link graph, like build-graph
   link store, like dynamic
   link warm, like hash, like text, like boolean
+  link last-activity, like number
+  link idle-ms, like number
+  link closed, like boolean
+
+form analyze-result
+  link ok, like boolean
+  link diagnostics, like dynamic
+
+form daemon-roll-tally
+  link ok, like boolean
+  link exceptions, like number
+  link tasks, like number
+  link routes, like number
+  link tells, like number
+
+# ---- discovery file helpers ----
+
+# `<project-root>/.base/@term/code/daemon.json`
+task daemon-info-path
+  take root, like text
+  like text
+
+  back client-daemon-info-path(root)
+
+task write-daemon-info
+  take root, like text
+  take port, like number
+  take pid, like number
+  take version, like text
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    save info-path, daemon-info-path(root)
+    base-make-folder(path-directory(info-path))
+    save obj, json-make-object()
+    save obj, json-set-field(obj, <port>, json-from-number(to-decimal(port)))
+    save obj, json-set-field(obj, <pid>, json-from-number(to-decimal(pid)))
+    save obj, json-set-field(obj, <version>, json-from-text(version))
+    save obj, json-set-field(obj, <root>, json-from-text(root))
+    save text, <{json-stringify(obj)}\n>
+    save temp, <{info-path}.{pid}.{port}.tmp>
+    fork test, write-path(temp, text)
+      hold
+        fork test, not(rename-path(temp, info-path))
+          hold
+            base-remove(temp)
+            write-path(info-path, text)
+      miss
+        write-path(info-path, text)
+  halt take
+    take problem
+    back
+
+# remove `<root>/.base/@term/code/daemon.json` only if it still points to this daemon's port and pid
+task remove-daemon-info
+  take root, like text
+  take port, like number
+  take pid, like number
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    save info-path, daemon-info-path(root)
+    fork test, not(file-exists(info-path))
+      hold
+        back
+    save raw, read-file(info-path)
+    save parsed, json-parse(raw)
+    fork test, json-is-object(parsed)
+      hold
+        save file-port, json-int-or(parsed, <port>, -1)
+        save file-pid, json-int-or(parsed, <pid>, -1)
+        fork test, and(is-equal(file-port, port), is-equal(file-pid, pid))
+          hold
+            base-remove(info-path)
+  halt take
+    take problem
+    back
+
+# stop a running daemon cleanly (closes the HTTP server, clears idle timer, removes daemon.json)
+task stop-daemon
+  take active, like daemon
+  like void
+  mark async
+
+  save close-fn, active/close
+  close-fn()
 
 # ---- options and JSON bodies ----
 
@@ -145,14 +299,31 @@ task option-number
       back to-number(json-as-number(value))
   back fallback
 
+# a boolean field of a JSON object, or `fallback` when absent or not boolean
+task option-boolean
+  take options, like dynamic
+  take key, like text
+  take fallback, like boolean
+  like boolean
+  mark private
+
+  save value, json-field(options, key)
+  fork test, json-is-boolean(value)
+    hold
+      back json-as-boolean(value)
+  back fallback
+
 task daemon-health
-  take warm, like number
+  take state, like daemon-state
   like dynamic
   mark private
 
   save out, json-make-object()
   save out, json-set-field(out, <ok>, json-from-boolean(true))
-  back json-set-field(out, <warm>, json-from-number(to-decimal(warm)))
+  save out, json-set-field(out, <warm>, json-from-number(to-decimal(hash-length(state/warm))))
+  save out, json-set-field(out, <root>, json-from-text(state/project-root))
+  save out, json-set-field(out, <version>, json-from-text(state/version))
+  back json-set-field(out, <pid>, json-from-number(to-decimal(state/pid)))
 
 task daemon-required
   like dynamic
@@ -160,18 +331,31 @@ task daemon-required
 
   back json-set-field(json-make-object(), <error>, json-from-text(<file and text required>))
 
+task daemon-not-found
+  take file, like text
+  like dynamic
+  mark private
+
+  save out, json-make-object()
+  save out, json-set-field(out, <ok>, json-from-boolean(false))
+  save out, json-set-field(out, <error>, json-from-text(<not-found>))
+  save out, json-set-field(out, <file>, json-from-text(file))
+  back json-set-field(out, <diagnostics>, json-make-array())
+
 task daemon-closed
   like dynamic
   mark private
 
   back json-set-field(json-make-object(), <ok>, json-from-boolean(true))
 
-task daemon-diagnostics
-  take diagnostics, like dynamic
+task daemon-analyze-answer
+  take analyzed, like analyze-result
   like dynamic
   mark private
 
-  back json-set-field(json-make-object(), <diagnostics>, diagnostics)
+  save out, json-make-object()
+  save out, json-set-field(out, <ok>, json-from-boolean(analyzed/ok))
+  back json-set-field(out, <diagnostics>, analyzed/diagnostics)
 
 # a build that raised, answered with its note
 task daemon-failed
@@ -181,15 +365,49 @@ task daemon-failed
 
   back json-set-field(json-make-object(), <error>, json-from-text(note))
 
-# a grammar the build refuses (build-input.tree `refused`), answered as an error of the document
+# a normalized diagnostic JSON object with full span/markers/fixes plus top-level line, column and hint
+task encode-daemon-diagnostic
+  take raw, like dynamic
+  like dynamic
+  mark private
+
+  save single, json-make-array()
+  save single, json-push-item(single, raw)
+  save encoded-list, encode-dynamic-diagnostics(single)
+  save encoded, json-array-item(encoded-list, 0)
+  save span-obj, json-field(encoded, <span>)
+  save start-obj, json-field(span-obj, <start>)
+  save line, json-int-or(start-obj, <line>, 0)
+  save column, json-int-or(start-obj, <column>, 0)
+  save encoded, json-set-field(encoded, <line>, json-from-number(to-decimal(line)))
+  save encoded, json-set-field(encoded, <column>, json-from-number(to-decimal(column)))
+  save hint, json-str-or(encoded, <hint>, <>)
+  back json-set-field(encoded, <hint>, json-from-text(hint))
+
+# a grammar the build refuses (build-input.tree `refused`), answered as a structured error diagnostic
 task daemon-fault
+  take file, like text
   take message, like text
   like dynamic
   mark private
 
+  save pos, json-make-object()
+  save pos, json-set-field(pos, <line>, json-from-number(to-decimal(0)))
+  save pos, json-set-field(pos, <column>, json-from-number(to-decimal(0)))
+  save span-obj, json-make-object()
+  save span-obj, json-set-field(span-obj, <start>, pos)
+  save span-obj, json-set-field(span-obj, <end>, pos)
   save out, json-make-object()
+  save out, json-set-field(out, <file>, json-from-text(file))
+  save out, json-set-field(out, <line>, json-from-number(to-decimal(0)))
+  save out, json-set-field(out, <column>, json-from-number(to-decimal(0)))
+  save out, json-set-field(out, <code>, json-from-number(to-decimal(0)))
+  save out, json-set-field(out, <name>, json-from-text(<refused>))
   save out, json-set-field(out, <severity>, json-from-text(<error>))
-  back json-set-field(out, <message>, json-from-text(message))
+  save out, json-set-field(out, <message>, json-from-text(message))
+  save out, json-set-field(out, <hint>, json-from-text(<>))
+  save out, json-set-field(out, <span>, span-obj)
+  back json-set-field(out, <markers>, json-make-array())
 
 # the request body's JSON object, an object with no fields when the body is no JSON object
 task daemon-body
@@ -234,7 +452,7 @@ task resolver-for-env
       back void
   back face-project-resolver(make-project-resolver(root, env))
 
-# one question: the text laid over its file, the document built as `term make` builds it, and its problems as the build
+# one question: the text laid over its file, the document built as `term build` builds it, and its problems as the build
 # places them (the errors when it fails, else its own warnings), then the overlay entry dropped when the disk agrees
 task analyze-document
   take graph, like build-graph
@@ -242,7 +460,7 @@ task analyze-document
   take file, like text
   take text, like text
   take resolve, like dynamic
-  like dynamic
+  like analyze-result
   mark private
 
   # the overlay holds only a text the disk does not (decision 098 rules 3 and 6): a posted text the disk holds already is
@@ -255,18 +473,208 @@ task analyze-document
   save ask, make(build-ask, bind(mode, make document), bind(file, file), bind(platform, <node>), bind(precomputed, void), bind(explain, void), bind(text, <>), bind(env, <>), bind(keep-program, false), bind(resolve, resolve), bind(whole, false))
   save answered, build-request(graph, ask, store)
   save diagnostics, json-make-array()
+  save ok, true
   sift answered
     case document-built
       link answer
+      save ok, answer/ok
       walk answer/problems
         take problem, like dynamic
-        save diagnostics, json-push-item(diagnostics, json-field(problem, <diagnostic>))
+        save diagnostics, json-push-item(diagnostics, encode-daemon-diagnostic(json-field(problem, <diagnostic>)))
       walk answer/faults
         take fault
-        save diagnostics, json-push-item(diagnostics, daemon-fault(fault))
+        save ok, false
+        save diagnostics, json-push-item(diagnostics, daemon-fault(file, fault))
     case project-built
-      save skipped, true
-  back diagnostics
+      save ok, false
+  back make(analyze-result, bind(ok, ok), bind(diagnostics, diagnostics))
+
+# ---- warm project build helpers ----
+
+task roll-list-count
+  take roll, like dynamic
+  take key, like text
+  like number
+  mark private
+
+  save got, json-field(roll, key)
+  fork test, json-is-array(got)
+    hold
+      back json-array-size(got)
+  back 0
+
+task held-text-safe
+  take file, like text
+  like text
+  mark private
+
+  fork
+    mark unsafe
+    back read-file(file)
+  halt take
+    take problem
+    back <>
+
+task drop-daemon-roll
+  take root, like text
+  like void
+  mark private
+
+  fork
+    mark unsafe
+    save roll-path, path-join(root, <host/.cache/roll.json>)
+    fork test, file-exists(roll-path)
+      hold
+        base-remove(roll-path)
+    save legacy-roll, path-join(root, <host/roll.json>)
+    fork test, file-exists(legacy-roll)
+      hold
+        base-remove(legacy-roll)
+  halt take
+    take problem
+    back
+
+task write-daemon-roll
+  take root, like text
+  take rolls, like dynamic
+  like daemon-roll-tally
+  mark private
+
+  fork
+    mark unsafe
+    save rolled, project-roll(root, rolls)
+    save roll, rolled/roll
+    save roll-path, path-join(root, <host/.cache/roll.json>)
+    save text, <{stringify-indented(roll, 2)}\n>
+    fork test, is-unequal(held-text-safe(roll-path), text)
+      hold
+        base-make-folder(path-directory(roll-path))
+        write-path(roll-path, text)
+    save legacy-roll, path-join(root, <host/roll.json>)
+    fork test, file-exists(legacy-roll)
+      hold
+        base-remove(legacy-roll)
+    back make(daemon-roll-tally, bind(ok, true), bind(exceptions, roll-list-count(roll, <exception>)), bind(tasks, roll-list-count(roll, <task>)), bind(routes, roll-list-count(roll, <dock>)), bind(tells, roll-list-count(roll, <tell>)))
+  halt take
+    take problem
+    back make(daemon-roll-tally, bind(ok, false), bind(exceptions, 0), bind(tasks, 0), bind(routes, 0), bind(tells, 0))
+
+# run a warm incremental project build against the daemon's live graph + store
+task build-project-warm
+  take state, like daemon-state
+  take separate, like boolean
+  like dynamic
+  mark private
+
+  save root, state/project-root
+  save started, epoch-now()
+  fork test, not(separate)
+    hold
+      save merged, compile-project(root, state/store)
+      save diagnostics, json-make-array()
+      save error-count, 0
+      save warning-count, 0
+      walk merged/problems
+        take problem
+        save diag, encode-daemon-diagnostic(problem/diagnostic)
+        save diagnostics, json-push-item(diagnostics, diag)
+        fork test, is-equal(problem/diagnostic/severity, make warning)
+          hold
+            save warning-count, add(warning-count, 1)
+          miss
+            save error-count, add(error-count, 1)
+      walk merged/faults
+        take fault
+        save error-count, add(error-count, 1)
+        save diagnostics, json-push-item(diagnostics, daemon-fault(root, fault))
+      save ok, and(is-equal(merged/failed, 0), is-equal(merged/faults/length, 0))
+      fork test, or(not(ok), is-equal(merged/compiled, 0))
+        hold
+          drop-daemon-roll(root)
+          drop-fast-build(root)
+        miss
+          drop-fast-build(root)
+      save out, json-make-object()
+      save out, json-set-field(out, <ok>, json-from-boolean(ok))
+      save out, json-set-field(out, <compiled>, json-from-number(to-decimal(merged/compiled)))
+      save out, json-set-field(out, <failed>, json-from-number(to-decimal(merged/failed)))
+      save out, json-set-field(out, <files>, json-from-number(to-decimal(add(merged/compiled, merged/failed))))
+      save out, json-set-field(out, <built>, json-from-number(to-decimal(merged/compiled)))
+      save out, json-set-field(out, <reused>, json-from-number(to-decimal(0)))
+      save out, json-set-field(out, <written>, json-from-number(to-decimal(merged/written)))
+      save out, json-set-field(out, <errors>, json-from-number(to-decimal(error-count)))
+      save out, json-set-field(out, <warnings>, json-from-number(to-decimal(warning-count)))
+      save out, json-set-field(out, <diagnostics>, diagnostics)
+      save out, json-set-field(out, <open>, encode-text-list(merged/open))
+      save out, json-set-field(out, <obligations>, encode-owed(merged/obligations))
+      save out, json-set-field(out, <rollOk>, json-from-boolean(false))
+      save out, json-set-field(out, <rollExceptions>, json-from-number(to-decimal(0)))
+      save out, json-set-field(out, <rollTasks>, json-from-number(to-decimal(0)))
+      save out, json-set-field(out, <rollRoutes>, json-from-number(to-decimal(0)))
+      back json-set-field(out, <rollTells>, json-from-number(to-decimal(0)))
+
+  save built, project-built-of(build-request(state/graph, project-ask(<node>), state/store))
+  save file-count, build-files(state/graph/session, <node>)/length
+  fork test, is-equal(file-count, 0)
+    hold
+      save file-count, add(built/compiled, built/failed)
+  save diagnostics, json-make-array()
+  save error-count, 0
+  save warning-count, 0
+  walk built/problems
+    take problem
+    save diag, encode-daemon-diagnostic(problem/diagnostic)
+    save diagnostics, json-push-item(diagnostics, diag)
+    fork test, is-equal(problem/diagnostic/severity, make warning)
+      hold
+        save warning-count, add(warning-count, 1)
+      miss
+        save error-count, add(error-count, 1)
+  walk built/faults
+    take fault
+    save error-count, add(error-count, 1)
+    save diagnostics, json-push-item(diagnostics, daemon-fault(root, fault))
+  save ok, and(is-equal(built/failed, 0), is-equal(built/faults/length, 0))
+  save roll-tally, make(daemon-roll-tally, bind(ok, false), bind(exceptions, 0), bind(tasks, 0), bind(routes, 0), bind(tells, 0))
+  fork test, and(ok, is-above(built/compiled, 0))
+    hold
+      save roll-tally, write-daemon-roll(root, built/rolls)
+      fork test, roll-tally/ok
+        hold
+          save-fast-build
+            bind session, state/graph/session
+            bind started, started
+            bind platform, <node>
+            bind file-count, file-count
+            bind compiled, built/compiled
+            bind problems, built/problems
+            bind open, built/open
+            bind obligations, built/obligations
+            bind roll-exceptions, roll-tally/exceptions
+            bind roll-tasks, roll-tally/tasks
+            bind roll-routes, roll-tally/routes
+            bind roll-tells, roll-tally/tells
+    miss
+      drop-daemon-roll(root)
+      drop-fast-build(root)
+  save out, json-make-object()
+  save out, json-set-field(out, <ok>, json-from-boolean(ok))
+  save out, json-set-field(out, <compiled>, json-from-number(to-decimal(built/compiled)))
+  save out, json-set-field(out, <failed>, json-from-number(to-decimal(built/failed)))
+  save out, json-set-field(out, <files>, json-from-number(to-decimal(file-count)))
+  save out, json-set-field(out, <built>, json-from-number(to-decimal(built/built)))
+  save out, json-set-field(out, <reused>, json-from-number(to-decimal(built/reused)))
+  save out, json-set-field(out, <written>, json-from-number(to-decimal(built/written)))
+  save out, json-set-field(out, <errors>, json-from-number(to-decimal(error-count)))
+  save out, json-set-field(out, <warnings>, json-from-number(to-decimal(warning-count)))
+  save out, json-set-field(out, <diagnostics>, diagnostics)
+  save out, json-set-field(out, <open>, encode-text-list(built/open))
+  save out, json-set-field(out, <obligations>, encode-owed(built/obligations))
+  save out, json-set-field(out, <rollOk>, json-from-boolean(roll-tally/ok))
+  save out, json-set-field(out, <rollExceptions>, json-from-number(to-decimal(roll-tally/exceptions)))
+  save out, json-set-field(out, <rollTasks>, json-from-number(to-decimal(roll-tally/tasks)))
+  save out, json-set-field(out, <rollRoutes>, json-from-number(to-decimal(roll-tally/routes)))
+  back json-set-field(out, <rollTells>, json-from-number(to-decimal(roll-tally/tells)))
 
 # a JSON answer: `value` as its text, with `status`
 task json-answer
@@ -290,33 +698,51 @@ task daemon-error-answer
     take problem
     back with-header(with-header(make-response(500, <\{"error":""\}>), <content-type>, <application/json>), <connection>, <close>)
 
-# one request answered: GET /health, POST /analyze, POST /close, else 404
+# one request answered: GET /health, POST /analyze, POST /build, POST /close, else 404
 task answer-asked
   take asked, like request
   take state, like daemon-state
   like response
   mark private
 
+  save state/last-activity, epoch-now()
+
   fork test, and(is-equal(asked/method, <GET>), is-equal(asked/path, </health>))
     hold
-      back json-answer(daemon-health(hash-length(state/warm)), 200)
+      back with-header(json-answer(daemon-health(state), 200), <connection>, <close>)
   fork test, and(is-equal(asked/method, <POST>), is-equal(asked/path, </analyze>))
     hold
       save body, daemon-body(asked/body)
       save raw-file, json-field(body, <file>)
       save raw-text, json-field(body, <text>)
-      fork test, or(not(json-is-text(raw-file)), not(json-is-text(raw-text)))
+      fork test, not(json-is-text(raw-file))
         hold
-          back json-answer(daemon-required(), 400)
+          back with-header(json-answer(daemon-required(), 400), <connection>, <close>)
       # a file named relative to the project, as a client in it writes one
       save file, resolve-path(state/project-root, json-as-text(raw-file))
+      save source-text, <>
+      fork test, json-is-text(raw-text)
+        hold
+          save source-text, json-as-text(raw-text)
+        miss
+          fork test, not(file-exists(file))
+            hold
+              back with-header(json-answer(daemon-not-found(file), 404), <connection>, <close>)
+          save source-text, read-file(file)
       hash-set(state/warm, file, true)
-      save diagnostics, analyze-document(state/graph, state/store, file, json-as-text(raw-text), resolver-for-env(state/project-root, state/env))
+      save analyzed, analyze-document(state/graph, state/store, file, source-text, resolver-for-env(state/project-root, state/env))
       # one connection per question (trap, decision 130 section 2). A kept-alive socket is closed by the server after
       # 5 s idle, and a client whose own thread was busy past that (the language server mid-build) writes its next
       # question into the closed socket and reads ECONNRESET (item 0424, tmp/self-host/0424/reset.ts: 2 of 12). A local
       # connect costs well under a ms
-      back with-header(json-answer(daemon-diagnostics(diagnostics), 200), <connection>, <close>)
+      back with-header(json-answer(daemon-analyze-answer(analyzed), 200), <connection>, <close>)
+  fork test, and(is-equal(asked/method, <POST>), is-equal(asked/path, </build>))
+    hold
+      save body, daemon-body(asked/body)
+      save merged, option-boolean(body, <merged>, false)
+      save separate, option-boolean(body, <separate>, not(merged))
+      save built, build-project-warm(state, separate)
+      back with-header(json-answer(built, 200), <connection>, <close>)
   # drop a document's warm state and its overlay entry (the editor closed it)
   fork test, and(is-equal(asked/method, <POST>), is-equal(asked/path, </close>))
     hold
@@ -327,11 +753,26 @@ task answer-asked
           save closed, resolve-path(state/project-root, json-as-text(raw-file))
           hash-remove(state/warm, closed)
           drop-overlay(state/graph, closed)
-      back json-answer(daemon-closed(), 200)
-  back make-response(404, <>)
+      back with-header(json-answer(daemon-closed(), 200), <connection>, <close>)
+  back with-header(make-response(404, <>), <connection>, <close>)
 
-# start the daemon. `options` is the original's record: root, and port and env when given. Answers once its port is
-# bound
+# idle check interval: bounded between 100ms and 15000ms, never larger than `idle-ms`
+task idle-check-interval
+  take idle-ms, like number
+  like number
+  mark private
+
+  save interval, idle-ms
+  fork test, is-above(interval, 15000)
+    hold
+      save interval, 15000
+  fork test, is-below(interval, 100)
+    hold
+      save interval, 100
+  back interval
+
+# start the daemon. `options` is the original's record: root, and port, host, env, idle-ms when given. Answers once
+# its port is bound and its discovery file is written
 task start-daemon
   take options, like dynamic
   like daemon
@@ -339,18 +780,33 @@ task start-daemon
 
   save project-root, find-project-root(option-text(options, <root>, <>))
   save env, option-text(options, <env>, <node>)
+  save host, option-text(options, <host>, <127.0.0.1>)
   save port, option-number(options, <port>, 5179)
+  save idle-ms, option-number(options, <idle-ms>, 600000)
+  save version, term-version()
+  save pid, read-process()/id
   save warm-set, like hash, like text, like boolean
     make hash
   # one build graph and one store for every document: a second question reads again only what its text moved; and the
   # documents asked about and not closed
-  save state, make(daemon-state, bind(project-root, project-root), bind(env, env), bind(graph, make-build-graph(project-root)), bind(store, project-cache(project-root)), bind(warm, warm-set))
+  save state
+    make daemon-state
+      bind project-root, project-root
+      bind env, env
+      bind version, version
+      bind pid, pid
+      bind graph, make-build-graph(project-root)
+      bind store, project-cache(project-root)
+      bind warm, warm-set
+      bind last-activity, epoch-now()
+      bind idle-ms, idle-ms
+      bind closed, false
 
   # a handler raises nothing: a request whose answer raised (a build that failed) is a 500 with the raise's note
   save running
     start-server
       port
-      <0.0.0.0>
+      host
       task
         take asked, like request
         like response
@@ -361,15 +817,54 @@ task start-daemon
           take problem
           back daemon-error-answer(problem/note)
 
+  save bound-port, running/port
+  write-daemon-info(project-root, bound-port, pid, version)
+
+  save timers, like list, like timer
+    make list
+  fork test, is-above(idle-ms, 0)
+    hold
+      save idle-timer
+        set-repeat
+          idle-check-interval(idle-ms)
+          task
+            like void
+            fork
+              mark unsafe
+              fork test, state/closed
+                hold
+                  back
+              save elapsed, subtract(epoch-now(), state/last-activity)
+              fork test, is-minimum(elapsed, state/idle-ms)
+                hold
+                  save state/closed, true
+                  walk timers
+                    take pending
+                    cancel-timer(pending)
+                  remove-daemon-info(project-root, bound-port, pid)
+                  tick stop-server(running)
+            halt take
+              take problem
+              back
+      timers/push(idle-timer)
+
   save warm, state/warm
   save count
     task
       like number
       back hash-length(warm)
-  # stop the server, answering once its port is free
+  # stop the server, clear the idle timer, and remove our discovery file, answering once the port is free
   save close
     task
       like void
       mark async
+      fork test, state/closed
+        hold
+          back
+      save state/closed, true
+      walk timers
+        take pending
+        cancel-timer(pending)
+      remove-daemon-info(project-root, bound-port, pid)
       stop-server(running)
-  back make(daemon, bind(port, running/port), bind(warm, count), bind(close, close))
+  back make(daemon, bind(port, bound-port), bind(warm, count), bind(close, close))

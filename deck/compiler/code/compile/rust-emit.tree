@@ -1426,7 +1426,8 @@ task note-clone
         case unknown
           save st/clone-generic, true
         case dynamic
-          save st/clone-generic, true
+          # `dynamic` is `Rc<dyn Any>`: cloning it only increments the Rc count and never clones user forms
+          save nothing, 0
         case variable
           save st/clone-generic, true
         miss
@@ -1444,6 +1445,11 @@ task clone-visit
     case named
       link type-name
       link type-args
+      # `mark shared` wraps `Rc<RefCell<T>>`: cloning only bumps Rc and never clones inner fields
+      fork test, facts/context/shared-forms/has(type-name)
+        hold
+          st/clone-forms/set(type-name, true)
+          back
       # a generic letter (`like t`) is a type variable spelled by name
       fork test, and(and(is-equal(type-name/length, 1), is-lower-letter(type-name)), not(facts/record-fields/has(type-name)))
         hold
@@ -1457,7 +1463,7 @@ task clone-visit
     case unknown
       save st/clone-generic, true
     case dynamic
-      save st/clone-generic, true
+      save nothing, 0
     miss
       save nothing, 0
 
@@ -2534,6 +2540,51 @@ task wrap-list
 
   back <std::rc::Rc::new(std::cell::RefCell::new({vec}))>
 
+# raise a catchable runtime `defect` exception in the current context (matching TS `__termStop` semantics)
+task defect-raise
+  take err, like text
+  take st, like rust-state
+  like text
+  mark private
+
+  save st/carries, true
+  fork test, is-unequal(st/guard-label, <>)
+    hold
+      back <break {st/guard-label} std::result::Result::Err({err})>
+  fork test, or(st/current-raising, is-above(st/guard-depth, 0))
+    hold
+      back <return std::result::Result::Err({err})>
+  back <__term_unhandled({err})>
+
+# whether an expression must be bound once into a temp before a multi-use collection op or loop
+task needs-target-temp
+  take node, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+  mark private
+
+  fork test, not(is-variable(node))
+    hold
+      back true
+  save target-name, variable-name-of(node)
+  fork test, st/cell-vars/has(target-name)
+    hold
+      back true
+  back and(facts/module-consts/has(target-name), not(st/local-names/has(target-name)))
+
+# a guarded list read expression returning the cloned/copied item in bounds, or raising a catchable `defect`
+task guarded-list-read
+  take data, like text
+  take index-expr, like text
+  take suffix, like text
+  take st, like rust-state
+  like text
+  mark private
+
+  save on-oob, defect-raise(<term_defect(format!("a list read at \{\} of \{\}", __i, __n))>, st)
+  back <(\{ let __i: i64 = ({index-expr}) as i64; let __got = match &({data}) \{ __r =\> \{ let __d = &**__r; if __i \>= 0 && (__i as usize) \< __d.len() \{ std::result::Result::Ok(__d[__i as usize]{suffix}) \} else \{ std::result::Result::Err(__d.len()) \} \} \}; match __got \{ std::result::Result::Ok(__v) =\> __v, std::result::Result::Err(__n) =\> {on-oob} \} \})>
+
 # a native map or list operation, through the `Rc<RefCell>` handle: `set` yields the map, `delete` and `push` a boolean
 # or the new length, `keys`, `values` and the list-returning ops a new handle, sizes as i64
 task collection-expr
@@ -2547,6 +2598,7 @@ task collection-expr
   save op-target, op/target
   save name, op/op
   save target, emit-expr(op-target, st, facts)
+  save bind-target, needs-target-temp(op-target, st, facts)
   # an argument is OWNED, the way any value stored into a structure is
   save arg, make list
   walk args
@@ -2570,14 +2622,15 @@ task collection-expr
     hold
       save first, get(arg, 0)
 
-  # the operations that copy a collection's CONTENTS clone its element (or key and value) type (item 0029)
+  # the operations that copy a collection's CONTENTS clone its element (or key/value) type (item 0029): `map.set`
+  # moves key/value in and only clones the Rc handle; `keys` only clones keys; `get`/`values` only clone values
   save contents, false
   fork test, is-equal(op/kind, <map>)
     hold
-      save contents, has-text(split(<get set keys values>, < >), name)
+      save contents, has-text(split(<get keys values>, < >), name)
     miss
       save contents, has-text(split(<at get concat slice toReversed map filter some every reduce findIndex flat>, < >), name)
-  save held, expression-type(op-target)
+  save held, resolved-type(op-target, st, facts)
   fork test, contents
     hold
       sift held
@@ -2587,11 +2640,17 @@ task collection-expr
             case array
               link element
               note-clone(make(some, element), st, facts)
+              fork test, is-equal(name, <flat>)
+                hold
+                  clone-collection-elements(element, st, facts)
             case map
               link map-key
               link map-value
-              note-clone(make(some, map-key), st, facts)
-              note-clone(make(some, map-value), st, facts)
+              fork test, is-equal(name, <keys>)
+                hold
+                  note-clone(make(some, map-key), st, facts)
+                miss
+                  note-clone(make(some, map-value), st, facts)
             miss
               save st/clone-generic, true
         case none
@@ -2631,6 +2690,9 @@ task collection-expr
           fork test, and(text-key, facts/context/text-keys)
             hold
               save stored, <TermKey::from({str-of(get(args, 0), st, facts)})>
+          fork test, bind-target
+            hold
+              back <\{ let __target = ({target}).clone(); let __set_key = {stored}; let __set_value = {get(arg, 1)}; __target.borrow_mut().insert(__set_key, __set_value); __target \}>
           back <\{ let __set_key = {stored}; let __set_value = {get(arg, 1)}; {target}.borrow_mut().insert(__set_key, __set_value); {target}.clone() \}>
       fork test, is-equal(name, <delete>)
         hold
@@ -2649,8 +2711,6 @@ task collection-expr
           back wrap-list(<{target}.borrow().values().cloned().collect::\<Vec\<_\>\>()>)
       back <>
 
-  # a lent list or an owned Vec is read as itself, a shared one through its cell
-  save data, view(op-target, false, st, facts)
   fork test, is-equal(name, <push>)
     hold
       fork test, is-above(args/length, 0)
@@ -2665,16 +2725,68 @@ task collection-expr
               back <\{ let __push_item = {first}; {list}.push(__push_item); {list}.len() as i64 \}>
         miss
           save nothing, 0
-      back <\{ let __push_item = {first}; {target}.borrow_mut().push(__push_item); {data}.len() as i64 \}>
+      fork test, bind-target
+        hold
+          back <\{ let __target = ({target}).clone(); let __push_item = {first}; let mut __b = __target.borrow_mut(); __b.push(__push_item); __b.len() as i64 \}>
+      back <\{ let __push_item = {first}; let mut __b = {target}.borrow_mut(); __b.push(__push_item); __b.len() as i64 \}>
   fork test, is-equal(name, <pop>)
     hold
-      back <{target}.borrow_mut().pop().unwrap()>
-  fork test, or(is-equal(name, <at>), is-equal(name, <get>))
-    hold
-      back <{data}[{as-usize(first)}].clone()>
+      fork test, st/unchecked-ints
+        hold
+          back <{target}.borrow_mut().pop().unwrap()>
+      save on-empty, defect-raise(<term_defect("a pop of an empty list")>, st)
+      fork test, bind-target
+        hold
+          back <(\{ let __target = ({target}).clone(); let __popped = __target.borrow_mut().pop(); match __popped \{ std::option::Option::Some(__v) =\> __v, std::option::Option::None =\> {on-empty} \} \})>
+      back <(\{ let __popped = {target}.borrow_mut().pop(); match __popped \{ std::option::Option::Some(__v) =\> __v, std::option::Option::None =\> {on-empty} \} \})>
   fork test, is-equal(name, <set>)
     hold
-      back <\{ let __set_value = {get(arg, 1)}; let __set_index = {as-usize(first)}; {target}.borrow_mut()[__set_index] = __set_value; \}>
+      fork test, st/unchecked-ints
+        hold
+          fork test, bind-target
+            hold
+              back <\{ let __target = ({target}).clone(); let __set_value = {get(arg, 1)}; let __set_index = {as-usize(first)}; __target.borrow_mut()[__set_index] = __set_value; \}>
+          back <\{ let __set_value = {get(arg, 1)}; let __set_index = {as-usize(first)}; {target}.borrow_mut()[__set_index] = __set_value; \}>
+      save on-oob, defect-raise(<term_defect(format!("a list write at \{\} of \{\}", __set_index, __n))>, st)
+      fork test, bind-target
+        hold
+          back <\{ let __target = ({target}).clone(); let __set_index: i64 = ({first}) as i64; let __set_value = {get(arg, 1)}; let __oob = \{ let mut __b = __target.borrow_mut(); if __set_index \>= 0 && (__set_index as usize) \< __b.len() \{ __b[__set_index as usize] = __set_value; std::option::Option::None \} else \{ std::option::Option::Some(__b.len()) \} \}; if let std::option::Option::Some(__n) = __oob \{ {on-oob}; \} \}>
+      back <\{ let __set_index: i64 = ({first}) as i64; let __set_value = {get(arg, 1)}; let __oob = \{ let mut __b = {target}.borrow_mut(); if __set_index \>= 0 && (__set_index as usize) \< __b.len() \{ __b[__set_index as usize] = __set_value; std::option::Option::None \} else \{ std::option::Option::Some(__b.len()) \} \}; if let std::option::Option::Some(__n) = __oob \{ {on-oob}; \} \}>
+  fork test, is-equal(name, <unshift>)
+    hold
+      fork test, bind-target
+        hold
+          back <\{ let __target = ({target}).clone(); let __push_item = {first}; let mut __b = __target.borrow_mut(); __b.insert(0, __push_item); __b.len() as i64 \}>
+      back <\{ let __push_item = {first}; let mut __b = {target}.borrow_mut(); __b.insert(0, __push_item); __b.len() as i64 \}>
+  fork test, is-equal(name, <shift>)
+    hold
+      fork test, st/unchecked-ints
+        hold
+          back <{target}.borrow_mut().remove(0)>
+      save on-empty, defect-raise(<term_defect("a shift of an empty list")>, st)
+      fork test, bind-target
+        hold
+          back <(\{ let __target = ({target}).clone(); let __shifted = \{ let mut __b = __target.borrow_mut(); if __b.is_empty() \{ std::option::Option::None \} else \{ std::option::Option::Some(__b.remove(0)) \} \}; match __shifted \{ std::option::Option::Some(__v) =\> __v, std::option::Option::None =\> {on-empty} \} \})>
+      back <(\{ let __shifted = \{ let mut __b = {target}.borrow_mut(); if __b.is_empty() \{ std::option::Option::None \} else \{ std::option::Option::Some(__b.remove(0)) \} \}; match __shifted \{ std::option::Option::Some(__v) =\> __v, std::option::Option::None =\> {on-empty} \} \})>
+  fork test, is-equal(name, <splice>)
+    hold
+      save items, make list
+      walk arg
+        take one
+        take at
+        fork test, is-minimum(at, 2)
+          hold
+            push(items, one)
+      back <\{ let __start = {first}; let __drop = {get(arg, 1)}; let __items = vec![{join-texts(items, <, >)}]; let mut __b = {target}.borrow_mut(); let __n = __b.len() as i64; let __s = (__start).max(0).min(__n); let __d = (__drop).max(0).min(__n - __s); let (__s, __d) = (__s as usize, __d as usize); let _: Vec\<_\> = __b.splice(__s..__s + __d, __items).collect(); 0i64 \}>
+
+  # a lent list or an owned Vec is read as itself, a shared one through its cell
+  save data, view(op-target, false, st, facts)
+  fork test, or(is-equal(name, <at>), is-equal(name, <get>))
+    hold
+      fork test, st/unchecked-ints
+        hold
+          back <{data}[{as-usize(first)}].clone()>
+      back guarded-list-read(data, first, <.clone()>, st)
   fork test, is-equal(name, <includes>)
     hold
       back <{data}.contains(&{first})>
@@ -2739,22 +2851,6 @@ task collection-expr
         hold
           back wrap-list(<{data}.iter().flat_map(|e| e.borrow().clone()).collect::\<Vec\<_\>\>()>)
       back wrap-list(<{data}.clone()>)
-  fork test, is-equal(name, <unshift>)
-    hold
-      back <\{ let __push_item = {first}; let mut __b = {target}.borrow_mut(); __b.insert(0, __push_item); __b.len() as i64 \}>
-  fork test, is-equal(name, <shift>)
-    hold
-      back <{target}.borrow_mut().remove(0)>
-  fork test, is-equal(name, <splice>)
-    hold
-      save items, make list
-      walk arg
-        take one
-        take at
-        fork test, is-minimum(at, 2)
-          hold
-            push(items, one)
-      back <\{ let __start = {first}; let __drop = {get(arg, 1)}; let __items = vec![{join-texts(items, <, >)}]; let mut __b = {target}.borrow_mut(); let __n = __b.len() as i64; let __s = (__start).max(0).min(__n); let __d = (__drop).max(0).min(__n - __s); let (__s, __d) = (__s as usize, __d as usize); let _: Vec\<_\> = __b.splice(__s..__s + __d, __items).collect(); 0i64 \}>
   back <>
 
 # ---- calls ----
@@ -4567,7 +4663,11 @@ task emit-member
             hold
               save suffix, <>
           save seen, view(member-target, false, st, facts)
-          back <{seen}[{as-usize(emit-expr(index, st, facts))}]{suffix}>
+          save idx-expr, emit-expr(index, st, facts)
+          fork test, st/unchecked-ints
+            hold
+              back <{seen}[{as-usize(idx-expr)}]{suffix}>
+          back guarded-list-read(seen, idx-expr, suffix, st)
         case none
           save nothing, 0
       sift collection-read(node)
@@ -7754,8 +7854,6 @@ task emit-throw
     case throw
       link throw-value
       save st/carries, true
-      # the raised record's fields are cloned into the carrier
-      note-clone(expression-type(throw-value), st, facts)
       save carrier, <>
       save form, form-of(throw-value)
       fork test, or(is-equal(form, <string>), is-equal(form, <template>))
@@ -7769,6 +7867,8 @@ task emit-throw
               save nothing, 0
           save carrier, told(<term_fail({text})>, facts)
         miss
+          # the raised record's fields are cloned into the carrier
+          note-clone(expression-type(throw-value), st, facts)
           save exception, false
           sift throw-value
             case record
@@ -8422,10 +8522,6 @@ task emit-seq-for-each
   # read through an await, so a walk straight over an awaited task's list walks the list (walked-type)
   save iterable-type, walked-type(for-each-iterable)
   save is-array, is-equal(kind-of(iterable-type), <array>)
-  save iterable, emit-expr(for-each-iterable, st, facts)
-  fork test, is-array
-    hold
-      save iterable, <{iterable}.borrow().clone()>
   save budget, budget-check(node, add(depth, 1), st)
   save named, loop-label(make(some, for-each-label))
   # the item and index are locals, so a top-level task of the same name does not capture a read
@@ -8546,15 +8642,28 @@ task emit-seq-for-each
           restore-loop-scope(outer-lent, outer-owned, st)
           back <\{ let mut __at: usize = 0; {named}while __at \< {list}.len() \{ let {item-mut}{vname(for-each-item)} = {list}[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
       save walked, emit-expr(for-each-iterable, st, facts)
+      save bind-iter, needs-target-temp(for-each-iterable, st, facts)
       clear-loop-item(for-each-item, outer-lent, outer-owned, st)
       save walked-body, emit-block(for-each-body, add(depth, 1), st, facts)
       restore-loop-scope(outer-lent, outer-owned, st)
-      back <\{ let __walked = &({walked}); let mut __at: usize = 0; {named}while __at \< __walked.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __walked.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
+      fork test, bind-iter
+        hold
+          back <\{ let __iter = ({walked}).clone(); let mut __at: usize = 0; {named}while __at \< __iter.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __iter.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
+      back <\{ let __iter = &({walked}); let mut __at: usize = 0; {named}while __at \< __iter.borrow().len() \{ let {item-mut}{vname(for-each-item)} = __iter.borrow()[__at]{suffix}; {index}__at += 1;\n{trace-line}{budget}{walked-body}\n{pad(depth)}\} \}>
   # a walk that names its index enumerates, `i64` because that is what a Term number is here
+  save iterable, emit-expr(for-each-iterable, st, facts)
+  save bind-iter, needs-target-temp(for-each-iterable, st, facts)
+  save body-rendered, emit-block(for-each-body, add(depth, 1), st, facts)
   fork test, has-index
     hold
-      back <{named}for ({vname(for-each-index)}, {item-mut}{vname(for-each-item)}) in {iterable}.into_iter().enumerate().map(|(i, v)| (i as i64, v)) \{\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
-  back <{named}for {item-mut}{vname(for-each-item)} in {iterable} \{\n{trace-line}{budget}{emit-block(for-each-body, add(depth, 1), st, facts)}\n{pad(depth)}\}>
+      fork test, bind-iter
+        hold
+          back <\{ let __iter = {iterable}; {named}for ({vname(for-each-index)}, {item-mut}{vname(for-each-item)}) in __iter.into_iter().enumerate().map(|(i, v)| (i as i64, v)) \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\} \}>
+      back <{named}for ({vname(for-each-index)}, {item-mut}{vname(for-each-item)}) in {iterable}.into_iter().enumerate().map(|(i, v)| (i as i64, v)) \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\}>
+  fork test, bind-iter
+    hold
+      back <\{ let __iter = {iterable}; {named}for {item-mut}{vname(for-each-item)} in __iter \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\} \}>
+  back <{named}for {item-mut}{vname(for-each-item)} in {iterable} \{\n{trace-line}{budget}{body-rendered}\n{pad(depth)}\}>
 
 task clear-loop-item
   take name, like text

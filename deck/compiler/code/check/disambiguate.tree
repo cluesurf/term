@@ -56,7 +56,6 @@ load ../compile/node
 load ../compile/node-reach
   find reached
   find reach-statements
-  find reach-expression
 
 load ../compile/node-children
   find skip-carried
@@ -153,61 +152,17 @@ task bound-of
   like list, like text
   mark private
 
+  # Block- and expression-scoped bindings (`let`, `for-each`, `guard`, `closure`, `match` arm links, `view` save/walk)
+  # are scoped lexically by `walk-block`, `walk-statement`, `walk-expression`, `walk-views`, and `walk-view` so they
+  # never leak across sibling branches. Only declaration-level parameter lists belong here.
   save out, make list
   walk reached/statements
     take one
     sift one
-      case let
-        save out, add-text(out, name)
-      case for-each
-        save out, add-text(out, item)
-        fork test, is-unequal(index, <>)
-          hold
-            save out, add-text(out, index)
-      case function
-        walk params
-          take param
-          save out, add-text(out, param/name)
       case bind
         walk params
           take param
           save out, add-text(out, param/name)
-      case view
-        walk params
-          take param
-          save out, add-text(out, param/name)
-      # a match arm's `link` names are locals of THAT ARM only: walk-statement adds them while it walks the arm's body.
-      # Counted here for the whole task, they hid every call of a task of the name anywhere in it, so a call two files
-      # bind apart was left as written and reached the other file's form (check/elaborating-theorems.tree's
-      # `sift expr(...)` beside a `case hold / link expr` arm, once the closure held ir/egraph.tree's form `expr`: item
-      # term-self-host-001-2004)
-      # a guard's caught binder (`halt take` / `take refused`), a local of its task as a parameter is
-      # (term-compiler-0073: read as a top-level `refused` three files define, line/base.tree was refused)
-      case guard
-        sift catch
-          case some
-            link clause
-            save out, add-text(out, clause/name)
-          case none
-            save nothing, 0
-      miss
-        save nothing, 0
-  walk reached/expressions
-    take one
-    sift one
-      case closure
-        walk params
-          take param
-          save out, add-text(out, param/name)
-      miss
-        save nothing, 0
-  walk reached/views
-    take one
-    sift one
-      case save
-        save out, add-text(out, name)
-      case walk
-        save out, add-text(out, item)
       miss
         save nothing, 0
   walk reached/types
@@ -233,13 +188,6 @@ task bound-in-statement
   save single, make list
   push(single, one)
   back bound-of(reach-statements(single, skipped-keys()))
-
-task bound-in-expression
-  take one, like expression
-  like list, like text
-  mark private
-
-  back bound-of(reach-expression(one, skipped-keys()))
 
 # a fresh list of the names `outer` holds and then `more`, each once: the locals of a scope the walk enters, so the
 # outer scope's list is never written and comes back whole when the scope ends
@@ -271,12 +219,11 @@ task top-locals
   mark private
 
   sift top
-    case function
+    case bind
+      back bound-in-statement(top)
+    miss
       save none-bound, make list
       back none-bound
-    miss
-      save nothing, 0
-  back bound-in-statement(top)
 
 # ---- the walk ----
 
@@ -465,7 +412,7 @@ task bound-name
 
   fork test, is-equal(state/mode, <hosts>)
     hold
-      fork test, and(is-below(arity, 0), and(variable, is-equal(name, state/target-name)))
+      fork test, and(and(is-below(arity, 0), variable), and(is-equal(name, state/target-name), not(has-text(state/local, state/target-name))))
         hold
           back state/target-renamed
       back <>
@@ -799,14 +746,6 @@ task walk-statement
         case some
           link shape
           save shape-outer, state/local
-          save shape-local, make list
-          walk shape-outer
-            take one
-            push(shape-local, one)
-          walk bound-in-statement(shape)
-            take one
-            save shape-local, add-text(shape-local, one)
-          save state/local, shape-local
           save written, walk-statement(state, shape)
           save state/local, shape-outer
           save node/stub-shape, make(some, written)
@@ -906,7 +845,14 @@ task walk-statement
             push(pins-out, pin)
           save node/pins, pins-out
     case view
+      save view-outer, state/local
+      save view-params, make list
+      walk params
+        take param
+        push(view-params, param/name)
+      save state/local, scope-locals-with(view-outer, view-params)
       save node/body, walk-views(state, body)
+      save state/local, view-outer
     case dock
       save node/route, walk-route(state, route)
     miss
@@ -919,10 +865,19 @@ task walk-views
   like list, like view-node
   mark private
 
+  save outer-local, state/local
+  save saved, make list
   save out, make list
   walk nodes
     take one
     push(out, walk-view(state, one))
+    sift one
+      case save
+        push(saved, name)
+        save state/local, scope-locals-with(outer-local, saved)
+      miss
+        save nothing, 0
+  save state/local, outer-local
   back out
 
 task walk-view
@@ -968,7 +923,12 @@ task walk-view
           save one/otherwise, otherwise-out
     case walk
       save one/iterable, walk-expression(state, iterable)
+      save walk-outer, state/local
+      save walk-bound, make list
+      push(walk-bound, item)
+      save state/local, scope-locals-with(walk-outer, walk-bound)
       save one/body, walk-views(state, body)
+      save state/local, walk-outer
     case save
       save one/value, walk-expression(state, read(value))
     case call
@@ -1830,7 +1790,7 @@ task nest-lean-labels
   walk state/program
     take top
     take at
-    save state/local, bound-in-statement(top)
+    save state/local, top-locals(top)
     save current, top
     save rounds, 0
     walk test
@@ -1973,27 +1933,21 @@ task bind-hosts-apart
         fork test, is-unequal(file-of(top), file)
           hold
             turn next
-        set(state/program, at, host-scanned(state, top, name))
+        set(state/program, at, host-scanned(state, top))
 
 # a `host` reads only its initializer: its own name is the declaration, not a local of it
 task host-scanned
   take state, like walk-state
   take top, like statement
-  take name, like text
   like statement
   mark private
 
+  save state/local, top-locals(top)
   sift top
     case let
-      fork test, has-text(bound-in-expression(init), name)
-        hold
-          back top
       save top/init, walk-expression(state, init)
       back top
     miss
-      fork test, has-text(bound-in-statement(top), name)
-        hold
-          back top
       back walk-statement(state, top)
 
 # A `host` VALUE AND A TASK OF ONE NAME IN TWO FILES. The value is renamed `name__value<i>`, and every VALUE reference
@@ -2053,7 +2007,7 @@ task bind-values-apart
       fork test, not(sees(state, original, home, file))
         hold
           turn next
-      save state/local, bound-in-statement(top)
+      save state/local, top-locals(top)
       set(state/program, at, walk-statement(state, top))
 
 task sees
@@ -2173,7 +2127,7 @@ task bind-natives-apart
       hold
         turn next
     save state/file, file
-    save state/local, bound-in-statement(top)
+    save state/local, top-locals(top)
     set(state/program, at, walk-statement(state, top))
   walk state/natives
     take one

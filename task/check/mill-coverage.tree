@@ -1,0 +1,884 @@
+# Does the CODE role's grammar match every package's `.tree` code through the mill executor?
+#
+# Pure Term port of task/term/mill-coverage.ts using @term/base/* and relative compiler modules.
+# Held to zero misses: a grammar change that stops matching a package file, or a construct the grammar cannot say,
+# fails this gate with a per-head first-failure tally.
+# Run via `term run task/check/mill-coverage.tree -- mill-coverage`.
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/environment
+  find directory
+  find variable
+  find has-variable
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find resolve-path
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+  find stat, name stat-path
+  find entry-kind
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find substring
+  find char-count
+  find char-code-at
+  find trim
+  find pad-left
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/base/regex
+  find matches
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+  find from-numbers
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load ../../deck/compiler/code/parser/token
+  find token-source
+
+load ../../deck/compiler/code/parser/tree
+  find parse
+  find render-head
+  find node
+  find root-node
+
+load ../../deck/compiler/code/compile/mill-running
+  find read-mine-grammar
+  find run-mine
+  find span-of-node
+
+load ../../deck/compiler/code/compile/mill-files-disk
+  find grammar-text-of
+
+load ../../deck/compiler/code/package-paths-disk
+  find make-code-roots
+  find code-root-on-disk
+
+# ---- records ----
+
+form failure-cause
+  link head, like text
+  link count, like number
+  link sample, like text
+  link file, like text
+
+form role-take-entry
+  link pattern, like text
+  link misses, like list, like text
+
+form role-rule-entry
+  link name, like text
+  link takes, like list, like role-take-entry
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+
+  back
+
+task at-top-dir
+  take up, like text
+  take dir, like text
+  like boolean
+  mark private
+
+  back or(is-equal(up, dir), is-equal(up, <>))
+
+task find-repo-root
+  like text
+  mark private
+
+  fork test, has-variable(<TERM_ROOT>)
+    hold
+      save given, trim(variable(<TERM_ROOT>))
+      fork test, is-unequal(given, <>)
+        hold
+          back resolve-path(directory(), given)
+  save start, directory()
+  save at, start
+  save depth, 0
+  walk test
+    hook test, is-below(depth, 64)
+    hook hold
+      fork test, or(path-exists(path-join(at, <task/term/root.ts>)), and(path-exists(path-join(at, <deck.tree>)), path-exists(path-join(at, <deck>))))
+        hold
+          back at
+      save up, path-directory(at)
+      fork test, at-top-dir(up, at)
+        hold
+          back start
+      save at, up
+      save depth, add(depth, 1)
+  back start
+
+task find-parent-root-opt
+  like text
+  mark private
+
+  fork test, has-variable(<TERM_PARENT_ROOT>)
+    hold
+      save given, trim(variable(<TERM_PARENT_ROOT>))
+      fork test, is-unequal(given, <>)
+        hold
+          back resolve-path(directory(), given)
+  back <>
+
+task compare-texts-desc
+  take a, like text
+  take b, like text
+  like ordering
+  mark private
+
+  back from-texts(b, a)
+
+task walk-tree-files
+  take start-dir, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork test, not(path-exists(start-dir))
+    hold
+      back out
+  save stack, make list
+  stack/push(start-dir)
+  save budget, 0
+  walk test
+    hook test, is-below(budget, 50000)
+    hook hold
+      fork test, is-equal(stack/length, 0)
+        hold
+          back out
+      save dir, stack/pop()
+      save entries, list-dir(dir)
+      save names, make list
+      save kinds, make hash
+      walk entries
+        take entry
+        names/push(entry/name)
+        save is-dir, false
+        sift entry/kind
+          case directory
+            save is-dir, true
+          case file
+            noop()
+          case link
+            noop()
+          case other
+            noop()
+        kinds/set(entry/name, is-dir)
+      save sorted, list-sort(names, from-texts)
+      save subdirs, make list
+      walk sorted
+        take name
+        save full, path-join(dir, name)
+        fork test, kinds/get(name)
+          hold
+            subdirs/push(full)
+          miss
+            fork test, ends-with(name, <.tree>)
+              hold
+                out/push(full)
+      walk list-sort(subdirs, compare-texts-desc)
+        take sub
+        stack/push(sub)
+      save budget, add(budget, 1)
+  back out
+
+# ---- role file reader and glob matcher (matching deck/package/code/package/role-reading.tree) ----
+
+task root-nodes-of
+  take tree, like root-node
+  like list, like node
+  mark private
+
+  sift tree
+    case root
+      link nodes
+      back nodes
+
+task group-nodes-of
+  take one, like node
+  like maybe, like list, like node
+  mark private
+
+  sift one
+    case group
+      link gnodes
+      save found, gnodes
+      back make(some, found)
+    miss
+      back make none
+
+task group-head
+  take gnodes, like list, like node
+  like text
+  mark private
+
+  fork test, is-equal(gnodes/length, 0)
+    hold
+      back <>
+  save first, list-get(gnodes, 0)
+  sift first
+    case name
+      back render-head(first)
+    miss
+      back <>
+
+task unquote-text-node
+  take one, like node
+  like text
+  mark private
+
+  sift one
+    case name
+      back render-head(one)
+    case text
+      save out, make list
+      walk parts
+        take part
+        sift part
+          case chunk
+            link ctext
+            link cspan
+            link cfollows
+            out/push(ctext)
+          miss
+            noop()
+      back list-join(out, <>)
+    miss
+      back render-head(one)
+
+task group-arg-text
+  take gnodes, like list, like node
+  like text
+  mark private
+
+  fork test, is-below(gnodes/length, 2)
+    hold
+      back <>
+  save second, list-get(gnodes, 1)
+  sift group-nodes-of(second)
+    case some
+      link snodes
+      fork test, is-above(snodes/length, 0)
+        hold
+          back unquote-text-node(list-get(snodes, 0))
+      back <>
+    case none
+      back unquote-text-node(second)
+
+task expand-role-root
+  take pat, like text
+  take root, like text
+  like text
+  mark private
+
+  fork test, starts-with(pat, <@/>)
+    hold
+      back <{root}{substring(pat, 1)}>
+  fork test, is-equal(pat, <@>)
+    hold
+      back root
+  back pat
+
+task rune-index-from
+  take runes, like list, like number
+  take target, like number
+  take from, like number
+  like number
+  mark private
+
+  save at, 0
+  walk runes
+    take one
+    fork test, and(is-minimum(at, from), is-equal(one, target))
+      hold
+        back at
+    save at, add(at, 1)
+  back -1
+
+task runes-slice-text
+  take runes, like list, like number
+  take start, like number
+  take stop, like number
+  like text
+  mark private
+
+  save out, make list
+  save at, start
+  walk test
+    hook test, is-below(at, stop)
+    hook hold
+      out/push(list-get(runes, at))
+      save at, add(at, 1)
+  back from-runes(out)
+
+task rune-among
+  take rune, like number
+  take among, like text
+  like boolean
+  mark private
+
+  walk to-runes(among)
+    take one
+    fork test, is-equal(one, rune)
+      hold
+        back true
+  back false
+
+task escape-regex
+  take value, like text
+  like text
+  mark private
+
+  save out, make list
+  walk to-runes(value)
+    take rune
+    fork test, rune-among(rune, <.*+?^$\{\}()|[]\\>)
+      hold
+        out/push(92)
+    out/push(rune)
+  back from-runes(out)
+
+task glob-to-regex
+  take pat, like text
+  like text
+  mark private
+
+  save ends, make list
+  ends/push(8232)
+  ends/push(8233)
+  save dot, <[^\\n\\r{from-runes(ends)}]>
+  save runes, to-runes(pat)
+  save n, runes/length
+  save out, <>
+  save at, 0
+  save budget, 0
+  save limit, add(n, 4)
+  walk test
+    hook test, is-below(budget, limit)
+    hook hold
+      fork test, is-minimum(at, n)
+        hold
+          halt
+      save rune, list-get(runes, at)
+      save next-rune, -1
+      fork test, is-below(add(at, 1), n)
+        hold
+          save next-rune, list-get(runes, add(at, 1))
+      save after-rune, -1
+      fork test, is-below(add(at, 2), n)
+        hold
+          save after-rune, list-get(runes, add(at, 2))
+      fork test, is-equal(rune, 42)
+        hold
+          fork test, is-equal(next-rune, 42)
+            hold
+              fork test, is-equal(after-rune, 47)
+                hold
+                  save out, <{out}(?:{dot}+/)?>
+                  save at, add(at, 3)
+                miss
+                  save out, <{out}{dot}*>
+                  save at, add(at, 2)
+            miss
+              save out, <{out}[^/]*>
+              save at, add(at, 1)
+        miss
+          fork test, is-equal(rune, 63)
+            hold
+              save out, <{out}[^/]>
+              save at, add(at, 1)
+            miss
+              fork test, is-equal(rune, 123)
+                hold
+                  save close, rune-index-from(runes, 125, at)
+                  fork test, is-equal(close, -1)
+                    hold
+                      save out, <{out}\\\{>
+                      save at, add(at, 1)
+                    miss
+                      save alts, make list
+                      walk split(runes-slice-text(runes, add(at, 1), close), <,>)
+                        take alt
+                        alts/push(escape-regex(alt))
+                      save out, <{out}(?:{list-join(alts, <|>)})>
+                      save at, add(close, 1)
+                miss
+                  fork test, is-equal(rune, 91)
+                    hold
+                      save close, rune-index-from(runes, 93, at)
+                      fork test, is-equal(close, -1)
+                        hold
+                          save out, <{out}\\[>
+                          save at, add(at, 1)
+                        miss
+                          save out, <{out}{runes-slice-text(runes, at, add(close, 1))}>
+                          save at, add(close, 1)
+                    miss
+                      save one, runes-slice-text(runes, at, add(at, 1))
+                      fork test, rune-among(rune, <.+^$|()\\\}]>)
+                        hold
+                          save out, <{out}\\{one}>
+                        miss
+                          save out, <{out}{one}>
+                      save at, add(at, 1)
+      save budget, add(budget, 1)
+  back <^{out}$>
+
+task glob-match
+  take pat, like text
+  take file-path, like text
+  like boolean
+  mark private
+
+  back matches(glob-to-regex(pat), file-path)
+
+task is-folder-path
+  take at, like text
+  like boolean
+  mark private
+
+  fork test, not(path-exists(at))
+    hold
+      back false
+  save st, stat-path(at)
+  sift st/kind
+    case directory
+      back true
+    miss
+      back false
+
+task manifest-role-path
+  take pkg-root, like text
+  like text
+  mark private
+
+  save mfile, path-join(pkg-root, <deck.tree>)
+  fork test, not(path-exists(mfile))
+    hold
+      back <>
+  save parsed, parse(make(token-source, bind(file, mfile), bind(text, read-file(mfile))))
+  fork test, not(parsed/ok)
+    hold
+      back <>
+  walk root-nodes-of(parsed/tree)
+    take top
+    sift group-nodes-of(top)
+      case some
+        link gnodes
+        fork test, is-equal(group-head(gnodes), <deck>)
+          hold
+            walk gnodes
+              take child
+              sift group-nodes-of(child)
+                case some
+                  link cnodes
+                  fork test, is-equal(group-head(cnodes), <role>)
+                    hold
+                      back group-arg-text(cnodes)
+                case none
+                  noop()
+      case none
+        noop()
+  back <>
+
+task load-package-roles
+  take pkg-root, like text
+  like list, like role-rule-entry
+  mark private
+
+  save rules, make list
+  save candidates, make list
+  save declared, manifest-role-path(pkg-root)
+  fork test, is-unequal(declared, <>)
+    hold
+      save at, resolve-path(pkg-root, declared)
+      fork test, is-folder-path(at)
+        hold
+          candidates/push(path-join(at, <role.tree>))
+          candidates/push(path-join(at, <base.tree>))
+          candidates/push(path-join(at, <note.tree>))
+        miss
+          candidates/push(at)
+          candidates/push(<{at}.tree>)
+  candidates/push(path-join(pkg-root, <base/role.tree>))
+  candidates/push(path-join(pkg-root, <role.tree>))
+
+  save chosen, <>
+  walk candidates
+    take cand
+    fork test, and(is-equal(chosen, <>), path-exists(cand))
+      hold
+        save chosen, cand
+  fork test, is-equal(chosen, <>)
+    hold
+      back rules
+
+  save parsed, parse(make(token-source, bind(file, chosen), bind(text, read-file(chosen))))
+  fork test, not(parsed/ok)
+    hold
+      back rules
+
+  walk root-nodes-of(parsed/tree)
+    take top
+    sift group-nodes-of(top)
+      case some
+        link gnodes
+        fork test, is-equal(group-head(gnodes), <role>)
+          hold
+            save rname, group-arg-text(gnodes)
+            save takes, make list
+            walk gnodes
+              take child
+              sift group-nodes-of(child)
+                case some
+                  link cnodes
+                  fork test, is-equal(group-head(cnodes), <take>)
+                    hold
+                      save tpat, expand-role-root(group-arg-text(cnodes), pkg-root)
+                      save misses, make list
+                      walk cnodes
+                        take sub
+                        sift group-nodes-of(sub)
+                          case some
+                            link mnodes
+                            fork test, is-equal(group-head(mnodes), <miss>)
+                              hold
+                                misses/push(expand-role-root(group-arg-text(mnodes), pkg-root))
+                          case none
+                            noop()
+                      takes/push(make(role-take-entry, bind(pattern, tpat), bind(misses, misses)))
+                case none
+                  noop()
+            rules/push(make(role-rule-entry, bind(name, rname), bind(takes, takes)))
+      case none
+        noop()
+  back rules
+
+task match-package-role
+  take rules, like list, like role-rule-entry
+  take file-path, like text
+  like text
+  mark private
+
+  walk rules
+    take rule
+    fork test, is-equal(rule/takes/length, 0)
+      hold
+        back rule/name
+    walk rule/takes
+      take entry
+      fork test, glob-match(entry/pattern, file-path)
+        hold
+          save excluded, false
+          walk entry/misses
+            take missed
+            fork test, glob-match(missed, file-path)
+              hold
+                save excluded, true
+                halt
+          fork test, not(excluded)
+            hold
+              back rule/name
+  back <>
+
+# ---- text and node helpers ----
+
+task is-word-char
+  take c, like number
+  like boolean
+  mark private
+
+  save upper, and(is-minimum(c, 65), is-maximum(c, 90))
+  save lower, and(is-minimum(c, 97), is-maximum(c, 122))
+  save digit, and(is-minimum(c, 48), is-maximum(c, 57))
+  back or(upper, or(lower, or(digit, is-equal(c, 95))))
+
+task has-draft-marker
+  take body, like text
+  like boolean
+  mark private
+
+  walk split(body, <\n>)
+    take line
+    fork test, or(is-equal(line, <mark draft>), is-equal(line, <note draft>))
+      hold
+        back true
+  back false
+
+task line-starts-with-word
+  take line, like text
+  take word, like text
+  like boolean
+  mark private
+
+  save wlen, char-count(word)
+  save n, char-count(line)
+  fork test, is-below(n, wlen)
+    hold
+      back false
+  fork test, is-unequal(substring(line, 0, wlen), word)
+    hold
+      back false
+  fork test, is-equal(n, wlen)
+    hold
+      back true
+  back not(is-word-char(char-code-at(line, wlen)))
+
+task in-view-dialect
+  take body, like text
+  like boolean
+  mark private
+
+  walk split(body, <\n>)
+    take line
+    fork test, or(line-starts-with-word(line, <view>), or(line-starts-with-word(line, <face>), line-starts-with-word(line, <tone>)))
+      hold
+        back true
+  back false
+
+task line-of-node
+  take body, like text
+  take one, like node
+  like text
+  mark private
+
+  sift span-of-node(one)
+    case none
+      back <?>
+    case some
+      link sp
+      save ln, sp/start/line
+      save rows, split(body, <\n>)
+      fork test, and(is-minimum(ln, 0), is-below(ln, rows/length))
+        hold
+          back trim(list-get(rows, ln))
+      save prev, subtract(ln, 1)
+      fork test, and(is-minimum(prev, 0), is-below(prev, rows/length))
+        hold
+          back trim(list-get(rows, prev))
+      back <?>
+
+task first-head-token
+  take sample, like text
+  like text
+  mark private
+
+  save n, char-count(sample)
+  save i, 0
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save c, char-code-at(sample, i)
+      fork test, or(is-maximum(c, 32), or(is-equal(c, 44), is-equal(c, 40)))
+        hold
+          halt
+      save i, add(i, 1)
+  fork test, is-equal(i, 0)
+    hold
+      back <?>
+  back substring(sample, 0, i)
+
+task compare-causes-desc
+  take a, like failure-cause
+  take b, like failure-cause
+  like ordering
+  mark private
+
+  fork test, is-unequal(a/count, b/count)
+    hold
+      back from-numbers(b/count, a/count)
+  back from-texts(a/head, b/head)
+
+task package-dir
+  take deck-dir, like text
+  take parent-root, like text
+  take pkg, like text
+  like text
+  mark private
+
+  fork test, is-equal(pkg, <zone>)
+    hold
+      back path-join(parent-root, <deck/zone>)
+  back path-join(deck-dir, pkg)
+
+# ---- main command ----
+
+task mill-coverage-command
+  like void
+
+  save term, find-repo-root()
+  save parent-root, find-parent-root-opt()
+  save mill-dir, path-join(term, <deck/grammar/code/tree>)
+  save deck-dir, path-join(term, <deck>)
+
+  save code-roots, make-code-roots()
+  save resolve-root
+    task
+      take dir, like text
+      like text
+      back code-root-on-disk(code-roots, dir)
+
+  save collected, grammar-text-of(mill-dir, path-join(mill-dir, <code/mine.tree>), resolve-root)
+  save parsed-grammar, parse(make(token-source, bind(file, <code-grammar.tree>), bind(text, collected/text)))
+  fork test, not(parsed-grammar/ok)
+    hold
+      save reason, <unknown>
+      fork test, is-above(parsed-grammar/diagnostics/length, 0)
+        hold
+          save first-diag, list-get(parsed-grammar/diagnostics, 0)
+          save reason, first-diag/message
+      log(<grammar parse fail: {reason}>)
+      exit(1)
+
+  save grammar, read-mine-grammar(parsed-grammar/tree)
+  log(<rules: {grammar/keys()/length}>)
+
+  save packages, make list
+  packages/push(<base>)
+  packages/push(<application>)
+  packages/push(<interface>)
+  fork test, is-unequal(parent-root, <>)
+    hold
+      packages/push(<zone>)
+  packages/push(<cli>)
+  packages/push(<compiler>)
+  packages/push(<package>)
+  packages/push(<language-server>)
+  packages/push(<data>)
+  packages/push(<test>)
+  packages/push(<audit>)
+
+  save other-role, 0
+  save pool, make list
+  walk packages
+    take pkg
+    save pdir, package-dir(deck-dir, parent-root, pkg)
+    save code-dir, path-join(pdir, <code>)
+    fork test, path-exists(code-dir)
+      hold
+        save role-rules, load-package-roles(pdir)
+        walk walk-tree-files(code-dir)
+          take file
+          save matched-role, match-package-role(role-rules, file)
+          fork test, and(is-unequal(matched-role, <>), is-unequal(matched-role, <code>))
+            hold
+              save other-role, add(other-role, 1)
+            miss
+              pool/push(file)
+
+  save match-count, 0
+  save no-match, 0
+  save parse-fail, 0
+  save draft-count, 0
+  save view-dialect, 0
+  save misses, make list
+  save causes, make hash
+
+  walk pool
+    take file
+    save body, read-file(file)
+    fork test, has-draft-marker(body)
+      hold
+        save draft-count, add(draft-count, 1)
+      miss
+        fork test, in-view-dialect(body)
+          hold
+            save view-dialect, add(view-dialect, 1)
+          miss
+            save p, parse(make(token-source, bind(file, file), bind(text, body)))
+            fork test, not(p/ok)
+              hold
+                save parse-fail, add(parse-fail, 1)
+              miss
+                save m, run-mine(grammar, <code>, p/tree)
+                fork test, m/ok
+                  hold
+                    save match-count, add(match-count, 1)
+                  miss
+                    save no-match, add(no-match, 1)
+                    save rel, relative-path(deck-dir, file)
+                    fork test, is-below(misses/length, 12)
+                      hold
+                        misses/push(rel)
+                    walk root-nodes-of(p/tree)
+                      take one-node
+                      save single, make list
+                      single/push(one-node)
+                      save sub, make(root, bind(nodes, single))
+                      save r, run-mine(grammar, <code>, sub)
+                      fork test, not(r/ok)
+                        hold
+                          save sample, line-of-node(body, one-node)
+                          save key, first-head-token(sample)
+                          fork test, causes/has(key)
+                            hold
+                              save prev, causes/get(key)
+                              causes/set(key, make(failure-cause, bind(head, key), bind(count, add(prev/count, 1)), bind(sample, prev/sample), bind(file, prev/file)))
+                            miss
+                              causes/set(key, make(failure-cause, bind(head, key), bind(count, 1), bind(sample, sample), bind(file, rel)))
+                          halt
+
+  log(<code grammar: {match-count} match, {no-match} no-match, {parse-fail} parse-fail, {draft-count} draft-skipped, {other-role} in another role, {view-dialect} in the view dialect (view-rename)>)
+  log(<mill-coverage: {match-count} pass, {add(no-match, parse-fail)} fail>)
+  log(<sample misses: {list-join(misses, <, >)}>)
+  log(<first-failure heads:>)
+
+  save cause-list, make list
+  walk causes/keys()
+    take key
+    cause-list/push(causes/get(key))
+  save sorted-causes, list-sort(cause-list, compare-causes-desc)
+  save shown, 0
+  walk sorted-causes
+    take c
+    fork test, is-minimum(shown, 20)
+      hold
+        halt
+    save count-col, pad-left(<{c/count}>, 4, < >)
+    save preview, substring(c/sample, 0, 60)
+    log(<  {count-col}  {c/head}  e.g. "{preview}" ({c/file})>)
+    save shown, add(shown, 1)
+
+  fork test, or(is-above(no-match, 0), is-above(parse-fail, 0))
+    hold
+      exit(1)
+
+# Verify the code role mill grammar matches every package's .tree code
+hook mill-coverage
+  task mill-coverage-command

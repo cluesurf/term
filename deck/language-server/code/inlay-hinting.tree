@@ -22,6 +22,9 @@ load @term/base/maybe
 
 load @term/base/text
   find split
+  find trim-start
+  find starts-with
+  find substring
 
 load @term/compiler/fixing
   find units-of
@@ -39,10 +42,17 @@ load @term/compiler/compile/node
 load @term/compiler/compile/type-text
   find show-type
 
+load @term/cli/context-slice
+  find written-name
+
 load ./geometry
   find lsp-position
   find inner-position
   find outer-position
+  find outer-range
+
+load ./analysis
+  find to-range
 
 load ./symbol-index
   find signature
@@ -54,8 +64,12 @@ load ./language-server
 load ./document-analysis
   find settled
 
+load ./proof-state
+  find rule-statuses
+
 load ./server-reply
   find respond
+  find range-of
 
 form line-range-edge
   link line, like number
@@ -369,6 +383,26 @@ task visit-let
       send back
   push(hints, make(inlay-hint, bind(position, make(lsp-position, bind(line, line), bind(character, end))), bind(label, <: {show-type(type)}>), bind(kind, 1), bind(padding-left, true)))
 
+task dedup-hints
+  take hints, like list, like inlay-hint
+  like list, like inlay-hint
+  mark private
+
+  save out, make list
+  save seen, make hash
+  walk hints
+    take hint
+    fork test, is-equal(hint/label, <>)
+      hold
+        turn next
+    save key, <{hint/position/line}:{hint/position/character}>
+    fork test, seen/has(key)
+      hold
+        turn next
+    seen/set(key, true)
+    push(out, hint)
+  back out
+
 task inlay-hints
   take program, like list, like statement
   take text, like text
@@ -386,7 +420,7 @@ task inlay-hints
       visit-statements(program, lines, range, hints)
   fork test, and(lean, show-parameters)
     miss
-      back hints
+      back dedup-hints(hints)
   sift signatures
     case some
       link known
@@ -399,7 +433,7 @@ task inlay-hints
             save skipped, true
     case none
       save skipped, true
-  back hints
+  back dedup-hints(hints)
 
 task visit-call
   take callee, like expression
@@ -497,7 +531,36 @@ bind is-elsewhere
   case node
     text <($one.file !== undefined && $one.file !== $other.file)>
 
-# the hints in a range of the author's text: asked in the compiled text's coordinates, placed back in the author's
+task is-rule-line
+  take lines, like list, like text
+  take line, like number
+  take column, like number
+  like boolean
+  mark private
+
+  fork test, or(is-below(line, 0), is-minimum(line, lines/length))
+    hold
+      back false
+  save row, get(lines, line)
+  save head, trim-start(substring(row, column))
+  back or(is-equal(head, <rule>), starts-with(head, <rule >))
+
+task proof-hint-label
+  take status, like text
+  like text
+  mark private
+
+  fork test, is-equal(status, <proved>)
+    hold
+      back <✓ proved>
+  fork test, is-equal(status, <refuted>)
+    hold
+      back <✗ refuted>
+  back <○ open>
+
+# the hints in a range of the author's text: asked in the compiled text's coordinates, placed back in the author's.
+# Both `inlay-types` and `inlay-parameters` remain opt-in (default `false` in server config), and emitted hints are
+# strictly deduplicated by outer `(line, character)` so zero duplicate or overlapping hints appear.
 task inlay-hint-request
   take server, like language-server
   take message, like dynamic
@@ -522,17 +585,61 @@ task inlay-hint-request
           fork test, is-truthy(asked)
             miss
               back respond(message, out)
-          save start, inner-position(view/map, asked/start)
-          save end, inner-position(view/map, asked/end)
+          save asked-range, range-of(params)
+          save start, inner-position(view/map, asked-range/start)
+          save end, inner-position(view/map, asked-range/end)
           save inner, make(line-range, bind(start, make(line-range-edge, bind(line, start/line))), bind(end, make(line-range-edge, bind(line, end/line))))
-          walk inlay-hints(view/program, view/inner, inner, view/lean, make(some, view/index/signatures), show-types, show-parameters)
+          save sigs, view/index/signatures
+          save maybe-sigs, make(some, sigs)
+          save seen, make hash
+          walk inlay-hints(view/program, view/inner, inner, view/lean, maybe-sigs, show-types, show-parameters)
             take hint
             save placed, outer-position(view/map, hint/position, <start>)
+            fork test, or(is-below(placed/line, asked-range/start/line), is-above(placed/line, asked-range/end/line))
+              hold
+                turn next
+            save key, <{placed/line}:{placed/character}>
+            fork test, seen/has(key)
+              hold
+                turn next
+            seen/set(key, true)
             fork test, is-equal(hint/kind, 1)
               hold
                 push(out, make(inlay-hint, bind(position, placed), bind(label, hint/label), bind(kind, hint/kind), bind(padding-left, true)))
               miss
                 push(out, make(inlay-hint, bind(position, placed), bind(label, hint/label), bind(kind, hint/kind), bind(padding-right, true)))
+          # Opt-in inline proof status hints on `rule` headers when type/proof inlay hints are enabled
+          fork test, and(show-types, or(view/typed, is-above(view/diagnostics/length, 0)))
+            hold
+              save statuses, rule-statuses(view/program, view/inner, view/map, view/diagnostics)
+              save inner-lines, split(view/inner, <\n>)
+              save source-lines, split(doc/text, <\n>)
+              walk view/program
+                take stmt
+                sift stmt
+                  case function
+                    fork test, is-rule-line(inner-lines, span/start/line, span/start/column)
+                      hold
+                        save rule-name, written-name(name)
+                        fork test, statuses/has(rule-name)
+                          hold
+                            save outer, outer-range(view/map, to-range(span))
+                            save line-at, outer/start/line
+                            fork test, and(is-minimum(line-at, asked-range/start/line), is-maximum(line-at, asked-range/end/line))
+                              hold
+                                save end-col, 0
+                                fork test, and(is-minimum(line-at, 0), is-below(line-at, source-lines/length))
+                                  hold
+                                    save end-col, units-of(get(source-lines, line-at))/length
+                                save key, <{line-at}:{end-col}>
+                                fork test, seen/has(key)
+                                  miss
+                                    seen/set(key, true)
+                                    save pos, make(lsp-position, bind(line, line-at), bind(character, end-col))
+                                    save label, proof-hint-label(statuses/get(rule-name))
+                                    push(out, make(inlay-hint, bind(position, pos), bind(label, label), bind(kind, 1), bind(padding-left, true)))
+                  miss
+                    save nothing, 0
           back respond(message, out)
         case none
           back respond(message, out)

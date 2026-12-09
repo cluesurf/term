@@ -1,0 +1,522 @@
+# Publish every deck of the Term workspace, each on its own, in topological link order.
+#
+# Pure Term port of task/term/publish-decks.ts using @term/base/*.
+# Run via `term run task/publish-decks.tree` or `term run publish-decks [options]`.
+#
+#   (default / --dry-run)        show the publish plan (held vs new) in link order; pushes nothing
+#   --commit                     publish every deck marked `new`, stopping on the first failure
+#   --registry <host>            OCI registry host to check (default `ghcr.io`)
+#   --filter <names>             comma-separated deck names (e.g. `base,bind` or `@term/base`)
+
+load @term/base/console
+  find log
+  find error
+
+load @term/base/process
+  find exit
+
+load @term/base/process/run
+  find run-attached
+
+load @term/base/path
+  find join, name path-join
+  find relative-path
+
+load @term/base/file/blocking
+  find read, name read-file
+  find exists, name path-exists
+  find list, name list-dir
+
+load @term/base/network/http
+  find request, name http-request
+
+load @term/base/text
+  find split
+  find starts-with
+  find index-of
+  find substring
+  find char-count
+  find char-code-at
+  find trim
+  find trim-start
+
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort, name list-sort
+  find contains, name list-contains
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find parse, name json-parse
+  find get-field
+  find is-array
+  find array-size
+  find array-item
+  find as-text
+  find field-text
+
+load ./lib/root
+  find term-root
+  find parent-paths
+  find zone-command
+  find host-native-term
+
+# ---- records ----
+
+form deck-record
+  link name, like text
+  link version, like text
+  link dir, like text
+  link links, like list, like text
+
+# ---- helpers ----
+
+task noop
+  like void
+  mark private
+  back
+
+task short-name-of
+  take full-name, like text
+  like text
+  mark private
+
+  save parts, split(full-name, </>)
+  fork test, is-above(parts/length, 1)
+    hold
+      back list-get(parts, 1)
+  back full-name
+
+task parse-filter-set
+  take raw, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  save cleaned, trim(raw)
+  fork test, is-equal(cleaned, <>)
+    hold
+      back out
+  walk split(cleaned, <,>)
+    take item
+    save one, trim(item)
+    fork test, is-unequal(one, <>)
+      hold
+        fork test, starts-with(one, <@>)
+          hold
+            out/push(one)
+          miss
+            out/push(<@term/{one}>)
+  back out
+
+task first-word-after
+  take line, like text
+  take prefix, like text
+  like text
+  mark private
+
+  fork test, not(starts-with(line, prefix))
+    hold
+      back <>
+  save rest, trim-start(substring(line, char-count(prefix), char-count(line)))
+  save rn, char-count(rest)
+  save end, 0
+  walk test
+    hook test, is-below(end, rn)
+    hook hold
+      save c, char-code-at(rest, end)
+      fork test, or(is-equal(c, 32), or(is-equal(c, 9), or(is-equal(c, 44), is-equal(c, 35))))
+        hold
+          halt
+      save end, add(end, 1)
+  back substring(rest, 0, end)
+
+task angle-value-after
+  take line, like text
+  take prefix, like text
+  like text
+  mark private
+
+  fork test, not(starts-with(line, prefix))
+    hold
+      back <>
+  save open, index-of(line, <\<>, char-count(prefix))
+  fork test, is-below(open, 0)
+    hold
+      back <>
+  save close, index-of(line, <\>>, add(open, 1))
+  fork test, is-below(close, 0)
+    hold
+      back <>
+  back substring(line, add(open, 1), close)
+
+task read-deck-record
+  take dir, like text
+  like deck-record
+  mark private
+
+  save raw, read-file(path-join(dir, <deck.tree>))
+  save name, <>
+  save version, <0.0.0>
+  save links, make list
+
+  walk split(raw, <\n>)
+    take line
+    save trimmed, trim-start(line)
+    fork test, starts-with(line, <deck >)
+      hold
+        save parsed-name, first-word-after(line, <deck >)
+        fork test, is-unequal(parsed-name, <>)
+          hold
+            save name, parsed-name
+    fork test, and(starts-with(line, <  mark >), is-equal(version, <0.0.0>))
+      hold
+        save parsed-ver, angle-value-after(trimmed, <mark >)
+        fork test, is-unequal(parsed-ver, <>)
+          hold
+            save version, parsed-ver
+    fork test, starts-with(line, <  link >)
+      hold
+        save dep, first-word-after(trimmed, <link >)
+        fork test, and(is-unequal(dep, <>), not(list-contains(links, dep)))
+          hold
+            links/push(dep)
+
+  back make(deck-record, bind(name, name), bind(version, version), bind(dir, dir), bind(links, links))
+
+task collect-deck-dirs
+  take root, like text
+  like list, like text
+  mark private
+
+  save deck-dir, path-join(root, <deck>)
+  save names, make list
+  fork
+    mark unsafe
+    walk list-dir(deck-dir)
+      take entry
+      save sub, path-join(deck-dir, entry/name)
+      fork test, path-exists(path-join(sub, <deck.tree>))
+        hold
+          names/push(entry/name)
+  halt take
+    take problem
+    noop()
+
+  save out, make list
+  walk list-sort(names, from-texts)
+    take name
+    out/push(path-join(deck-dir, name))
+
+  save extra-wanted, make list
+  extra-wanted/push(<deck/zone>)
+  walk parent-paths(extra-wanted)
+    take rel
+    save full, path-join(root, rel)
+    fork test, path-exists(path-join(full, <deck.tree>))
+      hold
+        out/push(full)
+  back out
+
+task sort-decks-topo
+  take records, like list, like deck-record
+  like list, like deck-record
+  mark private
+
+  save in-set, like hash, like text, like boolean
+    make hash
+  walk records
+    take rec
+    in-set/set(rec/name, true)
+
+  save ordered, make list
+  save placed, like hash, like text, like boolean
+    make hash
+  save total, records/length
+  save rounds, 0
+  walk test
+    hook test, is-below(rounds, total)
+    hook hold
+      save progressed, false
+      walk records
+        take rec
+        fork test, placed/has(rec/name)
+          hold
+            turn next
+        save ready, true
+        walk rec/links
+          take dep
+          fork test, and(in-set/has(dep), not(placed/has(dep)))
+            hold
+              save ready, false
+        fork test, ready
+          hold
+            placed/set(rec/name, true)
+            ordered/push(rec)
+            save progressed, true
+      fork test, not(progressed)
+        hold
+          halt
+      save rounds, add(rounds, 1)
+
+  walk records
+    take rec
+    fork test, not(placed/has(rec/name))
+      hold
+        ordered/push(rec)
+  back ordered
+
+# ---- OCI anonymous tag lookup ----
+
+task extract-quoted-param
+  take header, like text
+  take key, like text
+  like text
+  mark private
+
+  save needle, <{key}=">
+  save at, index-of(header, needle, 0)
+  fork test, is-below(at, 0)
+    hold
+      back <>
+  save start, add(at, char-count(needle))
+  save close, index-of(header, <">, start)
+  fork test, is-below(close, 0)
+    hold
+      back <>
+  back substring(header, start, close)
+
+task parse-tags-json
+  take body, like text
+  like list, like text
+  mark private
+
+  save out, make list
+  fork
+    mark unsafe
+    save doc, json-parse(body)
+    save tags, get-field(doc, <tags>)
+    fork test, is-array(tags)
+      hold
+        save count, array-size(tags)
+        save i, 0
+        walk test
+          hook test, is-below(i, count)
+          hook hold
+            out/push(as-text(array-item(tags, i)))
+            save i, add(i, 1)
+  halt take
+    take problem
+    noop()
+  back out
+
+task fetch-bearer-token
+  take challenge, like text
+  like text
+  mark async
+  mark private
+
+  save realm, extract-quoted-param(challenge, <realm>)
+  fork test, is-equal(realm, <>)
+    hold
+      back <>
+  save service, extract-quoted-param(challenge, <service>)
+  save scope, extract-quoted-param(challenge, <scope>)
+  save url, realm
+  save sep, <?>
+  fork test, is-unequal(service, <>)
+    hold
+      save url, <{url}{sep}service={service}>
+      save sep, <&>
+  fork test, is-unequal(scope, <>)
+    hold
+      save url, <{url}{sep}scope={scope}>
+
+  fork
+    mark unsafe
+    save headers, like hash, like text, like text
+      make hash
+    save resp, http-request(<GET>, url, <>, headers, 15000)
+    fork test, is-unequal(resp/status, 200)
+      hold
+        back <>
+    save doc, json-parse(resp/body)
+    save tok, field-text(doc, <token>)
+    fork test, is-unequal(tok, <>)
+      hold
+        back tok
+    back field-text(doc, <access_token>)
+  halt take
+    take problem
+    back <>
+
+task published-tags
+  take registry-host, like text
+  take full-name, like text
+  like list, like text
+  mark async
+  mark private
+
+  save repo, <cluesurf/term/{short-name-of(full-name)}>
+  save url, <https://{registry-host}/v2/{repo}/tags/list>
+  fork
+    mark unsafe
+    save headers, like hash, like text, like text
+      make hash
+    save resp, http-request(<GET>, url, <>, headers, 15000)
+    fork test, is-equal(resp/status, 200)
+      hold
+        back parse-tags-json(resp/body)
+    fork test, is-equal(resp/status, 401)
+      hold
+        save challenge, <>
+        fork test, resp/headers/has(<www-authenticate>)
+          hold
+            save challenge, resp/headers/get(<www-authenticate>)
+        save token, fetch-bearer-token(challenge)
+        fork test, is-unequal(token, <>)
+          hold
+            save auth-headers, like hash, like text, like text
+              make hash
+            auth-headers/set(<authorization>, <Bearer {token}>)
+            save resp2, http-request(<GET>, url, <>, auth-headers, 15000)
+            fork test, is-equal(resp2/status, 200)
+              hold
+                back parse-tags-json(resp2/body)
+  halt take
+    take problem
+    noop()
+  back make list
+
+task link-names-text
+  take links, like list, like text
+  like text
+  mark private
+
+  fork test, is-equal(links/length, 0)
+    hold
+      back <none>
+  back list-join(links, <, >)
+
+# ---- CLI command ----
+
+task publish-decks-command
+  mark async
+  take commit, like boolean
+  take dry-run, like boolean
+  take registry, like text
+  take filter, like text
+  like void
+
+  save do-commit, and(commit, not(dry-run))
+  save root, term-root()
+  save host, trim(registry)
+  fork test, is-equal(host, <>)
+    hold
+      save host, <ghcr.io>
+
+  save wanted, parse-filter-set(filter)
+  save dirs, collect-deck-dirs(root)
+  save records, make list
+
+  walk dirs
+    take dir
+    records/push(read-deck-record(dir))
+
+  save sorted, sort-decks-topo(records)
+  save order, make list
+  walk sorted
+    take rec
+    fork test, or(is-equal(wanted/length, 0), list-contains(wanted, rec/name))
+      hold
+        order/push(rec)
+
+  save plan-note, <, a plan: nothing is pushed>
+  fork test, do-commit
+    hold
+      save plan-note, <>
+  log(<term publish-decks: {order/length} decks, in the order their links need{plan-note}>)
+  log(<>)
+
+  save failed, <>
+  save sent, 0
+  save term-bin, host-native-term()
+
+  walk order
+    take deck
+    save links, link-names-text(deck/links)
+    save tags, published-tags(host, deck/name)
+    save held, list-contains(tags, deck/version)
+    save rel-dir, relative-path(root, deck/dir)
+
+    fork test, held
+      hold
+        log(<held  {deck/name}@{deck/version}  {rel-dir}  links {links}>)
+      miss
+        log(<new   {deck/name}@{deck/version}  {rel-dir}  links {links}>)
+
+    fork test, or(not(do-commit), held)
+      hold
+        turn next
+
+    save zone-bin, zone-command()
+    save args, make list
+    args/push(<load>)
+    args/push(<cluesurf>)
+    args/push(<-->)
+    args/push(term-bin)
+    args/push(<publish>)
+
+    save code, 1
+    fork
+      mark unsafe
+      save code, run-attached(zone-bin, args, deck/dir)
+    halt take
+      take problem
+      error(<term publish-decks: failed to run {zone-bin} for {deck/name}@{deck/version}>)
+      save code, 1
+
+    fork test, is-unequal(code, 0)
+      hold
+        save failed, <{deck/name}@{deck/version}>
+        halt
+    save sent, add(sent, 1)
+
+  log(<>)
+  fork test, is-unequal(failed, <>)
+    hold
+      log(<term publish-decks: {failed} did not publish, so nothing after it was tried. {sent} published>)
+      exit(1)
+  fork test, do-commit
+    hold
+      log(<term publish-decks: {sent} published>)
+    miss
+      log(<term publish-decks: run with --commit to publish the decks marked new>)
+
+# Publish workspace decks to OCI registry in topological dependency order
+hook publish-decks
+  # Publish every deck marked new (default is dry-run plan only)
+  take commit
+    like boolean
+    bind code false
+  # Force dry-run plan mode without pushing anything
+  take dry-run
+    like boolean
+    bind code false
+  # OCI registry host to query (default ghcr.io)
+  take registry
+    like text
+    bind <ghcr.io>
+  # Comma-separated deck names to include (e.g. base,bind or @term/base)
+  take filter
+    name only
+    like text
+    bind <>
+  task publish-decks-command
