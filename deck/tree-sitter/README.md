@@ -57,7 +57,7 @@ To highlight fenced ```` ```tree ```` and ```` ```term ```` blocks in Markdown, 
 
 ### Helix
 
-Add the language and grammar entries to `~/.config/helix/languages.toml`:
+Add the language and grammar entries to `$XDG_CONFIG_HOME/helix/languages.toml` (your Helix config directory):
 
 ```toml
 [[language]]
