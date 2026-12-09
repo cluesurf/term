@@ -18,7 +18,7 @@ A full-stack todo application and REST API written in pure Term, sharing one typ
 - [`code/api.tree`](./code/api.tree) handles REST routing, query parsing, JSON validation, and error responses.
 - [`code/boot.tree`](./code/boot.tree) wires the HTTP server, REST API, and server-rendered pages together.
 - [`code/screen.tree`](./code/screen.tree) and [`code/app.tree`](./code/app.tree) define the shared native screen for iOS, Android, and desktop.
-- [`face/base.tree`](./face/base.tree) and [`cask.tree`](./cask.tree) mount the same reactive screen inside a native Cask WebView desktop window.
+- [`face/base.tree`](./face/base.tree) and [`code/cask.tree`](./code/cask.tree) mount the same reactive screen inside a native Cask WebView desktop window.
 - [`test/todo.tree`](./test/todo.tree) runs unit tests, HTML escaping checks, persistence tests, and live HTTP integration tests.
 
 ## Sample commands
@@ -87,14 +87,14 @@ pnpm --dir host/expo start
 Build the relocatable macOS `.app` bundle (`host/macos/Note.app`) and open it:
 
 ```sh
-term build --target macos --page face/base.tree --entry cask.tree
+term build --target macos --page face/base.tree --entry code/cask.tree
 open host/macos/Note.app
 ```
 
 Develop with live WebView hot swaps inside the native macOS window:
 
 ```sh
-term develop --target macos --page face/base.tree --entry cask.tree
+term develop --target macos --page face/base.tree --entry code/cask.tree
 ```
 
 ## REST API examples
