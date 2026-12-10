@@ -1,0 +1,908 @@
+note 'soundness of mark sole and scoped loan checks across branches, loops, returns, containers, and await suspension points'
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find severity
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find map-entry
+  find binding
+
+load @term/compiler/check/sole-spending
+  find check-sole-uses
+
+# ---- shared prelude and front-end harness ----
+
+form check-outcome
+  link ok, like boolean
+  link frontend-errors, like number
+  link diagnostics, like list, like diagnostic
+
+host loan-prelude
+  role code
+    form loan
+      head a
+      link value, like a
+
+    form loan-mut
+      head a
+      link value, like a
+
+    form permit
+      mark sole
+      link note, like text
+
+    form holder
+      head a
+      link item, like a
+
+    form choice
+      case left
+      case right
+
+    task grant
+      take note, like text
+      like permit
+      send back
+        make permit
+          bind note, read note
+
+    task spend
+      take permit-value, like permit
+      like text
+      send back, read permit-value/note
+
+    task peek
+      take borrowed, like loan, like permit
+      like text
+      send back, read borrowed/value/note
+
+    task mutate-it
+      take borrowed, like loan-mut, like permit
+      like text
+      send back, read borrowed/value/note
+
+    task pause
+      take label, like text
+      like text
+      mark async
+      send back, read label
+
+    task async-peek
+      take borrowed, like loan, like permit
+      like text
+      mark async
+      send back, read borrowed/value/note
+
+task default-switches
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+task check-program
+  take source-body, like text
+
+  like check-outcome
+
+  save file-name, '/pkg/code/main.term'
+  save combined, '{loan-prelude}\n{source-body}'
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, combined
+  fork test, not(parsed/ok)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, parsed/diagnostics/length
+          bind diagnostics, parsed/diagnostics
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed/tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save built, mill-tree(expanded, file-name, no-role, false)
+  fork test, not(built/ok)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, built/diagnostics/length
+          bind diagnostics, built/diagnostics
+  save no-groups, make hash
+  save no-scope, make none
+  save no-only, make none
+  save resolved, resolve-program(built/program, file-name, no-groups, no-scope, no-only)
+  save no-profile, make none
+  save infer-groups, make hash
+  save checked
+    infer-program built/program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  save front-errors, 0
+  walk resolved
+    take item
+    fork test, is-unequal(item/severity, make severity/warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  walk checked/diagnostics
+    take item
+    fork test, is-unequal(item/severity, make severity/warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  fork test, is-above(front-errors, 0)
+    hold
+      back
+        make check-outcome
+          bind ok, false
+          bind frontend-errors, front-errors
+          bind diagnostics, checked/diagnostics
+  save sole-diagnostics, check-sole-uses(checked/program, file-name)
+  back
+    make check-outcome
+      bind ok, is-equal(sole-diagnostics/length, 0)
+      bind frontend-errors, 0
+      bind diagnostics, sole-diagnostics
+
+task refused-with
+  take outcome, like check-outcome
+  take diagnostic-code, like text
+
+  like boolean
+
+  fork test, is-above(outcome/frontend-errors, 0)
+    hold
+      back false
+  walk outcome/diagnostics
+    take item
+    fork test, is-equal(item/name, diagnostic-code)
+      hold
+        back true
+  back false
+
+task first-diagnostic-message
+  take outcome, like check-outcome
+  take diagnostic-code, like text
+
+  like text
+
+  walk outcome/diagnostics
+    take item
+    fork test, is-equal(item/name, diagnostic-code)
+      hold
+        back item/message
+  back ''
+
+task has-diagnostic-containing
+  take diagnostics, like list, like diagnostic
+  take fragment, like text
+
+  like boolean
+
+  walk diagnostics
+    take item
+    fork test, text-contains(item/message, fragment)
+      hold
+        back true
+  back false
+
+task line-span
+  take line-number, like number
+
+  like span
+
+  save start-position, make(position, bind(line, line-number), bind(column, 0))
+  back make(span, bind(start, start-position), bind(end, start-position), bind(file, make(some, 'soundness.term')))
+
+# ==============================================================================
+# 1. PREMATURE NLL LOAN RELEASE INSIDE BRANCHES, LOOPS, AND JOIN-PATHS-CHECKED
+# ==============================================================================
+
+test 'branch continuation: consuming owner inside fork arm while loan is used after fork is refused'
+  host source
+    role code
+      task run
+        take flag, like boolean
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save ignored, ''
+        fork test, read flag
+          hold
+            save ignored, spend(permit-value)
+          miss
+            save ignored, 'other'
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'branch continuation: mutable loan inside fork arm while outer shared loan is used after fork is refused'
+  host source
+    role code
+      task run
+        take flag, like boolean
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save scratch, ''
+        fork test, read flag
+          hold
+            save scratch, 'skip'
+          miss
+            save exclusive
+              make loan-mut
+                bind value, read permit-value
+            save scratch, mutate-it(exclusive)
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'branch continuation: consuming owner inside sift arm while loan is used after sift is refused'
+  host source
+    role code
+      task run
+        take pick, like choice
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save scratch, ''
+        sift pick
+          case left
+            save scratch, spend(permit-value)
+          case right
+            save scratch, 'kept'
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'loop back-edge: mutable loan inside walk body while outer shared loan is read each iteration is refused'
+  host source
+    role code
+      task run
+        take labels, like list, like text
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save latest, ''
+        walk labels
+          take label
+          save latest, peek(borrowed)
+          save exclusive
+            make loan-mut
+              bind value, read permit-value
+          save latest, mutate-it(exclusive)
+        send back, latest
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'loop back-edge: mutable loan inside while body while outer shared loan is read in loop condition is refused'
+  host source
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save latest, ''
+        walk test
+          hook test, is-unequal(peek(borrowed), '')
+          hook hold
+            save exclusive
+              make loan-mut
+                bind value, read permit-value
+            save latest, mutate-it(exclusive)
+        send back, latest
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'join-paths-checked: loan rebound to second owner on one branch locks second owner after join'
+  host source
+    role code
+      task run
+        take flag, like boolean
+        like text
+        save first-permit, grant('gold')
+        save second-permit, grant('silver')
+        save borrowed
+          make loan
+            bind value, read first-permit
+        fork test, read flag
+          hold
+            save seen, peek(borrowed)
+          miss
+            save borrowed
+              make loan
+                bind value, read second-permit
+        save gone, spend(second-permit)
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'guard continuation: consuming owner inside guard body while loan is read in handler is refused'
+  host source
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save result, ''
+        fork
+          mark unsafe
+          save result, spend(permit-value)
+        halt take
+          take problem
+          save result, peek(borrowed)
+        send back, result
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'valid control: loan used inside both fork arms then released allows spend after fork'
+  host source
+    role code
+      task run
+        take flag, like boolean
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save seen, ''
+        fork test, read flag
+          hold
+            save seen, peek(borrowed)
+          miss
+            save seen, peek(borrowed)
+        send back, spend(permit-value)
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+test 'valid control: per-iteration fresh permit and loan inside walk loop passes'
+  host source
+    role code
+      task run
+        take labels, like list, like text
+        like text
+        save latest, ''
+        walk labels
+          take label
+          save permit-value, grant(label)
+          save borrowed
+            make loan
+              bind value, read permit-value
+          save seen, peek(borrowed)
+          save latest, spend(permit-value)
+        send back, latest
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+test 'valid control: loop-local shared loan released before loop-local mutable loan passes'
+  host source
+    role code
+      task run
+        take labels, like list, like text
+        like text
+        save permit-value, grant('gold')
+        save latest, ''
+        walk labels
+          take label
+          save borrowed
+            make loan
+              bind value, read permit-value
+          save seen, peek(borrowed)
+          save exclusive
+            make loan-mut
+              bind value, read permit-value
+          save latest, mutate-it(exclusive)
+        send back, spend(permit-value)
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+# ==============================================================================
+# 2. DANGLING BORROW ESCAPE VIA RETURN (`back`) AND CONTAINERS
+# ==============================================================================
+
+test 'dangling return: returning direct make loan of local owner is refused'
+  host source
+    role code
+      task escape-shared
+        like loan, like permit
+        save permit-value, grant('gold')
+        send back
+          make loan
+            bind value, read permit-value
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'cannot return scoped')
+
+test 'dangling return: returning direct make loan-mut of local owner is refused'
+  host source
+    role code
+      task escape-mutable
+        like loan-mut, like permit
+        save permit-value, grant('gold')
+        send back
+          make loan-mut
+            bind value, read permit-value
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'cannot return scoped')
+
+test 'dangling return: returning local loan variable tied to local owner is refused'
+  host source
+    role code
+      task escape-binding
+        like loan, like permit
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        send back, read borrowed
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'cannot return scoped')
+
+test 'dangling return: returning loan of owned parameter is refused'
+  host source
+    role code
+      task escape-owned-parameter
+        take permit-value, like permit
+        like loan, like permit
+        send back
+          make loan
+            bind value, read permit-value
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'cannot return scoped')
+
+test 'dangling return: returning loan of temporary expression is refused'
+  host source
+    role code
+      task escape-temporary
+        like loan, like permit
+        send back
+          make loan
+            bind value, grant('ephemeral')
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'temporary')
+
+test 'dangling return: smuggling local loan through forwarding helper is refused'
+  host source
+    role code
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+
+      task smuggle
+        like loan, like permit
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        send back, forward-loan(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'cannot return scoped')
+
+test 'interprocedural loan alias: forwarded local loan still locks owner until alias dies'
+  host source
+    role code
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+
+      task run
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save alias, forward-loan(borrowed)
+        save gone, spend(permit-value)
+        send back, peek(alias)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan')
+
+test 'container escape: storing make loan inside list literal is refused'
+  host source
+    role code
+      task stash-in-list
+        like text
+        save permit-value, grant('gold')
+        save items
+          make list
+            make loan
+              bind value, read permit-value
+        send back, 'done'
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'list')
+
+test 'container escape: pushing make loan into list via push method is refused'
+  host source
+    role code
+      task push-into-list
+        like text
+        save permit-value, grant('gold')
+        save items, make list
+        items/push
+          make loan
+            bind value, read permit-value
+        send back, 'done'
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'list')
+
+test 'container escape: storing make loan inside record field is refused'
+  host source
+    role code
+      task stash-in-record
+        like text
+        save permit-value, grant('gold')
+        save boxed
+          make holder
+            bind item
+              make loan
+                bind value, read permit-value
+        send back, 'done'
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'record')
+
+test 'container escape: storing local loan variable inside record field is refused'
+  host source
+    role code
+      task stash-binding-in-record
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save boxed
+          make holder
+            bind item, read borrowed
+        send back, 'done'
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'record')
+
+test 'container escape: storing make loan into hash table via member assignment is refused'
+  host source
+    role code
+      task stash-in-hash
+        like text
+        save permit-value, grant('gold')
+        save table, make hash
+        save table/{'first'}
+          make loan
+            bind value, read permit-value
+        send back, 'done'
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'container')
+
+test 'direct AST escape: loan(local) returned or placed in map expression is refused'
+  save permit-type, make type/named, bind name, 'permit', bind args, make list
+  save loan-type, make type/named, bind name, 'loan', bind args, make list(permit-type)
+  save span-one, line-span(1)
+  save span-two, line-span(2)
+  save span-three, line-span(3)
+  save permit-record
+    make statement/record-type
+      bind name, 'permit'
+      bind params, make list
+      bind fields, make list
+      bind variants, make list
+      bind sole, true
+      bind span, span-one
+  save local-binding, make binding/local
+  save local-variable
+    make expression/variable
+      bind name, 'local-permit'
+      bind span, span-two
+      bind type, make(some, permit-type)
+      bind binding, make(some, local-binding)
+  save loan-callee
+    make expression/variable
+      bind name, 'loan'
+      bind span, span-two
+  save loan-call
+    make expression/call
+      bind callee, loan-callee
+      bind args, make list(local-variable)
+      bind span, span-two
+      bind type, make(some, loan-type)
+  save declare-local
+    make statement/let
+      bind name, 'local-permit'
+      bind init, make expression/unit, bind span, span-one, bind type, make(some, permit-type)
+      bind mutable, false
+      bind span, span-one
+      bind type, make(some, permit-type)
+  save return-loan
+    make statement/return
+      bind value, make(some, loan-call)
+      bind span, span-three
+  save bad-return-function
+    make statement/function
+      bind name, 'return-loan-call'
+      bind params, make list
+      bind body, make list(declare-local, return-loan)
+      bind result, make(some, loan-type)
+      bind generics, make list
+      bind span, span-one
+  save return-program, make list(permit-record, bad-return-function)
+  save return-diagnostics, check-sole-uses(return-program, 'soundness.term')
+  want hold, has-diagnostic-containing(return-diagnostics, 'cannot return scoped')
+
+  save map-key
+    make expression/string
+      bind value, 'slot'
+      bind span, span-two
+  save map-literal
+    make expression/map
+      bind entries, make list(make(map-entry, bind(key, map-key), bind(value, loan-call)))
+      bind span, span-two
+  save map-statement
+    make statement/expression
+      bind expr, map-literal
+      bind span, span-two
+  save bad-map-function
+    make statement/function
+      bind name, 'store-loan-in-map'
+      bind params, make list
+      bind body, make list(declare-local, map-statement)
+      bind result, make none
+      bind generics, make list
+      bind span, span-one
+  save map-program, make list(permit-record, bad-map-function)
+  save map-diagnostics, check-sole-uses(map-program, 'soundness.term')
+  want hold, has-diagnostic-containing(map-diagnostics, 'cannot be stored in a map')
+
+test 'valid control: returning a borrowed loan parameter directly passes'
+  host source
+    role code
+      task forward-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back, read borrowed
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+test 'valid control: reborrowing and returning a borrowed loan parameter passes'
+  host source
+    role code
+      task reborrow-loan
+        take borrowed, like loan, like permit
+        like loan, like permit
+        send back
+          make loan
+            bind value, read borrowed/value
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+test 'valid control: storing an owned sole permit in a record and consuming it once passes'
+  host source
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save boxed
+          make holder
+            bind item, read permit-value
+        send back, spend(read boxed/item)
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+# ==============================================================================
+# 3. ACTIVE BORROWS ACROSS `await` SUSPENSION POINTS
+# ==============================================================================
+
+test 'await suspension: holding active shared loan across explicit wait is refused'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save waited, wait pause('tick')
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding active mutable loan-mut across explicit wait is refused'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save exclusive
+          make loan-mut
+            bind value, read permit-value
+        save waited, wait pause('tick')
+        send back, mutate-it(exclusive)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'loan-mut')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding active loan across implicit await-by-default async call is refused'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save waited, pause('tick')
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: active loan held across wait inside fork arm when loan used after fork is refused'
+  host source
+    role code
+      task run
+        take flag, like boolean
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save scratch, ''
+        fork test, read flag
+          hold
+            save scratch, wait pause('branch-tick')
+          miss
+            save scratch, 'sync'
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: holding borrowed loan parameter across wait is refused'
+  host source
+    role code
+      task run
+        take borrowed, like loan, like permit
+        like text
+        mark async
+        save waited, wait pause('tick')
+        send back, peek(borrowed)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'await suspension: passing inline make loan into awaited async call is refused'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save seen
+          wait
+            async-peek
+              make loan
+                bind value, read permit-value
+        send back, spend(permit-value)
+  host outcome, check-program(source)
+  want hold, refused-with(outcome, 'sole-reused')
+  want hold, text-contains(first-diagnostic-message(outcome, 'sole-reused'), 'await')
+
+test 'valid control: finishing loan before explicit wait and consuming owner afterward passes'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save snapshot, peek(borrowed)
+        save waited, wait pause(snapshot)
+        send back, spend(permit-value)
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok
+
+test 'valid control: finishing loan before implicit async call and consuming owner afterward passes'
+  host source
+    role code
+      task run
+        like text
+        mark async
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save snapshot, peek(borrowed)
+        save waited, pause(snapshot)
+        send back, spend(permit-value)
+  host outcome, check-program(source)
+  want hold, is-equal(outcome/frontend-errors, 0)
+  want hold, outcome/ok

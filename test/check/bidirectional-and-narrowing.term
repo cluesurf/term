@@ -1,0 +1,731 @@
+note 'Bidirectional contextual typing, control-flow narrowing, wildcard holes, poison error recovery, provenance, and quick-fixes'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find compile-note
+  find refused-as
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find diagnostic-input
+  find diagnose
+
+load @term/compiler/fixing
+  find fixes-of
+  find apply-fixes
+  find fixable
+
+task compile-source
+  take source, like text
+
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'bidirectional-and-narrowing-probe.term'
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind lean, true
+
+task no-exports
+  take identifier, like text
+
+  like list, like text
+
+  back make list
+
+task count-diagnostics-named
+  take outcome, like compile-outcome
+  take diagnostic-name, like text
+
+  like number
+
+  save total, 0
+
+  walk outcome/notes
+    take item
+    fork test, is-equal(item/name, diagnostic-name)
+      hold
+        save total, add(total, 1)
+  back total
+
+task count-warnings-named
+  take outcome, like compile-outcome
+  take diagnostic-name, like text
+
+  like number
+
+  save total, 0
+
+  walk outcome/warning-notes
+    take item
+    fork test, is-equal(item/name, diagnostic-name)
+      hold
+        save total, add(total, 1)
+  back total
+
+task has-marker-containing
+  take outcome, like compile-outcome
+  take needle, like text
+
+  like boolean
+
+  walk outcome/notes
+    take item
+    walk item/markers
+      take marker-item
+      fork test, text-contains(marker-item/label, needle)
+        hold
+          back true
+  back false
+
+task diagnostic-from-note
+  take item, like compile-note
+  take file-name, like text
+
+  like diagnostic
+
+  save start-position
+    make position
+      bind line, item/line
+      bind column, item/column
+  save note-span
+    make span
+      bind start, start-position
+      bind end, start-position
+  back
+    make diagnostic
+      bind code, item/code
+      bind name, item/name
+      bind message, item/message
+      bind file, file-name
+      bind span, note-span
+      bind markers, make list
+      bind severity, make error
+
+# ---- 1. Bidirectional contextual typing: closures ----
+
+test 'closure parameter inferred from generic higher-order call and typed in emitted TypeScript'
+  host source
+    role code
+      load @term/base/list
+        find list
+        find push
+
+      form account
+        link name, like text
+        link score, like number
+
+      task map-values
+        head input-type
+        head output-type
+        take items, like list, like input-type
+        take mapper, like task
+          take item, like input-type
+          like output-type
+        like list, like output-type
+        save results, make list
+        walk items
+          take element
+          push(results, mapper(element))
+        back results
+
+      task account-names
+        take accounts, like list, like account
+        like list, like text
+        back
+          map-values accounts
+            task
+              take item
+              back item/name
+  host outcome, compile-source(source)
+  want hold, outcome/ok
+  want hold, text-contains(outcome/emitted, 'item: Account')
+
+test 'closure parameter inferred contextually catches field typo immediately'
+  host source
+    role code
+      load @term/base/list
+        find list
+        find push
+
+      form account
+        link name, like text
+
+      task map-values
+        head input-type
+        head output-type
+        take items, like list, like input-type
+        take mapper, like task
+          take item, like input-type
+          like output-type
+        like list, like output-type
+        save results, make list
+        walk items
+          take element
+          push(results, mapper(element))
+        back results
+
+      task account-names
+        take accounts, like list, like account
+        like list, like text
+        back
+          map-values accounts
+            task
+              take item
+              back item/misspelled
+  host outcome, compile-source(source)
+  want hold, refused-as(outcome, 'unknown-name')
+
+test 'closure passed before generic source argument still infers parameter type via two-pass call inference'
+  host source
+    role code
+      form profile
+        link label, like text
+
+      task apply-to
+        head item-type
+        head result-type
+        take mapper, like task
+          take entry, like item-type
+          like result-type
+        take target, like item-type
+        like result-type
+        back mapper(target)
+
+      task read-label
+        take current, like profile
+        like text
+        back
+          apply-to
+            task
+              take entry
+              back entry/label
+            current
+  host outcome, compile-source(source)
+  want hold, outcome/ok
+
+test 'closure assigned to typed binding or returned from typed task infers parameter type and catches typos'
+  host valid-source
+    role code
+      form customer
+        link email, like text
+
+      task make-reader
+        like task
+          take person, like customer
+          like text
+        save reader, like task
+          take person, like customer
+          like text
+          task
+            take person
+            back person/email
+        back reader
+  host invalid-source
+    role code
+      form customer
+        link email, like text
+
+      task make-reader
+        like task
+          take person, like customer
+          like text
+        back
+          task
+            take person
+            back person/wrong-field
+  want hold, compile-source(valid-source)/ok
+  want hold, refused-as(compile-source(invalid-source), 'unknown-name')
+
+# ---- 2. Bidirectional contextual typing: overloaded bare variant constructors & collections ----
+
+test 'overloaded bare variant constructor disambiguates via expected binding, call parameter, and return type'
+  host valid-source
+    role code
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task accept-numeric
+        take given, like numeric-result
+        like number
+        sift given
+          case ok
+            link value
+            back value
+          case failed
+            back 0
+
+      task build-textual
+        like textual-result
+        back make ok, bind value, 'ready'
+
+      task run-check
+        like number
+        save first, like numeric-result
+          make ok, bind value, 42
+        save second, like textual-result
+          make ok, bind value, 'hello'
+        save third, accept-numeric(make ok, bind value, 7)
+        save fourth, build-textual()
+        back third
+  want hold, compile-source(valid-source)/ok
+
+test 'overloaded bare variant disambiguated by context catches field type mismatch and field typo'
+  host mismatch-source
+    role code
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task bad-numeric
+        like numeric-result
+        back make ok, bind value, 'not-a-number'
+  host typo-source
+    role code
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task bad-field
+        like numeric-result
+        back make ok, bind wrong-name, 1
+  want hold, refused-as(compile-source(mismatch-source), 'type-mismatch')
+  want hold, refused-as(compile-source(typo-source), 'unknown-name')
+
+test 'contextual typing pushes expected element and value types into list and hash literals'
+  host source
+    role code
+      load @term/base/list
+        find list
+
+      form numeric-result
+        case ok
+          link value, like number
+        case failed
+          link reason, like text
+
+      form textual-result
+        case ok
+          link value, like text
+        case failed
+          link code, like number
+
+      task build-collections
+        like list, like numeric-result
+        save entries, like list, like numeric-result
+          make list
+            make ok, bind value, 1
+            make ok, bind value, 2
+        save lookup
+          like hash
+            like text
+            like textual-result
+          make hash
+            save 'first', make ok, bind value, 'done'
+        back entries
+  want hold, compile-source(source)/ok
+
+# ---- 3. Control-flow narrowing ----
+
+test 'early-return is-none guard narrows local to some in all following statements'
+  host source
+    role code
+      load @term/base/maybe
+        find maybe
+        find is-none
+
+      form member-record
+        link title, like text
+
+      task read-title
+        take candidate, like maybe, like member-record
+        like text
+        fork test, is-none(candidate)
+          hold
+            back 'guest'
+        save inner, candidate/value
+        back inner/title
+  want hold, compile-source(source)/ok
+
+test 'negated not(is-some(x)) narrows in miss arm and after early-exit halt guard'
+  host source
+    role code
+      load @term/base/maybe
+        find maybe
+        find is-some
+
+      form member-record
+        link title, like text
+
+      task read-via-miss
+        take candidate, like maybe, like member-record
+        like text
+        fork test, not(is-some(candidate))
+          hold
+            back 'guest'
+          miss
+            back candidate/value/title
+
+      task read-via-halt
+        take candidate, like maybe, like member-record
+        like text
+        fork test, not(is-some(candidate))
+          hold
+            halt 'missing'
+        back candidate/value/title
+  want hold, compile-source(source)/ok
+
+test 'compound and(is-some(a), is-some(b)) narrows both bindings in hold arm and or(is-none(a), is-none(b)) narrows after early return'
+  host source
+    role code
+      load @term/base/maybe
+        find maybe
+        find is-some
+        find is-none
+
+      form item-box
+        link label, like text
+
+      task join-both-and
+        take first, like maybe, like item-box
+        take second, like maybe, like item-box
+        like text
+        fork test, and(is-some(first), is-some(second))
+          hold
+            back '{first/value/label}-{second/value/label}'
+        back 'empty'
+
+      task join-both-or-early
+        take first, like maybe, like item-box
+        take second, like maybe, like item-box
+        like text
+        fork test, or(is-none(first), is-none(second))
+          hold
+            back 'empty'
+        back '{first/value/label}-{second/value/label}'
+  want hold, compile-source(source)/ok
+
+test 'field-path narrowing narrows order/customer in hold arm and after early-return guard, and invalidates on reassignment'
+  host valid-source
+    role code
+      load @term/base/maybe
+        find maybe
+        find is-some
+        find is-none
+
+      form customer
+        link name, like text
+
+      form order
+        link customer, like maybe, like customer
+
+      task direct-guard
+        take current-order, like order
+        like text
+        fork test, is-some(current-order/customer)
+          hold
+            back current-order/customer/value/name
+        back 'guest'
+
+      task early-return-guard
+        take current-order, like order
+        like text
+        fork test, is-none(current-order/customer)
+          hold
+            back 'guest'
+        back current-order/customer/value/name
+  host invalid-reassigned-source
+    role code
+      load @term/base/maybe
+        find maybe
+        find is-some
+
+      form customer
+        link name, like text
+
+      form order
+        link customer, like maybe, like customer
+
+      task unsafe-after-write
+        take current-order, like order
+        like text
+        fork test, is-some(current-order/customer)
+          hold
+            save current-order/customer, make none
+            back current-order/customer/value/name
+        back 'guest'
+  want hold, compile-source(valid-source)/ok
+  want hold, refused-as(compile-source(invalid-reassigned-source), 'unknown-name')
+
+test 'literal equality narrows unknown local and tag equality narrows sum variant'
+  host source
+    role code
+      load @term/base/maybe
+        find maybe
+
+      form payload
+        link name, like text
+
+      task tag-equality-narrow
+        take packet, like maybe, like payload
+        like text
+        fork test, is-equal(packet/kind, 'some')
+          hold
+            back packet/value/name
+        back 'none'
+
+      task unknown-literal-narrow
+        take status, like unknown
+        like number
+        fork test, is-equal(status, 'ok')
+          hold
+            back status/length
+        back 0
+  want hold, compile-source(source)/ok
+
+# ---- 4. Type wildcard `like _` ----
+
+test 'type wildcard like _ allocates fresh inference variable in list and generic form annotations'
+  host valid-source
+    role code
+      load @term/base/list
+        find list
+
+      form pair
+        head first-type
+        head second-type
+        link first, like first-type
+        link second, like second-type
+
+      task use-wildcards
+        like number
+        save numbers, like list, like _
+          make list, 1, 2, 3
+        save paired, like pair, like _, like number
+          make pair
+            bind first, 'alpha'
+            bind second, 9
+        back add(paired/first/length, numbers/length)
+  host mismatch-source
+    role code
+      load @term/base/list
+        find list
+
+      task want-texts
+        take values, like list, like text
+        like number
+        back values/length
+
+      task check-wildcard-constraint
+        like number
+        save numbers, like list, like _
+          make list, 1, 2, 3
+        back want-texts(numbers)
+  host valid-outcome, compile-source(valid-source)
+  want hold, valid-outcome/ok
+  want hold, is-equal(count-warnings-named(valid-outcome, 'unknown-type'), 0)
+  want hold, refused-as(compile-source(mismatch-source), 'type-mismatch')
+
+# ---- 5. Poison error recovery (no cascading type-mismatch noise) ----
+
+test 'poison error-type prevents cascading type-mismatch diagnostics after missing field or bad arithmetic'
+  host bad-field-source
+    role code
+      form profile
+        link name, like text
+
+      task read-broken
+        take current, like profile
+        like text
+        save broken, current/no-such-field
+        save summed, add(broken, 1)
+        back summed
+  host bad-arithmetic-source
+    role code
+      task compute-broken
+        like text
+        save summed, add(1, 'two')
+        back summed
+  host bad-field-outcome, compile-source(bad-field-source)
+  host bad-arithmetic-outcome, compile-source(bad-arithmetic-source)
+  want hold, not(bad-field-outcome/ok)
+  want hold, is-equal(count-diagnostics-named(bad-field-outcome, 'unknown-name'), 1)
+  want hold, is-equal(count-diagnostics-named(bad-field-outcome, 'type-mismatch'), 0)
+  want hold, not(bad-arithmetic-outcome/ok)
+  want hold, is-equal(count-diagnostics-named(bad-arithmetic-outcome, 'type-mismatch'), 1)
+
+# ---- 6. Richer nested diagnostic provenance ----
+
+test 'nested container type-variable mismatch points marker back to the earlier use that fixed the element type'
+  host source
+    role code
+      load @term/base/list
+        find list
+
+      task accept-numbers
+        take values, like list, like number
+        like number
+        back values/length
+
+      task accept-texts
+        take values, like list, like text
+        like number
+        back values/length
+
+      task conflict
+        like number
+        save items, make list
+        save first-count, accept-numbers(items)
+        save second-count, accept-texts(items)
+        back add(first-count, second-count)
+  host outcome, compile-source(source)
+  want hold, refused-as(outcome, 'type-mismatch')
+  want hold, has-marker-containing(outcome, 'type parameter fixed to number here')
+
+# ---- 7. Structured quick-fixes in fixing.term ----
+
+test 'non-exhaustive quick-fix inserts missing case stubs cleanly'
+  host source
+    role code
+      form signal
+        case red
+        case amber
+        case green
+
+      task describe
+        take current, like signal
+        like text
+        sift current
+          case red
+            back 'stop'
+  host outcome, compile-source(source)
+  want hold, refused-as(outcome, 'non-exhaustive')
+  host table, fixable()
+  want hold, table/has('non-exhaustive')
+  save target-note, get(outcome/notes, 0)
+  walk outcome/notes
+    take item
+    fork test, is-equal(item/name, 'non-exhaustive')
+      hold
+        save target-note, item
+  save problem, diagnostic-from-note(target-note, 'signal.term')
+  save offered, fixes-of(problem, source, false, no-exports)
+  want hold, is-above(offered/length, 0)
+  save result, apply-fixes(source, offered)
+  want hold, is-equal(result/refused/length, 0)
+  want hold, text-contains(result/text, 'case amber')
+  want hold, text-contains(result/text, 'case green')
+
+test 'incomplete-instance quick-fix inserts missing task method stubs cleanly'
+  host source
+    role code
+      mask printable
+        task format
+          take self
+          like text
+
+      form badge
+        link code, like text
+
+      suit badge, mask printable
+  host outcome, compile-source(source)
+  want hold, refused-as(outcome, 'incomplete-instance')
+  host table, fixable()
+  want hold, table/has('incomplete-instance')
+  save target-note, get(outcome/notes, 0)
+  walk outcome/notes
+    take item
+    fork test, is-equal(item/name, 'incomplete-instance')
+      hold
+        save target-note, item
+  save problem, diagnostic-from-note(target-note, 'badge.term')
+  save offered, fixes-of(problem, source, false, no-exports)
+  want hold, is-above(offered/length, 0)
+  save result, apply-fixes(source, offered)
+  want hold, is-equal(result/refused/length, 0)
+  want hold, text-contains(result/text, 'task format')
+
+test 'async quick-fixes insert wait and mark async cleanly'
+  host source
+    role code
+      task fetch-item
+        mark async
+        like text
+        back 'ok'
+
+      task load-summary
+        like text
+        save answer, fetch-item()
+        back answer
+  host call-start
+    make position
+      bind line, 7
+      bind column, 15
+  host call-end
+    make position
+      bind line, 7
+      bind column, 27
+  host call-span
+    make span
+      bind start, call-start
+      bind end, call-end
+  host missing-wait-diagnostic
+    diagnose
+      make missing-wait
+      make diagnostic-input
+        bind file, 'async-probe.term'
+        bind span, call-span
+        bind message, make some, 'async call "fetch-item" is not awaited'
+  host offered-wait, fixes-of(missing-wait-diagnostic, source, false, no-exports)
+  want hold, is-minimum(offered-wait/length, 2)
+  host wait-only, make list
+  push(wait-only, get(offered-wait, 0))
+  host wait-applied, apply-fixes(source, wait-only)
+  want hold, is-equal(wait-applied/refused/length, 0)
+  want hold, text-contains(wait-applied/text, 'wait fetch-item()')
+  host async-only, make list
+  push(async-only, get(offered-wait, 1))
+  host async-applied, apply-fixes(source, async-only)
+  want hold, is-equal(async-applied/refused/length, 0)
+  want hold, text-contains(async-applied/text, 'mark async')

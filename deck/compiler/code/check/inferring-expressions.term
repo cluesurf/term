@@ -3587,7 +3587,8 @@ task unwrap-negation
               link callee-identifier
               fork test, is-equal(callee-identifier, 'not')
                 hold
-                  back make some, get(call-arguments, 0)
+                  save inner-argument, get(call-arguments, 0)
+                  back make some, inner-argument
             miss back make none
       back make none
     miss back make none
@@ -7373,12 +7374,12 @@ task infer-expression
       back inferred-of(found-type, with-type(node, found-type))
     case map
       link map-entries
-      # a hash literal wanted loose takes that key and value (infer-wanted); taken
-      # here, as the `array` case does
+      # a hash literal wanted at a concrete or loose map type takes that key and value
       save hinted-map, st/wanted-element
       save st/wanted-element, make none
       save key-type, unknown-type()
       save value-type, unknown-type()
+      save wanted-key, make none
       save wanted-value, make none
       sift hinted-map
         case some
@@ -7389,6 +7390,7 @@ task infer-expression
               link hinted-value
               save key-type, hinted-key
               save value-type, hinted-value
+              save wanted-key, make some, hinted-key
               save wanted-value, make some, hinted-value
             miss
               save key-type, fresh-variable(st)
@@ -7399,7 +7401,7 @@ task infer-expression
       save entries-out, make list
       walk map-entries
         take entry
-        save key-found, infer-expression(st, entry/key, env)
+        save key-found, infer-wanted(st, entry/key, wanted-key, env)
         expect st
           key-found/type
           key-type
@@ -7421,7 +7423,7 @@ task infer-expression
           bind value, value-type
       back inferred-of(found-type, with-type(node, found-type))
     case record
-      back infer-record(st, node, env)
+      back infer-record-with(st, node, env, make none)
     case await
       link awaited
       # await unwraps an async result; the result type is the inner type
@@ -7429,11 +7431,40 @@ task infer-expression
       save node/expr, inner-found/node
       back inferred-of(inner-found/type, with-type(node, inner-found/type))
     case conditional
+      back infer-conditional-with(st, node, env, make none)
+    case member
+      back infer-member(st, node, env, 'value')
+    case call
+      back declared-sort(st, infer-call(st, node, env), env)
+    case closure
+      back infer-closure-with(st, node, env, make none)
+
+# a conditional expression inferred with an optional contextual expected type pushed
+# into every branch value and the `otherwise` expression
+task infer-conditional-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
+  sift node
+    case conditional
       link value-branches
       link value-otherwise
-      # each branch's condition is a boolean and every branch (and the otherwise)
-      # yields the same result type
       save found-type, fresh-variable(st)
+      sift wanted
+        case some
+          link wanted-type
+          save found-type, wanted-type
+        case none
+          save found-type, found-type
       save branches-out, make list
       walk value-branches
         take branch
@@ -7443,7 +7474,12 @@ task infer-expression
           boolean-type()
           expression-span(cond-found/node)
           'conditional condition'
-        save value-found, infer-expression(st, branch/value, env)
+        save saved-narrowing, copy-text-hash(st/narrowing)
+        save branch-env, copy-env(env)
+        save positive-facts, collect-branch-narrowings(st, env, branch/cond, true)
+        apply-narrowing-facts(st, branch-env, positive-facts)
+        save value-found, infer-wanted(st, branch/value, wanted, branch-env)
+        save st/narrowing, saved-narrowing
         expect st
           value-found/type
           found-type
@@ -7456,7 +7492,7 @@ task infer-expression
       sift value-otherwise
         case some
           link otherwise-value
-          save otherwise-found, infer-expression(st, otherwise-value, env)
+          save otherwise-found, infer-wanted(st, otherwise-value, wanted, env)
           expect st
             otherwise-found/type
             found-type
@@ -7466,12 +7502,7 @@ task infer-expression
         case none
           save nothing, 0
       back inferred-of(found-type, with-type(node, found-type))
-    case member
-      back infer-member(st, node, env, 'value')
-    case call
-      back declared-sort(st, infer-call(st, node, env), env)
-    case closure
-      back infer-closure(st, node, env)
+    miss back inferred-of(unknown-type(), node)
 
 # the universe a form lives in: `hold` for a `mark hold` form, `type` for any other
 task form-sort
@@ -7549,6 +7580,11 @@ task infer-unary
       link unary-span
       save operand-found, infer-expression(st, unary-operand, env)
       save node/operand, operand-found/node
+      fork test, is-error-type(resolve-held(st, operand-found/type))
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
+      save errors-before, st/diagnostics/length
       sift unary-op-of
         case negate
           save numeric, number-type()
@@ -7558,9 +7594,17 @@ task infer-unary
               save numeric, float-type()
             miss save nothing, 0
           expect(st, operand-found/type, numeric, unary-span, 'negation operand')
+          fork test, is-above(st/diagnostics/length, errors-before)
+            hold
+              save poisoned, error-type()
+              back inferred-of(poisoned, with-type(node, poisoned))
           back inferred-of(numeric, with-type(node, numeric))
         case not
           expect(st, operand-found/type, boolean-type(), unary-span, 'not operand')
+          fork test, is-above(st/diagnostics/length, errors-before)
+            hold
+              save poisoned, error-type()
+              back inferred-of(poisoned, with-type(node, poisoned))
           save found-type, boolean-type()
           back inferred-of(found-type, with-type(node, found-type))
     miss back inferred-of(unknown-type(), node)
@@ -7631,6 +7675,12 @@ task infer-binary
       save node/right, right-node
       save left-type, left-found/type
       save right-type, right-found/type
+      fork test
+        or is-error-type(resolve-held(st, left-type))
+          is-error-type(resolve-held(st, right-type))
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       save arithmetic, arithmetic-mask-of(binary-op-of)
       sift arithmetic
         case some
@@ -7701,8 +7751,13 @@ task infer-binary
               save found-type, string-type()
               back inferred-of(found-type, with-type(node, found-type))
         miss save nothing, 0
+      save errors-before, st/diagnostics/length
       expect(st, left-type, numeric, left-span, 'arithmetic operand')
       expect(st, right-type, numeric, right-span, 'arithmetic operand')
+      fork test, is-above(st/diagnostics/length, errors-before)
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       back inferred-of(numeric, with-type(node, numeric))
     miss back inferred-of(unknown-type(), node)
 
@@ -7847,15 +7902,53 @@ task infer-closure
 
   mark private
 
+  back infer-closure-with(st, node, env, make none)
+
+# bidirectional closure inference: when an expected function type is known from a
+# call parameter, binding annotation, field, or return type, push each expected
+# parameter type (and return type when the body returns) into the closure before
+# checking its body
+task infer-closure-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   sift node
     case closure
       link closure-params
       link closure-body
       link closure-result
       link closure-async
+      save expected-params, make list
+      save expected-result, make none
+      sift wanted
+        case some
+          link wanted-raw
+          save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+          sift resolved-wanted
+            case function
+              link wanted-fn-params
+              link wanted-fn-result
+              walk wanted-fn-params
+                take wanted-param
+                push(expected-params, wanted-param)
+              save expected-result, make some, wanted-fn-result
+            miss save expected-result, make none
+        case none
+          save expected-result, make none
       save generics, active-generics(st)
       save inner, copy-env(env)
       save params, make list
+      save params-out, make list
+      save param-index, 0
       walk closure-params
         take param
         save param-type, fresh-variable(st)
@@ -7864,9 +7957,16 @@ task infer-closure
             link written
             save param-type, seed-given-type(st, written, generics)
           case none
-            save nothing, 0
+            fork test, is-below(param-index, expected-params/length)
+              hold
+                save contextual-param, resolve-deep(st, get(expected-params, param-index))
+                save param-type, contextual-param
+                save param/type, make some, contextual-param
         push(params, param-type)
+        push(params-out, param)
         save inner/{param/name}, plain-scheme(st, param-type)
+        save param-index, add(param-index, 1)
+      save node/params, params-out
       save outer-depth, st/loop-depth
       save outer-labels, st/loop-labels
       save st/loop-depth, 0
@@ -7879,7 +7979,14 @@ task infer-closure
           save body-result, seed-given-type(st, written-result, generics)
           save declared-result, true
         case none
-          save nothing, 0
+          fork test, closure-returns-or-throws(closure-body)
+            hold
+              sift expected-result
+                case some
+                  link contextual-result
+                  save body-result, resolve-deep(st, contextual-result)
+                case none
+                  save declared-result, false
       save checked, check-body(st, closure-body, inner, body-result)
       save node/body, checked
       save st/loop-depth, outer-depth
@@ -8006,6 +8113,21 @@ task infer-record
 
   mark private
 
+  back infer-record-with(st, node, env, make none)
+
+task infer-record-with
+  take st, like infer-state
+  take node, like expression
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   save qualified, ''
   save is-lean, false
 
@@ -8057,7 +8179,7 @@ task infer-record
   fork test, is-lean
     hold
       save kept, unwrap-lean-fields(st, node, env)
-  back infer-construction(st, kept, qualified, env)
+  back infer-construction-with(st, kept, qualified, env, wanted)
 
 task is-maybe-declared
   take given, like type
@@ -8088,6 +8210,22 @@ task infer-construction
 
   mark private
 
+  back infer-construction-with(st, node, qualified, env, make none)
+
+task infer-construction-with
+  take st, like infer-state
+  take node, like expression
+  take qualified, like text
+  take env
+    like hash
+      like text
+      like scheme
+  take wanted, like maybe, like type
+
+  like inferred
+
+  mark private
+
   sift node
     case record
       link record-name
@@ -8111,15 +8249,39 @@ task infer-construction
           hold
             push(fitting, owner)
       save chosen, qualified
+      # bidirectional contextual disambiguation: when a bare variant constructor is
+      # declared by multiple sum forms, consult the expected `type/named` to pick the
+      # exact owning form before checking fields
+      fork test, and(is-equal(chosen, ''), is-above(owners/length, 1))
+        hold
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-wanted
+                case named
+                  link wanted-form-name
+                  fork test, contains(owners, wanted-form-name)
+                    hold
+                      save chosen, wanted-form-name
+                      save node/owner, wanted-form-name
+                    miss
+                      save suffixed-form, '{wanted-form-name}__form'
+                      fork test, contains(owners, suffixed-form)
+                        hold
+                          save chosen, suffixed-form
+                          save node/owner, suffixed-form
+                miss save chosen, chosen
+            case none
+              save chosen, chosen
       fork test
         and is-equal(chosen, '')
           and(is-above(owners/length, 1), is-equal(fitting/length, 1))
         hold
           save chosen, get(fitting, 0)
       # an OVERLOADED variant constructor (a name more than one enum declares) its
-      # fields do not settle: the values are
-      # inferred for their own sake and the construction left open, for the position
-      # to decide and the kernel to verify
+      # fields and context do not settle: the values are inferred for their own sake
+      # and the construction left open, for the position to decide and the kernel to verify
       fork test, and(is-above(owners/length, 1), is-equal(chosen, ''))
         hold
           save open-fields, make list
@@ -8154,6 +8316,28 @@ task infer-construction
         save variable, fresh-variable(st)
         save by-generic/{param}, variable
         push(args, variable)
+      # pre-seed form generic parameters from an expected `type/named` of the same form
+      # so nested closures and overloaded variants inside fields receive concrete types
+      sift wanted
+        case some
+          link wanted-raw
+          save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+          sift resolved-wanted
+            case named
+              link wanted-form-name
+              link wanted-type-args
+              fork test, is-equal(wanted-form-name, enum-name)
+                hold
+                  save type-arg-index, 0
+                  walk wanted-type-args
+                    take wanted-type-arg
+                    fork test, is-below(type-arg-index, args/length)
+                      hold
+                        unify-at(st, get(args, type-arg-index), wanted-type-arg, record-span)
+                    save type-arg-index, add(type-arg-index, 1)
+            miss save enum-name, enum-name
+        case none
+          save enum-name, enum-name
       save declared, make none
       fork test, is-unequal(chosen, '')
         hold
@@ -8167,10 +8351,9 @@ task infer-construction
       save fields-out, make list
       walk record-fields
         take field
-        # a list or hash made as a field's value wants the field's type, seeded once
-        # for both reads
+        # pass contextual field type into closures, overloaded variants, collections, and conditionals
         save field-wanted, make none
-        fork test, is-made-in-place(field/value)
+        fork test, is-contextual-expression(field/value)
           hold
             sift declared
               case some
@@ -8228,6 +8411,22 @@ task infer-construction
                       value-span
                       '"{record-name}" has no field "{field/name}"'
                       'its fields are {listed}. An inline construction stays open after a comma, so a property meant for the enclosing form has to start its own line'
+                # also report unknown fields when contextual disambiguation selected an exact owner
+                fork test
+                  and is-above(entry-count(declared-fields), 0)
+                    and(is-unequal(chosen, ''), is-minimum(by-owner, 2))
+                  hold
+                    save field-names, make list
+                    walk declared-fields/keys()
+                      take declared-name
+                      push(field-names, declared-name)
+                    save separator, ', '
+                    save listed, field-names/join(separator)
+                    say-hinted st
+                      make(unknown-name)
+                      value-span
+                      '"{chosen}/{record-name}" has no field "{field/name}"'
+                      'its fields are {listed}'
           case none
             save nothing, 0
       save node/fields, fields-out
@@ -8297,6 +8496,19 @@ task infer-construction
         hold
           save key-type, fresh-variable(st)
           save value-type, fresh-variable(st)
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-hash, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-hash
+                case map
+                  link wanted-key
+                  link wanted-value
+                  save key-type, resolve-held(st, wanted-key)
+                  save value-type, resolve-held(st, wanted-value)
+                miss save key-type, key-type
+            case none
+              save key-type, key-type
           save found-type
             make type/map
               bind key, key-type
@@ -8305,6 +8517,17 @@ task infer-construction
       fork test, is-equal(enum-name, 'list')
         hold
           save element-type, fresh-variable(st)
+          sift wanted
+            case some
+              link wanted-raw
+              save resolved-list, unfold-held(st, resolve-held(st, wanted-raw))
+              sift resolved-list
+                case array
+                  link wanted-element
+                  save element-type, resolve-held(st, wanted-element)
+                miss save element-type, element-type
+            case none
+              save element-type, element-type
           save found-type, make type/array, bind element, element-type
           back inferred-of(found-type, with-type(node, found-type))
       save found-type
@@ -8381,58 +8604,60 @@ task infer-member
       link member-tag
       link member-span
       save current-target, member-target
-      # variant-field access: inside a `case <v>` branch the narrowed subject
-      # exposes that variant's fields, the
-      # subject's type arguments put for the enum's generics
-      sift member-target
-        case variable
-          link narrowed-name
-          fork test, st/narrowing/has(narrowed-name)
-            hold
-              save variant, st/narrowing/get(narrowed-name)
-              # inferred, not only looked up, so the target carries its type to the
-              # emitter
-              save subject-found, infer-expression(st, member-target, env)
-              save current-target, subject-found/node
-              save node/target, current-target
-              save subject, resolve-held(st, subject-found/type)
-              save owner, ''
-              sift subject
-                case named
-                  link subject-name
-                  fork test, st/case-fields/has('{subject-name}/{variant}')
-                    hold
-                      save owner, subject-name
-                miss save nothing, 0
-              save table, fields-of(st/variant-fields, variant)
-              fork test, is-unequal(owner, '')
+      # variant-field access: inside a `case <v>` branch or narrowed guard the subject
+      # (local variable or field path like `order/customer`) exposes that variant's fields,
+      # the subject's type arguments put for the enum's generics
+      save narrowed-path, narrow-path-key(member-target)
+      fork test
+        and(is-unequal(narrowed-path, ''), st/narrowing/has(narrowed-path))
+        hold
+          save variant, st/narrowing/get(narrowed-path)
+          # inferred, not only looked up, so the target carries its type to the
+          # emitter
+          save subject-found, infer-expression(st, member-target, env)
+          save current-target, subject-found/node
+          save node/target, current-target
+          save subject, resolve-held(st, subject-found/type)
+          save owner, ''
+          sift subject
+            case named
+              link subject-name
+              fork test, st/case-fields/has('{subject-name}/{variant}')
                 hold
-                  save table, fields-of(st/case-fields, '{owner}/{variant}')
-              sift table
-                case some
-                  link variant-fields
-                  fork test, variant-fields/has(member-name)
+                  save owner, subject-name
+            miss save nothing, 0
+          save table, fields-of(st/variant-fields, variant)
+          fork test, is-unequal(owner, '')
+            hold
+              save table, fields-of(st/case-fields, '{owner}/{variant}')
+          sift table
+            case some
+              link variant-fields
+              fork test, variant-fields/has(member-name)
+                hold
+                  save form-name, owner
+                  fork test, is-equal(form-name, '')
                     hold
-                      save form-name, owner
-                      fork test, is-equal(form-name, '')
+                      fork test, st/variant-enum/has(variant)
                         hold
-                          fork test, st/variant-enum/has(variant)
-                            hold
-                              save form-name, st/variant-enum/get(variant)
-                      save by-generic
-                        arguments-by-generic(generics-of(st, form-name), subject)
-                      save found-type
-                        seed-given-type st
-                          variant-fields/get(member-name)
-                          by-generic
-                      back inferred-of(found-type, with-type(node, found-type))
-                case none
-                  save nothing, 0
-        miss save nothing, 0
+                          save form-name, st/variant-enum/get(variant)
+                  save by-generic
+                    arguments-by-generic(generics-of(st, form-name), subject)
+                  save found-type
+                    seed-given-type st
+                      variant-fields/get(member-name)
+                      by-generic
+                  back inferred-of(found-type, with-type(node, found-type))
+            case none
+              save nothing, 0
       save target-found, infer-expression(st, current-target, env)
       save current-target, target-found/node
       save node/target, current-target
       save target-type, resolve-held(st, target-found/type)
+      fork test, is-error-type(target-type)
+        hold
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(node, poisoned))
       save has-index, false
       sift member-index
         case some
@@ -8455,7 +8680,7 @@ task infer-member
                 member-span
                 '"{member-name}" is read off a `{target-name}`, a host handle Term knows nothing inside, so no backend can be told what it is'
                 'read it through a `bind` with a case per backend, or a task of the module that made the handle'
-              save found-type, unknown-type()
+              save found-type, error-type()
               back inferred-of(found-type, with-type(node, found-type))
           # the tag of a form with cases: which case the value is, as text
           save tag-name, ''
@@ -8512,7 +8737,7 @@ task infer-member
                 make(unknown-name)
                 member-span
                 '"{target-name}" has no field "{member-name}"'
-              save found-type, unknown-type()
+              save found-type, error-type()
               back inferred-of(found-type, with-type(node, found-type))
         case array
           link target-element
@@ -8630,7 +8855,7 @@ task infer-member
             make(type-mismatch)
             member-span
             message
-          save found-type, unknown-type()
+          save found-type, error-type()
           back inferred-of(found-type, with-type(node, found-type))
         case dynamic
           # a member of a host value is a host value. Its key is typed, so an
@@ -9390,30 +9615,189 @@ task infer-call
         hold
           save current, choose-overload(st, current, env)
   # an argument already typed by choose-overload is not inferred twice (that would
-  # double its diagnostics)
+  # double its diagnostics). When the callee's signature is known upfront and any
+  # argument is contextual (closure, overloaded variant, collection, conditional),
+  # instantiate the signature ONCE and infer non-deferred arguments first so generic
+  # parameters (like `a` in `map-values(items, task / take item / ...)`) are solved
+  # before pushing expected parameter types into closures and bare variant constructors
+  save call-arguments, arguments-of(current)
+  save name, callee-name(current)
+  save pre-signature, make none
+  save pre-signature-name, ''
+  save expected-params, make list
+  save pre-typed-args, make hash
+  save pre-typed-types, make hash
+
+  # for bare method calls (`map(items, task ...)`), infer receiver arg 0 first so
+  # receiver dispatch resolves the concrete method signature before later closures
+  fork test
+    and and(is-unequal(name, ''), not(env/has(name)))
+      and(st/method-names/has(name), is-minimum(call-arguments/length, 2))
+    hold
+      save receiver-argument, get(call-arguments, 0)
+      fork test, not(is-deferred-call-argument(receiver-argument))
+        hold
+          save receiver-had, expression-type(receiver-argument)
+          save receiver-type-val, unknown-type()
+          save receiver-node-val, receiver-argument
+          sift receiver-had
+            case some
+              link known-receiver-type
+              save receiver-type-val, known-receiver-type
+            case none
+              save receiver-found, infer-expression(st, receiver-argument, env)
+              save receiver-type-val, receiver-found/type
+              save receiver-node-val, receiver-found/node
+          save zero-index, 0
+          save pre-typed-args/{zero-index}, receiver-node-val
+          save pre-typed-types/{zero-index}, receiver-type-val
+          save resolved-receiver, resolve-held(st, receiver-type-val)
+          save receiver-owner, ''
+          sift resolved-receiver
+            case named
+              link receiver-form-name
+              save receiver-owner, receiver-form-name
+            case array
+              save receiver-owner, 'list'
+            case map
+              save receiver-owner, 'hash'
+            miss save receiver-owner, ''
+          save dispatched, ''
+          fork test, and(is-unequal(receiver-owner, ''), st/method-table/has(receiver-owner))
+            hold
+              save owner-methods, st/method-table/get(receiver-owner)
+              fork test, owner-methods/has(name)
+                hold
+                  save dispatched, owner-methods/get(name)
+          save own-task-here, false
+          fork test, and(st/functions/has(name), st/own-task-files/has(name))
+            hold
+              save own-task-here, contains(st/own-task-files/get(name), st/current-file)
+          save dispatched-file, ''
+          fork test, st/method-files/has(dispatched)
+            hold
+              save dispatched-file, st/method-files/get(dispatched)
+          fork test
+            and and(is-unequal(dispatched, ''), st/functions/has(dispatched))
+              not(and(own-task-here, is-unequal(dispatched-file, st/current-file)))
+            hold
+              save current
+                with-callee(current, renamed-variable(callee-of(current), dispatched))
+              save name, dispatched
+
+  fork test
+    and and(is-unequal(name, ''), not(env/has(name)))
+      and(st/functions/has(name), not(st/method-names/has(name)))
+    hold
+      save declared-sig, st/functions/get(name)
+      fork test
+        and is-minimum(call-arguments/length, declared-sig/min-args)
+          is-maximum(call-arguments/length, declared-sig/params/length)
+        hold
+          save instantiated-sig, instantiate(declared-sig, st/sub)
+          save pre-signature, make some, instantiated-sig
+          save pre-signature-name, name
+          save expected-params, instantiated-sig/params
+    miss
+      fork test, and(is-unequal(name, ''), env/has(name))
+        hold
+          save local-scheme, env/get(name)
+          fork test, is-equal(local-scheme/vars/length, 0)
+            hold
+              save local-fn, unfold-held(st, resolve-held(st, local-scheme/type))
+              sift local-fn
+                case function
+                  link local-fn-params
+                  fork test, is-equal(local-fn-params/length, call-arguments/length)
+                    hold
+                      save expected-params, local-fn-params
+                miss save expected-params, expected-params
+
+  save has-expected-params, is-minimum(expected-params/length, call-arguments/length)
+  save has-deferred-arg, false
+  walk call-arguments
+    take check-argument
+    fork test, is-deferred-call-argument(check-argument)
+      hold
+        save has-deferred-arg, true
+
+  # Pass 1: infer all non-deferred arguments and pre-unify against `expected-params`
+  # whenever a deferred closure/record argument will read solved generic parameters
+  save arg-at, 0
+  walk call-arguments
+    take arg
+    fork test, pre-typed-types/has(arg-at)
+      hold
+        fork test
+          and and(has-expected-params, has-deferred-arg)
+            not(contains(left-out, arg-at))
+          hold
+            unify-at st
+              pre-typed-types/get(arg-at)
+              get(expected-params, arg-at)
+              expression-span(pre-typed-args/get(arg-at))
+      miss
+        save had, expression-type(arg)
+        sift had
+          case some
+            link had-type
+            save pre-typed-types/{arg-at}, had-type
+            save pre-typed-args/{arg-at}, arg
+            fork test
+              and and(has-expected-params, has-deferred-arg)
+                not(contains(left-out, arg-at))
+              hold
+                unify-at st
+                  had-type
+                  get(expected-params, arg-at)
+                  expression-span(arg)
+          case none
+            fork test, or(not(has-expected-params), not(is-deferred-call-argument(arg)))
+              hold
+                save arg-wanted, make none
+                fork test, and(has-expected-params, is-contextual-expression(arg))
+                  hold
+                    save resolved-expected
+                      resolve-deep(st, get(expected-params, arg-at))
+                    save arg-wanted, make some, resolved-expected
+                  miss
+                    fork test, is-made-in-place(arg)
+                      hold
+                        save arg-wanted, wanted-of-argument(st, name, env, arg-at)
+                save arg-found, infer-wanted(st, arg, arg-wanted, env)
+                save pre-typed-types/{arg-at}, arg-found/type
+                save pre-typed-args/{arg-at}, arg-found/node
+                fork test
+                  and and(has-expected-params, has-deferred-arg)
+                    not(contains(left-out, arg-at))
+                  hold
+                    unify-at st
+                      arg-found/type
+                      get(expected-params, arg-at)
+                      expression-span(arg-found/node)
+    save arg-at, add(arg-at, 1)
+
+  # Pass 2: infer deferred closure and overloaded-variant arguments with solved parameter types
   save arg-types, make list
   save args-out, make list
-  save arg-at, 0
-
-  walk arguments-of(current)
+  save pass-index, 0
+  walk call-arguments
     take arg
-    save had, expression-type(arg)
-    sift had
-      case some
-        link had-type
-        push(arg-types, had-type)
-        push(args-out, arg)
-      case none
-        # a list or hash made as the argument wants the parameter's type when that
-        # type is loose
-        save arg-wanted, make none
-        fork test, is-made-in-place(arg)
+    fork test, pre-typed-types/has(pass-index)
+      hold
+        push(arg-types, pre-typed-types/get(pass-index))
+        push(args-out, pre-typed-args/get(pass-index))
+      miss
+        save deferred-wanted, make none
+        fork test, has-expected-params
           hold
-            save arg-wanted, wanted-of-argument(st, name, env, arg-at)
-        save arg-found, infer-wanted(st, arg, arg-wanted, env)
-        push(arg-types, arg-found/type)
-        push(args-out, arg-found/node)
-    save arg-at, add(arg-at, 1)
+            save resolved-deferred
+              resolve-deep(st, get(expected-params, pass-index))
+            save deferred-wanted, make some, resolved-deferred
+        save deferred-found, infer-wanted(st, arg, deferred-wanted, env)
+        push(arg-types, deferred-found/type)
+        push(args-out, deferred-found/node)
+    save pass-index, add(pass-index, 1)
   save current, with-arguments(current, args-out)
 
   # RECEIVER DISPATCH: a bare method call goes to the mangled method of its
@@ -9482,10 +9866,17 @@ task infer-call
   fork test
     and(and(is-unequal(name, ''), st/functions/has(name)), not(env/has(name)))
     hold
-      # generics instantiated fresh for this call (let-polymorphism). Trailing `need
-      # false` params may be left out, so
-      # the arity accepted is a RANGE
+      # generics instantiated fresh for this call (let-polymorphism), reusing the
+      # signature instantiated before the argument pass when available
       save signature, instantiate(st/functions/get(name), st/sub)
+      fork test, is-equal(name, pre-signature-name)
+        hold
+          sift pre-signature
+            case some
+              link reused-signature
+              save signature, reused-signature
+            case none
+              save signature, signature
       fork test
         or is-below(arg-types/length, signature/min-args)
           is-above(arg-types/length, signature/params/length)
@@ -9498,6 +9889,8 @@ task infer-call
             make(type-mismatch)
             call-span
             '"{name}" expects {wanted} arguments, found {arg-types/length}'
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(current, poisoned))
         miss
           save at, 0
           walk arg-types
@@ -9607,6 +10000,11 @@ task infer-call
   save current, with-callee(current, callee-found/node)
   save callee-type, unfold-held(st, resolve-held(st, callee-found/type))
 
+  fork test, is-error-type(callee-type)
+    hold
+      save poisoned, error-type()
+      back inferred-of(poisoned, with-type(current, poisoned))
+
   sift callee-type
     case function
       link fn-params
@@ -9617,6 +10015,8 @@ task infer-call
             make(type-mismatch)
             call-span
             'this function expects {fn-params/length} arguments, found {arg-types/length}'
+          save poisoned, error-type()
+          back inferred-of(poisoned, with-type(current, poisoned))
         miss
           save at, 0
           walk arg-types
@@ -9687,8 +10087,24 @@ task infer-call
         make(type-mismatch)
         expression-span(callee-found/node)
         'this value is not callable (it has type {show-type(callee-type)})'
-      save found-type, unknown-type()
+      save found-type, error-type()
       back inferred-of(found-type, with-type(current, found-type))
+
+# whether a call argument should wait for pass 2 so earlier arguments bind generic
+# parameters first (closures and bare record/variant constructions)
+task is-deferred-call-argument
+  take argument, like expression
+
+  like boolean
+
+  mark private
+
+  sift argument
+    case closure
+      back true
+    case record
+      back true
+    miss back false
 
 # recursively zonk every type variable inside `ty` so conditional `suit` matching
 # sees concrete nested args like `pair(box, pair(box, box))`

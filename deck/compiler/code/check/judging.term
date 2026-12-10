@@ -163,6 +163,17 @@ form level-edge
   link to, like text
   link weight, like number
 
+# a compound universe inequality `left <= right` (such as `?u0 <= max(u, v)`)
+# verified against the symbolic Bellman-Ford assignment
+form level-bound
+  link left, like level
+  link right, like level
+
+# transactional snapshot of the universe constraint graph
+form level-mark
+  link edge-count, like number
+  link bound-count, like number
+
 # result of solving the universe constraint graph
 form level-solution
   link ok, like boolean
@@ -171,6 +182,19 @@ form level-solution
     like hash
       like text
       like number
+
+# internal symbolic Bellman-Ford result keeping rigid universe dependencies
+form symbolic-level-solution
+  link ok, like boolean
+  link reason, like text
+  link values
+    like hash
+      like text
+      like number
+  link symbolic
+    like hash
+      like text
+      like level
 
 form judge-state
   mark shared
@@ -223,11 +247,18 @@ form judge-state
       like text
       like inductive-elim-rule
   link level-edges, like list, like level-edge
+  link level-bounds, like list, like level-bound
   link level-vars
     like hash
       like text
       like boolean
   link next-level-meta, like number
+  link polymorphic-universe-parameters
+    like hash
+      like text
+      like list, like text
+  link last-level-error, like text
+  link check-depth, like number
   link cofix
     like hash
       like text
@@ -267,8 +298,12 @@ task new-state
       bind inductives, make hash
       bind inductive-elims, make hash
       bind level-edges, make list
+      bind level-bounds, make list
       bind level-vars, make hash
       bind next-level-meta, 0
+      bind polymorphic-universe-parameters, make hash
+      bind last-level-error, ''
+      bind check-depth, 0
       bind cofix, make hash
       bind globals, make hash
       bind meta-check-depth, 0
@@ -374,24 +409,42 @@ task reset-level-constraints
   take st, like judge-state
 
   save st/level-edges, make list
+  save st/level-bounds, make list
   save st/level-vars, make hash
   save st/next-level-meta, 0
+  save st/last-level-error, ''
 
 task level-constraint-mark
   take st, like judge-state
 
-  like number
+  like level-mark
 
-  back st/level-edges/length
+  back
+    make level-mark
+      bind edge-count, st/level-edges/length
+      bind bound-count, st/level-bounds/length
 
 task level-constraint-undo
   take st, like judge-state
-  take mark, like number
+  take mark, like level-mark
 
   walk test
-    hook test, is-above(st/level-edges/length, mark)
+    hook test, is-above(st/level-edges/length, mark/edge-count)
     hook hold
       st/level-edges/pop()
+  walk test
+    hook test, is-above(st/level-bounds/length, mark/bound-count)
+    hook hold
+      st/level-bounds/pop()
+
+task register-polymorphic-universes
+  take state, like judge-state
+  take constant-name, like text
+  take universe-names, like list, like text
+
+  fork test, is-above(universe-names/length, 0)
+    hold
+      state/polymorphic-universe-parameters/set(constant-name, universe-names)
 
 task reset-definitions
   take st, like judge-state
@@ -406,6 +459,7 @@ task reset-definitions
   save st/struct-projs, make hash
   save st/inductives, make hash
   save st/inductive-elims, make hash
+  save st/polymorphic-universe-parameters, make hash
   save st/cofix, make hash
   save st/eval-steps, 0
   save st/eval-depth, 0
@@ -419,8 +473,11 @@ task reset-metas
   save st/next-meta, 0
   save st/meta-check-depth, 0
   save st/level-edges, make list
+  save st/level-bounds, make list
   save st/level-vars, make hash
   save st/next-level-meta, 0
+  save st/last-level-error, ''
+  save st/check-depth, 0
   save st/eval-steps, 0
   save st/eval-depth, 0
 
@@ -1264,6 +1321,280 @@ task has-level-meta
         back true
   back false
 
+task is-rigid-level-variable
+  take state, like judge-state
+  take variable-name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    and is-unequal(variable-name, level-zero-node())
+      not(is-level-meta-name(state, variable-name))
+
+task collect-level-variable-names
+  take target-level, like level
+
+  like list, like text
+
+  mark private
+
+  save names, make list
+
+  walk target-level/vars/keys()
+    take variable-name
+    push(names, variable-name)
+  walk imaxes-of(target-level)
+    take pair
+    walk collect-level-variable-names(pair/domain)
+      take domain-name
+      push(names, domain-name)
+    walk collect-level-variable-names(pair/codomain)
+      take codomain-name
+      push(names, codomain-name)
+  back names
+
+task apply-symbolic-levels
+  take state, like judge-state
+  take symbolic
+    like hash
+      like text
+      like level
+  take target-level, like level
+
+  like level
+
+  mark private
+
+  save resolved, target-level
+
+  walk symbolic/keys()
+    take variable-name
+    fork test, is-level-meta-name(state, variable-name)
+      hold
+        save resolved
+          subst-level(resolved, variable-name, symbolic/get(variable-name))
+  back resolved
+
+task fail-symbolic-solution
+  take state, like judge-state
+  take reason, like text
+
+  like symbolic-level-solution
+
+  mark private
+
+  save state/last-level-error, reason
+
+  back
+    make symbolic-level-solution
+      bind ok, false
+      bind reason, reason
+      bind values, make hash
+      bind symbolic, make hash
+
+# solve the difference-constraint graph `{ from + weight <= to }` plus compound
+# `level-bounds` over natural numbers (`0 <= v`, `'__zero__' = 0`) by longest-path
+# Bellman-Ford. Rejects positive cycles (`u + k <= u`), constant contradictions
+# (`c_low > c_high`), and unsound constraints on rigid universe parameters
+# (`1 <= u`, `u <= c`, `u <= v`), while computing the minimal symbolic assignment
+# for every level metavariable `?u<id>`.
+task solve-level-constraints-symbolic
+  take state, like judge-state
+
+  like symbolic-level-solution
+
+  mark private
+
+  save zero, level-zero-node()
+  save seen, make hash
+  save nodes, make list
+  seen/set(zero, true)
+  push(nodes, zero)
+
+  walk state/level-vars/keys()
+    take variable-name
+    fork test, is-equal(seen/has(variable-name), false)
+      hold
+        seen/set(variable-name, true)
+        push(nodes, variable-name)
+  walk state/level-edges
+    take edge
+    fork test, is-equal(seen/has(edge/from), false)
+      hold
+        seen/set(edge/from, true)
+        push(nodes, edge/from)
+    fork test, is-equal(seen/has(edge/to), false)
+      hold
+        seen/set(edge/to, true)
+        push(nodes, edge/to)
+  walk state/level-bounds
+    take bound
+    walk collect-level-variable-names(bound/left)
+      take variable-name
+      fork test, is-equal(seen/has(variable-name), false)
+        hold
+          seen/set(variable-name, true)
+          push(nodes, variable-name)
+    walk collect-level-variable-names(bound/right)
+      take variable-name
+      fork test, is-equal(seen/has(variable-name), false)
+        hold
+          seen/set(variable-name, true)
+          push(nodes, variable-name)
+  save distances, make hash
+
+  walk nodes
+    take node
+    distances/set(node, 0)
+  save pass-index, 0
+  save node-count, nodes/length
+
+  walk test
+    hook test, is-below(pass-index, node-count)
+    hook hold
+      save changed, false
+      walk state/level-edges
+        take edge
+        save candidate, add(distances/get(edge/from), edge/weight)
+        fork test, is-above(candidate, distances/get(edge/to))
+          hold
+            distances/set(edge/to, candidate)
+            save changed, true
+      fork test, is-above(distances/get(zero), 0)
+        hold
+          back
+            fail-symbolic-solution state
+              'universe constraint contradiction: lower bound exceeds upper bound'
+      fork test, is-equal(changed, false)
+        hold
+          halt
+      save pass-index, add(pass-index, 1)
+  # one final relaxation check: any further increase witnesses a positive cycle
+  walk state/level-edges
+    take edge
+    save candidate, add(distances/get(edge/from), edge/weight)
+    fork test, is-above(candidate, distances/get(edge/to))
+      hold
+        back
+          fail-symbolic-solution state
+            'universe constraint cycle detected between {edge/from} and {edge/to}'
+  # rigid universe parameters are universally quantified over N (including 0),
+  # so a forced lower bound `r >= 1` is unsatisfiable
+  walk nodes
+    take node
+    fork test
+      and is-rigid-level-variable(state, node)
+        is-above(distances/get(node), 0)
+      hold
+        back
+          fail-symbolic-solution state
+            'universe constraint contradiction: rigid universe {node} cannot be forced above zero'
+  # construct the minimal symbolic level for every level metavariable by propagating
+  # longest paths from each rigid universe parameter
+  save symbolic, make hash
+
+  walk nodes
+    take node
+    fork test, is-level-meta-name(state, node)
+      hold
+        symbolic/set(node, lit-level(distances/get(node)))
+      miss
+        fork test, is-rigid-level-variable(state, node)
+          hold
+            symbolic/set(node, var-level(node))
+  walk nodes
+    take rigid-name
+    fork test, is-rigid-level-variable(state, rigid-name)
+      hold
+        save reached, make hash
+        save rigid-distances, make hash
+        reached/set(rigid-name, true)
+        rigid-distances/set(rigid-name, 0)
+        save rigid-pass, 0
+        walk test
+          hook test, is-below(rigid-pass, node-count)
+          hook hold
+            save rigid-changed, false
+            walk state/level-edges
+              take edge
+              fork test, reached/has(edge/from)
+                hold
+                  save candidate, add(rigid-distances/get(edge/from), edge/weight)
+                  fork test
+                    or not(reached/has(edge/to))
+                      is-above(candidate, rigid-distances/get(edge/to))
+                    hold
+                      reached/set(edge/to, true)
+                      rigid-distances/set(edge/to, candidate)
+                      save rigid-changed, true
+            fork test, is-equal(rigid-changed, false)
+              hold
+                halt
+            save rigid-pass, add(rigid-pass, 1)
+        fork test, reached/has(zero)
+          hold
+            back
+              fail-symbolic-solution state
+                'universe constraint contradiction: rigid universe {rigid-name} cannot be upper-bounded by a constant level'
+        fork test, is-above(rigid-distances/get(rigid-name), 0)
+          hold
+            back
+              fail-symbolic-solution state
+                'universe constraint cycle detected on rigid universe {rigid-name}'
+        walk state/level-edges
+          take edge
+          fork test, reached/has(edge/from)
+            hold
+              save candidate, add(rigid-distances/get(edge/from), edge/weight)
+              fork test, is-above(candidate, rigid-distances/get(edge/to))
+                hold
+                  back
+                    fail-symbolic-solution state
+                      'universe constraint cycle detected between {edge/from} and {edge/to}'
+        walk nodes
+          take other-node
+          fork test
+            and is-rigid-level-variable(state, other-node)
+              and(is-unequal(other-node, rigid-name), reached/has(other-node))
+            hold
+              back
+                fail-symbolic-solution state
+                  'universe constraint contradiction: rigid universe {rigid-name} cannot be constrained below {other-node}'
+          fork test
+            and is-level-meta-name(state, other-node)
+              reached/has(other-node)
+            hold
+              save offset, larger(0, rigid-distances/get(other-node))
+              save updated
+                max-level symbolic/get(other-node)
+                  one-var-level(rigid-name, offset)
+              symbolic/set(other-node, updated)
+  # verify all compound universe upper bounds against the symbolic assignment
+  walk state/level-bounds
+    take bound
+    save resolved-left, apply-symbolic-levels(state, symbolic, bound/left)
+    save resolved-right, apply-symbolic-levels(state, symbolic, bound/right)
+    fork test, is-equal(leq-level(resolved-left, resolved-right), false)
+      hold
+        back
+          fail-symbolic-solution state
+            'universe constraint contradiction: cannot satisfy {show-level(resolved-left)} <= {show-level(resolved-right)}'
+  save values, make hash
+
+  walk nodes
+    take node
+    fork test, is-unequal(node, zero)
+      hold
+        values/set(node, distances/get(node))
+  back
+    make symbolic-level-solution
+      bind ok, true
+      bind reason, ''
+      bind values, values
+      bind symbolic, symbolic
+
 # solve the difference-constraint graph `{ from + weight <= to }` over natural
 # numbers (`0 <= v` for all `v`, `'__zero__' = 0`) by longest-path Bellman-Ford.
 # Any strictly positive-weight directed cycle (`u + k <= u` with `k > 0`, or
@@ -1274,79 +1605,24 @@ task solve-level-constraints
 
   like level-solution
 
-  save zero, level-zero-node()
-  save seen, make hash
-  save nodes, make list
-  seen/set(zero, true)
-  push(nodes, zero)
+  save solved, solve-level-constraints-symbolic(st)
 
-  walk st/level-vars/keys()
-    take vname
-    fork test, is-equal(seen/has(vname), false)
-      hold
-        seen/set(vname, true)
-        push(nodes, vname)
-  walk st/level-edges
-    take edge
-    fork test, is-equal(seen/has(edge/from), false)
-      hold
-        seen/set(edge/from, true)
-        push(nodes, edge/from)
-    fork test, is-equal(seen/has(edge/to), false)
-      hold
-        seen/set(edge/to, true)
-        push(nodes, edge/to)
-  save dist, make hash
-  walk nodes
-    take node
-    dist/set(node, 0)
-  save pass, 0
-  save n, nodes/length
-
-  walk test
-    hook test, is-below(pass, n)
-    hook hold
-      save changed, false
-      walk st/level-edges
-        take edge
-        save cand, add(dist/get(edge/from), edge/weight)
-        fork test, is-above(cand, dist/get(edge/to))
-          hold
-            dist/set(edge/to, cand)
-            save changed, true
-      fork test, is-above(dist/get(zero), 0)
-        hold
-          back
-            make level-solution
-              bind ok, false
-              bind reason, 'universe constraint contradiction: lower bound exceeds upper bound'
-              bind values, make hash
-      fork test, is-equal(changed, false)
-        hold
-          halt
-      save pass, add(pass, 1)
-  # one final relaxation check: any further increase witnesses a positive cycle
-  walk st/level-edges
-    take edge
-    save cand, add(dist/get(edge/from), edge/weight)
-    fork test, is-above(cand, dist/get(edge/to))
-      hold
-        back
-          make level-solution
-            bind ok, false
-            bind reason, 'universe constraint cycle detected between {edge/from} and {edge/to}'
-            bind values, make hash
-  save out, make hash
-  walk nodes
-    take node
-    fork test, is-unequal(node, zero)
-      hold
-        out/set(node, dist/get(node))
   back
     make level-solution
-      bind ok, true
-      bind reason, ''
-      bind values, out
+      bind ok, solved/ok
+      bind reason, solved/reason
+      bind values, solved/values
+
+# verify that all accumulated universe constraints are consistent via Bellman-Ford,
+# halting with a kernel universe diagnostic on cycle or contradiction
+task verify-level-constraints
+  take state, like judge-state
+
+  save solution, solve-level-constraints(state)
+
+  fork test, is-equal(solution/ok, false)
+    hold
+      halt 'kernel-type:{solution/reason}'
 
 # record a single edge `from + weight <= to` transactionally; returns false and
 # rolls back if the edge introduces a positive-weight cycle
@@ -1399,12 +1675,14 @@ task add-level-constraint
       save c, rhs/constant
       fork test, is-above(lhs/constant, c)
         hold
+          save st/last-level-error, 'universe constraint contradiction: cannot satisfy {show-level(lhs)} <= {show-level(rhs)}'
           level-constraint-undo(st, mark)
           back false
       walk imaxes-of(lhs)
         take pair
         fork test, is-above(pair/offset, c)
           hold
+            save st/last-level-error, 'universe constraint contradiction: cannot satisfy {show-level(lhs)} <= {show-level(rhs)}'
             level-constraint-undo(st, mark)
             back false
       walk lhs/vars/keys()
@@ -1422,8 +1700,10 @@ task add-level-constraint
           level-constraint-undo(st, mark)
           back false
       back true
-  # Case 2: single-variable RHS `lhs <= max(c_r, v + k_r)`
-  fork test, and(is-equal(rhs-vars/length, 1), is-equal(rhs-imaxes/length, 0))
+  # Case 2: pure single-variable RHS `lhs <= v + k_r` (where `rhs/constant <= k_r`)
+  fork test
+    and is-equal(rhs-vars/length, 1)
+      and(is-equal(rhs-imaxes/length, 0), is-maximum(rhs/constant, rhs/vars/get(get(rhs-vars, 0))))
     hold
       save v, get(rhs-vars, 0)
       save kr, rhs/vars/get(v)
@@ -1475,13 +1755,30 @@ task add-level-constraint
             level-constraint-undo(st, mark)
             back false
       back true
-  # Case 4: atomic LHS <= multi-atom or imax RHS -> try covering via any RHS atom
+  # Case 4: atomic LHS <= compound or imax RHS
+  # When RHS has no level metavariables (e.g., `?u0 <= max(u, v)`), record a
+  # compound bound verified against the symbolic Bellman-Ford solution so both
+  # `u <= ?u0` and `v <= ?u0` can coexist cleanly in any order.
+  fork test, is-equal(has-level-meta(st, rhs), false)
+    hold
+      push st/level-bounds
+        make level-bound
+          bind left, lhs
+          bind right, rhs
+      save sol, solve-level-constraints(st)
+      fork test, is-equal(sol/ok, false)
+        hold
+          level-constraint-undo(st, mark)
+          back false
+      back true
+  save previous-error, st/last-level-error
   save rhs-atoms, level-atoms(rhs)
   walk rhs-atoms
     take ratom
     save try-mark, level-constraint-mark(st)
     fork test, add-level-constraint(st, lhs, ratom)
       hold
+        save st/last-level-error, previous-error
         back true
     level-constraint-undo(st, try-mark)
   level-constraint-undo(st, mark)
@@ -1497,26 +1794,19 @@ task assert-level-constraint
     hold
       halt 'kernel-type:universe constraint cycle: cannot satisfy {show-level(lhs)} <= {show-level(rhs)}'
 
-# resolve universe metavariables in `lev` using the current minimal graph solution
+# resolve universe metavariables in `lev` using the current minimal symbolic solution
 task resolve-level-metas
   take st, like judge-state
   take lev, like level
 
   like level
 
-  save sol, solve-level-constraints(st)
+  save solved, solve-level-constraints-symbolic(st)
 
-  fork test, is-equal(sol/ok, false)
+  fork test, is-equal(solved/ok, false)
     hold
       back lev
-  save out, lev
-
-  walk sol/values/keys()
-    take vname
-    fork test, is-level-meta-name(st, vname)
-      hold
-        save out, subst-level(out, vname, lit-level(sol/values/get(vname)))
-  back out
+  back apply-symbolic-levels(st, solved/symbolic, lev)
 
 # ---- multiplicities: the original's values, `0`, `1` and `'many'` ----
 task mult-zero
@@ -3107,8 +3397,6 @@ task id-value
   take right-value, like kernel-value
 
   like kernel-value
-
-  mark private
 
   save forced-ty, force(st, ty)
 
@@ -5996,6 +6284,17 @@ task subtype
         hold
           back add-level-constraint(st, la, lb)
       back false
+  fork test, and(is-equal(ka, 'type'), is-equal(kb, 'sort'))
+    hold
+      save la, succ-level(level-of(a))
+      save lb, level-of(b)
+      fork test, leq-level(la, lb)
+        hold
+          back true
+      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+        hold
+          back add-level-constraint(st, la, lb)
+      back false
   fork test, and(is-equal(ka, 'pi'), is-equal(kb, 'pi'))
     hold
       back
@@ -6427,8 +6726,6 @@ task cast-common-sort
 
   like kernel-value
 
-  mark private
-
   save ka, kind-of(sort-a)
   save kb, kind-of(sort-b)
 
@@ -6444,6 +6741,26 @@ task cast-common-sort
     hold
       halt 'kernel-type:cast cannot bridge Prop and Type'
   back v-sort(max-level(sort-level(sort-a), sort-level(sort-b)))
+
+# instantiate declared polymorphic universe parameters of a global constant with
+# fresh Bellman-Ford level metavariables at each call site
+task instantiate-level-parameters
+  take state, like judge-state
+  take value, like kernel-value
+  take universe-names, like list, like text
+
+  like kernel-value
+
+  mark private
+
+  save quoted, quote(state, 0, value)
+
+  walk universe-names
+    take universe-name
+    save fresh, fresh-level-meta(state)
+    save quoted, instantiate-level(quoted, universe-name, fresh)
+  save empty-environment, make list
+  back evaluate(state, empty-environment, quoted)
 
 # ---- the judgments ----
 task infer
@@ -6467,7 +6784,14 @@ task infer
       fork test, is-equal(ctx/globals/has(name), false)
         hold
           halt 'kernel-type:unknown constant {name}'
-      back inferred-of(ctx/globals/get(name), zero-usage(ctx/level))
+      save constant-type, ctx/globals/get(name)
+      fork test, st/polymorphic-universe-parameters/has(name)
+        hold
+          save constant-type
+            instantiate-level-parameters st
+              constant-type
+              st/polymorphic-universe-parameters/get(name)
+      back inferred-of(constant-type, zero-usage(ctx/level))
     case meta
       link id
       fork test, is-equal(st/meta-type/has(id), false)
@@ -6603,6 +6927,9 @@ task infer
       link pair
       save got, infer(st, ctx, pair)
       save pair-type, force(st, got/type)
+      fork test, is-unequal(kind-of(pair-type), 'sigma')
+        hold
+          save pair-type, whnf(st, pair-type)
       sift pair-type
         case sigma
           link mult
@@ -6623,6 +6950,9 @@ task infer
       link pair
       save got, infer(st, ctx, pair)
       save pair-type, force(st, got/type)
+      fork test, is-unequal(kind-of(pair-type), 'sigma')
+        hold
+          save pair-type, whnf(st, pair-type)
       sift pair-type
         case sigma
           link codomain
@@ -6670,8 +7000,6 @@ task extract-identity
   take given, like kernel-value
 
   like maybe, like identity-info
-
-  mark private
 
   save val, force(st, given)
 
@@ -6814,6 +7142,39 @@ task check
   take given-expected, like kernel-value
 
   like list, like unknown
+
+  fork test, is-above(st/check-depth, 0)
+    hold
+      back check-core(st, ctx, trm, given-expected)
+  save saved-level-mark, level-constraint-mark(st)
+  save st/check-depth, 1
+
+  fork
+    mark unsafe
+    save usage, check-core(st, ctx, trm, given-expected)
+    verify-level-constraints(st)
+    save st/check-depth, 0
+    back usage
+  halt take
+    take problem
+    save st/check-depth, 0
+    level-constraint-undo(st, saved-level-mark)
+    sift problem
+      case failure
+        link note
+        halt '{note}'
+      miss halt 'kernel-fault:check failed unexpectedly'
+  back zero-usage(ctx/level)
+
+task check-core
+  take st, like judge-state
+  take ctx, like context
+  take trm, like kernel-term
+  take given-expected, like kernel-value
+
+  like list, like unknown
+
+  mark private
 
   save st/globals, ctx/globals
   save expected, force(st, given-expected)
@@ -6962,7 +7323,12 @@ task check
               save second-usage, check(st, ctx, second, second-type)
               back add-usage(scale-usage(mult, first-usage), second-usage)
             miss save nothing, 0
-        miss halt 'kernel-type:a pair must be checked against a sigma type'
+        miss
+          save reduced, whnf(st, expected)
+          fork test, is-equal(kind-of(reduced), 'sigma')
+            hold
+              back check(st, ctx, trm, reduced)
+          halt 'kernel-type:a pair must be checked against a sigma type'
   save actual, infer(st, ctx, trm)
   save actual-type, force(st, actual/type)
 
@@ -6977,8 +7343,26 @@ task check
             hold
               back actual/usage
     miss save nothing, 0
+  save st/last-level-error, ''
   fork test, is-equal(subtype(st, ctx/level, actual/type, expected), false)
     hold
+      fork test, is-unequal(st/last-level-error, '')
+        hold
+          save level-detail, st/last-level-error
+          save st/last-level-error, ''
+          halt 'kernel-type:type mismatch: {level-detail} (expected {show-value(st, ctx, expected)}, found {show-value(st, ctx, actual/type)})'
+      save actual-kind, kind-of(actual-type)
+      save expected-kind, kind-of(expected)
+      fork test
+        or and(is-equal(actual-kind, 'type'), is-equal(expected-kind, 'type'))
+          and(is-equal(actual-kind, 'sort'), is-equal(expected-kind, 'sort'))
+        hold
+          save left-level, level-of(actual-type)
+          save right-level, level-of(expected)
+          fork test, leq-level(succ-level(right-level), left-level)
+            hold
+              halt 'kernel-type:type mismatch: universe constraint cycle: cannot satisfy {show-level(left-level)} <= {show-level(right-level)} (expected {show-value(st, ctx, expected)}, found {show-value(st, ctx, actual/type)})'
+          halt 'kernel-type:type mismatch: universe constraint contradiction: cannot satisfy {show-level(left-level)} <= {show-level(right-level)} (expected {show-value(st, ctx, expected)}, found {show-value(st, ctx, actual/type)})'
       halt 'kernel-type:type mismatch:\n  expected {show-value(st, ctx, expected)}\n  found    {show-value(st, ctx, actual/type)}'
   back actual/usage
 

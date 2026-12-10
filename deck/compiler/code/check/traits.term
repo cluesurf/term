@@ -239,29 +239,277 @@ task normalize-trait-type
           bind result, normalize-trait-type(f-result, aliases, add(depth, 1))
     miss back ty
 
-task is-wild-trait-type
-  take ty, like type
-  take free-generics
+# shared substitution table threaded across every parameter and the return type
+# of a trait method so repeated generic pattern variables bind consistently
+form trait-pattern-bindings
+  mark shared
+  link bindings
+    like hash
+      like text
+      like type
+
+# shared set of pattern variable names collected from a mask method signature
+form trait-name-set
+  mark shared
+  link names
     like hash
       like text
       like boolean
+
+task is-gradual-trait-type
+  take given, like type
 
   like boolean
 
   mark private
 
-  sift ty
+  sift given
     case unknown
       back true
     case dynamic
       back true
     case variable
       back true
-    case named
-      link t-name
-      link t-args
-      back and(is-equal(t-args/length, 0), free-generics/has(t-name))
     miss back false
+
+task is-builtin-type-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-equal(name, 'number'), is-equal(name, 'integer'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'size'), is-equal(name, 'float'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'text'), is-equal(name, 'string'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'boolean'), is-equal(name, 'void'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'unit'), is-equal(name, 'bytes'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'list'), is-equal(name, 'hash'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'self'), is-equal(name, 'unknown'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'dynamic'), is-equal(name, 'hold'))
+    hold
+      back true
+  fork test, or(is-equal(name, 'Prop'), is-equal(name, 'prop'))
+    hold
+      back true
+  back false
+
+task collect-known-type-names
+  take program, like list, like statement
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save known-types, make hash
+  walk program
+    take statement-node
+    sift statement-node
+      case record-type
+        save known-types/{name}, true
+      case mask
+        save known-types/{name}, true
+      case native
+        save known-types/{alias}, true
+      miss turn next
+  back known-types
+
+task collect-method-pattern-variables
+  take given, like type
+  take known-types
+    like hash
+      like text
+      like boolean
+  take substitution-map
+    like hash
+      like text
+      like type
+  take output, like trait-name-set
+  take depth, like number
+
+  mark private
+  mark roam
+
+  fork test, is-above(depth, 32)
+    hold
+      back
+  sift given
+    case named
+      link named-text
+      link named-arguments
+      fork test
+        and
+          is-equal(named-arguments/length, 0)
+          and
+            not(is-builtin-type-name(named-text))
+            and
+              not(known-types/has(named-text))
+              not(substitution-map/has(named-text))
+        hold
+          save output/names/{named-text}, true
+      walk named-arguments
+        take argument-type
+        collect-method-pattern-variables
+          argument-type
+          known-types
+          substitution-map
+          output
+          add(depth, 1)
+    case array
+      collect-method-pattern-variables
+        element
+        known-types
+        substitution-map
+        output
+        add(depth, 1)
+    case map
+      collect-method-pattern-variables
+        key
+        known-types
+        substitution-map
+        output
+        add(depth, 1)
+      collect-method-pattern-variables
+        value
+        known-types
+        substitution-map
+        output
+        add(depth, 1)
+    case function
+      walk params
+        take parameter-type
+        collect-method-pattern-variables
+          parameter-type
+          known-types
+          substitution-map
+          output
+          add(depth, 1)
+      collect-method-pattern-variables
+        result
+        known-types
+        substitution-map
+        output
+        add(depth, 1)
+    miss back
+
+# rigid structural equality for types on the actual side (no wildcarding on
+# generic names, so distinct generics `a`, `b`, `c` never match each other)
+task trait-types-equal
+  take left-type, like type
+  take right-type, like type
+  take aliases
+    like hash
+      like text
+      like type
+  take depth, like number
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, is-above(depth, 32)
+    hold
+      back true
+  save left-normal, normalize-trait-type(left-type, aliases, 0)
+  save right-normal, normalize-trait-type(right-type, aliases, 0)
+
+  fork test
+    or(is-gradual-trait-type(left-normal), is-gradual-trait-type(right-normal))
+    hold
+      back true
+  sift left-normal
+    case named
+      link left-name
+      link left-arguments
+      sift right-normal
+        case named
+          link right-name
+          link right-arguments
+          fork test, is-unequal(left-name, right-name)
+            hold
+              back false
+          fork test, is-unequal(left-arguments/length, right-arguments/length)
+            hold
+              back or(is-equal(left-arguments/length, 0), is-equal(right-arguments/length, 0))
+          save position-index, 0
+          walk test
+            hook test, is-below(position-index, left-arguments/length)
+            hook hold
+              fork test
+                not
+                  trait-types-equal
+                    get(left-arguments, position-index)
+                    get(right-arguments, position-index)
+                    aliases
+                    add(depth, 1)
+                hold
+                  back false
+              save position-index, add(position-index, 1)
+          back true
+        miss back false
+    case array
+      link left-element
+      sift right-normal
+        case array
+          link right-element
+          back trait-types-equal(left-element, right-element, aliases, add(depth, 1))
+        miss back false
+    case map
+      link left-key
+      link left-value
+      sift right-normal
+        case map
+          link right-key
+          link right-value
+          back
+            and
+              trait-types-equal(left-key, right-key, aliases, add(depth, 1))
+              trait-types-equal(left-value, right-value, aliases, add(depth, 1))
+        miss back false
+    case function
+      link left-parameters
+      link left-result
+      sift right-normal
+        case function
+          link right-parameters
+          link right-result
+          fork test, is-unequal(left-parameters/length, right-parameters/length)
+            hold
+              back false
+          save position-index, 0
+          walk test
+            hook test, is-below(position-index, left-parameters/length)
+            hook hold
+              fork test
+                not
+                  trait-types-equal
+                    get(left-parameters, position-index)
+                    get(right-parameters, position-index)
+                    aliases
+                    add(depth, 1)
+                hold
+                  back false
+              save position-index, add(position-index, 1)
+          back trait-types-equal(left-result, right-result, aliases, add(depth, 1))
+        miss back false
+    miss back is-equal(left-normal/kind, right-normal/kind)
 
 task trait-types-compatible
   take expected, like type
@@ -270,15 +518,17 @@ task trait-types-compatible
     like hash
       like text
       like type
-  take free-generics
+  take pattern-variables
     like hash
       like text
       like boolean
+  take pattern-bindings, like trait-pattern-bindings
   take depth, like number
 
   like boolean
 
   mark private
+  mark roam
 
   fork test, is-above(depth, 32)
     hold
@@ -287,9 +537,26 @@ task trait-types-compatible
   save y, normalize-trait-type(actual, aliases, 0)
 
   fork test
-    or(is-wild-trait-type(x, free-generics), is-wild-trait-type(y, free-generics))
+    or(is-gradual-trait-type(x), is-gradual-trait-type(y))
     hold
       back true
+  # if `expected` is a mask pattern variable (unbound mask head or method
+  # generic), bind it consistently across every parameter and the return type
+  # so repeated occurrences of `a` MUST match the exact same type
+  sift x
+    case named
+      link x-name
+      link x-args
+      fork test, and(is-equal(x-args/length, 0), pattern-variables/has(x-name))
+        hold
+          fork test, pattern-bindings/bindings/has(x-name)
+            hold
+              save bound-type, pattern-bindings/bindings/get(x-name)
+              back trait-types-equal(bound-type, y, aliases, add(depth, 1))
+          save pattern-bindings/bindings/{x-name}, y
+          back true
+    miss
+      save not-pattern-variable, 0
   sift x
     case named
       link x-name
@@ -310,7 +577,13 @@ task trait-types-compatible
             hook hold
               fork test
                 not
-                  trait-types-compatible(get(x-args, idx), get(y-args, idx), aliases, free-generics, add(depth, 1))
+                  trait-types-compatible
+                    get(x-args, idx)
+                    get(y-args, idx)
+                    aliases
+                    pattern-variables
+                    pattern-bindings
+                    add(depth, 1)
                 hold
                   back false
               save idx, add(idx, 1)
@@ -322,7 +595,13 @@ task trait-types-compatible
         case array
           link y-el
           back
-            trait-types-compatible x-el, y-el, aliases, free-generics, add(depth, 1)
+            trait-types-compatible
+              x-el
+              y-el
+              aliases
+              pattern-variables
+              pattern-bindings
+              add(depth, 1)
         miss back false
     case map
       link x-k
@@ -333,8 +612,20 @@ task trait-types-compatible
           link y-v
           back
             and
-              trait-types-compatible(x-k, y-k, aliases, free-generics, add(depth, 1))
-              trait-types-compatible(x-v, y-v, aliases, free-generics, add(depth, 1))
+              trait-types-compatible
+                x-k
+                y-k
+                aliases
+                pattern-variables
+                pattern-bindings
+                add(depth, 1)
+              trait-types-compatible
+                x-v
+                y-v
+                aliases
+                pattern-variables
+                pattern-bindings
+                add(depth, 1)
         miss back false
     case function
       link x-params
@@ -352,15 +643,23 @@ task trait-types-compatible
             hook hold
               fork test
                 not
-                  trait-types-compatible(get(x-params, idx), get(y-params, idx), aliases, free-generics, add(depth, 1))
+                  trait-types-compatible
+                    get(x-params, idx)
+                    get(y-params, idx)
+                    aliases
+                    pattern-variables
+                    pattern-bindings
+                    add(depth, 1)
                 hold
                   back false
               save idx, add(idx, 1)
           back
-            trait-types-compatible x-result
+            trait-types-compatible
+              x-result
               y-result
               aliases
-              free-generics
+              pattern-variables
+              pattern-bindings
               add(depth, 1)
         miss back false
     miss back is-equal(x/kind, y/kind)
@@ -408,19 +707,119 @@ task find-worn-function
       miss save nothing, 0
   back make none
 
+# check whether an instance method omits any annotation that the mask requires
+task has-omitted-annotation
+  take mask-decl, like mask-task
+  take own-fn, like statement
+
+  like boolean
+
+  mark private
+
+  sift own-fn
+    case function
+      link own-name
+      link own-params
+      link own-body
+      link own-result
+      fork test, is-unequal(own-params/length, mask-decl/signature/params/length)
+        hold
+          back false
+      save position-index, 0
+      walk mask-decl/signature/params
+        take declared-parameter
+        save actual-parameter, get(own-params, position-index)
+        sift declared-parameter/type
+          case some
+            sift actual-parameter/type
+              case none
+                back true
+              case some
+                save annotated-parameter, 0
+          case none
+            save untyped-parameter, 0
+        save position-index, add(position-index, 1)
+      sift mask-decl/signature/result
+        case some
+          sift own-result
+            case none
+              back true
+            case some
+              save annotated-result, 0
+        case none
+          save untyped-result, 0
+      back false
+    miss back false
+
+# extract the inferred type of parameter `position-index` from a function type
+task inferred-parameter-at
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+  take position-index, like number
+
+  like maybe, like type
+
+  mark private
+
+  fork test, not(inferred-signatures/has(function-name))
+    hold
+      back make none
+  sift inferred-signatures/get(function-name)
+    case function
+      link inferred-parameters
+      fork test, is-below(position-index, inferred-parameters/length)
+        hold
+          back make some, bind value, get(inferred-parameters, position-index)
+      back make none
+    miss back make none
+
+# extract the inferred return type from a function type
+task inferred-result-of
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take function-name, like text
+
+  like maybe, like type
+
+  mark private
+
+  fork test, not(inferred-signatures/has(function-name))
+    hold
+      back make none
+  sift inferred-signatures/get(function-name)
+    case function
+      link inferred-parameters
+      link inferred-result
+      back make some, bind value, inferred-result
+    miss back make none
+
 task check-mask-task-signature
   take target, like text
   take mask-name, like text
   take mask-heads, like list, like generic-param
   take target-args, like list, like type
   take mask-args, like list, like type
-  take inst-generics, like list, like generic-param
   take mask-decl, like mask-task
   take own-fn, like statement
   take aliases
     like hash
       like text
       like type
+  take known-types
+    like hash
+      like text
+      like boolean
+  take mask-bindings, like trait-pattern-bindings
+  take inferred-signatures
+    like hash
+      like text
+      like type
+  take use-inferred, like boolean
   take file, like text
   take inst-span, like span
 
@@ -437,8 +836,6 @@ task check-mask-task-signature
       link own-params
       link own-body
       link own-result
-      link own-rw
-      link own-generics
       save wanted, mask-decl/signature/params/length
       save actual, own-params/length
       fork test, is-unequal(actual, wanted)
@@ -456,15 +853,8 @@ task check-mask-task-signature
           bind args, target-args
       save self-ty, normalize-trait-type(self-raw, aliases, 0)
       save subst, make hash
-      save free-generics, make hash
       save self-key, 'self'
       save subst/{self-key}, self-ty
-      walk inst-generics
-        take g
-        save free-generics/{g/name}, true
-      walk own-generics
-        take g
-        save free-generics/{g/name}, true
       fork test
         and is-above(mask-args/length, 0)
           is-equal(mask-heads/length, mask-args/length)
@@ -488,11 +878,53 @@ task check-mask-task-signature
                 save mh, get(mask-heads, hpos)
                 save subst/{mh/name}, ma
             save mi, add(mi, 1)
+      # collect mask-level unbound heads and method-level generic pattern
+      # variables; instance and method own-generics stay RIGID (never wildcards)
+      save pattern-variable-set
+        make trait-name-set
+          bind names, make hash
+      save mask-head-names, make hash
       walk mask-heads
         take mh
         fork test, not(subst/has(mh/name))
           hold
-            save free-generics/{mh/name}, true
+            save pattern-variable-set/names/{mh/name}, true
+            save mask-head-names/{mh/name}, true
+      walk mask-decl/signature/params
+        take dp
+        sift dp/type
+          case some
+            link dt
+            collect-method-pattern-variables
+              dt
+              known-types
+              subst
+              pattern-variable-set
+              0
+          case none
+            save no-parameter-type, 0
+      sift mask-decl/signature/result
+        case some
+          link dr
+          collect-method-pattern-variables
+            dr
+            known-types
+            subst
+            pattern-variable-set
+            0
+        case none
+          save no-result-type, 0
+      # start this method's substitution from any bindings already fixed for
+      # mask-level heads on earlier methods of the same wear
+      save method-bindings
+        make trait-pattern-bindings
+          bind bindings, make hash
+      walk mask-head-names/keys()
+        take head-name
+        fork test, mask-bindings/bindings/has(head-name)
+          hold
+            save method-bindings/bindings/{head-name}
+              mask-bindings/bindings/get(head-name)
       save at, 0
       walk mask-decl/signature/params
         take dp
@@ -500,13 +932,28 @@ task check-mask-task-signature
         sift dp/type
           case some
             link dt
-            sift op/type
+            save actual-parameter-type, op/type
+            sift actual-parameter-type
+              case none
+                fork test, use-inferred
+                  hold
+                    save actual-parameter-type
+                      inferred-parameter-at(inferred-signatures, own-name, at)
+              case some
+                save kept-declared-parameter, 0
+            sift actual-parameter-type
               case some
                 link ot
                 save expected, instantiate-pattern(dt, subst)
                 fork test
                   not
-                    trait-types-compatible(expected, ot, aliases, free-generics, 0)
+                    trait-types-compatible
+                      expected
+                      ot
+                      aliases
+                      pattern-variable-set/names
+                      method-bindings
+                      0
                   hold
                     push diags
                       refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl/name}" takes {show-type(expected)} as "{op/name}", and this one takes {show-type(ot)}', make none)
@@ -518,13 +965,28 @@ task check-mask-task-signature
       sift mask-decl/signature/result
         case some
           link dr
-          sift own-result
+          save actual-result-type, own-result
+          sift actual-result-type
+            case none
+              fork test, use-inferred
+                hold
+                  save actual-result-type
+                    inferred-result-of(inferred-signatures, own-name)
+            case some
+              save kept-declared-result, 0
+          sift actual-result-type
             case some
               link or-ty
               save expected-ret, instantiate-pattern(dr, subst)
               fork test
                 not
-                  trait-types-compatible(expected-ret, or-ty, aliases, free-generics, 0)
+                  trait-types-compatible
+                    expected-ret
+                    or-ty
+                    aliases
+                    pattern-variable-set/names
+                    method-bindings
+                    0
                 hold
                   push diags
                     refusal(make(type-mismatch), where-file, inst-span, '"{target}" wears "{mask-name}", whose "{mask-decl/name}" answers {show-type(expected-ret)}, and this one answers {show-type(or-ty)}', make none)
@@ -532,6 +994,17 @@ task check-mask-task-signature
               save nothing, 0
         case none
           save nothing, 0
+      # persist any mask-level head bindings discovered by this method across
+      # sibling methods of the same (instance, mask) wear
+      walk mask-head-names/keys()
+        take head-name
+        fork test
+          and
+            not(mask-bindings/bindings/has(head-name))
+            method-bindings/bindings/has(head-name)
+          hold
+            save mask-bindings/bindings/{head-name}
+              method-bindings/bindings/get(head-name)
     miss save nothing, 0
   back diags
 
@@ -553,6 +1026,8 @@ task check-traits
   save mask-stmts, make hash
   save aliases, make hash
   save worn-fns, make hash
+  save known-types, collect-known-type-names(program)
+  save empty-inferred, make hash
 
   walk program
     take one
@@ -758,6 +1233,14 @@ task check-traits
               refusal(make(incomplete-instance), file, span, '"{target}" implements "{mask}" but is missing: {join-texts(missing)}', make none)
         # verify method arity and parameter/return type compatibility against the
         # mask and its inherited parents
+        save safe-target-args, make list
+        walk target-args
+          take target-argument
+          push(safe-target-args, target-argument)
+        save safe-mask-args, make list
+        walk mask-args
+          take mask-argument
+          push(safe-mask-args, mask-argument)
         save check-masks, make list
         push(check-masks, mask)
         walk ancestors-to-check
@@ -769,6 +1252,15 @@ task check-traits
             hold
               turn next
           save m-stmt, mask-stmts/get(m-name)
+          save active-mask-args, make list
+          fork test, is-equal(m-name, mask)
+            hold
+              walk safe-mask-args
+                take mask-argument
+                push(active-mask-args, mask-argument)
+          save wear-bindings
+            make trait-pattern-bindings
+              bind bindings, make hash
           sift m-stmt
             case mask
               link m-decl-name
@@ -778,21 +1270,29 @@ task check-traits
               link m-decl-span
               link m-decl-row
               link m-decl-heads
+              save safe-mask-heads, make list
+              walk m-decl-heads
+                take mask-head
+                push(safe-mask-heads, mask-head)
               walk m-decl-tasks
                 take declared
                 sift find-worn-function(worn-fns, target, declared/name, span)
                   case some
                     link found-fn
                     walk
-                      check-mask-task-signature target
+                      check-mask-task-signature
+                        target
                         m-name
-                        m-decl-heads
-                        target-args
-                        mask-args
-                        generics
+                        safe-mask-heads
+                        safe-target-args
+                        active-mask-args
                         declared
                         found-fn
                         aliases
+                        known-types
+                        wear-bindings
+                        empty-inferred
+                        false
                         file
                         span
                       take diag
@@ -825,6 +1325,141 @@ task check-traits
             hold
               push out
                 refusal(make(type-mismatch), file, span, '"{generic/index}" is a mask, not a type: `head {generic/name}, like {generic/index}` bounds nothing. Write `head {generic/name}, need {generic/index}`', make none)
+      miss turn next
+  back out
+
+# post-inference trait signature check: validates instance methods that omitted
+# parameter or return annotations against their mask (and inherited parent masks)
+# using the zonked inferred signatures from `infer-program`, so omitting
+# annotations never bypasses signature checking
+task check-inferred-trait-signatures
+  take program, like list, like statement
+  take file, like text
+  take inferred-signatures
+    like hash
+      like text
+      like type
+
+  like list, like diagnostic
+
+  save out, make list
+  save table, build-search-table(program)
+  save mask-stmts, make hash
+  save aliases, make hash
+  save worn-fns, make hash
+  save has-pair, make hash
+  save known-types, collect-known-type-names(program)
+
+  walk program
+    take statement-node
+    sift statement-node
+      case mask
+        save mask-stmts/{name}, statement-node
+      case record-type
+        sift alias
+          case some
+            link alias-type
+            save aliases/{name}, alias-type
+          case none
+            save no-alias, 0
+      case instance
+        save pair-key, '{mask}:{target}'
+        save has-pair/{pair-key}, true
+      case function
+        sift method
+          case some
+            link method-owner
+            save worn-key, '{method-owner/form}:{method-owner/name}'
+            fork test, not(worn-fns/has(worn-key))
+              hold
+                save bucket, make list
+                save worn-fns/{worn-key}, bucket
+            save bucket-list, worn-fns/get(worn-key)
+            push(bucket-list, statement-node)
+            save worn-fns/{worn-key}, bucket-list
+          case none
+            save not-method, 0
+      miss turn next
+
+  walk program
+    take statement-node
+    sift statement-node
+      case instance
+        fork test, not(mask-stmts/has(mask))
+          hold
+            turn next
+        save safe-target-args, make list
+        walk target-args
+          take target-argument
+          push(safe-target-args, target-argument)
+        save safe-mask-args, make list
+        walk mask-args
+          take mask-argument
+          push(safe-mask-args, mask-argument)
+        save check-masks, make list
+        push(check-masks, mask)
+        walk mask-ancestors(table, mask)
+          take ancestor
+          fork test, has-pair/has('{ancestor}:{target}')
+            hold
+              turn next
+          push(check-masks, ancestor)
+        walk check-masks
+          take current-mask-name
+          fork test, not(mask-stmts/has(current-mask-name))
+            hold
+              turn next
+          save mask-statement, mask-stmts/get(current-mask-name)
+          save active-mask-args, make list
+          fork test, is-equal(current-mask-name, mask)
+            hold
+              walk safe-mask-args
+                take mask-argument
+                push(active-mask-args, mask-argument)
+          save wear-bindings
+            make trait-pattern-bindings
+              bind bindings, make hash
+          sift mask-statement
+            case mask
+              link mask-decl-name
+              link mask-decl-methods
+              link mask-decl-tasks
+              link mask-decl-stub
+              link mask-decl-span
+              link mask-decl-row
+              link mask-decl-heads
+              save safe-mask-heads, make list
+              walk mask-decl-heads
+                take mask-head
+                push(safe-mask-heads, mask-head)
+              walk mask-decl-tasks
+                take declared
+                sift find-worn-function(worn-fns, target, declared/name, span)
+                  case some
+                    link found-function
+                    fork test, has-omitted-annotation(declared, found-function)
+                      hold
+                        walk
+                          check-mask-task-signature
+                            target
+                            current-mask-name
+                            safe-mask-heads
+                            safe-target-args
+                            active-mask-args
+                            declared
+                            found-function
+                            aliases
+                            known-types
+                            wear-bindings
+                            inferred-signatures
+                            true
+                            file
+                            span
+                          take diagnostic-item
+                          push(out, diagnostic-item)
+                  case none
+                    save missing-worn-function, 0
+            miss save not-mask-statement, 0
       miss turn next
   back out
 
