@@ -1,0 +1,420 @@
+# Deterministic in-memory simulated network fabric driven strictly by
+# `simulation-scheduler`, `virtual-clock`, and `fault-mask`.
+#
+# Supports named nodes, symmetric network partitions (`partition-nodes`,
+# `heal-partition`), and deterministic fault injection for packet drops, delays,
+# reordering, duplication, and spontaneous link partitions.
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+  find some
+  find none
+
+load ./simulate
+  find simulation-scheduler
+  find next-range
+  find chance-percent
+  find schedule-timer
+  find check-fault
+  find record-trace
+  find fault-network-drop
+  find fault-network-delay
+  find fault-network-reorder
+  find fault-network-partition
+
+form network-packet
+  link identifier, like number
+  link sender, like text
+  link receiver, like text
+  link topic, like text
+  link payload, like text
+  link sent-milliseconds, like number
+  link deliver-milliseconds, like number
+
+form network-partition
+  link first-node, like text
+  link second-node, like text
+
+form network-statistics
+  mark shared
+  link sent-count, like number
+  link delivered-count, like number
+  link dropped-count, like number
+  link duplicated-count, like number
+  link reordered-count, like number
+  link delayed-count, like number
+  link partition-blocked-count, like number
+
+form simulated-network
+  mark shared
+  link scheduler, like simulation-scheduler
+  link nodes, like list, like text
+  link in-flight, like list, like network-packet
+  link inbox
+    like hash
+      like text
+      like list, like network-packet
+  link partitions, like list, like network-partition
+  link next-packet-identifier, like number
+  link base-latency-milliseconds, like number
+  link jitter-milliseconds, like number
+  link statistics, like network-statistics
+
+task non-negative-integer
+  take value, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(value, 0)
+    hold
+      back 0
+  back value
+
+task make-simulated-network
+  take scheduler, like simulation-scheduler
+  take base-latency-milliseconds, like number, fall 10
+  take jitter-milliseconds, like number, fall 5
+
+  like simulated-network
+
+  save statistics
+    make network-statistics
+      bind sent-count, 0
+      bind delivered-count, 0
+      bind dropped-count, 0
+      bind duplicated-count, 0
+      bind reordered-count, 0
+      bind delayed-count, 0
+      bind partition-blocked-count, 0
+  back
+    make simulated-network
+      bind scheduler, scheduler
+      bind nodes, make list
+      bind in-flight, make list
+      bind inbox, make hash
+      bind partitions, make list
+      bind next-packet-identifier, 1
+      bind base-latency-milliseconds, non-negative-integer(base-latency-milliseconds)
+      bind jitter-milliseconds, non-negative-integer(jitter-milliseconds)
+      bind statistics, statistics
+
+task ensure-node-inbox
+  take network, like simulated-network
+  take node-name, like text
+
+  like list, like network-packet
+
+  mark private
+
+  fork test, not(network/inbox/has(node-name))
+    hold
+      save queue, like list, like network-packet
+        make list
+      network/inbox/set(node-name, queue)
+  fork test, not(contains(network/nodes, node-name))
+    hold
+      network/nodes/push(node-name)
+  back network/inbox/get(node-name)
+
+task register-node
+  take network, like simulated-network
+  take node-name, like text
+
+  like void
+
+  ensure-node-inbox(network, node-name)
+  record-trace(network/scheduler, 'network-node', node-name, 'registered')
+
+task partition-matches
+  take partition, like network-partition
+  take first-node, like text
+  take second-node, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      and(is-equal(partition/first-node, first-node), is-equal(partition/second-node, second-node))
+      and(is-equal(partition/first-node, second-node), is-equal(partition/second-node, first-node))
+
+task is-partitioned
+  take network, like simulated-network
+  take first-node, like text
+  take second-node, like text
+
+  like boolean
+
+  walk network/partitions
+    take partition, like network-partition
+    fork test, partition-matches(partition, first-node, second-node)
+      hold
+        back true
+  back false
+
+task partition-nodes
+  take network, like simulated-network
+  take first-node, like text
+  take second-node, like text
+
+  like void
+
+  fork test, not(is-partitioned(network, first-node, second-node))
+    hold
+      network/partitions/push
+        make network-partition
+          bind first-node, first-node
+          bind second-node, second-node
+      record-trace(network/scheduler, 'network-partition', first-node, 'severed link to {second-node}')
+
+task heal-partition
+  take network, like simulated-network
+  take first-node, like text
+  take second-node, like text
+
+  like void
+
+  save remaining, like list, like network-partition
+    make list
+  walk network/partitions
+    take partition, like network-partition
+    fork test, not(partition-matches(partition, first-node, second-node))
+      hold
+        remaining/push(partition)
+  save network/partitions, remaining
+  record-trace(network/scheduler, 'network-heal', first-node, 'healed link to {second-node}')
+
+task heal-all-partitions
+  take network, like simulated-network
+
+  like void
+
+  save network/partitions, make list
+  record-trace(network/scheduler, 'network-heal', 'network', 'healed all partitions')
+
+task enqueue-packet
+  take network, like simulated-network
+  take sender, like text
+  take receiver, like text
+  take topic, like text
+  take payload, like text
+  take deliver-milliseconds, like number
+
+  like network-packet
+
+  mark private
+
+  save identifier, network/next-packet-identifier
+  save network/next-packet-identifier, add(identifier, 1)
+  save now, network/scheduler/clock/current-milliseconds
+  save packet
+    make network-packet
+      bind identifier, identifier
+      bind sender, sender
+      bind receiver, receiver
+      bind topic, topic
+      bind payload, payload
+      bind sent-milliseconds, now
+      bind deliver-milliseconds, deliver-milliseconds
+  network/in-flight/push(packet)
+  schedule-timer(network/scheduler/clock, non-negative-integer(subtract(deliver-milliseconds, now)), 'deliver:{identifier}')
+  back packet
+
+# Sends a packet across the deterministic simulated network. Returns true if the
+# packet entered flight, or false if blocked by a partition or dropped by fault injection.
+task send-packet
+  take network, like simulated-network
+  take sender, like text
+  take receiver, like text
+  take topic, like text
+  take payload, like text
+
+  like boolean
+
+  ensure-node-inbox(network, sender)
+  ensure-node-inbox(network, receiver)
+  save network/statistics/sent-count, add(network/statistics/sent-count, 1)
+
+  # 1. Explicit or fault-injected network partition check
+  save link-severed, is-partitioned(network, sender, receiver)
+  fork test, not(link-severed)
+    hold
+      fork test, check-fault(network/scheduler, fault-network-partition, sender, 'to={receiver} topic={topic}')
+        hold
+          save link-severed, true
+  fork test, link-severed
+    hold
+      save network/statistics/partition-blocked-count, add(network/statistics/partition-blocked-count, 1)
+      record-trace(network/scheduler, 'network-blocked', sender, 'partitioned from {receiver} topic={topic}')
+      back false
+
+  # 2. Deterministic packet drop fault
+  fork test, check-fault(network/scheduler, fault-network-drop, sender, 'to={receiver} topic={topic}')
+    hold
+      save network/statistics/dropped-count, add(network/statistics/dropped-count, 1)
+      back false
+
+  # 3. Deterministic latency + jitter + delay fault + reorder/duplication fault
+  save now, network/scheduler/clock/current-milliseconds
+  save jitter, next-range(network/scheduler/random, 0, network/jitter-milliseconds)
+  save latency, add(network/base-latency-milliseconds, jitter)
+  fork test, check-fault(network/scheduler, fault-network-delay, sender, 'to={receiver} topic={topic}')
+    hold
+      save extra-delay, next-range(network/scheduler/random, 50, 400)
+      save latency, add(latency, extra-delay)
+      save network/statistics/delayed-count, add(network/statistics/delayed-count, 1)
+
+  save deliver-time, add(now, latency)
+  save reordered, check-fault(network/scheduler, fault-network-reorder, sender, 'to={receiver} topic={topic}')
+  fork test, reordered
+    hold
+      save shift, next-range(network/scheduler/random, 15, 120)
+      save deliver-time, add(deliver-time, shift)
+      save network/statistics/reordered-count, add(network/statistics/reordered-count, 1)
+      # Deterministic duplicate delivery on reorder fault when sub-roll triggers
+      fork test, chance-percent(network/scheduler/random, 50)
+        hold
+          save duplicate-time, add(deliver-time, next-range(network/scheduler/random, 1, 25))
+          enqueue-packet(network, sender, receiver, topic, payload, duplicate-time)
+          save network/statistics/duplicated-count, add(network/statistics/duplicated-count, 1)
+
+  save packet, enqueue-packet(network, sender, receiver, topic, payload, deliver-time)
+  record-trace(network/scheduler, 'network-send', sender, 'id={packet/identifier} to={receiver} topic={topic} deliver={deliver-time}ms')
+  back true
+
+# Delivers every in-flight packet whose deliver-milliseconds <= clock now into its
+# receiver inbox in deterministic (deliver-milliseconds, identifier) order.
+task deliver-due-packets
+  take network, like simulated-network
+
+  like number
+
+  save now, network/scheduler/clock/current-milliseconds
+  save due, like list, like network-packet
+    make list
+  save remaining, like list, like network-packet
+    make list
+
+  walk network/in-flight
+    take packet, like network-packet
+    fork test, is-maximum(packet/deliver-milliseconds, now)
+      hold
+        due/push(packet)
+      miss
+        remaining/push(packet)
+  save network/in-flight, remaining
+
+  # Selection sort by (deliver-milliseconds, identifier) for provably bounded deterministic order
+  save count, due/length
+  save outer-index, 0
+  walk test
+    hook test, is-below(outer-index, count)
+    hook hold
+      save best-index, outer-index
+      save inner-index, add(outer-index, 1)
+      walk test
+        hook test, is-below(inner-index, count)
+        hook hold
+          save best-packet, get(due, best-index)
+          save candidate-packet, get(due, inner-index)
+          save is-earlier
+            or
+              is-below(candidate-packet/deliver-milliseconds, best-packet/deliver-milliseconds)
+              and
+                is-equal(candidate-packet/deliver-milliseconds, best-packet/deliver-milliseconds)
+                is-below(candidate-packet/identifier, best-packet/identifier)
+          fork test, is-earlier
+            hold
+              save best-index, inner-index
+          save inner-index, add(inner-index, 1)
+      fork test, is-unequal(best-index, outer-index)
+        hold
+          save swap-packet, get(due, outer-index)
+          due/set(outer-index, get(due, best-index))
+          due/set(best-index, swap-packet)
+      save outer-index, add(outer-index, 1)
+
+  save delivered, 0
+  walk due
+    take packet, like network-packet
+    fork test, is-partitioned(network, packet/sender, packet/receiver)
+      hold
+        save network/statistics/partition-blocked-count, add(network/statistics/partition-blocked-count, 1)
+        record-trace(network/scheduler, 'network-blocked', packet/receiver, 'dropped in-flight id={packet/identifier} during partition')
+      miss
+        save queue, ensure-node-inbox(network, packet/receiver)
+        queue/push(packet)
+        save delivered, add(delivered, 1)
+        save network/statistics/delivered-count, add(network/statistics/delivered-count, 1)
+        record-trace(network/scheduler, 'network-deliver', packet/receiver, 'id={packet/identifier} from={packet/sender} topic={packet/topic}')
+  back delivered
+
+task receive-packet
+  take network, like simulated-network
+  take node-name, like text
+
+  like maybe, like network-packet
+
+  save queue, ensure-node-inbox(network, node-name)
+  fork test, is-equal(queue/length, 0)
+    hold
+      back make none
+  save first, get(queue, 0)
+  save shifted, like list, like network-packet
+    make list
+  save index, 1
+  walk test
+    hook test, is-below(index, queue/length)
+    hook hold
+      shifted/push(get(queue, index))
+      save index, add(index, 1)
+  network/inbox/set(node-name, shifted)
+  back make some, bind value, first
+
+task receive-all-packets
+  take network, like simulated-network
+  take node-name, like text
+
+  like list, like network-packet
+
+  save queue, ensure-node-inbox(network, node-name)
+  save drained, like list, like network-packet
+    make list
+  walk queue
+    take packet, like network-packet
+    drained/push(packet)
+  save empty-queue, like list, like network-packet
+    make list
+  network/inbox/set(node-name, empty-queue)
+  back drained
+
+task pending-packet-count
+  take network, like simulated-network
+
+  like number
+
+  back network/in-flight/length
+
+task next-packet-delivery-milliseconds
+  take network, like simulated-network
+
+  like number
+
+  save earliest, -1
+  walk network/in-flight
+    take packet, like network-packet
+    fork test, or(is-below(earliest, 0), is-below(packet/deliver-milliseconds, earliest))
+      hold
+        save earliest, packet/deliver-milliseconds
+  back earliest

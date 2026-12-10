@@ -1,0 +1,441 @@
+# Deterministic in-memory virtual filesystem (VFS) with buffered page cache vs
+# `sync-file` durable state, atomic rename, deterministic torn writes, I/O errors,
+# fsync loss, and `crash-and-reboot` recovery simulation.
+
+load @term/base/list
+  find list
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find char-count
+  find substring
+
+load ./simulate
+  find simulation-scheduler
+  find next-range
+  find check-fault
+  find record-trace
+  find fault-file-torn-write
+  find fault-file-io-error
+  find fault-file-fsync-loss
+  find fault-node-crash
+
+form file-entry
+  mark shared
+  link path, like text
+  link content, like text
+  link synced-content, like text
+  link synced-exists, like boolean
+  link dirty, like boolean
+  link deleted-unsynced, like boolean
+
+form file-operation-result
+  link ok, like boolean
+  link value, like text
+  link error-kind, like text
+  link bytes-written, like number
+
+form filesystem-statistics
+  mark shared
+  link write-count, like number
+  link read-count, like number
+  link sync-count, like number
+  link rename-count, like number
+  link delete-count, like number
+  link torn-write-count, like number
+  link io-error-count, like number
+  link fsync-loss-count, like number
+  link crash-count, like number
+
+form simulated-filesystem
+  mark shared
+  link scheduler, like simulation-scheduler
+  link node-name, like text
+  link files
+    like hash
+      like text
+      like file-entry
+  link statistics, like filesystem-statistics
+
+task make-file-ok
+  take value, like text
+  take bytes-written, like number
+
+  like file-operation-result
+
+  mark private
+
+  back
+    make file-operation-result
+      bind ok, true
+      bind value, value
+      bind error-kind, ''
+      bind bytes-written, bytes-written
+
+task make-file-error
+  take error-kind, like text
+  take value, like text
+  take bytes-written, like number
+
+  like file-operation-result
+
+  mark private
+
+  back
+    make file-operation-result
+      bind ok, false
+      bind value, value
+      bind error-kind, error-kind
+      bind bytes-written, bytes-written
+
+task make-simulated-filesystem
+  take scheduler, like simulation-scheduler
+  take node-name, like text, fall 'node-0'
+
+  like simulated-filesystem
+
+  save statistics
+    make filesystem-statistics
+      bind write-count, 0
+      bind read-count, 0
+      bind sync-count, 0
+      bind rename-count, 0
+      bind delete-count, 0
+      bind torn-write-count, 0
+      bind io-error-count, 0
+      bind fsync-loss-count, 0
+      bind crash-count, 0
+  back
+    make simulated-filesystem
+      bind scheduler, scheduler
+      bind node-name, node-name
+      bind files, make hash
+      bind statistics, statistics
+
+# Writes `content` to `path` in the buffered page cache. Must call `sync-file` to
+# make it durable across `crash-and-reboot`. Injects `file-io-error` and
+# `file-torn-write` (partial prefix write) when active in `fault-mask`.
+task write-file
+  take filesystem, like simulated-filesystem
+  take path, like text
+  take content, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/write-count, add(filesystem/statistics/write-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-io-error, filesystem/node-name, 'write {path}')
+    hold
+      save filesystem/statistics/io-error-count, add(filesystem/statistics/io-error-count, 1)
+      back make-file-error('io-error', '', 0)
+
+  save total-length, char-count(content)
+  save written-content, content
+  save was-torn, false
+  fork test, check-fault(filesystem/scheduler, fault-file-torn-write, filesystem/node-name, 'write {path}')
+    hold
+      save was-torn, true
+      save filesystem/statistics/torn-write-count, add(filesystem/statistics/torn-write-count, 1)
+      save cut-length, 0
+      fork test, is-above(total-length, 1)
+        hold
+          save cut-length, next-range(filesystem/scheduler/random, 1, subtract(total-length, 1))
+      save written-content, substring(content, 0, cut-length)
+      record-trace(filesystem/scheduler, 'file-torn-write', filesystem/node-name, 'path={path} cut={cut-length}/{total-length}')
+
+  fork test, filesystem/files/has(path)
+    hold
+      save entry, filesystem/files/get(path)
+      save entry/content, written-content
+      save entry/dirty, true
+      save entry/deleted-unsynced, false
+    miss
+      filesystem/files/set
+        path
+        make file-entry
+          bind path, path
+          bind content, written-content
+          bind synced-content, ''
+          bind synced-exists, false
+          bind dirty, true
+          bind deleted-unsynced, false
+
+  save written-length, char-count(written-content)
+  fork test, was-torn
+    hold
+      back make-file-error('torn-write', written-content, written-length)
+  record-trace(filesystem/scheduler, 'file-write', filesystem/node-name, 'path={path} bytes={written-length}')
+  back make-file-ok(written-content, written-length)
+
+# Appends `suffix` to `path`. On a torn-write fault, preserves the prior file prefix
+# and truncates only the appended tail, matching real partial append corruption.
+task append-file
+  take filesystem, like simulated-filesystem
+  take path, like text
+  take suffix, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/write-count, add(filesystem/statistics/write-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-io-error, filesystem/node-name, 'append {path}')
+    hold
+      save filesystem/statistics/io-error-count, add(filesystem/statistics/io-error-count, 1)
+      back make-file-error('io-error', '', 0)
+
+  save prefix, ''
+  fork test, filesystem/files/has(path)
+    hold
+      save existing-entry, filesystem/files/get(path)
+      fork test, not(existing-entry/deleted-unsynced)
+        hold
+          save prefix, existing-entry/content
+
+  save suffix-length, char-count(suffix)
+  save appended, suffix
+  save was-torn, false
+  fork test, check-fault(filesystem/scheduler, fault-file-torn-write, filesystem/node-name, 'append {path}')
+    hold
+      save was-torn, true
+      save filesystem/statistics/torn-write-count, add(filesystem/statistics/torn-write-count, 1)
+      save cut-length, 0
+      fork test, is-above(suffix-length, 1)
+        hold
+          save cut-length, next-range(filesystem/scheduler/random, 1, subtract(suffix-length, 1))
+      save appended, substring(suffix, 0, cut-length)
+      record-trace(filesystem/scheduler, 'file-torn-write', filesystem/node-name, 'append path={path} cut={cut-length}/{suffix-length}')
+
+  save combined, '{prefix}{appended}'
+  fork test, filesystem/files/has(path)
+    hold
+      save entry, filesystem/files/get(path)
+      save entry/content, combined
+      save entry/dirty, true
+      save entry/deleted-unsynced, false
+    miss
+      filesystem/files/set
+        path
+        make file-entry
+          bind path, path
+          bind content, combined
+          bind synced-content, ''
+          bind synced-exists, false
+          bind dirty, true
+          bind deleted-unsynced, false
+
+  save written-length, char-count(appended)
+  fork test, was-torn
+    hold
+      back make-file-error('torn-write', combined, written-length)
+  record-trace(filesystem/scheduler, 'file-append', filesystem/node-name, 'path={path} bytes={written-length}')
+  back make-file-ok(combined, written-length)
+
+task read-file
+  take filesystem, like simulated-filesystem
+  take path, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/read-count, add(filesystem/statistics/read-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-io-error, filesystem/node-name, 'read {path}')
+    hold
+      save filesystem/statistics/io-error-count, add(filesystem/statistics/io-error-count, 1)
+      back make-file-error('io-error', '', 0)
+
+  fork test, not(filesystem/files/has(path))
+    hold
+      back make-file-error('not-found', '', 0)
+  save entry, filesystem/files/get(path)
+  fork test, entry/deleted-unsynced
+    hold
+      back make-file-error('not-found', '', 0)
+  back make-file-ok(entry/content, char-count(entry/content))
+
+task file-exists
+  take filesystem, like simulated-filesystem
+  take path, like text
+
+  like boolean
+
+  fork test, not(filesystem/files/has(path))
+    hold
+      back false
+  save entry, filesystem/files/get(path)
+  back not(entry/deleted-unsynced)
+
+# Persists buffered page-cache state to durable storage (`fsync`). If `file-fsync-loss`
+# triggers, reports error and leaves durable state unchanged.
+task sync-file
+  take filesystem, like simulated-filesystem
+  take path, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/sync-count, add(filesystem/statistics/sync-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-fsync-loss, filesystem/node-name, 'sync {path}')
+    hold
+      save filesystem/statistics/fsync-loss-count, add(filesystem/statistics/fsync-loss-count, 1)
+      back make-file-error('fsync-loss', '', 0)
+
+  fork test, not(filesystem/files/has(path))
+    hold
+      back make-file-error('not-found', '', 0)
+  save entry, filesystem/files/get(path)
+  fork test, entry/deleted-unsynced
+    hold
+      filesystem/files/remove(path)
+      record-trace(filesystem/scheduler, 'file-sync', filesystem/node-name, 'durable delete {path}')
+      back make-file-ok('', 0)
+  save entry/synced-content, entry/content
+  save entry/synced-exists, true
+  save entry/dirty, false
+  record-trace(filesystem/scheduler, 'file-sync', filesystem/node-name, 'durable {path} bytes={char-count(entry/synced-content)}')
+  back make-file-ok(entry/synced-content, char-count(entry/synced-content))
+
+# Atomically replaces `target-path` with `source-path`. The target inherits any
+# previously synced durability until `sync-file(filesystem, target-path)` persists
+# the renamed version.
+task rename-atomic
+  take filesystem, like simulated-filesystem
+  take source-path, like text
+  take target-path, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/rename-count, add(filesystem/statistics/rename-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-io-error, filesystem/node-name, 'rename {source-path} -> {target-path}')
+    hold
+      save filesystem/statistics/io-error-count, add(filesystem/statistics/io-error-count, 1)
+      back make-file-error('io-error', '', 0)
+
+  fork test, not(filesystem/files/has(source-path))
+    hold
+      back make-file-error('not-found', '', 0)
+  save source-entry, filesystem/files/get(source-path)
+  fork test, source-entry/deleted-unsynced
+    hold
+      back make-file-error('not-found', '', 0)
+
+  save moved-content, source-entry/content
+  fork test, source-entry/synced-exists
+    hold
+      save source-entry/deleted-unsynced, true
+      save source-entry/dirty, true
+    miss
+      filesystem/files/remove(source-path)
+
+  fork test, filesystem/files/has(target-path)
+    hold
+      save target-entry, filesystem/files/get(target-path)
+      save target-entry/content, moved-content
+      save target-entry/dirty, true
+      save target-entry/deleted-unsynced, false
+    miss
+      filesystem/files/set
+        target-path
+        make file-entry
+          bind path, target-path
+          bind content, moved-content
+          bind synced-content, ''
+          bind synced-exists, false
+          bind dirty, true
+          bind deleted-unsynced, false
+  record-trace(filesystem/scheduler, 'file-rename', filesystem/node-name, '{source-path} -> {target-path}')
+  back make-file-ok(moved-content, char-count(moved-content))
+
+task delete-file
+  take filesystem, like simulated-filesystem
+  take path, like text
+
+  like file-operation-result
+
+  save filesystem/statistics/delete-count, add(filesystem/statistics/delete-count, 1)
+  fork test, check-fault(filesystem/scheduler, fault-file-io-error, filesystem/node-name, 'delete {path}')
+    hold
+      save filesystem/statistics/io-error-count, add(filesystem/statistics/io-error-count, 1)
+      back make-file-error('io-error', '', 0)
+
+  fork test, not(filesystem/files/has(path))
+    hold
+      back make-file-error('not-found', '', 0)
+  save entry, filesystem/files/get(path)
+  fork test, entry/deleted-unsynced
+    hold
+      back make-file-error('not-found', '', 0)
+  fork test, entry/synced-exists
+    hold
+      save entry/deleted-unsynced, true
+      save entry/dirty, true
+    miss
+      filesystem/files/remove(path)
+  record-trace(filesystem/scheduler, 'file-delete', filesystem/node-name, 'deleted {path}')
+  back make-file-ok('', 0)
+
+# Simulates sudden power loss and reboot: discards all unsynced writes and unsynced
+# deletions, restoring every file to its last `sync-file`-durable state. Returns the
+# number of files whose unsynced state was lost or reverted.
+task crash-and-reboot
+  take filesystem, like simulated-filesystem
+
+  like number
+
+  save filesystem/statistics/crash-count, add(filesystem/statistics/crash-count, 1)
+  save lost-count, 0
+  save paths-to-remove, like list, like text
+    make list
+
+  walk filesystem/files/keys()
+    take path, like text
+    fork test, filesystem/files/has(path)
+      hold
+        save entry, filesystem/files/get(path)
+        fork test, not(entry/synced-exists)
+          hold
+            paths-to-remove/push(path)
+            save lost-count, add(lost-count, 1)
+          miss
+            fork test, or(entry/dirty, entry/deleted-unsynced)
+              hold
+                save entry/content, entry/synced-content
+                save entry/dirty, false
+                save entry/deleted-unsynced, false
+                save lost-count, add(lost-count, 1)
+
+  walk paths-to-remove
+    take path, like text
+    filesystem/files/remove(path)
+
+  record-trace(filesystem/scheduler, 'node-crash', filesystem/node-name, 'rebooted lost-dirty-files={lost-count}')
+  back lost-count
+
+# Triggers a deterministic node crash only when `fault-node-crash` is active in the
+# fault mask at the current step. Returns true if a crash occurred.
+task maybe-crash-and-reboot
+  take filesystem, like simulated-filesystem
+  take detail, like text, fall 'checkpoint'
+
+  like boolean
+
+  fork test, check-fault(filesystem/scheduler, fault-node-crash, filesystem/node-name, detail)
+    hold
+      crash-and-reboot(filesystem)
+      back true
+  back false
+
+task list-file-paths
+  take filesystem, like simulated-filesystem
+
+  like list, like text
+
+  save visible, like list, like text
+    make list
+  walk filesystem/files/keys()
+    take path, like text
+    fork test, file-exists(filesystem, path)
+      hold
+        visible/push(path)
+  back sort(visible, from-texts)
