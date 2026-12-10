@@ -1829,6 +1829,62 @@ task cst-first-line
         case none
           back -1
 
+task cst-last-line
+  take value, like node
+  take budget, like number, fall 256
+
+  like number
+
+  mark private
+
+  fork test, is-below(budget, 1)
+    hold
+      back -1
+
+  sift value
+    case group
+      save latest, -1
+      walk nodes
+        take child
+        save line, cst-last-line(child, subtract(budget, 1))
+        fork test, is-above(line, latest)
+          hold
+            save latest, line
+      back latest
+    case name
+      save latest, -1
+      walk parts
+        take part
+        save line, cst-last-line(part, subtract(budget, 1))
+        fork test, is-above(line, latest)
+          hold
+            save latest, line
+      back latest
+    case chunk
+      back span/end/line
+    case text
+      save latest, -1
+      walk parts
+        take part
+        save line, cst-last-line(part, subtract(budget, 1))
+        fork test, is-above(line, latest)
+          hold
+            save latest, line
+      back latest
+    case integer
+      back span/end/line
+    case decimal
+      back span/end/line
+    case radix
+      back span/end/line
+    case interpolation
+      sift group
+        case some
+          link inner
+          back cst-last-line(inner, subtract(budget, 1))
+        case none
+          back -1
+
 # Collect every identifier referenced inside a CST subtree (including path
 # segments like `foo/bar` and `{...}` text interpolations) into a shared set.
 # Plain string literal `case chunk` tokens are NEVER marked reachable so string
@@ -2277,62 +2333,235 @@ task filter-load-block
     push(out, find-line)
   back join(out, '\n')
 
-# Extract declared local aliases (`name <alias>` or `find <symbol>`) from a
-# `dock` CST group without scanning module path literals or keywords.
-task collect-dock-aliases
-  take dock-cst, like node
-  take out, like name-set
+# Slice the exact source line range of a CST entry relative to its enclosing block.
+task cst-entry-slice
+  take lines, like list, like text
+  take entry-cst, like node
+  take block-start-line, like number
+
+  like text
 
   mark private
+
+  save first-line, cst-first-line(entry-cst)
+  fork test, is-below(first-line, 0)
+    hold
+      back ''
+  save relative-start, subtract(first-line, block-start-line)
+  fork test, or(is-below(relative-start, 0), is-minimum(relative-start, lines/length))
+    hold
+      back ''
+  save last-line, cst-last-line(entry-cst)
+  save relative-end, subtract(last-line, block-start-line)
+  fork test, is-below(relative-end, relative-start)
+    hold
+      save relative-end, relative-start
+  fork test, is-minimum(relative-end, lines/length)
+    hold
+      save relative-end, subtract(lines/length, 1)
+  back slice-lines(lines, relative-start, relative-end)
+
+# Filter one nested `load <module>` entry inside a `dock` block, keeping the
+# entire multi-line entry when its module alias is reachable or filtering its
+# `find` sub-entries by reachability. Returns `''` when zero bindings are needed.
+task filter-dock-load-entry
+  take lines, like list, like text
+  take load-cst, like node
+  take block-start-line, like number
+  take reachable, like name-set
+
+  like text
+
+  mark private
+
+  save full-slice, cst-entry-slice(lines, load-cst, block-start-line)
+  fork test, is-equal(full-slice, '')
+    hold
+      back ''
+  save alias, load-block-alias(load-cst)
+  fork test, and(is-unequal(alias, ''), has-name(reachable, alias))
+    hold
+      back full-slice
+  save first-line, cst-first-line(load-cst)
+  save load-start, subtract(first-line, block-start-line)
+  save head-line, get(lines, load-start)
+  save meta-slices, make list
+  save kept-finds, make list
+  save total-finds, 0
+
+  sift load-cst
+    case group
+      save sub-index, 0
+      walk nodes
+        take sub-child
+        fork test, is-minimum(sub-index, 2)
+          hold
+            sift cst-head-name(sub-child)
+              case some
+                link sub-head
+                fork test, is-equal(sub-head, 'find')
+                  hold
+                    save total-finds, add(total-finds, 1)
+                    save local-name, load-find-local-name(sub-child)
+                    fork test, and(is-unequal(local-name, ''), has-name(reachable, local-name))
+                      hold
+                        save find-start, subtract(cst-first-line(sub-child), block-start-line)
+                        fork test, is-above(find-start, load-start)
+                          hold
+                            save find-slice, cst-entry-slice(lines, sub-child, block-start-line)
+                            fork test, is-unequal(find-slice, '')
+                              hold
+                                push(kept-finds, find-slice)
+                          miss
+                            push(kept-finds, '')
+                  miss
+                    fork test
+                      or is-equal(sub-head, 'base')
+                        or(is-equal(sub-head, 'mark'), is-equal(sub-head, 'note'))
+                      hold
+                        save meta-start, subtract(cst-first-line(sub-child), block-start-line)
+                        fork test, is-above(meta-start, load-start)
+                          hold
+                            save meta-slice, cst-entry-slice(lines, sub-child, block-start-line)
+                            fork test, is-unequal(meta-slice, '')
+                              hold
+                                push(meta-slices, meta-slice)
+              case none
+                0
+        save sub-index, add(sub-index, 1)
+    miss back ''
+  fork test, is-equal(total-finds, 0)
+    hold
+      back ''
+  fork test, is-equal(kept-finds/length, 0)
+    hold
+      back ''
+  fork test, is-equal(kept-finds/length, total-finds)
+    hold
+      back full-slice
+  save output, make list
+  push(output, head-line)
+  walk meta-slices
+    take meta-slice
+    push(output, meta-slice)
+  walk kept-finds
+    take find-slice
+    fork test, is-unequal(find-slice, '')
+      hold
+        push(output, find-slice)
+  back join(output, '\n')
+
+# Filter a `dock <kind>` block to keep the header and ONLY child entries whose
+# declared local alias or `find` local name(s) are in `reachable` (filtering
+# nested `load` blocks with `find` lines too, keeping multi-line entries intact
+# by CST line range). Returns `''` when zero children are reachable.
+task filter-dock-block
+  take block-text, like text
+  take dock-cst, like node
+  take reachable, like name-set
+
+  like text
+
+  mark private
+
+  save lines, split(block-text, '\n')
+  fork test, is-equal(lines/length, 0)
+    hold
+      back ''
+  save head-line, get(lines, 0)
+  save block-start-line, cst-first-line(dock-cst)
+  fork test, is-below(block-start-line, 0)
+    hold
+      back ''
+  save meta-entries, make list
+  save kept-entries, make list
+  save all-unchanged, true
+  save has-inline-child, false
 
   sift dock-cst
     case group
       save index, 0
       walk nodes
         take child
-        fork test, is-minimum(index, 1)
+        fork test, is-minimum(index, 2)
           hold
+            save child-first-line, cst-first-line(child)
+            fork test, is-equal(child-first-line, block-start-line)
+              hold
+                save has-inline-child, true
             sift cst-head-name(child)
               case some
                 link head
                 fork test, is-equal(head, 'name')
                   hold
+                    save kept-name, false
                     sift cst-child-head(child, 1)
                       case some
                         link alias
-                        mark-name(out, alias)
+                        fork test, and(is-unequal(alias, ''), has-name(reachable, alias))
+                          hold
+                            save entry-slice, cst-entry-slice(lines, child, block-start-line)
+                            fork test, is-unequal(entry-slice, '')
+                              hold
+                                save kept-name, true
+                                push(kept-entries, entry-slice)
                       case none
                         0
-                fork test, is-equal(head, 'load')
-                  hold
-                    save alias, load-block-alias(child)
-                    fork test, is-unequal(alias, '')
+                    fork test, not(kept-name)
                       hold
-                        mark-name(out, alias)
-                    sift child
-                      case group
-                        save sub-index, 0
-                        walk nodes
-                          take sub-child
-                          fork test, is-minimum(sub-index, 2)
-                            hold
-                              sift cst-head-name(sub-child)
-                                case some
-                                  link sub-head
-                                  fork test, is-equal(sub-head, 'find')
-                                    hold
-                                      save found-name, load-find-local-name(sub-child)
-                                      fork test, is-unequal(found-name, '')
-                                        hold
-                                          mark-name(out, found-name)
-                                case none
-                                  0
-                          save sub-index, add(sub-index, 1)
-                      miss 0
+                        save all-unchanged, false
+                  miss
+                    fork test, is-equal(head, 'load')
+                      hold
+                        save raw-slice, cst-entry-slice(lines, child, block-start-line)
+                        save filtered-entry
+                          filter-dock-load-entry(lines, child, block-start-line, reachable)
+                        fork test, is-unequal(filtered-entry, '')
+                          hold
+                            push(kept-entries, filtered-entry)
+                            fork test, is-unequal(filtered-entry, raw-slice)
+                              hold
+                                save all-unchanged, false
+                          miss
+                            save all-unchanged, false
+                      miss
+                        fork test, or(is-equal(head, 'mark'), is-equal(head, 'note'))
+                          hold
+                            fork test, is-above(child-first-line, block-start-line)
+                              hold
+                                save meta-slice, cst-entry-slice(lines, child, block-start-line)
+                                fork test, is-unequal(meta-slice, '')
+                                  hold
+                                    push(meta-entries, meta-slice)
+                          miss
+                            save all-unchanged, false
               case none
-                0
+                save all-unchanged, false
         save index, add(index, 1)
-    miss 0
+    miss back ''
+  fork test, is-equal(kept-entries/length, 0)
+    hold
+      back ''
+  fork test, all-unchanged
+    hold
+      back block-text
+  fork test, has-inline-child
+    hold
+      sift cst-child-head(dock-cst, 1)
+        case some
+          link dock-kind
+          save head-line, 'dock {dock-kind}'
+        case none
+          save head-line, 'dock'
+  save output, make list
+  push(output, head-line)
+  walk meta-entries
+    take meta-entry
+    push(output, meta-entry)
+  walk kept-entries
+    take kept-entry
+    push(output, kept-entry)
+  back join(output, '\n')
 
 # Whether a `bear` or `suit` top-level declaration is reachable from any client
 # symbol already in `reachable`. A `suit <type>` is reachable only when its
@@ -2651,20 +2880,14 @@ task split-client-entry
         turn next
     fork test, is-equal(block/kind, 'dock')
       hold
-        save kept-dock, false
         fork test, node-by-line/has(block/start-line)
           hold
             save dock-cst, node-by-line/get(block/start-line)
-            save dock-aliases, make-name-set()
-            collect-dock-aliases(dock-cst, dock-aliases)
-            walk dock-aliases/items/entries()
-              take entry
-              fork test, has-name(reachable, entry/first)
-                hold
-                  save kept-dock, true
-        fork test, kept-dock
-          hold
-            push(out-blocks, block/text)
+            save filtered-dock
+              filter-dock-block(block/text, dock-cst, reachable)
+            fork test, is-unequal(filtered-dock, '')
+              hold
+                push(out-blocks, filtered-dock)
         save idx, add(idx, 1)
         turn next
     fork test, rewritten-hook/has(idx)
