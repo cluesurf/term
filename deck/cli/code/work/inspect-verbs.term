@@ -8,7 +8,19 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find ends-with
   find contains, name text-contains
+  find index-of
+  find substring
+  find char-count
+  find char-code-at
+
+load @term/base/file/blocking
+  find exists, name inspect-path-exists
+  find stat, name inspect-path-stat
+
+load @term/base/path
+  find resolve-path, name inspect-resolve-path
 
 load @term/cli/work/tint
   find log-good
@@ -225,6 +237,11 @@ task is-boot-value-flag
     hold
       back true
   fork test
+    or is-equal(token, '--sandbox')
+      or(is-equal(token, '--allow-read'), is-equal(token, '--allow-write'))
+    hold
+      back true
+  fork test
     or is-equal(token, '--format')
       or(is-equal(token, '-F'), or(is-equal(token, '--log-level'), or(is-equal(token, '--log-format'), or(is-equal(token, '--log-scope'), is-equal(token, '--color')))))
     hold
@@ -379,33 +396,744 @@ task boot-slots-for
       bind mode, effective-mode
       bind entry, effective-entry
 
-# `term boot [mode] [entry]`: compile and run the app, in development (`moon`,
-# `dev`, `development`, the default) or
-# production (`star`, `prod`, `production`). line.ts's mapping: the program's
-# arguments are every word after a
-# literal `--` in the process argument vector, and `callBoot` reads the mode and the
-# entry itself (`bootMode`). The
-# bare extras line.ts also passed (`term boot dev cli.tree show`) never reach here:
-# the dispatcher refuses a word no
-# take holds. No tint, catch or exit of its own: a throw reaches dispatch.tree
-# `fail-line` (decision 005 of
-# cli-in-term)
-#
-# line.ts left a flag that was not given undefined, and callBoot tells undefined
-# apart for four of them: `mode ===
-# undefined` skips bootMode, `env ?? 'node'`, `port ?? findFreePort`, and an entry
-# reaches bootMode as none. Those
-# four are maybes (decision cli-in-term/008 part 1), handed on in the typed boot ask
-# as the maybes they are (item
-# term-self-host-001-2098), so an absent `--env` is none and callBoot boots for node
-# (`term mark list`, verb-pair row
-# 100). `remote`, `remote-token` and `out` are read only for truth, so the empty
-# text is their absence and they stay
-# plain
+# resolved `mode`, `entry`, and program `args` for `term run` with or without `--`
+form boot-split
+  link mode, like maybe, like text
+  link entry, like maybe, like text
+  link args, like list, like text
+
+# full resolved options and forwarded arguments for `term run`
+form boot-resolved
+  link mode, like maybe, like text
+  link entry, like maybe, like text
+  link args, like list, like text
+  link port, like maybe, like number
+  link environment, like maybe, like text
+  link remote, like text
+  link remote-token, like text
+  link output, like text
+  link sandbox, like maybe, like text
+  link allow-read, like list, like text
+  link allow-write, like list, like text
+  link allow-net, like boolean
+
+task is-boot-mode-word
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(word, 'moon')
+      or(is-equal(word, 'dev'), is-equal(word, 'development'))
+    hold
+      back true
+  back
+    or is-equal(word, 'star')
+      or(is-equal(word, 'prod'), is-equal(word, 'production'))
+
+task is-existing-boot-file
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(inspect-path-exists(target))
+    hold
+      back false
+  fork
+    mark unsafe
+    save stat, inspect-path-stat(target)
+    sift stat/kind
+      case file
+        back true
+      miss back false
+  halt take
+    take error
+    back false
+
+task is-boot-entry-word
+  take word, like text
+  take root, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(word, '')
+    hold
+      back false
+  fork test
+    or ends-with(word, '.term')
+      or(ends-with(word, '.tree'), ends-with(word, '.wasm'))
+    hold
+      back true
+  fork test, is-unequal(root, '')
+    hold
+      save direct, inspect-resolve-path(root, word)
+      fork test, is-existing-boot-file(direct)
+        hold
+          back true
+      fork test, is-existing-boot-file('{direct}.term')
+        hold
+          back true
+      fork test, is-existing-boot-file('{direct}.tree')
+        hold
+          back true
+  back false
+
+task parse-boot-port
+  take word, like text
+
+  like maybe, like number
+
+  mark private
+
+  save length, char-count(word)
+
+  fork test, is-equal(length, 0)
+    hold
+      back make none
+  save total, 0
+  save index, 0
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      save code, char-code-at(word, index)
+      fork test, or(is-below(code, 48), is-above(code, 57))
+        hold
+          back make none
+      save total, add(multiply(total, 10), subtract(code, 48))
+      save index, add(index, 1)
+  back make some, total
+
+task flag-base-name
+  take token, like text
+
+  like text
+
+  mark private
+
+  fork test, text-contains(token, '=')
+    hold
+      back substring(token, 0, index-of(token, '='))
+  back token
+
+task match-run-flag
+  take token, like text
+
+  like text
+
+  mark private
+
+  save head, flag-base-name(token)
+
+  fork test, is-equal(head, '--mode')
+    hold
+      back 'mode'
+  fork test, is-equal(head, '--entry')
+    hold
+      back 'entry'
+  fork test, or(is-equal(head, '--port'), is-equal(head, '-p'))
+    hold
+      back 'port'
+  fork test
+    or is-equal(head, '--environment')
+      or(is-equal(head, '--env'), is-equal(head, '-e'))
+    hold
+      back 'environment'
+  fork test, is-equal(head, '--remote')
+    hold
+      back 'remote'
+  fork test, is-equal(head, '--remote-token')
+    hold
+      back 'remote-token'
+  fork test
+    or is-equal(head, '--output'), or(is-equal(head, '--out'), is-equal(head, '-o'))
+    hold
+      back 'output'
+  fork test, is-equal(head, '--sandbox')
+    hold
+      back 'sandbox'
+  fork test, is-equal(head, '--allow-read')
+    hold
+      back 'allow-read'
+  fork test, is-equal(head, '--allow-write')
+    hold
+      back 'allow-write'
+  fork test, is-equal(head, '--allow-net')
+    hold
+      back 'allow-net'
+  fork test, is-equal(head, '--no-allow-net')
+    hold
+      back 'no-allow-net'
+  back ''
+
+task is-global-value-flag
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(head, '--format')
+      or(is-equal(head, '-F'), or(is-equal(head, '--log-format'), is-equal(head, '--color')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--timezone')
+      or(is-equal(head, '--answer'), or(is-equal(head, '--child-output'), or(is-equal(head, '--service'), is-equal(head, '--limit'))))
+    hold
+      back true
+  back false
+
+task is-global-bool-flag
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(head, '--help'), or(is-equal(head, '-h'), is-equal(head, '--hint'))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--json')
+      or(is-equal(head, '--no-json'), or(is-equal(head, '--quiet'), is-equal(head, '-q')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--no-quiet')
+      or(is-equal(head, '--verbose'), or(is-equal(head, '-v'), is-equal(head, '--no-verbose')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--trace')
+      or(is-equal(head, '--no-trace'), or(is-equal(head, '--utc'), is-equal(head, '--no-utc')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--plain')
+      or(is-equal(head, '--no-plain'), or(is-equal(head, '--strict'), is-equal(head, '--no-strict')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--progress')
+      or(is-equal(head, '--no-progress'), or(is-equal(head, '--motion'), is-equal(head, '--no-motion')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--yes')
+      or(is-equal(head, '-y'), or(is-equal(head, '--no-yes'), is-equal(head, '--raw')))
+    hold
+      back true
+  fork test
+    or is-equal(head, '--no-raw')
+      or(is-equal(head, '--all'), or(is-equal(head, '-a'), is-equal(head, '--no-all')))
+    hold
+      back true
+  back
+    or is-equal(head, '--version')
+      or(is-equal(head, '-V'), is-equal(head, '--no-version'))
+
+task is-global-flag-token
+  take token, like text
+
+  like boolean
+
+  mark private
+
+  save head, flag-base-name(token)
+  back or(is-global-value-flag(head), is-global-bool-flag(head))
+
+task next-after-global-flag
+  take words, like list, like text
+  take at, like number
+  take limit, like number
+
+  like number
+
+  mark private
+
+  save token, words/{at}
+
+  fork test, or(text-contains(token, '='), starts-with(token, '--no-'))
+    hold
+      back add(at, 1)
+  save next-at, add(at, 1)
+
+  fork test, is-below(next-at, limit)
+    hold
+      save next-word, words/{next-at}
+      fork test, is-global-value-flag(token)
+        hold
+          fork test, not(starts-with(next-word, '-'))
+            hold
+              back add(at, 2)
+        miss
+          fork test, or(is-equal(next-word, 'true'), is-equal(next-word, 'false'))
+            hold
+              back add(at, 2)
+  back add(at, 1)
+
+task next-after-run-flag
+  take words, like list, like text
+  take at, like number
+  take limit, like number
+
+  like number
+
+  mark private
+
+  save token, words/{at}
+  save kind, match-run-flag(token)
+
+  fork test, or(text-contains(token, '='), is-equal(kind, 'no-allow-net'))
+    hold
+      back add(at, 1)
+  save next-at, add(at, 1)
+
+  fork test, is-below(next-at, limit)
+    hold
+      save next-word, words/{next-at}
+      fork test, is-equal(kind, 'allow-net')
+        hold
+          fork test, or(is-equal(next-word, 'true'), is-equal(next-word, 'false'))
+            hold
+              back add(at, 2)
+        miss
+          fork test, not(starts-with(next-word, '-'))
+            hold
+              back add(at, 2)
+  back add(at, 1)
+
+task boot-scan-start
+  take source, like list, like text
+
+  like number
+
+  mark private
+
+  save at, 0
+  save count, source/length
+  save scanning, true
+
+  walk test
+    hook test, and(scanning, is-below(at, count))
+    hook hold
+      save token, source/{at}
+      fork test
+        or is-equal(token, 'run'), or(is-equal(token, 'r'), is-equal(token, 'boot'))
+        hold
+          back add(at, 1)
+      fork test, is-equal(token, '--')
+        hold
+          save scanning, false
+        miss
+          fork test, is-global-flag-token(token)
+            hold
+              save at, next-after-global-flag(source, at, count)
+            miss
+              save scanning, false
+  back 0
+
+task is-pre-dash-entry
+  take source, like list, like text
+  take at, like number
+  take count, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(source/{at}, '-')
+    hold
+      back false
+  save j, add(at, 1)
+
+  walk test
+    hook test, is-below(j, count)
+    hook hold
+      save w, source/{j}
+      fork test, is-equal(w, '--')
+        hold
+          back true
+      fork test, and(starts-with(w, '-'), is-unequal(match-run-flag(w), ''))
+        hold
+          save j, next-after-run-flag(source, j, count)
+        miss
+          back false
+  back false
+
+task collect-words-from
+  take source, like list, like text
+  take start, like number
+
+  like list, like text
+
+  mark private
+
+  save out, like list, like text
+    make list
+  save i, start
+  save count, source/length
+
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      out/push source/{i}
+      save i, add(i, 1)
+  back out
+
+form boot-flag-step
+  link value, like text
+  link has-value, like boolean
+  link step, like number
+
+form boot-scan-state
+  mark shared
+  link mode, like maybe, like text
+  link entry, like maybe, like text
+  link has-mode, like boolean
+  link has-entry, like boolean
+  link saw-positional, like boolean
+  link port, like maybe, like number
+  link environment, like maybe, like text
+  link remote, like text
+  link remote-token, like text
+  link output, like text
+  link sandbox, like maybe, like text
+  link allow-read, like list, like text
+  link allow-write, like list, like text
+  link allow-net, like boolean
+
+task read-run-flag-step
+  take source, like list, like text
+  take index, like number
+  take count, like number
+  take flag-kind, like text
+
+  like boot-flag-step
+
+  mark private
+
+  save token, source/{index}
+
+  fork test, text-contains(token, '=')
+    hold
+      back
+        make boot-flag-step
+          bind value, substring(token, add(index-of(token, '='), 1))
+          bind has-value, true
+          bind step, 1
+  fork test, is-equal(flag-kind, 'no-allow-net')
+    hold
+      back
+        make boot-flag-step
+          bind value, ''
+          bind has-value, false
+          bind step, 1
+  save next-index, add(index, 1)
+
+  fork test, is-below(next-index, count)
+    hold
+      save next-word, source/{next-index}
+      fork test, is-equal(flag-kind, 'allow-net')
+        hold
+          fork test, or(is-equal(next-word, 'true'), is-equal(next-word, 'false'))
+            hold
+              back
+                make boot-flag-step
+                  bind value, next-word
+                  bind has-value, true
+                  bind step, 2
+          back
+            make boot-flag-step
+              bind value, ''
+              bind has-value, false
+              bind step, 1
+      fork test, not(starts-with(next-word, '-'))
+        hold
+          back
+            make boot-flag-step
+              bind value, next-word
+              bind has-value, true
+              bind step, 2
+  back
+    make boot-flag-step
+      bind value, ''
+      bind has-value, false
+      bind step, 1
+
+task apply-run-flag
+  take state, like boot-scan-state
+  take flag-kind, like text
+  take flag-value, like text
+  take has-value, like boolean
+
+  like void
+
+  mark private
+
+  fork test, is-equal(flag-kind, 'no-allow-net')
+    hold
+      save state/allow-net, false
+      back
+  fork test, is-equal(flag-kind, 'allow-net')
+    hold
+      fork test, and(has-value, is-equal(flag-value, 'false'))
+        hold
+          save state/allow-net, false
+        miss
+          save state/allow-net, true
+      back
+  fork test, not(has-value)
+    hold
+      back
+  fork test, is-equal(flag-kind, 'mode')
+    hold
+      save state/mode, make some, flag-value
+      save state/has-mode, true
+      back
+  fork test, is-equal(flag-kind, 'entry')
+    hold
+      save state/entry, make some, flag-value
+      save state/has-entry, true
+      back
+  fork test, is-equal(flag-kind, 'port')
+    hold
+      save parsed-port, parse-boot-port(flag-value)
+      sift parsed-port
+        case some
+          link port-number
+          save state/port, make some, port-number
+        case none
+          save skipped, 0
+      back
+  fork test, is-equal(flag-kind, 'environment')
+    hold
+      save state/environment, make some, flag-value
+      back
+  fork test, is-equal(flag-kind, 'remote')
+    hold
+      save state/remote, flag-value
+      back
+  fork test, is-equal(flag-kind, 'remote-token')
+    hold
+      save state/remote-token, flag-value
+      back
+  fork test, is-equal(flag-kind, 'output')
+    hold
+      save state/output, flag-value
+      back
+  fork test, is-equal(flag-kind, 'sandbox')
+    hold
+      save state/sandbox, make some, flag-value
+      back
+  fork test, is-equal(flag-kind, 'allow-read')
+    hold
+      state/allow-read/push flag-value
+      back
+  fork test, is-equal(flag-kind, 'allow-write')
+    hold
+      state/allow-write/push flag-value
+      back
+
+# resolve `mode`, `entry`, `term run` flags (before or after mode/entry), and
+# forwarded program arguments, with or without an explicit `--`
+task boot-resolve-run
+  take words, like list, like text
+  take mode, like maybe, like text
+  take entry, like maybe, like text
+  take rest, like list, like text
+  take port, like maybe, like number
+  take environment, like maybe, like text
+  take remote, like text
+  take remote-token, like text
+  take output, like text
+  take sandbox, like maybe, like text
+  take allow-read, like list, like text
+  take allow-write, like list, like text
+  take allow-net, like boolean
+  take root, like text
+
+  like boot-resolved
+
+  save source, like list, like text
+    make list
+  fork test, is-above(words/length, 0)
+    hold
+      walk words
+        take word
+        source/push word
+    miss
+      sift mode
+        case some
+          link mode-word
+          source/push mode-word
+        case none
+          save skip-mode, 0
+      sift entry
+        case some
+          link entry-word
+          source/push entry-word
+        case none
+          save skip-entry, 0
+      walk rest
+        take rest-word
+        source/push rest-word
+  save initial-mode, like maybe, like text
+    make none
+  save initial-entry, like maybe, like text
+    make none
+  save initial-read, like list, like text
+    make list
+  save initial-write, like list, like text
+    make list
+  fork test, is-equal(words/length, 0)
+    hold
+      walk allow-read
+        take path
+        initial-read/push path
+      walk allow-write
+        take path
+        initial-write/push path
+  save state
+    make boot-scan-state
+      bind mode, initial-mode
+      bind entry, initial-entry
+      bind has-mode, false
+      bind has-entry, false
+      bind saw-positional, false
+      bind port, port
+      bind environment, environment
+      bind remote, remote
+      bind remote-token, remote-token
+      bind output, output
+      bind sandbox, sandbox
+      bind allow-read, initial-read
+      bind allow-write, initial-write
+      bind allow-net, allow-net
+  save args, like list, like text
+    make list
+  save index, boot-scan-start(source)
+  save count, source/length
+  save going, true
+
+  walk test
+    hook test, and(going, is-below(index, count))
+    hook hold
+      save token, source/{index}
+      fork test, is-equal(token, '--')
+        hold
+          save args, collect-words-from(source, add(index, 1))
+          save going, false
+        miss
+          fork test, and(starts-with(token, '-'), is-unequal(token, '-'))
+            hold
+              save flag-kind, match-run-flag(token)
+              fork test, is-unequal(flag-kind, '')
+                hold
+                  save stepped, read-run-flag-step(source, index, count, flag-kind)
+                  apply-run-flag(state, flag-kind, stepped/value, stepped/has-value)
+                  save index, add(index, stepped/step)
+                miss
+                  fork test
+                    and(not(state/saw-positional), is-global-flag-token(token))
+                    hold
+                      save index, next-after-global-flag(source, index, count)
+                    miss
+                      save args, collect-words-from(source, index)
+                      save going, false
+            miss
+              fork test
+                and not(state/has-mode)
+                  and(not(state/has-entry), is-boot-mode-word(token))
+                hold
+                  save state/mode, make some, token
+                  save state/has-mode, true
+                  save state/saw-positional, true
+                  save index, add(index, 1)
+                miss
+                  fork test
+                    and not(state/has-entry)
+                      or(is-boot-entry-word(token, root), is-pre-dash-entry(source, index, count))
+                    hold
+                      save state/entry, make some, token
+                      save state/has-entry, true
+                      save state/saw-positional, true
+                      save index, add(index, 1)
+                    miss
+                      save args, collect-words-from(source, index)
+                      save going, false
+  back
+    make boot-resolved
+      bind mode, state/mode
+      bind entry, state/entry
+      bind args, args
+      bind port, state/port
+      bind environment, state/environment
+      bind remote, state/remote
+      bind remote-token, state/remote-token
+      bind output, state/output
+      bind sandbox, state/sandbox
+      bind allow-read, state/allow-read
+      bind allow-write, state/allow-write
+      bind allow-net, state/allow-net
+
+# split `term run` arguments into `mode`, `entry`, and forwarded `args`, with or
+# without an explicit `--`
+task boot-split-args
+  take words, like list, like text
+  take mode, like maybe, like text
+  take entry, like maybe, like text
+  take root, like text
+
+  like boot-split
+
+  save empty-rest, like list, like text
+    make list
+  save no-port, like maybe, like number
+    make none
+  save no-env, like maybe, like text
+    make none
+  save no-sandbox, like maybe, like text
+    make none
+  save resolved
+    boot-resolve-run
+      bind words, words
+      bind mode, mode
+      bind entry, entry
+      bind rest, empty-rest
+      bind port, no-port
+      bind environment, no-env
+      bind remote, ''
+      bind remote-token, ''
+      bind output, ''
+      bind sandbox, no-sandbox
+      bind allow-read, empty-rest
+      bind allow-write, empty-rest
+      bind allow-net, false
+      bind root, root
+  back
+    make boot-split
+      bind mode, resolved/mode
+      bind entry, resolved/entry
+      bind args, resolved/args
+
+# `term boot [mode] [entry] [args...]`: compile and run the app, in development
+# (`moon`, `dev`, `development`, the default) or production (`star`, `prod`,
+# `production`), forwarding trailing program arguments with or without `--`.
 task boot
   mark async
   take mode, like maybe, like text
   take entry, like maybe, like text
+  take rest, like list, like text
   take port, like maybe, like number
   take env, like maybe, like text
   take remote, like text
@@ -417,16 +1145,35 @@ task boot
   # the project root is READ, not taken: a hook has no `root` argument to pass
   save root, call project-root
   save booted, inspect-verbs-process()
-  save slots, boot-slots-for(booted/arguments, mode, entry)
 
+  save no-sandbox, like maybe, like text
+    make none
+  save empty-paths, like list, like text
+    make list
+  save resolved
+    boot-resolve-run
+      bind words, booted/arguments
+      bind mode, mode
+      bind entry, entry
+      bind rest, rest
+      bind port, port
+      bind environment, env
+      bind remote, remote
+      bind remote-token, remote-token
+      bind output, out
+      bind sandbox, no-sandbox
+      bind allow-read, empty-paths
+      bind allow-write, empty-paths
+      bind allow-net, false
+      bind root, root
   call call-boot
     make boot-ask
       bind root, read root
-      bind mode, read slots/mode
-      bind entry, read slots/entry
-      bind env, read env
-      bind port, read port
-      bind remote, read remote
-      bind remote-token, read remote-token
-      bind args, words-after-dashes(booted/arguments)
-      bind out, read out
+      bind mode, read resolved/mode
+      bind entry, read resolved/entry
+      bind env, read resolved/environment
+      bind port, read resolved/port
+      bind remote, read resolved/remote
+      bind remote-token, read resolved/remote-token
+      bind args, read resolved/args
+      bind out, read resolved/output

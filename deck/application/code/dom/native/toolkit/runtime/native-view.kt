@@ -6,14 +6,14 @@
 //
 // What a tag becomes:
 //
-//   a text node            a TextView
-//   button                 an android.widget.Button. Its text is its children's text; they are never added as views
+//   a text node            a wrapping TextView
+//   button                 an android.widget.Button for text-only buttons; promotes to a clickable LinearLayout for rich child views
 //   input, textarea        an EditText, its value two-way
 //   switch                 an android.widget.Switch. `aria-checked` is its state, its change is `click`
 //   img                    an ImageView. `src` is a `data:` URI, a path or a URL, `alt` its content description
 //   hr                     a hairline View. Vertical in a row
 //   scroll                 a ScrollView around a vertical LinearLayout the children go into
-//   span a b i em strong   a horizontal LinearLayout (an inline run)
+//   span a b i em strong   a wrapping TextView with SpannableStringBuilder (promoting to a horizontal LinearLayout for non-inline views)
 //   anything else          a vertical LinearLayout
 //
 // NO SHORT IMPORT OF A NAME A PROGRAM CAN DECLARE. The build hoists this file's imports to the top of the one Kotlin
@@ -55,10 +55,11 @@ class TermNode(val key: Long, val tag: String, var text: String, context: Activi
     // RANGE is face's slider on Android, a SeekBar, and CHOICE its select, a Spinner (native-dom-0026)
     // SHEET is face's dialog: a column of content an android.app.Dialog shows, never placed in the page (0026)
     // IMAGE, DIVIDER and SCROLL are the vocabulary's image, divider and scroll (native-dom-0049)
-    enum class Kind { TEXT, CONTAINER, BUTTON, FIELD, TOGGLE, RANGE, CHOICE, SHEET, IMAGE, DIVIDER, SCROLL }
+    enum class Kind { TEXT, INLINE, CONTAINER, BUTTON, FIELD, TOGGLE, RANGE, CHOICE, SHEET, IMAGE, DIVIDER, SCROLL }
 
     val kind: Kind = when {
         tag.isEmpty() -> Kind.TEXT
+        tag in INLINE_TAGS -> Kind.INLINE
         tag == "button" -> Kind.BUTTON
         tag == "switch" -> Kind.TOGGLE
         tag == "slider" -> Kind.RANGE
@@ -71,11 +72,20 @@ class TermNode(val key: Long, val tag: String, var text: String, context: Activi
         else -> Kind.CONTAINER
     }
 
-    val view: android.view.View = when (kind) {
+    var view: android.view.View = when (kind) {
         Kind.TEXT -> TextView(context).also {
             it.text = text
             it.textSize = 17f
             it.setTextColor(Color.BLACK)
+            it.isSingleLine = false
+            it.maxLines = Int.MAX_VALUE
+        }
+        Kind.INLINE -> TextView(context).also {
+            it.text = ""
+            it.textSize = 17f
+            it.setTextColor(Color.BLACK)
+            it.isSingleLine = false
+            it.maxLines = Int.MAX_VALUE
         }
         Kind.BUTTON -> Button(context).also { it.isAllCaps = false }
         // an empty EditText is as wide as its text, which is nothing. A browser draws an empty input about 20 characters
@@ -117,9 +127,21 @@ class TermNode(val key: Long, val tag: String, var text: String, context: Activi
     // a scroll's content: the layout its children go into, inside the ScrollView, which is what the parent holds
     val inner: LinearLayout? = (view as? android.widget.ScrollView)?.getChildAt(0) as? LinearLayout
 
-    // the layout this node's children are installed in: its own view, or a scroll's content
+    // a rich button's clickable child container (created lazily when non-text child views are appended to a button)
+    var buttonBox: LinearLayout? = null
+
+    // true once an inline tag has been promoted from a wrapping TextView to a horizontal LinearLayout container
+    var inlinePromoted = false
+
+    val isRichButton: Boolean
+        get() = kind == Kind.BUTTON && buttonBox != null
+
+    val isInlineText: Boolean
+        get() = kind == Kind.INLINE && !inlinePromoted
+
+    // the layout this node's children are installed in: a scroll's content, a rich button's box, or its own LinearLayout
     val box: LinearLayout?
-        get() = inner ?: view as? LinearLayout
+        get() = inner ?: buttonBox ?: view as? LinearLayout
 
     // an image's decoded picture, kept so its size can be read back
     var picture: android.graphics.Bitmap? = null
@@ -160,15 +182,31 @@ class TermNode(val key: Long, val tag: String, var text: String, context: Activi
     val textContent: String
         get() = if (kind == Kind.TEXT) text else children.joinToString("") { it.textContent }
 
-    // this node or the nearest above whose children are drawn by the node itself rather than added as views
+    // this node or the nearest above that is a plain text-only button drawing its children as its title
     val drawingAncestor: TermNode?
         get() {
             var at: TermNode? = this
             while (at != null) {
-                if (at.kind == Kind.BUTTON) return at
+                if (at.kind == Kind.BUTTON) return if (at.isRichButton) null else at
                 at = at.parent
             }
             return null
+        }
+
+    // the outermost inline-text ancestor (including self) rendering this subtree as one wrapping SpannableStringBuilder
+    val inlineTextOwner: TermNode?
+        get() {
+            var owner: TermNode? = if (isInlineText) this else null
+            var at = parent
+            while (at != null) {
+                if (at.isInlineText) {
+                    owner = at
+                    at = at.parent
+                } else {
+                    break
+                }
+            }
+            return owner
         }
 
     fun fire(event: String) {
@@ -178,7 +216,14 @@ class TermNode(val key: Long, val tag: String, var text: String, context: Activi
     }
 
     fun refreshTitle() {
-        if (kind == Kind.BUTTON) (view as Button).text = textContent
+        if (kind != Kind.BUTTON) return
+        if (isRichButton) {
+            if (attributes.none { it.first == "aria-label" }) {
+                view.contentDescription = textContent
+            }
+        } else {
+            (view as? Button)?.text = textContent
+        }
     }
 }
 
@@ -356,6 +401,8 @@ object nativeView {
         node.text = value
         (node.view as? TextView)?.takeIf { node.kind == TermNode.Kind.TEXT }?.text = value
         node.drawingAncestor?.refreshTitle()
+        node.inlineTextOwner?.let { refreshInlineText(it) }
+        refreshRichButtonLabel(node)
     }
 
     fun setAttribute(handle: Any, name: String, value: String) {
@@ -518,8 +565,18 @@ object nativeView {
     private fun applyStyle(node: TermNode, property: String, raw: String) {
         node.styles[property] = raw
         val value = raw.trim()
+        // an inline text tag given explicit flex container layout promotes to a horizontal LinearLayout
+        if (node.isInlineText && (
+                (property == "display" && value == "flex")
+                    || property == "flex-direction"
+                    || property == "gap"
+                    || property == "justify-content"
+                )
+        ) {
+            promoteInlineToLayout(node)
+        }
         if (drawLook(node, property, value)) return
-        // a scroll's layout words (direction, gap, padding) lay out its content
+        // a scroll's or rich button's layout words (direction, gap, padding) lay out its content
         val layout = node.box
         val ok: Boolean = when {
             property == "display" && (value == "flex" || value == "block") -> {
@@ -605,7 +662,8 @@ object nativeView {
                 image.scaleType = if (value == "cover") android.widget.ImageView.ScaleType.CENTER_CROP else android.widget.ImageView.ScaleType.FIT_CENTER
                 true
             }
-            else -> false
+            else -> node.kind == TermNode.Kind.BUTTON &&
+                property in kotlin.collections.setOf("flex-direction", "gap", "align-items", "justify-content")
         }
         if (!ok) unsupported.add("$property: $value")
     }
@@ -786,7 +844,10 @@ object nativeView {
     // leaves it to the layout rules and, failing those, to `unsupported`
     private fun drawLook(node: TermNode, property: String, value: String): Boolean {
         when (property) {
-            "background", "background-color" -> surface(node).setColor(paint(value) ?: return false)
+            "background", "background-color" -> {
+                surface(node).setColor(paint(value) ?: return false)
+                node.inlineTextOwner?.let { refreshInlineText(it) }
+            }
             "border" -> {
                 val parts = value.split(Regex("\\s+"))
                 if (parts.size != 3 || parts[1] != "solid") return false
@@ -854,10 +915,15 @@ object nativeView {
     // accessibility class name the view gives its node, short (`android.widget.Button` is `Button`), as the
     // contract writes it. A node out of the tree is `hidden`. The name is the content description, else the text
     fun accessibilityOf(handle: Any): String {
-        val view = node(handle).view
+        val node = node(handle)
+        val view = node.view
         val hidden = view.importantForAccessibility == android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO ||
             view.importantForAccessibility == android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         if (hidden) return "hidden|"
+        if (node.isRichButton) {
+            val name = view.contentDescription?.toString()?.takeIf { it.isNotEmpty() } ?: node.textContent
+            return "Button|$name"
+        }
         // THE FACTS THE NODE IS BUILT FROM, read from the view: with no accessibility service running, a node made by
         // `createAccessibilityNodeInfo` comes back with no class name and no description at all, while the view carries
         // both. A layout container that is neither focusable nor described is not a node TalkBack lands on, and its
@@ -908,6 +974,229 @@ object nativeView {
     private fun restyleText(node: TermNode) {
         drawText(node)
         for (child in node.children) restyleText(child)
+        node.inlineTextOwner?.let { refreshInlineText(it) }
+    }
+
+    // ---- rich inline text runs (SpannableStringBuilder) and rich button child hierarchies ----
+
+    private fun appendSpanned(
+        node: TermNode,
+        builder: android.text.SpannableStringBuilder,
+        bold: Boolean,
+        italic: Boolean,
+        mono: Boolean,
+        small: Boolean,
+        link: Boolean,
+    ) {
+        val nextBold = bold || node.tag == "b" || node.tag == "strong"
+        val nextItalic = italic || node.tag == "i" || node.tag == "em"
+        val nextMono = mono || node.tag == "code" || node.tag == "kbd"
+        val nextSmall = small || node.tag == "small"
+        val nextLink = link || node.tag == "a"
+
+        if (node.kind == TermNode.Kind.TEXT) {
+            if (node.text.isEmpty()) return
+            val start = builder.length
+            builder.append(node.text)
+            val end = builder.length
+            val flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+
+            val heft = inherited(node, "font-weight")?.trim()?.toIntOrNull()
+            val effectiveBold = nextBold || (heft != null && heft >= 600)
+            val style = when {
+                effectiveBold && nextItalic -> android.graphics.Typeface.BOLD_ITALIC
+                effectiveBold -> android.graphics.Typeface.BOLD
+                nextItalic -> android.graphics.Typeface.ITALIC
+                else -> android.graphics.Typeface.NORMAL
+            }
+            if (style != android.graphics.Typeface.NORMAL) {
+                builder.setSpan(android.text.style.StyleSpan(style), start, end, flags)
+            }
+            if (nextMono) {
+                builder.setSpan(android.text.style.TypefaceSpan("monospace"), start, end, flags)
+            }
+            val size = inherited(node, "font-size")?.trim()?.removeSuffix("px")?.toFloatOrNull()
+            if (size != null) {
+                val px = Math.round(size * context().resources.displayMetrics.density)
+                builder.setSpan(android.text.style.AbsoluteSizeSpan(px, false), start, end, flags)
+            }
+            if (nextSmall) {
+                builder.setSpan(android.text.style.RelativeSizeSpan(0.85f), start, end, flags)
+            }
+            val ink = inherited(node, "color")?.let { paint(it) }
+            if (ink != null) {
+                builder.setSpan(android.text.style.ForegroundColorSpan(ink), start, end, flags)
+            } else if (nextLink) {
+                builder.setSpan(android.text.style.ForegroundColorSpan(0xFF0A66C2.toInt()), start, end, flags)
+            }
+            if (nextLink) {
+                builder.setSpan(android.text.style.UnderlineSpan(), start, end, flags)
+            }
+            val innerBg = node.parent?.takeIf { it.isInlineText }?.let {
+                (it.styles["background"] ?: it.styles["background-color"])?.let { raw -> paint(raw) }
+            }
+            if (innerBg != null) {
+                builder.setSpan(android.text.style.BackgroundColorSpan(innerBg), start, end, flags)
+            }
+            return
+        }
+
+        for (child in node.children) {
+            appendSpanned(child, builder, nextBold, nextItalic, nextMono, nextSmall, nextLink)
+        }
+    }
+
+    // rebuild the wrapping SpannableStringBuilder on the outermost inline-text TextView
+    private fun refreshInlineText(owner: TermNode) {
+        if (!owner.isInlineText) return
+        val label = owner.view as? TextView ?: return
+        val builder = android.text.SpannableStringBuilder()
+        appendSpanned(owner, builder, false, false, false, false, false)
+        label.isSingleLine = false
+        label.maxLines = Int.MAX_VALUE
+        label.text = builder
+    }
+
+    private fun refreshRichButtonLabel(node: TermNode) {
+        var at = node.parent
+        while (at != null) {
+            if (at.isRichButton) {
+                at.refreshTitle()
+                return
+            }
+            at = at.parent
+        }
+    }
+
+    private fun swapViewInParent(node: TermNode, oldView: android.view.View, newView: android.view.View) {
+        val parentGroup = oldView.parent as? ViewGroup ?: return
+        val index = parentGroup.indexOfChild(oldView)
+        val params = oldView.layoutParams ?: LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        parentGroup.removeViewAt(index)
+        parentGroup.addView(newView, index, params)
+    }
+
+    // promote a button from plain android.widget.Button to a clickable horizontal LinearLayout when non-text children arrive
+    private fun promoteRichButton(button: TermNode) {
+        if (button.kind != TermNode.Kind.BUTTON || button.isRichButton) return
+        val oldView = button.view
+        val container = LinearLayout(context()).also {
+            it.orientation = LinearLayout.HORIZONTAL
+            it.gravity = android.view.Gravity.CENTER_VERTICAL
+            it.isClickable = true
+            it.isFocusable = true
+            it.isEnabled = oldView.isEnabled
+            it.alpha = oldView.alpha
+            it.contentDescription = oldView.contentDescription
+            it.importantForAccessibility = oldView.importantForAccessibility
+            it.setPadding(oldView.paddingLeft, oldView.paddingTop, oldView.paddingRight, oldView.paddingBottom)
+            it.minimumWidth = oldView.minimumWidth
+            it.minimumHeight = oldView.minimumHeight
+            if (button.surface != null) {
+                it.background = button.surface
+            }
+            it.accessibilityDelegate = object : android.view.View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(
+                    host: android.view.View,
+                    info: android.view.accessibility.AccessibilityNodeInfo,
+                ) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.className = Button::class.java.name
+                }
+            }
+        }
+        if (button.clickInstalled || button.listeners.any { it.first == "click" }) {
+            button.clickInstalled = true
+            container.setOnClickListener { button.fire("click") }
+        }
+        swapViewInParent(button, oldView, container)
+        button.view = container
+        button.buttonBox = container
+        button.refreshTitle()
+        for (property in kotlin.collections.listOf("display", "flex-direction", "gap", "align-items", "justify-content", "padding")) {
+            button.styles[property]?.let { applyStyle(button, property, it) }
+        }
+        for (existing in button.children) {
+            if (existing.view.parent !== container) {
+                restyleText(existing)
+                if (existing.isInlineText) refreshInlineText(existing)
+                container.addView(
+                    existing.view,
+                    LinearLayout.LayoutParams(sizeOf(existing, "width"), sizeOf(existing, "height")),
+                )
+            }
+        }
+        adopt(button)
+    }
+
+    // revert a rich button back to a plain native Button if all non-text children are removed
+    private fun demoteRichButtonIfPlain(button: TermNode) {
+        if (!button.isRichButton) return
+        if (button.children.any { it.kind != TermNode.Kind.TEXT }) {
+            button.refreshTitle()
+            return
+        }
+        val oldBox = button.buttonBox ?: return
+        for (child in button.children) {
+            (child.view.parent as? ViewGroup)?.removeView(child.view)
+        }
+        val plain = Button(context()).also {
+            it.isAllCaps = false
+            it.isEnabled = oldBox.isEnabled
+            it.alpha = oldBox.alpha
+            it.contentDescription = oldBox.contentDescription
+            it.importantForAccessibility = oldBox.importantForAccessibility
+            if (button.surface != null) it.background = button.surface
+        }
+        if (button.clickInstalled || button.listeners.any { it.first == "click" }) {
+            button.clickInstalled = true
+            plain.setOnClickListener { button.fire("click") }
+        }
+        swapViewInParent(button, oldBox, plain)
+        button.buttonBox = null
+        button.view = plain
+        button.refreshTitle()
+        restyleText(button)
+    }
+
+    // promote an inline tag from a wrapping TextView to a horizontal LinearLayout when non-inline children or flex styles arrive
+    private fun promoteInlineToLayout(node: TermNode) {
+        if (!node.isInlineText) return
+        node.parent?.takeIf { it.isInlineText }?.let { promoteInlineToLayout(it) }
+        val oldView = node.view
+        val layout = LinearLayout(context()).also {
+            it.orientation = LinearLayout.HORIZONTAL
+            it.isEnabled = oldView.isEnabled
+            it.alpha = oldView.alpha
+            it.contentDescription = oldView.contentDescription
+            it.importantForAccessibility = oldView.importantForAccessibility
+            it.setPadding(oldView.paddingLeft, oldView.paddingTop, oldView.paddingRight, oldView.paddingBottom)
+            if (node.surface != null) it.background = node.surface
+        }
+        node.inlinePromoted = true
+        if (node.clickInstalled || node.listeners.any { it.first == "click" }) {
+            node.clickInstalled = true
+            layout.setOnClickListener { node.fire("click") }
+        }
+        swapViewInParent(node, oldView, layout)
+        node.view = layout
+        for ((prop, raw) in node.styles.toMap()) {
+            applyStyle(node, prop, raw)
+        }
+        for (child in node.children) {
+            if (child.kind != TermNode.Kind.SHEET && child.view.parent !== layout) {
+                restyleText(child)
+                if (child.isInlineText) refreshInlineText(child)
+                layout.addView(
+                    child.view,
+                    LinearLayout.LayoutParams(sizeOf(child, "width"), sizeOf(child, "height")),
+                )
+            }
+        }
+        adopt(node)
     }
 
     private fun drawText(node: TermNode) {
@@ -1177,23 +1466,60 @@ object nativeView {
         }
         // the color and font the new parent passes down, as CSS inherits them
         restyleText(child)
+        installChild(child, parent, null)
+    }
+
+    private fun installChild(child: TermNode, parent: TermNode, atIndex: Int?) {
+        // promote a plain button to a clickable LinearLayout container when non-text child views arrive
+        if (parent.kind == TermNode.Kind.BUTTON && !parent.isRichButton && child.kind != TermNode.Kind.TEXT) {
+            promoteRichButton(parent)
+            if (child.view.parent === parent.box) return
+        }
         val drawing = parent.drawingAncestor
         if (drawing != null) {
             drawing.refreshTitle()
-        } else if (child.kind == TermNode.Kind.SHEET) {
+            return
+        }
+        // inline text tags keep text/inline runs inside one wrapping SpannableStringBuilder TextView;
+        // non-inline views promote the inline tag to a horizontal LinearLayout container
+        if (parent.isInlineText) {
+            if (child.kind == TermNode.Kind.TEXT || child.isInlineText) {
+                parent.inlineTextOwner?.let { refreshInlineText(it) }
+                refreshRichButtonLabel(parent)
+                return
+            } else {
+                promoteInlineToLayout(parent)
+                if (child.view.parent === parent.box) return
+            }
+        }
+        if (child.kind == TermNode.Kind.SHEET) {
             // a dialog's content is never in the page: its dialog shows it when it opens
             return
-        } else if (parent.box != null) {
+        }
+        if (child.isInlineText) {
+            refreshInlineText(child)
+        }
+        val box = parent.box
+        if (box != null) {
             // wrapped, not stretched: LinearLayout's default made a vertical stack's children as wide as the stack. A
             // `width` or `height` the child declared is kept: these params replace whatever it was given before it
             // had a parent, which is where a style attribute set it (native-dom-0027)
-            parent.box!!.addView(
-                child.view,
-                LinearLayout.LayoutParams(sizeOf(child, "width"), sizeOf(child, "height")),
-            )
+            val params = LinearLayout.LayoutParams(sizeOf(child, "width"), sizeOf(child, "height"))
+            if (atIndex != null) {
+                box.addView(child.view, atIndex.coerceAtMost(box.childCount), params)
+            } else {
+                box.addView(child.view, params)
+            }
             adopt(parent)
+            refreshRichButtonLabel(parent)
         } else {
-            (parent.view as? ViewGroup)?.addView(child.view)
+            val group = parent.view as? ViewGroup ?: return
+            if (atIndex != null) {
+                group.addView(child.view, atIndex.coerceAtMost(group.childCount))
+            } else {
+                group.addView(child.view)
+            }
+            refreshRichButtonLabel(parent)
         }
     }
 
@@ -1216,21 +1542,7 @@ object nativeView {
             child.view.isAccessibilityHeading = true
         }
         restyleText(child)
-        val drawing = parent.drawingAncestor
-        if (drawing != null) {
-            drawing.refreshTitle()
-        } else if (child.kind == TermNode.Kind.SHEET) {
-            return
-        } else if (parent.box != null) {
-            parent.box!!.addView(
-                child.view,
-                installedBefore,
-                LinearLayout.LayoutParams(sizeOf(child, "width"), sizeOf(child, "height")),
-            )
-            adopt(parent)
-        } else {
-            group?.addView(child.view, installedBefore)
-        }
+        installChild(child, parent, installedBefore)
     }
 
     fun remove(handle: Any) {
@@ -1250,7 +1562,13 @@ object nativeView {
         parent.children.remove(child)
         child.parent = null
         (child.view.parent as? ViewGroup)?.removeView(child.view)
-        parent.drawingAncestor?.refreshTitle()
+        if (parent.isRichButton) {
+            demoteRichButtonIfPlain(parent)
+        } else {
+            parent.drawingAncestor?.refreshTitle()
+        }
+        parent.inlineTextOwner?.let { refreshInlineText(it) }
+        refreshRichButtonLabel(parent)
     }
 
     // `new` takes `old`'s place under the same parent, at the same position
@@ -1268,16 +1586,13 @@ object nativeView {
         fresh.parent = parent
         old.parent = null
         (old.view.parent as? ViewGroup)?.removeView(old.view)
-        val drawing = parent.drawingAncestor
-        if (drawing != null) {
-            drawing.refreshTitle()
-        } else {
-            group?.addView(
-                fresh.view,
-                installedBefore,
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-            )
-            adopt(parent)
+        if (fresh.view is TextView && Regex("h[1-6]").matches(parent.tag) && android.os.Build.VERSION.SDK_INT >= 28) {
+            fresh.view.isAccessibilityHeading = true
+        }
+        restyleText(fresh)
+        installChild(fresh, parent, installedBefore)
+        if (parent.isRichButton) {
+            demoteRichButtonIfPlain(parent)
         }
     }
 
@@ -1288,7 +1603,13 @@ object nativeView {
             (child.view.parent as? ViewGroup)?.removeView(child.view)
         }
         node.children.clear()
-        node.drawingAncestor?.refreshTitle()
+        if (node.isRichButton) {
+            demoteRichButtonIfPlain(node)
+        } else {
+            node.drawingAncestor?.refreshTitle()
+        }
+        node.inlineTextOwner?.let { refreshInlineText(it) }
+        refreshRichButtonLabel(node)
     }
 
     fun childCount(handle: Any): Long = node(handle).children.size.toLong()
@@ -1401,7 +1722,29 @@ object nativeView {
         val node = node(handle)
         return when (node.kind) {
             TermNode.Kind.TEXT -> (node.view as TextView).text.toString()
-            TermNode.Kind.BUTTON -> "<button>${(node.view as Button).text}</button>"
+            TermNode.Kind.INLINE -> {
+                if (node.isInlineText) {
+                    val drawn = (node.view as? TextView)?.text?.toString() ?: ""
+                    if (drawn.isEmpty() && node.textContent.isNotEmpty()) {
+                        "<${node.tag}></${node.tag}>"
+                    } else {
+                        "<${node.tag}>${serializeInlineChildren(node)}</${node.tag}>"
+                    }
+                } else {
+                    val group = node.view as ViewGroup
+                    val installed = node.children.filter { it.view.parent === group }
+                    "<${node.tag}>${installed.joinToString("") { serialize(it) }}</${node.tag}>"
+                }
+            }
+            TermNode.Kind.BUTTON -> {
+                val box = node.buttonBox
+                if (box != null) {
+                    val installed = node.children.filter { it.view.parent === box }
+                    "<button>${installed.joinToString("") { serialize(it) }}</button>"
+                } else {
+                    "<button>${(node.view as Button).text}</button>"
+                }
+            }
             TermNode.Kind.FIELD -> "<${node.tag} value=\"${getValue(node)}\"></${node.tag}>"
             TermNode.Kind.TOGGLE -> "<switch checked=\"${(node.view as android.widget.Switch).isChecked}\"></switch>"
             TermNode.Kind.RANGE -> "<slider value=\"${rangeValue(node)}\"></slider>"
@@ -1433,6 +1776,15 @@ object nativeView {
             }
         }
     }
+
+    private fun serializeInlineChildren(node: TermNode): String =
+        node.children.joinToString("") { child ->
+            when {
+                child.kind == TermNode.Kind.TEXT -> child.text
+                child.isInlineText -> "<${child.tag}>${serializeInlineChildren(child)}</${child.tag}>"
+                else -> serialize(child)
+            }
+        }
 
     // a PNG of the content, laid out at the screen's size first, so it is right even before the next frame. A path
     // that is not absolute lands in the app's own EXTERNAL files directory (/sdcard/Android/data/<id>/files), which
