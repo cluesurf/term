@@ -60,14 +60,17 @@ load @term/base/text
   find char-count
   find char-code-at
   find starts-with
+  find ends-with
   find substring
   find index-of
+  find replace-all
 
 # node's path.join, dirname and resolve, over `/` on every backend
 load @term/base/path
   find join, name choice-join
   find directory, name choice-parent
   find resolve-path, name choice-resolve
+  find file-name, name choice-file-name
 
 # the blocking file calls, each node's own *Sync call on node: existsSync,
 # readdirSync, readFileSync, statSync,
@@ -78,6 +81,7 @@ load @term/base/file/blocking
   find read, name choice-read
   find stat, name choice-stat
   find write-path, name choice-write
+  find rename-path, name choice-rename
   find link-target, name choice-link-target
 
 load @term/base/environment
@@ -103,6 +107,7 @@ load @term/package/version
 
 load @term/package/package/tree-reading
   find tree-form
+  find tree-reading
   find read-tree
   find form-of
   find value-of
@@ -332,6 +337,7 @@ task need-line-of
   like number
 
   mark private
+  mark roam
 
   save points, split(body, '')
   save line, 1
@@ -462,6 +468,7 @@ task front-version-in
   like text
 
   mark private
+  mark roam
 
   save points, split(shown, '')
   save at, 0
@@ -613,6 +620,316 @@ task filled
     case none
       back ''
 
+# Escape a single-quoted Term text literal (`'...'`) for config files
+task quote-config-text
+  take value, like text
+
+  like text
+
+  mark private
+
+  save out, replace-all(value, '\\', '\\\\')
+  save out, replace-all(out, '\'', '\\\'')
+  save out, replace-all(out, '\{', '\\\{')
+  save out, replace-all(out, '\}', '\\\}')
+  back out
+
+# Advance past a single-quoted literal `'...'` starting at `start` (the opening `'`)
+task scan-quoted-end
+  take points, like list, like text
+  take start, like number
+
+  like number
+
+  mark private
+
+  save limit, points/length
+  save at, add(start, 1)
+  save escaped, false
+
+  walk test
+    hook test, is-below(at, limit)
+    hook hold
+      save ch, get(points, at)
+      fork test, escaped
+        hold
+          save escaped, false
+        miss
+          fork test, is-equal(ch, '\\')
+            hold
+              save escaped, true
+            miss
+              fork test, is-equal(ch, '\'')
+                hold
+                  back add(at, 1)
+      save at, add(at, 1)
+  back limit
+
+# Find the closing `>` of a legacy `<...>` literal starting at `start` (the `<`),
+# or -1 when unclosed on this line
+task scan-angle-close
+  take points, like list, like text
+  take start, like number
+
+  like number
+
+  mark private
+
+  save limit, points/length
+  save j, add(start, 1)
+  save escaped, false
+
+  walk test
+    hook test, is-below(j, limit)
+    hook hold
+      save cur, get(points, j)
+      fork test, escaped
+        hold
+          save escaped, false
+        miss
+          fork test, is-equal(cur, '\\')
+            hold
+              save escaped, true
+            miss
+              fork test, is-equal(cur, '>')
+                hold
+                  back j
+      save j, add(j, 1)
+  back -1
+
+# Escape the inner slice `[from, to)` of a legacy `<...>` literal for `'...'`
+task escape-legacy-angle-body
+  take points, like list, like text
+  take from, like number
+  take to, like number
+
+  like text
+
+  mark private
+
+  save out, like list, like text
+    make list
+  save k, from
+  save pending-slash, false
+
+  walk test
+    hook test, is-below(k, to)
+    hook hold
+      save ch, get(points, k)
+      fork test, pending-slash
+        hold
+          save pending-slash, false
+          fork test, is-equal(ch, '>')
+            hold
+              out/push('>')
+            miss
+              fork test, is-equal(ch, '<')
+                hold
+                  out/push('<')
+                miss
+                  fork test, is-equal(ch, '\'')
+                    hold
+                      out/push('\\\'')
+                    miss
+                      fork test, is-equal(ch, '\\')
+                        hold
+                          out/push('\\\\')
+                        miss
+                          fork test, is-equal(ch, '\{')
+                            hold
+                              out/push('\\\{')
+                            miss
+                              fork test, is-equal(ch, '\}')
+                                hold
+                                  out/push('\\\}')
+                                miss
+                                  out/push('\\')
+                                  out/push(ch)
+        miss
+          fork test, is-equal(ch, '\\')
+            hold
+              save pending-slash, true
+            miss
+              fork test, is-equal(ch, '\'')
+                hold
+                  out/push('\\\'')
+                miss
+                  fork test, is-equal(ch, '\{')
+                    hold
+                      out/push('\\\{')
+                    miss
+                      fork test, is-equal(ch, '\}')
+                        hold
+                          out/push('\\\}')
+                        miss
+                          out/push(ch)
+      save k, add(k, 1)
+  fork test, pending-slash
+    hold
+      out/push('\\\\')
+  back join(out, '')
+
+# Rewrite every legacy `<...>` literal on one line into a single-quoted `'...'`
+# literal, skipping comment lines, inline `# ...` comments, and already-quoted
+# `'...'` strings
+task migrate-legacy-angle-line
+  take raw-line, like text
+
+  like text
+
+  mark private
+
+  save has-cr, ends-with(raw-line, '\r')
+  save line, raw-line
+
+  fork test, has-cr
+    hold
+      save line, substring(raw-line, 0, subtract(char-count(raw-line), 1))
+  save trimmed, choice-trim(line)
+
+  fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+    hold
+      back raw-line
+  save points, split(line, '')
+  save len, points/length
+  save out, like list, like text
+    make list
+  save at, 0
+  save skip-until, 0
+  save prev-space, true
+  save prev-ch, ''
+
+  walk test
+    hook test, is-below(at, len)
+    hook hold
+      fork test, is-minimum(at, skip-until)
+        hold
+          save ch, get(points, at)
+          fork test, is-equal(ch, '\'')
+            hold
+              save stop, scan-quoted-end(points, at)
+              out/push(join(points/slice(at, stop), ''))
+              save skip-until, stop
+              save prev-space, false
+              save prev-ch, '\''
+            miss
+              fork test, and(is-equal(ch, '#'), prev-space)
+                hold
+                  out/push(join(points/slice(at, len), ''))
+                  halt
+                miss
+                  save can-open
+                    or prev-space, or(is-equal(prev-ch, '('), is-equal(prev-ch, ','))
+                  save converted, false
+                  fork test, and(is-equal(ch, '<'), can-open)
+                    hold
+                      save close, scan-angle-close(points, at)
+                      fork test, is-minimum(close, 0)
+                        hold
+                          save inner, escape-legacy-angle-body(points, add(at, 1), close)
+                          out/push('\'{inner}\'')
+                          save skip-until, add(close, 1)
+                          save prev-space, false
+                          save prev-ch, '>'
+                          save converted, true
+                  fork test, not(converted)
+                    hold
+                      out/push(ch)
+                      save prev-space, is-blank-point(ch)
+                      save prev-ch, ch
+      save at, add(at, 1)
+  save result, join(out, '')
+
+  fork test, has-cr
+    hold
+      back '{result}\r'
+  back result
+
+# Convert legacy `<=3.3.x` `<...>` string literals in a config/manifest body into
+# `3.4.0` single-quoted `'...'` literals line by line
+task migrate-legacy-angle-strings
+  take body, like text
+
+  like text
+
+  save out, like list, like text
+    make list
+
+  walk split(body, '\n')
+    take raw-line
+    out/push(migrate-legacy-angle-line(raw-line))
+  back join(out, '\n')
+
+# Only user-owned toolchain config files (`need.tree`, `need.term`,
+# `override.tree`, `override.term`) are rewritten on disk after a successful
+# legacy fallback parse. Project manifests (`deck.tree`, `lock.tree`) and
+# signed payload records (`install.tree`, `hash.tree`) are parsed in memory
+# without modifying them.
+task is-migratable-config
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  save name, choice-file-name(file)
+
+  back
+    or or(is-equal(name, 'need.tree'), is-equal(name, 'need.term'))
+      or(is-equal(name, 'override.tree'), is-equal(name, 'override.term'))
+
+# Best-effort atomic rewrite of a migrated user config file. Never raises and
+# never fails a command on a read-only filesystem.
+task rewrite-migrated-config
+  take file, like text
+  take migrated, like text
+
+  like void
+
+  mark private
+
+  fork
+    mark unsafe
+    save stamp, choice-now()
+    save temp, '{file}.migrate.{stamp}'
+    fork test, choice-write(temp, migrated)
+      hold
+        fork test, not(choice-rename(temp, file))
+          hold
+            choice-write(file, migrated)
+  halt take
+    take _problem
+
+# Parse a `.tree`/`.term` file with `read-tree`; if strict `3.4.0` parsing fails
+# and the file uses legacy `<=3.3.x` `<...>` strings, convert them in memory and
+# retry. When the fallback succeeds for a writable user config (`need.tree` or
+# `override.tree`), atomically rewrite the file to clean `3.4.0` syntax.
+task read-tree-upgrade-safe
+  take file, like text
+  take body, like text
+
+  like tree-reading
+
+  save reading, read-tree(file, body)
+
+  fork test, reading/ok
+    hold
+      back reading
+  save migrated, migrate-legacy-angle-strings(body)
+
+  fork test, is-equal(migrated, body)
+    hold
+      back reading
+  save retried, read-tree(file, migrated)
+
+  fork test, not(retried/ok)
+    hold
+      back reading
+  fork test, is-migratable-config(file)
+    hold
+      rewrite-migrated-config(file, migrated)
+  back retried
+
 # The `need` pin in a lock.tree, read with the parser
 task pin-in-lock
   take file, like text
@@ -632,7 +949,7 @@ task pin-in-lock
   fork test, is-equal(need-line-of(body), 0)
     hold
       back make none
-  save reading, read-tree(file, body)
+  save reading, read-tree-upgrade-safe(file, body)
 
   fork test, not(reading/ok)
     hold
@@ -701,7 +1018,7 @@ task need-in-file
   fork test, is-equal(line, 0)
     hold
       back make need-absent
-  save reading, read-tree(file, body)
+  save reading, read-tree-upgrade-safe(file, body)
 
   fork test, not(reading/ok)
     hold
@@ -821,7 +1138,7 @@ task read-overrides
   fork test, is-equal(choice-trim(body), '')
     hold
       back make list
-  save reading, read-tree(file, body)
+  save reading, read-tree-upgrade-safe(file, body)
 
   fork test, not(reading/ok)
     hold
@@ -851,7 +1168,7 @@ task override-tree-text
 
   walk entries
     take entry
-    lines/push('override \'{entry/dir}\', mark \'{entry/range}\'')
+    lines/push('override \'{quote-config-text(entry/dir)}\', mark \'{quote-config-text(entry/range)}\'')
   back '{join(lines, '\n')}\n'
 
 # Write or replace a local directory override for `dir` in
@@ -935,6 +1252,8 @@ task override-request
 
   like maybe, like request-found
 
+  mark roam
+
   save file, choice-join(home, 'override.term')
 
   fork test, not(choice-exists(file))
@@ -954,7 +1273,7 @@ task override-request
   fork test, is-equal(choice-trim(body), '')
     hold
       back make none
-  save reading, read-tree(file, body)
+  save reading, read-tree-upgrade-safe(file, body)
 
   fork test, not(reading/ok)
     hold
@@ -1052,6 +1371,8 @@ task project-request
 
   like maybe, like request-found
 
+  mark roam
+
   # `path.resolve(cwd)`: an absolute cwd normalized, a relative one under the
   # working directory
   save dir, choice-resolve(choice-cwd(), cwd)
@@ -1088,7 +1409,7 @@ task project-request
                 case some
                   save lock-at, make some, lock-file
                 case none
-                  save nothing, 0
+                  save lock-at, make none
           save request
             make need-request
               bind source, 'project'
@@ -1100,7 +1421,6 @@ task project-request
               bind pin-file, lock-at
           back make some, make request-found, bind request, make some, request
         case need-absent
-          save nothing, 0
       save parent, choice-parent(dir)
       fork test, is-equal(parent, dir)
         hold
@@ -1123,7 +1443,6 @@ task read-request
       link flag-text
       back hold-of('flag', flag-text, flag/argv)
     case none
-      save nothing, 0
   # `env.TERM_VERSION?.trim()`, tested by its truth
   save env-range, ''
   fork test, world/env/has('TERM_VERSION')
@@ -1143,7 +1462,6 @@ task read-request
           bind argv, flag/argv
           bind refuse, found/refuse
     case none
-      save nothing, 0
   save project, project-request(world/cwd)
 
   sift project
@@ -1155,7 +1473,6 @@ task read-request
           bind argv, flag/argv
           bind refuse, found/refuse
     case none
-      save nothing, 0
   save fallback, default-request(world/home)
 
   back
@@ -1252,7 +1569,6 @@ task choose-version
           bind choice, make refuse, bind reason, why
           bind argv, read/argv
     case none
-      save nothing, 0
   save choice
     choose-request
       make(choose-ask, bind(request, read/request), bind(home, world/home), bind running, world/running)
@@ -1416,7 +1732,6 @@ task mark-used
           hold
             # the write answers whether it was made, and a home it cannot write is
             # no failure
-            save written, choice-write(file, '{choice-iso(choice-now())}\n')
+            choice-write(file, '{choice-iso(choice-now())}\n')
   halt take
-    take problem
-    save nothing, 0
+    take _problem
