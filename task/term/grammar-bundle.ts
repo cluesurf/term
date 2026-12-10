@@ -1,5 +1,5 @@
 // THE GRAMMAR TEXTS TERM READS AT RUN TIME, baked into the build (decision note/project/term/mill/decision/003): each
-// grammar's text into a Term module its reader loads (`note-grammar-text`, `deck-grammar-text`), so the reader runs the
+// grammar's text into a Term module its reader loads (`math-grammar-text`, `deck-grammar-text`), so the reader runs the
 // grammar itself, browser-safe and with no file read at run time. The grammar files are the source and each module is
 // derived from them, never edited. The one bundler: every baked grammar is written here and held by one `--check`.
 //
@@ -33,7 +33,6 @@ if (process.env['TSX_TSCONFIG_PATH'] !== TERM_CONFIG) {
   process.exit(again.status ?? 1)
 }
 
-const NOTE = join(TERM_ROOT, 'deck/grammar/code/text/note')
 const LATEX = join(TERM_ROOT, 'deck/grammar/code/text/latex')
 const GLOB = join(TERM_ROOT, 'deck/grammar/code/text/glob')
 const MATH = join(TERM_ROOT, 'deck/grammar/code/text/math')
@@ -90,7 +89,6 @@ const closureHeader = (entry: string): [string, string] => [
 ]
 
 const GRAMMARS: Grammar[] = [
-  { baked: join(NOTE, 'grammar.term'), task: 'note-grammar-text', header: MINE_HEADER, text: asWritten(join(NOTE, 'mine.term')) },
   { baked: join(LATEX, 'grammar.term'), task: 'latex-grammar-text', header: MINE_HEADER, text: asWritten(join(LATEX, 'mine.term')) },
   { baked: join(GLOB, 'grammar.term'), task: 'glob-grammar-text', header: MINE_HEADER, text: asWritten(join(GLOB, 'mine.term')) },
   { baked: join(MATH, 'grammar.term'), task: 'math-grammar-text', header: MINE_HEADER, text: asWritten(join(MATH, 'mine.term')) },

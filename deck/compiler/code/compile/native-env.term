@@ -16,7 +16,9 @@ load @term/base/maybe
   find maybe
 
 load @term/base/text
+  find index-of
   find last-index-of
+  find starts-with
   find substring
 
 load ./node
@@ -159,11 +161,12 @@ task runtime-extension
 
 # A target that shares another env's native impls where it has none of its own, A
 # CHAIN tried in order after the env's
-# own impl and before the abstract module. The Cloudflare Workers runtime is V8 with
-# Web APIs, so it reuses the
-# `browser` native stdlib wholesale; only the few SSR seams that genuinely differ
-# ship a `native/cloudflare` file, which
-# still wins because it is tried first
+# own impl and before the abstract module. Cloudflare Workers runs V8 with standard
+# Web APIs (`fetch`, `crypto`, `URL`, `WebSocket`, `TextEncoder`), so portable
+# Web-standard modules may borrow `browser`, EXCEPT browser-only DOM/OPFS/Worker
+# modules (`file`, `environment`, `process`, `storage`, `clipboard`, `camera`,
+# `dom`, `gpu`, `motion`, `machine`) which `env-fallback-for` / `env-chain-for`
+# explicitly refuse to inherit on Cloudflare.
 task env-fallback
   take env, like native-env
 
@@ -220,6 +223,185 @@ task env-fallback
       push(out, make kotlin)
       push(out, make memory)
     miss save nothing, 0
+  back out
+
+# Extract the relative module suffix after `\{platform\}/` in a native import path,
+# or `''` when the import path does not carry a platform slot.
+task platform-slot-suffix
+  take import-path, like text
+
+  like text
+
+  mark private
+
+  save slot, '\{platform\}/'
+  save at, index-of(import-path, slot)
+
+  fork test, is-below(at, 0)
+    hold
+      back ''
+  back substring(import-path, add(at, slot/length), import-path/length)
+
+# True when `suffix` names `prefix` itself or any nested subpath `<prefix>/...`.
+task matches-module-prefix
+  take suffix, like text
+  take prefix, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(suffix, prefix)
+    hold
+      back true
+  back starts-with(suffix, '{prefix}/')
+
+# Browser-only native modules that MUST NOT be silently inherited by Cloudflare
+# Workers via the `cloudflare -> browser` fallback:
+# - `file` / `file/*`: browser OPFS (`navigator.storage.getDirectory()`)
+# - `environment` / `environment/*`: browser `location.pathname` & `localStorage`
+# - `process` / `process/*`: browser Web Worker stand-in (`new Worker(...)`)
+# - `storage`, `clipboard`, `camera`, `dom`, `gpu`, `motion`, `machine`: DOM/Window APIs
+task is-cloudflare-blocked-browser-path
+  take import-path, like text
+
+  like boolean
+
+  save suffix, platform-slot-suffix(import-path)
+
+  fork test, is-equal(suffix, '')
+    hold
+      back false
+  fork test, matches-module-prefix(suffix, 'file')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'environment')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'process')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'storage')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'clipboard')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'camera')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'dom')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'gpu')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'motion')
+    hold
+      back true
+  fork test, matches-module-prefix(suffix, 'machine')
+    hold
+      back true
+  back false
+
+# Browser-only `<global:X>` runtime shims that Cloudflare Workers must never borrow
+# from `native/browser/runtime/`.
+task is-cloudflare-blocked-browser-runtime
+  take name, like text
+
+  like boolean
+
+  fork test, is-equal(name, 'io')
+    hold
+      back true
+  fork test, is-equal(name, 'environment')
+    hold
+      back true
+  fork test, is-equal(name, 'process')
+    hold
+      back true
+  fork test, is-equal(name, 'runner')
+    hold
+      back true
+  fork test, is-equal(name, 'storage')
+    hold
+      back true
+  fork test, is-equal(name, 'clipboard')
+    hold
+      back true
+  fork test, is-equal(name, 'camera')
+    hold
+      back true
+  fork test, is-equal(name, 'dom')
+    hold
+      back true
+  fork test, is-equal(name, 'gpu')
+    hold
+      back true
+  fork test, is-equal(name, 'motion')
+    hold
+      back true
+  fork test, is-equal(name, 'machine')
+    hold
+      back true
+  back false
+
+# Actionable diagnostic when a `cloudflare` target imports a browser-only native
+# module (`file`, `environment`, `process`, etc.) that has no Workers equivalent.
+task cloudflare-unsupported-reason
+  take import-path, like text
+
+  like maybe, like text
+
+  save suffix, platform-slot-suffix(import-path)
+
+  fork test, matches-module-prefix(suffix, 'file')
+    hold
+      back make some, 'Cloudflare Workers has no filesystem and does not support browser OPFS (`file`); use `@term/base/native/cloudflare/r2`, `kv`, or `d1` instead.'
+  fork test, matches-module-prefix(suffix, 'environment')
+    hold
+      back make some, 'Cloudflare Workers has no `localStorage` or `location.pathname` (`environment`); read Worker bindings from the request handler `env` parameter instead.'
+  fork test, matches-module-prefix(suffix, 'process')
+    hold
+      back make some, 'Cloudflare Workers cannot spawn subprocesses or browser Web Workers (`process`); use Queues or Durable Objects instead.'
+  fork test, is-cloudflare-blocked-browser-path(import-path)
+    hold
+      back make some, 'Cloudflare Workers cannot inherit browser-only module "{suffix}" from the browser target.'
+  back make none
+
+# Path-aware fallback chain for `env` and `import-path`: prevents `cloudflare` from
+# silently inheriting broken browser-only modules (`file`, `environment`, `process`,
+# etc.) while preserving portable Web-standard fallbacks (`http`, `crypto`, `time`,
+# `text`, `json`, `bytes`, `uuid`).
+task env-fallback-for
+  take env, like native-env
+  take import-path, like text
+
+  like list, like native-env
+
+  sift env
+    case cloudflare
+      fork test, is-cloudflare-blocked-browser-path(import-path)
+        hold
+          back make list
+    miss save nothing, 0
+  back env-fallback(env)
+
+# Path-aware resolution chain for `env` and `import-path`: `env` itself first,
+# followed only by compatible fallback envs from `env-fallback-for`.
+task env-chain-for
+  take env, like native-env
+  take import-path, like text
+
+  like list, like native-env
+
+  save out, make list
+  push(out, env)
+  save borrowed, env-fallback-for(env, import-path)
+
+  walk borrowed
+    take one
+    push(out, one)
   back out
 
 # the envs a build for `env` reads impls from, in order: its own, then its fallback
