@@ -417,6 +417,245 @@ task wgsl-statement
     # backend
     miss back ''
 
+# ---- legacy WGSL recursion detection (direct and mutual) ----
+form wgsl-call-bag
+  mark shared
+  link items, like list, like text
+
+task wgsl-find-name-index
+  take names, like list, like text
+  take wanted, like text
+
+  like number
+
+  mark private
+
+  save at, 0
+
+  walk names
+    take one
+    fork test, is-equal(one, wanted)
+      hold
+        back at
+    save at, add(at, 1)
+  back -1
+
+task wgsl-collect-calls-expr
+  take expr, like expression
+  take bag, like wgsl-call-bag
+
+  mark private
+
+  mark roam
+
+  sift expr
+    case call
+      sift callee
+        case variable
+          link callee-name
+          push(bag/items, callee-name)
+        case hole
+          link hole-name
+          push(bag/items, hole-name)
+        miss
+          wgsl-collect-calls-expr(callee, bag)
+      walk args
+        take arg
+        wgsl-collect-calls-expr(arg, bag)
+    case unary
+      wgsl-collect-calls-expr(operand, bag)
+    case binary
+      wgsl-collect-calls-expr(left, bag)
+      wgsl-collect-calls-expr(right, bag)
+    case array
+      walk items
+        take item
+        wgsl-collect-calls-expr(item, bag)
+    case conditional
+      walk branches
+        take branch
+        wgsl-collect-calls-expr(branch/cond, bag)
+        wgsl-collect-calls-expr(branch/value, bag)
+      sift otherwise
+        case some
+          link fallback
+          wgsl-collect-calls-expr(fallback, bag)
+        case none
+          save nothing, 0
+    case member
+      wgsl-collect-calls-expr(target, bag)
+      sift index
+        case some
+          link idx
+          wgsl-collect-calls-expr(idx, bag)
+        case none
+          save nothing, 0
+    case await
+      link awaited
+      wgsl-collect-calls-expr(awaited, bag)
+    case record
+      walk fields
+        take field
+        wgsl-collect-calls-expr(field/value, bag)
+    case map
+      walk entries
+        take entry
+        wgsl-collect-calls-expr(entry/key, bag)
+        wgsl-collect-calls-expr(entry/value, bag)
+    miss save nothing, 0
+
+task wgsl-collect-calls-block
+  take stmts, like list, like statement
+  take bag, like wgsl-call-bag
+
+  mark private
+
+  mark roam
+
+  walk stmts
+    take stmt
+    sift stmt
+      case let
+        wgsl-collect-calls-expr(init, bag)
+      case assign
+        wgsl-collect-calls-expr(target, bag)
+        wgsl-collect-calls-expr(read(value), bag)
+      case expression
+        wgsl-collect-calls-expr(expr, bag)
+      case return
+        sift value
+          case some
+            link returned
+            wgsl-collect-calls-expr(returned, bag)
+          case none
+            save nothing, 0
+      case while
+        wgsl-collect-calls-expr(cond, bag)
+        wgsl-collect-calls-block(body, bag)
+      case for-each
+        wgsl-collect-calls-expr(iterable, bag)
+        wgsl-collect-calls-block(body, bag)
+      case guard
+        wgsl-collect-calls-block(body, bag)
+      case if
+        walk branches
+          take branch
+          wgsl-collect-calls-expr(branch/cond, bag)
+          wgsl-collect-calls-block(branch/body, bag)
+        sift otherwise
+          case some
+            link fallback
+            wgsl-collect-calls-block(fallback, bag)
+          case none
+            save nothing, 0
+      case match
+        wgsl-collect-calls-expr(subject, bag)
+        walk cases
+          take arm
+          wgsl-collect-calls-block(arm/body, bag)
+        sift otherwise
+          case some
+            link fallback
+            wgsl-collect-calls-block(fallback, bag)
+          case none
+            save nothing, 0
+      case throw
+        wgsl-collect-calls-expr(value, bag)
+      miss save nothing, 0
+
+# Detect direct and mutual recursion across all monomorphic functions in a legacy
+# WGSL program (Floyd-Warshall transitive closure, matching `validate-shader-ir`),
+# returning a map of recursive function names to `'direct'` or `'mutual'`.
+task wgsl-detect-recursion
+  take program, like list, like statement
+
+  like hash
+    like text
+    like text
+
+  mark private
+
+  save names, make list
+  save bodies, make list
+
+  walk program
+    take one
+    sift one
+      case function
+        fork test, is-above(generics/length, 0)
+          hold
+            turn next
+        push(names, name)
+        push(bodies, body)
+      miss turn next
+  save n, names/length
+  save result, make hash
+
+  fork test, is-equal(n, 0)
+    hold
+      back result
+  save direct, make list
+  save reach, make list
+  save total, multiply(n, n)
+  save idx, 0
+
+  walk test
+    hook test, is-below(idx, total)
+    hook hold
+      push(direct, false)
+      push(reach, false)
+      save idx, add(idx, 1)
+  save i, 0
+
+  walk bodies
+    take fn-body
+    save bag, make wgsl-call-bag, bind items, make list
+    wgsl-collect-calls-block(fn-body, bag)
+    walk bag/items
+      take callee
+      save j, wgsl-find-name-index(names, callee)
+      fork test, is-minimum(j, 0)
+        hold
+          save cell, add(multiply(i, n), j)
+          save direct/{cell}, true
+          save reach/{cell}, true
+    save i, add(i, 1)
+  save k, 0
+
+  walk test
+    hook test, is-below(k, n)
+    hook hold
+      save r, 0
+      walk test
+        hook test, is-below(r, n)
+        hook hold
+          fork test, get(reach, add(multiply(r, n), k))
+            hold
+              save c, 0
+              walk test
+                hook test, is-below(c, n)
+                hook hold
+                  fork test, get(reach, add(multiply(k, n), c))
+                    hold
+                      save reach/{add(multiply(r, n), c)}, true
+                  save c, add(c, 1)
+          save r, add(r, 1)
+      save k, add(k, 1)
+  save fi, 0
+
+  walk names
+    take fn-name
+    save diag, add(multiply(fi, n), fi)
+    fork test, get(reach, diag)
+      hold
+        fork test, get(direct, diag)
+          hold
+            save result/{fn-name}, 'direct'
+          miss
+            save result/{fn-name}, 'mutual'
+    save fi, add(fi, 1)
+  back result
+
 # `gaps`, when given, is handed every construct outside the GPU fragment with its
 # span, which `term make --emit wgsl`
 # refuses on (call/code/emit.ts). Without it the emitter writes the marked poison
@@ -433,6 +672,7 @@ task emit-wgsl
   # first, so a generic call resolves to a real function instead of being skipped.
   save program, monomorphize(input)
   save state, make wgsl-state, bind gaps, gaps
+  save recursive-fns, wgsl-detect-recursion(program)
   save out, make list
 
   walk program
@@ -442,6 +682,16 @@ task emit-wgsl
         # WGSL is monomorphic: run monomorphization first
         fork test, is-above(generics/length, 0)
           hold
+            turn next
+        fork test, recursive-fns/has(name)
+          hold
+            save rec-kind, recursive-fns/get(name)
+            save rec-msg, '// SEED-UNSUPPORTED on WGSL: direct recursion in "{name}" is not allowed on the GPU (rewrite as a bounded loop)'
+            fork test, is-equal(rec-kind, 'mutual')
+              hold
+                save rec-msg, '// SEED-UNSUPPORTED on WGSL: mutual recursion involving "{name}" is not allowed on the GPU (break the call cycle)'
+            save rec-marker, gap(state, 'recursion', span-of(one), rec-msg)
+            push(out, rec-marker)
             turn next
         save parts, make list
         walk params
