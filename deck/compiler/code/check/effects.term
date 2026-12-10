@@ -504,6 +504,10 @@ form call-reach
     like hash
       like text
       like boolean
+  link local-aliases
+    like hash
+      like text
+      like list, like text
   link slot-raised, like list, like text
   # PASS-THROUGH (decision 089 rule 1): each task's pass-through parameters by name,
   # each task's parameter names in
@@ -565,6 +569,7 @@ task new-reach
       bind native, false
       bind slots, make hash
       bind shadowed, make hash
+      bind local-aliases, make hash
       bind slot-raised, make list
       bind passes, make hash
       bind param-lists, make hash
@@ -615,9 +620,23 @@ task argument-raises
 
   sift arg
     case variable
+      save collected, make list
+      save had-binding, false
       fork test, reach/slots/has(name)
         hold
-          back reach/slots/get(name)
+          save had-binding, true
+          walk reach/slots/get(name)
+            take raised
+            save collected, add-text(collected, raised)
+      fork test, reach/local-aliases/has(name)
+        hold
+          save had-binding, true
+          walk reach/local-aliases/get(name)
+            take aliased-task
+            save collected, add-text(collected, 'task {aliased-task}')
+      fork test, had-binding
+        hold
+          back collected
       fork test, and(reach/known/has(name), not(reach/shadowed/has(name)))
         hold
           save named, make list
@@ -733,16 +752,28 @@ task called-in-expression
       slot-call-raises(reach, callee)
       sift callee
         case variable
+          save given-names, make list
+          walk
+            read names
+            take one
+            push(given-names, one)
           fork test, and(reach/known/has(name), not(reach/shadowed/has(name)))
             hold
               fork test, not(reach/slots/has(name))
                 hold
-                  save given-names, make list
-                  walk
-                    read names
-                    take one
-                    push(given-names, one)
                   bind-arguments(reach, name, args, given-names)
+          fork test, reach/local-aliases/has(name)
+            hold
+              walk reach/local-aliases/get(name)
+                take aliased-task
+                bind-arguments(reach, aliased-task, args, given-names)
+                fork test, reach/waits/has(aliased-task)
+                  hold
+                    save reach/waited, true
+                fork test, and(reach/lent-waits/has(aliased-task), lends-a-handle(args))
+                  hold
+                    save reach/waited, true
+                save reach/found, add-text(reach/found, aliased-task)
           fork test, reach/waits/has(name)
             hold
               save reach/waited, true
@@ -2502,6 +2533,137 @@ form raise-state
   link caught, like text
   link again, like boolean
 
+# collect local bindings initialized to raising tasks or task parameters so
+# calls through local aliases (`save f, boom; f()`) propagate raises accurately
+task record-reach-alias-expression
+  take reach, like call-reach
+  take local-name, like text
+  take value-expression, like expression
+  take copy-edges
+    like hash
+      like text
+      like list, like text
+
+  mark private
+
+  sift value-expression
+    case variable
+      fork test, reach/slots/has(name)
+        hold
+          walk reach/slots/get(name)
+            take raised
+            add-hash-text(reach/slots, local-name, raised)
+        miss
+          fork test, and(reach/known/has(name), not(reach/shadowed/has(name)))
+            hold
+              add-hash-text(reach/local-aliases, local-name, name)
+            miss
+              fork test, is-unequal(name, local-name)
+                hold
+                  add-hash-text(copy-edges, local-name, name)
+    case conditional
+      walk branches
+        take branch
+        record-reach-alias-expression(reach, local-name, branch/value, copy-edges)
+      sift otherwise
+        case some
+          link other
+          record-reach-alias-expression(reach, local-name, other, copy-edges)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task collect-reach-local-aliases-in-block
+  take reach, like call-reach
+  take statements, like list, like statement
+  take copy-edges
+    like hash
+      like text
+      like list, like text
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case let
+        record-reach-alias-expression(reach, name, init, copy-edges)
+      case assign
+        save assigned, read value
+        sift target
+          case variable
+            record-reach-alias-expression(reach, name, assigned, copy-edges)
+          miss save nothing, 0
+      case if
+        walk branches
+          take branch
+          collect-reach-local-aliases-in-block(reach, branch/body, copy-edges)
+        sift otherwise
+          case some
+            link other
+            collect-reach-local-aliases-in-block(reach, other, copy-edges)
+          case none
+            save nothing, 0
+      case while
+        collect-reach-local-aliases-in-block(reach, body, copy-edges)
+      case for-each
+        collect-reach-local-aliases-in-block(reach, body, copy-edges)
+      case match
+        walk cases
+          take arm
+          collect-reach-local-aliases-in-block(reach, arm/body, copy-edges)
+        sift otherwise
+          case some
+            link other
+            collect-reach-local-aliases-in-block(reach, other, copy-edges)
+          case none
+            save nothing, 0
+      case guard
+        collect-reach-local-aliases-in-block(reach, body, copy-edges)
+        sift catch
+          case some
+            link clause
+            collect-reach-local-aliases-in-block(reach, clause/body, copy-edges)
+          case none
+            save nothing, 0
+      case function
+        collect-reach-local-aliases-in-block(reach, body, copy-edges)
+      miss save nothing, 0
+
+task populate-reach-local-aliases
+  take reach, like call-reach
+  take body, like list, like statement
+
+  mark private
+
+  save reach/local-aliases, make hash
+  save copy-edges, make hash
+  collect-reach-local-aliases-in-block(reach, body, copy-edges)
+
+  save changed, true
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk copy-edges/keys()
+        take destination
+        walk copy-edges/get(destination)
+          take source
+          fork test, reach/local-aliases/has(source)
+            hold
+              walk reach/local-aliases/get(source)
+                take aliased-task
+                fork test, add-hash-text(reach/local-aliases, destination, aliased-task)
+                  hold
+                    save changed, true
+          fork test, reach/slots/has(source)
+            hold
+              walk reach/slots/get(source)
+                take raised
+                fork test, add-hash-text(reach/slots, destination, raised)
+                  hold
+                    save changed, true
+
 # `checked-division` is the one place an emitter tells the raise sets which integer
 # `/` and `%` it writes checked
 # (divisor/spec.md section 3.1, 4.1). Every check-time caller passes nothing, and
@@ -2725,6 +2887,7 @@ task raise-sets-of
               save own-slots/{param/name}, slot-halts(param/type)
         save state/reach/slots, own-slots
         save state/reach/shadowed, flags-of(bound-names(body))
+        populate-reach-local-aliases(state/reach, body)
         save no-bindings, make list
         save state/reach/bindings, no-bindings
         save own-params, param-names(one)
@@ -3931,6 +4094,18 @@ form slot-gather
     like hash
       like text
       like list, like text
+  # generic type parameters and full field maps of every form/variant for
+  # recursive checking of generic containers holding task slots
+  link record-params
+    like hash
+      like text
+      like list, like text
+  link record-all-fields
+    like hash
+      like text
+      like hash
+        like text
+        like type
   # the task scanned: its parameters' declared sets, the names its body binds, and
   # its locals saved from tasks, closures, nested tasks, lists, or maps
   link own
@@ -3961,6 +4136,10 @@ form slot-gather
     like hash
       like text
       like list, like expression
+  link record-aliases
+    like hash
+      like text
+      like list, like expression
   link declared-locals
     like hash
       like text
@@ -3970,7 +4149,8 @@ form slot-gather
   # the pass-through parameters, and where each other one is kept (decision 089)
   link table, like pass-table
 
-# whether a type is a task slot or a list/hash directly holding task slots
+# whether a type is a task slot or recursively holds task slots (inside arrays,
+# maps, `maybe<T>`, `list<list<T>>`, tuples, or generic records)
 task is-slot-bearing-type
   take given, like maybe, like type
 
@@ -3985,17 +4165,21 @@ task is-slot-bearing-type
         case function
           back true
         case array
-          save element-maybe, make some, element
-          back is-function-type(element-maybe)
+          back is-slot-bearing-type(make(some, element))
         case map
-          save value-maybe, make some, value
-          back is-function-type(value-maybe)
+          back or(is-slot-bearing-type(make(some, key)), is-slot-bearing-type(make(some, value)))
+        case named
+          walk args
+            take argument-type
+            fork test, is-slot-bearing-type(make(some, argument-type))
+              hold
+                back true
+          back false
         miss back false
     case none
       back false
 
-# whether a type explicitly names halt clauses (distinguishing an explicit user
-# slot annotation on a `let` from an inferred closure/task type)
+# whether a type explicitly names halt clauses (recursively across containers)
 task has-declared-slot-halts
   take written, like type
 
@@ -4008,11 +4192,16 @@ task has-declared-slot-halts
       save wrap, make some, written
       back is-above(slot-halts(wrap)/length, 0)
     case array
-      save element-maybe, make some, element
-      back is-above(slot-halts(element-maybe)/length, 0)
+      back has-declared-slot-halts(element)
     case map
-      save value-maybe, make some, value
-      back is-above(slot-halts(value-maybe)/length, 0)
+      back or(has-declared-slot-halts(key), has-declared-slot-halts(value))
+    case named
+      walk args
+        take argument-type
+        fork test, has-declared-slot-halts(argument-type)
+          hold
+            back true
+      back false
     miss back false
 
 # A TASK VALUE PUT IN A PLACE TYPED AS A TASK RAISES ONLY WHAT THE PLACE DECLARES
@@ -4042,6 +4231,8 @@ task check-slot-raises
   save marker, exception-form()
   save slot-fields, make hash
   save form-field-order, make hash
+  save record-params, make hash
+  save record-all-fields, make hash
 
   walk program
     take one
@@ -4062,12 +4253,18 @@ task check-slot-raises
           hold
             push(exceptions, name)
             save chains/{name}, ancestors
+        save generic-names, make list
+        walk params
+          take parameter-name
+          push(generic-names, parameter-name)
         save typed, make hash
+        save all-typed, make hash
         save typed-count, 0
         save order, make list
         walk fields
           take field
           push(order, field/name)
+          save all-typed/{field/name}, field/type
           save field-maybe, make some, field/type
           fork test, is-slot-bearing-type(field-maybe)
             hold
@@ -4076,17 +4273,23 @@ task check-slot-raises
         fork test, is-above(order/length, 0)
           hold
             save form-field-order/{name}, order
+            save record-all-fields/{name}, all-typed
+        fork test, is-above(generic-names/length, 0)
+          hold
+            save record-params/{name}, generic-names
         fork test, is-above(typed-count, 0)
           hold
             save slot-fields/{name}, typed
         walk variants
           take variant
           save case-typed, make hash
+          save case-all-typed, make hash
           save case-count, 0
           save case-order, make list
           walk variant/fields
             take field
             push(case-order, field/name)
+            save case-all-typed/{field/name}, field/type
             save variant-field-maybe, make some, field/type
             fork test, is-slot-bearing-type(variant-field-maybe)
               hold
@@ -4095,6 +4298,10 @@ task check-slot-raises
           fork test, is-above(case-order/length, 0)
             hold
               save form-field-order/{variant/name}, case-order
+              save record-all-fields/{variant/name}, case-all-typed
+          fork test, is-above(generic-names/length, 0)
+            hold
+              save record-params/{variant/name}, generic-names
           fork test, is-above(case-count, 0)
             hold
               save slot-fields/{variant/name}, case-typed
@@ -4111,6 +4318,8 @@ task check-slot-raises
       bind places, places
       bind fields, slot-fields
       bind field-order, form-field-order
+      bind record-params, record-params
+      bind record-all-fields, record-all-fields
       bind own, make hash
       bind shadowed, make hash
       bind alias-holders, make hash
@@ -4118,6 +4327,7 @@ task check-slot-raises
       bind copy-edges, make hash
       bind list-aliases, make hash
       bind map-aliases, make hash
+      bind record-aliases, make hash
       bind declared-locals, make hash
       bind sites, make list
       bind stand-ins, make list
@@ -4159,6 +4369,7 @@ task check-slot-raises
         save gather/copy-edges, make hash
         save gather/list-aliases, make hash
         save gather/map-aliases, make hash
+        save gather/record-aliases, make hash
         save gather/declared-locals, make hash
         walk block-handles(body)
           take handle
@@ -4922,6 +5133,8 @@ task record-alias-expression
       walk entries
         take entry
         add-hash-expression(gather/map-aliases, local-name, entry/value)
+    case record
+      add-hash-expression(gather/record-aliases, local-name, init-value)
     case conditional
       walk branches
         take branch
@@ -4983,6 +5196,16 @@ task close-aliases
                     push(copied-map, item)
                   save gather/map-aliases/{destination}, copied-map
                   save changed, true
+          fork test, gather/record-aliases/has(source)
+            hold
+              fork test, not(gather/record-aliases/has(destination))
+                hold
+                  save copied-records, make list
+                  walk gather/record-aliases/get(source)
+                    take item
+                    push(copied-records, item)
+                  save gather/record-aliases/{destination}, copied-records
+                  save changed, true
 
 # locals saved from top-level tasks, closures, nested tasks, parameters, lists, or maps
 task aliases-into
@@ -5002,7 +5225,7 @@ task aliases-into
           sift type
             case some
               link annotated
-              fork test, has-declared-slot-halts(annotated)
+              fork test, is-slot-bearing-type(make(some, annotated))
                 hold
                   save gather/declared-locals/{local-name}, annotated
             case none
@@ -5064,7 +5287,60 @@ task aliases-into
     take child
     aliases-into(gather, child)
 
-# check a value against an expected task type or list/hash of task types
+task substitute-slot-type
+  take given, like type
+  take parameter-names, like list, like text
+  take type-arguments, like list, like type
+
+  like type
+
+  mark private
+
+  fork test, or(is-equal(parameter-names/length, 0), is-equal(type-arguments/length, 0))
+    hold
+      back given
+  sift given
+    case named
+      link named-text
+      link named-arguments
+      link value-arguments
+      fork test, is-equal(named-arguments/length, 0)
+        hold
+          walk parameter-names
+            take parameter-name
+            take position
+            fork test, and(is-equal(parameter-name, named-text), is-below(position, type-arguments/length))
+              hold
+                back get(type-arguments, position)
+      save next-arguments, make list
+      walk named-arguments
+        take argument-type
+        push(next-arguments, substitute-slot-type(argument-type, parameter-names, type-arguments))
+      back
+        make type/named
+          bind name, named-text
+          bind args, next-arguments
+          bind value-args, value-arguments
+    case array
+      back make type/array, bind element, substitute-slot-type(element, parameter-names, type-arguments)
+    case map
+      back
+        make type/map
+          bind key, substitute-slot-type(key, parameter-names, type-arguments)
+          bind value, substitute-slot-type(value, parameter-names, type-arguments)
+    case function
+      save next-parameters, make list
+      walk params
+        take parameter-type
+        push(next-parameters, substitute-slot-type(parameter-type, parameter-names, type-arguments))
+      back
+        make type/function
+          bind params, next-parameters
+          bind result, substitute-slot-type(result, parameter-names, type-arguments)
+          bind effects, effects
+    miss back given
+
+# check a value recursively against an expected task type or container of task types
 task check-typed-value-site
   take gather, like slot-gather
   take node, like expression
@@ -5079,20 +5355,19 @@ task check-typed-value-site
       push-site(gather, node, slot-halts(wrap), place)
     case array
       save element-maybe, make some, element
-      fork test, is-function-type(element-maybe)
+      fork test, is-slot-bearing-type(element-maybe)
         hold
-          save expected-halts, slot-halts(element-maybe)
           sift node
             case array
               walk items
                 take item
-                push-site(gather, item, expected-halts, place)
+                check-typed-value-site(gather, item, element, place)
             case variable
               fork test, gather/list-aliases/has(name)
                 hold
                   walk gather/list-aliases/get(name)
                     take item
-                    push-site(gather, item, expected-halts, place)
+                    check-typed-value-site(gather, item, element, place)
             case conditional
               walk branches
                 take branch
@@ -5106,20 +5381,19 @@ task check-typed-value-site
             miss save nothing, 0
     case map
       save value-maybe, make some, value
-      fork test, is-function-type(value-maybe)
+      fork test, is-slot-bearing-type(value-maybe)
         hold
-          save expected-halts, slot-halts(value-maybe)
           sift node
             case map
               walk entries
                 take entry
-                push-site(gather, entry/value, expected-halts, place)
+                check-typed-value-site(gather, entry/value, value, place)
             case variable
               fork test, gather/map-aliases/has(name)
                 hold
                   walk gather/map-aliases/get(name)
                     take item
-                    push-site(gather, item, expected-halts, place)
+                    check-typed-value-site(gather, item, value, place)
             case conditional
               walk branches
                 take branch
@@ -5131,6 +5405,97 @@ task check-typed-value-site
                 case none
                   save nothing, 0
             miss save nothing, 0
+    case named
+      link named-type
+      link named-arguments
+      fork test, and(is-equal(named-type, 'list'), is-equal(named-arguments/length, 1))
+        hold
+          save element-type, get(named-arguments, 0)
+          fork test, is-slot-bearing-type(make(some, element-type))
+            hold
+              check-typed-value-site(gather, node, make(type/array, bind(element, element-type)), place)
+          back
+      fork test, and(is-equal(named-type, 'hash'), is-equal(named-arguments/length, 2))
+        hold
+          save key-type, get(named-arguments, 0)
+          save value-type, get(named-arguments, 1)
+          fork test, is-slot-bearing-type(make(some, value-type))
+            hold
+              check-typed-value-site(gather, node, make(type/map, bind(key, key-type), bind(value, value-type)), place)
+          back
+      fork test, not(is-slot-bearing-type(make(some, expected)))
+        hold
+          back
+      sift node
+        case variable
+          fork test, gather/record-aliases/has(name)
+            hold
+              walk gather/record-aliases/get(name)
+                take aliased-record
+                check-typed-value-site(gather, aliased-record, expected, place)
+        case conditional
+          walk branches
+            take branch
+            check-typed-value-site(gather, branch/value, expected, place)
+          sift otherwise
+            case some
+              link other
+              check-typed-value-site(gather, other, expected, place)
+            case none
+              save nothing, 0
+        case call
+          sift callee
+            case variable
+              fork test, and(is-equal(name, 'some'), and(is-equal(args/length, 1), is-equal(named-arguments/length, 1)))
+                hold
+                  check-typed-value-site(gather, get(args, 0), get(named-arguments, 0), place)
+            miss save nothing, 0
+        case record
+          link name
+          link fields
+          link positional
+          fork test, and(is-equal(name, 'some'), is-equal(named-arguments/length, 1))
+            hold
+              save inner-type, get(named-arguments, 0)
+              fork test, is-above(fields/length, 0)
+                hold
+                  check-typed-value-site(gather, get(fields, 0)/value, inner-type, place)
+                miss
+                  fork test, is-above(positional/length, 0)
+                    hold
+                      check-typed-value-site(gather, get(positional, 0), inner-type, place)
+              back
+          fork test, gather/record-all-fields/has(name)
+            hold
+              save raw-fields, gather/record-all-fields/get(name)
+              save generic-names, make list
+              fork test, gather/record-params/has(name)
+                hold
+                  save generic-names, gather/record-params/get(name)
+              walk fields
+                take field
+                fork test, raw-fields/has(field/name)
+                  hold
+                    save field-type, substitute-slot-type(raw-fields/get(field/name), generic-names, named-arguments)
+                    fork test, is-slot-bearing-type(make(some, field-type))
+                      hold
+                        check-typed-value-site(gather, field/value, field-type, place)
+              fork test, gather/field-order/has(name)
+                hold
+                  save order, gather/field-order/get(name)
+                  walk positional
+                    take item
+                    take position
+                    fork test, is-below(position, order/length)
+                      hold
+                        save field-name, get(order, position)
+                        fork test, raw-fields/has(field-name)
+                          hold
+                            save field-type, substitute-slot-type(raw-fields/get(field-name), generic-names, named-arguments)
+                            fork test, is-slot-bearing-type(make(some, field-type))
+                              hold
+                                check-typed-value-site(gather, item, field-type, place)
+        miss save nothing, 0
     miss save nothing, 0
 
 # every place under `handle` a task value is put in that is typed as a task
@@ -5151,7 +5516,7 @@ task slot-sites-in
           sift type
             case some
               link annotated
-              fork test, has-declared-slot-halts(annotated)
+              fork test, is-slot-bearing-type(make(some, annotated))
                 hold
                   check-typed-value-site(gather, init, annotated, '"{name}"')
             case none
@@ -5200,6 +5565,46 @@ task slot-sites-in
     take child
     slot-sites-in(gather, child)
 
+task callee-type-argument-sites
+  take gather, like slot-gather
+  take callee, like expression
+  take callee-label, like text
+  take given-args, like list, like expression
+
+  mark private
+
+  sift expression-type(callee)
+    case some
+      link callee-type
+      sift callee-type
+        case function
+          link fn-params
+          link fn-result
+          link fn-effects
+          link fn-param-names
+          walk given-args
+            take arg
+            take position
+            fork test, is-below(position, fn-params/length)
+              hold
+                save expected-param, get(fn-params, position)
+                fork test, is-slot-bearing-type(make(some, expected-param))
+                  hold
+                    save param-label, 'argument {add(position, 1)}'
+                    fork test, is-below(position, fn-param-names/length)
+                      hold
+                        save given-name, get(fn-param-names, position)
+                        fork test, is-unequal(given-name, '')
+                          hold
+                            save param-label, given-name
+                    check-typed-value-site gather
+                      arg
+                      expected-param
+                      '"{param-label}" of "{callee-label}"'
+        miss save nothing, 0
+    case none
+      save nothing, 0
+
 task expression-slot-sites
   take gather, like slot-gather
   take held, like expression
@@ -5230,9 +5635,11 @@ task expression-slot-sites
               back
           fork test, or(gather/own/has(name), gather/shadowed/has(name))
             hold
+              callee-type-argument-sites(gather, callee, name, given-args)
               back
           fork test, not(gather/places/has(name))
             hold
+              callee-type-argument-sites(gather, callee, written-name(name), given-args)
               back
           save callee-name, written-name(name)
           # `spawn`'s work and `gather`'s tasks are job slots: their raises are
@@ -5250,10 +5657,14 @@ task expression-slot-sites
           fork test, and(is-equal(name, 'push'), is-equal(given-args/length, 1))
             hold
               push-list-site(gather, target, get(given-args, 0))
+              back
           fork test, and(is-equal(name, 'set'), is-equal(given-args/length, 2))
             hold
               set-map-site(gather, target, get(given-args, 1))
-        miss save nothing, 0
+              back
+          callee-type-argument-sites(gather, callee, name, given-args)
+        miss
+          callee-type-argument-sites(gather, callee, 'callback', given-args)
     case record
       fork test, gather/fields/has(name)
         hold
@@ -5372,11 +5783,11 @@ task push-list-site
       sift known
         case array
           save element-type, make some, element
-          fork test, is-function-type(element-type)
+          fork test, is-slot-bearing-type(element-type)
             hold
-              push-site gather
+              check-typed-value-site gather
                 value
-                slot-halts(element-type)
+                element
                 'the list it is pushed to'
         miss save nothing, 0
     case none
@@ -5407,11 +5818,11 @@ task set-map-site
       sift known
         case map
           save value-type, make some, value
-          fork test, is-function-type(value-type)
+          fork test, is-slot-bearing-type(value-type)
             hold
-              push-site gather
+              check-typed-value-site gather
                 stored
-                slot-halts(value-type)
+                value
                 'the map it is stored in'
         miss save nothing, 0
     case none

@@ -830,6 +830,7 @@ form contract-tasks
   # original's one counter did, and what an accessor lifts is worked out once
   mark shared
   link program, like list, like statement
+  link nested, like list, like statement
   link functions
     like hash
       like text
@@ -893,7 +894,45 @@ task function-at
 
   mark private
 
-  back get(tasks/program, at)
+  fork test, is-below(at, tasks/program/length)
+    hold
+      back get(tasks/program, at)
+  back get(tasks/nested, subtract(at, tasks/program/length))
+
+task register-nested-function
+  take tasks, like contract-tasks
+  take definition, like statement
+
+  like number
+
+  mark private
+
+  push(tasks/nested, definition)
+  back add(tasks/program/length, subtract(tasks/nested/length, 1))
+
+form scoped-function-binding
+  link name, like text
+  link previous, like number
+
+task restore-scoped-functions
+  take functions
+    like hash
+      like text
+      like number
+  take saved, like list, like scoped-function-binding
+
+  like void
+
+  mark private
+
+  save index, subtract(saved/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save entry, get(saved, index)
+      save functions/{entry/name}, entry/previous
+      save index, subtract(index, 1)
 
 # the position of the task a name calls, or -1
 task function-named
@@ -3069,6 +3108,32 @@ task lower-list
 
   like list, like statement
 
+  save nested-indices
+    like hash
+      like number
+      like number
+    make hash
+  save saved-functions, make list
+  save scan-index, 0
+
+  walk test
+    hook test, is-below(scan-index, statements/length)
+    hook hold
+      save candidate, get(statements, scan-index)
+      sift candidate
+        case function
+          fork test, not(or(is-equal(claim, true), is-equal(stub, true)))
+            hold
+              save registered, register-nested-function(context/tasks, candidate)
+              save nested-indices/{scan-index}, registered
+              save previous, function-named(context/tasks, name)
+              push saved-functions
+                make scoped-function-binding
+                  bind name, name
+                  bind previous, previous
+              save context/tasks/functions/{name}, registered
+        miss save nothing, 0
+      save scan-index, add(scan-index, 1)
   save out, make list
   save at, 0
 
@@ -3384,6 +3449,7 @@ task lower-list
               rest
           fork test, ended
             hold
+              restore-scoped-functions(context/tasks/functions, saved-functions)
               back out
         case for-each
           link each-item
@@ -3414,8 +3480,22 @@ task lower-list
               rest
           fork test, ended
             hold
+              restore-scoped-functions(context/tasks/functions, saved-functions)
               back out
+        case function
+          save statement-index, subtract(at, 1)
+          fork test, nested-indices/has(statement-index)
+            hold
+              save lowered-nested
+                lower-function-body statement
+                  context/tasks
+                  nested-indices/get(statement-index)
+                  context/tier0
+              push(out, lowered-nested)
+            miss
+              push(out, statement)
         miss push(out, statement)
+  restore-scoped-functions(context/tasks/functions, saved-functions)
   back out
 
 task rest-of
@@ -3654,6 +3734,105 @@ task own-task
       back true
     miss back false
 
+# lower one function's body with its own fresh contract-context (shared between
+# top-level tasks in `lower-contracts` and nested tasks in `lower-list`)
+task lower-function-body
+  take definition, like statement
+  take tasks, like contract-tasks
+  take current-index, like number
+  take tier0, like boolean
+
+  like statement
+
+  mark private
+
+  save chosen, definition
+
+  sift definition
+    case function
+      save param-entry
+        like hash
+          like text
+          like text
+        make hash
+      save param-entry-types
+        like hash
+          like text
+          like maybe, like type
+        make hash
+      save context
+        make contract-context
+          bind tasks, tasks
+          bind current, current-index
+          bind down-at-entry, make none
+          bind tier0, tier0
+          bind param-entry, param-entry
+          bind param-entry-types, param-entry-types
+      save entry, make list
+      # snapshot any parameter referenced by `must` that is mutated or shadowed
+      # in the body so postconditions always refer to entry parameter values
+      fork test, is-above(must/length, 0)
+        hold
+          save must-names, make list
+          save must-clauses, read must
+          walk must-clauses
+            take one
+            walk names-read(one)
+              take read-name
+              fork test, not(has-name(must-names, read-name))
+                hold
+                  push(must-names, read-name)
+          save rebound
+            make rebound-collector
+              bind names, make hash
+          collect-rebound-in-block(body, rebound)
+          walk params
+            take param
+            fork test
+              and has-name(must-names, param/name)
+                rebound/names/has(param/name)
+              hold
+                save snapshot-name, fresh-name(tasks, 'entry')
+                save param-entry/{param/name}, snapshot-name
+                save param-entry-types/{param/name}, param/type
+                save param-variable, variable-of(param/name, span)
+                sift param/type
+                  case some
+                    link known-type
+                    save param-variable, with-type(param-variable, known-type)
+                  case none
+                    save nothing, 0
+                push(entry, let-of(snapshot-name, param-variable, span))
+      sift down
+        case some
+          link measure
+          save kept, fresh-name(tasks, 'down')
+          save context/down-at-entry, make some, kept
+          save origin, make down
+          push(entry, hold-of(at-least-zero(measure, span), origin, span))
+          push(entry, let-of(kept, measure, span))
+        case none
+          save nothing, 0
+      save empty-turns, make list
+      append-all(entry, lower-list(body, context, empty-turns))
+      fork test
+        and is-above(must/length, 0)
+          and(not(is-value-return-type(result)), not(block-ends-directly(body)))
+        hold
+          append-all(entry, void-must-holds(context, span))
+      save conditions, make list
+      walk
+        have
+        take one
+        push(conditions, one)
+      save chosen, shallow-copy-statement(definition)
+      sift chosen
+        case function
+          save chosen/body, under(conditions, entry, span)
+        miss save nothing, 0
+    miss save nothing, 0
+  back chosen
+
 # the checker's copy of a program, with every contract lowered into holds, and the
 # tier-0 obligations of the tasks that
 # belong to `file` (when `tier0` is set) written in beside them
@@ -3711,6 +3890,7 @@ task lower-contracts
   save tasks
     make contract-tasks
       bind program, copy
+      bind nested, make list
       bind functions, functions
       bind lifted, make hash
       bind fresh, 0
@@ -3730,86 +3910,7 @@ task lower-contracts
             fork test, not(has-name(lowered, name))
               hold
                 push(lowered, name)
-            save param-entry
-              like hash
-                like text
-                like text
-              make hash
-            save param-entry-types
-              like hash
-                like text
-                like maybe, like type
-              make hash
-            save context
-              make contract-context
-                bind tasks, tasks
-                bind current, at
-                bind down-at-entry, make none
-                bind tier0, tier0
-                bind param-entry, param-entry
-                bind param-entry-types, param-entry-types
-            save entry, make list
-            # snapshot any parameter referenced by `must` that is mutated or shadowed
-            # in the body so postconditions always refer to entry parameter values
-            fork test, is-above(must/length, 0)
-              hold
-                save must-names, make list
-                save must-clauses, read must
-                walk must-clauses
-                  take one
-                  walk names-read(one)
-                    take read-name
-                    fork test, not(has-name(must-names, read-name))
-                      hold
-                        push(must-names, read-name)
-                save rebound
-                  make rebound-collector
-                    bind names, make hash
-                collect-rebound-in-block(body, rebound)
-                walk params
-                  take param
-                  fork test
-                    and has-name(must-names, param/name)
-                      rebound/names/has(param/name)
-                    hold
-                      save snapshot-name, fresh-name(tasks, 'entry')
-                      save param-entry/{param/name}, snapshot-name
-                      save param-entry-types/{param/name}, param/type
-                      save param-variable, variable-of(param/name, span)
-                      sift param/type
-                        case some
-                          link known-type
-                          save param-variable, with-type(param-variable, known-type)
-                        case none
-                          save nothing, 0
-                      push(entry, let-of(snapshot-name, param-variable, span))
-            sift down
-              case some
-                link measure
-                save kept, fresh-name(tasks, 'down')
-                save context/down-at-entry, make some, kept
-                save origin, make down
-                push(entry, hold-of(at-least-zero(measure, span), origin, span))
-                push(entry, let-of(kept, measure, span))
-              case none
-                save nothing, 0
-            save empty-turns, make list
-            append-all(entry, lower-list(body, context, empty-turns))
-            fork test
-              and is-above(must/length, 0)
-                and(not(is-value-return-type(result)), not(block-ends-directly(body)))
-              hold
-                append-all(entry, void-must-holds(context, span))
-            save conditions, make list
-            walk
-              have
-              take one
-              push(conditions, one)
-            save chosen, shallow-copy-statement(s)
-            sift chosen
-              case function
-                save chosen/body, under(conditions, entry, span)
-              miss save nothing, 0
+            save chosen, lower-function-body(s, tasks, at, tier0)
           miss save nothing, 0
     push(out, chosen)
     save at, add(at, 1)

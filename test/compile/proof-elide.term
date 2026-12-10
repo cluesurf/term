@@ -13,6 +13,12 @@ load ../support/walking
 load @term/base/list
   find list
 
+load @term/base/environment
+  find has-variable
+  find variable
+  find set-variable
+  find remove-variable
+
 load @term/compiler/compile/proof-elide
   find elision-facts
   find span-key
@@ -341,3 +347,185 @@ test 'span-key and format-elision-summary produce stable O(1) keys and exact sum
   want hold
     is-equal format-elision-summary(ones)
       'elided 1 overflow check, 1 bounds check, 0 divisor checks'
+
+# ---- 5. Round-2 soundness hardening: field-path mutation, aliasing, zero-arg
+#         mutators, callbacks, user length/count forms, and width switches ----
+host soundness-fixture
+  text
+    load @term/base/list
+      find list
+      find pop
+      find map
+
+    form holder
+      link items, like list, like number
+
+    form fake-vec
+      link length, like number
+      link items, like list, like number
+
+    task shrink
+      like number
+      back 0
+
+    task count
+      take xs, like list, like number
+      like number
+      back 999
+
+    task get
+      take xs, like list, like number
+      take i, like number
+      like number
+      pop(xs)
+      back 0
+
+    task field-list-reassigned-unsafe
+      take box, like holder
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, box/items/length))
+        hold
+          save box/items, make list
+          back box/items/\{i\}
+      back 0
+
+    task aliased-list-mutated-unsafe
+      take a, like list, like number
+      take i, like number
+      like number
+      save b, a
+      fork test, and(is-minimum(i, 0), is-below(i, a/length))
+        hold
+          pop(b)
+          back a/\{i\}
+      back 0
+
+    task zero-arg-call-unsafe
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, xs/length))
+        hold
+          shrink()
+          back xs/\{i\}
+      back 0
+
+    task callback-map-unsafe
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, xs/length))
+        hold
+          save mapped
+            map xs
+              task
+                take v, like number
+                like number
+                pop(xs)
+                back v
+          back xs/\{i\}
+      back 0
+
+    task shadowed-get-unsafe
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, xs/length))
+        hold
+          save first, get(xs, i)
+          back xs/\{i\}
+      back 0
+
+    task user-count-not-length
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, count(xs)))
+        hold
+          back xs/\{i\}
+      back 0
+
+    task user-form-length-not-array
+      take fv, like fake-vec
+      like number
+      fork test, is-above(fv/length, 0)
+        hold
+          back fv/length
+      back 0
+
+    task gradual-u8-target
+      take a, like u8
+      take b, like u8
+      like number
+      back add(multiply(a, b), 1)
+
+    task gradual-caller
+      take raw, like unknown
+      like number
+      back gradual-u8-target(raw, 10)
+
+host sound-out, compiled(soundness-fixture)
+
+host sound-facts, compute-elision-facts(sound-out/program)
+
+test 'field-path list assignment save box/items invalidates box/items bounds'
+  host fn, fn-node(sound-out/program, 'field-list-reassigned-unsafe')
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'aliased list mutation pop(b) invalidates a bounds'
+  host fn, fn-node(sound-out/program, 'aliased-list-mutated-unsafe')
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'zero-arg non-pure call shrink() invalidates tracked list bounds'
+  host fn, fn-node(sound-out/program, 'zero-arg-call-unsafe')
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'callback-bearing map(xs, fn) invalidates tracked list bounds'
+  host fn, fn-node(sound-out/program, 'callback-map-unsafe')
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'user-defined task get shadows list get and invalidates bounds'
+  host fn, fn-node(sound-out/program, 'shadowed-get-unsafe')
+  want hold, is-equal(count-call-index-elided(sound-facts, fn), 0)
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'arbitrary user task count(xs) is never treated as exact list length'
+  host fn, fn-node(sound-out/program, 'user-count-not-length')
+  want hold, is-equal(count-member-index-elided(sound-facts, fn), 0)
+
+test 'gradual unknown caller into u8 parameter disables tight width elision'
+  host fn, fn-node(sound-out/program, 'gradual-u8-target')
+  want hold, is-equal(count-arith-elided(sound-facts, fn, '*'), 0)
+
+test 'TERM_WIDTH_RANGES=0 and TERM_CHECK_WIDTHS=0 disable width-interval seeding'
+  save had-ranges, has-variable('TERM_WIDTH_RANGES')
+  save saved-ranges, ''
+  fork test, had-ranges
+    hold
+      save saved-ranges, variable('TERM_WIDTH_RANGES')
+  save had-check, has-variable('TERM_CHECK_WIDTHS')
+  save saved-check, ''
+  fork test, had-check
+    hold
+      save saved-check, variable('TERM_CHECK_WIDTHS')
+
+  set-variable('TERM_WIDTH_RANGES', '0')
+  remove-variable('TERM_CHECK_WIDTHS')
+  save off-ranges-facts, compute-elision-facts(mut-out/program)
+  host fn-width, fn-node(mut-out/program, 'width-u8-safe')
+  want hold, is-equal(count-arith-elided(off-ranges-facts, fn-width, '*'), 0)
+
+  remove-variable('TERM_WIDTH_RANGES')
+  set-variable('TERM_CHECK_WIDTHS', '0')
+  save off-check-facts, compute-elision-facts(mut-out/program)
+  want hold, is-equal(count-arith-elided(off-check-facts, fn-width, '*'), 0)
+
+  remove-variable('TERM_WIDTH_RANGES')
+  remove-variable('TERM_CHECK_WIDTHS')
+  fork test, had-ranges
+    hold
+      set-variable('TERM_WIDTH_RANGES', saved-ranges)
+  fork test, had-check
+    hold
+      set-variable('TERM_CHECK_WIDTHS', saved-check)

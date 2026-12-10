@@ -467,18 +467,78 @@ task reduce-under
       back reduce-annotate(book, work, value, reduce-under(book, work, type))
     miss back term
 
-# whether a self-type body is the forbidden self-referential identity `self x. x`
-task is-self-identity
+# maximum free variable level inside `term` (used to pick a collision-free sentinel)
+task max-variable-level
+  take term, like coc-term
+
+  like number
+
+  mark private
+
+  sift term
+    case variable
+      link level
+      fork test, is-above(level, 0)
+        hold
+          back level
+      back 0
+    case pi
+      link input
+      link body
+      save left-max, max-variable-level(input)
+      save right-max, max-variable-level(body)
+      fork test, is-above(left-max, right-max)
+        hold
+          back left-max
+      back right-max
+    case lambda
+      link body
+      back max-variable-level(body)
+    case apply
+      link fun
+      link arg
+      save left-max, max-variable-level(fun)
+      save right-max, max-variable-level(arg)
+      fork test, is-above(left-max, right-max)
+        hold
+          back left-max
+      back right-max
+    case self
+      link body
+      back max-variable-level(body)
+    case annotate
+      link value
+      link type
+      save left-max, max-variable-level(value)
+      save right-max, max-variable-level(type)
+      fork test, is-above(left-max, right-max)
+        hold
+          back left-max
+      back right-max
+    case later
+      link body
+      back max-variable-level(body)
+    miss back 0
+
+# whether a self-type body reduces to the forbidden self-referential identity
+# `self x. x` (including lazy `later` wrappers and beta-redexes like `self x. ((lambda y. y) x)`)
+task is-self-identity-under
+  take book, like list, like coc-entry
+  take work, like kernel-work
   take body, like coc-term
 
   like boolean
 
   mark private
 
-  sift body
-    case bound
-      link index
-      back is-equal(index, 0)
+  save sentinel-level, add(max-variable-level(body), 1000000)
+  save opened, open-body(book, work, body, make-variable(sentinel-level))
+  save reduced, reduce-under(book, work, opened)
+
+  sift reduced
+    case variable
+      link level
+      back is-equal(level, sentinel-level)
     miss back false
 
 # reduce an annotation: push the type through a function or a self type
@@ -511,7 +571,7 @@ task reduce-annotate
           make-annotate(make-apply(value, make-annotate(make-bound(0), input)), body)
     # { t : self x. T }  reduces to  T[x <- t], forbidding the Girard self-type `self x. x`
     case self
-      fork test, is-self-identity(body)
+      fork test, is-self-identity-under(book, work, body)
         hold
           refuse('kernel-fault:self-referential universe self x. x is forbidden')
       back reduce-under(book, work, open-body(book, work, body, value))
@@ -595,6 +655,71 @@ task normalize-under
       back head
     miss back head
 
+# verify that a Pi domain fits inside `Type target-level` (forbidding higher universes
+# like `Type 5` inside `Type 0` while allowing impredicative `Type 0` predicates)
+task check-pi-domain-in-universe
+  take book, like list, like coc-entry
+  take work, like kernel-work
+  take domain-term, like coc-term
+  take target-level, like number
+  take depth, like number
+
+  mark private
+
+  save reduced, reduce-under(book, work, domain-term)
+
+  sift reduced
+    case universe
+      link domain-level
+      fork test, is-above(domain-level, target-level)
+        hold
+          refuse 'kernel-mismatch:type mismatch (expected Type {target-level}, detected Type {add(domain-level, 1)})'
+    case pi
+      link inner-input
+      link inner-body
+      check-pi-domain-in-universe(book, work, inner-input, target-level, depth)
+      save opened-inner, open-body(book, work, inner-body, make-variable(depth))
+      check-pi-domain-in-universe(book, work, opened-inner, target-level, add(depth, 1))
+    case self
+      link self-body
+      fork test, is-self-identity-under(book, work, self-body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
+    miss save untouched-domain, 0
+
+# verify that `Pi (x : pi-input) pi-body` fits inside `Type target-level`
+# (unwrapping lazy `later` wrappers on `pi-body` and checking both domain and codomain)
+task check-pi-in-universe
+  take book, like list, like coc-entry
+  take work, like kernel-work
+  take pi-input, like coc-term
+  take pi-body, like coc-term
+  take target-level, like number
+  take depth, like number
+
+  mark private
+
+  check-pi-domain-in-universe(book, work, pi-input, target-level, depth)
+  save opened-body, open-body(book, work, pi-body, make-variable(depth))
+  save reduced-body, reduce-under(book, work, opened-body)
+
+  sift reduced-body
+    case universe
+      link body-level
+      fork test, is-minimum(body-level, target-level)
+        hold
+          refuse 'kernel-mismatch:type mismatch (expected Type {target-level}, detected Type {add(body-level, 1)})'
+    case pi
+      link next-input
+      link next-body
+      check-pi-in-universe(book, work, next-input, next-body, target-level, add(depth, 1))
+    case self
+      link self-body
+      fork test, is-self-identity-under(book, work, self-body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
+    miss save untouched-body, 0
+
 # check whether a value normalized to a type-former body fits inside `Type target-level`
 task check-type-body-in-universe
   take book, like list, like coc-entry
@@ -614,13 +739,16 @@ task check-type-body-in-universe
       link value-level
       fork test, is-minimum(value-level, target-level)
         hold
-          refuse 'kernel-mismatch:type mismatch\n- expected: Type {target-level}\n- detected: Type {add(value-level, 1)}'
+          refuse 'kernel-mismatch:type mismatch (expected Type {target-level}, detected Type {add(value-level, 1)})'
       back true
     case pi
+      link pi-input
+      link pi-body
+      check-pi-in-universe(book, work, pi-input, pi-body, target-level, depth)
       back true
     case self
       link self-body
-      fork test, is-self-identity(self-body)
+      fork test, is-self-identity-under(book, work, self-body)
         hold
           refuse('kernel-fault:self-referential universe self x. x is forbidden')
       back true
@@ -652,7 +780,7 @@ task normal-annotate
         hold
           save expected, show-under(book, work, type, depth)
           save detected, show-under(book, work, inner-type, depth)
-          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: {detected}'
+          refuse 'kernel-mismatch:type mismatch (expected {expected}, detected {detected})'
       back make-annotate(inner-value, inner-type)
     case universe
       link value-level
@@ -662,11 +790,11 @@ task normal-annotate
           fork test, is-minimum(value-level, type-level)
             hold
               save expected, show-under(book, work, type-head, depth)
-              refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(value-level, 1)}'
+              refuse 'kernel-mismatch:type mismatch (expected {expected}, detected Type {add(value-level, 1)})'
           back make-annotate(value, type)
         miss
           save expected, show-under(book, work, type, depth)
-          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(value-level, 1)}'
+          refuse 'kernel-mismatch:type mismatch (expected {expected}, detected Type {add(value-level, 1)})'
           back value
     case pi
       link pi-input
@@ -674,18 +802,11 @@ task normal-annotate
       sift type-head
         case universe
           link type-level
-          sift pi-body
-            case universe
-              link body-level
-              fork test, is-minimum(body-level, type-level)
-                hold
-                  save expected, show-under(book, work, type-head, depth)
-                  refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(body-level, 1)}'
-            miss save nothing, 0
+          check-pi-in-universe(book, work, pi-input, pi-body, type-level, depth)
           back make-annotate(value, type)
         miss
           save expected, show-under(book, work, type, depth)
-          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type 0'
+          refuse 'kernel-mismatch:type mismatch (expected {expected}, detected Type 0)'
           back value
     case bound
       link bound-index
@@ -693,7 +814,7 @@ task normal-annotate
       back value
     case self
       link self-body
-      fork test, is-self-identity(self-body)
+      fork test, is-self-identity-under(book, work, self-body)
         hold
           refuse('kernel-fault:self-referential universe self x. x is forbidden')
       sift type-head
@@ -701,7 +822,7 @@ task normal-annotate
           back make-annotate(value, type)
         miss
           save expected, show-under(book, work, type, depth)
-          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type 0'
+          refuse 'kernel-mismatch:type mismatch (expected {expected}, detected Type 0)'
           back value
     case reference
       link reference-name
@@ -1260,7 +1381,7 @@ task force-all
       force-all(book, work, opened, add(depth, 1), true)
     case self
       link self-body
-      fork test, is-self-identity(self-body)
+      fork test, is-self-identity-under(book, work, self-body)
         hold
           refuse('kernel-fault:self-referential universe self x. x is forbidden')
       fork test, not(in-type)

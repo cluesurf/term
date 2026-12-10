@@ -66,6 +66,9 @@ load @term/compiler/check/purity
   find state-free-functions
   find length-keeping-functions
 
+load @term/compiler/check/parallel
+  find check-parallel-walks
+
 load @term/compiler/check/async-resolve
   find resolve-async
   find check-async-arguments
@@ -1729,3 +1732,295 @@ test 'P1-m3: cubical ap shifts free interval variables when placing fun and path
         miss save nothing, 0
     miss save nothing, 0
   want hold, shifted-ok
+
+# ============================================================================
+# 9. Round-2 PhD Seat 3 Hardening Regressions
+# ============================================================================
+
+test 'R2-PhD3-C4: local raising alias, higher-order param callback, and nested container slot bounds'
+  host source
+    role code
+      form maybe
+        head a
+        case some
+          link value, like a
+        case none
+
+      form box
+        head t
+        link item, like t
+
+      task boom
+        like void
+        halt 'kaboom'
+
+      task call-via-local
+        like void
+        save runner, read boom
+        runner()
+
+      task call-ho-param
+        take apply-it
+          like task
+            take callback
+              like task
+                like void
+            like void
+        like void
+        apply-it(boom)
+
+      task nested-containers
+        take need-nested
+          like list
+            like list
+              like task
+                like void
+        like box
+          like task
+            like void
+        save row, make list(boom)
+        save outer, make list(row)
+        send back
+          make box
+            bind item, read boom
+
+      task maybe-slot
+        take input
+          like maybe
+            like task
+              like void
+        like void
+        save ignored, 0
+
+      task pass-maybe
+        like void
+        maybe-slot(make some, bind value, read boom)
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
+  host raised, raise-sets-of(inferred/program, make list)
+  want hold, raised/raises/has('call-via-local')
+  want hold, contains(raised/raises/get('call-via-local'), 'failure')
+  host slot-issues, check-slot-raises(inferred/program)
+  want hold, has-diagnostic-code(slot-issues, 'raise-escapes-slot')
+  want hold, is-above(slot-issues/length, 2)
+
+test 'R2-PhD3-C5 & M6: bare mutators, shadowed local callee, async/roam writes, and parallel/concurrent isolation'
+  host purity-source
+    role code
+      bind push
+        take items, like list, like number
+        take value, like number
+        like void
+        case node
+          text '$items.push($value)'
+
+      task pure-double
+        take value, like number
+        like number
+        send back, add(value, value)
+
+      task bare-push-param
+        take items, like list, like number
+        like void
+        push(items, 1)
+
+      task async-mutator
+        mark async
+        take items, like list, like number
+        like void
+        items/push(1)
+
+      task roam-mutator
+        mark roam
+        take items, like list, like number
+        like void
+        push(items, 1)
+
+      task shadowed-local-call
+        take flag, like boolean
+        take impure-fn
+          like task
+            take value, like number
+            like number
+        like number
+        save pure-double, read impure-fn
+        fork test, flag
+          hold
+            save pure-double, read impure-fn
+        send back, pure-double(3)
+  host p-inf, parse-and-infer(purity-source)
+  want hold, is-equal(first-error-text(p-inf/diagnostics), '')
+  host p-ans, purity(p-inf/program)
+  want hold, not(contains(p-ans/pure, 'bare-push-param'))
+  want hold, p-ans/writes/has('bare-push-param')
+  want hold, contains(p-ans/writes/get('bare-push-param'), 0)
+  want hold, p-ans/writes/has('async-mutator')
+  want hold, contains(p-ans/writes/get('async-mutator'), 0)
+  want hold, contains(p-ans/impure, 'async-mutator')
+  want hold, p-ans/writes/has('roam-mutator')
+  want hold, contains(p-ans/writes/get('roam-mutator'), 0)
+  want hold, contains(p-ans/impure, 'roam-mutator')
+  want hold, not(contains(p-ans/pure, 'shadowed-local-call'))
+  host sf, state-free-functions(p-inf/program, p-ans/pure, make(list))
+  want hold, not(contains(sf, 'bare-push-param'))
+  host lk, length-keeping-functions(p-inf/program, p-ans/pure, make(list), make(list))
+  want hold, not(contains(lk, 'bare-push-param'))
+
+  host parallel-source
+    role code
+      bind push
+        take items, like list, like number
+        take value, like number
+        like void
+        case node
+          text '$items.push($value)'
+
+      form shared-counter
+        mark shared
+        link count, like number
+
+      save global-count, 0
+      host global-shared
+        make shared-counter
+          bind count, 0
+
+      task bump-global
+        like void
+        save global-count, add(global-count, 1)
+
+      task spawn
+        take work
+          like task
+            like void
+        like void
+        work()
+
+      task take-shared
+        mark async
+        take counter, like shared-counter
+        like void
+        save ignored, read counter/count
+
+      task bad-parallel-bare-push
+        take xs, like list, like number
+        like list, like number
+        save seen, make list
+        walk xs, mark parallel
+          take x
+          push(seen, x)
+        send back, seen
+
+      task bad-parallel-global-call
+        take xs, like list, like number
+        like list, like number
+        save out, make list
+        walk xs, mark parallel
+          take x
+          take at
+          bump-global()
+          save out/{at}, x
+        send back, out
+
+      task bad-spawn-module-global
+        like void
+        spawn
+          task
+            like void
+            save global-count, 9
+
+      task bad-tick-shared
+        like void
+        call take-shared
+          read global-shared
+          wait false
+
+      task worker-bad-closure
+        mark worker
+        like void
+        save f
+          task
+            like number
+            send back, read global-shared/count
+        save ignored, f()
+  host par-inf, parse-and-infer(parallel-source)
+  want hold, is-equal(first-error-text(par-inf/diagnostics), '')
+  host par-issues, check-parallel-walks(par-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(par-issues, 'parallel-write')
+  want hold, has-diagnostic-code(par-issues, 'parallel-crossing')
+  want hold, is-above(par-issues/length, 4)
+
+test 'R2-PhD3-M7 & m8: async-resolve positional record/return/list positions and missing-wait closure capture'
+  host async-source
+    role code
+      dock load
+        load 'node:fs/promises', name fs-async
+          mark async
+
+      form holder
+        link callback
+          like task
+            like number
+
+      task inferred-async
+        like number
+        save raw, fs-async/read-file('x')
+        send back, 1
+
+      task bad-record-field
+        like holder
+        send back
+          make holder
+            bind callback, read inferred-async
+
+      task bad-positional-record
+        like holder
+        send back
+          make holder
+            read inferred-async
+
+      task bad-return-task
+        like task
+          like number
+        send back, read inferred-async
+
+      task bad-list-literal
+        like list
+          like task
+            like number
+        send back, make list(inferred-async)
+  host a-inf, parse-and-infer(async-source)
+  host a-res, resolve-async(a-inf/program)
+  host a-issues, check-async-arguments(a-res, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(a-issues, 'async-argument')
+  want hold, is-above(a-issues/length, 3)
+
+  host wait-source
+    role code
+      bind fetch-raw
+        like dynamic
+        case node
+          text 'Promise.resolve(1)'
+
+      task bad-closure-capture
+        like task
+          like dynamic
+        save pending, fetch-raw()
+        send back
+          task
+            like dynamic
+            send back, read pending/value
+
+      task ok-closure-shadow
+        like task
+          take pending, like dynamic
+          like dynamic
+        save pending, fetch-raw()
+        send back
+          task
+            take pending, like dynamic
+            like dynamic
+            send back, read pending/value
+  host w-inf, parse-and-infer(wait-source)
+  want hold, is-equal(first-error-text(w-inf/diagnostics), '')
+  host w-issues, check-missing-waits(w-inf/program, '/pkg/code/main.term')
+  want hold, is-equal(w-issues/length, 1)

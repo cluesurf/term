@@ -1029,6 +1029,9 @@ task narrows-case
       fork test, not(enum-holds(st, held-name, label))
         hold
           back narrowed-of(false, node)
+      fork test, not(is-trusted-variant-predicate(st, env, called-name, held-name, label))
+        hold
+          back narrowed-of(false, node)
       save variants, st/enums/get(held-name)
       save rest, list-from(if-branches, 1)
       save otherwise-list, otherwise-of(rest, if-otherwise)
@@ -3339,8 +3342,24 @@ task try-coerce-cast
   fork test, is-unequal(coerce-type-name(sig-res), to-name)
     hold
       back make none
-  unify-at(st, actual, get(sig/params, 0), where)
-  unify-at(st, expected, sig-res, where)
+  save saved-bindings, make hash
+  walk st/sub/bindings/keys()
+    take binding-key
+    save saved-bindings/{binding-key}, st/sub/bindings/get(binding-key)
+  save saved-origin, make hash
+  walk st/sub/origin/keys()
+    take origin-key
+    save saved-origin/{origin-key}, st/sub/origin/get(origin-key)
+  save param-unified, unify-at(st, actual, get(sig/params, 0), where)
+  save result-unified, false
+  fork test, param-unified
+    hold
+      save result-unified, unify-at(st, expected, sig-res, where)
+  fork test, not(and(param-unified, result-unified))
+    hold
+      save st/sub/bindings, saved-bindings
+      save st/sub/origin, saved-origin
+      back make none
 
   save cast-callee
     make expression/variable
@@ -3914,6 +3933,177 @@ task predicate-variant-label
               back substring(stripped, add(marker-index, 4))
   back ''
 
+# whether a statement list is a single `back true` or `back false` matching `expected-boolean`
+task body-returns-boolean-literal
+  take statements, like list, like statement
+  take expected-boolean, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(statements/length, 1)
+    hold
+      back false
+  sift get(statements, 0)
+    case return
+      link return-value
+      sift return-value
+        case some
+          link returned-expression
+          sift returned-expression
+            case boolean
+              link literal-value
+              back is-equal(literal-value, expected-boolean)
+            miss back false
+        case none
+          back false
+    miss back false
+
+# verify that a method body is a canonical variant predicate (`sift self / case <v> -> back true / others -> back false`)
+task is-canonical-variant-predicate-body
+  take st, like infer-state
+  take form-name, like text
+  take variant-label, like text
+  take parameters, like list, like function-param
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-unequal(parameters/length, 1), is-unequal(body/length, 1))
+    hold
+      back false
+  save self-name, get(parameters, 0)/name
+  sift get(body, 0)
+    case match
+      link match-subject
+      link match-cases
+      link match-otherwise
+      sift match-subject
+        case variable
+          link subject-name
+          fork test, is-unequal(subject-name, self-name)
+            hold
+              back false
+        miss back false
+      save saw-target, false
+      save covered-count, 0
+      walk match-cases
+        take match-arm
+        fork test, is-equal(match-arm/label, variant-label)
+          hold
+            fork test, not(body-returns-boolean-literal(match-arm/body, true))
+              hold
+                back false
+            save saw-target, true
+          miss
+            fork test, not(body-returns-boolean-literal(match-arm/body, false))
+              hold
+                back false
+        save covered-count, add(covered-count, 1)
+      fork test, not(saw-target)
+        hold
+          back false
+      sift match-otherwise
+        case some
+          link miss-body
+          back body-returns-boolean-literal(miss-body, false)
+        case none
+          fork test, st/enums/has(form-name)
+            hold
+              back is-equal(covered-count, st/enums/get(form-name)/length)
+          back false
+    miss back false
+
+# verify that a mangled `<form>_is-<variant>` method is a genuine variant test
+task is-verified-variant-method
+  take st, like infer-state
+  take mangled-name, like text
+  take form-name, like text
+  take variant-label, like text
+
+  like boolean
+
+  mark private
+
+  save found-function, false
+  walk st/program
+    take statement-node
+    sift statement-node
+      case function
+        link function-name
+        link function-params
+        link function-body
+        fork test, is-equal(function-name, mangled-name)
+          hold
+            save found-function, true
+            fork test, and(is-equal(statement-node/stub, true), is-equal(function-body/length, 0))
+              hold
+                back
+                  and is-equal(form-name, 'maybe')
+                    or(is-equal(variant-label, 'some'), is-equal(variant-label, 'none'))
+            back
+              is-canonical-variant-predicate-body
+                st
+                form-name
+                variant-label
+                function-params
+                function-body
+      miss turn next
+  fork test, not(found-function)
+    hold
+      back
+        and is-equal(form-name, 'maybe')
+          or(is-equal(variant-label, 'some'), is-equal(variant-label, 'none'))
+  back false
+
+# guard both `narrows-case` and `collect-branch-narrowings` so user-defined
+# `task is-<variant>`, local shadowing variables, or custom non-canonical methods
+# are never silently rewritten to `match` or trusted for control-flow narrowing
+task is-trusted-variant-predicate
+  take st, like infer-state
+  take env
+    like hash
+      like text
+      like scheme
+  take callee-name, like text
+  take form-name, like text
+  take variant-label, like text
+
+  like boolean
+
+  mark private
+
+  fork test, and(env/has(callee-name), not(is-module-binding(st, env, callee-name)))
+    hold
+      back false
+  save stripped, strip-overload-suffix(callee-name)
+  fork test
+    and is-above(char-count(stripped), 3)
+      is-equal(substring(stripped, 0, 3), 'is-')
+    hold
+      fork test, or(st/functions/has(callee-name), env/has(callee-name))
+        hold
+          back false
+      fork test, st/method-table/has(form-name)
+        hold
+          save form-methods, st/method-table/get(form-name)
+          fork test, form-methods/has(callee-name)
+            hold
+              back
+                is-verified-variant-method
+                  st
+                  form-methods/get(callee-name)
+                  form-name
+                  variant-label
+      back true
+  fork test, st/own-task-files/has(callee-name)
+    hold
+      back false
+  back is-verified-variant-method(st, callee-name, form-name, variant-label)
+
 # extract all flow-sensitive narrowings implied when `condition` evaluates to `truthy`
 task collect-branch-narrowings
   take st, like infer-state
@@ -4110,8 +4300,10 @@ task collect-branch-narrowings
                           save variant-label
                             predicate-variant-label(callee-identifier, form-name)
                           fork test
-                            and is-unequal(variant-label, '')
-                              enum-holds(st, form-name, variant-label)
+                            and
+                              and is-unequal(variant-label, '')
+                                enum-holds(st, form-name, variant-label)
+                              is-trusted-variant-predicate(st, env, callee-identifier, form-name, variant-label)
                             hold
                               fork test, truthy
                                 hold
@@ -4800,29 +4992,16 @@ task check-for-each
         hold
           save inner/{each-index}, plain-scheme(st, number-type())
       invalidate-assigned-narrowings(st, each-body)
-      save had-item-narrowing, st/narrowing/has(each-item)
-      save prev-item-narrowing, ''
-      fork test, had-item-narrowing
+      save saved-narrowing, copy-text-hash(st/narrowing)
+      invalidate-narrowing-prefix(st, each-item)
+      fork test, is-unequal(each-index, '')
         hold
-          save prev-item-narrowing, st/narrowing/get(each-item)
-          st/narrowing/remove(each-item)
-      save had-index-narrowing
-        and(is-unequal(each-index, ''), st/narrowing/has(each-index))
-      save prev-index-narrowing, ''
-      fork test, had-index-narrowing
-        hold
-          save prev-index-narrowing, st/narrowing/get(each-index)
-          st/narrowing/remove(each-index)
+          invalidate-narrowing-prefix(st, each-index)
       enter-loop(st, label-of(each-label), each-span)
       save checked, check-body-at(st, each-body, inner, result, false)
       save node/body, checked
       leave-loop(st)
-      fork test, had-item-narrowing
-        hold
-          save st/narrowing/{each-item}, prev-item-narrowing
-      fork test, had-index-narrowing
-        hold
-          save st/narrowing/{each-index}, prev-index-narrowing
+      save st/narrowing, saved-narrowing
       back node
     miss back node
 
@@ -5476,8 +5655,84 @@ task body-leaves-unconditionally
       miss save nothing, 0
   back false
 
-# whether a match arm is conditionally guarded (a single `if` without `miss` whose
-# guard can be false and whose body exits)
+# whether a statement list contains any conditional exit (an `if` or `match`
+# that exits on some path while allowing fallthrough on another), even when
+# preceded by `let` bindings or other statements
+task body-has-guarded-exit
+  take statements, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take one
+    sift one
+      case if
+        link g-branches
+        link g-otherwise
+        sift g-otherwise
+          case some
+            link miss-body
+            save any-exits
+              or(body-leaves-unconditionally(miss-body), body-has-guarded-exit(miss-body))
+            save all-leave, body-leaves-unconditionally(miss-body)
+            walk g-branches
+              take gb
+              fork test
+                or(body-leaves-unconditionally(gb/body), body-has-guarded-exit(gb/body))
+                hold
+                  save any-exits, true
+              fork test, not(body-leaves-unconditionally(gb/body))
+                hold
+                  save all-leave, false
+            fork test, and(any-exits, not(all-leave))
+              hold
+                back true
+          case none
+            walk g-branches
+              take gb
+              fork test
+                and
+                  not(is-true-literal(gb/cond))
+                  or(body-leaves-unconditionally(gb/body), body-has-guarded-exit(gb/body))
+                hold
+                  back true
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        save any-arm-exits, false
+        save all-arms-leave, true
+        walk m-cases
+          take m-arm
+          fork test
+            or(body-leaves-unconditionally(m-arm/body), body-has-guarded-exit(m-arm/body))
+            hold
+              save any-arm-exits, true
+          fork test, not(body-leaves-unconditionally(m-arm/body))
+            hold
+              save all-arms-leave, false
+        sift m-otherwise
+          case some
+            link m-miss
+            fork test
+              or(body-leaves-unconditionally(m-miss), body-has-guarded-exit(m-miss))
+              hold
+                save any-arm-exits, true
+            fork test, not(body-leaves-unconditionally(m-miss))
+              hold
+                save all-arms-leave, false
+          case none
+            save all-arms-leave, false
+        fork test, and(any-arm-exits, not(all-arms-leave))
+          hold
+            back true
+      miss save nothing, 0
+  back false
+
+# whether a match arm is conditionally guarded (can fall through without
+# unconditionally exiting, because of a fallible guard after zero or more statements)
 task is-guarded-arm
   take branch, like match-case
 
@@ -5485,33 +5740,13 @@ task is-guarded-arm
 
   mark private
 
-  fork test, is-unequal(branch/body/length, 1)
+  fork test, is-equal(branch/body/length, 0)
     hold
       back false
-  save only-stmt, get(branch/body, 0)
-
-  sift only-stmt
-    case if
-      link g-branches
-      link g-otherwise
-      sift g-otherwise
-        case some
-          back false
-        case none
-          fork test, is-equal(g-branches/length, 0)
-            hold
-              back false
-          save any-non-trivial, false
-          walk g-branches
-            take gb
-            fork test, not(is-true-literal(gb/cond))
-              hold
-                save any-non-trivial, true
-            fork test, not(body-leaves-unconditionally(gb/body))
-              hold
-                back false
-          back any-non-trivial
-    miss back false
+  fork test, body-leaves-unconditionally(branch/body)
+    hold
+      back false
+  back body-has-guarded-exit(branch/body)
 
 # whether every arm in a match exits or is a guarded-exit arm (distinguishing
 # value-producing matches from imperative fallthrough)
@@ -5558,7 +5793,7 @@ task enum-closes
   save seen, make list
   save covered, make list
   save guarded-labels, make list
-  save returning, and(guard-strict, match-is-returning(cases))
+  save any-guarded-arm, false
 
   walk cases
     take branch
@@ -5587,7 +5822,11 @@ task enum-closes
               'remove the duplicate `case {branch/label}` arm'
           miss
             push(seen, branch/label)
-            fork test, and(returning, is-guarded-arm(branch))
+            save branch-guarded, is-guarded-arm(branch)
+            fork test, branch-guarded
+              hold
+                save any-guarded-arm, true
+            fork test, and(guard-strict, branch-guarded)
               hold
                 push(guarded-labels, branch/label)
               miss
@@ -5622,7 +5861,7 @@ task enum-closes
                 at
                 'match on "{enum-name}" does not cover: {missing-listed}'
           back false
-      back true
+      back not(any-guarded-arm)
   save rest, make list
 
   walk variants
@@ -8219,8 +8458,10 @@ task infer-closure-with
       save node/params, params-out
       save outer-depth, st/loop-depth
       save outer-labels, st/loop-labels
+      save outer-narrowing, st/narrowing
       save st/loop-depth, 0
       save st/loop-labels, make list
+      save st/narrowing, make hash
       save body-result, fresh-variable(st)
       save declared-result, false
       sift closure-result
@@ -8241,6 +8482,7 @@ task infer-closure-with
       save node/body, checked
       save st/loop-depth, outer-depth
       save st/loop-labels, outer-labels
+      save st/narrowing, outer-narrowing
       fork test, and(not(declared-result), not(closure-returns-or-throws(checked)))
         hold
           sift resolve-held(st, body-result)

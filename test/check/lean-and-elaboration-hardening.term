@@ -81,6 +81,7 @@ load @term/compiler/check/elaborating-rewrite
   find terms-equal
   find rewrite-once
   find match-pattern
+  find instantiate
   find associativity-operator
   find commutativity-operator
 
@@ -1068,3 +1069,177 @@ test 'P1-C7: kernel-terms forbids Type 0 : Type 0, self x. x, undefined refs, an
   want hold, not(get(check-book(book-undef-exploit), 0)/ok)
   host book-id-exploit, single-coc-book('id-false', false-type, make-lambda(make-bound(0)))
   want hold, not(get(check-book(book-id-exploit), 0)/ok)
+
+# ==============================================================================
+# 15. Seat 6 hardening: positional record ring safety, shadowed power, full
+#     kernel-term rewrite/instantiate/depth>0 holes, and Lean header sanitization
+# ==============================================================================
+
+host positional-record-distinct-exploit
+  text
+    form pair-box
+      link first, like number
+      link second, like number
+
+    rule distinct-pairs-fake
+      show hold
+        call is-equal
+          make pair-box
+            code 1
+            code 2
+          make pair-box
+            code 3
+            code 4
+
+host shadowed-power-exploit
+  text
+    task power
+      take x, like number
+      take k, like number
+      like number
+      back 0
+
+    rule shadowed-power-fake
+      seat x, like number
+      show hold
+        call is-equal
+          call power
+            read x
+            code 2
+          call multiply
+            read x
+            read x
+
+test 'Seat 6: positional record constructors cannot collapse in normalize-ring-expression and shadowed power is not expanded'
+  want hold, compile-refused(positional-record-distinct-exploit)
+  want hold, compile-refused(shadowed-power-exploit)
+
+test 'Seat 6: instantiate, match-pattern, and rewrite-once recurse across pair/fst/snd/pi/id/refl/ann and recognize rule/holes at depth > 0'
+  host var-zero, make kernel-term/var, bind index, 0
+  host var-one, make kernel-term/var, bind index, 1
+  host const-a, make kernel-term/const, bind name, 'a'
+  host const-b, make kernel-term/const, bind name, 'b'
+  host const-t, make kernel-term/const, bind name, 'T'
+  host empty-holes, make hash
+
+  # 1. instantiate substitutes holes inside pair, fst, snd, id, refl, and ann
+  host pair-rhs
+    make kernel-term/pair
+      bind first
+        make kernel-term/fst
+          bind pair, var-zero
+      bind second
+        make kernel-term/ann
+          bind term
+            make kernel-term/refl
+              bind type, const-t
+              bind value, var-zero
+          bind type
+            make kernel-term/id
+              bind type, const-t
+              bind left, var-zero
+              bind right, var-zero
+  host subst-a, make hash
+  subst-a/set(0, const-a)
+  save made-pair, instantiate(pair-rhs, 1, 0, subst-a, empty-holes)
+  host expected-pair
+    make kernel-term/pair
+      bind first
+        make kernel-term/fst
+          bind pair, const-a
+      bind second
+        make kernel-term/ann
+          bind term
+            make kernel-term/refl
+              bind type, const-t
+              bind value, const-a
+          bind type
+            make kernel-term/id
+              bind type, const-t
+              bind left, const-a
+              bind right, const-a
+  save pair-ok, false
+  sift made-pair
+    case some
+      link actual-pair
+      save pair-ok, terms-equal(actual-pair, expected-pair)
+    case none
+      save pair-ok, false
+  want hold, pair-ok
+
+  # 2. rule/holes recognized at depth > 0 (inside lam): pattern `lam. var(1)` with holes={0} matches `lam. a`
+  host lam-hole-pat
+    make kernel-term/lam
+      bind body, var-one
+      bind name, make none
+  host lam-const-subj
+    make kernel-term/lam
+      bind body, const-a
+      bind name, make none
+  host depth-holes, make hash
+  depth-holes/set(0, true)
+  host depth-subst, make hash
+  want hold, match-pattern(lam-hole-pat, lam-const-subj, 0, 0, depth-subst, depth-holes)
+  want hold, depth-subst/has(0)
+  want hold, terms-equal(depth-subst/get(0), const-a)
+  save depth-inst, instantiate(lam-hole-pat, 0, 0, depth-subst, depth-holes)
+  save depth-inst-ok, false
+  sift depth-inst
+    case some
+      link actual-lam
+      save depth-inst-ok, terms-equal(actual-lam, lam-const-subj)
+    case none
+      save depth-inst-ok, false
+  want hold, depth-inst-ok
+
+  # 3. rewrite-once descends into pair/fst/snd
+  host a-to-b-rule
+    make rewrite-rule
+      bind binder-count, 0
+      bind lhs, const-a
+      bind rhs, const-b
+      bind holes, empty-holes
+  host pair-target
+    make kernel-term/pair
+      bind first, const-b
+      bind second
+        make kernel-term/snd
+          bind pair, const-a
+  host expected-rewritten
+    make kernel-term/pair
+      bind first, const-b
+      bind second
+        make kernel-term/snd
+          bind pair, const-b
+  save rewritten-pair, rewrite-once(pair-target, a-to-b-rule)
+  save rw-ok, false
+  sift rewritten-pair
+    case some
+      link actual-rw
+      save rw-ok, terms-equal(actual-rw, expected-rewritten)
+    case none
+      save rw-ok, false
+  want hold, rw-ok
+
+test 'Seat 6: Lean export strips CR and LF from front/file before header interpolation'
+  save cr-char, scalar-to-text(13)
+  save lf-char, scalar-to-text(10)
+  host clean-rule
+    text
+      rule header-check
+        seat x, like number
+        show hold
+          call is-equal
+            read x
+            read x
+        calm hold
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'evil.term{cr-char}{lf-char}axiom Injected : False'
+        bind text, clean-rule
+      new-judge-state()
+  host exported, export-lean(front)
+  want hold, is-equal(exported/refused/length, 0)
+  want hold, not(text-contains(exported/lean, '{lf-char}axiom Injected'))
+  want hold, not(text-contains(exported/lean, '{cr-char}'))

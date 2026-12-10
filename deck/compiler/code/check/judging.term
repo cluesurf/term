@@ -3202,6 +3202,185 @@ task evaluate
   save st/eval-depth, depth
   back v-prop()
 
+# infer the universe sort of a semantic type value when determinable from
+# universes and `st/globals` (returns `none` for unknown neutral variables)
+task infer-value-sort-at
+  take st, like judge-state
+  take val, like kernel-value
+  take depth, like number
+
+  like maybe, like kernel-value
+
+  mark private
+
+  fork test, is-minimum(depth, 16)
+    hold
+      back make none
+  save forced, force(st, val)
+
+  sift forced
+    case prop
+      back make some, bind value, v-type(lit-level(0))
+    case type
+      link lev
+      back make some, bind value, v-type(succ-level(lev))
+    case sort
+      link lev
+      back make some, bind value, v-type(lev)
+    case rigid
+      link name
+      link spine
+      fork test, st/prop-types/has(name)
+        hold
+          back make some, bind value, v-prop()
+      fork test, st/globals/has(name)
+        hold
+          save cur, force(st, st/globals/get(name))
+          save valid, true
+          walk spine
+            take el
+            sift el
+              case app
+                link arg
+                sift cur
+                  case pi
+                    link codomain
+                    save cur, force(st, close-over(st, codomain, arg))
+                  miss
+                    save valid, false
+              miss
+                save valid, false
+          fork test, and(valid, is-sort-value(cur))
+            hold
+              back make some, bind value, cur
+      back make none
+    case pi
+      link domain
+      link codomain
+      save cod-val, close-over(st, codomain, neutral-var(add(100000, depth)))
+      save cod-sort, infer-value-sort-at(st, cod-val, add(depth, 1))
+      sift cod-sort
+        case some
+          link cs
+          fork test, is-equal(kind-of(cs), 'prop')
+            hold
+              back make some, bind value, v-prop()
+          save dom-sort, infer-value-sort-at(st, domain, add(depth, 1))
+          sift dom-sort
+            case some
+              link ds
+              back make some, bind value, pi-sort(ds, cs)
+            case none
+              back make none
+        case none
+          back make none
+    case sigma
+      link domain
+      link codomain
+      save dom-sort, infer-value-sort-at(st, domain, add(depth, 1))
+      save cod-val, close-over(st, codomain, neutral-var(add(100000, depth)))
+      save cod-sort, infer-value-sort-at(st, cod-val, add(depth, 1))
+      sift dom-sort
+        case some
+          link ds
+          sift cod-sort
+            case some
+              link cs
+              back make some, bind value, sigma-sort(ds, cs)
+            case none
+              back make none
+        case none
+          back make none
+    case id
+      link id-type
+      back infer-value-sort-at(st, id-type, add(depth, 1))
+    miss back make none
+
+task infer-value-sort
+  take st, like judge-state
+  take val, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  fork
+    mark unsafe
+    back infer-value-sort-at(st, val, 0)
+  halt take
+    take problem
+    back make none
+  back make none
+
+# strict non-halting common sort for observational equality domains (never bridges Prop and Type)
+task safe-common-sort
+  take sort-a, like kernel-value
+  take sort-b, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save ka, kind-of(sort-a)
+  save kb, kind-of(sort-b)
+
+  fork test, and(is-equal(ka, 'prop'), is-equal(kb, 'prop'))
+    hold
+      back make some, bind value, v-prop()
+  fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
+    hold
+      back make some, bind value, v-type(max-level(level-of(sort-a), level-of(sort-b)))
+  fork test
+    and is-equal(ka, 'sort')
+      and(is-equal(kb, 'sort'), eq-level(level-of(sort-a), level-of(sort-b)))
+    hold
+      back make some, bind value, sort-a
+  save la, sort-level(sort-a)
+  save lb, sort-level(sort-b)
+  fork test, and(is-positive-level(la), is-positive-level(lb))
+    hold
+      back make some, bind value, v-sort(max-level(la, lb))
+  back make none
+
+# resolve the sort for `Id` over Pi/Sigma domains without blindly propagating
+# `Prop` (for impredicative Prop Pis) or `Type k` (for Prop domains)
+task resolve-domain-sort
+  take st, like judge-state
+  take outer-sort, like kernel-value
+  take left-domain, like kernel-value
+  take right-domain, like kernel-value
+  take is-sigma, like boolean
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save left-sort, infer-value-sort(st, left-domain)
+  save right-sort, infer-value-sort(st, right-domain)
+
+  sift left-sort
+    case some
+      link s1
+      sift right-sort
+        case some
+          link s2
+          back safe-common-sort(s1, s2)
+        case none
+          back make some, bind value, s1
+    case none
+      sift right-sort
+        case some
+          link s2
+          back make some, bind value, s2
+        case none
+          fork test, is-equal(kind-of(outer-sort), 'prop')
+            hold
+              fork test, is-sigma
+                hold
+                  back make some, bind value, v-prop()
+              back make none
+          back make some, bind value, outer-sort
+
 task apply-fst
   take st, like judge-state
   take given, like kernel-value
@@ -3232,16 +3411,26 @@ task apply-fst
               sift inner
                 case pi
                   link domain
-                  back
-                    make kernel-value/refl
-                      bind type, ty-f
-                      bind value, domain
+                  sift resolve-domain-sort(st, ty-f, domain, domain, false)
+                    case some
+                      link dom-sort
+                      back
+                        make kernel-value/refl
+                          bind type, dom-sort
+                          bind value, domain
+                    case none
+                      halt 'kernel-fault:fst of a non-pair'
                 case sigma
                   link domain
-                  back
-                    make kernel-value/refl
-                      bind type, ty-f
-                      bind value, domain
+                  sift resolve-domain-sort(st, ty-f, domain, domain, true)
+                    case some
+                      link dom-sort
+                      back
+                        make kernel-value/refl
+                          bind type, dom-sort
+                          bind value, domain
+                    case none
+                      halt 'kernel-fault:fst of a non-pair'
                 miss halt 'kernel-fault:fst of a non-pair'
           halt 'kernel-fault:fst of a non-pair'
     miss
@@ -3416,21 +3605,26 @@ task id-value
               link b2
               fork test, is-equal(m1, m2)
                 hold
-                  save dom-id, id-value(st, forced-ty, a2, a1)
-                  save cod-cl
-                    make kernel-closure/id-type-pi-cod
-                      bind univ, forced-ty
-                      bind pi-left, lhs-w
-                      bind pi-right, rhs-w
-                      bind dom-left, a1
-                      bind dom-right, a2
-                      bind cod-left, b1
-                      bind cod-right, b2
-                  back
-                    make kernel-value/sigma
-                      bind mult, mult-many()
-                      bind domain, dom-id
-                      bind codomain, cod-cl
+                  sift resolve-domain-sort(st, forced-ty, a1, a2, false)
+                    case some
+                      link dom-sort
+                      save dom-id, id-value(st, dom-sort, a2, a1)
+                      save cod-cl
+                        make kernel-closure/id-type-pi-cod
+                          bind univ, forced-ty
+                          bind pi-left, lhs-w
+                          bind pi-right, rhs-w
+                          bind dom-left, a1
+                          bind dom-right, a2
+                          bind cod-left, b1
+                          bind cod-right, b2
+                      back
+                        make kernel-value/sigma
+                          bind mult, mult-many()
+                          bind domain, dom-id
+                          bind codomain, cod-cl
+                    case none
+                      save nothing, 0
             miss save nothing, 0
         case sigma
           link m1
@@ -3443,21 +3637,26 @@ task id-value
               link b2
               fork test, is-equal(m1, m2)
                 hold
-                  save dom-id, id-value(st, forced-ty, a1, a2)
-                  save cod-cl
-                    make kernel-closure/id-type-sigma-cod
-                      bind univ, forced-ty
-                      bind sig-left, lhs-w
-                      bind sig-right, rhs-w
-                      bind dom-left, a1
-                      bind dom-right, a2
-                      bind cod-left, b1
-                      bind cod-right, b2
-                  back
-                    make kernel-value/sigma
-                      bind mult, mult-many()
-                      bind domain, dom-id
-                      bind codomain, cod-cl
+                  sift resolve-domain-sort(st, forced-ty, a1, a2, true)
+                    case some
+                      link dom-sort
+                      save dom-id, id-value(st, dom-sort, a1, a2)
+                      save cod-cl
+                        make kernel-closure/id-type-sigma-cod
+                          bind univ, forced-ty
+                          bind sig-left, lhs-w
+                          bind sig-right, rhs-w
+                          bind dom-left, a1
+                          bind dom-right, a2
+                          bind cod-left, b1
+                          bind cod-right, b2
+                      back
+                        make kernel-value/sigma
+                          bind mult, mult-many()
+                          bind domain, dom-id
+                          bind codomain, cod-cl
+                    case none
+                      save nothing, 0
             miss save nothing, 0
         miss save nothing, 0
       back
@@ -3637,11 +3836,22 @@ task close-over
       link cod-right
       link eq-dom
       save a2, apply-cast(st, dom-left, dom-right, eq-dom, x)
+      save left-cod-val, close-over(st, cod-left, x)
+      save right-cod-val, close-over(st, cod-right, a2)
+      save cod-sort, univ
+      sift infer-value-sort(st, left-cod-val)
+        case some
+          link inferred-cod
+          fork test, is-equal(kind-of(inferred-cod), 'prop')
+            hold
+              save cod-sort, v-prop()
+        case none
+          save nothing, 0
       back
         id-value st
-          univ
-          close-over(st, cod-left, x)
-          close-over(st, cod-right, a2)
+          cod-sort
+          left-cod-val
+          right-cod-val
     case cast-pi-body
       link dom-left
       link dom-right
@@ -3661,10 +3871,20 @@ task close-over
     case refl-type-cod
       link univ
       link codomain
+      save cod-val, close-over(st, codomain, x)
+      save cod-sort, univ
+      sift infer-value-sort(st, cod-val)
+        case some
+          link inferred-cod
+          fork test, is-equal(kind-of(inferred-cod), 'prop')
+            hold
+              save cod-sort, v-prop()
+        case none
+          save nothing, 0
       back
         make kernel-value/refl
-          bind type, univ
-          bind value, close-over(st, codomain, x)
+          bind type, cod-sort
+          bind value, cod-val
 
 task apply-value
   take st, like judge-state
@@ -5837,9 +6057,9 @@ task convert-rigid-body
               level-constraint-undo(st, level-checkpoint)
               equivalence-rollback(equivalence, equivalence-checkpoint-value)
             case none
-              back true
+              save nothing, 0
         case none
-          back true
+          save nothing, 0
   fork test, and(is-equal(left-kind, 'sort'), is-equal(right-kind, 'sort'))
     hold
       back convert-universe-levels(st, level-of(left), level-of(right))
@@ -6131,6 +6351,89 @@ task convert-rigid
   save st/eval-depth, previous-depth
   back answer
 
+# whether `apply-value` can apply `given` without raising `kernel-fault`
+task can-eta-apply
+  take st, like judge-state
+  take given, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save val, force(st, given)
+
+  sift val
+    case lam
+      back true
+    case neutral
+      back true
+    case rigid
+      back true
+    case flex
+      back true
+    case j-elim
+      back true
+    case refl
+      link type
+      link value
+      sift force(st, type)
+        case pi
+          back can-eta-apply(st, value)
+        miss back false
+    miss back false
+
+# whether `apply-fst` and `apply-snd` can project `given` without raising `kernel-fault`
+task can-eta-project
+  take st, like judge-state
+  take given, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save val, force(st, given)
+
+  sift val
+    case pair
+      back true
+    case neutral
+      back true
+    case rigid
+      back true
+    case flex
+      back true
+    case j-elim
+      back true
+    case refl
+      link type
+      link value
+      save forced-type, force(st, type)
+      sift forced-type
+        case sigma
+          back can-eta-project(st, value)
+        miss
+          fork test, is-sort-value(forced-type)
+            hold
+              save inner, whnf(st, value)
+              sift inner
+                case pi
+                  link domain
+                  sift resolve-domain-sort(st, forced-type, domain, domain, false)
+                    case some
+                      back true
+                    case none
+                      back false
+                case sigma
+                  link domain
+                  sift resolve-domain-sort(st, forced-type, domain, domain, true)
+                    case some
+                      back true
+                    case none
+                      back false
+                miss back false
+          back false
+    miss back false
+
 # Phase 2 full WHNF/unfolding conversion body backed by the per-conversion
 # path-compressing union-find equivalence table
 task convert-body
@@ -6198,9 +6501,9 @@ task convert-body
               level-constraint-undo(st, level-checkpoint)
               equivalence-rollback(equivalence, equivalence-checkpoint-value)
             case none
-              back true
+              save nothing, 0
         case none
-          back true
+          save nothing, 0
   fork test, and(is-equal(ka, 'sort'), is-equal(kb, 'sort'))
     hold
       back convert-universe-levels(st, level-of(a), level-of(b))
@@ -6215,12 +6518,15 @@ task convert-body
           convert-step(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)), equivalence)
   fork test, or(is-equal(ka, 'lam'), is-equal(kb, 'lam'))
     hold
-      back
-        convert-step st
-          add(lv, 1)
-          apply-value(st, a, neutral-var(lv))
-          apply-value(st, b, neutral-var(lv))
-          equivalence
+      fork test, and(can-eta-apply(st, a), can-eta-apply(st, b))
+        hold
+          back
+            convert-step st
+              add(lv, 1)
+              apply-value(st, a, neutral-var(lv))
+              apply-value(st, b, neutral-var(lv))
+              equivalence
+      back false
   fork test, and(is-equal(ka, 'sigma'), is-equal(kb, 'sigma'))
     hold
       back
@@ -6248,9 +6554,12 @@ task convert-body
   # eta for pairs: compare componentwise, a neutral pair through its projections
   fork test, or(is-equal(ka, 'pair'), is-equal(kb, 'pair'))
     hold
-      back
-        and convert-step(st, lv, apply-fst(st, a), apply-fst(st, b), equivalence)
-          convert-step(st, lv, apply-snd(st, a), apply-snd(st, b), equivalence)
+      fork test, and(can-eta-project(st, a), can-eta-project(st, b))
+        hold
+          back
+            and convert-step(st, lv, apply-fst(st, a), apply-fst(st, b), equivalence)
+              convert-step(st, lv, apply-snd(st, a), apply-snd(st, b), equivalence)
+      back false
   fork test, and(is-equal(ka, 'self'), is-equal(kb, 'self'))
     hold
       back
@@ -7075,12 +7384,15 @@ task convert-mod
           convert-mod(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)), hyps)
   fork test, or(is-equal(ka, 'lam'), is-equal(kb, 'lam'))
     hold
-      back
-        convert-mod st
-          add(lv, 1)
-          apply-value(st, a, neutral-var(lv))
-          apply-value(st, b, neutral-var(lv))
-          hyps
+      fork test, and(can-eta-apply(st, a), can-eta-apply(st, b))
+        hold
+          back
+            convert-mod st
+              add(lv, 1)
+              apply-value(st, a, neutral-var(lv))
+              apply-value(st, b, neutral-var(lv))
+              hyps
+      back false
   fork test, and(is-equal(ka, 'sigma'), is-equal(kb, 'sigma'))
     hold
       back
@@ -7089,9 +7401,12 @@ task convert-mod
           convert-mod(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)), hyps)
   fork test, or(is-equal(ka, 'pair'), is-equal(kb, 'pair'))
     hold
-      back
-        and convert-mod(st, lv, apply-fst(st, a), apply-fst(st, b), hyps)
-          convert-mod(st, lv, apply-snd(st, a), apply-snd(st, b), hyps)
+      fork test, and(can-eta-project(st, a), can-eta-project(st, b))
+        hold
+          back
+            and convert-mod(st, lv, apply-fst(st, a), apply-fst(st, b), hyps)
+              convert-mod(st, lv, apply-snd(st, a), apply-snd(st, b), hyps)
+      back false
   fork test, and(is-equal(ka, 'self'), is-equal(kb, 'self'))
     hold
       back
@@ -7225,12 +7540,24 @@ task subtype
     hold
       save la, level-of(a)
       save lb, level-of(b)
-      fork test, leq-level(la, lb)
+      fork test, eq-level(la, lb)
         hold
           back true
+      fork test, is-positive-level(la)
+        hold
+          fork test, leq-level(la, lb)
+            hold
+              back true
+          fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+            hold
+              back add-level-constraint(st, la, lb)
+          back false
+      fork test, is-positive-level(lb)
+        hold
+          back false
       fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
         hold
-          back add-level-constraint(st, la, lb)
+          back convert-universe-levels(st, la, lb)
       back false
   fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
     hold
@@ -7685,21 +8012,12 @@ task cast-common-sort
 
   like kernel-value
 
-  save ka, kind-of(sort-a)
-  save kb, kind-of(sort-b)
-
-  fork test, and(is-equal(ka, 'prop'), is-equal(kb, 'prop'))
-    hold
-      back v-prop()
-  fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
-    hold
-      back v-type(max-level(level-of(sort-a), level-of(sort-b)))
-  fork test
-    or and(is-equal(ka, 'prop'), is-equal(kb, 'type'))
-      and(is-equal(ka, 'type'), is-equal(kb, 'prop'))
-    hold
+  sift safe-common-sort(sort-a, sort-b)
+    case some
+      link common
+      back common
+    case none
       halt 'kernel-type:cast cannot bridge Prop and Type'
-  back v-sort(max-level(sort-level(sort-a), sort-level(sort-b)))
 
 # instantiate declared polymorphic universe parameters of a global constant with
 # fresh Bellman-Ford level metavariables at each call site
@@ -9183,20 +9501,24 @@ task param-is-positive-for
 
   mark private
 
-  fork test, is-builtin-positive-container(form-name)
-    hold
-      back true
   save key, '{form-name} {arg-index}'
 
   fork test, batch-polarity/has(key)
     hold
       back batch-polarity/get(key)
+  fork test, batch-polarity/has('{form-name} 0')
+    hold
+      back false
   fork test, st/inductives/has(form-name)
     hold
       save reg, st/inductives/get(form-name)
       fork test, is-below(arg-index, reg/param-strictly-positive/length)
         hold
           back get(reg/param-strictly-positive, arg-index)
+      back false
+  fork test, is-builtin-positive-container(form-name)
+    hold
+      back true
   back false
 
 # check whether de Bruijn level `target-level` occurs in ANY non-strictly-positive
@@ -9550,6 +9872,75 @@ task has-negative-inductive-cycle
                 bind saw-neg, true
   back false
 
+# safely infer the sort of `field-type` under `tctx`, rolling back any speculative
+# metavariable or universe constraints
+task field-sort-in-ctx
+  take st, like judge-state
+  take tctx, like context
+  take field-type, like kernel-term
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save mark, meta-mark(st)
+  save lmark, level-constraint-mark(st)
+  save fuel, st/unfold-fuel
+  save steps, st/eval-steps
+  save depth, st/eval-depth
+
+  fork
+    mark unsafe
+    save sort, force(st, infer-sort(st, tctx, field-type))
+    meta-undo(st, mark)
+    level-constraint-undo(st, lmark)
+    save st/unfold-fuel, fuel
+    save st/eval-steps, steps
+    save st/eval-depth, depth
+    back make some, bind value, sort
+  halt take
+    take problem
+    meta-undo(st, mark)
+    level-constraint-undo(st, lmark)
+    save st/unfold-fuel, fuel
+    save st/eval-steps, steps
+    save st/eval-depth, depth
+    back make none
+  back make none
+
+# whether a constructor field's inferred sort fits inside `inductive-sort`
+# (Prop is impredicative; non-Prop inductives require `field-sort <= inductive-sort`)
+task sort-fits-in-inductive
+  take field-sort, like kernel-value
+  take inductive-sort, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save ind-kind, kind-of(inductive-sort)
+  fork test, is-equal(ind-kind, 'prop')
+    hold
+      back true
+  save fld-kind, kind-of(field-sort)
+  fork test, is-equal(fld-kind, 'prop')
+    hold
+      back true
+  fork test, is-equal(ind-kind, 'type')
+    hold
+      save ind-level, level-of(inductive-sort)
+      fork test, is-equal(fld-kind, 'type')
+        hold
+          back leq-level(level-of(field-sort), ind-level)
+      fork test, is-equal(fld-kind, 'sort')
+        hold
+          back leq-level(level-of(field-sort), succ-level(ind-level))
+      back false
+  fork test, is-equal(ind-kind, 'sort')
+    hold
+      back leq-level(sort-level(field-sort), level-of(inductive-sort))
+  back false
+
 # verify that `field-type` inhabits `Prop` under `tctx`, via both O(depth) head
 # check and kernel `infer-sort` fallback
 task field-is-prop-in-ctx
@@ -9829,6 +10220,12 @@ task declare-inductive-with
   # blindly trusts `spec/is-prop` or universe elevation flags
   save effective-is-prop, spec/is-prop
   save former-at-type-zero, true
+  save inductive-sort, v-type(lit-level(0))
+
+  fork test, effective-is-prop
+    hold
+      save inductive-sort, v-prop()
+      save former-at-type-zero, false
 
   fork test, ctx/globals/has(spec/name)
     hold
@@ -9839,18 +10236,64 @@ task declare-inductive-with
             case prop
               save effective-is-prop, true
               save former-at-type-zero, false
+              save inductive-sort, v-prop()
             case type
               link flev
+              save effective-is-prop, false
               save former-at-type-zero, is-zero-level(flev)
+              save inductive-sort, fsort
             case sort
               link flev
               fork test, is-zero-level(flev)
                 hold
                   save effective-is-prop, true
+                  save inductive-sort, v-prop()
+                miss
+                  save effective-is-prop, false
+                  save inductive-sort, fsort
               save former-at-type-zero, false
             miss save nothing, 0
         case none
           save nothing, 0
+  # 3b. kernel-native universe-level check for non-Prop inductives: verify
+  # `infer-sort(tctx, ftype) <= inductive-sort` for EVERY constructor field at ANY
+  # universe level (closing universe-lowering retractions like `head a, like type 1`
+  # living at `Type 0` as well as higher levels)
+  save field-exceeds-flags, make list
+
+  fork test, not(effective-is-prop)
+    hold
+      walk peeled-list
+        take pc
+        take ci
+        save ctor, get(spec/constructors, ci)
+        save tctx, inductive-param-context(st, ctx, spec/param-kinds)
+        walk pc/field-types
+          take ftype
+          save exceeds, false
+          sift field-sort-in-ctx(st, tctx, ftype)
+            case some
+              link field-sort
+              fork test, not(sort-fits-in-inductive(field-sort, inductive-sort))
+                hold
+                  save exceeds, true
+                  back
+                    reject-inductive 'inductive {spec/name} is large: constructor {ctor/name} field sort exceeds inductive sort (universe lowering rejected)'
+            case none
+              fork test, and(former-at-type-zero, kernel-term-mentions-universe(ftype))
+                hold
+                  save exceeds, true
+          fork test, is-equal(ci, 0)
+            hold
+              push(field-exceeds-flags, exceeds)
+          fork
+            mark unsafe
+            save fval, evaluate(st, tctx/env, ftype)
+            save tctx, bind-in(st, tctx, mult-many(), fval, '')
+          halt take
+            take problem
+            save tctx, bind-in(st, tctx, mult-many(), v-type(lit-level(0)), '')
+
   save is-large, and(any-universe-field, and(not(effective-is-prop), former-at-type-zero))
 
   # 4. kernel-native Prop subsingleton elimination check
@@ -9949,12 +10392,15 @@ task declare-inductive-with
               hold
                 back
                   reject-inductive 'inductive {spec/name}: Prop struct cannot project non-Prop field {proj/name}'
+        save f-exceeds, and(former-at-type-zero, kernel-term-mentions-universe(ftype))
+        fork test, is-below(proj/field-index, field-exceeds-flags/length)
+          hold
+            save f-exceeds, or(f-exceeds, get(field-exceeds-flags, proj/field-index))
         fork test
-          and not(effective-is-prop)
-            and(former-at-type-zero, kernel-term-mentions-universe(ftype))
+          and not(effective-is-prop), f-exceeds
           hold
             back
-              reject-inductive 'inductive {spec/name}: large Type 0 struct cannot project universe-carrying field {proj/name}'
+              reject-inductive 'inductive {spec/name}: large struct cannot project higher-universe field {proj/name}'
   # 7. ALL CHECKS PASSED: register inductive metadata and install canonical iota rules
   save ctor-names, make list
   save ctor-table, make hash
