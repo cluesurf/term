@@ -93,10 +93,12 @@ task promises-value
     case none
       back is-value-result(result)
 
-# does a loop body leave its own loop by `halt`, at its own depth (a `halt` inside a
-# nested loop leaves that one)
-task breaks-out
+# does a loop body leave the loop at `depth == 0` (bare `halt` at depth 0, or
+# labeled `halt target-label` at any non-shadowed nesting depth)
+task breaks-out-of
   take body, like list, like statement
+  take target-label, like text
+  take depth, like number
 
   like boolean
 
@@ -106,33 +108,53 @@ task breaks-out
     take one
     sift one
       case break
-        back true
+        fork test, is-equal(label, '')
+          hold
+            fork test, is-equal(depth, 0)
+              hold
+                back true
+          miss
+            fork test, and(is-unequal(target-label, ''), is-equal(label, target-label))
+              hold
+                back true
+      case while
+        fork test, and(is-unequal(target-label, ''), is-unequal(label, target-label))
+          hold
+            fork test, breaks-out-of(body, target-label, add(depth, 1))
+              hold
+                back true
+      case for-each
+        fork test, and(is-unequal(target-label, ''), is-unequal(label, target-label))
+          hold
+            fork test, breaks-out-of(body, target-label, add(depth, 1))
+              hold
+                back true
       case if
         walk branches
           take branch
-          fork test, breaks-out(branch/body)
+          fork test, breaks-out-of(branch/body, target-label, depth)
             hold
               back true
-        fork test, maybe-breaks-out(otherwise)
+        fork test, maybe-breaks-out-of(otherwise, target-label, depth)
           hold
             back true
       case match
         walk cases
           take arm
-          fork test, breaks-out(arm/body)
+          fork test, breaks-out-of(arm/body, target-label, depth)
             hold
               back true
-        fork test, maybe-breaks-out(otherwise)
+        fork test, maybe-breaks-out-of(otherwise, target-label, depth)
           hold
             back true
       case guard
-        fork test, breaks-out(body)
+        fork test, breaks-out-of(body, target-label, depth)
           hold
             back true
         sift catch
           case some
             link clause
-            fork test, breaks-out(clause/body)
+            fork test, breaks-out-of(clause/body, target-label, depth)
               hold
                 back true
           case none
@@ -140,8 +162,10 @@ task breaks-out
       miss turn next
   back false
 
-task maybe-breaks-out
+task maybe-breaks-out-of
   take block, like maybe, like list, like statement
+  take target-label, like text
+  take depth, like number
 
   like boolean
 
@@ -150,7 +174,7 @@ task maybe-breaks-out
   sift block
     case some
       link body
-      back breaks-out(body)
+      back breaks-out-of(body, target-label, depth)
     case none
       back false
 
@@ -172,10 +196,11 @@ task called-name
     miss back ''
 
 # does this statement list end every path through it, given the tasks known never to
-# return
+# return; when `require-value` is true, bare `back` does not satisfy a value return
 task leaves
   take body, like list, like statement
   take never, like list, like text
+  take require-value, like boolean
 
   like boolean
 
@@ -183,7 +208,7 @@ task leaves
 
   walk body
     take one
-    fork test, statement-leaves(one, never)
+    fork test, statement-leaves(one, never, require-value)
       hold
         back true
   back false
@@ -191,6 +216,7 @@ task leaves
 task statement-leaves
   take one, like statement
   take never, like list, like text
+  take require-value, like boolean
 
   like boolean
 
@@ -198,7 +224,14 @@ task statement-leaves
 
   sift one
     case return
-      back true
+      fork test, not(require-value)
+        hold
+          back true
+      sift value
+        case some
+          back true
+        case none
+          back false
     case throw
       back true
     case exit
@@ -209,10 +242,10 @@ task statement-leaves
           link miss-body
           walk branches
             take branch
-            fork test, not(leaves(branch/body, never))
+            fork test, not(leaves(branch/body, never, require-value))
               hold
                 back false
-          back leaves(miss-body, never)
+          back leaves(miss-body, never, require-value)
         case none
           back false
     case match
@@ -222,28 +255,28 @@ task statement-leaves
       # without `miss` can fall through
       walk cases
         take arm
-        fork test, not(leaves(arm/body, never))
+        fork test, not(leaves(arm/body, never, require-value))
           hold
             back false
       sift otherwise
         case some
           link miss-body
-          back leaves(miss-body, never)
+          back leaves(miss-body, never, require-value)
         case none
           back or(closed, is-above(exception-arms/length, 0))
     case while
       sift cond
         case boolean
-          back and(value, not(breaks-out(body)))
+          back and(value, not(breaks-out-of(body, label, 0)))
         miss back false
     case guard
-      fork test, not(leaves(body, never))
+      fork test, not(leaves(body, never, require-value))
         hold
           back false
       sift catch
         case some
           link clause
-          back leaves(clause/body, never)
+          back leaves(clause/body, never, require-value)
         case none
           back true
     case expression
@@ -252,7 +285,8 @@ task statement-leaves
     miss back false
 
 # tasks that never return a value: every path raises or stops, and none sends
-# anything back
+# anything back; separately compiled stubs carrying `never-returns` in `stub-facts`
+# are honored too
 task never-returning
   take program, like list, like statement
 
@@ -271,17 +305,128 @@ task never-returning
         take one
         sift one
           case function
-            fork test, or(stub, is-equal(body/length, 0))
+            fork test, stub
+              hold
+                sift stub-facts
+                  case some
+                    link facts
+                    fork test
+                      and has-text(facts, 'never-returns')
+                        not(has-text(never, name))
+                      hold
+                        push(never, name)
+                        save grew, true
+                  case none
+                    save nothing, 0
+                turn next
+            fork test, is-equal(body/length, 0)
               hold
                 turn next
             fork test
               and not(has-text(never, name))
-                and(leaves(body, never), not(contains-return(body)))
+                and(leaves(body, never, false), not(contains-return(body)))
               hold
                 push(never, name)
                 save grew, true
           miss turn next
   back never
+
+# find the first bare `back` (returning no value) directly inside this function or
+# closure body, without descending into nested functions or closures
+task first-bare-return
+  take body, like list, like statement
+
+  like maybe, like span
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case return
+        sift value
+          case none
+            back make some, span
+          case some
+            turn next
+      case if
+        walk branches
+          take branch
+          sift first-bare-return(branch/body)
+            case some
+              link found
+              back make some, found
+            case none
+              save nothing, 0
+        sift maybe-bare-return(otherwise)
+          case some
+            link found
+            back make some, found
+          case none
+            save nothing, 0
+      case while
+        sift first-bare-return(body)
+          case some
+            link found
+            back make some, found
+          case none
+            save nothing, 0
+      case for-each
+        sift first-bare-return(body)
+          case some
+            link found
+            back make some, found
+          case none
+            save nothing, 0
+      case match
+        walk cases
+          take arm
+          sift first-bare-return(arm/body)
+            case some
+              link found
+              back make some, found
+            case none
+              save nothing, 0
+        sift maybe-bare-return(otherwise)
+          case some
+            link found
+            back make some, found
+          case none
+            save nothing, 0
+      case guard
+        sift first-bare-return(body)
+          case some
+            link found
+            back make some, found
+          case none
+            save nothing, 0
+        sift catch
+          case some
+            link clause
+            sift first-bare-return(clause/body)
+              case some
+                link found
+                back make some, found
+              case none
+                save nothing, 0
+          case none
+            turn next
+      miss turn next
+  back make none
+
+task maybe-bare-return
+  take block, like maybe, like list, like statement
+
+  like maybe, like span
+
+  mark private
+
+  sift block
+    case some
+      link body
+      back first-bare-return(body)
+    case none
+      back make none
 
 # a `return` anywhere in these statements' blocks. A closure's or a nested task's
 # return is its own
@@ -367,6 +512,243 @@ task is-in-file
     case none
       back false
 
+task span-has-no-file
+  take at, like span
+
+  like boolean
+
+  mark private
+
+  sift at/file
+    case some
+      back false
+    case none
+      back true
+
+form return-collector
+  mark shared
+  link diagnostics, like list, like diagnostic
+
+task emit-missing-back
+  take file, like text
+  take at, like span
+  take message, like text
+  take collected, like return-collector
+
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, file
+      bind span, at
+      bind message, make some, message
+  save kind, make missing-back
+  push(collected/diagnostics, diagnose(kind, input))
+
+task check-expression-returns
+  take expr, like expression
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  mark private
+
+  sift expr
+    case closure
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      fork test, and(owned, and(is-above(body/length, 0), is-value-result(result)))
+        hold
+          sift first-bare-return(body)
+            case some
+              link bare-span
+              emit-missing-back file
+                bare-span
+                'a bare `back` in a closure sends no value back, though it promises one'
+                collected
+            case none
+              fork test, not(leaves(body, never, true))
+                hold
+                  emit-missing-back file
+                    span
+                    'a path through a closure ends without sending a value back, though it promises one'
+                    collected
+      check-block-returns(body, file, owned, never, collected)
+    case call
+      check-expression-returns(callee, file, in-file, never, collected)
+      walk args
+        take argument
+        check-expression-returns(argument, file, in-file, never, collected)
+    case binary
+      check-expression-returns(left, file, in-file, never, collected)
+      check-expression-returns(right, file, in-file, never, collected)
+    case unary
+      check-expression-returns(operand, file, in-file, never, collected)
+    case member
+      check-expression-returns(target, file, in-file, never, collected)
+      sift index
+        case some
+          link at
+          check-expression-returns(at, file, in-file, never, collected)
+        case none
+          save nothing, 0
+    case array
+      walk items
+        take item
+        check-expression-returns(item, file, in-file, never, collected)
+    case map
+      walk entries
+        take entry
+        check-expression-returns(entry/key, file, in-file, never, collected)
+        check-expression-returns(entry/value, file, in-file, never, collected)
+    case record
+      walk fields
+        take field
+        check-expression-returns(field/value, file, in-file, never, collected)
+      walk positional
+        take item
+        check-expression-returns(item, file, in-file, never, collected)
+    case conditional
+      walk branches
+        take branch
+        check-expression-returns(branch/cond, file, in-file, never, collected)
+        check-expression-returns(branch/value, file, in-file, never, collected)
+      sift otherwise
+        case some
+          link rest
+          check-expression-returns(rest, file, in-file, never, collected)
+        case none
+          save nothing, 0
+    case await
+      check-expression-returns(expr, file, in-file, never, collected)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            check-expression-returns(inner, file, in-file, never, collected)
+          case chunk
+            save nothing, 0
+    miss save nothing, 0
+
+task check-statement-returns
+  take one, like statement
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  mark private
+
+  sift one
+    case function
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      fork test
+        and owned
+          not(or(stub, or(claim, or(theorem, or(roam, is-equal(body/length, 0))))))
+        hold
+          fork test, promises-value(declared, result)
+            hold
+              save shown, name
+              sift method
+                case some
+                  link of
+                  save shown, of/name
+                case none
+                  save shown, name
+              sift first-bare-return(body)
+                case some
+                  link bare-span
+                  emit-missing-back file
+                    bare-span
+                    'a bare `back` in `{shown}` sends no value back, though it promises one'
+                    collected
+                case none
+                  fork test, not(leaves(body, never, true))
+                    hold
+                      emit-missing-back file
+                        span
+                        'a path through `{shown}` ends without sending a value back, though it promises one'
+                        collected
+      check-block-returns(body, file, owned, never, collected)
+    case let
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(init, file, owned, never, collected)
+    case assign
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(target, file, owned, never, collected)
+      check-expression-returns(value, file, owned, never, collected)
+    case expression
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(expr, file, owned, never, collected)
+    case return
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      sift value
+        case some
+          link returned
+          check-expression-returns(returned, file, owned, never, collected)
+        case none
+          save nothing, 0
+    case throw
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(value, file, owned, never, collected)
+    case if
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      walk branches
+        take branch
+        check-expression-returns(branch/cond, file, owned, never, collected)
+        check-block-returns(branch/body, file, owned, never, collected)
+      sift otherwise
+        case some
+          link miss-body
+          check-block-returns(miss-body, file, owned, never, collected)
+        case none
+          save nothing, 0
+    case while
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(cond, file, owned, never, collected)
+      check-block-returns(body, file, owned, never, collected)
+    case for-each
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(iterable, file, owned, never, collected)
+      check-block-returns(body, file, owned, never, collected)
+    case match
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-expression-returns(subject, file, owned, never, collected)
+      walk cases
+        take arm
+        check-block-returns(arm/body, file, owned, never, collected)
+      sift otherwise
+        case some
+          link miss-body
+          check-block-returns(miss-body, file, owned, never, collected)
+        case none
+          save nothing, 0
+    case guard
+      save owned, or(is-in-file(span, file), and(in-file, span-has-no-file(span)))
+      check-block-returns(body, file, owned, never, collected)
+      sift catch
+        case some
+          link clause
+          check-block-returns(clause/body, file, owned, never, collected)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task check-block-returns
+  take body, like list, like statement
+  take file, like text
+  take in-file, like boolean
+  take never, like list, like text
+  take collected, like return-collector
+
+  mark private
+
+  walk body
+    take one
+    check-statement-returns(one, file, in-file, never, collected)
+
 task check-missing-backs
   take program, like list, like statement
   take file, like text
@@ -374,35 +756,9 @@ task check-missing-backs
   like list, like diagnostic
 
   save never, never-returning(program)
-  save out, make list
+  save collected, make return-collector, bind diagnostics, make list
 
   walk program
     take one
-    sift one
-      case function
-        fork test
-          or not(is-in-file(span, file))
-            or(stub, or(claim, or(theorem, or(roam, is-equal(body/length, 0)))))
-          hold
-            turn next
-        fork test, or(not(promises-value(declared, result)), leaves(body, never))
-          hold
-            turn next
-        save shown, name
-        sift method
-          case some
-            link of
-            save shown, of/name
-          case none
-            save shown, name
-        save input
-          make diagnostic-input
-            bind file, file
-            bind span, span
-            bind message
-              make some
-                'a path through `{shown}` ends without sending a value back, though it promises one'
-        save kind, make missing-back
-        push(out, diagnose(kind, input))
-      miss turn next
-  back out
+    check-statement-returns(one, file, false, never, collected)
+  back collected/diagnostics

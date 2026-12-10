@@ -2398,6 +2398,1770 @@ task scoped-walks-in
   collect-scoped-block block, false, start-enclosing, module-hosts, module-lets, out
   back out
 
+# ---- Concurrent task isolation (`spawn`, `tick`, `mark worker`) ----
+# Tracks outer locals, outer mutations, local closure bindings, and concurrent
+# task write counts for one enclosing function body so `spawn`, `tick`, and
+# `mark worker` refuse capturing `mark shared` records, capturing scoped
+# `loan`/`loan-mut` borrows, mutating outer local `save` variables, or
+# concurrently mutating non-Send collections (`list`/`hash`).
+form concurrent-scope
+  mark shared
+  link outer-locals
+    like hash
+      like text
+      like boolean
+  link local-types
+    like hash
+      like text
+      like maybe, like type
+  link local-closures
+    like hash
+      like text
+      like expression
+  link outer-mutated
+    like hash
+      like text
+      like boolean
+  link task-collection-writes
+    like hash
+      like text
+      like number
+  link task-sole-reads
+    like hash
+      like text
+      like number
+
+task has-number-entry
+  take values, like list, like number
+  take target, like number
+
+  like boolean
+
+  mark private
+
+  walk values
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+task is-shared-capture-raw
+  take scan, like parallel-scan
+  take given, like type
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift given
+    case named
+      link named-text
+      link named-arguments
+      fork test, scan/shared-forms/has(named-text)
+        hold
+          back true
+      walk named-arguments
+        take argument-type
+        fork test, is-shared-capture-raw(scan, argument-type)
+          hold
+            back true
+      back false
+    case array
+      link element-type
+      back is-shared-capture-raw(scan, element-type)
+    case map
+      link map-key
+      link map-value
+      back or(is-shared-capture-raw(scan, map-key), is-shared-capture-raw(scan, map-value))
+    miss back false
+
+task is-shared-capture-type
+  take scan, like parallel-scan
+  take given, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case some
+      link known-type
+      back is-shared-capture-raw(scan, known-type)
+    case none
+      back false
+
+task same-span-bounds
+  take left-span, like span
+  take right-span, like span
+
+  like boolean
+
+  mark private
+
+  back
+    and
+      is-equal(left-span/start/line, right-span/start/line)
+      and
+        is-equal(left-span/start/column, right-span/start/column)
+        and
+          is-equal(left-span/end/line, right-span/end/line)
+          is-equal(left-span/end/column, right-span/end/column)
+
+# Detect `check/pending.term`'s synthetic `spawn(thunk)` created for value-position
+# `tick f(args)`: 0-param closure with single `return(some(await(call)))` sharing
+# the exact same span as the inner call.
+task synthetic-tick-call
+  take node, like expression
+
+  like maybe, like expression
+
+  mark private
+
+  sift node
+    case closure
+      link closure-parameters
+      link closure-body
+      link closure-result
+      link closure-async
+      link closure-span
+      fork test, or(is-above(closure-parameters/length, 0), is-unequal(closure-body/length, 1))
+        hold
+          back make none
+      save sole-statement, get(closure-body, 0)
+      sift sole-statement
+        case return
+          sift value
+            case some
+              link returned-expression
+              sift returned-expression
+                case await
+                  link awaited-expression
+                  sift awaited-expression
+                    case call
+                      link inner-callee
+                      link inner-arguments
+                      link inner-span
+                      fork test, same-span-bounds(closure-span, inner-span)
+                        hold
+                          back make some, bind value, awaited-expression
+                      back make none
+                    miss back make none
+                miss back make none
+            case none
+              back make none
+        miss back make none
+    miss back make none
+
+task is-spawn-call
+  take callee, like expression
+
+  like boolean
+
+  mark private
+
+  sift callee
+    case variable
+      back is-equal(name, 'spawn')
+    miss back false
+
+task increment-counter
+  take table
+    like hash
+      like text
+      like number
+  take name, like text
+  take amount, like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save current, count-of(table, name)
+  save table/{name}, add(current, amount)
+  back table
+
+task has-concurrent-in-expression
+  take node, like expression
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case call
+      fork test, or(background, is-spawn-call(callee))
+        hold
+          back true
+      fork test, has-concurrent-in-expression(callee)
+        hold
+          back true
+      walk args
+        take argument-item
+        fork test, has-concurrent-in-expression(argument-item)
+          hold
+            back true
+      back false
+    case binary
+      back or(has-concurrent-in-expression(left), has-concurrent-in-expression(right))
+    case unary
+      back has-concurrent-in-expression(operand)
+    case member
+      fork test, has-concurrent-in-expression(target)
+        hold
+          back true
+      sift index
+        case some
+          link index-expression
+          back has-concurrent-in-expression(index-expression)
+        case none
+          back false
+    case array
+      walk items
+        take item-expression
+        fork test, has-concurrent-in-expression(item-expression)
+          hold
+            back true
+      back false
+    case map
+      walk entries
+        take entry-item
+        fork test
+          or
+            has-concurrent-in-expression(entry-item/key)
+            has-concurrent-in-expression(entry-item/value)
+          hold
+            back true
+      back false
+    case record
+      walk fields
+        take field-item
+        fork test, has-concurrent-in-expression(field-item/value)
+          hold
+            back true
+      walk positional
+        take positional-item
+        fork test, has-concurrent-in-expression(positional-item)
+          hold
+            back true
+      back false
+    case template
+      walk parts
+        take template-part
+        sift template-part
+          case value
+            fork test, has-concurrent-in-expression(value)
+              hold
+                back true
+          case chunk
+            save ignored-chunk, 0
+      back false
+    case await
+      back has-concurrent-in-expression(expr)
+    case conditional
+      walk branches
+        take branch-item
+        fork test
+          or
+            has-concurrent-in-expression(branch-item/cond)
+            has-concurrent-in-expression(branch-item/value)
+          hold
+            back true
+      sift otherwise
+        case some
+          link fallback-expression
+          back has-concurrent-in-expression(fallback-expression)
+        case none
+          back false
+    case closure
+      back has-concurrent-in-statements(body)
+    miss back false
+
+task has-concurrent-in-statements
+  take statements, like list, like statement
+
+  like boolean
+
+  mark private
+  mark roam
+
+  walk statements
+    take statement-node
+    sift statement-node
+      case function
+        fork test, worker
+          hold
+            back true
+        fork test, and(not(stub), has-concurrent-in-statements(body))
+          hold
+            back true
+      case let
+        fork test, has-concurrent-in-expression(init)
+          hold
+            back true
+      case assign
+        fork test
+          or
+            has-concurrent-in-expression(target)
+            has-concurrent-in-expression(value)
+          hold
+            back true
+      case expression
+        fork test, has-concurrent-in-expression(expr)
+          hold
+            back true
+      case return
+        sift value
+          case some
+            link return-expression
+            fork test, has-concurrent-in-expression(return-expression)
+              hold
+                back true
+          case none
+            save ignored-void, 0
+      case throw
+        fork test, has-concurrent-in-expression(value)
+          hold
+            back true
+      case if
+        walk branches
+          take branch-item
+          fork test
+            or
+              has-concurrent-in-expression(branch-item/cond)
+              has-concurrent-in-statements(branch-item/body)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, has-concurrent-in-statements(fallback-body)
+              hold
+                back true
+          case none
+            save ignored-otherwise, 0
+      case while
+        fork test
+          or
+            has-concurrent-in-expression(cond)
+            has-concurrent-in-statements(body)
+          hold
+            back true
+      case for-each
+        fork test
+          or
+            has-concurrent-in-expression(iterable)
+            has-concurrent-in-statements(body)
+          hold
+            back true
+      case match
+        fork test, has-concurrent-in-expression(subject)
+          hold
+            back true
+        walk cases
+          take match-arm
+          fork test, has-concurrent-in-statements(match-arm/body)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, has-concurrent-in-statements(fallback-body)
+              hold
+                back true
+          case none
+            save ignored-match-otherwise, 0
+      case guard
+        fork test, has-concurrent-in-statements(body)
+          hold
+            back true
+        sift catch
+          case some
+            link catch-block
+            fork test, has-concurrent-in-statements(catch-block/body)
+              hold
+                back true
+          case none
+            save ignored-catch, 0
+      miss save ignored-statement, 0
+  back false
+
+task type-of-local-or-expression
+  take scope, like concurrent-scope
+  take variable-name, like text
+  take node, like expression
+
+  like maybe, like type
+
+  mark private
+
+  save direct-type, expression-type(node)
+  sift direct-type
+    case some
+      back direct-type
+    case none
+      fork test, scope/local-types/has(variable-name)
+        hold
+          back scope/local-types/get(variable-name)
+      back make none
+
+form concurrent-seen-effects
+  mark shared
+  link writes
+    like hash
+      like text
+      like boolean
+  link soles
+    like hash
+      like text
+      like boolean
+
+# Record collection mutations and sole reads inside one concurrent closure body
+# so the scope knows how many concurrent tasks touch each outer variable.
+task tally-task-closure-effects
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take statements, like list, like statement
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take weight, like number
+  take seen, like concurrent-seen-effects
+
+  mark private
+  mark roam
+
+  save active-shadowed, clone-flags(shadowed)
+  walk statements
+    take statement-node
+    sift statement-node
+      case let
+        tally-task-expression-effects(scan, scope, init, active-shadowed, weight, seen)
+        save active-shadowed/{name}, true
+      case assign
+        save root-name, root-of(target)
+        fork test
+          and
+            is-unequal(root-name, '')
+            and
+              not(active-shadowed/has(root-name))
+              scope/outer-locals/has(root-name)
+          hold
+            save target-type, type-of-local-or-expression(scope, root-name, target)
+            fork test, and(is-member(target), is-collection(target-type))
+              hold
+                fork test, not(seen/writes/has(root-name))
+                  hold
+                    save seen/writes/{root-name}, true
+                    save scope/task-collection-writes
+                      increment-counter(scope/task-collection-writes, root-name, weight)
+        tally-task-expression-effects(scan, scope, value, active-shadowed, weight, seen)
+      case expression
+        tally-task-expression-effects(scan, scope, expr, active-shadowed, weight, seen)
+      case return
+        sift value
+          case some
+            link return-expression
+            tally-task-expression-effects(scan, scope, return-expression, active-shadowed, weight, seen)
+          case none
+            save ignored-return, 0
+      case throw
+        tally-task-expression-effects(scan, scope, value, active-shadowed, weight, seen)
+      case if
+        walk branches
+          take branch-item
+          tally-task-expression-effects(scan, scope, branch-item/cond, active-shadowed, weight, seen)
+          tally-task-closure-effects(scan, scope, branch-item/body, active-shadowed, weight, seen)
+        sift otherwise
+          case some
+            link fallback-body
+            tally-task-closure-effects(scan, scope, fallback-body, active-shadowed, weight, seen)
+          case none
+            save ignored-if, 0
+      case while
+        tally-task-expression-effects(scan, scope, cond, active-shadowed, weight, seen)
+        tally-task-closure-effects(scan, scope, body, active-shadowed, weight, seen)
+      case for-each
+        tally-task-expression-effects(scan, scope, iterable, active-shadowed, weight, seen)
+        save loop-shadowed, clone-flags(active-shadowed)
+        save loop-shadowed/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save loop-shadowed/{index}, true
+        tally-task-closure-effects(scan, scope, body, loop-shadowed, weight, seen)
+      case match
+        tally-task-expression-effects(scan, scope, subject, active-shadowed, weight, seen)
+        walk cases
+          take match-arm
+          save arm-shadowed, clone-flags(active-shadowed)
+          walk match-arm/binds
+            take bound-name
+            save arm-shadowed/{bound-name}, true
+          tally-task-closure-effects(scan, scope, match-arm/body, arm-shadowed, weight, seen)
+        sift otherwise
+          case some
+            link fallback-body
+            tally-task-closure-effects(scan, scope, fallback-body, active-shadowed, weight, seen)
+          case none
+            save ignored-match, 0
+      case guard
+        tally-task-closure-effects(scan, scope, body, active-shadowed, weight, seen)
+        sift catch
+          case some
+            link catch-block
+            save catch-shadowed, clone-flags(active-shadowed)
+            save catch-shadowed/{catch-block/name}, true
+            tally-task-closure-effects(scan, scope, catch-block/body, catch-shadowed, weight, seen)
+          case none
+            save ignored-guard, 0
+      miss save ignored-other, 0
+
+task tally-task-expression-effects
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take node, like expression
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take weight, like number
+  take seen, like concurrent-seen-effects
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      fork test, and(not(shadowed/has(name)), scope/outer-locals/has(name))
+        hold
+          save variable-type, type-of-local-or-expression(scope, name, node)
+          fork test, is-sole-capture-type(scan, variable-type)
+            hold
+              fork test, not(seen/soles/has(name))
+                hold
+                  save seen/soles/{name}, true
+                  save scope/task-sole-reads
+                    increment-counter(scope/task-sole-reads, name, weight)
+    case call
+      sift callee
+        case member
+          link receiver
+          link method-name
+          fork test, is-mutator(method-name)
+            hold
+              save root-name, root-of(receiver)
+              fork test
+                and
+                  is-unequal(root-name, '')
+                  and
+                    not(shadowed/has(root-name))
+                    scope/outer-locals/has(root-name)
+                hold
+                  save receiver-type, type-of-local-or-expression(scope, root-name, receiver)
+                  fork test, is-collection(receiver-type)
+                    hold
+                      fork test, not(seen/writes/has(root-name))
+                        hold
+                          save seen/writes/{root-name}, true
+                          save scope/task-collection-writes
+                            increment-counter(scope/task-collection-writes, root-name, weight)
+        case variable
+          link callee-name
+          fork test, scan/writes/has(callee-name)
+            hold
+              save written-positions, scan/writes/get(callee-name)
+              save argument-index, 0
+              walk args
+                take argument-item
+                fork test, has-number-entry(written-positions, argument-index)
+                  hold
+                    save root-name, root-of(argument-item)
+                    fork test
+                      and
+                        is-unequal(root-name, '')
+                        and
+                          not(shadowed/has(root-name))
+                          scope/outer-locals/has(root-name)
+                      hold
+                        save argument-type, type-of-local-or-expression(scope, root-name, argument-item)
+                        fork test, is-collection(argument-type)
+                          hold
+                            fork test, not(seen/writes/has(root-name))
+                              hold
+                                save seen/writes/{root-name}, true
+                                save scope/task-collection-writes
+                                  increment-counter(scope/task-collection-writes, root-name, weight)
+                save argument-index, add(argument-index, 1)
+        miss save dynamic-target, 0
+      tally-task-expression-effects(scan, scope, callee, shadowed, weight, seen)
+      walk args
+        take argument-item
+        tally-task-expression-effects(scan, scope, argument-item, shadowed, weight, seen)
+    case binary
+      tally-task-expression-effects(scan, scope, left, shadowed, weight, seen)
+      tally-task-expression-effects(scan, scope, right, shadowed, weight, seen)
+    case unary
+      tally-task-expression-effects(scan, scope, operand, shadowed, weight, seen)
+    case member
+      tally-task-expression-effects(scan, scope, target, shadowed, weight, seen)
+      sift index
+        case some
+          link index-expression
+          tally-task-expression-effects(scan, scope, index-expression, shadowed, weight, seen)
+        case none
+          save ignored-index, 0
+    case array
+      walk items
+        take item-expression
+        tally-task-expression-effects(scan, scope, item-expression, shadowed, weight, seen)
+    case map
+      walk entries
+        take entry-item
+        tally-task-expression-effects(scan, scope, entry-item/key, shadowed, weight, seen)
+        tally-task-expression-effects(scan, scope, entry-item/value, shadowed, weight, seen)
+    case record
+      walk fields
+        take field-item
+        tally-task-expression-effects(scan, scope, field-item/value, shadowed, weight, seen)
+      walk positional
+        take positional-item
+        tally-task-expression-effects(scan, scope, positional-item, shadowed, weight, seen)
+    case template
+      walk parts
+        take template-part
+        sift template-part
+          case value
+            tally-task-expression-effects(scan, scope, value, shadowed, weight, seen)
+          case chunk
+            save ignored-part, 0
+    case await
+      tally-task-expression-effects(scan, scope, expr, shadowed, weight, seen)
+    case conditional
+      walk branches
+        take branch-item
+        tally-task-expression-effects(scan, scope, branch-item/cond, shadowed, weight, seen)
+        tally-task-expression-effects(scan, scope, branch-item/value, shadowed, weight, seen)
+      sift otherwise
+        case some
+          link fallback-expression
+          tally-task-expression-effects(scan, scope, fallback-expression, shadowed, weight, seen)
+        case none
+          save ignored-fallback, 0
+    case closure
+      save nested-shadowed, clone-flags(shadowed)
+      walk params
+        take closure-parameter
+        save nested-shadowed/{closure-parameter/name}, true
+      tally-task-closure-effects(scan, scope, body, nested-shadowed, weight, seen)
+    miss back
+
+task record-tick-call-writes
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take tick-call, like expression
+  take in-loop, like boolean
+
+  mark private
+
+  save weight, 1
+  fork test, in-loop
+    hold
+      save weight, 2
+  sift tick-call
+    case call
+      sift callee
+        case variable
+          link callee-name
+          fork test, scan/writes/has(callee-name)
+            hold
+              save written-positions, scan/writes/get(callee-name)
+              save argument-index, 0
+              walk args
+                take argument-item
+                fork test, has-number-entry(written-positions, argument-index)
+                  hold
+                    save root-name, root-of(argument-item)
+                    fork test, and(is-unequal(root-name, ''), scope/outer-locals/has(root-name))
+                      hold
+                        save argument-type, type-of-local-or-expression(scope, root-name, argument-item)
+                        fork test, is-collection(argument-type)
+                          hold
+                            save scope/task-collection-writes
+                              increment-counter(scope/task-collection-writes, root-name, weight)
+                save argument-index, add(argument-index, 1)
+        miss save non-named-tick, 0
+      walk args
+        take argument-item
+        sift argument-item
+          case closure
+            save seen
+              make concurrent-seen-effects
+                bind writes, make hash
+                bind soles, make hash
+            save shadowed, make hash
+            walk params
+              take closure-parameter
+              save shadowed/{closure-parameter/name}, true
+            tally-task-closure-effects(scan, scope, body, shadowed, weight, seen)
+          miss save non-closure-argument, 0
+    miss back
+
+# Pass 1 over an enclosing function body: gather outer locals, local closure
+# bindings, outer mutations, and concurrent task write counts.
+task scan-enclosing-statements
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take statements, like list, like statement
+  take in-loop, like boolean
+
+  mark private
+  mark roam
+
+  walk statements
+    take statement-node
+    sift statement-node
+      case let
+        save scope/outer-locals/{name}, true
+        save binding-type, type
+        sift binding-type
+          case none
+            save binding-type, expression-type(init)
+          case some
+            save kept-type, 0
+        save scope/local-types/{name}, binding-type
+        sift init
+          case closure
+            save scope/local-closures/{name}, init
+          miss save not-closure-binding, 0
+        scan-enclosing-expression(scan, scope, init, in-loop)
+      case assign
+        save root-name, root-of(target)
+        fork test, is-unequal(root-name, '')
+          hold
+            save scope/outer-mutated/{root-name}, true
+        scan-enclosing-expression(scan, scope, target, in-loop)
+        scan-enclosing-expression(scan, scope, value, in-loop)
+      case expression
+        scan-enclosing-expression(scan, scope, expr, in-loop)
+      case return
+        sift value
+          case some
+            link return-expression
+            scan-enclosing-expression(scan, scope, return-expression, in-loop)
+          case none
+            save no-return-value, 0
+      case throw
+        scan-enclosing-expression(scan, scope, value, in-loop)
+      case if
+        walk branches
+          take branch-item
+          scan-enclosing-expression(scan, scope, branch-item/cond, in-loop)
+          scan-enclosing-statements(scan, scope, branch-item/body, in-loop)
+        sift otherwise
+          case some
+            link fallback-body
+            scan-enclosing-statements(scan, scope, fallback-body, in-loop)
+          case none
+            save no-if-otherwise, 0
+      case while
+        scan-enclosing-expression(scan, scope, cond, true)
+        scan-enclosing-statements(scan, scope, body, true)
+      case for-each
+        scan-enclosing-expression(scan, scope, iterable, in-loop)
+        save scope/outer-locals/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save scope/outer-locals/{index}, true
+        scan-enclosing-statements(scan, scope, body, true)
+      case match
+        scan-enclosing-expression(scan, scope, subject, in-loop)
+        walk cases
+          take match-arm
+          walk match-arm/binds
+            take bound-name
+            save scope/outer-locals/{bound-name}, true
+          scan-enclosing-statements(scan, scope, match-arm/body, in-loop)
+        sift otherwise
+          case some
+            link fallback-body
+            scan-enclosing-statements(scan, scope, fallback-body, in-loop)
+          case none
+            save no-match-otherwise, 0
+      case guard
+        scan-enclosing-statements(scan, scope, body, in-loop)
+        sift catch
+          case some
+            link catch-block
+            save scope/outer-locals/{catch-block/name}, true
+            scan-enclosing-statements(scan, scope, catch-block/body, in-loop)
+          case none
+            save no-guard-catch, 0
+      miss save other-statement, 0
+
+task scan-enclosing-expression
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take node, like expression
+  take in-loop, like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case call
+      fork test, background
+        hold
+          record-tick-call-writes(scan, scope, node, in-loop)
+          back
+      fork test, and(is-spawn-call(callee), is-above(args/length, 0))
+        hold
+          save first-argument, get(args, 0)
+          sift synthetic-tick-call(first-argument)
+            case some
+              link inner-tick
+              record-tick-call-writes(scan, scope, inner-tick, in-loop)
+              back
+            case none
+              save task-closure, first-argument
+              sift first-argument
+                case variable
+                  link variable-name
+                  fork test, scope/local-closures/has(variable-name)
+                    hold
+                      save task-closure, scope/local-closures/get(variable-name)
+                miss save inline-argument, 0
+              sift task-closure
+                case closure
+                  save weight, 1
+                  fork test, in-loop
+                    hold
+                      save weight, 2
+                  save seen
+                    make concurrent-seen-effects
+                      bind writes, make hash
+                      bind soles, make hash
+                  save shadowed, make hash
+                  walk params
+                    take closure-parameter
+                    save shadowed/{closure-parameter/name}, true
+                  tally-task-closure-effects(scan, scope, body, shadowed, weight, seen)
+                  back
+                miss back
+      sift callee
+        case member
+          link receiver
+          link method-name
+          fork test, is-mutator(method-name)
+            hold
+              save root-name, root-of(receiver)
+              fork test, is-unequal(root-name, '')
+                hold
+                  save scope/outer-mutated/{root-name}, true
+        case variable
+          link callee-name
+          fork test, scan/writes/has(callee-name)
+            hold
+              save written-positions, scan/writes/get(callee-name)
+              save argument-index, 0
+              walk args
+                take argument-item
+                fork test, has-number-entry(written-positions, argument-index)
+                  hold
+                    save root-name, root-of(argument-item)
+                    fork test, is-unequal(root-name, '')
+                      hold
+                        save scope/outer-mutated/{root-name}, true
+                save argument-index, add(argument-index, 1)
+        miss save other-callee, 0
+      scan-enclosing-expression(scan, scope, callee, in-loop)
+      walk args
+        take argument-item
+        scan-enclosing-expression(scan, scope, argument-item, in-loop)
+    case binary
+      scan-enclosing-expression(scan, scope, left, in-loop)
+      scan-enclosing-expression(scan, scope, right, in-loop)
+    case unary
+      scan-enclosing-expression(scan, scope, operand, in-loop)
+    case member
+      scan-enclosing-expression(scan, scope, target, in-loop)
+      sift index
+        case some
+          link index-expression
+          scan-enclosing-expression(scan, scope, index-expression, in-loop)
+        case none
+          save no-member-index, 0
+    case array
+      walk items
+        take item-expression
+        scan-enclosing-expression(scan, scope, item-expression, in-loop)
+    case map
+      walk entries
+        take entry-item
+        scan-enclosing-expression(scan, scope, entry-item/key, in-loop)
+        scan-enclosing-expression(scan, scope, entry-item/value, in-loop)
+    case record
+      walk fields
+        take field-item
+        scan-enclosing-expression(scan, scope, field-item/value, in-loop)
+      walk positional
+        take positional-item
+        scan-enclosing-expression(scan, scope, positional-item, in-loop)
+    case template
+      walk parts
+        take template-part
+        sift template-part
+          case value
+            scan-enclosing-expression(scan, scope, value, in-loop)
+          case chunk
+            save static-chunk, 0
+    case await
+      scan-enclosing-expression(scan, scope, expr, in-loop)
+    case conditional
+      walk branches
+        take branch-item
+        scan-enclosing-expression(scan, scope, branch-item/cond, in-loop)
+        scan-enclosing-expression(scan, scope, branch-item/value, in-loop)
+      sift otherwise
+        case some
+          link fallback-expression
+          scan-enclosing-expression(scan, scope, fallback-expression, in-loop)
+        case none
+          save no-conditional-otherwise, 0
+    case closure
+      scan-enclosing-statements(scan, scope, body, in-loop)
+    miss back
+
+# Validate one concurrent closure body (`spawn` or closure passed to `tick` or
+# nested `mark worker`).
+task check-concurrent-closure-statements
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take statements, like list, like statement
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take boundary-label, like text
+  take forbid-all-captures, like boolean
+
+  mark private
+  mark roam
+
+  save active-shadowed, clone-flags(shadowed)
+  walk statements
+    take statement-node
+    sift statement-node
+      case let
+        check-concurrent-closure-expression(scan, scope, init, active-shadowed, boundary-label, forbid-all-captures)
+        save active-shadowed/{name}, true
+      case assign
+        save root-name, root-of(target)
+        fork test
+          and
+            is-unequal(root-name, '')
+            and
+              not(active-shadowed/has(root-name))
+              scope/outer-locals/has(root-name)
+          hold
+            save target-type, type-of-local-or-expression(scope, root-name, target)
+            fork test, and(is-member(target), is-collection(target-type))
+              hold
+                fork test
+                  or
+                    forbid-all-captures
+                    or
+                      scope/outer-mutated/has(root-name)
+                      is-minimum(count-of(scope/task-collection-writes, root-name), 2)
+                  hold
+                    refuse
+                      scan
+                      make parallel-write
+                      span
+                      '{boundary-label} writes outer collection "{root-name}" concurrently without synchronization'
+                      'build a local collection inside the task and return it, or synchronize shared state explicitly'
+              miss
+                refuse
+                  scan
+                  make parallel-write
+                  span
+                  '{boundary-label} mutates outer binding "{root-name}" across a task boundary'
+                  'return the computed value from the task instead of writing an outer `save` variable'
+        check-concurrent-closure-expression(scan, scope, value, active-shadowed, boundary-label, forbid-all-captures)
+      case expression
+        check-concurrent-closure-expression(scan, scope, expr, active-shadowed, boundary-label, forbid-all-captures)
+      case return
+        sift value
+          case some
+            link return-expression
+            check-concurrent-closure-expression(scan, scope, return-expression, active-shadowed, boundary-label, forbid-all-captures)
+          case none
+            save ignored-void-return, 0
+      case throw
+        check-concurrent-closure-expression(scan, scope, value, active-shadowed, boundary-label, forbid-all-captures)
+      case if
+        walk branches
+          take branch-item
+          check-concurrent-closure-expression(scan, scope, branch-item/cond, active-shadowed, boundary-label, forbid-all-captures)
+          check-concurrent-closure-statements(scan, scope, branch-item/body, active-shadowed, boundary-label, forbid-all-captures)
+        sift otherwise
+          case some
+            link fallback-body
+            check-concurrent-closure-statements(scan, scope, fallback-body, active-shadowed, boundary-label, forbid-all-captures)
+          case none
+            save ignored-if-otherwise, 0
+      case while
+        check-concurrent-closure-expression(scan, scope, cond, active-shadowed, boundary-label, forbid-all-captures)
+        check-concurrent-closure-statements(scan, scope, body, active-shadowed, boundary-label, forbid-all-captures)
+      case for-each
+        check-concurrent-closure-expression(scan, scope, iterable, active-shadowed, boundary-label, forbid-all-captures)
+        save loop-shadowed, clone-flags(active-shadowed)
+        save loop-shadowed/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save loop-shadowed/{index}, true
+        check-concurrent-closure-statements(scan, scope, body, loop-shadowed, boundary-label, forbid-all-captures)
+      case match
+        check-concurrent-closure-expression(scan, scope, subject, active-shadowed, boundary-label, forbid-all-captures)
+        walk cases
+          take match-arm
+          save arm-shadowed, clone-flags(active-shadowed)
+          walk match-arm/binds
+            take bound-name
+            save arm-shadowed/{bound-name}, true
+          check-concurrent-closure-statements(scan, scope, match-arm/body, arm-shadowed, boundary-label, forbid-all-captures)
+        sift otherwise
+          case some
+            link fallback-body
+            check-concurrent-closure-statements(scan, scope, fallback-body, active-shadowed, boundary-label, forbid-all-captures)
+          case none
+            save ignored-match-else, 0
+      case guard
+        check-concurrent-closure-statements(scan, scope, body, active-shadowed, boundary-label, forbid-all-captures)
+        sift catch
+          case some
+            link catch-block
+            save catch-shadowed, clone-flags(active-shadowed)
+            save catch-shadowed/{catch-block/name}, true
+            check-concurrent-closure-statements(scan, scope, catch-block/body, catch-shadowed, boundary-label, forbid-all-captures)
+          case none
+            save ignored-guard-else, 0
+      miss save ignored-closure-statement, 0
+
+task check-concurrent-closure-expression
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take node, like expression
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take boundary-label, like text
+  take forbid-all-captures, like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      fork test, and(not(shadowed/has(name)), scope/outer-locals/has(name))
+        hold
+          save variable-type, type-of-local-or-expression(scope, name, node)
+          fork test, forbid-all-captures
+            hold
+              refuse
+                scan
+                make parallel-crossing
+                span
+                '{boundary-label} cannot capture outer local "{name}" across a worker boundary'
+                'declare the `mark worker` task at module top level and communicate through channels'
+              back
+          fork test, is-shared-capture-type(scan, variable-type)
+            hold
+              refuse
+                scan
+                make parallel-crossing
+                span
+                '{boundary-label} cannot capture `mark shared` binding "{name}" across a task boundary'
+                'pass immutable data or synchronize state through channels instead of capturing a `mark shared` record'
+              back
+          fork test, is-loan-capture-type(variable-type)
+            hold
+              refuse
+                scan
+                make parallel-crossing
+                span
+                '{boundary-label} cannot capture scoped borrow "{name}" across a task boundary'
+                'copy or move an owned value into the task instead of capturing a `loan`'
+              back
+          fork test
+            and
+              is-sole-capture-type(scan, variable-type)
+              is-minimum(count-of(scope/task-sole-reads, name), 2)
+            hold
+              refuse
+                scan
+                make parallel-crossing
+                span
+                '{boundary-label} cannot share `mark sole` binding "{name}" across multiple concurrent tasks'
+                'hand each concurrent task its own owned value'
+              back
+    case call
+      sift callee
+        case member
+          link receiver
+          link method-name
+          fork test, is-mutator(method-name)
+            hold
+              save root-name, root-of(receiver)
+              fork test
+                and
+                  is-unequal(root-name, '')
+                  and
+                    not(shadowed/has(root-name))
+                    scope/outer-locals/has(root-name)
+                hold
+                  save receiver-type, type-of-local-or-expression(scope, root-name, receiver)
+                  fork test, is-collection(receiver-type)
+                    hold
+                      fork test
+                        or
+                          forbid-all-captures
+                          or
+                            scope/outer-mutated/has(root-name)
+                            is-minimum(count-of(scope/task-collection-writes, root-name), 2)
+                        hold
+                          refuse
+                            scan
+                            make parallel-write
+                            span
+                            '{boundary-label} mutates outer collection "{root-name}" concurrently via "{method-name}" without synchronization'
+                            'build a fresh local collection inside the task and merge results after waiting'
+        case variable
+          link callee-name
+          fork test, scan/writes/has(callee-name)
+            hold
+              save written-positions, scan/writes/get(callee-name)
+              save argument-index, 0
+              walk args
+                take argument-item
+                fork test, has-number-entry(written-positions, argument-index)
+                  hold
+                    save root-name, root-of(argument-item)
+                    fork test
+                      and
+                        is-unequal(root-name, '')
+                        and
+                          not(shadowed/has(root-name))
+                          scope/outer-locals/has(root-name)
+                      hold
+                        save argument-type, type-of-local-or-expression(scope, root-name, argument-item)
+                        fork test, is-collection(argument-type)
+                          hold
+                            fork test
+                              or
+                                forbid-all-captures
+                                or
+                                  scope/outer-mutated/has(root-name)
+                                  is-minimum(count-of(scope/task-collection-writes, root-name), 2)
+                              hold
+                                refuse
+                                  scan
+                                  make parallel-write
+                                  span
+                                  '{boundary-label} passes outer collection "{root-name}" to mutating task "{callee-name}" concurrently without synchronization'
+                                  'pass a fresh copy or wait before mutating "{root-name}"'
+                save argument-index, add(argument-index, 1)
+        miss save dynamic-callee-call, 0
+      check-concurrent-closure-expression(scan, scope, callee, shadowed, boundary-label, forbid-all-captures)
+      walk args
+        take argument-item
+        check-concurrent-closure-expression(scan, scope, argument-item, shadowed, boundary-label, forbid-all-captures)
+    case binary
+      check-concurrent-closure-expression(scan, scope, left, shadowed, boundary-label, forbid-all-captures)
+      check-concurrent-closure-expression(scan, scope, right, shadowed, boundary-label, forbid-all-captures)
+    case unary
+      check-concurrent-closure-expression(scan, scope, operand, shadowed, boundary-label, forbid-all-captures)
+    case member
+      check-concurrent-closure-expression(scan, scope, target, shadowed, boundary-label, forbid-all-captures)
+      sift index
+        case some
+          link index-expression
+          check-concurrent-closure-expression(scan, scope, index-expression, shadowed, boundary-label, forbid-all-captures)
+        case none
+          save no-closure-index, 0
+    case array
+      walk items
+        take item-expression
+        check-concurrent-closure-expression(scan, scope, item-expression, shadowed, boundary-label, forbid-all-captures)
+    case map
+      walk entries
+        take entry-item
+        check-concurrent-closure-expression(scan, scope, entry-item/key, shadowed, boundary-label, forbid-all-captures)
+        check-concurrent-closure-expression(scan, scope, entry-item/value, shadowed, boundary-label, forbid-all-captures)
+    case record
+      walk fields
+        take field-item
+        check-concurrent-closure-expression(scan, scope, field-item/value, shadowed, boundary-label, forbid-all-captures)
+      walk positional
+        take positional-item
+        check-concurrent-closure-expression(scan, scope, positional-item, shadowed, boundary-label, forbid-all-captures)
+    case template
+      walk parts
+        take template-part
+        sift template-part
+          case value
+            check-concurrent-closure-expression(scan, scope, value, shadowed, boundary-label, forbid-all-captures)
+          case chunk
+            save static-template-chunk, 0
+    case await
+      check-concurrent-closure-expression(scan, scope, expr, shadowed, boundary-label, forbid-all-captures)
+    case conditional
+      walk branches
+        take branch-item
+        check-concurrent-closure-expression(scan, scope, branch-item/cond, shadowed, boundary-label, forbid-all-captures)
+        check-concurrent-closure-expression(scan, scope, branch-item/value, shadowed, boundary-label, forbid-all-captures)
+      sift otherwise
+        case some
+          link fallback-expression
+          check-concurrent-closure-expression(scan, scope, fallback-expression, shadowed, boundary-label, forbid-all-captures)
+        case none
+          save no-closure-otherwise, 0
+    case closure
+      save nested-shadowed, clone-flags(shadowed)
+      walk params
+        take closure-parameter
+        save nested-shadowed/{closure-parameter/name}, true
+      check-concurrent-closure-statements(scan, scope, body, nested-shadowed, boundary-label, forbid-all-captures)
+    miss back
+
+task check-direct-tick-call
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take tick-call, like expression
+
+  mark private
+
+  sift tick-call
+    case call
+      save callee-name, ''
+      sift callee
+        case variable
+          link target-name
+          save callee-name, target-name
+        miss save non-variable-callee, 0
+      save argument-index, 0
+      walk args
+        take argument-item
+        save argument-root, root-of(argument-item)
+        save argument-type, expression-type(argument-item)
+        sift argument-type
+          case none
+            fork test, and(is-unequal(argument-root, ''), scope/local-types/has(argument-root))
+              hold
+                save argument-type, scope/local-types/get(argument-root)
+          case some
+            save kept-argument-type, 0
+        fork test, is-loan-capture-type(argument-type)
+          hold
+            refuse
+              scan
+              make parallel-crossing
+              span
+              '`tick` call cannot pass scoped borrow "{argument-root}" across a task boundary'
+              'pass an owned copy instead of a scoped `loan`'
+        fork test
+          and
+            is-unequal(callee-name, '')
+            and
+              scan/writes/has(callee-name)
+              has-number-entry(scan/writes/get(callee-name), argument-index)
+          hold
+            fork test
+              and
+                is-unequal(argument-root, '')
+                and
+                  scope/outer-locals/has(argument-root)
+                  is-collection(argument-type)
+              hold
+                fork test
+                  or
+                    scope/outer-mutated/has(argument-root)
+                    is-minimum(count-of(scope/task-collection-writes, argument-root), 2)
+                  hold
+                    refuse
+                      scan
+                      make parallel-write
+                      span
+                      '`tick` call passes collection "{argument-root}" to mutating task "{callee-name}" concurrently without synchronization'
+                      'give each background task its own copy or wait before mutating "{argument-root}"'
+        save closure-argument, argument-item
+        sift argument-item
+          case variable
+            link variable-name
+            fork test, scope/local-closures/has(variable-name)
+              hold
+                save closure-argument, scope/local-closures/get(variable-name)
+          miss save not-closure-variable, 0
+        sift closure-argument
+          case closure
+            save shadowed, make hash
+            walk params
+              take closure-parameter
+              save shadowed/{closure-parameter/name}, true
+            check-concurrent-closure-statements(scan, scope, body, shadowed, '`tick` closure', false)
+          miss save not-closure-value, 0
+        save argument-index, add(argument-index, 1)
+    miss back
+
+# Pass 2 over an enclosing function body: validate every `spawn`, `tick`, and
+# nested `mark worker` against the collected `concurrent-scope`.
+task inspect-concurrent-statements
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take statements, like list, like statement
+
+  mark private
+  mark roam
+
+  walk statements
+    take statement-node
+    sift statement-node
+      case function
+        fork test, worker
+          hold
+            fork test, is-above(params/length, 0)
+              hold
+                refuse
+                  scan
+                  make parallel-crossing
+                  span
+                  '`mark worker` task "{name}" cannot take parameters'
+                  'remove parameters from `mark worker` and receive inputs over a worker channel'
+            fork test, async
+              hold
+                refuse
+                  scan
+                  make parallel-await
+                  span
+                  '`mark worker` task "{name}" cannot be `mark async`'
+                  'keep `mark worker` entries synchronous'
+            save shadowed, make hash
+            walk params
+              take parameter
+              save shadowed/{parameter/name}, true
+            check-concurrent-closure-statements(scan, scope, body, shadowed, '`mark worker` task "{name}"', true)
+      case let
+        inspect-concurrent-expression(scan, scope, init)
+      case assign
+        inspect-concurrent-expression(scan, scope, target)
+        inspect-concurrent-expression(scan, scope, value)
+      case expression
+        inspect-concurrent-expression(scan, scope, expr)
+      case return
+        sift value
+          case some
+            link return-expression
+            inspect-concurrent-expression(scan, scope, return-expression)
+          case none
+            save ignored-return-none, 0
+      case throw
+        inspect-concurrent-expression(scan, scope, value)
+      case if
+        walk branches
+          take branch-item
+          inspect-concurrent-expression(scan, scope, branch-item/cond)
+          inspect-concurrent-statements(scan, scope, branch-item/body)
+        sift otherwise
+          case some
+            link fallback-body
+            inspect-concurrent-statements(scan, scope, fallback-body)
+          case none
+            save ignored-else-none, 0
+      case while
+        inspect-concurrent-expression(scan, scope, cond)
+        inspect-concurrent-statements(scan, scope, body)
+      case for-each
+        inspect-concurrent-expression(scan, scope, iterable)
+        inspect-concurrent-statements(scan, scope, body)
+      case match
+        inspect-concurrent-expression(scan, scope, subject)
+        walk cases
+          take match-arm
+          inspect-concurrent-statements(scan, scope, match-arm/body)
+        sift otherwise
+          case some
+            link fallback-body
+            inspect-concurrent-statements(scan, scope, fallback-body)
+          case none
+            save ignored-match-none, 0
+      case guard
+        inspect-concurrent-statements(scan, scope, body)
+        sift catch
+          case some
+            link catch-block
+            inspect-concurrent-statements(scan, scope, catch-block/body)
+          case none
+            save ignored-catch-none, 0
+      miss save ignored-other-node, 0
+
+task inspect-concurrent-expression
+  take scan, like parallel-scan
+  take scope, like concurrent-scope
+  take node, like expression
+
+  mark private
+  mark roam
+
+  sift node
+    case call
+      fork test, background
+        hold
+          check-direct-tick-call(scan, scope, node)
+          back
+      fork test, and(is-spawn-call(callee), is-above(args/length, 0))
+        hold
+          save first-argument, get(args, 0)
+          sift synthetic-tick-call(first-argument)
+            case some
+              link inner-tick
+              check-direct-tick-call(scan, scope, inner-tick)
+              back
+            case none
+              save task-closure, first-argument
+              sift first-argument
+                case variable
+                  link variable-name
+                  fork test, scope/local-closures/has(variable-name)
+                    hold
+                      save task-closure, scope/local-closures/get(variable-name)
+                miss save inline-spawn-closure, 0
+              sift task-closure
+                case closure
+                  save shadowed, make hash
+                  walk params
+                    take closure-parameter
+                    save shadowed/{closure-parameter/name}, true
+                  check-concurrent-closure-statements(scan, scope, body, shadowed, '`spawn` task', false)
+                  back
+                miss back
+      inspect-concurrent-expression(scan, scope, callee)
+      walk args
+        take argument-item
+        inspect-concurrent-expression(scan, scope, argument-item)
+    case binary
+      inspect-concurrent-expression(scan, scope, left)
+      inspect-concurrent-expression(scan, scope, right)
+    case unary
+      inspect-concurrent-expression(scan, scope, operand)
+    case member
+      inspect-concurrent-expression(scan, scope, target)
+      sift index
+        case some
+          link index-expression
+          inspect-concurrent-expression(scan, scope, index-expression)
+        case none
+          save ignored-member-index, 0
+    case array
+      walk items
+        take item-expression
+        inspect-concurrent-expression(scan, scope, item-expression)
+    case map
+      walk entries
+        take entry-item
+        inspect-concurrent-expression(scan, scope, entry-item/key)
+        inspect-concurrent-expression(scan, scope, entry-item/value)
+    case record
+      walk fields
+        take field-item
+        inspect-concurrent-expression(scan, scope, field-item/value)
+      walk positional
+        take positional-item
+        inspect-concurrent-expression(scan, scope, positional-item)
+    case template
+      walk parts
+        take template-part
+        sift template-part
+          case value
+            inspect-concurrent-expression(scan, scope, value)
+          case chunk
+            save ignored-template-chunk, 0
+    case await
+      inspect-concurrent-expression(scan, scope, expr)
+    case conditional
+      walk branches
+        take branch-item
+        inspect-concurrent-expression(scan, scope, branch-item/cond)
+        inspect-concurrent-expression(scan, scope, branch-item/value)
+      sift otherwise
+        case some
+          link fallback-expression
+          inspect-concurrent-expression(scan, scope, fallback-expression)
+        case none
+          save ignored-conditional-else, 0
+    case closure
+      inspect-concurrent-statements(scan, scope, body)
+    miss back
+
+# Check top-level `mark worker` bodies for mutations to module-level mutable
+# `save` bindings or accesses/mutations to module-level `mark shared` records
+# (plain thread-local `host` bindings remain valid under ruling 1782).
+task check-worker-module-writes
+  take scan, like parallel-scan
+  take statements, like list, like statement
+  take module-mutables
+    like hash
+      like text
+      like boolean
+  take module-shared
+    like hash
+      like text
+      like boolean
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take worker-name, like text
+
+  mark private
+  mark roam
+
+  save active-shadowed, clone-flags(shadowed)
+  walk statements
+    take statement-node
+    sift statement-node
+      case let
+        check-worker-module-writes-expression(scan, init, module-mutables, module-shared, active-shadowed, worker-name)
+        save active-shadowed/{name}, true
+      case assign
+        save root-name, root-of(target)
+        fork test
+          and
+            is-unequal(root-name, '')
+            and
+              not(active-shadowed/has(root-name))
+              or(module-mutables/has(root-name), module-shared/has(root-name))
+          hold
+            refuse
+              scan
+              make parallel-write
+              span
+              '`mark worker` task "{worker-name}" mutates module-level binding "{root-name}" across a worker boundary'
+              'keep mutable state local to the worker or send updates over a channel'
+        check-worker-module-writes-expression(scan, value, module-mutables, module-shared, active-shadowed, worker-name)
+      case expression
+        check-worker-module-writes-expression(scan, expr, module-mutables, module-shared, active-shadowed, worker-name)
+      case return
+        sift value
+          case some
+            link return-expression
+            check-worker-module-writes-expression(scan, return-expression, module-mutables, module-shared, active-shadowed, worker-name)
+          case none
+            save ignored-worker-return, 0
+      case if
+        walk branches
+          take branch-item
+          check-worker-module-writes-expression(scan, branch-item/cond, module-mutables, module-shared, active-shadowed, worker-name)
+          check-worker-module-writes(scan, branch-item/body, module-mutables, module-shared, active-shadowed, worker-name)
+        sift otherwise
+          case some
+            link fallback-body
+            check-worker-module-writes(scan, fallback-body, module-mutables, module-shared, active-shadowed, worker-name)
+          case none
+            save ignored-worker-else, 0
+      case while
+        check-worker-module-writes-expression(scan, cond, module-mutables, module-shared, active-shadowed, worker-name)
+        check-worker-module-writes(scan, body, module-mutables, module-shared, active-shadowed, worker-name)
+      case for-each
+        check-worker-module-writes-expression(scan, iterable, module-mutables, module-shared, active-shadowed, worker-name)
+        save loop-shadowed, clone-flags(active-shadowed)
+        save loop-shadowed/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save loop-shadowed/{index}, true
+        check-worker-module-writes(scan, body, module-mutables, module-shared, loop-shadowed, worker-name)
+      case match
+        check-worker-module-writes-expression(scan, subject, module-mutables, module-shared, active-shadowed, worker-name)
+        walk cases
+          take match-arm
+          save arm-shadowed, clone-flags(active-shadowed)
+          walk match-arm/binds
+            take bound-name
+            save arm-shadowed/{bound-name}, true
+          check-worker-module-writes(scan, match-arm/body, module-mutables, module-shared, arm-shadowed, worker-name)
+        sift otherwise
+          case some
+            link fallback-body
+            check-worker-module-writes(scan, fallback-body, module-mutables, module-shared, active-shadowed, worker-name)
+          case none
+            save ignored-worker-match, 0
+      case guard
+        check-worker-module-writes(scan, body, module-mutables, module-shared, active-shadowed, worker-name)
+        sift catch
+          case some
+            link catch-block
+            save catch-shadowed, clone-flags(active-shadowed)
+            save catch-shadowed/{catch-block/name}, true
+            check-worker-module-writes(scan, catch-block/body, module-mutables, module-shared, catch-shadowed, worker-name)
+          case none
+            save ignored-worker-catch, 0
+      miss save ignored-worker-statement, 0
+
+task check-worker-module-writes-expression
+  take scan, like parallel-scan
+  take node, like expression
+  take module-mutables
+    like hash
+      like text
+      like boolean
+  take module-shared
+    like hash
+      like text
+      like boolean
+  take shadowed
+    like hash
+      like text
+      like boolean
+  take worker-name, like text
+
+  mark private
+  mark roam
+
+  sift node
+    case variable
+      fork test, and(not(shadowed/has(name)), module-shared/has(name))
+        hold
+          refuse
+            scan
+            make parallel-crossing
+            span
+            '`mark worker` task "{worker-name}" cannot capture module-level `mark shared` binding "{name}" across a worker boundary'
+            'keep mutable shared state out of `mark worker` tasks or communicate via channels'
+    case call
+      sift callee
+        case member
+          link receiver
+          link method-name
+          fork test, is-mutator(method-name)
+            hold
+              save root-name, root-of(receiver)
+              fork test
+                and
+                  is-unequal(root-name, '')
+                  and
+                    not(shadowed/has(root-name))
+                    or(module-mutables/has(root-name), module-shared/has(root-name))
+                hold
+                  refuse
+                    scan
+                    make parallel-write
+                    span
+                    '`mark worker` task "{worker-name}" mutates module-level collection "{root-name}" via "{method-name}"'
+                    'keep mutable collections local to the worker'
+        miss save non-mutator-worker-call, 0
+      check-worker-module-writes-expression(scan, callee, module-mutables, module-shared, shadowed, worker-name)
+      walk args
+        take argument-item
+        check-worker-module-writes-expression(scan, argument-item, module-mutables, module-shared, shadowed, worker-name)
+    case binary
+      check-worker-module-writes-expression(scan, left, module-mutables, module-shared, shadowed, worker-name)
+      check-worker-module-writes-expression(scan, right, module-mutables, module-shared, shadowed, worker-name)
+    case unary
+      check-worker-module-writes-expression(scan, operand, module-mutables, module-shared, shadowed, worker-name)
+    case member
+      check-worker-module-writes-expression(scan, target, module-mutables, module-shared, shadowed, worker-name)
+      sift index
+        case some
+          link index-expression
+          check-worker-module-writes-expression(scan, index-expression, module-mutables, module-shared, shadowed, worker-name)
+        case none
+          save ignored-worker-index, 0
+    case array
+      walk items
+        take item-expression
+        check-worker-module-writes-expression(scan, item-expression, module-mutables, module-shared, shadowed, worker-name)
+    case record
+      walk fields
+        take field-item
+        check-worker-module-writes-expression(scan, field-item/value, module-mutables, module-shared, shadowed, worker-name)
+    miss back
+
+task check-concurrent-tasks
+  take scan, like parallel-scan
+  take own, like list, like statement
+
+  mark private
+
+  save module-mutables, make hash
+  save module-shared, make hash
+  walk own
+    take top-statement
+    sift top-statement
+      case let
+        fork test, mutable
+          hold
+            save module-mutables/{name}, true
+        save binding-type, type
+        sift binding-type
+          case none
+            save binding-type, expression-type(init)
+          case some
+            save kept-top-type, 0
+        fork test, is-shared-capture-type(scan, binding-type)
+          hold
+            save module-shared/{name}, true
+      miss save non-let-top, 0
+
+  walk own
+    take top-statement
+    sift top-statement
+      case function
+        fork test, stub
+          hold
+            turn next
+        fork test, worker
+          hold
+            fork test, is-above(params/length, 0)
+              hold
+                refuse
+                  scan
+                  make parallel-crossing
+                  span
+                  '`mark worker` task "{name}" cannot take parameters'
+                  'remove parameters from `mark worker` and receive inputs over a worker channel'
+            fork test, async
+              hold
+                refuse
+                  scan
+                  make parallel-await
+                  span
+                  '`mark worker` task "{name}" cannot be `mark async`'
+                  'keep `mark worker` entries synchronous'
+            save worker-shadowed, make hash
+            walk params
+              take parameter
+              save worker-shadowed/{parameter/name}, true
+            check-worker-module-writes(scan, body, module-mutables, module-shared, worker-shadowed, name)
+        save scope
+          make concurrent-scope
+            bind outer-locals, make hash
+            bind local-types, make hash
+            bind local-closures, make hash
+            bind outer-mutated, make hash
+            bind task-collection-writes, make hash
+            bind task-sole-reads, make hash
+        walk params
+          take parameter
+          save scope/outer-locals/{parameter/name}, true
+          save scope/local-types/{parameter/name}, parameter/type
+        scan-enclosing-statements(scan, scope, body, false)
+        inspect-concurrent-statements(scan, scope, body)
+      miss save non-function-top, 0
+
 task check-parallel-walks
   take program, like list, like statement
   take file, like text
@@ -2418,7 +4182,7 @@ task check-parallel-walks
     fork test, not(carried)
       hold
         push(own, top)
-  save has-any, false
+  save has-parallel-walk, false
 
   walk statements-in(own)
     take one
@@ -2426,28 +4190,35 @@ task check-parallel-walks
       case for-each
         fork test, parallel
           hold
-            save has-any, true
+            save has-parallel-walk, true
             halt
       miss save nothing, 0
-  fork test, not(has-any)
+  save has-concurrent-task, has-concurrent-in-statements(own)
+  fork test, and(not(has-parallel-walk), not(has-concurrent-task))
     hold
       back make list
   save scan, new-scan(program, file)
   save scan/writes, purity(program)/writes
-  save scoped, make list
-  save start-enclosing, make hash
 
-  collect-scoped-block own
-    false
-    start-enclosing
-    scan/module-hosts
-    scan/module-lets
-    scoped
-  save walks, make list
+  fork test, has-parallel-walk
+    hold
+      save scoped, make list
+      save start-enclosing, make hash
 
-  walk scoped
-    take entry
-    push(walks, entry/node)
-    check-turn(scan, entry/node, entry/disallowed)
-  check-raises(scan, program, walks)
+      collect-scoped-block own
+        false
+        start-enclosing
+        scan/module-hosts
+        scan/module-lets
+        scoped
+      save walks, make list
+
+      walk scoped
+        take entry
+        push(walks, entry/node)
+        check-turn(scan, entry/node, entry/disallowed)
+      check-raises(scan, program, walks)
+  fork test, has-concurrent-task
+    hold
+      check-concurrent-tasks(scan, own)
   back scan/out

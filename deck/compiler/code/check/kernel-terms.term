@@ -94,6 +94,9 @@ form coc-term
   case later
     link depth, like number
     link body, like coc-term
+  # stratified universe Type level (Type n : Type (n + 1), never Type : Type)
+  case universe
+    link level, like number
 
 # a named definition of a book, with its declared type and its value
 form coc-entry
@@ -196,11 +199,19 @@ task make-later
       bind depth, depth
       bind body, body
 
-# the universe (the type of types): the self-type identity, self x. x
+# a stratified universe Type level (Type n : Type (n + 1), never Type : Type)
+task make-universe-at
+  take level, like number
+
+  like coc-term
+
+  back make universe, bind level, level
+
+# base universe Type 0
 task make-universe
   like coc-term
 
-  back make-self(make-bound(0))
+  back make-universe-at(0)
 
 task make-entry
   take name, like text
@@ -224,7 +235,7 @@ task make-entry
 task kernel-step-budget
   like number
 
-  back 1024
+  back 3000
 
 # the budget of a call that is not a definition's check (`normalize`, `reduce`,
 # `equal`, `show-term`): none, as the
@@ -444,6 +455,20 @@ task reduce-under
       back reduce-annotate(book, work, value, reduce-under(book, work, type))
     miss back term
 
+# whether a self-type body is the forbidden self-referential identity `self x. x`
+task is-self-identity
+  take body, like coc-term
+
+  like boolean
+
+  mark private
+
+  sift body
+    case bound
+      link index
+      back is-equal(index, 0)
+    miss back false
+
 # reduce an annotation: push the type through a function or a self type
 task reduce-annotate
   take book, like list, like coc-entry
@@ -455,6 +480,15 @@ task reduce-annotate
 
   mark private
 
+  sift value
+    case annotate
+      link inner-value
+      link inner-type
+      fork test, terms-identical(inner-type, type)
+        hold
+          back reduce-under(book, work, value)
+    miss save nothing, 0
+
   save head, deref(book, work, type)
 
   sift head
@@ -463,8 +497,11 @@ task reduce-annotate
       back
         make-lambda
           make-annotate(make-apply(value, make-annotate(make-bound(0), input)), body)
-    # { t : self x. T }  reduces to  T[x <- t]
+    # { t : self x. T }  reduces to  T[x <- t], forbidding the Girard self-type `self x. x`
     case self
+      fork test, is-self-identity(body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
       back reduce-under(book, work, open-body(book, work, body, value))
     miss back make-annotate(value, type)
 
@@ -534,11 +571,48 @@ task normalize-under
           normalize-under(book, work, type, depth)
           depth
     case reference
+      link reference-name
       fork test, book-defines(book, head)
         hold
           back normalize-under(book, work, defined-value(book, head), depth)
+      refuse('kernel-fault:undefined reference @{reference-name}')
       back head
     miss back head
+
+# check whether a value normalized to a type-former body fits inside `Type target-level`
+task check-type-body-in-universe
+  take book, like list, like coc-entry
+  take work, like kernel-work
+  take value, like coc-term
+  take target-level, like number
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  save reduced, reduce-under(book, work, value)
+
+  sift reduced
+    case universe
+      link value-level
+      fork test, is-minimum(value-level, target-level)
+        hold
+          refuse 'kernel-mismatch:type mismatch\n- expected: Type {target-level}\n- detected: Type {add(value-level, 1)}'
+      back true
+    case pi
+      back true
+    case self
+      link self-body
+      fork test, is-self-identity(self-body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
+      back true
+    case lambda
+      link lambda-body
+      save opened, open-body(book, work, lambda-body, make-variable(depth))
+      back check-type-body-in-universe(book, work, opened, target-level, add(depth, 1))
+    miss back false
 
 # the annotation check: where type mismatches are caught
 task normal-annotate
@@ -552,6 +626,8 @@ task normal-annotate
 
   mark private
 
+  save type-head, deref(book, work, type)
+
   sift value
     case annotate
       link inner-value
@@ -562,9 +638,74 @@ task normal-annotate
           save detected, show-under(book, work, inner-type, depth)
           refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: {detected}'
       back make-annotate(inner-value, inner-type)
-    case lambda
-      refuse('kernel-fault:a bare function cannot be annotated here')
+    case universe
+      link value-level
+      sift type-head
+        case universe
+          link type-level
+          fork test, is-minimum(value-level, type-level)
+            hold
+              save expected, show-under(book, work, type-head, depth)
+              refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(value-level, 1)}'
+          back make-annotate(value, type)
+        miss
+          save expected, show-under(book, work, type, depth)
+          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(value-level, 1)}'
+          back value
+    case pi
+      link pi-input
+      link pi-body
+      sift type-head
+        case universe
+          link type-level
+          sift pi-body
+            case universe
+              link body-level
+              fork test, is-minimum(body-level, type-level)
+                hold
+                  save expected, show-under(book, work, type-head, depth)
+                  refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type {add(body-level, 1)}'
+            miss save nothing, 0
+          back make-annotate(value, type)
+        miss
+          save expected, show-under(book, work, type, depth)
+          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type 0'
+          back value
+    case bound
+      link bound-index
+      refuse('kernel-fault:unbound de Bruijn index #{bound-index}')
       back value
+    case self
+      link self-body
+      fork test, is-self-identity(self-body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
+      sift type-head
+        case universe
+          back make-annotate(value, type)
+        miss
+          save expected, show-under(book, work, type, depth)
+          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: Type 0'
+          back value
+    case reference
+      link reference-name
+      fork test, not(book-defines(book, value))
+        hold
+          refuse('kernel-fault:undefined reference @{reference-name}')
+      back make-annotate(value, type)
+    case lambda
+      sift type-head
+        case universe
+          link type-level
+          fork test, check-type-body-in-universe(book, work, value, type-level, depth)
+            hold
+              back make-annotate(value, type)
+          save expected, show-under(book, work, type, depth)
+          refuse 'kernel-mismatch:type mismatch\n- expected: {expected}\n- detected: lambda'
+          back value
+        miss
+          refuse('kernel-fault:a bare function cannot be annotated here')
+          back value
     miss back make-annotate(value, type)
 
 # raise a kernel error, its kind in front of its message (`message-of` takes it
@@ -577,6 +718,95 @@ task refuse
   halt '{note}'
 
 # ---- equality ----
+# exact structural identity (reflexivity without forcing recursive `self`/`later` bodies)
+task terms-identical
+  take a, like coc-term
+  take b, like coc-term
+
+  like boolean
+
+  mark private
+
+  sift a
+    case variable
+      link a-level
+      sift b
+        case variable
+          link b-level
+          back is-equal(a-level, b-level)
+        miss back false
+    case bound
+      link a-index
+      sift b
+        case bound
+          link b-index
+          back is-equal(a-index, b-index)
+        miss back false
+    case reference
+      link a-name
+      sift b
+        case reference
+          link b-name
+          back is-equal(a-name, b-name)
+        miss back false
+    case universe
+      link a-level
+      sift b
+        case universe
+          link b-level
+          back is-equal(a-level, b-level)
+        miss back false
+    case lambda
+      link a-body
+      sift b
+        case lambda
+          link b-body
+          back terms-identical(a-body, b-body)
+        miss back false
+    case pi
+      link a-input
+      link a-body
+      sift b
+        case pi
+          link b-input
+          link b-body
+          back and(terms-identical(a-input, b-input), terms-identical(a-body, b-body))
+        miss back false
+    case apply
+      link a-fun
+      link a-arg
+      sift b
+        case apply
+          link b-fun
+          link b-arg
+          back and(terms-identical(a-fun, b-fun), terms-identical(a-arg, b-arg))
+        miss back false
+    case self
+      link a-body
+      sift b
+        case self
+          link b-body
+          back terms-identical(a-body, b-body)
+        miss back false
+    case annotate
+      link a-value
+      link a-type
+      sift b
+        case annotate
+          link b-value
+          link b-type
+          back and(terms-identical(a-value, b-value), terms-identical(a-type, b-type))
+        miss back false
+    case later
+      link a-depth
+      link a-body
+      sift b
+        case later
+          link b-depth
+          link b-body
+          back terms-identical(a-body, b-body)
+        miss back false
+
 # the five same-shape rules of `equal`: 1 equal, 0 not, 2 when the two are not of
 # one of those shapes
 task same-shape-equal
@@ -589,6 +819,10 @@ task same-shape-equal
   like number
 
   mark private
+
+  fork test, terms-identical(a, b)
+    hold
+      back 1
 
   sift a
     case variable
@@ -641,6 +875,13 @@ task same-shape-equal
           save left, open-body(book, work, a-body, make-variable(depth))
           save right, open-body(book, work, b-body, make-variable(depth))
           back answer-of(equal-under(book, work, left, right, add(depth, 1)))
+        miss back 2
+    case universe
+      link a-level
+      sift b
+        case universe
+          link b-level
+          back answer-of(is-equal(a-level, b-level))
         miss back 2
     miss back 2
 
@@ -770,8 +1011,144 @@ task message-of
       back substring(note, 14, note/length)
   back note
 
+# whether a raw entry term contains a free de Bruijn level variable
+task has-free-variable
+  take term, like coc-term
+
+  like boolean
+
+  mark private
+
+  sift term
+    case variable
+      back true
+    case pi
+      back or(has-free-variable(input), has-free-variable(body))
+    case lambda
+      back has-free-variable(body)
+    case apply
+      back or(has-free-variable(fun), has-free-variable(arg))
+    case self
+      back has-free-variable(body)
+    case annotate
+      back or(has-free-variable(value), has-free-variable(type))
+    case later
+      back has-free-variable(body)
+    miss back false
+
+# whether a term is a bare neutral spine headed by a trusted binder `variable`
+task is-neutral-variable-spine
+  take term, like coc-term
+
+  like boolean
+
+  mark private
+
+  sift term
+    case variable
+      back true
+    case apply
+      link apply-fun
+      back is-neutral-variable-spine(apply-fun)
+    miss back false
+
+# whether a lazy `lambda` body is purely the synthetic eta-expansion of a trusted
+# binder variable `{ x : pi(A, B) } -> lambda y. { (x {y:A}) : B }`
+task is-neutral-eta-body
+  take body, like coc-term
+
+  like boolean
+
+  mark private
+
+  sift body
+    case later
+      link waiting-depth
+      link waiting-body
+      sift waiting-body
+        case annotate
+          link inner-value
+          sift inner-value
+            case apply
+              link apply-fun
+              link apply-arg
+              sift apply-arg
+                case annotate
+                  link arg-value
+                  sift arg-value
+                    case bound
+                      link bound-index
+                      back and(is-equal(bound-index, 0), is-neutral-variable-spine(apply-fun))
+                    miss back false
+                miss back false
+            miss back false
+        miss back false
+    miss back false
+
+# force every `later` thunk underneath every binder so no unchecked body can hide in a book entry
+task force-all
+  take book, like list, like coc-entry
+  take work, like kernel-work
+  take term, like coc-term
+  take depth, like number
+  take in-type, like boolean
+
+  like void
+
+  mark private
+
+  spend(work)
+
+  sift term
+    case later
+      link waiting-depth
+      link waiting-body
+      force-all(book, work, force(book, work, term), depth, in-type)
+    case lambda
+      link lambda-body
+      fork test, is-neutral-eta-body(lambda-body)
+        hold
+          back
+      save opened, open-body(book, work, lambda-body, make-variable(depth))
+      force-all(book, work, opened, add(depth, 1), in-type)
+    case pi
+      link pi-input
+      link pi-body
+      fork test, not(in-type)
+        hold
+          force-all(book, work, pi-input, depth, true)
+      save opened, open-body(book, work, pi-body, make-variable(depth))
+      force-all(book, work, opened, add(depth, 1), in-type)
+    case self
+      link self-body
+      fork test, is-self-identity(self-body)
+        hold
+          refuse('kernel-fault:self-referential universe self x. x is forbidden')
+      fork test, not(in-type)
+        hold
+          save opened, open-body(book, work, self-body, make-variable(depth))
+          force-all(book, work, opened, add(depth, 1), true)
+    case apply
+      link apply-fun
+      link apply-arg
+      force-all(book, work, apply-fun, depth, in-type)
+      force-all(book, work, apply-arg, depth, in-type)
+    case annotate
+      link annotated-value
+      link annotated-type
+      force-all(book, work, annotated-value, depth, in-type)
+      fork test, not(in-type)
+        hold
+          force-all(book, work, annotated-type, depth, true)
+    case reference
+      link reference-name
+      fork test, not(book-defines(book, term))
+        hold
+          refuse('kernel-fault:undefined reference @{reference-name}')
+    miss back
+
 # check every definition in a book: normalize each value against its declared type,
-# each under a budget of its own
+# forcing every `later` thunk under every binder, each under a budget of its own
 task check-book
   take book, like list, like coc-entry
 
@@ -785,10 +1162,15 @@ task check-book
     save fine, true
     fork
       mark unsafe
-      normalize-under book
-        make-work(kernel-step-budget())
-        make-annotate(entry/value, entry/type)
-        0
+      fork test, or(has-free-variable(entry/type), has-free-variable(entry/value))
+        hold
+          refuse('kernel-fault:free variable in definition {entry/name}')
+      save work, make-work(kernel-step-budget())
+      save checked-type, normalize-under(book, work, entry/type, 0)
+      force-all(book, work, checked-type, 0, true)
+      save checked-value
+        normalize-under(book, work, make-annotate(entry/value, entry/type), 0)
+      force-all(book, work, checked-value, 0, false)
     halt take
       take problem
       save fine, false
@@ -868,6 +1250,9 @@ task show-under
       link waiting-depth
       link waiting-body
       back show-under(book, work, force(book, work, term), depth)
+    case universe
+      link universe-level
+      back 'Type {universe-level}'
 
 # a level as letters: 0 a, 25 z, 26 aa
 task number-to-name

@@ -1,0 +1,918 @@
+note 'Track E soundness regressions for hold-walk, hold-facts, hold-loops, hold-reach, contracts, returns, termination, and program-proofs'
+
+load @term/base/list
+  find list
+  find contains
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/rune
+  find rune-to-text
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find front-end
+  find refused-as
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+  find function-param
+  find type
+  find refinement
+
+load @term/compiler/parser/diagnostic
+  find diagnostic
+  find span
+  find position
+
+load @term/compiler/check/certificate
+  find linear
+  find inequality
+
+load @term/compiler/check/eliminate
+  find at-least
+  find at-most
+  find fresh-refine-state
+  find proves-in
+
+load @term/compiler/check/hold-facts
+  find forget
+  find eliminate-key
+  find key-mentions-name
+
+load @term/compiler/check/contracts
+  find lower-contracts
+
+load @term/compiler/check/returns
+  find check-missing-backs
+
+load @term/compiler/check/termination
+  find terminating-functions
+  find positivity-errors
+
+host refine-state, fresh-refine-state()
+
+task proves-linear
+  take assumptions, like list, like inequality
+  take goal, like inequality
+
+  like boolean
+
+  back proves-in(refine-state, assumptions, goal)
+
+task default-choice
+  like compile-choice
+
+  back make compile-choice, bind file, 'hardening.term'
+
+task compiled
+  take source, like text
+
+  like compile-outcome
+
+  back compile-text(source, default-choice())
+
+task is-credited-terminating
+  take source, like text
+  take task-name, like text
+
+  like boolean
+
+  host outcome, compiled(source)
+
+  back contains(terminating-functions(outcome/program, proves-linear), task-name)
+
+task linear-atom
+  take atom-name, like text
+
+  like linear
+
+  save terms, make hash
+  save terms/{atom-name}, 1.0
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task linear-constant
+  take amount, like float
+
+  like linear
+
+  back
+    make linear
+      bind terms, make hash
+      bind constant, amount
+
+task scaled-linear-atom
+  take atom-name, like text
+  take coefficient, like float
+  take offset, like float
+
+  like linear
+
+  save terms, make hash
+  save terms/{atom-name}, coefficient
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, offset
+
+# attach a non-natural refinement payload dynamically to probe AST soundness
+bind attach-crafted-refinement, take parameter, like function-param
+  take payload, like text
+  like function-param
+  case node
+    role typescript
+      ({ ...$parameter, refine: { form: "some", value: $payload } })
+
+# attach stub-facts onto a stub function to verify returns.term respects never-returns
+bind attach-stub-facts, take definition, like statement
+  take facts, like list, like text
+  like statement
+  case node
+    role typescript
+      ({ ...$definition, stub: true, body: [], stubFacts: { form: "some", value: $facts } })
+
+# ---- P5-C1: match must always walk otherwise and never assume unreachable on non-exhaustive match ----
+
+test 'P5-C1: match always walks miss arm even when an earlier arm falls through'
+  host source
+    role code
+      form tag
+        case alpha
+        case beta
+
+      task probe
+        take item, like tag
+        like number
+        save value, 0
+        sift item
+          case alpha
+            save value, 1
+          miss
+            hold is-equal(0, 1)
+            save value, 2
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C1: non-exhaustive match with returning arm never marks code after match unreachable'
+  host source
+    role code
+      form tag
+        case alpha
+        case beta
+
+      task probe
+        take item, like tag
+        like number
+        sift item
+          case alpha
+            back 1
+        hold is-equal(0, 1)
+        back 2
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C1 control: exhaustive match with returning arms and valid miss hold passes'
+  host source
+    role code
+      form tag
+        case alpha
+        case beta
+
+      task probe
+        take item, like tag
+        like number
+        save value, 0
+        sift item
+          case alpha
+            save value, 1
+          miss
+            hold is-equal(value, 0)
+            save value, 2
+        hold is-minimum(value, 1)
+        back value
+  want hold, compiled(source)/ok
+
+# ---- P5-C2: stale @apply: and @poly: facts must not survive mutation across forget, shift-facts, and reread ----
+
+test 'P5-C2: forget eliminates @apply: and @poly: atoms mentioning mutated variable'
+  save apply-fact, at-most(linear-atom('@apply:compute(1*x)'), linear-constant(5.0))
+  save poly-fact, at-most(linear-atom('@poly:x{rune-to-text(0)}x'), linear-constant(0.0))
+  save unrelated-fact, at-most(linear-atom('@apply:compute(1*y)'), linear-constant(5.0))
+  save rows, make list(apply-fact, poly-fact, unrelated-fact)
+  save forgotten, forget(rows, make list('x'))
+  want hold, is-equal(forgotten/length, 1)
+  want hold, key-mentions-name('@apply:compute(1*x)', 'x')
+  want hold, not(key-mentions-name('@apply:compute(1*y)', 'x'))
+
+test 'P5-C2: @apply: fact does not survive linear increment (shift-facts)'
+  host source
+    role code
+      task pure-step
+        take value, like number
+        like number
+        back multiply(value, 3)
+
+      task probe
+        take count, like number
+        have is-equal(pure-step(count), 6)
+        like number
+        save count, add(count, 1)
+        hold is-equal(pure-step(count), 6)
+        back count
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C2: @apply: fact does not survive reread assignment (count = 2 * count + 1)'
+  host source
+    role code
+      task pure-step
+        take value, like number
+        like number
+        back multiply(value, 3)
+
+      task probe
+        take count, like number
+        have is-equal(pure-step(count), 6)
+        like number
+        save count, add(multiply(2, count), 1)
+        hold is-equal(pure-step(count), 6)
+        back count
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C2: @poly: fact does not survive linear increment (shift-facts)'
+  host source
+    role code
+      task probe
+        take value, like number
+        have is-maximum(multiply(value, value), 0)
+        like number
+        save value, add(value, 1)
+        hold is-maximum(multiply(value, value), 0)
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C2: @poly: fact does not survive reread assignment (value = 2 * value + 1)'
+  host source
+    role code
+      task probe
+        take value, like number
+        have is-maximum(multiply(value, value), 0)
+        like number
+        save value, add(multiply(2, value), 1)
+        hold is-maximum(multiply(value, value), 0)
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C2: save x = pure-step(x) + 1 does not equate new x to pure-step(new x) + 1'
+  host source
+    role code
+      task pure-step
+        take value, like number
+        like number
+        back add(value, 1)
+
+      task probe
+        take value, like number
+        like number
+        save value, add(pure-step(value), 1)
+        hold is-equal(value, add(pure-step(value), 1))
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C2 control: @apply: fact on unrelated variable survives mutation of another variable'
+  host source
+    role code
+      task pure-step
+        take value, like number
+        like number
+        back multiply(value, 3)
+
+      task probe
+        take first, like number
+        take second, like number
+        have is-equal(pure-step(second), 6)
+        like number
+        save first, add(first, 1)
+        hold is-equal(pure-step(second), 6)
+        back first
+  want hold, compiled(source)/ok
+
+# ---- P5-C3: loop invariant certification fails closed on unhandled match/guard/nested loops ----
+
+test 'P5-C3: while loop breaking out of match with negative index cannot certify non-negative invariant'
+  host source
+    role code
+      form flag
+        case stop
+        case keep
+
+      task probe
+        take signal, like flag
+        like number
+        save index, 0
+        walk test
+          hook test, is-below(index, 10)
+          hook hold
+            save index, -1
+            sift signal
+              case stop
+                halt
+              case keep
+                save index, add(index, 2)
+        hold is-minimum(index, 0)
+        back index
+  want hold, refused-as(compiled(source), 'unproven')
+
+# ---- P5-C4: is-natural-param never accepts non-natural refinements or non-integer types ----
+
+test 'P5-C4: non-natural crafted parameter refinement fails closed in lower-contracts and is not assumed >= 0'
+  host source
+    role code
+      task consume
+        take value, like number
+        like number
+        back value
+
+      task caller
+        like number
+        back consume(5)
+  host parsed, front-end(source, default-choice())
+  save mutated-program, make list
+  walk parsed/program
+    take definition
+    sift definition
+      case function
+        fork test, is-equal(name, 'consume')
+          hold
+            save updated-params, make list
+            walk params
+              take parameter
+              push(updated-params, attach-crafted-refinement(parameter, 'negative-below-ten'))
+            save copy, definition
+            sift copy
+              case function
+                save copy/params, updated-params
+              miss save nothing, 0
+            push(mutated-program, copy)
+          miss
+            push(mutated-program, definition)
+      miss
+        push(mutated-program, definition)
+  host lowered, lower-contracts(mutated-program, make(some, 'hardening.term'), true, false)
+  save found-false-need, false
+  walk lowered/program
+    take definition
+    sift definition
+      case function
+        fork test, is-equal(name, 'caller')
+          hold
+            walk body
+              take line
+              sift line
+                case hold
+                  sift expr
+                    case boolean
+                      fork test, not(value)
+                        hold
+                          save found-false-need, true
+                    miss save nothing, 0
+                miss save nothing, 0
+      miss save nothing, 0
+  want hold, found-false-need
+
+test 'P5-C4: float parameter with refinement is never treated as natural integer >= 0'
+  host source
+    role code
+      task consume-float
+        take value, like float
+        like float
+        back value
+
+      task caller
+        like float
+        back consume-float(5.0)
+  host parsed, front-end(source, default-choice())
+  save mutated-program, make list
+  walk parsed/program
+    take definition
+    sift definition
+      case function
+        fork test, is-equal(name, 'consume-float')
+          hold
+            save updated-params, make list
+            walk params
+              take parameter
+              push(updated-params, attach-crafted-refinement(parameter, 'natural'))
+            save copy, definition
+            sift copy
+              case function
+                save copy/params, updated-params
+              miss save nothing, 0
+            push(mutated-program, copy)
+          miss
+            push(mutated-program, definition)
+      miss
+        push(mutated-program, definition)
+  host lowered, lower-contracts(mutated-program, make(some, 'hardening.term'), true, false)
+  save found-false-need, false
+  walk lowered/program
+    take definition
+    sift definition
+      case function
+        fork test, is-equal(name, 'caller')
+          hold
+            walk body
+              take line
+              sift line
+                case hold
+                  sift expr
+                    case boolean
+                      fork test, not(value)
+                        hold
+                          save found-false-need, true
+                    miss save nothing, 0
+                miss save nothing, 0
+      miss save nothing, 0
+  want hold, found-false-need
+
+# ---- P5-C5: parameter reassignment in callee cannot falsify must postconditions ----
+
+test 'P5-C5: reassigning parameter in callee cannot satisfy must back == x'
+  host source
+    role code
+      task tamper
+        take value, like number
+        like number
+        must is-equal(back, value)
+        save value, 0
+        back 0
+
+      task caller
+        like number
+        save answer, tamper(5)
+        hold is-equal(answer, 5)
+        back answer
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C5: incrementing parameter in callee cannot satisfy must back == value'
+  host source
+    role code
+      task tamper
+        take value, like number
+        like number
+        must is-equal(back, value)
+        save value, add(value, 1)
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C5 control: saving entry parameter before mutating it still satisfies must'
+  host source
+    role code
+      task preserve
+        take value, like number
+        like number
+        must is-equal(back, add(value, 1))
+        save entry-copy, value
+        save value, 99
+        back add(entry-copy, 1)
+  want hold, compiled(source)/ok
+
+# ---- P5-C6: impure calls forget mutable globals and only preserve fresh local containers ----
+
+test 'P5-C6: impure call invalidates mutable global scalar facts'
+  host source
+    role code
+      save shared-counter, 0
+
+      task bump-counter
+        save shared-counter, 1
+
+      task probe
+        like number
+        fork test, is-equal(shared-counter, 0)
+          hold
+            bump-counter()
+            hold is-equal(shared-counter, 0)
+        back shared-counter
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C6: impure call invalidates non-fresh local alias to global list'
+  host source
+    role code
+      host global-items, make list(1, 2, 3)
+
+      task shrink-global
+        global-items/pop()
+
+      task probe
+        like number
+        save local-alias, global-items
+        fork test, is-above(local-alias/length, 0)
+          hold
+            shrink-global()
+            hold is-above(local-alias/length, 0)
+        back 0
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-C6 control: truly fresh local list survives impure call that cannot reach lists'
+  host source
+    role code
+      save shared-counter, 0
+
+      task bump-counter
+        save shared-counter, 1
+
+      task probe
+        like number
+        save local-fresh, make list(1, 2)
+        bump-counter()
+        hold is-above(local-fresh/length, 0)
+        back local-fresh/0
+  want hold, compiled(source)/ok
+
+# ---- P5-M1: Fourier-Motzkin eliminate-key guards safe-integer bounds ----
+
+test 'P5-M1: eliminate-key drops rows whose scaled products exceed safe float64 integer precision'
+  save upper, at-most(scaled-linear-atom('x', 100000000.0, 0.0), linear-constant(100000000.0))
+  save lower, at-least(scaled-linear-atom('x', 100000000.0, 0.0), linear-constant(100000001.0))
+  save result, eliminate-key(make list(upper, lower), 'x')
+  want hold, is-equal(result/length, 0)
+
+test 'P5-M1 control: eliminate-key preserves exact small-integer implications'
+  save first, at-most(linear-atom('a'), linear-atom('x'))
+  save second, at-most(linear-atom('x'), linear-atom('b'))
+  save result, eliminate-key(make list(first, second), 'x')
+  want hold, is-equal(result/length, 1)
+  want hold, proves-linear(result, at-most(linear-atom('a'), linear-atom('b')))
+
+# ---- P5-M2: while condition and match subject run holds-in-expression and impure-effect ----
+
+test 'P5-M2: impure match subject invalidates mutable global before arms'
+  host source
+    role code
+      form tag
+        case alpha
+        case beta
+
+      save shared-counter, 0
+
+      task pick-and-mutate
+        like tag
+        save shared-counter, 1
+        back make alpha
+
+      task probe
+        like number
+        fork test, is-equal(shared-counter, 0)
+          hold
+            sift pick-and-mutate()
+              case alpha
+                hold is-equal(shared-counter, 0)
+              case beta
+                save nothing, 0
+        back shared-counter
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-M2: impure while condition invalidates mutable global inside loop body'
+  host source
+    role code
+      save shared-counter, 0
+
+      task check-and-mutate
+        like boolean
+        save shared-counter, 1
+        back false
+
+      task probe
+        mark roam
+        like number
+        fork test, is-equal(shared-counter, 0)
+          hold
+            walk test
+              hook test, check-and-mutate()
+              hook hold
+                hold is-equal(shared-counter, 0)
+            hold is-equal(shared-counter, 0)
+        back shared-counter
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'P5-M2: failing hold inside closure in match subject is caught'
+  host source
+    role code
+      form tag
+        case alpha
+
+      task run-thunk
+        take action
+          like task
+            like tag
+        like tag
+        back action()
+
+      task probe
+        like number
+        sift
+          run-thunk
+            task
+              like tag
+              hold is-equal(0, 1)
+              back make alpha
+          case alpha
+            back 1
+  want hold, refused-as(compiled(source), 'unproven')
+
+# ---- S6-C2, P1-C5, P1-M3: termination soundness ----
+
+test 'S6-C2: calling a mark roam task excludes the caller from terminating-functions'
+  host source
+    role code
+      task spin-forever
+        mark roam
+        like number
+        walk test
+          hook test, true
+          hook hold
+            save step, 0
+        back 0
+
+      task wrapper
+        like number
+        back spin-forever()
+  want hold, not(is-credited-terminating(source, 'spin-forever'))
+  want hold, not(is-credited-terminating(source, 'wrapper'))
+
+test 'S6-C2: calling a non-terminating recursive task excludes the caller transitively'
+  host source
+    role code
+      task diverge
+        take count, like number
+        like number
+        back diverge(count)
+
+      task middle
+        take count, like number
+        like number
+        back diverge(count)
+
+      task outer
+        take count, like number
+        like number
+        back middle(count)
+  want hold, not(is-credited-terminating(source, 'diverge'))
+  want hold, not(is-credited-terminating(source, 'middle'))
+  want hold, not(is-credited-terminating(source, 'outer'))
+
+test 'S6-C2: host bind mutator inside counted while is NOT credited as terminating'
+  host source
+    role code
+      bind raw-append, take items, like list, like number
+        take value, like number
+        like number
+        case node
+          text '$items.push($value)'
+
+      task grow-via-bind
+        take items, like list, like number
+        like number
+        save index, 0
+        walk test
+          hook test, is-below(index, items/length)
+          hook hold
+            raw-append(items, index)
+            save index, add(index, 1)
+        back index
+  want hold, not(is-credited-terminating(source, 'grow-via-bind'))
+
+test 'S6-C2: while loop with non-decreasing fake down measure is NOT credited as terminating'
+  host source
+    role code
+      task fake-down-loop
+        like number
+        save count, 1
+        walk test
+          down count
+          hook test, true
+          hook hold
+            save count, add(count, 1)
+        back count
+  want hold, not(is-credited-terminating(source, 'fake-down-loop'))
+
+test 'P1-C5: contradictory have precondition cannot discharge down-descends'
+  host source
+    role code
+      task bogus-down
+        take count, like number
+        have is-equal(0, 1)
+        down count
+        like number
+        back bogus-down(count)
+  want hold, not(is-credited-terminating(source, 'bogus-down'))
+
+test 'P1-C5: branch made vacuous by have precondition cannot discharge down-descends'
+  host source
+    role code
+      task sneaky-down
+        take count, like number
+        have is-minimum(count, 1)
+        down count
+        like number
+        fork test, is-maximum(count, 0)
+          hold
+            back sneaky-down(count)
+        back 0
+  want hold, not(is-credited-terminating(source, 'sneaky-down'))
+
+test 'P1-M3: remainder descent requires non-negative dividend (cleft >= 0)'
+  host source
+    role code
+      task unsafe-gcd
+        take left, like number
+        take right, like number
+        have is-minimum(right, 0)
+        down right
+        like number
+        fork test, is-equal(right, 0)
+          hold
+            back left
+        back unsafe-gcd(right, modulo(left, right))
+  want hold, not(is-credited-terminating(source, 'unsafe-gcd'))
+
+test 'P1-M3 control: gcd with both left >= 0 and right >= 0 is credited as terminating'
+  host source
+    role code
+      task safe-gcd
+        take left, like number
+        take right, like number
+        have is-minimum(left, 0)
+        have is-minimum(right, 0)
+        down right
+        like number
+        fork test, is-equal(right, 0)
+          hold
+            back left
+        back safe-gcd(right, modulo(left, right))
+  want hold, is-credited-terminating(source, 'safe-gcd')
+
+test 'P1-M3: non-positive form reached by a regular task containing hold is a hard error'
+  host source
+    role code
+      form bad-self
+        link apply
+          like task
+            take input, like bad-self
+            like number
+
+      task probe
+        take item, like bad-self
+        like number
+        hold is-equal(1, 1)
+        back 0
+  host parsed, front-end(source, default-choice())
+  host errors, positivity-errors(parsed/program, 'hardening.term')
+  want hold, is-above(errors/length, 0)
+
+# ---- S6-C3 & P6-M4 returns: labeled break/continue contracts and returns checks ----
+
+test 'S6-C3: labeled halt outer inside nested loop must preserve outer loop invariant'
+  host source
+    role code
+      task probe
+        like number
+        save value, 0
+        save outer-index, 0
+        walk test, name outer
+          must is-minimum(value, 0)
+          hook test, is-below(outer-index, 10)
+          hook hold
+            save inner-index, 0
+            walk test
+              hook test, is-below(inner-index, 5)
+              hook hold
+                save value, -1
+                halt outer
+            save outer-index, add(outer-index, 1)
+        hold is-minimum(value, 0)
+        back value
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'S6-C3: labeled halt outer inside nested loop prevents assuming outer loop exit condition'
+  host source
+    role code
+      task probe
+        like number
+        save outer-index, 0
+        walk test, name outer
+          must is-minimum(outer-index, 0)
+          hook test, is-below(outer-index, 10)
+          hook hold
+            save inner-index, 0
+            walk test
+              hook test, is-below(inner-index, 5)
+              hook hold
+                halt outer
+            save outer-index, add(outer-index, 1)
+        hold is-minimum(outer-index, 10)
+        back outer-index
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'S6-C3: bare back in void task still checks must postconditions'
+  host source
+    role code
+      form box
+        mark shared
+        link count, like number
+
+      task reset-box
+        take holder, like box
+        take flag, like boolean
+        must is-equal(holder/count, 5)
+        fork test, flag
+          hold
+            back
+        save holder/count, 5
+  want hold, refused-as(compiled(source), 'unproven')
+
+test 'S6-C3: labeled halt outer out of while true requires return after outer loop'
+  host source
+    role code
+      task sneaky
+        like number
+        walk test, name outer
+          hook test, true
+          hook hold
+            walk test
+              hook test, true
+              hook hold
+                halt outer
+  want hold, refused-as(compiled(source), 'missing-back')
+
+test 'P6-M4: nested function promising a value without returning on all paths is refused'
+  host source
+    role code
+      task outer
+        take flag, like boolean
+        like number
+        task inner
+          take branch, like boolean
+          like number
+          fork test, branch
+            hold
+              back 1
+        back inner(flag)
+  want hold, refused-as(compiled(source), 'missing-back')
+
+test 'P6-M4: closure promising a value without returning on all paths is refused'
+  host source
+    role code
+      task outer
+        take flag, like boolean
+        like number
+        save compute
+          task
+            take branch, like boolean
+            like number
+            fork test, branch
+              hold
+                back 1
+        back compute(flag)
+  want hold, refused-as(compiled(source), 'missing-back')
+
+test 'S6-C3: stub carrying never-returns in stub-facts closes path in returns.term'
+  host source
+    role code
+      task abort-run
+        halt 'stop'
+
+      task caller
+        take flag, like boolean
+        like number
+        fork test, flag
+          hold
+            back 1
+        abort-run()
+  host parsed, front-end(source, default-choice())
+  save stubbed-program, make list
+  walk parsed/program
+    take definition
+    sift definition
+      case function
+        fork test, is-equal(name, 'abort-run')
+          hold
+            push(stubbed-program, attach-stub-facts(definition, make list('never-returns')))
+          miss
+            push(stubbed-program, definition)
+      miss
+        push(stubbed-program, definition)
+  host diagnostics, check-missing-backs(stubbed-program, 'hardening.term')
+  want hold, is-equal(diagnostics/length, 0)

@@ -209,6 +209,9 @@ load ./hold-state
 
 load ./hold-facts
   find forget
+  find forget-compound-keys
+  find key-mentions-any
+  find key-mentions-name
   find join-facts
   find literal-length
   find unreachable-facts
@@ -244,6 +247,7 @@ load ./hold-reach
   find scalar-value
   find scalar-locals
   find impure-effect
+  find mutable-global-names
   find forget-writes
   find closures-in
   find popped-path
@@ -793,10 +797,13 @@ task is-natural-param
 
   mark private
 
+  fork test, not(is-number-param(p))
+    hold
+      back false
   sift p/refine
     case some
       link refinement
-      back true
+      back is-equal(to-text(refinement), 'natural')
     case none
       back false
 
@@ -1320,7 +1327,8 @@ task cited-facts
                 name
                 at
                 'its universal hypothesis {universal/name} is not one of this rule\'s, written the same'
-      # a natural-number mark is a hypothesis too: the cited rule assumed it
+      # a natural-number mark is a hypothesis too: the cited rule assumed it;
+      # any unrecognized non-natural parameter refinement refuses citation fail-closed
       save natural-names, texts()
       save stated, expressions()
       walk params
@@ -1329,6 +1337,17 @@ task cited-facts
           hold
             push(natural-names, mark/name)
             push(stated, natural-bound(mark/name, at))
+          miss
+            sift mark/refine
+              case some
+                link other-refinement
+                back
+                  refuse-cite walk
+                    name
+                    at
+                    'its seat {mark/name} carries a non-natural refinement that cannot be discharged by citation'
+              case none
+                save nothing, 0
       walk parts/hypotheses
         take h
         push(stated, h)
@@ -2179,20 +2198,31 @@ task walk-holds
             sift to-linear(state, calls, value, side)
               case some
                 link v
-                save now, atom-linear(root)
-                save new-value, renamed-linear(v, root, old)
-                save gathered, facts()
-                walk current
-                  take q
-                  push(gathered, renamed(q, root, old))
-                walk side
-                  take q
-                  push(gathered, renamed(q, root, old))
-                push(gathered, at-most(now, new-value))
-                push(gathered, at-least(now, new-value))
-                save current, forget(gathered, one-name(old))
-                holds-in-expression(state, calls, value, walk)
-                save done, true
+                save compound-in-value, false
+                walk v/terms/keys()
+                  take value-key
+                  fork test, and(is-unequal(value-key, root), key-mentions-name(value-key, root))
+                    hold
+                      save compound-in-value, true
+                      halt
+                fork test, not(compound-in-value)
+                  hold
+                    save now, atom-linear(root)
+                    save new-value, renamed-linear(v, root, old)
+                    save clean-current, forget-compound-keys(current, root)
+                    save clean-side, forget-compound-keys(side, root)
+                    save gathered, facts()
+                    walk clean-current
+                      take q
+                      push(gathered, renamed(q, root, old))
+                    walk clean-side
+                      take q
+                      push(gathered, renamed(q, root, old))
+                    push(gathered, at-most(now, new-value))
+                    push(gathered, at-least(now, new-value))
+                    save current, forget(gathered, one-name(old))
+                    holds-in-expression(state, calls, value, walk)
+                    save done, true
               case none
                 save nothing, 0
         fork test, not(done)
@@ -2308,50 +2338,21 @@ task walk-holds
             # no `else`: the path that took no branch reaches the join with every
             # condition false
             push(ends, both-facts(current, negations))
-        save written, written-names(statement-parts(statement))
-        fork test, is-equal(ends/length, 0)
-          hold
-            # NO path reaches the join: what follows is unreachable, and every goal
-            # there holds
-            save current, unreachable-facts()
-          miss
-            fork test, is-equal(ends/length, 1)
-              hold
-                save current, get(ends, 0)
-              miss
-                save augmented, path-list()
-                walk ends
-                  take end
-                  push augmented
-                    both-facts(end, signed-remainders(state, calls, end, facts()))
-                save joined, facts()
-                walk forget(current, written)
-                  take q
-                  fork test, not(mentions-atom(q))
-                    hold
-                      push(joined, q)
-                walk current
-                  take q
-                  fork test, stable(q, written)
-                    hold
-                      turn next
-                  save every, true
-                  walk augmented
-                    take path
-                    fork test, not(proves-in(calls/provers/refine, path, q))
-                      hold
-                        save every, false
-                        halt
-                  fork test, every
-                    hold
-                      push(joined, q)
-                walk join-facts(state, calls, ends, written)
-                  take q
-                  push(joined, q)
-                save current, joined
+        save current, merge-branch-ends(state, calls, statement, current, ends, walk)
       case while
         link cond
         link loop-body
+        # evaluate closures and impure effects of the condition before the loop
+        holds-in-expression(state, calls, cond, walk)
+        save cond-start, handles()
+        push(cond-start, expression-handle-of(cond))
+        save current
+          impure-effect state
+            current
+            cond-start
+            expression-parts(cond)
+            walk
+            state/list-pushes
         # the loop body runs only when the condition holds, about the values at the
         # top of THIS turn
         save kept, keep-across-turns(state, calls, current, loop-body, walk)
@@ -2361,13 +2362,20 @@ task walk-holds
         save synthesized
           synthesized-invariants(state, calls, current, loop-before, statement, post-hints, walk)
         save loop-before, both-facts(loop-before, synthesized)
+        save cond-base
+          impure-effect state
+            loop-before
+            cond-start
+            expression-parts(cond)
+            walk
+            state/list-pushes
         save side, facts()
         save conditions
           walk-conditions(state, calls, cond, false, side, walk, facts())
         walk-holds state
           calls
           loop-body
-          both-facts(both-facts(loop-before, side), conditions)
+          both-facts(both-facts(cond-base, side), conditions)
           walk
         # a walk that never leaves a turn early ends only when its condition is
         # false
@@ -2376,12 +2384,22 @@ task walk-holds
           hold
             save ended
               walk-conditions(state, calls, cond, true, facts(), walk, facts())
-        save current, both-facts(loop-before, ended)
+        save current, both-facts(cond-base, ended)
       case for-each
         link item
         link index
         link iterable
         link loop-body
+        holds-in-expression(state, calls, iterable, walk)
+        save iter-start, handles()
+        push(iter-start, expression-handle-of(iterable))
+        save current
+          impure-effect state
+            current
+            iter-start
+            expression-parts(iterable)
+            walk
+            state/list-pushes
         save forgotten, texts()
         push(forgotten, item)
         sift for-each-index-of(statement)
@@ -2418,42 +2436,52 @@ task walk-holds
         link subject
         link cases
         link otherwise
-        # whether any arm reaches the statement after the match
-        save reached, false
+        link match-span
+        link match-exception-arms
+        link match-closed
+        holds-in-expression(state, calls, subject, walk)
+        save subject-start, handles()
+        push(subject-start, expression-handle-of(subject))
+        save current
+          impure-effect state
+            current
+            subject-start
+            expression-parts(subject)
+            walk
+            state/list-pushes
+        save ends, path-list()
         walk cases
           take branch
+          save binds, match-binds(branch)
           save end
             walk-holds state
               calls
               branch/body
-              forget(current, match-binds(branch))
+              forget(current, binds)
               walk
           sift end
             case some
               link end-facts
-              save reached, true
+              push(ends, forget(end-facts, binds))
             case none
               save nothing, 0
+        # always walk `otherwise` (`miss`), regardless of whether earlier arms fell
+        # through; if absent and the match is not proven exhaustive (`closed`),
+        # the unmatched fall-through path reaches after the match with `current`
         sift otherwise
           case some
             link else-body
-            fork test, not(reached)
-              hold
-                sift walk-holds(state, calls, else-body, current, walk)
-                  case some
-                    link end-facts
-                    save reached, true
-                  case none
-                    save nothing, 0
+            sift walk-holds(state, calls, else-body, current, walk)
+              case some
+                link end-facts
+                push(ends, end-facts)
+              case none
+                save nothing, 0
           case none
-            save nothing, 0
-        fork test, reached
-          hold
-            save start, handles()
-            push(start, statement-handle-of(statement))
-            save current, forget-writes(current, start)
-          miss
-            save current, unreachable-facts()
+            fork test, not(is-equal(match-closed, true))
+              hold
+                push(ends, current)
+        save current, merge-branch-ends(state, calls, statement, current, ends, walk)
       case guard
         link guard-body
         link handler
@@ -2562,6 +2590,8 @@ task walk-holds
             save effects, false
           case if
             save effects, false
+          case match
+            save effects, false
           miss save nothing, 0
         fork test, effects
           hold
@@ -2642,6 +2672,62 @@ task one-name
   push(out, name)
   back out
 
+# join the surviving exit paths of an `if` or `match` statement
+task merge-branch-ends
+  take state, like hold-state
+  take calls, like hold-calls
+  take statement, like statement
+  take current, like list, like inequality
+  take ends, like list, like list, like inequality
+  take walk, like hold-walk
+
+  like list, like inequality
+
+  mark private
+
+  fork test, is-equal(ends/length, 0)
+    hold
+      back unreachable-facts()
+  fork test, is-equal(ends/length, 1)
+    hold
+      back get(ends, 0)
+  save written, written-names(statement-parts(statement))
+  fork test, impure-in(statement-parts(statement), walk)
+    hold
+      walk mutable-global-names(walk)
+        take global-name
+        add-text(written, global-name)
+  save augmented, path-list()
+  walk ends
+    take end
+    push augmented
+      both-facts(end, signed-remainders(state, calls, end, facts()))
+  save joined, facts()
+  walk forget(current, written)
+    take q
+    fork test, not(mentions-atom(q))
+      hold
+        push(joined, q)
+  walk current
+    take q
+    fork test, stable(q, written)
+      hold
+        turn next
+    save every, true
+    walk augmented
+      take path
+      fork test, not(proves-in(calls/provers/refine, path, q))
+        hold
+          save every, false
+          halt
+    fork test, every
+      hold
+        push(joined, q)
+  walk join-facts(state, calls, ends, written)
+    take q
+    push(joined, q)
+  back joined
+
 # a fact untouched by any branch: it reads no state and no written name
 task stable
   take q, like inequality
@@ -2656,7 +2742,7 @@ task stable
       back false
   walk q/linear/terms/keys()
     take key
-    fork test, has-text(written, key-root(key))
+    fork test, key-mentions-any(key, written)
       hold
         back false
   back true
@@ -4995,16 +5081,16 @@ task check-task
             walk width-facts(p/name, param-width(p))
               take q
               push(base, q)
-      save shadowed, flags()
+      save shadowed-names, texts()
       walk fn-params
         take p
-        save shadowed/{p/name}, true
+        push(shadowed-names, p/name)
       walk tables
         take q
         save shaded, false
         walk q/linear/terms/keys()
           take k
-          fork test, shadowed/has(key-root(k))
+          fork test, key-mentions-any(k, shadowed-names)
             hold
               save shaded, true
               halt
@@ -5030,7 +5116,7 @@ task check-task
         hold
           walk fn-params
             take p
-            fork test, or(is-natural-param(p), is-number-param(p))
+            fork test, is-number-param(p)
               hold
                 save integer-names/{p/name}, true
       save state/integer-names, integer-names

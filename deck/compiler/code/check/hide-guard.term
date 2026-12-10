@@ -48,6 +48,8 @@ load @term/base/maybe
 load @term/base/text
   find split
   find starts-with
+  find ends-with
+  find contains
   find last-index-of
   find index-of
   find substring
@@ -96,6 +98,23 @@ form hide-seen
       like text
       like boolean
 
+# shared alias maps tracked during statement/expression walks (mark shared so
+# mutations stay visible across every backend under value semantics)
+form hide-aliases
+  mark shared
+  link fill
+    like hash
+      like text
+      like boolean
+  link melt
+    like hash
+      like text
+      like boolean
+  link native
+    like hash
+      like text
+      like boolean
+
 # program-level tables built once per check-hidden-makes run
 form hide-tables
   link hidden
@@ -131,6 +150,7 @@ form hide-tables
       like text
       like list, like hide-param
   link decks, like list, like hide-home
+  link aliases, like hide-aliases
 
 # what the walk refuses as it goes: the refusals in order, and the keys already told
 form hide-refusals
@@ -221,23 +241,40 @@ task test-of
 
   mark private
 
-  fork test, has-deck(decks, file)
+  fork test
+    or contains(file, '/..')
+      or(contains(file, '\\'), or(contains(home, '/..'), contains(home, '\\')))
     hold
-      save root, deck-root(decks, file)
-      fork test, not(starts-with(file, '{root}/test/'))
+      back false
+  fork test, or(has-deck(decks, file), has-deck(decks, home))
+    hold
+      fork test, or(not(has-deck(decks, file)), not(has-deck(decks, home)))
         hold
           back false
-      back and(has-deck(decks, home), is-equal(deck-root(decks, home), root))
+      save root, deck-root(decks, file)
+      fork test, or(is-equal(root, ''), is-unequal(deck-root(decks, home), root))
+        hold
+          back false
+      back starts-with(file, '{root}/test/')
+  # when neither file has a deck entry (synthetic in-memory fixtures only),
+  # permit strictly `<package>/test/...` testing `<package>/code/...` with a
+  # non-empty package root and no dependency/deck boundary crossings.
   save at, last-index-of(file, '/test/')
 
-  fork test, is-below(at, 0)
+  fork test, is-maximum(at, 0)
     hold
       back false
   save package, substring(file, 0, at)
-  back starts-with(home, '{package}/')
+
+  fork test
+    or ends-with(package, '/code')
+      or(contains(home, '/link/'), or(contains(home, '/deck/'), contains(home, '/node_modules/')))
+    hold
+      back false
+  back starts-with(home, '{package}/code/')
 
 # may `file` make a value of `held`: it declares it, or it is a test of the
-# declaring package
+# declaring package. Empty spans fail closed.
 task may-make
   take held, like hide-form
   take file, like text
@@ -249,7 +286,10 @@ task may-make
 
   save home, home-of(held/span)
 
-  fork test, or(is-equal(home, ''), or(is-equal(file, ''), is-equal(home, file)))
+  fork test, or(is-equal(home, ''), is-equal(file, ''))
+    hold
+      back false
+  fork test, is-equal(home, file)
     hold
       back true
   back test-of(file, home, decks)
@@ -537,8 +577,133 @@ task unknown-word
       back 'dynamic'
     miss back ''
 
-# refuse an `unknown` or `dynamic` expression flowing into a position typed by a
-# hidden form (or wrapper containing one)
+task is-fill-identifier
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save bare, written-name(name)
+  back or(is-equal(bare, 'fill'), is-equal(bare, 'fill-form'))
+
+task is-melt-identifier
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save bare, written-name(name)
+  back or(is-equal(bare, 'melt'), is-equal(bare, 'melt-form'))
+
+task is-fill-expression
+  take expr, like expression
+  take fill-aliases
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case variable
+      fork test
+        or is-fill-identifier(name)
+          or(is-fill-identifier(alias), or(fill-aliases/has(name), fill-aliases/has(written-name(name))))
+        hold
+          back true
+      back false
+    case member
+      back is-fill-identifier(name)
+    miss back false
+
+task is-melt-expression
+  take expr, like expression
+  take melt-aliases
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case variable
+      fork test
+        or is-melt-identifier(name)
+          or(is-melt-identifier(alias), or(melt-aliases/has(name), melt-aliases/has(written-name(name))))
+        hold
+          back true
+      back false
+    case member
+      back is-melt-identifier(name)
+    miss back false
+
+task is-native-expression
+  take expr, like expression
+  take native-aliases
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift expr
+    case variable
+      back or(native-aliases/has(name), native-aliases/has(written-name(name)))
+    case member
+      back is-native-expression(target, native-aliases)
+    case call
+      back is-native-expression(callee, native-aliases)
+    case await
+      back is-native-expression(expr, native-aliases)
+    miss back false
+
+task record-alias-binding
+  take target-name, like text
+  take source-expr, like expression
+  take aliases, like hide-aliases
+
+  like void
+
+  mark private
+
+  save bare, written-name(target-name)
+
+  fork test, is-fill-expression(source-expr, aliases/fill)
+    hold
+      save aliases/fill/{target-name}, true
+      save aliases/fill/{bare}, true
+  fork test, is-melt-expression(source-expr, aliases/melt)
+    hold
+      save aliases/melt/{target-name}, true
+      save aliases/melt/{bare}, true
+  fork test, is-native-expression(source-expr, aliases/native)
+    hold
+      save aliases/native/{target-name}, true
+      save aliases/native/{bare}, true
+
+task has-maybe-type
+  take given, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case some
+      back true
+    case none
+      back false
+
+# refuse an `unknown`, `dynamic`, or native expression flowing into a position typed
+# by a hidden form (or wrapper containing one)
 task check-unknown-into-type
   take state, like hide-refusals
   take tables, like hide-tables
@@ -551,8 +716,9 @@ task check-unknown-into-type
   mark private
 
   save word, unknown-word(expr)
+  save is-native-flow, is-native-expression(expr, tables/aliases/native)
 
-  fork test, is-equal(word, '')
+  fork test, and(is-equal(word, ''), not(is-native-flow))
     hold
       back
   save at, expression-span(expr)
@@ -561,7 +727,11 @@ task check-unknown-into-type
     take held
     fork test, not(may-make(held, from, tables/decks))
       hold
-        refuse(state, held, from, at, 'take an `{word}` value as a {held/name}')
+        fork test, is-unequal(word, '')
+          hold
+            refuse(state, held, from, at, 'take an `{word}` value as a {held/name}')
+          miss
+            refuse(state, held, from, at, 'take a native value as a {held/name}')
 
 task check-unknown-into
   take state, like hide-refusals
@@ -816,12 +986,39 @@ task walk-unknown-stmt
       link let-mutable
       link let-span
       link let-type
+      link let-foreign
+      record-alias-binding(let-name, let-init, tables/aliases)
+      fork test, is-unequal(let-foreign, '')
+        hold
+          walk hidden-in-maybe(let-type, tables/hidden, tables/form-types)
+            take held
+            fork test, not(may-make(held, from, tables/decks))
+              hold
+                refuse state
+                  held
+                  from
+                  let-span
+                  'declare foreign binding "{written-name(let-name)}" that holds one'
+          walk hidden-in-maybe(expression-type(let-init), tables/hidden, tables/form-types)
+            take held
+            fork test, not(may-make(held, from, tables/decks))
+              hold
+                refuse state
+                  held
+                  from
+                  let-span
+                  'declare foreign binding "{written-name(let-name)}" that holds one'
       check-unknown-into(state, tables, from, let-init, let-type)
       walk-unknown-expr(state, tables, from, let-init)
     case assign
       link target
       link op
       link value
+      sift target
+        case variable
+          link target-name
+          record-alias-binding(target-name, value, tables/aliases)
+        miss save nothing, 0
       check-unknown-into(state, tables, from, value, expression-type(target))
       walk-unknown-expr(state, tables, from, target)
       walk-unknown-expr(state, tables, from, value)
@@ -929,6 +1126,13 @@ task check-hidden-makes
   save slot-types, make hash
   save task-params, make hash
   save filled-claims, make hash
+  save fill-aliases, make hash
+  fill-aliases/set('fill', true)
+  fill-aliases/set('fill-form', true)
+  save melt-aliases, make hash
+  melt-aliases/set('melt', true)
+  melt-aliases/set('melt-form', true)
+  save native-aliases, make hash
 
   walk program
     take one
@@ -1006,6 +1210,16 @@ task check-hidden-makes
           save hp, make hide-param, bind type, param/type
           push(p-list, hp)
         save task-params/{name}, p-list
+      case native
+        link native-alias
+        link native-module
+        link native-kind
+        link native-async
+        link native-async-tasks
+        link native-span
+        link native-file
+        save native-aliases/{native-alias}, true
+        save native-aliases/{written-name(native-alias)}, true
       miss turn next
   save state
     make hide-refusals
@@ -1014,6 +1228,11 @@ task check-hidden-makes
   fork test, not(any-hidden)
     hold
       back state/diagnostics
+  save aliases
+    make hide-aliases
+      bind fill, fill-aliases
+      bind melt, melt-aliases
+      bind native, native-aliases
   save tables
     make hide-tables
       bind hidden, hidden
@@ -1025,6 +1244,7 @@ task check-hidden-makes
       bind slot-types, slot-types
       bind task-params, task-params
       bind decks, decks
+      bind aliases, aliases
   save skip, skipped-keys()
 
   walk program
@@ -1038,7 +1258,7 @@ task check-hidden-makes
       case none
         save nothing, 0
     # 3. a declaration that hands one out from nothing (bodyless task, unfilled rule
-    # claim, axiom, or host bind)
+    # claim, axiom, host bind, foreign let, native shadow, or mask method/field)
     sift top
       case function
         fork test
@@ -1086,11 +1306,52 @@ task check-hidden-makes
                 from
                 span
                 'bind "{name}", a host binding that answers one'
+      case native
+        link native-alias
+        link native-module
+        link native-kind
+        link native-async
+        link native-async-tasks
+        link native-span
+        link native-file
+        fork test, hidden/has(native-alias)
+          hold
+            save shadowed-hidden, hidden/get(native-alias)
+            fork test, not(may-make(shadowed-hidden, from, decks))
+              hold
+                refuse state
+                  shadowed-hidden
+                  from
+                  native-span
+                  'bind native module "{native-module}" under hidden form name "{native-alias}"'
+      case mask
+        walk tasks
+          take mask-task
+          walk hidden-in-maybe(mask-task/signature/result, hidden, form-types)
+            take held
+            fork test, not(may-make(held, from, decks))
+              hold
+                refuse state
+                  held
+                  from
+                  span
+                  'declare mask task "{written-name(mask-task/name)}" on "{written-name(name)}" that answers one'
+        walk fields
+          take mask-field
+          walk hidden-in-type(mask-field/type, hidden, form-types)
+            take held
+            fork test, not(may-make(held, from, decks))
+              hold
+                refuse state
+                  held
+                  from
+                  span
+                  'declare mask field "{mask-field/name}" on "{written-name(name)}" that holds one'
       case record-type
         turn next
       miss save nothing, 0
-    # 4. an `unknown` or `dynamic` expression flowing into a position typed by a
-    # hidden form (or wrapper holding one)
+    # 4. an `unknown`, `dynamic`, or native expression flowing into a position typed
+    # by a hidden form (or wrapper holding one), plus local fill/native alias tracking
     walk-unknown-stmt(state, tables, from, top, make none)
     save tops, make list
     push(tops, top)
@@ -1112,8 +1373,9 @@ task check-hidden-makes
                   hold
                     save what, 'make a {held/name} (its case "{name}")'
                 refuse(state, held, from, span, what)
-        # 2. `call fill ... / like permit` (or wrapper form holding it): a typed
-        # read of data into one
+        # 2. `call fill ... / like permit` (including disambiguated, aliased,
+        # indirect, member, or any non-melt call with `into`), or a native call
+        # producing a hidden form
         case call
           link callee
           link span
@@ -1122,28 +1384,63 @@ task check-hidden-makes
           save call-span, span
           save call-type, type
           save call-into, into
-          sift callee
-            case variable
-              fork test, or(is-equal(name, 'fill'), is-equal(name, 'fill-form'))
-                hold
-                  walk hidden-in-maybe(call-type, hidden, form-types)
-                    take held
-                    fork test, not(may-make(held, from, decks))
-                      hold
-                        refuse state
-                          held
-                          from
-                          call-span
-                          'fill a {held/name} from data'
-                  walk hidden-in-maybe(call-into, hidden, form-types)
-                    take held
-                    fork test, not(may-make(held, from, decks))
-                      hold
-                        refuse state
-                          held
-                          from
-                          call-span
-                          'fill a {held/name} from data'
-            miss save nothing, 0
+          save is-fill-call
+            or is-fill-expression(callee, aliases/fill)
+              and(has-maybe-type(call-into), not(is-melt-expression(callee, aliases/melt)))
+          fork test, is-fill-call
+            hold
+              walk hidden-in-maybe(call-type, hidden, form-types)
+                take held
+                fork test, not(may-make(held, from, decks))
+                  hold
+                    refuse state
+                      held
+                      from
+                      call-span
+                      'fill a {held/name} from data'
+              walk hidden-in-maybe(call-into, hidden, form-types)
+                take held
+                fork test, not(may-make(held, from, decks))
+                  hold
+                    refuse state
+                      held
+                      from
+                      call-span
+                      'fill a {held/name} from data'
+          fork test, is-native-expression(callee, aliases/native)
+            hold
+              walk hidden-in-maybe(call-type, hidden, form-types)
+                take held
+                fork test, not(may-make(held, from, decks))
+                  hold
+                    refuse state
+                      held
+                      from
+                      call-span
+                      'obtain a {held/name} from a native binding'
+        case member
+          fork test, is-native-expression(node, aliases/native)
+            hold
+              walk hidden-in-maybe(type, hidden, form-types)
+                take held
+                fork test, not(may-make(held, from, decks))
+                  hold
+                    refuse state
+                      held
+                      from
+                      span
+                      'obtain a {held/name} from a native binding'
+        case variable
+          fork test, is-fill-expression(node, aliases/fill)
+            hold
+              walk hidden-in-maybe(type, hidden, form-types)
+                take held
+                fork test, not(may-make(held, from, decks))
+                  hold
+                    refuse state
+                      held
+                      from
+                      span
+                      'use fill to produce a {held/name} from data'
         miss save nothing, 0
   back state/diagnostics

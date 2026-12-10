@@ -61,6 +61,7 @@ load @term/base/integer/big
 
 load ../compile/node
   find expression
+  find expression-type
   find binary-op
   find unary-op
 
@@ -1958,6 +1959,23 @@ task cert-mpoly-equal
         back false
   back true
 
+task cert-is-float-expression
+  take expr, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(expr)
+    case some
+      link known
+      sift known
+        case float
+          back true
+        miss back false
+    case none
+      back false
+
 # independent AST evaluator for exact integer polynomials (`+`, `-`, `*`, unary `-`, integers, variables)
 task cert-mpoly-from-expr
   take expr, like expression
@@ -1966,6 +1984,9 @@ task cert-mpoly-from-expr
 
   mark private
 
+  fork test, cert-is-float-expression(expr)
+    hold
+      back make none
   sift expr
     case integer
       fork test, is-unequal(digits, '')
@@ -2521,6 +2542,10 @@ task verify-disequality-certificate
 # Certifies `scale * (lhs - rhs) == Σ cofactor_i * (hyp_lhs_i - hyp_rhs_i)` in Z[x_1..x_n]
 # with `scale > 0`, AND verifies that the explicit expanded sparse monomial lists match
 # independent exact BigInt AST expansion of `lhs` and `rhs`.
+form ring-hypothesis
+  link lhs, like expression
+  link rhs, like expression
+
 form ring-ideal-step
   link lhs, like expression
   link rhs, like expression
@@ -2534,10 +2559,42 @@ form ring-certificate
   link scale, like big-integer
   link ideal-steps, like list, like ring-ideal-step
 
-task verify-ring-certificate
-  take cert, like ring-certificate
+task ring-step-matches-trusted
+  take step-lhs, like cert-mpoly
+  take step-rhs, like cert-mpoly
+  take trusted-hypotheses, like list, like ring-hypothesis
 
   like boolean
+
+  mark private
+
+  walk trusted-hypotheses
+    take hypothesis
+    sift cert-mpoly-from-expr(hypothesis/lhs)
+      case none
+        turn next
+      case some
+        link trusted-lhs
+        sift cert-mpoly-from-expr(hypothesis/rhs)
+          case none
+            turn next
+          case some
+            link trusted-rhs
+            fork test
+              or and(cert-mpoly-equal(step-lhs, trusted-lhs), cert-mpoly-equal(step-rhs, trusted-rhs))
+                and(cert-mpoly-equal(step-lhs, trusted-rhs), cert-mpoly-equal(step-rhs, trusted-lhs))
+              hold
+                back true
+  back false
+
+task verify-ring-certificate-internal
+  take cert, like ring-certificate
+  take enforce-trusted, like boolean
+  take trusted-hypotheses, like list, like ring-hypothesis
+
+  like boolean
+
+  mark private
 
   # scale must be strictly positive
   fork test, is-maximum(cert-big-sign(cert/scale), 0)
@@ -2594,9 +2651,70 @@ task verify-ring-certificate
                                 back false
                               case some
                                 link cofp
+                                fork test
+                                  and enforce-trusted
+                                    not(ring-step-matches-trusted(hlp, hrp, trusted-hypotheses))
+                                  hold
+                                    back false
                                 save gen, cert-mpoly-sub(hlp, hrp)
                                 save diff, cert-mpoly-sub(diff, cert-mpoly-mul(cofp, gen))
                   back cert-mpoly-is-zero(diff)
+
+# Authoritative ring certificate checker: rejects any `ideal-step` whose equation
+# is not justified by the caller's `trusted-hypotheses` list
+task verify-ring-certificate-with
+  take cert, like ring-certificate
+  take trusted-hypotheses, like list, like ring-hypothesis
+
+  like boolean
+
+  back verify-ring-certificate-internal(cert, true, trusted-hypotheses)
+
+# Verifies both goal identity (`cert/lhs == expected-lhs`, `cert/rhs == expected-rhs`)
+# AND that every `ideal-step` belongs to `trusted-hypotheses`
+task verify-ring-certificate-against
+  take cert, like ring-certificate
+  take expected-lhs, like expression
+  take expected-rhs, like expression
+  take trusted-hypotheses, like list, like ring-hypothesis
+
+  like boolean
+
+  sift cert-mpoly-from-expr(expected-lhs)
+    case none
+      back false
+    case some
+      link el
+      sift cert-mpoly-from-expr(expected-rhs)
+        case none
+          back false
+        case some
+          link er
+          sift cert-mpoly-from-expr(cert/lhs)
+            case none
+              back false
+            case some
+              link cl
+              sift cert-mpoly-from-expr(cert/rhs)
+                case none
+                  back false
+                case some
+                  link cr
+                  fork test, or(not(cert-mpoly-equal(cl, el)), not(cert-mpoly-equal(cr, er)))
+                    hold
+                      back false
+                  back verify-ring-certificate-internal(cert, true, trusted-hypotheses)
+
+# Compatibility wrapper: verifies the algebraic identity of `cert`. Callers with
+# equational hypotheses should call `verify-ring-certificate-against` /
+# `verify-ring-certificate-with` so untrusted `ideal-steps` cannot be forged.
+task verify-ring-certificate
+  take cert, like ring-certificate
+
+  like boolean
+
+  save none-trusted, make list
+  back verify-ring-certificate-internal(cert, false, none-trusted)
 
 # ===== STURM CERTIFICATES (for `sturm.term` root counts, sign proofs, and 1D cells) =====
 # Exact BigInt Sturm sequence `(p_0, p_1, ..., p_k)` with explicit integer identities:
@@ -2800,8 +2918,9 @@ task verify-sturm-certificate
 
   back and(is-minimum(roots, 0), is-equal(roots, cert/root-count))
 
-# Certifies `poly > 0` (`strict = true`) or `poly >= 0` (`strict = false`) on either
-# all reals (`bounded = false`) or closed interval `[lower, upper]` (`bounded = true`).
+# Certifies `poly > 0` (`strict = true`) on all reals (`bounded = false`) or the
+# open interval `(lower, upper)` (`bounded = true`), and `poly >= 0` (`strict = false`)
+# on all reals or `[lower, upper]` (since endpoint factors vanish at `lower` and `upper`).
 # For `strict = false` when `poly` touches zero at even-multiplicity real roots,
 # `scale * poly == core * even-factor^2` with `scale > 0`, where `core` has ZERO real roots
 # (certified by `sturm`) and `core(sample) > 0`!
@@ -3957,15 +4076,19 @@ task verify-induction-certificate-at
             hold
               back false
         miss
-          # inductive step may use at most one IH per recursive subterm field (or generalized variants)
-          fork test, is-below(br/ih-count, 0)
+          # inductive step may use at most one IH per recursive subterm field
+          fork test, is-above(br/ih-count, br/recursive-fields/length)
             hold
               back false
       fork test, or(not(br/kernel-checked), not(valid-induction-rule(br/closed-by)))
         hold
           back false
-      fork test, is-unequal(br/closed-by, 'absurd')
+      fork test, is-equal(br/closed-by, 'absurd')
         hold
+          fork test, is-unequal(br/ih-count, 0)
+            hold
+              back false
+        miss
           save all-absurd, false
       fork test, is-equal(br/closed-by, 'sub-split')
         hold
@@ -3977,6 +4100,13 @@ task verify-induction-certificate-at
               fork test, not(verify-induction-certificate-at(sub, add(depth, 1)))
                 hold
                   back false
+        miss
+          sift br/sub-certificate
+            case some
+              link extra-sub
+              back false
+            case none
+              save nothing, 0
       save i, add(i, 1)
   # non-empty inductives must have at least one base case (or every branch closed as absurd)
   fork test, is-above(n, 0)
@@ -3988,6 +4118,77 @@ task verify-induction-certificate-at
         hold
           back false
   back true
+
+# Caller-supplied trusted inductive type signature so a certificate cannot forge
+# its own constructor list, arities, or recursive-field indices
+form induction-type-signature
+  link type-name, like text
+  link eliminator-name, like text
+  link variants, like list, like text
+  link arities, like list, like number
+  link recursive-fields, like list, like list, like number
+
+task text-lists-equal
+  take first, like list, like text
+  take second, like list, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(first/length, second/length)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, first/length)
+    hook hold
+      fork test, is-unequal(get(first, index), get(second, index))
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+# Authoritative induction certificate verifier: checks the certificate against the
+# caller's trusted inductive declaration (`expected-signature`) and `expected-variable`
+# before replaying structural/IH/base-case invariants. Note: `kernel-checked` is
+# attested by the elaborating kernel (`elaborating-induction.term`), which must pass
+# its own `induction-type-signature` here rather than trusting certificate metadata.
+task verify-induction-certificate-against
+  take cert, like induction-certificate
+  take expected-signature, like induction-type-signature
+  take expected-variable, like text
+
+  like boolean
+
+  fork test
+    or is-unequal(cert/type-name, expected-signature/type-name)
+      or is-unequal(cert/eliminator-name, expected-signature/eliminator-name)
+        is-unequal(cert/induct-var, expected-variable)
+    hold
+      back false
+  fork test
+    or not(text-lists-equal(cert/expected-variants, expected-signature/variants))
+      not(int-lists-equal(cert/expected-arities, expected-signature/arities))
+    hold
+      back false
+  fork test, is-unequal(cert/expected-recursive/length, expected-signature/recursive-fields/length)
+    hold
+      back false
+  save index, 0
+
+  walk test
+    hook test, is-below(index, cert/expected-recursive/length)
+    hook hold
+      fork test
+        not
+          int-lists-equal get(cert/expected-recursive, index)
+            get(expected-signature/recursive-fields, index)
+        hold
+          back false
+      save index, add(index, 1)
+  back verify-induction-certificate-at(cert, 0)
 
 task verify-induction-certificate
   take cert, like induction-certificate

@@ -1010,14 +1010,6 @@ task narrows-case
       fork test, not(fits-shape)
         hold
           back narrowed-of(false, node)
-      # `/^is-(.+)$/` over the name with an overload's suffix removed
-      save stripped, strip-overload-suffix(called-name)
-      save label, ''
-      fork test
-        and is-above(char-count(stripped), 3)
-          is-equal(substring(stripped, 0, 3), 'is-')
-        hold
-          save label, substring(stripped, 3)
       save held, held-path-type(st, env, subject)
       save held-name, ''
       sift held
@@ -1030,6 +1022,7 @@ task narrows-case
             miss save nothing, 0
         case none
           save nothing, 0
+      save label, predicate-variant-label(called-name, held-name)
       fork test, or(is-equal(label, ''), is-equal(held-name, ''))
         hold
           back narrowed-of(false, node)
@@ -3885,6 +3878,42 @@ task equality-narrowing-side
         miss back out
   back out
 
+# extract the variant label from either a bare `is-<variant>` call or a
+# receiver-dispatched `<form>_is-<variant>` method call (stripping overload suffixes)
+task predicate-variant-label
+  take callee-identifier, like text
+  take form-name, like text
+
+  like text
+
+  mark private
+
+  save stripped, strip-overload-suffix(callee-identifier)
+  fork test
+    and is-above(char-count(stripped), 3)
+      is-equal(substring(stripped, 0, 3), 'is-')
+    hold
+      back substring(stripped, 3)
+  fork test, is-unequal(form-name, '')
+    hold
+      save prefixed, '{form-name}_is-'
+      save prefix-size, char-count(prefixed)
+      fork test
+        and is-above(char-count(stripped), prefix-size)
+          is-equal(substring(stripped, 0, prefix-size), prefixed)
+        hold
+          back substring(stripped, prefix-size)
+      save marker-index, last-index-of(stripped, '_is-')
+      fork test, is-above(marker-index, 0)
+        hold
+          save owner-prefix, substring(stripped, 0, marker-index)
+          fork test
+            or is-equal(owner-prefix, form-name)
+              is-equal('{owner-prefix}__form', form-name)
+            hold
+              back substring(stripped, add(marker-index, 4))
+  back ''
+
 # extract all flow-sensitive narrowings implied when `condition` evaluates to `truthy`
 task collect-branch-narrowings
   take st, like infer-state
@@ -4068,43 +4097,41 @@ task collect-branch-narrowings
                               save is-loose-local, false
                     case none
                       save nothing-type-test, 0
-              save stripped, strip-overload-suffix(callee-identifier)
-              fork test
-                and is-above(char-count(stripped), 3)
-                  is-equal(substring(stripped, 0, 3), 'is-')
+              save subject-path, narrow-path-key(subject)
+              fork test, is-unequal(subject-path, '')
                 hold
-                  save variant-label, substring(stripped, 3)
-                  save subject-path, narrow-path-key(subject)
-                  fork test, is-unequal(subject-path, '')
-                    hold
-                      sift held-path-type(st, env, subject)
-                        case some
-                          link subject-raw
-                          save subject-type, unfold-held(st, resolve-held(st, subject-raw))
-                          sift subject-type
-                            case named
-                              link form-name
-                              fork test, enum-holds(st, form-name, variant-label)
+                  sift held-path-type(st, env, subject)
+                    case some
+                      link subject-raw
+                      save subject-type, unfold-held(st, resolve-held(st, subject-raw))
+                      sift subject-type
+                        case named
+                          link form-name
+                          save variant-label
+                            predicate-variant-label(callee-identifier, form-name)
+                          fork test
+                            and is-unequal(variant-label, '')
+                              enum-holds(st, form-name, variant-label)
+                            hold
+                              fork test, truthy
                                 hold
-                                  fork test, truthy
+                                  push out
+                                    make narrowing-fact/variant-fact
+                                      bind path, subject-path
+                                      bind variant, variant-label
+                                  back out
+                                miss
+                                  save other, sole-other-variant(st, form-name, variant-label)
+                                  fork test, is-unequal(other, '')
                                     hold
                                       push out
                                         make narrowing-fact/variant-fact
                                           bind path, subject-path
-                                          bind variant, variant-label
-                                      back out
-                                    miss
-                                      save other, sole-other-variant(st, form-name, variant-label)
-                                      fork test, is-unequal(other, '')
-                                        hold
-                                          push out
-                                            make narrowing-fact/variant-fact
-                                              bind path, subject-path
-                                              bind variant, other
-                                      back out
-                            miss back out
-                        case none
-                          back out
+                                          bind variant, other
+                                  back out
+                        miss back out
+                    case none
+                      back out
         miss back out
     miss back out
   back out
@@ -7927,7 +7954,7 @@ task infer-closure-with
       link closure-body
       link closure-result
       link closure-async
-      save expected-params, make list
+      save expected-parameters, make list
       save expected-result, make none
       sift wanted
         case some
@@ -7935,12 +7962,12 @@ task infer-closure-with
           save resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
           sift resolved-wanted
             case function
-              link wanted-fn-params
-              link wanted-fn-result
-              walk wanted-fn-params
-                take wanted-param
-                push(expected-params, wanted-param)
-              save expected-result, make some, wanted-fn-result
+              link wanted-function-parameters
+              link wanted-function-result
+              walk wanted-function-parameters
+                take wanted-parameter
+                push(expected-parameters, wanted-parameter)
+              save expected-result, make some, wanted-function-result
             miss save expected-result, make none
         case none
           save expected-result, make none
@@ -7948,24 +7975,36 @@ task infer-closure-with
       save inner, copy-env(env)
       save params, make list
       save params-out, make list
-      save param-index, 0
+      save parameter-index, 0
       walk closure-params
         take param
         save param-type, fresh-variable(st)
         sift param/type
           case some
             link written
-            save param-type, seed-given-type(st, written, generics)
-          case none
-            fork test, is-below(param-index, expected-params/length)
+            save free-parameter, false
+            sift written
+              case unknown
+                link written-free
+                save free-parameter, written-free
+              miss save free-parameter, false
+            fork test, and(free-parameter, is-below(parameter-index, expected-parameters/length))
               hold
-                save contextual-param, resolve-deep(st, get(expected-params, param-index))
-                save param-type, contextual-param
-                save param/type, make some, contextual-param
+                save contextual-parameter, resolve-deep(st, get(expected-parameters, parameter-index))
+                save param-type, contextual-parameter
+                save param/type, make some, contextual-parameter
+              miss
+                save param-type, seed-given-type(st, written, generics)
+          case none
+            fork test, is-below(parameter-index, expected-parameters/length)
+              hold
+                save contextual-parameter, resolve-deep(st, get(expected-parameters, parameter-index))
+                save param-type, contextual-parameter
+                save param/type, make some, contextual-parameter
         push(params, param-type)
         push(params-out, param)
         save inner/{param/name}, plain-scheme(st, param-type)
-        save param-index, add(param-index, 1)
+        save parameter-index, add(parameter-index, 1)
       save node/params, params-out
       save outer-depth, st/loop-depth
       save outer-labels, st/loop-labels
@@ -9624,8 +9663,8 @@ task infer-call
   save name, callee-name(current)
   save pre-signature, make none
   save pre-signature-name, ''
-  save expected-params, make list
-  save pre-typed-args, make hash
+  save expected-parameters, make list
+  save pre-typed-arguments, make hash
   save pre-typed-types, make hash
 
   # for bare method calls (`map(items, task ...)`), infer receiver arg 0 first so
@@ -9638,20 +9677,20 @@ task infer-call
       fork test, not(is-deferred-call-argument(receiver-argument))
         hold
           save receiver-had, expression-type(receiver-argument)
-          save receiver-type-val, unknown-type()
-          save receiver-node-val, receiver-argument
+          save receiver-type-value, unknown-type()
+          save receiver-node-value, receiver-argument
           sift receiver-had
             case some
               link known-receiver-type
-              save receiver-type-val, known-receiver-type
+              save receiver-type-value, known-receiver-type
             case none
               save receiver-found, infer-expression(st, receiver-argument, env)
-              save receiver-type-val, receiver-found/type
-              save receiver-node-val, receiver-found/node
+              save receiver-type-value, receiver-found/type
+              save receiver-node-value, receiver-found/node
           save zero-index, 0
-          save pre-typed-args/{zero-index}, receiver-node-val
-          save pre-typed-types/{zero-index}, receiver-type-val
-          save resolved-receiver, resolve-held(st, receiver-type-val)
+          save pre-typed-arguments/{zero-index}, receiver-node-value
+          save pre-typed-types/{zero-index}, receiver-type-value
+          save resolved-receiver, resolve-held(st, receiver-type-value)
           save receiver-owner, ''
           sift resolved-receiver
             case named
@@ -9689,93 +9728,93 @@ task infer-call
     and and(is-unequal(name, ''), not(env/has(name)))
       and(st/functions/has(name), not(st/method-names/has(name)))
     hold
-      save declared-sig, st/functions/get(name)
+      save declared-signature, st/functions/get(name)
       fork test
-        and is-minimum(call-arguments/length, declared-sig/min-args)
-          is-maximum(call-arguments/length, declared-sig/params/length)
+        and is-minimum(call-arguments/length, declared-signature/min-args)
+          is-maximum(call-arguments/length, declared-signature/params/length)
         hold
-          save instantiated-sig, instantiate(declared-sig, st/sub)
-          save pre-signature, make some, instantiated-sig
+          save instantiated-call-signature, instantiate(declared-signature, st/sub)
+          save pre-signature, make some, instantiated-call-signature
           save pre-signature-name, name
-          save expected-params, instantiated-sig/params
+          save expected-parameters, instantiated-call-signature/params
     miss
       fork test, and(is-unequal(name, ''), env/has(name))
         hold
           save local-scheme, env/get(name)
           fork test, is-equal(local-scheme/vars/length, 0)
             hold
-              save local-fn, unfold-held(st, resolve-held(st, local-scheme/type))
-              sift local-fn
+              save local-function, unfold-held(st, resolve-held(st, local-scheme/type))
+              sift local-function
                 case function
-                  link local-fn-params
-                  fork test, is-equal(local-fn-params/length, call-arguments/length)
+                  link local-function-parameters
+                  fork test, is-equal(local-function-parameters/length, call-arguments/length)
                     hold
-                      save expected-params, local-fn-params
-                miss save expected-params, expected-params
+                      save expected-parameters, local-function-parameters
+                miss save expected-parameters, expected-parameters
 
-  save has-expected-params, is-minimum(expected-params/length, call-arguments/length)
-  save has-deferred-arg, false
+  save has-expected-parameters, is-minimum(expected-parameters/length, call-arguments/length)
+  save has-deferred-argument, false
   walk call-arguments
     take check-argument
     fork test, is-deferred-call-argument(check-argument)
       hold
-        save has-deferred-arg, true
+        save has-deferred-argument, true
 
-  # Pass 1: infer all non-deferred arguments and pre-unify against `expected-params`
+  # Pass 1: infer all non-deferred arguments and pre-unify against `expected-parameters`
   # whenever a deferred closure/record argument will read solved generic parameters
-  save arg-at, 0
+  save argument-index, 0
   walk call-arguments
     take arg
-    fork test, pre-typed-types/has(arg-at)
+    fork test, pre-typed-types/has(argument-index)
       hold
         fork test
-          and and(has-expected-params, has-deferred-arg)
-            not(contains(left-out, arg-at))
+          and and(has-expected-parameters, has-deferred-argument)
+            not(contains(left-out, argument-index))
           hold
             unify-at st
-              pre-typed-types/get(arg-at)
-              get(expected-params, arg-at)
-              expression-span(pre-typed-args/get(arg-at))
+              pre-typed-types/get(argument-index)
+              get(expected-parameters, argument-index)
+              expression-span(pre-typed-arguments/get(argument-index))
       miss
         save had, expression-type(arg)
         sift had
           case some
             link had-type
-            save pre-typed-types/{arg-at}, had-type
-            save pre-typed-args/{arg-at}, arg
+            save pre-typed-types/{argument-index}, had-type
+            save pre-typed-arguments/{argument-index}, arg
             fork test
-              and and(has-expected-params, has-deferred-arg)
-                not(contains(left-out, arg-at))
+              and and(has-expected-parameters, has-deferred-argument)
+                not(contains(left-out, argument-index))
               hold
                 unify-at st
                   had-type
-                  get(expected-params, arg-at)
+                  get(expected-parameters, argument-index)
                   expression-span(arg)
           case none
-            fork test, or(not(has-expected-params), not(is-deferred-call-argument(arg)))
+            fork test, or(not(has-expected-parameters), not(is-deferred-call-argument(arg)))
               hold
-                save arg-wanted, make none
-                fork test, and(has-expected-params, is-contextual-expression(arg))
+                save argument-wanted, make none
+                fork test, and(has-expected-parameters, is-contextual-expression(arg))
                   hold
                     save resolved-expected
-                      resolve-deep(st, get(expected-params, arg-at))
-                    save arg-wanted, make some, resolved-expected
+                      resolve-deep(st, get(expected-parameters, argument-index))
+                    save argument-wanted, make some, resolved-expected
                   miss
                     fork test, is-made-in-place(arg)
                       hold
-                        save arg-wanted, wanted-of-argument(st, name, env, arg-at)
-                save arg-found, infer-wanted(st, arg, arg-wanted, env)
-                save pre-typed-types/{arg-at}, arg-found/type
-                save pre-typed-args/{arg-at}, arg-found/node
+                        save argument-wanted, wanted-of-argument(st, name, env, argument-index)
+                save argument-found, infer-wanted(st, arg, argument-wanted, env)
+                save pre-typed-types/{argument-index}, argument-found/type
+                save pre-typed-arguments/{argument-index}, argument-found/node
                 fork test
-                  and and(has-expected-params, has-deferred-arg)
-                    not(contains(left-out, arg-at))
+                  and and(has-expected-parameters, has-deferred-argument)
+                    not(contains(left-out, argument-index))
                   hold
                     unify-at st
-                      arg-found/type
-                      get(expected-params, arg-at)
-                      expression-span(arg-found/node)
-    save arg-at, add(arg-at, 1)
+                      argument-found/type
+                      get(expected-parameters, argument-index)
+                      expression-span(argument-found/node)
+    save argument-index, add(argument-index, 1)
 
   # Pass 2: infer deferred closure and overloaded-variant arguments with solved parameter types
   save arg-types, make list
@@ -9786,13 +9825,13 @@ task infer-call
     fork test, pre-typed-types/has(pass-index)
       hold
         push(arg-types, pre-typed-types/get(pass-index))
-        push(args-out, pre-typed-args/get(pass-index))
+        push(args-out, pre-typed-arguments/get(pass-index))
       miss
         save deferred-wanted, make none
-        fork test, has-expected-params
+        fork test, has-expected-parameters
           hold
             save resolved-deferred
-              resolve-deep(st, get(expected-params, pass-index))
+              resolve-deep(st, get(expected-parameters, pass-index))
             save deferred-wanted, make some, resolved-deferred
         save deferred-found, infer-wanted(st, arg, deferred-wanted, env)
         push(arg-types, deferred-found/type)
@@ -10143,6 +10182,50 @@ task resolve-deep
         make type/map
           bind key, resolve-deep(st, key)
           bind value, resolve-deep(st, value)
+    case function
+      link function-parameters
+      link function-result
+      link function-effects
+      link function-parameter-names
+      save resolved-parameters, make list
+      walk function-parameters
+        take function-parameter
+        push(resolved-parameters, resolve-deep(st, function-parameter))
+      save resolved-result, resolve-deep(st, function-result)
+      save effects-out, make list
+      walk function-effects
+        take effect-item
+        push(effects-out, effect-item)
+      save names-out, make list
+      walk function-parameter-names
+        take name-item
+        push(names-out, name-item)
+      fork test, and(is-above(effects-out/length, 0), is-above(names-out/length, 0))
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind effects, effects-out
+              bind param-names, names-out
+      fork test, is-above(effects-out/length, 0)
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind effects, effects-out
+      fork test, is-above(names-out/length, 0)
+        hold
+          back
+            make type/function
+              bind params, resolved-parameters
+              bind result, resolved-result
+              bind param-names, names-out
+      back
+        make type/function
+          bind params, resolved-parameters
+          bind result, resolved-result
     miss back cur
 
 # A MASK'S TASK called on a type that needs the mask: typed by the signature the

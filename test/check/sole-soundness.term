@@ -45,6 +45,7 @@ load @term/compiler/compile/node
 
 load @term/compiler/check/sole-spending
   find check-sole-uses
+  find check-sole-generics
 
 # ---- shared prelude and front-end harness ----
 
@@ -185,6 +186,9 @@ task check-program
           bind frontend-errors, front-errors
           bind diagnostics, checked/diagnostics
   save sole-diagnostics, check-sole-uses(checked/program, file-name)
+  walk check-sole-generics(checked/program, file-name)
+    take generic-diagnostic
+    push(sole-diagnostics, generic-diagnostic)
   back
     make check-outcome
       bind ok, is-equal(sole-diagnostics/length, 0)
@@ -644,7 +648,8 @@ test 'container escape: storing make loan into hash table via member assignment 
         like text
         save permit-value, grant('gold')
         save table, make hash
-        save table/{'first'}
+        save slot-key, 'first'
+        save table/{slot-key}
           make loan
             bind value, read permit-value
         send back, 'done'
@@ -906,3 +911,185 @@ test 'valid control: finishing loan before implicit async call and consuming own
   host outcome, check-program(source)
   want hold, is-equal(outcome/frontend-errors, 0)
   want hold, outcome/ok
+
+# ==============================================================================
+# 4. BACKWARD COMPATIBILITY REGRESSION SUITE (SOLE, LINEAR, LOANS, CLOSURES)
+# ==============================================================================
+
+test 'regression: double spend, read-after-move, per-arm spend, and loop capture rules hold'
+  host double-spend
+    role code
+      task run
+        like text
+        save permit-value, grant('n1')
+        save first, spend(permit-value)
+        send back, spend(permit-value)
+  want hold, refused-with(check-program(double-spend), 'sole-reused')
+
+  host read-after-move
+    role code
+      task keep
+        take permit-value, like permit
+        like permit
+        send back, read permit-value
+
+      task run
+        like text
+        save permit-value, grant('n1')
+        save moved, keep(permit-value)
+        send back, read permit-value/note
+  want hold, refused-with(check-program(read-after-move), 'sole-reused')
+
+  host per-arm-valid
+    role code
+      task pick
+        take flag, like boolean
+        like text
+        save permit-value, grant('n1')
+        fork test, read flag
+          hold
+            send back, spend(permit-value)
+        send back, spend(permit-value)
+  host per-arm-outcome, check-program(per-arm-valid)
+  want hold, is-equal(per-arm-outcome/frontend-errors, 0)
+  want hold, per-arm-outcome/ok
+
+  host outer-loop-spend
+    role code
+      task run
+        take notes, like list, like text
+        like text
+        save permit-value, grant('n1')
+        save latest, 'none'
+        walk notes
+          take note-value
+          save latest, spend(permit-value)
+        send back, latest
+  want hold, refused-with(check-program(outer-loop-spend), 'sole-reused')
+
+test 'regression: scoped loan multiple reads, active-loan conflict, mutable alias conflict, and param move refusal hold'
+  host valid-reads-then-spend
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save first, peek(borrowed)
+        save second, peek(borrowed)
+        send back, spend(permit-value)
+  host valid-outcome, check-program(valid-reads-then-spend)
+  want hold, is-equal(valid-outcome/frontend-errors, 0)
+  want hold, valid-outcome/ok
+
+  host active-loan-spend
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save borrowed
+          make loan
+            bind value, read permit-value
+        save gone, spend(permit-value)
+        save bad, peek(borrowed)
+        send back, bad
+  want hold, refused-with(check-program(active-loan-spend), 'sole-reused')
+
+  host mutable-alias-conflict
+    role code
+      task run
+        like text
+        save permit-value, grant('gold')
+        save first-mut
+          make loan-mut
+            bind value, read permit-value
+        save second-mut
+          make loan-mut
+            bind value, read permit-value
+        save first, mutate-it(first-mut)
+        save second, mutate-it(second-mut)
+        send back, spend(permit-value)
+  want hold, refused-with(check-program(mutable-alias-conflict), 'sole-reused')
+
+  host steal-loan-field
+    role code
+      task steal
+        take borrowed, like loan, like permit
+        like text
+        send back, spend(read borrowed/value)
+  want hold, refused-with(check-program(steal-loan-field), 'sole-reused')
+
+test 'regression: strict linear mult-1 once carrier, one-shot closure, and shared generic container refusal hold'
+  host linear-ok
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket/value
+
+      task run
+        like text
+        save ticket, make-ticket('k1')
+        send back, consume-ticket(ticket)
+  host linear-ok-outcome, check-program(linear-ok)
+  want hold, is-equal(linear-ok-outcome/frontend-errors, 0)
+  want hold, linear-ok-outcome/ok
+
+  host linear-dropped
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task make-ticket
+        take tag, like text
+        like once, like text
+        send back
+          make once
+            bind value, read tag
+
+      task run
+        like text
+        save ticket, make-ticket('k1')
+        send back, 'ignored'
+  want hold, refused-with(check-program(linear-dropped), 'sole-reused')
+
+  host oneshot-twice
+    role code
+      task run
+        like text
+        save permit-value, grant('twice-bad')
+        save closure-task
+          task
+            like text
+            send back, spend(permit-value)
+        save first, closure-task()
+        send back, closure-task()
+  want hold, refused-with(check-program(oneshot-twice), 'sole-reused')
+
+  host shared-generic-refused
+    role code
+      form shared-box
+        head a
+        mark shared
+        link item, like a
+
+      task stash
+        take boxed, like shared-box, like permit
+        like number
+        send back, 0
+  want hold, refused-with(check-program(shared-generic-refused), 'sole-generic')

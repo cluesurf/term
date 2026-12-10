@@ -392,8 +392,105 @@ task is-integer-of
 
   sift node
     case integer
-      back is-equal(to-decimal(value), to-decimal(wanted))
+      link whole
+      link exact
+      save as-float, to-decimal(whole)
+      back
+        and and(is-equal(exact, ''), safe-whole(as-float))
+          is-equal(as-float, to-decimal(wanted))
     miss back false
+
+task preserve-type
+  take built, like expression
+  take original, like expression
+
+  like expression
+
+  mark private
+
+  sift expression-type(original)
+    case some
+      link known
+      back with-type(built, known)
+    case none
+      back built
+
+task is-strictly-integer-type
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss back false
+    case none
+      back false
+
+task is-strictly-integer-expr
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss back false
+    case none
+      sift node
+        case integer
+          back true
+        miss back false
+
+task is-float-typed
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case float
+          back true
+        miss back false
+    case none
+      sift node
+        case float
+          back true
+        miss back false
+
+task is-boolean-typed
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case boolean
+          back true
+        miss back false
+    case none
+      sift node
+        case boolean
+          back true
+        miss back false
 
 task is-bool-of
   take node, like expression
@@ -585,7 +682,8 @@ task printed-alike
     miss back make none
 
 # the numeric value of an integer or float literal, for constant folding comparisons
-# across both number kinds
+# across both number kinds. Refuses integer literals with non-empty `digits` or
+# outside IEEE-754 safe integer bounds (2^53 - 1) so bigint comparisons never round.
 task numeric-value
   take node, like expression
 
@@ -596,7 +694,11 @@ task numeric-value
   sift node
     case integer
       link whole
+      link exact
       save as-float, to-decimal(whole)
+      fork test, or(is-unequal(exact, ''), not(safe-whole(as-float)))
+        hold
+          back make none
       back make some, as-float
     case float
       link fraction
@@ -604,8 +706,7 @@ task numeric-value
     miss back make none
 
 # a value the specializer treats as a known constant: a literal, or a variant /
-# struct record whose fields are all
-# constant (a nullary `make lines` is the common case)
+# struct record whose fields and positional arguments are all constant
 task is-constant-expr
   take node, like expression
 
@@ -628,6 +729,11 @@ task is-constant-expr
         fork test, not(is-constant-expr(field/value))
           hold
             back false
+      walk positional
+        take item
+        fork test, not(is-constant-expr(item))
+          hold
+            back false
       back true
     miss back false
 
@@ -648,9 +754,10 @@ task is-pure-arg
       back true
     miss back false
 
-# an expression with no observable side effect, so an unused binding of it is safe
-# to drop. A `call` or `await` is NOT
-# pure: it may run effects
+# an expression with no observable side effect and no trapping operation, so an
+# unused binding of it is safe to drop and `x * 0` / `x && false` may discard it.
+# Calls, awaits, `/`, `%`, overflowable integer ops, and indexed/dynamic reads are
+# NOT pure unless proven trap-free.
 task is-pure-expr
   take node, like expression
 
@@ -678,12 +785,35 @@ task is-pure-expr
     case closure
       back true
     case binary
+      save binary-trap-free, false
+      sift op
+        case divide
+          save binary-trap-free, false
+        case remainder
+          save binary-trap-free, false
+        case plus
+          save binary-trap-free, is-float-typed(node)
+        case minus
+          save binary-trap-free, is-float-typed(node)
+        case times
+          save binary-trap-free, is-float-typed(node)
+        miss save binary-trap-free, true
+      fork test, not(binary-trap-free)
+        hold
+          back false
       fork test, not(is-pure-expr(left))
         hold
           back false
       back is-pure-expr(right)
     case unary
-      back is-pure-expr(operand)
+      sift op
+        case not
+          back is-pure-expr(operand)
+        case negate
+          fork test, is-float-typed(node)
+            hold
+              back is-pure-expr(operand)
+          back false
     case array
       walk items
         take item
@@ -695,6 +825,11 @@ task is-pure-expr
       walk fields
         take field
         fork test, not(is-pure-expr(field/value))
+          hold
+            back false
+      walk positional
+        take item
+        fork test, not(is-pure-expr(item))
           hold
             back false
       back true
@@ -715,9 +850,26 @@ task is-pure-expr
       sift index
         case some
           link at
-          back is-pure-expr(at)
+          back false
         case none
-          back true
+          fork test, is-all-digits(name)
+            hold
+              back false
+          sift expression-type(target)
+            case some
+              link target-type
+              sift target-type
+                case array
+                  back false
+                case map
+                  back false
+                case unknown
+                  back false
+                case dynamic
+                  back false
+                miss back true
+            case none
+              back true
     case conditional
       walk branches
         take branch
@@ -912,15 +1064,16 @@ task bound-names
   back names
 
 # ---- substitution ----
-# substitute parameter variables with their argument expressions when inlining. A
-# closure that rebinds a parameter name
-# shadows it, so that name is dropped from the substitution before descending
+# substitute parameter variables with their argument expressions when inlining or
+# propagating constants. Every binder shadows both itself AND any mapping whose
+# replacement expression reads the bound name, preventing variable capture.
 task substitute-expr
   take node, like expression
   take subst
     like hash
       like text
       like expression
+  take state, like simplify-state
 
   like expression
 
@@ -934,15 +1087,15 @@ task substitute-expr
       save copy, shallow-copy(node)
       sift copy
         case binary
-          save copy/left, substitute-expr(left, subst)
-          save copy/right, substitute-expr(right, subst)
+          save copy/left, substitute-expr(left, subst, state)
+          save copy/right, substitute-expr(right, subst, state)
         miss save nothing, 0
       back copy
     case unary
       save copy, shallow-copy(node)
       sift copy
         case unary
-          save copy/operand, substitute-expr(operand, subst)
+          save copy/operand, substitute-expr(operand, subst, state)
         miss save nothing, 0
       back copy
     case call
@@ -952,8 +1105,8 @@ task substitute-expr
           save new-args, make list
           walk args
             take arg
-            push(new-args, substitute-expr(arg, subst))
-          save copy/callee, substitute-expr(callee, subst)
+            push(new-args, substitute-expr(arg, subst, state))
+          save copy/callee, substitute-expr(callee, subst, state)
           save copy/args, new-args
         miss save nothing, 0
       back copy
@@ -964,7 +1117,7 @@ task substitute-expr
           save new-items, make list
           walk items
             take item
-            push(new-items, substitute-expr(item, subst))
+            push(new-items, substitute-expr(item, subst, state))
           save copy/items, new-items
         miss save nothing, 0
       back copy
@@ -972,11 +1125,11 @@ task substitute-expr
       save copy, shallow-copy(node)
       sift copy
         case member
-          save copy/target, substitute-expr(target, subst)
+          save copy/target, substitute-expr(target, subst, state)
           sift index
             case some
               link at
-              save walked, substitute-expr(at, subst)
+              save walked, substitute-expr(at, subst, state)
               save copy/index, make some, walked
             case none
               save nothing, 0
@@ -992,9 +1145,16 @@ task substitute-expr
             save made
               make field-value
                 bind name, field/name
-                bind value, substitute-expr(field/value, subst)
+                bind value, substitute-expr(field/value, subst, state)
             push(new-fields, made)
           save copy/fields, new-fields
+          fork test, is-above(positional/length, 0)
+            hold
+              save new-positional, make list
+              walk positional
+                take item
+                push(new-positional, substitute-expr(item, subst, state))
+              save copy/positional, new-positional
         miss save nothing, 0
       back copy
     case map
@@ -1006,8 +1166,8 @@ task substitute-expr
             take entry
             save made
               make map-entry
-                bind key, substitute-expr(entry/key, subst)
-                bind value, substitute-expr(entry/value, subst)
+                bind key, substitute-expr(entry/key, subst, state)
+                bind value, substitute-expr(entry/value, subst, state)
             push(new-entries, made)
           save copy/entries, new-entries
         miss save nothing, 0
@@ -1016,7 +1176,7 @@ task substitute-expr
       save copy, shallow-copy(node)
       sift copy
         case await
-          save copy/expr, substitute-expr(expr, subst)
+          save copy/expr, substitute-expr(expr, subst, state)
         miss save nothing, 0
       back copy
     case template
@@ -1029,7 +1189,7 @@ task substitute-expr
             sift part
               case value
                 link inner
-                push(new-parts, value-part(substitute-expr(inner, subst)))
+                push(new-parts, value-part(substitute-expr(inner, subst, state)))
               case chunk
                 push(new-parts, part)
           save copy/parts, new-parts
@@ -1044,31 +1204,29 @@ task substitute-expr
             take branch
             save made
               make value-branch
-                bind cond, substitute-expr(branch/cond, subst)
-                bind value, substitute-expr(branch/value, subst)
+                bind cond, substitute-expr(branch/cond, subst, state)
+                bind value, substitute-expr(branch/value, subst, state)
             push(new-branches, made)
           save copy/branches, new-branches
           sift otherwise
             case some
               link last
-              save walked, substitute-expr(last, subst)
+              save walked, substitute-expr(last, subst, state)
               save copy/otherwise, make some, walked
             case none
               save copy/otherwise, make none
         miss save nothing, 0
       back copy
     case closure
-      save inner, make hash
-      walk subst/keys()
-        take key
-        save inner/{key}, subst/get(key)
+      save param-names, make list
       walk params
         take param
-        inner/remove(param/name)
+        push(param-names, param/name)
+      save inner, shadow(subst, param-names)
       save copy, shallow-copy(node)
       sift copy
         case closure
-          save copy/body, substitute-block(body, inner)
+          save copy/body, substitute-block(body, inner, state)
         miss save nothing, 0
       back copy
     miss back node
@@ -1079,6 +1237,7 @@ task substitute-block
     like hash
       like text
       like expression
+  take state, like simplify-state
 
   like list, like statement
 
@@ -1093,12 +1252,17 @@ task substitute-block
 
   walk body
     take one
-    push(out, substitute-stmt(one, local))
+    push(out, substitute-stmt(one, local, state))
     sift one
       case let
         link let-name
         save drop, make list
         push(drop, let-name)
+        save local, shadow(local, drop)
+      case function
+        link function-name
+        save drop, make list
+        push(drop, function-name)
         save local, shadow(local, drop)
       miss save nothing, 0
   back out
@@ -1109,6 +1273,7 @@ task substitute-stmt
     like hash
       like text
       like expression
+  take state, like simplify-state
 
   like statement
 
@@ -1117,22 +1282,25 @@ task substitute-stmt
       save copy, shallow-copy-statement(node)
       sift copy
         case let
-          save copy/init, substitute-expr(init, subst)
+          save copy/init, substitute-expr(init, subst, state)
         miss save nothing, 0
       back copy
     case assign
       save copy, shallow-copy-statement(node)
       sift copy
         case assign
-          save copy/target, substitute-expr(target, subst)
-          save copy/value, substitute-expr(read(value), subst)
+          sift target
+            case variable
+              save nothing, 0
+            miss save copy/target, substitute-expr(target, subst, state)
+          save copy/value, substitute-expr(read(value), subst, state)
         miss save nothing, 0
       back copy
     case expression
       save copy, shallow-copy-statement(node)
       sift copy
         case expression
-          save copy/expr, substitute-expr(expr, subst)
+          save copy/expr, substitute-expr(expr, subst, state)
         miss save nothing, 0
       back copy
     case return
@@ -1143,7 +1311,7 @@ task substitute-stmt
             read value
             case some
               link sent
-              save walked, substitute-expr(sent, subst)
+              save walked, substitute-expr(sent, subst, state)
               save copy/value, make some, walked
             case none
               save copy/value, make none
@@ -1153,22 +1321,22 @@ task substitute-stmt
       save copy, shallow-copy-statement(node)
       sift copy
         case throw
-          save copy/value, substitute-expr(read(value), subst)
+          save copy/value, substitute-expr(read(value), subst, state)
         miss save nothing, 0
       back copy
     case while
       save copy, shallow-copy-statement(node)
       sift copy
         case while
-          save copy/cond, substitute-expr(cond, subst)
-          save copy/body, substitute-block(body, subst)
+          save copy/cond, substitute-expr(cond, subst, state)
+          save copy/body, substitute-block(body, subst, state)
         miss save nothing, 0
       back copy
     case guard
       save copy, shallow-copy-statement(node)
       sift copy
         case guard
-          save copy/body, substitute-block(body, subst)
+          save copy/body, substitute-block(body, subst, state)
           sift catch
             case some
               link handler
@@ -1177,7 +1345,8 @@ task substitute-stmt
               save made
                 make catch-clause
                   bind name, handler/name
-                  bind body, substitute-block(handler/body, shadow(subst, caught))
+                  bind body
+                    substitute-block(handler/body, shadow(subst, caught), state)
                   bind span, handler/span
               save copy/catch, make some, made
             case none
@@ -1193,8 +1362,8 @@ task substitute-stmt
       save copy, shallow-copy-statement(node)
       sift copy
         case for-each
-          save copy/iterable, substitute-expr(iterable, subst)
-          save copy/body, substitute-block(body, shadow(subst, looped))
+          save copy/iterable, substitute-expr(iterable, subst, state)
+          save copy/body, substitute-block(body, shadow(subst, looped), state)
         miss save nothing, 0
       back copy
     case if
@@ -1206,56 +1375,70 @@ task substitute-stmt
             take branch
             save made
               make statement-branch
-                bind cond, substitute-expr(branch/cond, subst)
-                bind body, substitute-block(branch/body, subst)
+                bind cond, substitute-expr(branch/cond, subst, state)
+                bind body, substitute-block(branch/body, subst, state)
             push(new-branches, made)
           save copy/branches, new-branches
           sift otherwise
             case some
               link rest
-              save walked, substitute-block(rest, subst)
+              save walked, substitute-block(rest, subst, state)
               save copy/otherwise, make some, walked
             case none
               save copy/otherwise, make none
         miss save nothing, 0
       back copy
     case match
+      save arms, make list
+      walk exception-arms
+        take caught
+        push(arms, caught)
       save copy, shallow-copy-statement(node)
       sift copy
         case match
-          save copy/subject, substitute-expr(subject, subst)
+          save copy/subject, substitute-expr(subject, subst, state)
           save new-cases, make list
           walk cases
             take arm
             save made, shallow-copy-case(arm)
-            save bound-names, make list
-            walk arm/binds
-              take bound
-              push(bound-names, bound)
-            save made/body, substitute-block(arm/body, shadow(subst, bound-names))
+            save bound-names, arm-names(arm, arms, state)
+            save made/body
+              substitute-block(arm/body, shadow(subst, bound-names), state)
             push(new-cases, made)
           save copy/cases, new-cases
           sift otherwise
             case some
               link rest
-              save walked, substitute-block(rest, subst)
+              save walked, substitute-block(rest, subst, state)
               save copy/otherwise, make some, walked
             case none
               save copy/otherwise, make none
+        miss save nothing, 0
+      back copy
+    case function
+      save fn-bound, make list
+      push(fn-bound, name)
+      walk params
+        take param
+        push(fn-bound, param/name)
+      save copy, shallow-copy-statement(node)
+      sift copy
+        case function
+          save copy/body, substitute-block(body, shadow(subst, fn-bound), state)
         miss save nothing, 0
       back copy
     case hold
       save copy, shallow-copy-statement(node)
       sift copy
         case hold
-          save copy/expr, substitute-expr(expr, subst)
+          save copy/expr, substitute-expr(expr, subst, state)
         miss save nothing, 0
       back copy
     miss back node
 
 # the substitutions still valid inside a scope that binds `names`: none for a name
-# it rebinds, and none that would
-# substitute a variable it rebinds, which the scope would capture
+# it rebinds, and none whose replacement expression reads a name it rebinds (which
+# the inner scope would capture)
 task shadow
   take env
     like hash
@@ -1275,12 +1458,13 @@ task shadow
     take key
     save value, env/get(key)
     save keeps, not(has-text(names, key))
-    sift value
-      case variable
-        fork test, has-text(names, name)
-          hold
-            save keeps, false
-      miss save nothing, 0
+    fork test, keeps
+      hold
+        walk names-read(value)
+          take referenced
+          fork test, has-text(names, referenced)
+            hold
+              save keeps, false
     fork test, keeps
       hold
         save inner/{key}, value
@@ -1323,6 +1507,9 @@ task collect-read-names
       walk fields
         take field
         collect-read-names(field/value, reads)
+      walk positional
+        take item
+        collect-read-names(item, reads)
     case member
       collect-read-names(target, reads)
       # a DYNAMIC segment (`read m/{at}`) reads its index variable
@@ -1850,12 +2037,60 @@ task binding-facts-of
       bind safe, safe
       bind assigned, assigned
 
-task propagate-constants
-  take body, like list, like statement
-  take env
+form propagate-scope
+  mark shared
+  link env
     like hash
       like text
       like expression
+  link locals
+    like hash
+      like text
+      like boolean
+
+task clone-propagate-scope
+  take source, like propagate-scope
+
+  like propagate-scope
+
+  mark private
+
+  save next-env, make hash
+  walk source/env/keys()
+    take key
+    save next-env/{key}, source/env/get(key)
+  save next-locals, make hash
+  walk source/locals/keys()
+    take key
+    save next-locals/{key}, source/locals/get(key)
+  back
+    make propagate-scope
+      bind env, next-env
+      bind locals, next-locals
+
+task shadow-propagate-scope
+  take source, like propagate-scope
+  take names, like list, like text
+
+  like propagate-scope
+
+  mark private
+
+  save next-locals, make hash
+  walk source/locals/keys()
+    take key
+    save next-locals/{key}, source/locals/get(key)
+  walk names
+    take bound
+    save next-locals/{bound}, true
+  back
+    make propagate-scope
+      bind env, shadow(source/env, names)
+      bind locals, next-locals
+
+task propagate-constants
+  take body, like list, like statement
+  take scope, like propagate-scope
   take safe
     like hash
       like text
@@ -1870,16 +2105,12 @@ task propagate-constants
 
   mark private
 
-  save local, make hash
-
-  walk env/keys()
-    take key
-    save local/{key}, env/get(key)
+  save local-scope, clone-propagate-scope(scope)
   save out, make list
 
   walk body
     take one
-    push(out, propagate-statement(one, local, safe, assigned, state))
+    push(out, propagate-statement(one, local-scope, safe, assigned, state))
   back out
 
 task sub
@@ -1888,6 +2119,7 @@ task sub
     like hash
       like text
       like expression
+  take state, like simplify-state
 
   like expression
 
@@ -1895,15 +2127,12 @@ task sub
 
   fork test, is-above(env/keys()/length, 0)
     hold
-      back substitute-expr(e, env)
+      back substitute-expr(e, env, state)
   back e
 
 task propagate-maybe-block
   take rest, like maybe, like list, like statement
-  take env
-    like hash
-      like text
-      like expression
+  take scope, like propagate-scope
   take safe
     like hash
       like text
@@ -1921,17 +2150,14 @@ task propagate-maybe-block
   sift rest
     case some
       link body
-      save walked, propagate-constants(body, env, safe, assigned, state)
+      save walked, propagate-constants(body, scope, safe, assigned, state)
       back make some, walked
     case none
       back make none
 
 task propagate-statement
   take node, like statement
-  take env
-    like hash
-      like text
-      like expression
+  take scope, like propagate-scope
   take safe
     like hash
       like text
@@ -1946,11 +2172,12 @@ task propagate-statement
 
   sift node
     case let
-      save init-of, sub(init, env)
+      save init-of, sub(init, scope/env, state)
       save folded, simplify-expression(init-of, state)
       # `save` always mills as mutable, so the propagatable names are precomputed
-      # per function in `safe`. A `safe`
-      # binding records either a scalar constant or a copy of a stable variable
+      # per function in `safe`. A `safe` binding records either a scalar constant
+      # or a copy of a proven function-local binding that is never reassigned
+      # (never a module global, which an intervening call may mutate).
       save records, false
       fork test, safe/has(name)
         hold
@@ -1960,15 +2187,21 @@ task propagate-statement
           sift folded
             case variable
               link copied
-              fork test, not(assigned/has(copied))
+              fork test
+                and(scope/locals/has(copied), not(assigned/has(copied)))
                 hold
                   save records, true
             miss save nothing, 0
+      # Always shadow `name` in `scope/env` on every `let`, dropping both any prior
+      # entry for `name` AND any earlier copy `y -> name` that would now read the
+      # newly shadowed binding.
+      save shadowed, make list
+      push(shadowed, name)
+      save scope/env, shadow(scope/env, shadowed)
       fork test, records
         hold
-          save env/{name}, folded
-        miss
-          env/remove(name)
+          save scope/env/{name}, folded
+      save scope/locals/{name}, true
       save copy, shallow-copy-statement(node)
       sift copy
         case let
@@ -1984,8 +2217,8 @@ task propagate-statement
           sift target
             case variable
               save nothing, 0
-            miss save copy/target, sub(target, env)
-          save copy/value, sub(read(value), env)
+            miss save copy/target, sub(target, scope/env, state)
+          save copy/value, sub(read(value), scope/env, state)
         miss save nothing, 0
       back copy
     case return
@@ -1996,7 +2229,7 @@ task propagate-statement
             read value
             case some
               link sent
-              save walked, sub(sent, env)
+              save walked, sub(sent, scope/env, state)
               save copy/value, make some, walked
             case none
               save copy/value, make none
@@ -2006,21 +2239,21 @@ task propagate-statement
       save copy, shallow-copy-statement(node)
       sift copy
         case throw
-          save copy/value, sub(read(value), env)
+          save copy/value, sub(read(value), scope/env, state)
         miss save nothing, 0
       back copy
     case expression
       save copy, shallow-copy-statement(node)
       sift copy
         case expression
-          save copy/expr, sub(expr, env)
+          save copy/expr, sub(expr, scope/env, state)
         miss save nothing, 0
       back copy
     case hold
       save copy, shallow-copy-statement(node)
       sift copy
         case hold
-          save copy/expr, sub(expr, env)
+          save copy/expr, sub(expr, scope/env, state)
         miss save nothing, 0
       back copy
     case if
@@ -2032,28 +2265,28 @@ task propagate-statement
             take branch
             save made
               make statement-branch
-                bind cond, sub(branch/cond, env)
+                bind cond, sub(branch/cond, scope/env, state)
                 bind body
-                  propagate-constants(branch/body, env, safe, assigned, state)
+                  propagate-constants(branch/body, scope, safe, assigned, state)
             push(new-branches, made)
           save copy/branches, new-branches
           save copy/otherwise
-            propagate-maybe-block(otherwise, env, safe, assigned, state)
+            propagate-maybe-block(otherwise, scope, safe, assigned, state)
         miss save nothing, 0
       back copy
     case while
       save copy, shallow-copy-statement(node)
       sift copy
         case while
-          save copy/cond, sub(cond, env)
-          save copy/body, propagate-constants(body, env, safe, assigned, state)
+          save copy/cond, sub(cond, scope/env, state)
+          save copy/body, propagate-constants(body, scope, safe, assigned, state)
         miss save nothing, 0
       back copy
     case guard
       save copy, shallow-copy-statement(node)
       sift copy
         case guard
-          save copy/body, propagate-constants(body, env, safe, assigned, state)
+          save copy/body, propagate-constants(body, scope, safe, assigned, state)
           sift catch
             case some
               link handler
@@ -2064,7 +2297,7 @@ task propagate-statement
                   bind name, handler/name
                   bind body
                     propagate-constants handler/body
-                      shadow(env, caught)
+                      shadow-propagate-scope(scope, caught)
                       safe
                       assigned
                       state
@@ -2083,9 +2316,13 @@ task propagate-statement
       save copy, shallow-copy-statement(node)
       sift copy
         case for-each
-          save copy/iterable, sub(iterable, env)
+          save copy/iterable, sub(iterable, scope/env, state)
           save copy/body
-            propagate-constants(body, shadow(env, looped), safe, assigned, state)
+            propagate-constants body
+              shadow-propagate-scope(scope, looped)
+              safe
+              assigned
+              state
         miss save nothing, 0
       back copy
     # an arm binds its case's fields, so a substitution naming one, or copying one,
@@ -2098,30 +2335,39 @@ task propagate-statement
       save copy, shallow-copy-statement(node)
       sift copy
         case match
-          save copy/subject, sub(subject, env)
+          save copy/subject, sub(subject, scope/env, state)
           save new-cases, make list
           walk cases
             take arm
             save made, shallow-copy-case(arm)
             save made/body
               propagate-constants arm/body
-                shadow(env, arm-names(arm, arms, state))
+                shadow-propagate-scope(scope, arm-names(arm, arms, state))
                 safe
                 assigned
                 state
             push(new-cases, made)
           save copy/cases, new-cases
           save copy/otherwise
-            propagate-maybe-block(otherwise, env, safe, assigned, state)
+            propagate-maybe-block(otherwise, scope, safe, assigned, state)
         miss save nothing, 0
       back copy
-    # a nested function is its own scope: a fresh environment and its own binding
-    # facts
+    # a nested function is its own scope: a fresh environment, fresh local set from
+    # its own parameters, and its own binding facts
     case function
       save facts, binding-facts-of(body)
-      save fresh, make hash
+      save fresh-locals, make hash
+      walk params
+        take param
+        fork test, not(facts/assigned/has(param/name))
+          hold
+            save fresh-locals/{param/name}, true
+      save fresh-scope
+        make propagate-scope
+          bind env, make hash
+          bind locals, fresh-locals
       save propagated
-        propagate-constants(body, fresh, facts/safe, facts/assigned, state)
+        propagate-constants(body, fresh-scope, facts/safe, facts/assigned, state)
       save copy, shallow-copy-statement(node)
       sift copy
         case function
@@ -2400,7 +2646,7 @@ task simplify-expression
                   sift fold-arithmetic(op-of, lv, rv)
                     case some
                       link found
-                      back folded-expression(found, at)
+                      back preserve-type(folded-expression(found, at), node)
                     case none
                       save nothing, 0
                 case none
@@ -2408,7 +2654,8 @@ task simplify-expression
             case none
               save nothing, 0
       # boolean comparison against a literal: `x == true` -> x, `x == false` -> !x,
-      # and the `!=` duals
+      # and the `!=` duals, gated strictly on proven `type/boolean` so `unknown`/
+      # `dynamic` values (e.g. `1 == true`) are never miscompiled.
       save is-eq, false
       save is-ne, false
       sift op-of
@@ -2419,73 +2666,93 @@ task simplify-expression
         miss save nothing, 0
       fork test, or(is-eq, is-ne)
         hold
-          fork test, is-bool-of(right, true)
+          fork test, and(is-bool-of(right, true), is-boolean-typed(left))
             hold
               fork test, is-eq
                 hold
                   back left
               back negate-of(left, at, state)
-          fork test, is-bool-of(right, false)
+          fork test, and(is-bool-of(right, false), is-boolean-typed(left))
             hold
               fork test, is-eq
                 hold
                   back negate-of(left, at, state)
               back left
-          fork test, is-bool-of(left, true)
+          fork test, and(is-bool-of(left, true), is-boolean-typed(right))
             hold
               fork test, is-eq
                 hold
                   back right
               back negate-of(right, at, state)
-          fork test, is-bool-of(left, false)
+          fork test, and(is-bool-of(left, false), is-boolean-typed(right))
             hold
               fork test, is-eq
                 hold
                   back negate-of(right, at, state)
               back right
-      # constant folding
+      # constant folding: refuse integer literals with non-empty `digits` or outside
+      # IEEE-754 safe integer bounds (2^53 - 1) so bigint arithmetic/equality never rounds.
       sift left
         case integer
           link left-whole
-          sift right
-            case integer
-              link right-whole
-              sift
-                fold-arithmetic op-of
-                  to-decimal(left-whole)
-                  to-decimal(right-whole)
-                case some
-                  link found
-                  back folded-expression(found, at)
-                case none
-                  save nothing, 0
-            miss save nothing, 0
+          link left-digits
+          save left-decimal, to-decimal(left-whole)
+          fork test, and(is-equal(left-digits, ''), safe-whole(left-decimal))
+            hold
+              sift right
+                case integer
+                  link right-whole
+                  link right-digits
+                  save right-decimal, to-decimal(right-whole)
+                  fork test
+                    and(is-equal(right-digits, ''), safe-whole(right-decimal))
+                    hold
+                      sift
+                        fold-arithmetic op-of
+                          left-decimal
+                          right-decimal
+                        case some
+                          link found
+                          back preserve-type(folded-expression(found, at), node)
+                        case none
+                          save nothing, 0
+                miss save nothing, 0
         miss save nothing, 0
-      # algebraic identities
+      # algebraic identities (strictly guarded on integer types and purity)
+      save both-integer
+        and is-strictly-integer-type(node)
+          and(is-strictly-integer-expr(left), is-strictly-integer-expr(right))
       sift op-of
         case plus
-          fork test, is-integer-of(right, 0)
+          fork test, and(both-integer, is-integer-of(right, 0))
             hold
               back left
-          fork test, is-integer-of(left, 0)
+          fork test, and(both-integer, is-integer-of(left, 0))
             hold
               back right
         case minus
-          fork test, is-integer-of(right, 0)
+          fork test, and(both-integer, is-integer-of(right, 0))
             hold
               back left
         case times
-          fork test, is-integer-of(right, 1)
+          fork test, and(both-integer, is-integer-of(right, 1))
             hold
               back left
-          fork test, is-integer-of(left, 1)
+          fork test, and(both-integer, is-integer-of(left, 1))
             hold
               back right
-          fork test, or(is-integer-of(right, 0), is-integer-of(left, 0))
+          fork test
+            and and(both-integer, is-integer-of(right, 0))
+              is-pure-expr(left)
             hold
-              back integer-of(0, at)
+              back preserve-type(integer-of(0, at), node)
+          fork test
+            and and(both-integer, is-integer-of(left, 0))
+              is-pure-expr(right)
+            hold
+              back preserve-type(integer-of(0, at), node)
         case divide
-          fork test, is-integer-of(right, 1)
+          fork test, and(both-integer, is-integer-of(right, 1))
             hold
               back left
         # x && true -> x, true && x -> x, false && x -> false; x && false -> false
@@ -2648,6 +2915,13 @@ task simplify-expression
                 bind value, simplify-expression(field/value, state)
             push(new-fields, made)
           save copy/fields, new-fields
+          fork test, is-above(positional/length, 0)
+            hold
+              save new-positional, make list
+              walk positional
+                take item
+                push(new-positional, simplify-expression(item, state))
+              save copy/positional, new-positional
         miss save nothing, 0
       back copy
     case map
@@ -3028,7 +3302,7 @@ task specialized-value
 
   walk fn/body
     take one
-    push(substituted, substitute-stmt(one, subst))
+    push(substituted, substitute-stmt(one, subst, state))
   save reduced, simplify-body(substituted, state)
   state/inlining/remove(name)
 
@@ -3176,7 +3450,10 @@ task small-value
   # in, which keep their own
   save value
     simplify-expression
-      substitute-expr(carry-frames(deep-copy-expression(tiny/value), outer), subst)
+      substitute-expr
+        carry-frames(deep-copy-expression(tiny/value), outer)
+        subst
+        state
       state
   state/inlining/remove(name)
   back make some, value
@@ -3244,21 +3521,36 @@ task simplify-statement-splice
         case record
           link record-name
           link record-fields
-          fork test
-            and(is-equal(record-fields/length, 0), is-constant-expr(subject))
+          save variant-has-fields, false
+          fork test, state/case-fields/has(record-name)
             hold
+              fork test, is-above(state/case-fields/get(record-name)/length, 0)
+                hold
+                  save variant-has-fields, true
+          fork test
+            and
+              and(is-equal(record-fields/length, 0), is-equal(positional/length, 0))
+              and(not(variant-has-fields), is-constant-expr(subject))
+            hold
+              save matched-arm, false
               walk given-cases
                 take arm
                 fork test, is-equal(arm/label, record-name)
                   hold
-                    back simplify-body(arm/body, state)
-              sift given-otherwise
-                case some
-                  link rest
-                  back simplify-body(rest, state)
-                case none
-                  save nothing-to-run, make list
-                  back simplify-body(nothing-to-run, state)
+                    save matched-arm, true
+                    fork test, is-equal(arm/binds/length, 0)
+                      hold
+                        back simplify-body(arm/body, state)
+                    halt
+              fork test, not(matched-arm)
+                hold
+                  sift given-otherwise
+                    case some
+                      link rest
+                      back simplify-body(rest, state)
+                    case none
+                      save nothing-to-run, make list
+                      back simplify-body(nothing-to-run, state)
         miss save nothing, 0
       save new-subject, subject
       save copy, shallow-copy-statement(node)
@@ -3666,6 +3958,13 @@ task rewrite-expression
                 bind value, rewrite-expression(field/value, forwarders)
             push(new-fields, made)
           save copy/fields, new-fields
+          fork test, is-above(positional/length, 0)
+            hold
+              save new-positional, make list
+              walk positional
+                take item
+                push(new-positional, rewrite-expression(item, forwarders))
+              save copy/positional, new-positional
         miss save nothing, 0
       back copy
     case map
@@ -3972,6 +4271,9 @@ task count-references
       walk fields
         take field
         count-references(field/value, counts)
+      walk positional
+        take item
+        count-references(item, counts)
     case map
       walk entries
         take entry
@@ -4472,11 +4774,14 @@ task simplify
     take one
     sift one
       case function
-        save fresh-env, make hash
+        save fresh-scope
+          make propagate-scope
+            bind env, make hash
+            bind locals, make hash
         save no-safe, make hash
         save no-assigned, make hash
         push propagated
-          propagate-statement(one, fresh-env, no-safe, no-assigned, state)
+          propagate-statement(one, fresh-scope, no-safe, no-assigned, state)
       miss push(propagated, one)
   # the functions the call specializer may inline at a constant argument, and the
   # small one-expression tasks
@@ -4587,7 +4892,7 @@ task collect-module-constants
         save start, init
         fork test, is-above(found/keys()/length, 0)
           hold
-            save start, substitute-expr(init, found)
+            save start, substitute-expr(init, found, state)
         save value, simplify-expression(start, state)
         sift printed-alike(value)
           case some
@@ -4642,7 +4947,10 @@ task fill-template
                   back node
             save folded
               simplify-expression
-                substitute-expr(deep-copy-expression(inner), ctx/constants)
+                substitute-expr
+                  deep-copy-expression(inner)
+                  ctx/constants
+                  ctx/state
                 ctx/state
             sift printed-alike(folded)
               case some

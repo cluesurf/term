@@ -100,6 +100,26 @@ form template-problem
   link message, like text
   link span, like span
 
+# shared budget across one whole template expansion pass, stopping exponential DAG
+# template bombs before memory or CPU is exhausted
+form template-budget
+  mark shared
+  link expanded-nodes, like number
+  link maximum-nodes, like number
+  link expansion-count, like number
+  link maximum-expansions, like number
+  link exceeded, like boolean
+
+task default-maximum-template-nodes
+  like number
+
+  back 200000
+
+task default-maximum-template-expansions
+  like number
+
+  back 20000
+
 # the expansion context threaded through a fuse body: the template registry, the
 # enumerations, the current parameter
 # substitutions, the beamed site contents, and the problems the fuses found
@@ -131,6 +151,8 @@ form template-context
   # beams in is the caller's code, so a fuse inside it is not a cycle of the
   # template that places it
   link outer, like list, like text
+  # shared node and expansion caps enforced across the entire expansion DAG
+  link budget, like template-budget
 
 # ---- nodes this pass makes ----
 task zero-position
@@ -1107,6 +1129,49 @@ task problem-of
       bind message, message
       bind span, at
 
+task charge-template-nodes
+  take budget, like template-budget
+  take amount, like number
+  take at, like span
+  take problems, like list, like template-problem
+
+  like boolean
+
+  mark private
+
+  fork test, budget/exceeded
+    hold
+      back false
+  save budget/expanded-nodes, add(budget/expanded-nodes, amount)
+  fork test, is-above(budget/expanded-nodes, budget/maximum-nodes)
+    hold
+      save budget/exceeded, true
+      push problems
+        problem-of('template-node-cap', 'template expansion exceeded {budget/maximum-nodes} CST nodes (measured {budget/expanded-nodes})', at)
+      back false
+  back true
+
+task charge-template-expansion
+  take budget, like template-budget
+  take at, like span
+  take problems, like list, like template-problem
+
+  like boolean
+
+  mark private
+
+  fork test, budget/exceeded
+    hold
+      back false
+  save budget/expansion-count, add(budget/expansion-count, 1)
+  fork test, is-above(budget/expansion-count, budget/maximum-expansions)
+    hold
+      save budget/exceeded, true
+      push problems
+        problem-of('template-expansion-cap', 'template expansion exceeded {budget/maximum-expansions} macro expansions (measured {budget/expansion-count})', at)
+      back false
+  back true
+
 task a-kind
   take kind, like text
 
@@ -1306,6 +1371,9 @@ task expand-fuse
       push ctx/problems
         problem-of('unexpected-node', '`fuse {name}` is inside the expansion of `{name}` itself ({chain}{name}), so it would expand without end. A template may not fuse itself', at)
       back make list
+  fork test, not(charge-template-expansion(ctx/budget, at, ctx/problems))
+    hold
+      back make list
   save template, ctx/templates/get(name)
   save params, template/params
   save subs, make hash
@@ -1480,11 +1548,15 @@ task expand-fuse
       bind problems, ctx/problems
       bind expanding, expanding
       bind outer, ctx/expanding
+      bind budget, ctx/budget
   # what the substitution built (a filled hole, a `read`) carries no line of its own
   # until it is given the fuse's
   save out, make list
   walk expand-body(stamped, inner-ctx)
     take one
+    fork test, ctx/budget/exceeded
+      hold
+        back make list
     push(out, restamp(one, at, false))
   back out
 
@@ -1640,6 +1712,9 @@ task unroll-walk
 
   walk items
     take item
+    fork test, not(charge-template-expansion(ctx/budget, span-of-whole(group), ctx/problems))
+      hold
+        back make some, out
     save subs, make hash
     walk ctx/subs/keys()
       take key
@@ -1654,9 +1729,13 @@ task unroll-walk
         bind problems, ctx/problems
         bind expanding, ctx/expanding
         bind outer, ctx/outer
+        bind budget, ctx/budget
     walk expand-body(body-nodes, inner-ctx)
       take one
       push(out, one)
+    fork test, ctx/budget/exceeded
+      hold
+        back make some, out
   back make some, out
 
 # a group rebuilt around new nodes, keeping its `optional` and the comments it
@@ -1704,6 +1783,9 @@ task expand-body
 
   walk nodes
     take one
+    fork test, not(charge-template-nodes(ctx/budget, 1, span-of-whole(one), ctx/problems))
+      hold
+        back out
     sift one
       case group
         # a standalone `{param}` interpolation: a numeric param becomes an integer
@@ -1820,6 +1902,7 @@ task expand-body
                 bind problems, ctx/problems
                 bind expanding, ctx/outer
                 bind outer, ctx/outer
+                bind budget, ctx/budget
             walk expand-body(beamed, beam-ctx)
               take made
               push(out, made)
@@ -1867,6 +1950,9 @@ task expand-top
 
   save out, make list
 
+  fork test, not(charge-template-nodes(ctx/budget, 1, span-of-whole(value), ctx/problems))
+    hold
+      back out
   sift value
     case group
       # a standalone `{x}` in ordinary (non-template) code is a runtime variable
@@ -1905,6 +1991,9 @@ task expand-top
       save expanded, make list
       walk nodes
         take child
+        fork test, ctx/budget/exceeded
+          hold
+            back out
         walk expand-top(child, ctx, false)
           take made
           push(expanded, made)
@@ -1912,12 +2001,9 @@ task expand-top
       back out
     miss push(out, value), back out
 
-# expand all templates in a parse tree. `external-templates` / `external-enums`
-# carry definitions from other loaded
-# modules, so a `fuse` (or a meta-loop) can use a template or enumeration an
-# imported module defines. `problems`
-# collects every fuse that does not fit its template
-task expand-templates
+# expand all templates in a parse tree under explicit global node and expansion
+# caps, aborting immediately if a DAG template bomb exceeds either budget.
+task expand-templates-bounded
   take tree, like root-node
   take external-templates
     like hash
@@ -1928,6 +2014,8 @@ task expand-templates
       like text
       like list, like text
   take problems, like list, like template-problem
+  take maximum-nodes, like number
+  take maximum-expansions, like number
 
   like root-node
 
@@ -1951,6 +2039,13 @@ task expand-templates
   walk found/keys()
     take key
     save enums/{key}, found/get(key)
+  save budget
+    make template-budget
+      bind expanded-nodes, 0
+      bind maximum-nodes, maximum-nodes
+      bind expansion-count, 0
+      bind maximum-expansions, maximum-expansions
+      bind exceeded, false
   save ctx
     make template-context
       bind templates, templates
@@ -1960,6 +2055,7 @@ task expand-templates
       bind problems, problems
       bind expanding, make list
       bind outer, make list
+      bind budget, budget
   save nodes, make list
 
   sift tree
@@ -1967,6 +2063,9 @@ task expand-templates
       link top-nodes
       walk top-nodes
         take group
+        fork test, budget/exceeded
+          hold
+            back make root, bind nodes, nodes
         fork test, is-group(group)
           hold
             walk expand-top(group, ctx, true)
@@ -1975,3 +2074,31 @@ task expand-templates
                 hold
                   push(nodes, expanded)
   back make root, bind nodes, nodes
+
+# expand all templates in a parse tree. `external-templates` / `external-enums`
+# carry definitions from other loaded
+# modules, so a `fuse` (or a meta-loop) can use a template or enumeration an
+# imported module defines. `problems`
+# collects every fuse that does not fit its template
+task expand-templates
+  take tree, like root-node
+  take external-templates
+    like hash
+      like text
+      like tree-template
+  take external-enums
+    like hash
+      like text
+      like list, like text
+  take problems, like list, like template-problem
+
+  like root-node
+
+  back
+    call expand-templates-bounded
+      bind tree, tree
+      bind external-templates, external-templates
+      bind external-enums, external-enums
+      bind problems, problems
+      bind maximum-nodes, default-maximum-template-nodes()
+      bind maximum-expansions, default-maximum-template-expansions()
