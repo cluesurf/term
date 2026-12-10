@@ -26,6 +26,9 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/hash
+  find hash
+
 load @term/base/text
   find contains
   find char-at
@@ -47,6 +50,7 @@ load ../compile/node
   find dock-route
   find expression
   find statement
+  find type
   find binary-op
   find to-text, name op-text
 
@@ -898,15 +902,19 @@ task no-duplicate-keys
 
   sift node
     case record
-      save seen, make list
+      save seen
+        like hash
+          like text
+          like boolean
+        make hash
       walk fields
         take field
-        fork test, has-text(seen, field/name)
+        fork test, seen/has(field/name)
           hold
             push out
               report('the field "{field/name}" is set twice; the later value wins', cond-span(field/value))
           miss
-            push(seen, field/name)
+            seen/set(field/name, true)
     miss back out
   back out
 
@@ -962,9 +970,16 @@ task no-useless-concat
                 case string
                   link second
                   save merged, '{first}{second}'
-                  # only when the merged text has no single quote or newline, which
-                  # would end the literal
-                  fork test, or(contains(merged, '\''), contains(merged, '\n'))
+                  # bail out of autofix whenever the merged text contains characters
+                  # that could close the single-quoted literal, inject live `{...}`
+                  # interpolation, or alter backslash/control escapes
+                  fork test
+                    or contains(merged, '\'')
+                      or contains(merged, '\n')
+                        or contains(merged, '\r')
+                          or contains(merged, '\t')
+                            or contains(merged, '\\')
+                              or(contains(merged, '\{'), contains(merged, '\}'))
                     hold
                       back
                         one
@@ -1110,19 +1125,23 @@ task no-duplicate-map-key
 
   sift node
     case map
-      save seen, make list
+      save seen
+        like hash
+          like text
+          like boolean
+        make hash
       walk entries
         take entry
         save key, map-key-text(entry/key)
         fork test, is-equal(key, '')
           hold
             turn next
-        fork test, has-text(seen, key)
+        fork test, seen/has(key)
           hold
             push out
               report('this map key is set twice; the later value wins', cond-span(entry/value))
           miss
-            push(seen, key)
+            seen/set(key, true)
     miss back out
   back out
 
@@ -1158,14 +1177,195 @@ task is-boolean-literal
       back true
     miss back false
 
+task is-boolean-type
+  take declared, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift declared
+    case some
+      link resolved
+      sift resolved
+        case boolean
+          back true
+        miss back false
+    case none
+      back false
+
+task expression-type-of
+  take value, like expression
+
+  like maybe, like type
+
+  mark private
+
+  sift value
+    case integer
+      back type
+    case float
+      back type
+    case boolean
+      back type
+    case string
+      back type
+    case template
+      back type
+    case unit
+      back type
+    case null
+      back type
+    case variable
+      back type
+    case binary
+      back type
+    case unary
+      back type
+    case call
+      back type
+    case array
+      back type
+    case map
+      back type
+    case record
+      back type
+    case member
+      back type
+    case await
+      back type
+    case closure
+      back type
+    case conditional
+      back type
+    case hole
+      back type
+
+task span-contains-span
+  take outer, like span
+  take inner, like span
+
+  like boolean
+
+  mark private
+
+  save starts-after
+    or is-above(inner/start/line, outer/start/line)
+      and(is-equal(inner/start/line, outer/start/line), is-minimum(inner/start/column, outer/start/column))
+  save ends-before
+    or is-below(inner/end/line, outer/end/line)
+      and(is-equal(inner/end/line, outer/end/line), is-maximum(inner/end/column, outer/end/column))
+  back and(starts-after, ends-before)
+
+task declared-boolean-in-body
+  take body, like list, like statement
+  take target-name, like text
+  take at, like span
+
+  like boolean
+
+  mark private
+
+  save proven, false
+
+  walk body
+    take one
+    sift one
+      case let
+        fork test, is-equal(name, target-name)
+          hold
+            fork test
+              or is-below(span/start/line, at/start/line)
+                and(is-equal(span/start/line, at/start/line), is-below(span/start/column, at/start/column))
+              hold
+                save proven, is-boolean-type(type)
+      miss turn next
+  back proven
+
+task variable-declared-boolean
+  take target-name, like text
+  take at, like span
+  take program, like list, like statement
+
+  like boolean
+
+  mark private
+
+  save top-boolean, false
+
+  walk program
+    take one
+    sift one
+      case function
+        fork test, span-contains-span(span, at)
+          hold
+            walk params
+              take param
+              fork test, is-equal(param/name, target-name)
+                hold
+                  back is-boolean-type(param/type)
+            fork test, declared-boolean-in-body(body, target-name, at)
+              hold
+                back true
+            back false
+      case let
+        fork test, is-equal(name, target-name)
+          hold
+            save top-boolean, is-boolean-type(type)
+      miss turn next
+  back top-boolean
+
+# whether an expression is proven to have `type/boolean` (either via the checker's
+# attached type, syntactic boolean form, or explicit `like boolean` declaration);
+# unknown/dynamic/unannotated values return false so L017 never rewrites them
+task is-proven-boolean
+  take value, like expression
+  take facts, like lint-facts
+
+  like boolean
+
+  mark private
+
+  sift expression-type-of(value)
+    case some
+      link resolved
+      sift resolved
+        case boolean
+          back true
+        miss back false
+    case none
+      save nothing, 0
+  sift value
+    case boolean
+      back true
+    case unary
+      sift op
+        case not
+          back true
+        miss back false
+    case binary
+      fork test, is-comparison(op)
+        hold
+          back true
+      sift op
+        case both
+          back and(is-proven-boolean(left, facts), is-proven-boolean(right, facts))
+        case either
+          back and(is-proven-boolean(left, facts), is-proven-boolean(right, facts))
+        miss back false
+    case variable
+      back variable-declared-boolean(name, span, facts/program)
+    miss back false
+
 # L017: comparing a value to a boolean literal (`x == wave true`, `flag != wave
 # false`) is redundant -- the value is
 # already a boolean. Use `x` (or its negation) directly. A common verbosity, and `==
 # true` quietly differs from a
-# truthiness check on non-boolean values, so flagging it nudges toward the clearer
-# form.
+# truthiness check on non-boolean values, so autofix is strictly gated on proven
+# `type/boolean` operands.
 task no-boolean-literal-comparison
   take node, like expression
+  take facts, like lint-facts
 
   like list, like rule-report
 
@@ -1184,12 +1384,12 @@ task no-boolean-literal-comparison
           back none-reported()
       save message
         'comparing to a boolean literal is redundant; use the boolean directly'
-      # `x == true` and `x != false` are `x`; the negating two need a negation, so
-      # they are reported without a fix
-      fork test, keeps-operand(op, right)
+      # `x == true` and `x != false` are `x` ONLY when `x` is proven `type/boolean`;
+      # unknown, dynamic, or negating comparisons are reported without an autofix
+      fork test, and(keeps-operand(op, right), is-proven-boolean(left, facts))
         hold
           back one(fixed-report(message, span, copy-span(span, cond-span(left))))
-      fork test, keeps-operand(op, left)
+      fork test, and(keeps-operand(op, left), is-proven-boolean(right, facts))
         hold
           back one(fixed-report(message, span, copy-span(span, cond-span(right))))
       back one(report(message, span))
@@ -2373,7 +2573,7 @@ task check-expression
     case no-double-negation
       back no-double-negation(node)
     case no-boolean-literal-comparison
-      back no-boolean-literal-comparison(node)
+      back no-boolean-literal-comparison(node, facts)
     case no-useless-concat
       back no-useless-concat(node)
     case no-redundant-conditional

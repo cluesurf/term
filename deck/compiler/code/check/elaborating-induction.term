@@ -67,7 +67,12 @@ load ./elaborating-data
 load ./elaborating-rewrite
   find rewrite-rule
   find equation
+  find match-pattern
+  find instantiate
+  find rewrite-once
   find rewrite-with-lemmas
+  find shift-rewrite-rule
+  find terms-equal
   find commutativity-operator
   find associativity-operator
   find flatten-ac
@@ -94,6 +99,7 @@ load ./elaborating-proof
 
 load ./elaborating-theorems
   find elaborate-goal-sides
+  find rule-guards
 
 load ../parser/diagnostic
   find span
@@ -119,6 +125,7 @@ form induction-state
       take facts, like list, like expression
       like boolean
   link last-certificate, like maybe, like induction-certificate
+  link guarded, like boolean
 
 task new-induction-state
   take ts, like term-state
@@ -144,6 +151,7 @@ task new-induction-state
       bind finite-types, make hash
       bind order-follows, order-follows
       bind last-certificate, make none
+      bind guarded, false
 
 # ---- small readings ----
 task no-value
@@ -528,6 +536,232 @@ task kernel-check-ctor
     back false
   back false
 
+# check whether a single kernel term has type `expected` in `ctx`, restoring
+# `st/unfold-fuel` and metavariables on refusal
+task hole-term-checks
+  take st, like judge-state
+  take ctx, like context
+  take term, like kernel-term
+  take expected, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save fuel, st/unfold-fuel
+  save metas, meta-mark(st)
+
+  fork
+    mark unsafe
+    check(st, ctx, term, expected)
+    back true
+  halt take
+    take problem
+    save st/unfold-fuel, fuel
+    meta-undo(st, metas)
+    back false
+  back false
+
+# rewrite once by a generalized IH rule, verifying every instantiated hole term
+# against the kernel type of that hole's binder in `ctx`
+task typed-general-rewrite-once
+  take st, like judge-state
+  take ctx, like context
+  take target, like kernel-term
+  take rule, like rewrite-rule
+  take hole-types
+    like hash
+      like number
+      like kernel-value
+
+  like maybe, like kernel-term
+
+  mark private
+
+  save subst, make hash
+
+  fork test
+    match-pattern(rule/lhs, target, rule/binder-count, 0, subst, rule/holes)
+    hold
+      save types-ok, true
+      walk rule/holes/keys()
+        take hole-index
+        fork test, subst/has(hole-index)
+          hold
+            fork test, hole-types/has(hole-index)
+              hold
+                fork test
+                  not(hole-term-checks(st, ctx, subst/get(hole-index), hole-types/get(hole-index)))
+                  hold
+                    save types-ok, false
+              miss
+                save types-ok, false
+      fork test, types-ok
+        hold
+          save made
+            instantiate(rule/rhs, rule/binder-count, 0, subst, rule/holes)
+          sift made
+            case some
+              back made
+            case none
+              save made, made
+  sift target
+    case app
+      link fun
+      link arg
+      sift typed-general-rewrite-once(st, ctx, fun, rule, hole-types)
+        case some
+          link fun-term
+          save rebuilt-fun, apply-term(fun-term, arg)
+          back make some, rebuilt-fun
+        case none
+          save fun, fun
+      sift typed-general-rewrite-once(st, ctx, arg, rule, hole-types)
+        case some
+          link arg-term
+          save rebuilt-arg, apply-term(fun, arg-term)
+          back make some, rebuilt-arg
+        case none
+          back make none
+    case lam
+      link body
+      link name
+      save shifted-rule, shift-rewrite-rule(rule, 1)
+      save shifted-types, make hash
+      walk hole-types/keys()
+        take h
+        shifted-types/set(add(h, 1), hole-types/get(h))
+      save inner-ctx, bind-context(ctx, 'many', evaluate(st, ctx/env, type-zero()), '')
+      sift typed-general-rewrite-once(st, inner-ctx, body, shifted-rule, shifted-types)
+        case some
+          link body-term
+          sift name
+            case some
+              back
+                make some
+                  make kernel-term/lam
+                    bind body, body-term
+                    bind name, name
+            case none
+              back
+                make some
+                  make kernel-term/lam, bind body, body-term
+        case none
+          back make none
+    miss back make none
+
+# rewrite to a fixed point using both ordinary rules and type-checked generalized IH rules
+task rewrite-with-typed-rules
+  take st, like judge-state
+  take ctx-opt, like maybe, like context
+  take target, like kernel-term
+  take rules, like list, like rewrite-rule
+  take fuel, like number
+
+  like kernel-term
+
+  mark private
+
+  save current, target
+  save budget, fuel
+
+  walk test
+    hook test, is-above(budget, 0)
+    hook hold
+      save progressed, false
+      walk rules
+        take rule
+        save has-holes, is-above(rule/holes/keys()/length, 0)
+        fork test, has-holes
+          hold
+            sift ctx-opt
+              case some
+                link ctx
+                save hole-types, make hash
+                walk rule/holes/keys()
+                  take hole-index
+                  fork test
+                    and(is-minimum(hole-index, 0), is-below(hole-index, ctx/types/length))
+                    hold
+                      hole-types/set(hole-index, get(ctx/types, hole-index))
+                sift typed-general-rewrite-once(st, ctx, current, rule, hole-types)
+                  case some
+                    link next
+                    save current, next
+                    save progressed, true
+                    save budget, subtract(budget, 1)
+                    halt
+                  case none
+                    save progressed, progressed
+              case none
+                save progressed, progressed
+          miss
+            sift rule/lhs
+              case var
+                link lhs-idx
+                fork test, is-below(lhs-idx, rule/binder-count)
+                  hold
+                    turn next
+              miss save progressed, progressed
+            sift rewrite-once(current, rule)
+              case some
+                link next
+                save current, next
+                save progressed, true
+                save budget, subtract(budget, 1)
+                halt
+              case none
+                save progressed, progressed
+      fork test, is-equal(progressed, false)
+        hold
+          halt
+  back current
+
+# whether the enclosing function has any `if` guards, `have` preconditions, or
+# parameter refinements/widths that forbid unconstrained IH generalization
+task enclosing-has-conditions
+  take is, like induction-state
+
+  like boolean
+
+  mark private
+
+  fork test, or(is/guarded, is-above(is/ts/guards/length, 0))
+    hold
+      back true
+  save task-name, is/ts/task-name
+
+  fork test, is/ls/rule-stmts/has(task-name)
+    hold
+      save one, is/ls/rule-stmts/get(task-name)
+      sift one
+        case function
+          sift rule-guards(make some, one)
+            case some
+              link guard-list
+              fork test, is-above(guard-list/length, 0)
+                hold
+                  back true
+            case none
+              save nothing, 0
+          save fn-haves, have
+          fork test, is-above(fn-haves/length, 0)
+            hold
+              back true
+          walk params
+            take param
+            sift param/refine
+              case some
+                back true
+              case none
+                save nothing, 0
+            fork test, is-unequal(param/width, '')
+              hold
+                back true
+          back false
+        miss save nothing, 0
+  back false
+
 # ---- closing a case (returning the exact closing rule name, or '' when unclosed) ----
 task close-case-rule
   take is, like induction-state
@@ -608,10 +842,10 @@ task close-case-rule
         fork test, is-equal(skip, false)
           hold
             push(rules, rule)
-  save left-rewritten, rewrite-with-lemmas(quote(st, level, case-left), rules, 200)
+  save left-rewritten, rewrite-with-typed-rules(st, ctx, quote(st, level, case-left), rules, 200)
 
   save right-rewritten
-    rewrite-with-lemmas(quote(st, level, case-right), rules, 200)
+    rewrite-with-typed-rules(st, ctx, quote(st, level, case-right), rules, 200)
   fork test, is-above(ac/keys()/length, 0)
     hold
       save ac-rules, make list
@@ -629,9 +863,15 @@ task close-case-rule
                 push(ac-rules, eq)
               case none
                 save rule, rule
-      save lacf, ac-rewrite-fix(left-rewritten, ac, ac-rules, rules, 64)
-      save racf, ac-rewrite-fix(right-rewritten, ac, ac-rules, rules, 64)
-      fork test, is-equal(show-term(lacf), show-term(racf))
+      save non-general, make list
+      walk rules
+        take rule
+        fork test, is-equal(rule/holes/keys()/length, 0)
+          hold
+            push(non-general, rule)
+      save lacf, ac-rewrite-fix(left-rewritten, ac, ac-rules, non-general, 64)
+      save racf, ac-rewrite-fix(right-rewritten, ac, ac-rules, non-general, 64)
+      fork test, terms-equal(lacf, racf)
         hold
           back 'ac'
   fork test
@@ -764,11 +1004,11 @@ task normal-forms
   save left
     evaluate st
       env
-      rewrite-with-lemmas(normal-term(st, level, case-left, never-opaque, 0), normal-rules, 200)
+      rewrite-with-typed-rules(st, ctx, normal-term(st, level, case-left, never-opaque, 0), normal-rules, 200)
   save right
     evaluate st
       env
-      rewrite-with-lemmas(normal-term(st, level, case-right, never-opaque, 0), normal-rules, 200)
+      rewrite-with-typed-rules(st, ctx, normal-term(st, level, case-right, never-opaque, 0), normal-rules, 200)
   fork test, convertible-modulo(st, level, left, right, hypotheses)
     hold
       back true
@@ -1500,10 +1740,13 @@ task structural-cases
                   bind enum-name, field-type-name
               push(splittable, target)
         miss save field, field
-    # GENERALIZED hypotheses: with no path assumptions, each is universal over the
-    # variables past the fields
+    # GENERALIZED hypotheses: strictly forbidden when any path assumption, `if`
+    # guard, `have` precondition, or parameter refinement/width is active; and only
+    # simple non-dependent outer variables (never the induction subject or refined
+    # index) may become typed IH holes
     save general, make list
-    fork test, is-equal(assumptions/length, 0)
+    save has-conditions, enclosing-has-conditions(is)
+    fork test, and(is-equal(assumptions/length, 0), not(has-conditions))
       hold
         walk hypotheses
           take pair
@@ -1515,9 +1758,20 @@ task structural-cases
           save holes, make hash
           walk free/keys()
             take idx
-            fork test, is-minimum(idx, k)
+            save is-refined-idx
+              and is-minimum(index-refine-level, 0)
+                is-equal(idx, subtract(subtract(inner/level, index-refine-level), 1))
+            fork test
+              and is-minimum(idx, k)
+                and is-below(idx, inner/types/length)
+                  and(is-unequal(idx, subject), not(is-refined-idx))
               hold
-                holes/set(idx, true)
+                save binder-ty, quote(st, inner/level, get(inner/types, idx))
+                save ty-free, make hash
+                free-var-indices(binder-ty, 0, ty-free)
+                fork test, is-equal(ty-free/keys()/length, 0)
+                  hold
+                    holes/set(idx, true)
           fork test, is-above(holes/keys()/length, 0)
             hold
               save g

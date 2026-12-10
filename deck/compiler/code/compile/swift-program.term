@@ -68,6 +68,8 @@ load ./node
   find field-value
   find form-field
   find form-variant
+  find generic-param
+  find mask-task
   find native-kind
   find expression-type
 
@@ -174,6 +176,7 @@ load ./swift-names
   find camelize
   find pascal
   find body-throws
+  find body-throws-with
   find swift-form-walk
 
 load ./worker-dispatch
@@ -633,7 +636,7 @@ task upper-params
 
   walk params
     take param
-    push(parts, '{to-upper-case(param)}: {bound}')
+    push(parts, '{pascal(param)}: {bound}')
   back 'where {join-with(parts, ', ')}'
 
 task where-clause
@@ -2459,6 +2462,8 @@ task emit-swift
   save opaque, make hash
   save alias-names, make list
   save mask-methods, make hash
+  save mask-tasks-map, make hash
+  save mask-heads-map, make hash
   save mask-of, make hash
   save instance-targets, make hash
   save assigned, make hash
@@ -2494,10 +2499,6 @@ task emit-swift
         fork test, is-above(body/length, 0)
           hold
             push(bodied-names, name)
-        # the functions whose body throws directly: their signatures carry `throws`
-        fork test, body-throws(body)
-          hold
-            save throwing/{name}, true
         # every name assigned anywhere (whole, or through a member path): a
         # module-level binding one of these targets
         # must be a `var`
@@ -2563,10 +2564,17 @@ task emit-swift
       case mask
         link name
         link methods
+        link tasks
+        link heads
+        save mask-heads-map/{name}, heads
         walk methods
           take method-name
           save mask-methods/{method-name}, true
           save mask-of/{method-name}, name
+        walk tasks
+          take mask-task
+          save task-key, '{name}:{mask-task/name}'
+          save mask-tasks-map/{task-key}, mask-task
       case instance
         link mask
         link target
@@ -2737,6 +2745,36 @@ task emit-swift
       like boolean
 
       back has-expression-row(proven, node)
+  # seed `throwing` with unproven integer `/` / `%`, `guard` catch throws, and
+  # unhandled exception matches, then close over transitive callers outside `guard`
+  walk program
+    take one
+    sift one
+      case function
+        link name
+        link body
+        fork test, body-throws-with(body, is-proven)
+          hold
+            save throwing/{name}, true
+      miss save idle, 0
+  save propagating, true
+  walk test
+    hook test, propagating
+    hook hold
+      save propagating, false
+      walk program
+        take one
+        sift one
+          case function
+            link name
+            link body
+            fork test, not(throwing/has(name))
+              hold
+                fork test, body-calls-throwing(body, throwing)
+                  hold
+                    save throwing/{name}, true
+                    save propagating, true
+          miss save idle, 0
   save loop-guard-of
     task
       take node, like statement
@@ -2904,6 +2942,8 @@ task emit-swift
       bind passes, passes
       bind async-tasks, flags-of(async-names)
       bind mask-methods, mask-methods
+      bind mask-tasks, mask-tasks-map
+      bind mask-heads, mask-heads-map
       bind mask-of, mask-of
       bind instance-targets, instance-targets
       bind worn-parts, worn-parts
@@ -3281,7 +3321,8 @@ task emit-swift
   # (deck/base/code/pending.tree)
   walk body
     take line
-    fork test, is-unequal(index-of(line, '__termDrain('), -1)
+    fork test
+      or(is-unequal(index-of(line, '__termDrain('), -1), is-unequal(index-of(line, '__termDrainAsync('), -1))
       hold
         save spawn-need, 'spawn'
         save all-needs, st/needs
@@ -3339,6 +3380,12 @@ task emit-swift
   fork test, st/needs/has('exception')
     hold
       push(prelude, swift-exception-text())
+  fork test, st/needs/has('divide')
+    hold
+      push(prelude, swift-divide-text())
+  fork test, st/needs/has('any-eq')
+    hold
+      push(prelude, swift-any-eq-text())
   fork test, st/needs/has('map')
     hold
       push(prelude, swift-map-text())
@@ -3424,42 +3471,554 @@ task swift-discard-text
 
   back '@inline(__always) func termDiscard<T>(_ value: T) \{\}'
 
+# does an expression or body call a function already known to throw (outside `guard`
+# bodies and closures, walking `guard` catch clauses)?
+task expr-calls-throwing
+  take node, like expression
+  take throwing
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift node
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link callee-name
+          fork test, throwing/has(callee-name)
+            hold
+              back true
+        miss save idle, 0
+      fork test, expr-calls-throwing(callee, throwing)
+        hold
+          back true
+      walk args
+        take one
+        fork test, expr-calls-throwing(one, throwing)
+          hold
+            back true
+      back false
+    case binary
+      link left
+      link right
+      back or(expr-calls-throwing(left, throwing), expr-calls-throwing(right, throwing))
+    case unary
+      link operand
+      back expr-calls-throwing(operand, throwing)
+    case member
+      link member-target
+      back expr-calls-throwing(member-target, throwing)
+    case array
+      link items
+      walk items
+        take one
+        fork test, expr-calls-throwing(one, throwing)
+          hold
+            back true
+      back false
+    case map
+      link entries
+      walk entries
+        take entry
+        fork test, or(expr-calls-throwing(entry/key, throwing), expr-calls-throwing(entry/value, throwing))
+          hold
+            back true
+      back false
+    case record
+      link fields
+      walk fields
+        take field
+        fork test, expr-calls-throwing(field/value, throwing)
+          hold
+            back true
+      back false
+    case await
+      link awaited
+      back expr-calls-throwing(awaited, throwing)
+    case closure
+      back false
+    miss back false
+
+task body-calls-throwing
+  take body, like list, like statement
+  take throwing
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case let
+        link init
+        fork test, expr-calls-throwing(init, throwing)
+          hold
+            back true
+      case assign
+        link target
+        link value
+        fork test, or(expr-calls-throwing(target, throwing), expr-calls-throwing(value, throwing))
+          hold
+            back true
+      case expression
+        link expr
+        fork test, expr-calls-throwing(expr, throwing)
+          hold
+            back true
+      case return
+        link value
+        sift value
+          case some
+            link known
+            fork test, expr-calls-throwing(known, throwing)
+              hold
+                back true
+          case none
+            save idle, 0
+      case hold
+        link expr
+        fork test, expr-calls-throwing(expr, throwing)
+          hold
+            back true
+      case guard
+        link catch
+        sift catch
+          case some
+            link caught
+            fork test, body-calls-throwing(caught/body, throwing)
+              hold
+                back true
+          case none
+            save idle, 0
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          fork test, or(expr-calls-throwing(branch/cond, throwing), body-calls-throwing(branch/body, throwing))
+            hold
+              back true
+        sift otherwise
+          case some
+            link known
+            fork test, body-calls-throwing(known, throwing)
+              hold
+                back true
+          case none
+            save idle, 0
+      case match
+        link subject
+        link cases
+        link otherwise
+        fork test, expr-calls-throwing(subject, throwing)
+          hold
+            back true
+        walk cases
+          take arm
+          fork test, body-calls-throwing(arm/body, throwing)
+            hold
+              back true
+        sift otherwise
+          case some
+            link known
+            fork test, body-calls-throwing(known, throwing)
+              hold
+                back true
+          case none
+            save idle, 0
+      case while
+        link cond
+        link body
+        fork test, or(expr-calls-throwing(cond, throwing), body-calls-throwing(body, throwing))
+          hold
+            back true
+      case for-each
+        link iterable
+        link body
+        fork test, or(expr-calls-throwing(iterable, throwing), body-calls-throwing(body, throwing))
+          hold
+            back true
+      miss save idle, 0
+  back false
+
 # fire and forget (`tick f(x)`): the work starts now and runs to its first wait
 task swift-spawn-text
   like text
 
-  back 'let __termOutstanding = DispatchGroup()\nfunc __termSpawn(_ work: @escaping () async -> Void) \{\n    __termOutstanding.enter()\n    if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) \{\n        Task.immediate \{ await work(); __termOutstanding.leave() \}\n    \} else \{\n        Task \{ await work(); __termOutstanding.leave() \}\n    \}\n\}\nfunc __termDrain() -> Bool \{ __termOutstanding.wait(); return true \}'
+  back
+    role swift
+      final class __TermWorkBox: @unchecked Sendable {
+          let run: () async -> Void
+          init(_ run: @escaping () async -> Void) { self.run = run }
+      }
+      final class __TermSpawnTracker: @unchecked Sendable {
+          private let cond = NSCondition()
+          private var active = 0
+          private var waiters: [CheckedContinuation<Bool, Never>] = []
+          func enter() {
+              cond.lock()
+              active += 1
+              cond.unlock()
+          }
+          func leave() {
+              var resume: [CheckedContinuation<Bool, Never>] = []
+              cond.lock()
+              active -= 1
+              if active == 0 {
+                  resume = waiters
+                  waiters.removeAll()
+                  cond.broadcast()
+              }
+              cond.unlock()
+              for waiter in resume { waiter.resume(returning: true) }
+          }
+          func waitSync() -> Bool {
+              cond.lock()
+              while active > 0 { cond.wait() }
+              cond.unlock()
+              return true
+          }
+          func waitAsync() async -> Bool {
+              await withCheckedContinuation { continuation in
+                  cond.lock()
+                  if active == 0 {
+                      cond.unlock()
+                      continuation.resume(returning: true)
+                      return
+                  }
+                  waiters.append(continuation)
+                  cond.unlock()
+              }
+          }
+      }
+      let __termOutstanding = __TermSpawnTracker()
+      func __termSpawn(_ work: @escaping () async -> Void) {
+          let box = __TermWorkBox(work)
+          __termOutstanding.enter()
+          #if compiler(>=6.2)
+          if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
+              Task.immediate { await box.run(); __termOutstanding.leave() }
+          } else {
+              Task { await box.run(); __termOutstanding.leave() }
+          }
+          #else
+          Task { await box.run(); __termOutstanding.leave() }
+          #endif
+      }
+      func __termDrain() -> Bool { __termOutstanding.waitSync() }
+      func __termDrainAsync() async -> Bool { await __termOutstanding.waitAsync() }
 
 # the `spawn` helper in a program that has the loop: a tick counted there as a job
 # is
 task swift-spawn-counted-text
   like text
 
-  back 'let __termOutstanding = DispatchGroup()\nfunc __termSpawn(_ work: @escaping () async -> Void) \{\n    __termOutstanding.enter()\n    let counted = termLoop.start()\n    let body: () async -> Void = \{ await termLoop.$counted.withValue(counted) \{ await work() \}; termLoop.end(counted); __termOutstanding.leave() \}\n    if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) \{\n        Task.immediate \{ await body() \}\n    \} else \{\n        Task \{ await body() \}\n    \}\n\}\nfunc __termDrain() -> Bool \{ __termOutstanding.wait(); return true \}'
+  back
+    role swift
+      final class __TermWorkBox: @unchecked Sendable {
+          let run: () async -> Void
+          init(_ run: @escaping () async -> Void) { self.run = run }
+      }
+      final class __TermSpawnTracker: @unchecked Sendable {
+          private let cond = NSCondition()
+          private var active = 0
+          private var waiters: [CheckedContinuation<Bool, Never>] = []
+          func enter() {
+              cond.lock()
+              active += 1
+              cond.unlock()
+          }
+          func leave() {
+              var resume: [CheckedContinuation<Bool, Never>] = []
+              cond.lock()
+              active -= 1
+              if active == 0 {
+                  resume = waiters
+                  waiters.removeAll()
+                  cond.broadcast()
+              }
+              cond.unlock()
+              for waiter in resume { waiter.resume(returning: true) }
+          }
+          func waitSync() -> Bool {
+              cond.lock()
+              while active > 0 { cond.wait() }
+              cond.unlock()
+              return true
+          }
+          func waitAsync() async -> Bool {
+              await withCheckedContinuation { continuation in
+                  cond.lock()
+                  if active == 0 {
+                      cond.unlock()
+                      continuation.resume(returning: true)
+                      return
+                  }
+                  waiters.append(continuation)
+                  cond.unlock()
+              }
+          }
+      }
+      let __termOutstanding = __TermSpawnTracker()
+      func __termSpawn(_ work: @escaping () async -> Void) {
+          __termOutstanding.enter()
+          let counted = termLoop.start()
+          let box = __TermWorkBox {
+              await termLoop.$counted.withValue(counted) { await work() }
+              termLoop.end(counted)
+              __termOutstanding.leave()
+          }
+          #if compiler(>=6.2)
+          if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) {
+              Task.immediate { await box.run() }
+          } else {
+              Task { await box.run() }
+          }
+          #else
+          Task { await box.run() }
+          #endif
+      }
+      func __termDrain() -> Bool { __termOutstanding.waitSync() }
+      func __termDrainAsync() async -> Bool { await __termOutstanding.waitAsync() }
 
 # an integer step past the integer's range is a stop (D15)
 task swift-stop-text
   like text
 
-  back 'func termStop(_ message: String) -> Never \{ FileHandle.standardError.write(Data((message + "\\n").utf8)); exit(1) \}\n@inline(__always) func termAdd<T: FixedWidthInteger>(_ a: T, _ b: T) -> T \{ let (r, o) = a.addingReportingOverflow(b); if o \{ termStop(a < 0 ? "shortage: a number past \\(T.min)" : "excess: a number past \\(T.max)") \}; return r \}\n@inline(__always) func termSubtract<T: FixedWidthInteger>(_ a: T, _ b: T) -> T \{ let (r, o) = a.subtractingReportingOverflow(b); if o \{ termStop(a < 0 ? "shortage: a number past \\(T.min)" : "excess: a number past \\(T.max)") \}; return r \}\n@inline(__always) func termMultiply<T: FixedWidthInteger>(_ a: T, _ b: T) -> T \{ let (r, o) = a.multipliedReportingOverflow(by: b); if o \{ termStop((a < 0) != (b < 0) ? "shortage: a number past \\(T.min)" : "excess: a number past \\(T.max)") \}; return r \}\n@inline(__always) func termNegate<T: FixedWidthInteger>(_ a: T) -> T \{ let (r, o) = T.zero.subtractingReportingOverflow(a); if o \{ termStop("excess: a number past \\(T.max)") \}; return r \}\n@inline(__always) func termAdd(_ a: Int, _ b: Int) -> Int \{ let (r, o) = a.addingReportingOverflow(b); if o \{ termStop(a < 0 ? "shortage: a number past \\(Int.min)" : "excess: a number past \\(Int.max)") \}; return r \}\n@inline(__always) func termSubtract(_ a: Int, _ b: Int) -> Int \{ let (r, o) = a.subtractingReportingOverflow(b); if o \{ termStop(a < 0 ? "shortage: a number past \\(Int.min)" : "excess: a number past \\(Int.max)") \}; return r \}\n@inline(__always) func termMultiply(_ a: Int, _ b: Int) -> Int \{ let (r, o) = a.multipliedReportingOverflow(by: b); if o \{ termStop((a < 0) != (b < 0) ? "shortage: a number past \\(Int.min)" : "excess: a number past \\(Int.max)") \}; return r \}\n@inline(__always) func termNegate(_ a: Int) -> Int \{ let (r, o) = Int.zero.subtractingReportingOverflow(a); if o \{ termStop("excess: a number past \\(Int.max)") \}; return r \}'
+  back
+    role swift
+      func termStop(_ message: String) -> Never { FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1) }
+      @inline(__always) func termAdd<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.addingReportingOverflow(b); if o { termStop(a < 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
+      @inline(__always) func termSubtract<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.subtractingReportingOverflow(b); if o { termStop(b > 0 ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
+      @inline(__always) func termMultiply<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { let (r, o) = a.multipliedReportingOverflow(by: b); if o { termStop((a < 0) != (b < 0) ? "shortage: a number past \(T.min)" : "excess: a number past \(T.max)") }; return r }
+      @inline(__always) func termNegate<T: FixedWidthInteger>(_ a: T) -> T { let (r, o) = T.zero.subtractingReportingOverflow(a); if o { termStop("excess: a number past \(T.max)") }; return r }
+      @inline(__always) func termDivide<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { if b == 0 { termStop("defect: Invalid") }; let (r, o) = a.dividedReportingOverflow(by: b); if o { termStop("excess: a number past \(T.max)") }; return r }
+      @inline(__always) func termRemainder<T: FixedWidthInteger>(_ a: T, _ b: T) -> T { if b == 0 { termStop("defect: Invalid") }; let (r, o) = a.remainderReportingOverflow(dividingBy: b); return o ? 0 : r }
+      @inline(__always) func termAdd(_ a: Int, _ b: Int) -> Int { let (r, o) = a.addingReportingOverflow(b); if o { termStop(a < 0 ? "shortage: a number past \(Int.min)" : "excess: a number past \(Int.max)") }; return r }
+      @inline(__always) func termSubtract(_ a: Int, _ b: Int) -> Int { let (r, o) = a.subtractingReportingOverflow(b); if o { termStop(b > 0 ? "shortage: a number past \(Int.min)" : "excess: a number past \(Int.max)") }; return r }
+      @inline(__always) func termMultiply(_ a: Int, _ b: Int) -> Int { let (r, o) = a.multipliedReportingOverflow(by: b); if o { termStop((a < 0) != (b < 0) ? "shortage: a number past \(Int.min)" : "excess: a number past \(Int.max)") }; return r }
+      @inline(__always) func termNegate(_ a: Int) -> Int { let (r, o) = Int.zero.subtractingReportingOverflow(a); if o { termStop("excess: a number past \(Int.max)") }; return r }
+
+# checked integer `/` and `%` inside throwing/guard contexts: raises catchable `defect` on 0
+task swift-divide-text
+  like text
+
+  back
+    role swift
+      @inline(__always) func termDivideThrowing<T: FixedWidthInteger>(_ a: T, _ b: T) throws -> T {
+          if b == 0 { throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: nil, base: nil) }
+          let (r, o) = a.dividedReportingOverflow(by: b)
+          if o { termStop("excess: a number past \(T.max)") }
+          return r
+      }
+      @inline(__always) func termRemainderThrowing<T: FixedWidthInteger>(_ a: T, _ b: T) throws -> T {
+          if b == 0 { throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: nil, base: nil) }
+          let (r, o) = a.remainderReportingOverflow(dividingBy: b)
+          return o ? 0 : r
+      }
+
+# deep `Any` equality handling Void, UTF-8 String code points, Int/Double cross-type, and Equatable
+task swift-any-eq-text
+  like text
+
+  back
+    role swift
+      func termAnyEqual(_ a: Any, _ b: Any) -> Bool {
+          if a is Void && b is Void { return true }
+          if let x = a as? String, let y = b as? String { return x.utf8.elementsEqual(y.utf8) }
+          if let x = a as? Int, let y = b as? Double {
+              return y.isFinite && y >= -9223372036854775808.0 && y < 9223372036854775808.0 && y.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int(y) == x
+          }
+          if let x = a as? Double, let y = b as? Int {
+              return x.isFinite && x >= -9223372036854775808.0 && x < 9223372036854775808.0 && x.truncatingRemainder(dividingBy: 1.0) == 0.0 && Int(x) == y
+          }
+          func same<T: Equatable>(_ x: T) -> Bool { (b as? T) == x }
+          if let x = a as? any Equatable { return same(x) }
+          return false
+      }
 
 # the one exception value of a Term program on this backend
 task swift-exception-text
   like text
 
-  back 'struct TermException: Error \{ let host: String; let form: String; let note: String; let code: String; let time: Int; let link: Any?; let base: Any?; var kind: String = ""; var first: String? = nil; var second: String? = nil; var rest: [String] = [] \}\nextension TermException \{ var flow: [String] \{ Array(([first, second].compactMap \{ $0 \} + rest).flatMap \{ $0.split(separator: "\\n").map(String.init) \}.prefix(64)) \}; func at(_ site: String) -> TermException \{ var raised = self; if raised.first == nil \{ raised.first = site \} else if raised.second == nil \{ raised.second = site \} else if raised.rest.count < 62 \{ raised.rest.append(site) \}; return raised \} \}\nfunc termException(_ thrown: Any) -> TermException \{ if let e = thrown as? TermException \{ return e \}; return TermException(host: "", form: "failure", note: "\\(thrown)", code: "", time: 0, link: nil, base: thrown) \}\n@inline(__always) func termCall<T>(_ site: String, _ body: () throws -> T) rethrows -> T \{ do \{ return try body() \} catch let raised as TermException \{ throw raised.at(site) \} \}\n@inline(__always) func termCallAsync<T>(_ site: String, _ body: () async throws -> T) async rethrows -> T \{ do \{ return try await body() \} catch let raised as TermException \{ throw raised.at(site) \} \}\nfunc termEnd<T>(_ site: String, _ body: () throws -> T) -> T \{ do \{ return try body() \} catch \{ termUnhandled(termException(error).at(site)) \} \}\nfunc termEndAsync<T>(_ site: String, _ body: () async throws -> T) async -> T \{ do \{ return try await body() \} catch \{ termUnhandled(termException(error).at(site)) \} \}\nfunc termUnhandled(_ thrown: Any) -> Never \{ let raised = termException(thrown); var text = raised.form + ": " + raised.note + "\\n"; for frame in raised.flow \{ text += "  at " + frame + "\\n" \}; FileHandle.standardError.write(Data(text.utf8)); exit(1) \}'
+  back
+    role swift
+      struct TermException: Error { let host: String; let form: String; let note: String; let code: String; let time: Int; let link: Any?; let base: Any?; var kind: String = ""; var first: String? = nil; var second: String? = nil; var rest: [String] = [] }
+      extension TermException { var flow: [String] { Array(([first, second].compactMap { $0 } + rest).flatMap { $0.split(separator: "\n").map(String.init) }.prefix(64)) }; func at(_ site: String) -> TermException { var raised = self; if raised.first == nil { raised.first = site } else if raised.second == nil { raised.second = site } else if raised.rest.count < 62 { raised.rest.append(site) }; return raised } }
+      func termException(_ thrown: Any) -> TermException { if let e = thrown as? TermException { return e }; return TermException(host: "", form: "failure", note: "\(thrown)", code: "", time: 0, link: nil, base: thrown) }
+      @inline(__always) func termCall<T>(_ site: String, _ body: () throws -> T) rethrows -> T { do { return try body() } catch let raised as TermException { throw raised.at(site) } }
+      @inline(__always) func termCallAsync<T>(_ site: String, _ body: () async throws -> T) async rethrows -> T { do { return try await body() } catch let raised as TermException { throw raised.at(site) } }
+      func termEnd<T>(_ site: String, _ body: () throws -> T) -> T { do { return try body() } catch { termUnhandled(termException(error).at(site)) } }
+      func termEndAsync<T>(_ site: String, _ body: () async throws -> T) async -> T { do { return try await body() } catch { termUnhandled(termException(error).at(site)) } }
+      func termUnhandled(_ thrown: Any) -> Never { let raised = termException(thrown); var text = raised.form + ": " + raised.note + "\n"; for frame in raised.flow { text += "  at " + frame + "\n" }; FileHandle.standardError.write(Data(text.utf8)); exit(1) }
 
 # the reference wrapper for maps, insertion-ordered, and the key rule
 task swift-map-text
   like text
 
-  back 'protocol TermKeyed \{ func termHash(into h: inout Hasher); func termEq(_ other: Any) -> Bool \}\nfunc termKeyHash<T: Hashable>(_ k: T, into h: inout Hasher) \{\n    if T.self == String.self || T.self == Int.self || T.self == Bool.self \{ h.combine(k); return \}\n    if let d = k as? Double \{ h.combine(d.isNaN ? Double.nan.bitPattern : d == 0 ? 0 : d.bitPattern); return \}\n    if let f = k as? Float \{ termKeyHash(Double(f), into: &h); return \}\n    if let t = k as? TermKeyed \{ t.termHash(into: &h); return \}\n    h.combine(k)\n\}\nfunc termKeyEq<T: Hashable>(_ a: T, _ b: T) -> Bool \{\n    if T.self == String.self || T.self == Int.self || T.self == Bool.self \{ return a == b \}\n    if let x = a as? Double, let y = b as? Double \{ return (x.isNaN && y.isNaN) || x == y \}\n    if let x = a as? Float, let y = b as? Float \{ return (x.isNaN && y.isNaN) || x == y \}\n    if let t = a as? TermKeyed \{ return t.termEq(b) \}\n    return a == b\n\}\nstruct TermKeyBox<K: Hashable>: Hashable \{\n    let key: K\n    init(_ key: K) \{ self.key = key \}\n    static func == (a: TermKeyBox<K>, b: TermKeyBox<K>) -> Bool \{ termKeyEq(a.key, b.key) \}\n    func hash(into h: inout Hasher) \{ termKeyHash(key, into: &h) \}\n\}\nextension Array: TermKeyed where Element: Hashable \{\n    func termHash(into h: inout Hasher) \{ h.combine(count); for x in self \{ termKeyHash(x, into: &h) \} \}\n    func termEq(_ other: Any) -> Bool \{ guard let o = other as? [Element], o.count == count else \{ return false \}; return zip(self, o).allSatisfy \{ termKeyEq($0, $1) \} \}\n\}\nstruct SeedOrdered<K: Hashable, V>: Sequence \{\n    private var slot: [TermKeyBox<K>: Int] = [:]\n    private var ks: [K] = []\n    private var vs: [V] = []\n    private var live: [Bool] = []\n    private var dead = 0\n    init() \{\}\n    init(_ data: [K: V]) \{ for (k, v) in data \{ self[k] = v \} \}\n    var count: Int \{ slot.count \}\n    var isEmpty: Bool \{ slot.isEmpty \}\n    subscript(key: K) -> V? \{\n        get \{ if let i = slot[TermKeyBox(key)] \{ return vs[i] \}; return nil \}\n        set \{\n            guard let value = newValue else \{ removeValue(forKey: key); return \}\n            vs[place(key, value)] = value\n        \}\n    \}\n    // the entry of a key, made with fallback when it is absent: the dictionary hashes the key once, through its\n    // default subscript modified in place, where a read and then a write hashed it twice\n    mutating func place(_ key: K, _ fallback: V) -> Int \{\n        let n = ks.count\n        var fresh = false\n        let i = \{ (at: inout Int) -> Int in if at < 0 \{ at = n; fresh = true \}; return at \}(&slot[TermKeyBox(key), default: -1])\n        if fresh \{ ks.append(key); vs.append(fallback); live.append(true) \}\n        return i\n    \}\n    // a value changed from itself in one probe (backend.ts, mapUpdate)\n    mutating func update(_ key: K, _ fallback: V, _ change: (V) -> V) \{ let i = place(key, fallback); vs[i] = change(vs[i]) \}\n    @discardableResult mutating func removeValue(forKey key: K) -> V? \{\n        guard let i = slot.removeValue(forKey: TermKeyBox(key)) else \{ return nil \}\n        let out = vs[i]\n        live[i] = false\n        dead += 1\n        if dead > 16 && dead * 2 > ks.count \{ compact() \}\n        return out\n    \}\n    private mutating func compact() \{\n        var k2: [K] = []; var v2: [V] = []\n        k2.reserveCapacity(slot.count); v2.reserveCapacity(slot.count)\n        for i in 0..<ks.count where live[i] \{ slot[TermKeyBox(ks[i])] = k2.count; k2.append(ks[i]); v2.append(vs[i]) \}\n        ks = k2; vs = v2; live = Array(repeating: true, count: k2.count); dead = 0\n    \}\n    var keys: [K] \{ dead == 0 ? ks : ks.indices.compactMap \{ live[$0] ? ks[$0] : nil \} \}\n    var values: [V] \{ dead == 0 ? vs : vs.indices.compactMap \{ live[$0] ? vs[$0] : nil \} \}\n    struct Iterator: IteratorProtocol \{\n        let map: SeedOrdered<K, V>\n        var at = 0\n        mutating func next() -> (key: K, value: V)? \{\n            while at < map.ks.count \{ let i = at; at += 1; if map.live[i] \{ return (key: map.ks[i], value: map.vs[i]) \} \}\n            return nil\n        \}\n    \}\n    func makeIterator() -> Iterator \{ Iterator(map: self) \}\n\}\nfinal class SeedMap<K: Hashable, V> \{\n    var data: SeedOrdered<K, V>\n    init(_ data: [K: V] = [:]) \{ self.data = SeedOrdered(data) \}\n    init(pairs: [(K, V)]) \{ var d = SeedOrdered<K, V>(); for (k, v) in pairs \{ d[k] = v \}; self.data = d \}\n    @discardableResult func setting(_ key: K, _ value: V) -> SeedMap<K, V> \{ data[key] = value; return self \}\n    @discardableResult func removing(_ key: K) -> Bool \{ let had = data[key] != nil; data.removeValue(forKey: key); return had \}\n\}\n// two maps are equal when they hold the same keys with equal values, in any order (Kotlin\'s Map.equals)\nextension SeedMap: Equatable where V: Equatable \{\n    static func == (a: SeedMap<K, V>, b: SeedMap<K, V>) -> Bool \{ a.data.count == b.data.count && a.data.allSatisfy \{ b.data[$0.key] == $0.value \} \}\n\}\nextension SeedMap: Hashable where V: Hashable \{\n    func hash(into h: inout Hasher) \{ var sum = 0; for (k, v) in data \{ var one = Hasher(); termKeyHash(k, into: &one); termKeyHash(v, into: &one); sum = sum &+ one.finalize() \}; h.combine(data.count); h.combine(sum) \}\n\}\nextension SeedMap: TermKeyed where V: Hashable \{\n    func termHash(into h: inout Hasher) \{ hash(into: &h) \}\n    func termEq(_ other: Any) -> Bool \{ guard let o = other as? SeedMap<K, V>, o.data.count == data.count else \{ return false \}; return data.allSatisfy \{ e in o.data[e.key].map \{ termKeyEq($0, e.value) \} ?? false \} \}\n\}'
+  back
+    role swift
+      protocol TermKeyed { func termHash(into h: inout Hasher); func termEq(_ other: Any) -> Bool }
+      func termKeyHash<T: Hashable>(_ k: T, into h: inout Hasher) {
+          if let s = k as? String {
+              h.combine(s.utf8.count)
+              for b in s.utf8 { h.combine(b) }
+              return
+          }
+          if T.self == Int.self || T.self == Bool.self { h.combine(k); return }
+          if let d = k as? Double { h.combine(d.isNaN ? Double.nan.bitPattern : d == 0 ? 0 : d.bitPattern); return }
+          if let f = k as? Float { termKeyHash(Double(f), into: &h); return }
+          if let t = k as? TermKeyed { t.termHash(into: &h); return }
+          h.combine(k)
+      }
+      func termKeyEq<T: Hashable>(_ a: T, _ b: T) -> Bool {
+          if let x = a as? String, let y = b as? String { return x.utf8.elementsEqual(y.utf8) }
+          if T.self == Int.self || T.self == Bool.self { return a == b }
+          if let x = a as? Double, let y = b as? Double { return (x.isNaN && y.isNaN) || x == y }
+          if let x = a as? Float, let y = b as? Float { return (x.isNaN && y.isNaN) || x == y }
+          if let t = a as? TermKeyed { return t.termEq(b) }
+          return a == b
+      }
+      struct TermKeyBox<K: Hashable>: Hashable {
+          let key: K
+          init(_ key: K) { self.key = key }
+          static func == (a: TermKeyBox<K>, b: TermKeyBox<K>) -> Bool { termKeyEq(a.key, b.key) }
+          func hash(into h: inout Hasher) { termKeyHash(key, into: &h) }
+      }
+      extension Array: TermKeyed where Element: Hashable {
+          func termHash(into h: inout Hasher) { h.combine(count); for x in self { termKeyHash(x, into: &h) } }
+          func termEq(_ other: Any) -> Bool { guard let o = other as? [Element], o.count == count else { return false }; return zip(self, o).allSatisfy { termKeyEq($0, $1) } }
+      }
+      struct SeedOrdered<K: Hashable, V>: Sequence {
+          private var slot: [TermKeyBox<K>: Int] = [:]
+          private var ks: [K?] = []
+          private var vs: [V?] = []
+          private var dead = 0
+          init() {}
+          init(_ data: [K: V]) { for (k, v) in data { self[k] = v } }
+          var count: Int { slot.count }
+          var isEmpty: Bool { slot.isEmpty }
+          subscript(key: K) -> V? {
+              get { if let i = slot[TermKeyBox(key)] { return vs[i] }; return nil }
+              set {
+                  guard let value = newValue else { removeValue(forKey: key); return }
+                  vs[place(key, value)] = value
+              }
+          }
+          mutating func place(_ key: K, _ fallback: V) -> Int {
+              let n = ks.count
+              var fresh = false
+              let i = { (at: inout Int) -> Int in if at < 0 { at = n; fresh = true }; return at }(&slot[TermKeyBox(key), default: -1])
+              if fresh { ks.append(key); vs.append(fallback) }
+              return i
+          }
+          mutating func update(_ key: K, _ fallback: V, _ change: (V) -> V) {
+              let i = place(key, fallback)
+              vs[i] = change(vs[i]!)
+          }
+          @discardableResult mutating func removeValue(forKey key: K) -> V? {
+              guard let i = slot.removeValue(forKey: TermKeyBox(key)) else { return nil }
+              let out = vs[i]
+              ks[i] = nil
+              vs[i] = nil
+              dead += 1
+              if dead > 16 && dead * 2 > ks.count { compact() }
+              return out
+          }
+          private mutating func compact() {
+              var k2: [K?] = []
+              var v2: [V?] = []
+              k2.reserveCapacity(slot.count)
+              v2.reserveCapacity(slot.count)
+              for i in 0..<ks.count {
+                  if let k = ks[i], let v = vs[i] {
+                      slot[TermKeyBox(k)] = k2.count
+                      k2.append(k)
+                      v2.append(v)
+                  }
+              }
+              ks = k2
+              vs = v2
+              dead = 0
+          }
+          var keys: [K] { ks.compactMap { $0 } }
+          var values: [V] { vs.compactMap { $0 } }
+          struct Iterator: IteratorProtocol {
+              let map: SeedOrdered<K, V>
+              var at = 0
+              mutating func next() -> (key: K, value: V)? {
+                  while at < map.ks.count {
+                      let i = at
+                      at += 1
+                      if let k = map.ks[i], let v = map.vs[i] { return (key: k, value: v) }
+                  }
+                  return nil
+              }
+          }
+          func makeIterator() -> Iterator { Iterator(map: self) }
+      }
+      final class SeedMap<K: Hashable, V> {
+          var data: SeedOrdered<K, V>
+          init(_ data: [K: V] = [:]) { self.data = SeedOrdered(data) }
+          init(pairs: [(K, V)]) { var d = SeedOrdered<K, V>(); for (k, v) in pairs { d[k] = v }; self.data = d }
+          @discardableResult func setting(_ key: K, _ value: V) -> SeedMap<K, V> { data[key] = value; return self }
+          @discardableResult func removing(_ key: K) -> Bool { let had = data[key] != nil; data.removeValue(forKey: key); return had }
+      }
+      // two maps are equal when they hold the same keys with equal values, in any order (Kotlin's Map.equals)
+      extension SeedMap: Equatable where V: Equatable {
+          static func == (a: SeedMap<K, V>, b: SeedMap<K, V>) -> Bool { a.data.count == b.data.count && a.data.allSatisfy { b.data[$0.key] == $0.value } }
+      }
+      extension SeedMap: Hashable where V: Hashable {
+          func hash(into h: inout Hasher) { var sum = 0; for (k, v) in data { var one = Hasher(); termKeyHash(k, into: &one); termKeyHash(v, into: &one); sum = sum &+ one.finalize() }; h.combine(data.count); h.combine(sum) }
+      }
+      extension SeedMap: TermKeyed where V: Hashable {
+          func termHash(into h: inout Hasher) { hash(into: &h) }
+          func termEq(_ other: Any) -> Bool { guard let o = other as? SeedMap<K, V>, o.data.count == data.count else { return false }; return data.allSatisfy { e in o.data[e.key].map { termKeyEq($0, e.value) } ?? false } }
+      }
 
 # the reference wrapper for lists
 task swift-list-text
   like text
 
-  back 'final class SeedList<T> \{\n    var data: [T]\n    init(_ data: [T] = []) \{ self.data = data \}\n    @discardableResult func appending(_ item: T) -> Int \{ data.append(item); return data.count \}\n    @discardableResult func popping() -> T \{ return data.removeLast() \}\n    func storing(_ index: Int, _ item: T) \{ data[index] = item \}\n    @discardableResult func unshifting(_ item: T) -> Int \{ data.insert(item, at: 0); return data.count \}\n    @discardableResult func shifting() -> T \{ return data.removeFirst() \}\n    @discardableResult func splicing(_ start: Int, _ count: Int, _ items: [T]) -> Int \{ let s = min(max(start, 0), data.count); let c = min(max(count, 0), data.count - s); data.replaceSubrange(s..<(s + c), with: items); return data.count \}\n    func slicing(_ start: Int, _ end: Int? = nil) -> SeedList<T> \{ let x = min(max(start, 0), data.count); let y = min(max(end ?? data.count, 0), data.count); return SeedList(x < y ? Array(data[x..<y]) : []) \}\n\}\n// a list compares and hashes by its items, as on every other backend (note/project/term/optimize/meaning.md, question 4)\nextension SeedList: Equatable where T: Equatable \{\n    static func == (a: SeedList<T>, b: SeedList<T>) -> Bool \{ a.data == b.data \}\n\}\nextension SeedList: Hashable where T: Hashable \{\n    func hash(into hasher: inout Hasher) \{ hasher.combine(data) \}\n\}'
+  back
+    role swift
+      final class SeedList<T> {
+          var data: [T]
+          init(_ data: [T] = []) { self.data = data }
+          @discardableResult func appending(_ item: T) -> Int { data.append(item); return data.count }
+          @discardableResult func popping() -> T {
+              guard !data.isEmpty else { preconditionFailure("defect: a pop of an empty list") }
+              return data.removeLast()
+          }
+          func storing(_ index: Int, _ item: T) {
+              guard index >= 0 && index < data.count else { preconditionFailure("defect: a list write at \(index) of \(data.count)") }
+              data[index] = item
+          }
+          @discardableResult func unshifting(_ item: T) -> Int { data.insert(item, at: 0); return data.count }
+          @discardableResult func shifting() -> T {
+              guard !data.isEmpty else { preconditionFailure("defect: a shift of an empty list") }
+              return data.removeFirst()
+          }
+          @discardableResult func splicing(_ start: Int, _ count: Int, _ items: [T]) -> Int { let s = min(max(start, 0), data.count); let c = min(max(count, 0), data.count - s); data.replaceSubrange(s..<(s + c), with: items); return data.count }
+          func slicing(_ start: Int, _ end: Int? = nil) -> SeedList<T> { let x = min(max(start, 0), data.count); let y = min(max(end ?? data.count, 0), data.count); return SeedList(x < y ? Array(data[x..<y]) : []) }
+      }
+      // a list compares and hashes by its items, as on every other backend (note/project/term/optimize/meaning.md, question 4)
+      extension SeedList: Equatable where T: Equatable {
+          static func == (a: SeedList<T>, b: SeedList<T>) -> Bool { a.data == b.data }
+      }
+      extension SeedList: Hashable where T: Hashable {
+          func hash(into hasher: inout Hasher) { hasher.combine(data) }
+      }
 
 # what the form walkers share: a value that does not fit throws `data-mismatch`
 task swift-form-helpers-text

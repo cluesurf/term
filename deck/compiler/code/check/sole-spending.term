@@ -130,8 +130,8 @@ form sole-path
   link last-loan-span, like maybe, like span
   link last-sort, like text
 
-# the sole, linear, and shared forms of the program, the field names of every form
-# (its cases' included), each task's parameters, and async tasks/docks
+# the sole, linear, and shared forms of the program, the field names and variant
+# field types of every form, each task's parameters, and async tasks/docks
 form sole-forms
   link sole
     like hash
@@ -146,6 +146,14 @@ form sole-forms
       like text
       like boolean
   link fields
+    like hash
+      like text
+      like list, like text
+  link variant-fields
+    like hash
+      like text
+      like list, like type
+  link variant-form-params
     like hash
       like text
       like list, like text
@@ -177,6 +185,11 @@ form sole-walk
   link found, like sole-found
   link from, like text
   link parallel-depth, like number
+  link loop-depths
+    like hash
+      like text
+      like number
+  link result-type, like maybe, like type
 
 # ---- owner lists & paths ----
 task singleton-owner-list
@@ -1865,6 +1878,9 @@ task touch-variable
           save from, walk-in/from
           save here, with-file(at, from)
           save sort, sole-type-name(given)
+          fork test, and(is-equal(sort, 'sole value'), is-unequal(bound/sort, ''))
+            hold
+              save sort, bound/sort
           save message
             '"{name}" is a `mark sole` {sort}, read here after it was handed on at line {add(earlier/start/line, 1)}'
           save hint, 'read what you need of the {sort} before handing it on'
@@ -2123,6 +2139,104 @@ task is-tracked-on
     case none
       back false
 
+task slot-is-tracked
+  take path, like sole-path
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  sift slot-on(path, name)
+    case some
+      link slot
+      back or(slot/oneshot, or(slot/linear, is-above(slot-loan-owners(slot)/length, 0)))
+    case none
+      back false
+
+task param-accepts-oneshot
+  take param, like maybe, like function-param
+  take param-type, like maybe, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  sift param
+    case some
+      link held
+      fork test, is-linear-param(held, forms)
+        hold
+          back true
+    case none
+      save nothing, 0
+  back is-linear-type(param-type, forms)
+
+task refuse-oneshot-escape
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take node, like expression
+  take where, like text
+  take key-suffix, like text
+
+  like void
+
+  mark private
+
+  fork test, or(path/dead, not(path/last-oneshot))
+    hold
+      back
+  save from, walk-in/from
+  save here, with-file(expression-span(node), from)
+  save name, root-var-name(node)
+  fork test, is-equal(name, '')
+    hold
+      save name, '<closure>'
+  save kind, make sole-reused
+  save message
+    'one-shot closure capturing a sole value cannot be placed into {where}, which may call it more than once'
+  save hint
+    'call the one-shot closure directly or mark the receiving slot as linear (`once` / `mult 1`)'
+  tell-once walk-in/found
+    name
+    key-suffix
+    from
+    here
+    single-refusal(kind, from, here, message, hint)
+
+task refuse-linear-list-clear
+  take walk-in, like sole-walk
+  take list-expression, like expression
+  take call-span, like span
+
+  like void
+
+  mark private
+
+  save element-type, iterable-element-type(expression-type(list-expression))
+  fork test, not(is-linear-type(element-type, walk-in/forms))
+    hold
+      back
+  save from, walk-in/from
+  save here, with-file(call-span, from)
+  save name, root-var-name(list-expression)
+  fork test, is-equal(name, '')
+    hold
+      save name, '<list>'
+  save sort, sole-type-name(element-type)
+  save kind, make sole-reused
+  save message
+    'cannot call `clear` on a list of strict linear values ({sort}): clearing drops linear elements without consuming them'
+  save hint
+    'walk the list and consume each linear element instead of clearing it'
+  tell-once walk-in/found
+    name
+    'linear-list-clear'
+    from
+    here
+    single-refusal(kind, from, here, message, hint)
+
 # ---- the walk ----
 task spend-container-element
   take walk-in, like sole-walk
@@ -2142,6 +2256,7 @@ task spend-container-element
       back clear-last(next)
   save next, spend-expression(walk-in, path, element, true, depth)
   refuse-loan-in-container(walk-in, next, element, container-kind)
+  refuse-oneshot-escape(walk-in, next, element, 'a {container-kind}', 'oneshot-container')
   back clear-last(next)
 
 task spend-call-expression
@@ -2187,13 +2302,22 @@ task spend-call-expression
       save at, spend-expression(walk-in, at, get(arguments, 0), false, depth)
       back spend-container-element(walk-in, at, get(arguments, 1), 'list', depth)
 
+  # `clear(xs)` / `list_clear(xs)` drops every element, which is forbidden on `list<linear<T>>`
+  fork test
+    and is-equal(arguments/length, 1)
+      or(is-equal(called, 'clear'), is-equal(called, 'list_clear'))
+    hold
+      save list-target, get(arguments, 0)
+      refuse-linear-list-clear(walk-in, list-target, call-span)
+      back clear-last(spend-expression(walk-in, at, list-target, false, depth))
+
   save call-is-async, or(forms/async-tasks/has(called), is-async-dock-call(callee, forms/async-docks))
   save suspends, or(from-await, and(call-is-async, not(is-background)))
   fork test, and(and(call-is-async, not(is-background)), not(from-await))
     hold
       check-no-active-loans-at-await(walk-in, at, call-span)
 
-  # calling a one-shot closure consumes the closure variable itself
+  # calling a one-shot closure, linear task, or linear function field consumes it
   save callee-consumes, false
   sift callee
     case variable
@@ -2206,6 +2330,16 @@ task spend-call-expression
               save callee-consumes, true
         case none
           save callee-consumes, callee-consumes
+    case member
+      link member-target-expr
+      link member-field-name
+      save callee-type, expression-type(callee)
+      fork test, or(is-linear-type(callee-type, forms), is-sole-type(callee-type, forms))
+        hold
+          save callee-consumes, true
+      fork test, and(is-list-in-place-call(callee), is-equal(member-field-name, 'clear'))
+        hold
+          refuse-linear-list-clear(walk-in, member-target-expr, call-span)
     miss save callee-consumes, callee-consumes
   fork test, is-method-call(callee, forms)
     hold
@@ -2317,12 +2451,14 @@ task spend-call-expression
           hold
             save at, spend-container-element(walk-in, at, argument, 'list', depth)
           miss
+            save matched-param, make none
             sift params
               case some
                 link held
                 fork test, is-below(index, held/length)
                   hold
                     save param, get(held, index)
+                    save matched-param, make some, param
                     save word, untracked-word(param/type)
                     fork test, and(is-unequal(word, ''), is-sole-type(argument-type, forms))
                       hold
@@ -2354,6 +2490,13 @@ task spend-call-expression
               hold
                 save call-consumed/{resolved-owner}, true
             save at, spend-expression(walk-in, at, argument, true, depth)
+            fork test, and(at/last-oneshot, not(param-accepts-oneshot(matched-param, parameter-type, forms)))
+              hold
+                save param-label, 'a reusable task parameter'
+                fork test, is-unequal(called, '')
+                  hold
+                    save param-label, 'reusable task parameter of "{written-name(called)}"'
+                refuse-oneshot-escape(walk-in, at, argument, param-label, 'oneshot-reusable-param')
             save passed-loan-owners, path-last-loan-owners(at)
             fork test, or(is-above(passed-loan-owners/length, 0), and(not(argument-is-loan-variable), is-loan-type(argument-type)))
               hold
@@ -2428,7 +2571,7 @@ task spend-expression
       link at-span
       link given
       link bound-as
-      fork test, and(is-held-binding(bound-as), is-tracked-on(at, called, given, forms))
+      fork test, and(or(is-held-binding(bound-as), slot-is-tracked(at, called)), is-tracked-on(at, called, given, forms))
         hold
           fork test, consuming
             hold
@@ -2590,11 +2733,12 @@ task spend-expression
     case closure
       link params
       link body
+      link closure-result
       save names, make list
       walk params
         take param
         push(names, param/name)
-      back spend-closure(walk-in, params, names, body, at, expression-span(node), depth)
+      back spend-closure(walk-in, params, names, body, at, expression-span(node), depth, '', closure-result)
     case conditional
       link branches
       link otherwise
@@ -2703,6 +2847,209 @@ task spend-maybe-block
       back spend-block(walk-in, path, body, depth, live-after)
     case none
       back path
+
+task clone-number-hash
+  take source
+    like hash
+      like text
+      like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save copied, make hash
+  walk source/keys()
+    take key
+    save copied/{key}, source/get(key)
+  back copied
+
+task root-var-type
+  take node, like expression
+
+  like maybe, like type
+
+  mark private
+
+  sift node
+    case variable
+      back expression-type(node)
+    case member
+      link target
+      back root-var-type(target)
+    miss back make none
+
+task spend-member-indices
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take node, like expression
+  take depth, like number
+
+  like sole-path
+
+  mark private
+
+  sift node
+    case member
+      link target
+      link index
+      save at, spend-member-indices(walk-in, path, target, depth)
+      back clear-last(spend-maybe(walk-in, at, index, true, depth))
+    miss back path
+
+task substitute-type-params
+  take given, like type
+  take param-names, like list, like text
+  take type-args, like list, like type
+
+  like type
+
+  mark private
+
+  fork test, or(is-equal(param-names/length, 0), is-equal(type-args/length, 0))
+    hold
+      back given
+  sift given
+    case named
+      link name
+      link args
+      link value-args
+      fork test, is-equal(args/length, 0)
+        hold
+          walk param-names
+            take param-name
+            take position
+            fork test, and(is-equal(param-name, name), is-below(position, type-args/length))
+              hold
+                back get(type-args, position)
+      save next-args, make list
+      walk args
+        take arg
+        push(next-args, substitute-type-params(arg, param-names, type-args))
+      back
+        make type/named
+          bind name, name
+          bind args, next-args
+          bind value-args, value-args
+    case array
+      link element
+      back make type/array, bind element, substitute-type-params(element, param-names, type-args)
+    case map
+      link map-key
+      link map-value
+      back
+        make type/map
+          bind key, substitute-type-params(map-key, param-names, type-args)
+          bind value, substitute-type-params(map-value, param-names, type-args)
+    case function
+      link params
+      link result
+      link effects
+      save next-params, make list
+      walk params
+        take param
+        push(next-params, substitute-type-params(param, param-names, type-args))
+      back
+        make type/function
+          bind params, next-params
+          bind result, substitute-type-params(result, param-names, type-args)
+          bind effects, effects
+    miss back given
+
+task subject-type-arguments
+  take given, like maybe, like type
+
+  like list, like type
+
+  mark private
+
+  sift given
+    case some
+      link held
+      sift held
+        case named
+          link args
+          back args
+        miss back make list
+    case none
+      back make list
+
+task check-arm-linear-exit
+  take walk-in, like sole-walk
+  take arm-after, like sole-path
+  take arm-binds, like list, like text
+  take match-span, like span
+
+  like void
+
+  mark private
+
+  fork test, arm-after/dead
+    hold
+      back
+  save from, walk-in/from
+  save here, with-file(match-span, from)
+  walk arm-binds
+    take bound-name
+    sift slot-on(arm-after, bound-name)
+      case some
+        link slot
+        fork test
+          and and(slot/linear, is-equal(slot/count, 0))
+            is-equal(slot/loan-of, '')
+          hold
+            save message
+              'linear value "{bound-name}" (mult 1 {slot/sort}) goes out of scope unused at end of match arm'
+            save hint
+              'consume "{bound-name}" once inside this match arm before it ends'
+            save kind, make sole-reused
+            tell-once walk-in/found
+              bound-name
+              'linear-unused'
+              from
+              here
+              single-refusal(kind, from, here, message, hint)
+      case none
+        save nothing, 0
+
+task restore-arm-scope
+  take arm-after, like sole-path
+  take before, like sole-path
+  take arm-binds, like list, like text
+
+  like sole-path
+
+  mark private
+
+  fork test, or(arm-after/dead, is-equal(arm-binds/length, 0))
+    hold
+      back arm-after
+  save next-vars, make list
+  walk arm-after/vars
+    take entry
+    fork test, contains(arm-binds, entry/name)
+      hold
+        sift slot-on(before, entry/name)
+          case some
+            link prior
+            push(next-vars, make(sole-var, bind(name, entry/name), bind(slot, prior)))
+          case none
+            save nothing, 0
+      miss
+        push(next-vars, entry)
+  back
+    make sole-path
+      bind dead, arm-after/dead
+      bind vars, next-vars
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-owners, make list
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
 
 task spend-statement
   take walk-in, like sole-walk
@@ -2845,9 +3192,68 @@ task spend-statement
               sole-type-name(val-type)
           back with-slot(clear-last(at), assigned, slot)
         case member
-          link index
           save at, spend-container-element(walk-in, at, value, 'container', depth)
-          back clear-last(spend-maybe(walk-in, at, index, true, depth))
+          save at, spend-member-indices(walk-in, at, target, depth)
+          save root, root-var-name(target)
+          save root-type, root-var-type(target)
+          fork test, is-unequal(root, '')
+            hold
+              touch-variable(walk-in, at, root, assign-span, root-type)
+              sift slot-on(at, root)
+                case some
+                  link root-slot
+                  save root-owners, slot-loan-owners(root-slot)
+                  fork test, is-above(root-owners/length, 0)
+                    hold
+                      fork test, not(root-slot/loan-mut)
+                        hold
+                          save from, walk-in/from
+                          save here, with-file(assign-span, from)
+                          save kind, make sole-reused
+                          save message
+                            'cannot mutate field through immutable shared `loan` "{root}"'
+                          save hint
+                            'borrow "{root}" with `loan-mut` to mutate its fields'
+                          tell-once walk-in/found
+                            root
+                            'immutable-loan-write'
+                            from
+                            here
+                            single-refusal(kind, from, here, message, hint)
+                    miss
+                      save active-lender, active-loan-of(at, root, false)
+                      fork test, is-unequal(active-lender, '')
+                        hold
+                          save from, walk-in/from
+                          save here, with-file(assign-span, from)
+                          save kind, make sole-reused
+                          save message
+                            '"{root}" cannot be mutated through its fields while scoped loan "{active-lender}" is still active'
+                          save hint
+                            'finish using "{active-lender}" before mutating "{root}"'
+                          tell-once walk-in/found
+                            root
+                            'active-loan-member-write'
+                            from
+                            here
+                            single-refusal(kind, from, here, message, hint)
+                case none
+                  fork test, and(is-loan-type(root-type), not(is-loan-mut-type(root-type)))
+                    hold
+                      save from, walk-in/from
+                      save here, with-file(assign-span, from)
+                      save kind, make sole-reused
+                      save message
+                        'cannot mutate field through immutable shared `loan` "{root}"'
+                      save hint
+                        'borrow "{root}" with `loan-mut` to mutate its fields'
+                      tell-once walk-in/found
+                        root
+                        'immutable-loan-write'
+                        from
+                        here
+                        single-refusal(kind, from, here, message, hint)
+          back clear-last(at)
         miss back clear-last(spend-expression(walk-in, at, value, true, depth))
     case expression
       link expr
@@ -2879,16 +3285,46 @@ task spend-statement
         fork test, is-above(arm/binds/length, 0)
           hold
             save takes, true
+      save subject-type, expression-type(subject)
+      save subject-args, subject-type-arguments(subject-type)
       save at, spend-expression(walk-in, at, subject, takes, depth)
       save before, at
       save arms, make list
       walk cases
         take arm
         save one, at
+        save field-types, make list
+        save form-params, make list
+        fork test, forms/variant-fields/has(arm/label)
+          hold
+            save field-types, forms/variant-fields/get(arm/label)
+            fork test, forms/variant-form-params/has(arm/label)
+              hold
+                save form-params, forms/variant-form-params/get(arm/label)
         walk arm/binds
           take each-name
-          save one, bind-fresh(one, each-name, depth)
-        push(arms, spend-block(walk-in, one, arm/body, depth, live-after))
+          take bind-index
+          save bound-type, make none
+          fork test, is-below(bind-index, field-types/length)
+            hold
+              save raw-field, get(field-types, bind-index)
+              save substituted, substitute-type-params(raw-field, form-params, subject-args)
+              save bound-type, make some, substituted
+            miss
+              fork test, is-equal(bind-index, 0)
+                hold
+                  save bound-type, arm/type
+          save one
+            bind-typed one
+              each-name
+              depth
+              bound-type
+              false
+              make some, match-span
+              forms
+        save arm-after, spend-block(walk-in, one, arm/body, depth, live-after)
+        check-arm-linear-exit(walk-in, arm-after, arm/binds, match-span)
+        push(arms, restore-arm-scope(arm-after, at, arm/binds))
       sift otherwise
         case some
           link other
@@ -2904,16 +3340,30 @@ task spend-statement
       link cond
       link body
       link while-span
+      save loop-label, read label
       save inner, add(depth, 1)
+      save loop-walk, walk-in
+      fork test, is-unequal(loop-label, '')
+        hold
+          save next-depths, clone-number-hash(walk-in/loop-depths)
+          save next-depths/{loop-label}, inner
+          save loop-walk
+            make sole-walk
+              bind forms, walk-in/forms
+              bind found, walk-in/found
+              bind from, walk-in/from
+              bind parallel-depth, walk-in/parallel-depth
+              bind loop-depths, next-depths
+              bind result-type, walk-in/result-type
       save loop-live-after
         loop-continuation-names live-after
           at
           make some, cond
           body
           make list
-      save turn, spend-expression(walk-in, at, cond, true, inner)
-      save turn, spend-block(walk-in, turn, body, inner, loop-live-after)
-      check-linear-exit(walk-in, turn, inner, while-span)
+      save turn, spend-expression(loop-walk, at, cond, true, inner)
+      save turn, spend-block(loop-walk, turn, body, inner, loop-live-after)
+      check-linear-exit(loop-walk, turn, inner, while-span)
       save arms, make list
       push(arms, at)
       push(arms, revived(turn))
@@ -2925,6 +3375,7 @@ task spend-statement
       link body
       link loop-span
       save is-parallel, read parallel
+      save loop-label, read label
       # walking a `list<sole-T>` consumes the list once and grants each iteration
       # exclusive per-element ownership of `item`
       save at, spend-expression(walk-in, at, iterable, true, depth)
@@ -2953,14 +3404,25 @@ task spend-statement
         hold
           save turn, bind-fresh(turn, index, inner)
       save body-walk, walk-in
+      save next-parallel, walk-in/parallel-depth
       fork test, is-parallel
+        hold
+          save next-parallel, inner
+      save next-depths, walk-in/loop-depths
+      fork test, is-unequal(loop-label, '')
+        hold
+          save next-depths, clone-number-hash(walk-in/loop-depths)
+          save next-depths/{loop-label}, inner
+      fork test, or(is-parallel, is-unequal(loop-label, ''))
         hold
           save body-walk
             make sole-walk
               bind forms, walk-in/forms
               bind found, walk-in/found
               bind from, walk-in/from
-              bind parallel-depth, inner
+              bind parallel-depth, next-parallel
+              bind loop-depths, next-depths
+              bind result-type, walk-in/result-type
       save turn, spend-block(body-walk, turn, body, inner, loop-live-after)
       check-linear-exit(body-walk, turn, inner, loop-span)
       save arms, make list
@@ -2979,6 +3441,9 @@ task spend-statement
               save after, spend-expression(walk-in, at, return-expression, false, depth)
             miss
               save after, spend-expression(walk-in, at, return-expression, true, depth)
+          fork test, and(after/last-oneshot, not(is-linear-type(walk-in/result-type, forms)))
+            hold
+              refuse-oneshot-escape(walk-in, after, return-expression, 'a non-linear task return value', 'oneshot-reusable-return')
           save returned-owners, path-last-loan-owners(after)
           save local-owner, first-local-loan-owner(returned-owners)
           fork test, is-unequal(local-owner, '')
@@ -3010,18 +3475,31 @@ task spend-statement
       back ended(after)
     case throw
       link value
-      back ended(spend-expression(walk-in, at, value, true, depth))
+      save throw-span, statement-span(node)
+      save after-throw, spend-expression(walk-in, at, value, true, depth)
+      check-linear-exit(walk-in, after-throw, 0, throw-span)
+      back ended(after-throw)
     case break
       link break-label
       link break-span
-      check-linear-exit(walk-in, at, depth, break-span)
+      save target-depth, depth
+      fork test, and(is-unequal(break-label, ''), walk-in/loop-depths/has(break-label))
+        hold
+          save target-depth, walk-in/loop-depths/get(break-label)
+      check-linear-exit(walk-in, at, target-depth, break-span)
       back ended(at)
     case continue
       link cont-label
       link cont-span
-      check-linear-exit(walk-in, at, depth, cont-span)
+      save target-depth, depth
+      fork test, and(is-unequal(cont-label, ''), walk-in/loop-depths/has(cont-label))
+        hold
+          save target-depth, walk-in/loop-depths/get(cont-label)
+      check-linear-exit(walk-in, at, target-depth, cont-span)
       back ended(at)
     case exit
+      save exit-span, statement-span(node)
+      check-linear-exit(walk-in, at, 0, exit-span)
       back ended(at)
     case guard
       link body
@@ -3061,6 +3539,7 @@ task spend-statement
       link fn-name
       link params
       link body
+      link fn-result
       save fn-span, statement-span(node)
       save names, make list
       walk params
@@ -3070,7 +3549,20 @@ task spend-statement
       walk params
         take param
         push(closure-params, make(closure-param, bind(name, param/name), bind(type, param/type)))
-      back spend-closure(walk-in, closure-params, names, body, at, fn-span, depth)
+      save after-fn, spend-closure(walk-in, closure-params, names, body, at, fn-span, depth, fn-name, fn-result)
+      fork test, or(after-fn/last-oneshot, after-fn/last-linear)
+        hold
+          save fn-slot
+            make-slot depth
+              after-fn/last-linear
+              after-fn/last-oneshot
+              ''
+              false
+              make none
+              make some, fn-span
+              'one-shot task'
+          back with-slot(clear-last(after-fn), fn-name, fn-slot)
+      back clear-last(after-fn)
     miss back at
 
 # one body: a task's, a closure's or a nested task's, with its own parameters and
@@ -3102,6 +3594,258 @@ task skipped-keys
   push(skip, 'stubShape')
   back skip
 
+form free-variable-use
+  link name, like text
+  link span, like span
+  link type, like maybe, like type
+  link binding, like maybe, like binding
+
+form free-use-collector
+  mark shared
+  link uses, like list, like free-variable-use
+
+task clone-bool-hash
+  take source
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save copied, make hash
+  walk source/keys()
+    take key
+    save copied/{key}, source/get(key)
+  back copied
+
+task collect-free-variables-in-expression
+  take node, like expression
+  take bound
+    like hash
+      like text
+      like boolean
+  take collector, like free-use-collector
+
+  like void
+
+  mark private
+
+  sift node
+    case variable
+      link called
+      link at-span
+      link given
+      link bound-as
+      fork test, not(bound/has(called))
+        hold
+          save entry
+            make free-variable-use
+              bind name, called
+              bind span, at-span
+              bind type, given
+              bind binding, bound-as
+          push(collector/uses, entry)
+    case member
+      link target
+      link index
+      collect-free-variables-in-expression(target, bound, collector)
+      sift index
+        case some
+          link key
+          collect-free-variables-in-expression(key, bound, collector)
+        case none
+          save nothing, 0
+    case call
+      link callee
+      link args
+      collect-free-variables-in-expression(callee, bound, collector)
+      walk args
+        take argument
+        collect-free-variables-in-expression(argument, bound, collector)
+    case binary
+      link left
+      link right
+      collect-free-variables-in-expression(left, bound, collector)
+      collect-free-variables-in-expression(right, bound, collector)
+    case unary
+      link operand
+      collect-free-variables-in-expression(operand, bound, collector)
+    case array
+      link items
+      walk items
+        take item
+        collect-free-variables-in-expression(item, bound, collector)
+    case map
+      link entries
+      walk entries
+        take entry
+        collect-free-variables-in-expression(entry/key, bound, collector)
+        collect-free-variables-in-expression(entry/value, bound, collector)
+    case record
+      link fields
+      link positional
+      walk fields
+        take field
+        collect-free-variables-in-expression(field/value, bound, collector)
+      walk positional
+        take item
+        collect-free-variables-in-expression(item, bound, collector)
+    case template
+      link parts
+      walk parts
+        take part
+        sift part
+          case value
+            link inner
+            collect-free-variables-in-expression(inner, bound, collector)
+          case chunk
+            turn next
+    case await
+      link inner
+      collect-free-variables-in-expression(inner, bound, collector)
+    case closure
+      link cparams
+      link cbody
+      save inner-bound, clone-bool-hash(bound)
+      walk cparams
+        take param
+        save inner-bound/{param/name}, true
+      collect-free-variables-in-block(cbody, inner-bound, collector)
+    case conditional
+      link branches
+      link otherwise
+      walk branches
+        take branch
+        collect-free-variables-in-expression(branch/cond, bound, collector)
+        collect-free-variables-in-expression(branch/value, bound, collector)
+      sift otherwise
+        case some
+          link other
+          collect-free-variables-in-expression(other, bound, collector)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task collect-free-variables-in-block
+  take statements, like list, like statement
+  take bound-in
+    like hash
+      like text
+      like boolean
+  take collector, like free-use-collector
+
+  like void
+
+  mark private
+
+  save scope, clone-bool-hash(bound-in)
+  walk statements
+    take one
+    sift one
+      case let
+        link local-name
+        link init
+        collect-free-variables-in-expression(init, scope, collector)
+        save scope/{local-name}, true
+      case assign
+        link target
+        link op
+        link value
+        collect-free-variables-in-expression(target, scope, collector)
+        collect-free-variables-in-expression(value, scope, collector)
+      case expression
+        link expr
+        collect-free-variables-in-expression(expr, scope, collector)
+      case return
+        link value
+        sift value
+          case some
+            link inner
+            collect-free-variables-in-expression(inner, scope, collector)
+          case none
+            save nothing, 0
+      case throw
+        link value
+        collect-free-variables-in-expression(value, scope, collector)
+      case hold
+        link expr
+        collect-free-variables-in-expression(expr, scope, collector)
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          collect-free-variables-in-expression(branch/cond, scope, collector)
+          collect-free-variables-in-block(branch/body, scope, collector)
+        sift otherwise
+          case some
+            link other
+            collect-free-variables-in-block(other, scope, collector)
+          case none
+            save nothing, 0
+      case match
+        link subject
+        link cases
+        link otherwise
+        collect-free-variables-in-expression(subject, scope, collector)
+        walk cases
+          take arm
+          save arm-scope, clone-bool-hash(scope)
+          walk arm/binds
+            take bound-name
+            save arm-scope/{bound-name}, true
+          collect-free-variables-in-block(arm/body, arm-scope, collector)
+        sift otherwise
+          case some
+            link other
+            collect-free-variables-in-block(other, scope, collector)
+          case none
+            save nothing, 0
+      case while
+        link cond
+        link body
+        collect-free-variables-in-expression(cond, scope, collector)
+        collect-free-variables-in-block(body, scope, collector)
+      case for-each
+        link item
+        link index
+        link iterable
+        link body
+        collect-free-variables-in-expression(iterable, scope, collector)
+        save loop-scope, clone-bool-hash(scope)
+        save loop-scope/{item}, true
+        fork test, is-unequal(index, '')
+          hold
+            save loop-scope/{index}, true
+        collect-free-variables-in-block(body, loop-scope, collector)
+      case guard
+        link body
+        link catch
+        collect-free-variables-in-block(body, scope, collector)
+        sift catch
+          case some
+            link clause
+            save catch-scope, clone-bool-hash(scope)
+            save catch-scope/{clause/name}, true
+            collect-free-variables-in-block(clause/body, catch-scope, collector)
+          case none
+            save nothing, 0
+      case function
+        link fn-name
+        link fn-params
+        link fn-body
+        save scope/{fn-name}, true
+        save fn-scope, clone-bool-hash(scope)
+        walk fn-params
+          take param
+          save fn-scope/{param/name}, true
+        collect-free-variables-in-block(fn-body, fn-scope, collector)
+      miss save nothing, 0
+
 # a closure may capture outer `sole` / linear values:
 # - capturing an active borrowed `loan` is refused (`sole-captured`, as the closure
 #   may outlive the borrow)
@@ -3116,63 +3860,26 @@ task spend-closure
   take outer, like sole-path
   take closure-span, like span
   take depth, like number
+  take self-name, like text
+  take closure-result, like maybe, like type
 
   like sole-path
 
   mark private
 
   save forms, walk-in/forms
-  save reached, reach-statements(body, skipped-keys())
 
-  # every name the closure binds itself
-  save inside, make hash
+  # compute true lexical free variable uses so later `let` bindings cannot hide
+  # earlier captures of outer sole/linear/loan bindings
+  save initial-bound, make hash
   walk param-names
     take each-name
-    save inside/{each-name}, true
-  walk reached/statements
-    take one
-    sift one
-      case let
-        link bound
-        save inside/{bound}, true
-      case for-each
-        link item
-        link index
-        save inside/{item}, true
-        fork test, is-unequal(index, '')
-          hold
-            save inside/{index}, true
-      case match
-        link cases
-        walk cases
-          take arm
-          walk arm/binds
-            take each-name
-            save inside/{each-name}, true
-      case function
-        link fn-name
-        link fn-params
-        walk fn-params
-          take param
-          save inside/{param/name}, true
-      case guard
-        link catch
-        sift catch
-          case some
-            link clause
-            save inside/{clause/name}, true
-          case none
-            save nothing, 0
-      miss save nothing, 0
-  walk reached/expressions
-    take one
-    sift one
-      case closure
-        link cparams
-        walk cparams
-          take param
-          save inside/{param/name}, true
-      miss save nothing, 0
+    save initial-bound/{each-name}, true
+  fork test, is-unequal(self-name, '')
+    hold
+      save initial-bound/{self-name}, true
+  save collector, make free-use-collector, bind uses, make list
+  collect-free-variables-in-block(body, initial-bound, collector)
 
   # collect outer sole/linear/one-shot/loan captures
   save after-outer, outer
@@ -3180,76 +3887,73 @@ task spend-closure
   save captured-slots, make list
   save any-captured, false
   save any-linear, false
-  walk reached/expressions
-    take one
-    sift one
-      case variable
-        link called
-        link at-span
-        link given
-        link bound-as
-        fork test
-          and and(is-held-binding(bound-as), not(inside/has(called)))
-            and(is-bound-on(outer, called), not(captured-seen/has(called)))
+  walk collector/uses
+    take free-use
+    save called, free-use/name
+    save at-span, free-use/span
+    save given, free-use/type
+    save bound-as, free-use/binding
+    fork test
+      and or(is-held-binding(bound-as), slot-is-tracked(outer, called))
+        and(is-bound-on(outer, called), not(captured-seen/has(called)))
+      hold
+        save tracked, is-tracked-on(outer, called, given, forms)
+        fork test, tracked
           hold
-            save tracked, is-tracked-on(outer, called, given, forms)
-            fork test, tracked
-              hold
-                save captured-seen/{called}, true
-                save is-loan, false
-                save cap-linear, is-linear-type(given, forms)
-                save cap-oneshot, false
-                save cap-sort, sole-type-name(given)
-                sift slot-on(outer, called)
-                  case some
-                    link oslot
-                    fork test, is-unequal(oslot/loan-of, '')
-                      hold
-                        save is-loan, true
-                    fork test, oslot/linear
-                      hold
-                        save cap-linear, true
-                    fork test, oslot/oneshot
-                      hold
-                        save cap-oneshot, true
-                    fork test, is-unequal(oslot/sort, '')
-                      hold
-                        save cap-sort, oslot/sort
-                  case none
-                    save nothing, 0
-                fork test, is-loan
+            save captured-seen/{called}, true
+            save is-loan, false
+            save cap-linear, is-linear-type(given, forms)
+            save cap-oneshot, false
+            save cap-sort, sole-type-name(given)
+            sift slot-on(outer, called)
+              case some
+                link oslot
+                fork test, is-above(slot-loan-owners(oslot)/length, 0)
                   hold
-                    save from, walk-in/from
-                    save here, with-file(at-span, from)
-                    save message
-                      '"{called}" is a scoped `loan` of {cap-sort} and cannot be captured by a closure that may outlive the borrow'
-                    save hint
-                      'pass the value to the closure as a parameter or move an owned value into a one-shot closure'
-                    save kind, make sole-captured
-                    tell-once walk-in/found
-                      called
-                      'captured-loan'
-                      from
-                      here
-                      single-refusal(kind, from, here, message, hint)
-                  miss
-                    save any-captured, true
-                    fork test, cap-linear
-                      hold
-                        save any-linear, true
-                    # moving into the closure consumes the binding on the outer path
-                    save after-outer, spend-variable(walk-in, after-outer, called, at-span, given, depth)
-                    save inner-slot
-                      make-slot 0
-                        cap-linear
-                        cap-oneshot
-                        ''
-                        false
-                        make none
-                        make some, at-span
-                        cap-sort
-                    push(captured-slots, make(sole-var, bind(name, called), bind(slot, inner-slot)))
-      miss save nothing, 0
+                    save is-loan, true
+                fork test, oslot/linear
+                  hold
+                    save cap-linear, true
+                fork test, oslot/oneshot
+                  hold
+                    save cap-oneshot, true
+                fork test, is-unequal(oslot/sort, '')
+                  hold
+                    save cap-sort, oslot/sort
+              case none
+                save nothing, 0
+            fork test, is-loan
+              hold
+                save from, walk-in/from
+                save here, with-file(at-span, from)
+                save message
+                  '"{called}" is a scoped `loan` of {cap-sort} and cannot be captured by a closure that may outlive the borrow'
+                save hint
+                  'pass the value to the closure as a parameter or move an owned value into a one-shot closure'
+                save kind, make sole-captured
+                tell-once walk-in/found
+                  called
+                  'captured-loan'
+                  from
+                  here
+                  single-refusal(kind, from, here, message, hint)
+              miss
+                save any-captured, true
+                fork test, cap-linear
+                  hold
+                    save any-linear, true
+                # moving into the closure consumes the binding on the outer path
+                save after-outer, spend-variable(walk-in, after-outer, called, at-span, given, depth)
+                save inner-slot
+                  make-slot 0
+                    cap-linear
+                    cap-oneshot
+                    ''
+                    false
+                    make none
+                    make some, at-span
+                    cap-sort
+                push(captured-slots, make(sole-var, bind(name, called), bind(slot, inner-slot)))
 
   # check the closure's own body with its parameters and captured variables fresh
   save inner-start, empty-path()
@@ -3266,12 +3970,31 @@ task spend-closure
   walk captured-slots
     take cap
     save inner-start, with-slot(inner-start, cap/name, cap/slot)
+  fork test, and(any-captured, is-unequal(self-name, ''))
+    hold
+      save self-slot
+        make sole-slot
+          bind count, 1
+          bind first, make some, closure-span
+          bind depth, 0
+          bind linear, any-linear
+          bind oneshot, true
+          bind loan-of, ''
+          bind loan-owners, make list
+          bind loan-mut, false
+          bind loan-released, false
+          bind loan-span, make none
+          bind decl-span, make some, closure-span
+          bind sort, 'one-shot task'
+      save inner-start, with-slot(inner-start, self-name, self-slot)
   save inner-walk
     make sole-walk
       bind forms, walk-in/forms
       bind found, walk-in/found
       bind from, walk-in/from
       bind parallel-depth, 0
+      bind loop-depths, make hash
+      bind result-type, closure-result
   spend-body-with(inner-walk, body, inner-start, closure-span)
 
   fork test, any-captured
@@ -3411,6 +4134,70 @@ task collect-async-dock
       back async-docks
     miss back async-docks
 
+# whether a task body locally constructs or types any loan or linear carrier,
+# so tasks without top-level loan/sole signatures are never skipped
+task body-uses-tracked
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  save seen, reach-statements(body, skipped-keys())
+  walk seen/statements
+    take one
+    sift one
+      case let
+        fork test, maybe-type-needs-check(read(type))
+          hold
+            back true
+      case function
+        walk params
+          take param
+          fork test
+            or is-equal(param/width, '1')
+              or is-equal(param/width, 'once')
+                or is-equal(param/width, 'linear')
+                  or is-equal(param/width, 'mult-one')
+                    maybe-type-needs-check(param/type)
+            hold
+              back true
+        fork test, maybe-type-needs-check(read(result))
+          hold
+            back true
+      miss turn next
+  walk seen/expressions
+    take expr
+    fork test, maybe-type-needs-check(expression-type(expr))
+      hold
+        back true
+    sift expr
+      case call
+        link callee
+        save called, callee-name(callee)
+        fork test
+          or is-equal(called, 'loan')
+            or is-equal(called, 'loan-mut')
+              or is-equal(called, 'borrow')
+                or is-equal(called, 'borrow-mut')
+                  or is-equal(called, 'once')
+                    or is-equal(called, 'linear')
+                      is-equal(called, 'mult-one')
+          hold
+            back true
+      case record
+        link record-name
+        fork test
+          or is-equal(record-name, 'loan')
+            or is-equal(record-name, 'loan-mut')
+              or is-equal(record-name, 'once')
+                or is-equal(record-name, 'linear')
+                  is-equal(record-name, 'mult-one')
+          hold
+            back true
+      miss turn next
+  back false
+
 task check-sole-uses
   take program, like list, like statement
   take file, like text
@@ -3421,6 +4208,8 @@ task check-sole-uses
   save linear-names, make hash
   save shared-names, make hash
   save field-names, make hash
+  save variant-fields, make hash
+  save variant-form-params, make hash
   save task-params, make hash
   save async-task-names, make hash
   save async-docks, make hash
@@ -3430,12 +4219,7 @@ task check-sole-uses
     take top
     sift top
       case record-type
-        link name
-        link fields
-        link variants
-        link sole
-        link shared
-        link twin-sort
+        save form-params, params
         fork test, shared
           hold
             save shared-names/{name}, true
@@ -3452,15 +4236,24 @@ task check-sole-uses
                   save has-linear-field, true
         walk variants
           take variant
+          save v-types, make list
           walk variant/fields
             take field
             push(names, field/name)
+            push(v-types, field/type)
             fork test, type-needs-check(field/type)
               hold
                 save any-tracked, true
                 fork test, not(is-loan-raw(field/type))
                   hold
                     save has-linear-field, true
+          fork test, is-above(v-types/length, 0)
+            hold
+              save variant-fields/{variant/name}, v-types
+              save variant-form-params/{variant/name}, form-params
+              save qualified-key, '{name}/{variant/name}'
+              save variant-fields/{qualified-key}, v-types
+              save variant-form-params/{qualified-key}, form-params
         save field-names/{name}, names
         fork test, sole
           hold
@@ -3477,10 +4270,6 @@ task check-sole-uses
                 save sole-names/{name}, true
                 save linear-names/{name}, true
       case function
-        link name
-        link params
-        link result
-        link async
         fork test, async
           hold
             save async-task-names/{name}, true
@@ -3495,7 +4284,16 @@ task check-sole-uses
                     maybe-type-needs-check(param/type)
             hold
               save any-tracked, true
-        fork test, maybe-type-needs-check(result)
+        fork test, maybe-type-needs-check(read(result))
+          hold
+            save any-tracked, true
+        fork test, and(not(any-tracked), not(read(stub)))
+          hold
+            fork test, body-uses-tracked(body)
+              hold
+                save any-tracked, true
+      case let
+        fork test, maybe-type-needs-check(read(type))
           hold
             save any-tracked, true
       case native
@@ -3540,6 +4338,8 @@ task check-sole-uses
       bind linear, linear-names
       bind shared, shared-names
       bind fields, field-names
+      bind variant-fields, variant-fields
+      bind variant-form-params, variant-form-params
       bind tasks, task-params
       bind async-tasks, async-task-names
       bind async-docks, async-docks
@@ -3549,6 +4349,7 @@ task check-sole-uses
       case function
         link params
         link body
+        link result
         link stub
         link span
         fork test, not(stub)
@@ -3566,6 +4367,8 @@ task check-sole-uses
                 bind found, found
                 bind from, from
                 bind parallel-depth, 0
+                bind loop-depths, make hash
+                bind result-type, result
             save start, empty-path()
             walk params
               take param
@@ -3593,9 +4396,10 @@ task check-sole-uses
 # `loan<sole>`, `once<T>`, `linear<T>`, and non-`shared` user generic forms
 # propagate `sole`/linear ownership safely to the container.
 # ONLY unsafe generic instantiations are refused as `sole-generic`:
-# 1. a `mark shared` generic form instantiated with a `sole`/linear type argument
-#    (a shared reference aliases its payload across bindings)
-# 2. a `hash` / map keyed or valued by a `sole`/linear type (hash lookup copies)
+# 1. a `mark shared` generic form instantiated with a `sole`/linear/loan type argument
+#    (a shared reference aliases its payload across bindings or outlives a loan)
+# 2. a `hash` / map keyed or valued by a `sole`/linear/loan type (hash lookup copies)
+# 3. `loan<SharedBox<Sole>>` (nested unsafe generic inside a loan)
 task unsafe-sole-generic
   take given, like type
   take sole
@@ -3618,6 +4422,15 @@ task unsafe-sole-generic
       link args
       fork test, is-loan-raw(given)
         hold
+          fork test, inside-unsafe
+            hold
+              back name
+          walk args
+            take arg
+            save found, unsafe-sole-generic(arg, sole, shared, false)
+            fork test, is-unequal(found, '')
+              hold
+                back found
           back ''
       fork test, and(inside-unsafe, or(sole/has(name), is-linear-carrier(name, args/length)))
         hold
@@ -3678,8 +4491,8 @@ task unsafe-sole-generic-maybe
     case none
       back ''
 
-task refuse-generic
-  take out, like list, like diagnostic
+task refuse-generic-once
+  take found-collector, like sole-found
   take found, like text
   take where, like text
   take at, like span
@@ -3690,13 +4503,80 @@ task refuse-generic
   mark private
 
   save here, with-file(at, from)
-
   save message
     '{where} holds the `mark sole` form "{found}" inside a `hash` or `mark shared` container, which can alias or duplicate its elements'
   save hint
     'hold {found} in a `list`, `maybe`, `pair`, or non-shared generic form so ownership propagates cleanly'
   save kind, make sole-generic
-  push(out, single-refusal(kind, from, here, message, hint))
+  tell-once found-collector
+    found
+    'sole-generic'
+    from
+    here
+    single-refusal(kind, from, here, message, hint)
+
+task check-body-sole-generics
+  take found-collector, like sole-found
+  take body, like list, like statement
+  take sole-names
+    like hash
+      like text
+      like boolean
+  take shared-names
+    like hash
+      like text
+      like boolean
+  take from, like text
+  take fallback-span, like span
+
+  like void
+
+  mark private
+
+  save seen, reach-statements(body, skipped-keys())
+  walk seen/statements
+    take one
+    sift one
+      case let
+        save found, unsafe-sole-generic-maybe(read(type), sole-names, shared-names)
+        fork test, is-unequal(found, '')
+          hold
+            refuse-generic-once found-collector
+              found
+              'the local "{name}"'
+              span
+              from
+      case function
+        save shown, written-name(name)
+        walk params
+          take param
+          save found, unsafe-sole-generic-maybe(param/type, sole-names, shared-names)
+          fork test, is-unequal(found, '')
+            hold
+              refuse-generic-once found-collector
+                found
+                'the parameter "{param/name}" of "{shown}"'
+                span
+                from
+        save found, unsafe-sole-generic-maybe(read(result), sole-names, shared-names)
+        fork test, is-unequal(found, '')
+          hold
+            refuse-generic-once found-collector
+              found
+              'the result of "{shown}"'
+              span
+              from
+      miss turn next
+  walk seen/expressions
+    take expr
+    save found, unsafe-sole-generic-maybe(expression-type(expr), sole-names, shared-names)
+    fork test, is-unequal(found, '')
+      hold
+        refuse-generic-once found-collector
+          found
+          'this value'
+          expression-span(expr)
+          from
 
 task check-sole-generics
   take program, like list, like statement
@@ -3706,7 +4586,6 @@ task check-sole-generics
 
   save sole-names, make hash
   save shared-names, make hash
-  save any-sole, false
 
   walk program
     take top
@@ -3720,14 +4599,13 @@ task check-sole-generics
             save shared-names/{name}, true
         fork test, sole
           hold
-            save any-sole, true
             save sole-names/{name}, true
       miss save nothing, 0
-  save out, make list
+  save found-collector
+    make sole-found
+      bind diagnostics, make list
+      bind told, make hash
 
-  fork test, not(any-sole)
-    hold
-      back out
   walk program
     take top
     save from, file
@@ -3742,6 +4620,7 @@ task check-sole-generics
       case function
         link name
         link params
+        link body
         link result
         link stub
         link span
@@ -3753,7 +4632,7 @@ task check-sole-generics
               save found, unsafe-sole-generic-maybe(param/type, sole-names, shared-names)
               fork test, is-unequal(found, '')
                 hold
-                  refuse-generic out
+                  refuse-generic-once found-collector
                     found
                     'the parameter "{param/name}" of "{shown}"'
                     span
@@ -3761,7 +4640,29 @@ task check-sole-generics
             save found, unsafe-sole-generic-maybe(result, sole-names, shared-names)
             fork test, is-unequal(found, '')
               hold
-                refuse-generic(out, found, 'the result of "{shown}"', span, from)
+                refuse-generic-once found-collector
+                  found
+                  'the result of "{shown}"'
+                  span
+                  from
+            check-body-sole-generics(found-collector, body, sole-names, shared-names, from, span)
+      case let
+        save found, unsafe-sole-generic-maybe(read(type), sole-names, shared-names)
+        fork test, is-unequal(found, '')
+          hold
+            refuse-generic-once found-collector
+              found
+              'the binding "{name}"'
+              span
+              from
+        save init-found, unsafe-sole-generic-maybe(expression-type(init), sole-names, shared-names)
+        fork test, is-unequal(init-found, '')
+          hold
+            refuse-generic-once found-collector
+              init-found
+              'the binding "{name}"'
+              expression-span(init)
+              from
       case record-type
         link name
         link fields
@@ -3772,7 +4673,7 @@ task check-sole-generics
           save found, unsafe-sole-generic(field/type, sole-names, shared-names, false)
           fork test, is-unequal(found, '')
             hold
-              refuse-generic out
+              refuse-generic-once found-collector
                 found
                 'the field "{field/name}" of "{name}"'
                 field-span(field/span, span)
@@ -3784,13 +4685,13 @@ task check-sole-generics
             save found, unsafe-sole-generic(field/type, sole-names, shared-names, false)
             fork test, is-unequal(found, '')
               hold
-                refuse-generic out
+                refuse-generic-once found-collector
                   found
                   'the field "{field/name}" of "{name}"'
                   field-span(field/span, span)
                   from
       miss save nothing, 0
-  back out
+  back found-collector/diagnostics
 
 # a field's own span, else its form's
 task field-span

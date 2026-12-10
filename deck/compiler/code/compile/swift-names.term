@@ -455,6 +455,34 @@ task swift-primitive
       back 'Double'
   back ''
 
+# resolve a Term type name (primitive, collection, opaque, or user form) for Swift extensions
+task swift-target-type
+  take target, like text
+  take opaque, like hash, like text
+
+  like text
+
+  save primitive, swift-primitive(target)
+  fork test, is-unequal(primitive, '')
+    hold
+      back primitive
+  fork test, is-equal(target, 'list')
+    hold
+      back 'SeedList'
+  fork test, is-equal(target, 'hash')
+    hold
+      back 'SeedMap'
+  fork test, is-equal(target, 'bytes')
+    hold
+      back 'Data'
+  fork test, is-equal(target, 'void')
+    hold
+      back 'Void'
+  fork test, opaque/has(target)
+    hold
+      back opaque/get(target)
+  back pascal(target)
+
 # ---- types ----
 task add-number
   take values, like list, like number
@@ -559,9 +587,10 @@ task array-eq-record
                   add-number(found/ids, var-id)
                 case named
                   link element-name
-                  fork test, not(has-text(found/names, to-upper-case(element-name)))
+                  save spelled-element, pascal(element-name)
+                  fork test, not(has-text(found/names, spelled-element))
                     hold
-                      push(found/names, to-upper-case(element-name))
+                      push(found/names, spelled-element)
                 miss save nothing, 0
             miss save nothing, 0
         case none
@@ -714,9 +743,128 @@ task collect-array-eq
   array-eq-statements(body, found)
   back found
 
-# does a task's body raise, directly? Then its Swift signature carries `throws`
-task body-throws
+# integer literal divisor proven neither 0 nor -1: raw `/` and `%` cannot divide by
+# zero or overflow
+task is-safe-divisor-expr
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift node
+    case integer
+      link val
+      back or(is-above(val, 0), is-below(val, -1))
+    miss back false
+
+task is-number-typed
+  take node, like expression
+
+  like boolean
+
+  mark private
+
+  sift expression-type(node)
+    case some
+      link known
+      sift known
+        case number
+          back true
+        miss back false
+    case none
+      back false
+
+task expr-throws-with
+  take node, like expression
+  take is-proven
+    like task
+      take check-node, like expression
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift node
+    case binary
+      link op
+      link left
+      link right
+      save is-div, false
+      sift op
+        case divide
+          save is-div, true
+        case remainder
+          save is-div, true
+        miss save is-div, false
+      fork test
+        and
+          and(is-div, and(is-number-typed(left), is-number-typed(right)))
+          and(not(is-proven(node)), not(is-safe-divisor-expr(right)))
+        hold
+          back true
+      fork test, or(expr-throws-with(left, is-proven), expr-throws-with(right, is-proven))
+        hold
+          back true
+      back false
+    case call
+      link callee
+      link args
+      fork test, expr-throws-with(callee, is-proven)
+        hold
+          back true
+      walk args
+        take one
+        fork test, expr-throws-with(one, is-proven)
+          hold
+            back true
+      back false
+    case unary
+      link operand
+      back expr-throws-with(operand, is-proven)
+    case member
+      link member-target
+      back expr-throws-with(member-target, is-proven)
+    case array
+      link items
+      walk items
+        take one
+        fork test, expr-throws-with(one, is-proven)
+          hold
+            back true
+      back false
+    case map
+      link entries
+      walk entries
+        take entry
+        fork test, or(expr-throws-with(entry/key, is-proven), expr-throws-with(entry/value, is-proven))
+          hold
+            back true
+      back false
+    case record
+      link fields
+      walk fields
+        take field
+        fork test, expr-throws-with(field/value, is-proven)
+          hold
+            back true
+      back false
+    case await
+      link awaited
+      back expr-throws-with(awaited, is-proven)
+    case closure
+      back false
+    miss back false
+
+# does a task's body raise, directly (throw, guard catch, unhandled exception rethrow,
+# or unproven integer `/` / `%`)? Then its Swift signature carries `throws`
+task body-throws-with
   take body, like list, like statement
+  take is-proven
+    like task
+      take check-node, like expression
+      like boolean
 
   like boolean
 
@@ -725,50 +873,119 @@ task body-throws
     sift one
       case throw
         back true
+      case let
+        link init
+        fork test, expr-throws-with(init, is-proven)
+          hold
+            back true
+      case assign
+        link target
+        link value
+        fork test, or(expr-throws-with(target, is-proven), expr-throws-with(value, is-proven))
+          hold
+            back true
+      case expression
+        link expr
+        fork test, expr-throws-with(expr, is-proven)
+          hold
+            back true
+      case return
+        link value
+        sift value
+          case some
+            link known
+            fork test, expr-throws-with(known, is-proven)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case hold
+        link expr
+        fork test, expr-throws-with(expr, is-proven)
+          hold
+            back true
+      case guard
+        link catch
+        sift catch
+          case some
+            link caught
+            fork test, body-throws-with(caught/body, is-proven)
+              hold
+                back true
+          case none
+            save nothing, 0
       case if
         link branches
         link otherwise
         walk branches
           take branch
-          fork test, body-throws(branch/body)
+          fork test, or(expr-throws-with(branch/cond, is-proven), body-throws-with(branch/body, is-proven))
             hold
               back true
         sift otherwise
           case some
             link known
-            fork test, body-throws(known)
+            fork test, body-throws-with(known, is-proven)
               hold
                 back true
           case none
             save nothing, 0
       case match
+        link subject
         link cases
         link otherwise
+        link exception-arms
+        fork test, expr-throws-with(subject, is-proven)
+          hold
+            back true
+        fork test, is-above(exception-arms/length, 0)
+          hold
+            sift otherwise
+              case none
+                back true
+              case some
+                save nothing, 0
         walk cases
           take arm
-          fork test, body-throws(arm/body)
+          fork test, body-throws-with(arm/body, is-proven)
             hold
               back true
         sift otherwise
           case some
             link known
-            fork test, body-throws(known)
+            fork test, body-throws-with(known, is-proven)
               hold
                 back true
           case none
             save nothing, 0
       case while
+        link cond
         link body
-        fork test, body-throws(body)
+        fork test, or(expr-throws-with(cond, is-proven), body-throws-with(body, is-proven))
           hold
             back true
       case for-each
+        link iterable
         link body
-        fork test, body-throws(body)
+        fork test, or(expr-throws-with(iterable, is-proven), body-throws-with(body, is-proven))
           hold
             back true
       miss save nothing, 0
   back false
+
+task body-throws
+  take body, like list, like statement
+
+  like boolean
+
+  save none-proven
+    task
+      take ignored, like expression
+
+      like boolean
+
+      back false
+  back body-throws-with(body, none-proven)
 
 # ---- filling a form from data ----
 task fill-of

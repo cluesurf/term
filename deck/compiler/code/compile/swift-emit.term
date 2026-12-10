@@ -53,6 +53,7 @@ load ./node
   find field-value
   find function-param
   find generic-param
+  find mask-task
   find type-index
   find match-case
   find expression-type
@@ -68,10 +69,12 @@ load ./swift-names
   find float-text
   find pascal
   find swift-primitive
+  find swift-target-type
   find open-try
   find collect-vars
   find collect-array-eq
   find body-throws
+  find body-throws-with
   find join-texts
   find swift-inspect-of
   find swift-quote
@@ -289,6 +292,14 @@ form swift-facts
     like hash
       like text
       like boolean
+  link mask-tasks
+    like hash
+      like text
+      like mask-task
+  link mask-heads
+    like hash
+      like text
+      like list, like generic-param
   link mask-of
     like hash
       like text
@@ -457,6 +468,12 @@ form swift-state
   link fn-returns-array, like boolean
   link current-result, like maybe, like type
   link current-throws, like boolean
+  link current-async, like boolean
+  link carrier-count, like number
+  link declared-generics
+    like hash
+      like text
+      like boolean
   # the parameters of the task being written whose closure type throws, and whether
   # the place of the value being written
   # throws, read once by the task value or closure that is that value
@@ -567,6 +584,9 @@ task new-swift-state
       bind fn-returns-array, false
       bind current-result, make none
       bind current-throws, false
+      bind current-async, false
+      bind carrier-count, 0
+      bind declared-generics, make hash
       bind raising-slots, make hash
       bind slot-throws, false
       bind guard-depth, 0
@@ -1304,7 +1324,7 @@ task is-generic-letter
       back true
     case named
       link type-name
-      back is-letter(type-name)
+      back or(is-letter(type-name), st/declared-generics/has(type-name))
     miss back false
 
 # ---- types ----
@@ -1595,7 +1615,7 @@ task mark-keys
           link type-name
           fork test, is-key
             hold
-              push(marks/names, to-upper-case(type-name))
+              push(marks/names, pascal(type-name))
           save key-args, make list
           save has-keys, facts/form-key-indices/has(type-name)
           fork test, has-keys
@@ -1667,7 +1687,7 @@ task scan-named
       sift known
         case named
           link type-name
-          push(found, to-upper-case(type-name))
+          push(found, pascal(type-name))
           walk args
             take one
             scan-named
@@ -1728,9 +1748,13 @@ task generic-clause
         collect-vars(param/type, ids)
       collect-vars(fn-result, ids)
       save declared, make list
+      save declared-map, make hash
       walk fn-generics
         take generic
-        push(declared, to-upper-case(generic/name))
+        save spelled-generic, pascal(generic/name)
+        push(declared, spelled-generic)
+        save declared-map/{generic/name}, true
+      save st/declared-generics, declared-map
       save pool, split('T U V W X Y Z A B C', ' ')
       save used, copy-texts(declared)
       save st/var-names, make hash
@@ -1779,7 +1803,7 @@ task generic-clause
             push(trait-names, pascal(generic/need))
         fork test, is-above(trait-names/length, 0)
           hold
-            save need-trait/{to-upper-case(generic/name)}
+            save need-trait/{pascal(generic/name)}
               join-texts(trait-names, ' & ')
       save all, make list
       walk declared
@@ -2021,7 +2045,7 @@ task swift-operand
     miss save nothing, 0
   back written
 
-# a type with the receiver's form written `Self`
+# a type with explicit `self` (and non-primitive receiver target) written `Self`
 task sub-self
   take given, like maybe, like type
   take target, like text
@@ -2030,13 +2054,16 @@ task sub-self
 
   mark private
 
+  save allow-target, is-equal(swift-primitive(target), '')
+
   sift given
     case some
       link known
       sift known
         case named
           link type-name
-          fork test, is-equal(type-name, target)
+          fork test
+            or(is-equal(type-name, 'self'), and(allow-target, is-equal(type-name, target)))
             hold
               save self-type, make type/named, bind name, 'Self'
               back make some, self-type
@@ -2097,6 +2124,83 @@ task sub-self-type
     sub-self
       make(some, given)
       target
+    case some
+      link known
+      back known
+    case none
+      back given
+
+# substitute ONLY explicit `like self` -> `Self` (for mask declarations so concrete types stay intact)
+task sub-self-only
+  take given, like maybe, like type
+
+  like maybe, like type
+
+  mark private
+
+  sift given
+    case some
+      link known
+      sift known
+        case named
+          link type-name
+          fork test, is-equal(type-name, 'self')
+            hold
+              save self-type, make type/named, bind name, 'Self'
+              back make some, self-type
+          fork test, is-above(args/length, 0)
+            hold
+              save mapped, make list
+              walk args
+                take one
+                push(mapped, sub-self-only-type(one))
+              save made
+                make type/named
+                  bind name, type-name
+                  bind args, mapped
+              back make some, made
+          back given
+        case array
+          link element
+          save made, make type/array, bind element, sub-self-only-type(element)
+          back make some, made
+        case map
+          link map-key
+          link map-value
+          save made
+            make type/map
+              bind key, sub-self-only-type(map-key)
+              bind value, sub-self-only-type(map-value)
+          back make some, made
+        case function
+          link fn-params
+          link fn-result
+          save mapped, make list
+          walk fn-params
+            take one
+            push(mapped, sub-self-only-type(one))
+          save marks, make list
+          walk effects
+            take effect
+            push(marks, effect)
+          save made
+            make type/function
+              bind params, mapped
+              bind result, sub-self-only-type(fn-result)
+              bind effects, marks
+          back make some, made
+        miss back given
+    case none
+      back given
+
+task sub-self-only-type
+  take given, like type
+
+  like type
+
+  mark private
+
+  sift sub-self-only(make(some, given))
     case some
       link known
       back known
@@ -2244,6 +2348,52 @@ task protocol-method
     case none
       back ''
 
+# a protocol method requirement derived directly from the mask's own `mask-task`
+# (works even with zero `wear` instances, and only substitutes explicit `like self`)
+task protocol-method-from-task
+  take mask-entry, like mask-task
+  take mask, like text
+  take sample-fn, like maybe, like statement
+  take st, like swift-state
+  take facts, like swift-facts
+
+  like text
+
+  mark private
+
+  save sample-names, make list
+  sift sample-fn
+    case some
+      link known
+      sift known
+        case function
+          link params
+          walk params
+            take param
+            push(sample-names, param/name)
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  save rest, make list
+  save at, 0
+  walk mask-entry/signature/params
+    take param
+    fork test, is-above(at, 0)
+      hold
+        save param-name, 'p{at}'
+        fork test, is-below(at, sample-names/length)
+          hold
+            save param-name, get(sample-names, at)
+        push rest
+          '_ {camel(param-name)}: {swift-type(sub-self-only(param/type), st, facts)}'
+    save at, add(at, 1)
+  save throws-text, ''
+  fork test, requirement-throws(mask, mask-entry/name, facts)
+    hold
+      save throws-text, ' throws'
+  save result-text, swift-type(sub-self-only(mask-entry/signature/result), st, facts)
+  back 'func {camel(mask-entry/name)}({join-texts(rest, ', ')}){throws-text} -> {result-text}'
+
 # a conformance method that delegates to the free implementation task
 task extension-method
   take fn, like maybe, like statement
@@ -2263,8 +2413,11 @@ task extension-method
         case function
           link fn-name
           link fn-params
+          link fn-body
+          link fn-result
           save rest-names, make list
           save names, make list
+          save rest, make list
           save at, 0
           walk fn-params
             take param
@@ -2272,8 +2425,9 @@ task extension-method
             fork test, is-above(at, 0)
               hold
                 push(rest-names, camel(param/name))
+                push rest
+                  '_ {camel(param/name)}: {swift-type(param/type, st, facts)}'
             save at, add(at, 1)
-          save rest, rest-params(known, target, st, facts)
           save call-args, make list
           push(call-args, labeled-argument(name-at(names, 0), 'self'))
           save at, 1
@@ -2282,6 +2436,10 @@ task extension-method
             push(call-args, labeled-argument(name-at(names, at), one))
             save at, add(at, 1)
           save throws, requirement-throws(mask, method-name-of(known), facts)
+          save throws-text, ''
+          fork test, throws
+            hold
+              save throws-text, ' throws'
           save invoke, '{camel(fn-name)}({join-texts(call-args, ', ')})'
           fork test, facts/throwing/has(fn-name)
             hold
@@ -2290,7 +2448,8 @@ task extension-method
                 hold
                   save word, 'try'
               save invoke, '{word} {invoke}'
-          back '{protocol-head(known, target, rest, throws, st, facts)} \{ return {invoke} \}'
+          save result-text, swift-type(fn-result, st, facts)
+          back 'func {camel(method-name-of(known))}({join-texts(rest, ', ')}){throws-text} -> {result-text} \{ return {invoke} \}'
         miss back ''
     case none
       back ''
@@ -2389,7 +2548,7 @@ task value-raises
         fork test, or(facts/throwing/has(name), st/raising-slots/has(name))
           hold
             back true
-      back body-throws(closure-body)
+      back body-throws-with(closure-body, facts/is-proven)
     miss save nothing, 0
   fork test, type-raises(expression-type(value))
     hold
@@ -2880,8 +3039,8 @@ task emit-binary
         and or(is-equal(op, '=='), is-equal(op, '!='))
           or(swift-host-kind(left-kind), swift-host-kind(right-kind))
         hold
-          save compared
-            '({mark}\{ (a: Any, b: Any) -> Bool in func same<T: Equatable>(_ x: T) -> Bool \{ (b as? T) == x \}; if let x = a as? any Equatable \{ return same(x) \}; return false \}({left-text}, {right-text}))'
+          mark-need(st, 'any-eq')
+          save compared, '({mark}termAnyEqual({left-text}, {right-text}))'
           fork test, is-equal(op, '!=')
             hold
               back '(!{compared})'
@@ -2922,23 +3081,18 @@ task emit-binary
           and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(right)))
         hold
           mark-need(st, 'stop')
-          save int-ty, swift-type(expression-type(node), st, facts)
-          fork test
-            or or(is-equal(int-ty, ''), is-equal(int-ty, 'Void'))
-              is-equal(int-ty, 'Any')
-            hold
-              save int-ty, 'Int'
           fork test, or(st/current-throws, is-above(st/guard-depth, 0))
             hold
               mark-need(st, 'exception')
+              mark-need(st, 'divide')
               fork test, is-equal(op, '/')
                 hold
-                  back '(try (\{ (a: {int-ty}, b: {int-ty}) throws -> {int-ty} in if b == 0 \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: nil, base: nil) \}; let (r, o) = a.dividedReportingOverflow(by: b); if o \{ termStop("excess: a number past \\({int-ty}.max)") \}; return r \})({left-text}, {right-text}))'
-              back '(try (\{ (a: {int-ty}, b: {int-ty}) throws -> {int-ty} in if b == 0 \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: nil, base: nil) \}; let (r, o) = a.remainderReportingOverflow(dividingBy: b); return o ? 0 : r \})({left-text}, {right-text}))'
+                  back '(try termDivideThrowing({left-text}, {right-text}))'
+              back '(try termRemainderThrowing({left-text}, {right-text}))'
           fork test, is-equal(op, '/')
             hold
-              back '({mark}(\{ (a: {int-ty}, b: {int-ty}) -> {int-ty} in if b == 0 \{ termStop("defect: Invalid") \}; let (r, o) = a.dividedReportingOverflow(by: b); if o \{ termStop("excess: a number past \\({int-ty}.max)") \}; return r \})({left-text}, {right-text}))'
-          back '({mark}(\{ (a: {int-ty}, b: {int-ty}) -> {int-ty} in if b == 0 \{ termStop("defect: Invalid") \}; let (r, o) = a.remainderReportingOverflow(dividingBy: b); return o ? 0 : r \})({left-text}, {right-text}))'
+              back '({mark}termDivide({left-text}, {right-text}))'
+          back '({mark}termRemainder({left-text}, {right-text}))'
       # implicit Double(i) widening when a whole number stands beside a float
       # (parity with Rust and Kotlin)
       fork test
@@ -3248,6 +3402,11 @@ task emit-call
               fork test, facts/is-ascii(get(args, 0))
                 hold
                   back '{emit-expr(get(args, 0), field-scope, st, facts)}.utf8.count'
+          # inside an async function, drain cooperatively rather than blocking the cooperative pool
+          fork test, and(is-equal(callee-name, 'run-pending'), st/current-async)
+            hold
+              mark-need(st, 'spawn')
+              back 'await __termDrainAsync()'
           sift
             render-bind(one-bind, 'swift', emit-all(args, field-scope, st, facts))
             case some
@@ -3442,14 +3601,14 @@ task emit-call
       # on
       fork test, and(and(free, facts/async-tasks/has(callee-name)), not(awaited))
         hold
-          save raise, ''
+          mark-need(st, 'spawn')
           fork test
             or facts/throwing/has(callee-name)
               pass-call-throws(callee-name, args, st, facts)
             hold
-              save raise, 'try! '
-          mark-need(st, 'spawn')
-          back '__termSpawn \{ {raise}await {callee-text}({joined}) \}'
+              mark-need(st, 'exception')
+              back '__termSpawn \{ do \{ try await {callee-text}({joined}) \} catch \{ termUnhandled(error) \} \}'
+          back '__termSpawn \{ await {callee-text}({joined}) \}'
       save call-text, '{callee-text}({joined})'
       save throws, false
       fork test
@@ -3657,13 +3816,33 @@ task collection-expr
   mark private
 
   save target, emit-expr(op/target, field-scope, st, facts)
-  save arg, emit-all(args, field-scope, st, facts)
-  save first, 'undefined'
+  save can-throw, or(st/current-throws, is-above(st/guard-depth, 0))
+  save rethrows-callback
+    and
+      and(is-equal(op/kind, 'array'), is-above(args/length, 0))
+      and
+        or
+          or(is-equal(op/op, 'map'), is-equal(op/op, 'filter'))
+          or(or(is-equal(op/op, 'some'), is-equal(op/op, 'every')), or(is-equal(op/op, 'reduce'), is-equal(op/op, 'findIndex')))
+        and(can-throw, value-raises(get(args, 0), st, facts))
+  save arg, make list
+  save arg-index, 0
+  walk args
+    take arg-node
+    fork test, and(rethrows-callback, is-equal(arg-index, 0))
+      hold
+        save st/slot-throws, true
+        push(arg, emit-expr(arg-node, field-scope, st, facts))
+        save st/slot-throws, false
+      miss
+        push(arg, emit-expr(arg-node, field-scope, st, facts))
+    save arg-index, add(arg-index, 1)
+  save first, '()'
 
   fork test, is-above(arg/length, 0)
     hold
       save first, get(arg, 0)
-  save second, 'undefined'
+  save second, '()'
 
   fork test, is-above(arg/length, 1)
     hold
@@ -3697,7 +3876,6 @@ task collection-expr
       facts
   save name, op/op
   save target-name, variable-name-of(op/target)
-  save can-throw, or(st/current-throws, is-above(st/guard-depth, 0))
   save elem-type-text, swift-type(element-of(expression-type(op/target)), st, facts)
 
   save has-elem
@@ -3779,21 +3957,39 @@ task collection-expr
       back '{data}.map \{ String(describing: $0) \}.joined(separator: {first})'
   fork test, is-equal(name, 'map')
     hold
+      fork test, rethrows-callback
+        hold
+          back 'SeedList({try-word(st)} {data}.map({first}))'
       back 'SeedList({data}.map({first}))'
   fork test, is-equal(name, 'filter')
     hold
+      fork test, rethrows-callback
+        hold
+          back 'SeedList({try-word(st)} {data}.filter({first}))'
       back 'SeedList({data}.filter({first}))'
   fork test, is-equal(name, 'some')
     hold
+      fork test, rethrows-callback
+        hold
+          back '({try-word(st)} {data}.contains(where: {first}))'
       back '{data}.contains(where: {first})'
   fork test, is-equal(name, 'every')
     hold
+      fork test, rethrows-callback
+        hold
+          back '({try-word(st)} {data}.allSatisfy({first}))'
       back '{data}.allSatisfy({first})'
   fork test, is-equal(name, 'reduce')
     hold
+      fork test, rethrows-callback
+        hold
+          back '({try-word(st)} {data}.reduce({second}, {first}))'
       back '{data}.reduce({second}, {first})'
   fork test, is-equal(name, 'findIndex')
     hold
+      fork test, rethrows-callback
+        hold
+          back 'Int(({try-word(st)} {data}.firstIndex(where: {first})) ?? -1)'
       back 'Int({data}.firstIndex(where: {first}) ?? -1)'
   fork test, is-equal(name, 'flat')
     hold
@@ -4598,6 +4794,7 @@ task emit-closure
       link closure-result
       link closure-async
       save outer-throws, st/current-throws
+      save outer-async, st/current-async
       save outer-guard, st/guard-depth
       save outer-bound, st/bound-names
       save outer-spares, st/spares
@@ -4609,6 +4806,7 @@ task emit-closure
       save closure-throws, and(st/slot-throws, value-raises(node, st, facts))
       save st/slot-throws, false
       save st/current-throws, or(closure-async, closure-throws)
+      save st/current-async, closure-async
       save st/guard-depth, 0
       save inner-bound, copy-texts(outer-bound)
       walk closure-params
@@ -4653,6 +4851,7 @@ task emit-closure
               save tail, emit-statement-in(last, 0, field-scope, st, facts)
       save st/spares, outer-spares
       save st/current-throws, outer-throws
+      save st/current-async, outer-async
       save st/guard-depth, outer-guard
       save st/bound-names, outer-bound
       save names, make list
@@ -4706,7 +4905,7 @@ task emit-closure
             push async-typed
               '{camel(param/name)}: {swift-type(param/type, st, facts)}'
           save signature
-            '({join-texts(async-typed, ', ')}) async throws -> {swift-type(closure-result, st, facts)} in '
+            '({join-texts(async-typed, ', ')}) async throws -> {swift-type(result-type, st, facts)} in '
         miss
           save throws-word, ''
           fork test, closure-throws
@@ -5065,24 +5264,97 @@ task collect-swift-contiguous-locals
       miss save nothing, 0
 
 # ---- statements ----
-# a loop's label: a named walk by its name, any other `loop<n>`, pushed as the
-# innermost
+# does a loop body contain an unlabeled `break` inside a `match` (`switch`), which in
+# Swift needs a loop label so `break` leaves the loop rather than the `switch`?
+task block-breaks-in-match
+  take body, like list, like statement
+  take in-match, like boolean
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case break
+        link break-label
+        fork test, and(in-match, is-equal(break-label, ''))
+          hold
+            back true
+      case if
+        link branches
+        link otherwise
+        walk branches
+          take branch
+          fork test, block-breaks-in-match(branch/body, in-match)
+            hold
+              back true
+        sift otherwise
+          case some
+            link known
+            fork test, block-breaks-in-match(known, in-match)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        link guarded
+        link caught
+        fork test, block-breaks-in-match(guarded, in-match)
+          hold
+            back true
+        sift caught
+          case some
+            link clause
+            fork test, block-breaks-in-match(clause/body, in-match)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link cases
+        link otherwise
+        walk cases
+          take arm
+          fork test, block-breaks-in-match(arm/body, true)
+            hold
+              back true
+        sift otherwise
+          case some
+            link known
+            fork test, block-breaks-in-match(known, true)
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back false
+
+# a loop's label prefix (`"name: "` or `"loopN: "` when named or targeted from inside a
+# `switch`, else `""`), pushed as the innermost
 task open-loop
   take name, like text
+  take body, like list, like statement
   take st, like swift-state
 
   like text
 
   mark private
 
-  save st/loop-count, add(st/loop-count, 1)
-  save label, 'loop{st/loop-count}'
-
   fork test, is-unequal(name, '')
     hold
       save label, camel(name)
-  push(st/loop-labels, label)
-  back label
+      push(st/loop-labels, label)
+      back '{label}: '
+  fork test, block-breaks-in-match(body, false)
+    hold
+      save st/loop-count, add(st/loop-count, 1)
+      save label, 'loop{st/loop-count}'
+      push(st/loop-labels, label)
+      back '{label}: '
+  push(st/loop-labels, '')
+  back ''
 
 # the body of a statement list, a three-statement swap on a plain array written as
 # `swapAt`, and an owned list filled
@@ -5658,7 +5930,27 @@ task emit-let
       # an annotated binding says the case's type (item 1871)
       save st/contextual
         and(is-unequal(annotation, ''), is-case-made(let-init, facts))
+      # propagate throwing closure signature on local bindings instead of crashing with `try!`
+      save local-throws, false
+      sift let-init
+        case closure
+          link ignored-params
+          link ignored-body
+          link ignored-result
+          link init-async
+          fork test
+            and
+              and(not(init-async), value-raises(let-init, st, facts))
+              and(or(is-equal(annotation, ''), type-raises(let-type)), or(or(st/current-throws, is-above(st/guard-depth, 0)), type-raises(let-type)))
+            hold
+              save local-throws, true
+        miss save nothing, 0
+      fork test, local-throws
+        hold
+          save st/slot-throws, true
+          save st/raising-slots/{let-name}, true
       save init-text, emit-expr(let-init, field-scope, st, facts)
+      save st/slot-throws, false
       save st/contextual, false
       back '{word} {vname(let-name)}{annotation} = {init-text}'
     miss back ''
@@ -6241,10 +6533,10 @@ task emit-loop
       link loop-must
       link loop-down
       link loop-label
-      save label, open-loop(loop-label, st)
+      save label-prefix, open-loop(loop-label, loop-body, st)
       save body-text, emit-block(loop-body, add(depth, 1), field-scope, st, facts)
       pop(st/loop-labels)
-      back '{label}: while {emit-expr(loop-cond, field-scope, st, facts)} \{\n{body-text}\n{pad(depth)}\}'
+      back '{label-prefix}while {emit-expr(loop-cond, field-scope, st, facts)} \{\n{body-text}\n{pad(depth)}\}'
     miss back ''
 
 task emit-while
@@ -6316,7 +6608,10 @@ task emit-guard
           # local, so a task of the same name
           # (the console's `error`) is never read in its place (`error/form` wrapped
           # the task as a closure value)
-          add-text(st/bound-names, clause/name)
+          save outer-bound, st/bound-names
+          save catch-bound, copy-texts(outer-bound)
+          add-text(catch-bound, clause/name)
+          save st/bound-names, catch-bound
           save binding, ''
           fork test, has-text(names-in(block-handles(clause/body)), clause/name)
             hold
@@ -6324,6 +6619,7 @@ task emit-guard
                 '{pad(add(depth, 1))}let {camel(clause/name)} = termException(error)\n'
           save handler
             'catch \{\n{binding}{emit-block(clause/body, add(depth, 1), field-scope, st, facts)}\n{pad(depth)}\}'
+          save st/bound-names, outer-bound
         case none
           save nothing, 0
       back 'do \{\n{body-text}\n{pad(depth)}\} {handler}'
@@ -6430,14 +6726,23 @@ task emit-for-each
       link walk-span
       link walk-must
       link walk-label
-      add-text(st/bound-names, walk-item)
+      save outer-bound, st/bound-names
+      save loop-bound, copy-texts(outer-bound)
+      add-text(loop-bound, walk-item)
       fork test, is-unequal(walk-index, '')
         hold
-          add-text(st/bound-names, walk-index)
+          add-text(loop-bound, walk-index)
+      save st/bound-names, loop-bound
+      save outer-plain, st/plain-names
+      save loop-plain, make hash
+      walk outer-plain/keys()
+        take plain-key
+        save loop-plain/{plain-key}, outer-plain/get(plain-key)
       # an inner list of a list of lists that owns it is a plain array, read as one
       fork test, facts/owns-inner-walk(node)
         hold
-          save st/plain-names/{walk-item}, 'read'
+          save loop-plain/{walk-item}, 'read'
+      save st/plain-names, loop-plain
       # a list is a SeedList: walk its backing `.data` (or the plain array). The
       # type is read through an await, so a
       # walk straight over an awaited task's list walks the awaited list's `.data`
@@ -6446,12 +6751,13 @@ task emit-for-each
       save iterable-name, variable-name-of(walk-iterable)
       save is-plain
         or
-          or(and(is-unequal(iterable-name, ''), st/plain-names/has(iterable-name)), owned-path(walk-iterable, facts))
+          or(and(is-unequal(iterable-name, ''), outer-plain/has(iterable-name)), owned-path(walk-iterable, facts))
           is-caught-flow(walk-iterable)
       save mutates-self
         and is-unequal(iterable-name, '')
           has-text(names-in(block-handles(walk-body)), iterable-name)
       save may-mutate, block-mutates-list(walk-body)
+      save step-pad, pad(add(depth, 1))
       # a walk by POSITION over a SeedList when the body may mutate lists (even via
       # an alias, member path, or helper
       # call): bind the SeedList reference once and read `.data.count` each turn so
@@ -6462,15 +6768,17 @@ task emit-for-each
           save walked, '__walked{st/walk-count}'
           save at, '__at{st/walk-count}'
           save st/walk-count, add(st/walk-count, 1)
-          save label, open-loop(walk-label, st)
+          save label-prefix, open-loop(walk-label, walk-body, st)
           save body-text
             emit-block(walk-body, add(depth, 1), field-scope, st, facts)
           pop(st/loop-labels)
-          save index-text, ''
+          save st/bound-names, outer-bound
+          save st/plain-names, outer-plain
+          save index-line, ''
           fork test, is-unequal(walk-index, '')
             hold
-              save index-text, ' let {vname(walk-index)} = {at};'
-          back 'let {walked} = {raw-iterable}\n{pad(depth)}var {at} = 0\n{pad(depth)}{label}: while {at} < {walked}.data.count \{\n{pad(add(depth, 1))}let {vname(walk-item)} = {walked}.data[{at}];{index-text} {at} += 1\n{body-text}\n{pad(depth)}\}'
+              save index-line, '\n{step-pad}let {vname(walk-index)} = {at}'
+          back 'let {walked} = {raw-iterable}\n{pad(depth)}var {at} = 0\n{pad(depth)}{label-prefix}while {at} < {walked}.data.count \{\n{step-pad}let {vname(walk-item)} = {walked}.data[{at}]{index-line}\n{step-pad}{at} += 1\n{body-text}\n{pad(depth)}\}'
       save iterable, ''
       fork test, on-list
         hold
@@ -6494,23 +6802,27 @@ task emit-for-each
         hold
           save at, '__at{st/walk-count}'
           save st/walk-count, add(st/walk-count, 1)
-          save label, open-loop(walk-label, st)
+          save label-prefix, open-loop(walk-label, walk-body, st)
           save body-text
             emit-block(walk-body, add(depth, 1), field-scope, st, facts)
           pop(st/loop-labels)
-          save index-text, ''
+          save st/bound-names, outer-bound
+          save st/plain-names, outer-plain
+          save index-line, ''
           fork test, is-unequal(walk-index, '')
             hold
-              save index-text, ' let {vname(walk-index)} = {at};'
-          back 'var {at} = 0\n{pad(depth)}{label}: while {at} < {iterable}.count \{\n{pad(add(depth, 1))}let {vname(walk-item)} = {iterable}[{at}];{index-text} {at} += 1\n{body-text}\n{pad(depth)}\}'
+              save index-line, '\n{step-pad}let {vname(walk-index)} = {at}'
+          back 'var {at} = 0\n{pad(depth)}{label-prefix}while {at} < {iterable}.count \{\n{step-pad}let {vname(walk-item)} = {iterable}[{at}]{index-line}\n{step-pad}{at} += 1\n{body-text}\n{pad(depth)}\}'
       # a walk that names its INDEX enumerates, lazily
-      save label, open-loop(walk-label, st)
+      save label-prefix, open-loop(walk-label, walk-body, st)
       save body-text, emit-block(walk-body, add(depth, 1), field-scope, st, facts)
       pop(st/loop-labels)
+      save st/bound-names, outer-bound
+      save st/plain-names, outer-plain
       fork test, is-unequal(walk-index, '')
         hold
-          back '{label}: for ({vname(walk-index)}, {vname(walk-item)}) in {iterable}.enumerated() \{\n{body-text}\n{pad(depth)}\}'
-      back '{label}: for {vname(walk-item)} in {iterable} \{\n{body-text}\n{pad(depth)}\}'
+          back '{label-prefix}for ({vname(walk-index)}, {vname(walk-item)}) in {iterable}.enumerated() \{\n{body-text}\n{pad(depth)}\}'
+      back '{label-prefix}for {vname(walk-item)} in {iterable} \{\n{body-text}\n{pad(depth)}\}'
     miss back ''
 
 task arm-binds
@@ -6744,10 +7056,18 @@ task emit-match
           push arms
             '{pad(inner)}default:\n{arm-block(otherwise-of(match-otherwise), arm-depth, field-scope, st, facts)}'
           back 'switch {subject} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
-      # a fork case over a caught TermException: switch on `form`, the record
-      # recovered from `base` by its form
+      # a fork case over a caught TermException: bind carrier once when non-variable,
+      # match `(form, base)` with `let __raised as Target` (never `as!`), and re-throw
+      # in `default:` when unmatched (never `fatalError`)
       fork test, is-above(match-exception-arms/length, 0)
         hold
+          save carrier, subject
+          save carrier-bind, ''
+          fork test, is-equal(variable-name-of(match-subject), '')
+            hold
+              save st/carrier-count, add(st/carrier-count, 1)
+              save carrier, '__carrier{st/carrier-count}'
+              save carrier-bind, 'let {carrier} = {subject}\n{pad(depth)}'
           save arms, make list
           walk match-cases
             take arm
@@ -6783,29 +7103,41 @@ task emit-match
             save st/bound-names, outer-bound
             save read-names, names-in(block-handles(arm/body))
             save lines, make list
+            save reads-link, false
             walk arm-locals(all-fields, arm-binds(arm))
               take one
               fork test, has-text(read-names, one/local)
                 hold
                   fork test, has-text(link-names, one/field)
                     hold
+                      save reads-link, true
                       push lines
-                        '{pad(arm-depth)}let {camel(one/local)} = ({subject}.base as! {pascal(arm/label)}).link.{camel(one/field)}'
+                        '{pad(arm-depth)}let {camel(one/local)} = __raised.link.{camel(one/field)}'
                     miss
                       push lines
-                        '{pad(arm-depth)}let {camel(one/local)} = {subject}.{camel(one/field)}'
+                        '{pad(arm-depth)}let {camel(one/local)} = {carrier}.{camel(one/field)}'
             push(lines, body-text)
+            save base-pattern, '_'
+            fork test, reads-link
+              hold
+                save base-pattern, 'let __raised as {pascal(arm/label)}'
             push arms
-              '{pad(inner)}case {json-quote(swift-raised-form(arm/label))}{swift-identity-guard(subject, arm-identity)}:\n{join-texts(lines, '\n')}'
+              '{pad(inner)}case ({json-quote(swift-raised-form(arm/label))}, {base-pattern}){swift-identity-guard(carrier, arm-identity)}:\n{join-texts(lines, '\n')}'
           sift match-otherwise
             case some
               link other
               push arms
                 '{pad(inner)}default:\n{arm-block(other, arm-depth, field-scope, st, facts)}'
             case none
-              push arms
-                '{pad(inner)}default:\n{pad(arm-depth)}fatalError("\\({subject}.form): \\({subject}.note)")'
-          back 'switch {subject}.form \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+              fork test, or(st/current-throws, is-above(st/guard-depth, 0))
+                hold
+                  push arms
+                    '{pad(inner)}default:\n{pad(arm-depth)}throw {carrier}'
+                miss
+                  mark-need(st, 'exception')
+                  push arms
+                    '{pad(inner)}default:\n{pad(arm-depth)}termUnhandled({carrier})'
+          back '{carrier-bind}switch ({carrier}.form, {carrier}.base) \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
       # a `fork case` over a TEXT subject: the labels are string values, matched by
       # literal
       fork test, is-equal(kind-of-node(match-subject), 'string')
@@ -7033,14 +7365,14 @@ task emit-case-arm
             hold
               back '{pad(inner)}case .{camel(label)}:\n{body-text}'
           save lines, make list
-          fork test, keep
-            hold
-              push lines
-                '{pad(arm-depth)}defer \{ if isKnownUniquelyReferenced(&__node) \{ {spare-name(held/form)} = __node \} \}'
           walk reads
             take field
             push lines
               '{pad(arm-depth)}let {camel(local-of(locals, field))} = __node.{camel(field)}'
+          fork test, keep
+            hold
+              push lines
+                '{pad(arm-depth)}if isKnownUniquelyReferenced(&__node) \{ {spare-name(held/form)} = __node \}'
           push(lines, body-text)
           save word, 'let'
           fork test, keep
@@ -7379,6 +7711,7 @@ task emit-function
         hold
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
+      save previous-declared-generics, st/declared-generics
       save st/erased-vars, fn-erased-vars
       save generics, generic-clause(node, st, facts)
       save escaping, escaping-params(node)
@@ -7495,12 +7828,17 @@ task emit-function
         take contig
         save plain/{contig}, 'write'
       save st/plain-names, plain
+      save previous-async, st/current-async
+      save previous-throws, st/current-throws
+      save previous-bound, st/bound-names
+      save previous-result, st/current-result
       save async-mark, ''
       fork test, read async
         hold
           save async-mark, ' async'
+      save st/current-async, read async
       save throws-mark, ''
-      fork test, or(facts/throwing/has(fn-name), body-throws(fn-body))
+      fork test, or(facts/throwing/has(fn-name), body-throws-with(fn-body, facts/is-proven))
         hold
           save throws-mark, ' throws'
         miss
@@ -7617,6 +7955,11 @@ task emit-function
       save st/raising-slots, previous-slots-raising
       save st/current-assigned, previous-assigned
       save st/fn-returns-array, previous-returns-array
+      save st/current-async, previous-async
+      save st/current-throws, previous-throws
+      save st/bound-names, previous-bound
+      save st/current-result, previous-result
+      save st/declared-generics, previous-declared-generics
       save st/plain-names, previous-plain
       save st/owned-names, previous-owned
       save st/contiguous-names, previous-contiguous
@@ -7723,9 +8066,9 @@ task emit-form
             take param
             fork test, has-number(keys, at)
               hold
-                push(heads, '{to-upper-case(param)}: Hashable')
+                push(heads, '{pascal(param)}: Hashable')
               miss
-                push(heads, to-upper-case(param))
+                push(heads, pascal(param))
             save at, add(at, 1)
           save generics, '\<{join-texts(heads, ', ')}\>'
       save inner, add(depth, 1)
@@ -7767,6 +8110,7 @@ task emit-form
               save assigns, make list
               save builds, make list
               save passes, make list
+              save recursive-fields, make list
               walk held/fields
                 take field
                 fork test, swift-is-erased-type(field/type, facts/inspect-forms, erased-vars)
@@ -7778,18 +8122,43 @@ task emit-form
                     make(some, field/type)
                     st
                     facts
+                fork test, is-equal(named-of(make(some, field/type)), form-name)
+                  hold
+                    push(recursive-fields, field-text)
                 push(fields, '{pad(inner)}var {field-text}: {type-text}')
                 push params
                   '{field-text}: {swift-type(make(some, field/type), st, facts)}'
                 push(assigns, 'self.{field-text} = {field-text}')
                 push(builds, '{pad(inner)}node.{field-text} = {field-text}')
                 push(passes, '{field-text}: {field-text}')
+              save empty-case, ''
+              walk form-variants
+                take variant
+                fork test, and(is-equal(empty-case, ''), is-equal(variant/fields/length, 0))
+                  hold
+                    save empty-case, camel(variant/name)
+              save deinit-block, ''
+              fork test, and(is-unequal(empty-case, ''), is-above(recursive-fields/length, 0))
+                hold
+                  save self-drains, make list
+                  save cur-drains, make list
+                  save step-pad, pad(add(inner, 1))
+                  save body-pad, pad(add(inner, 2))
+                  save label-camel, camel(held/label)
+                  walk recursive-fields
+                    take rec-field
+                    push self-drains
+                      '{step-pad}if case var .{label-camel}(__next) = self.{rec-field} \{ self.{rec-field} = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \}'
+                    push cur-drains
+                      '{body-pad}if case var .{label-camel}(__next) = __cur.{rec-field} \{ __cur.{rec-field} = .{empty-case}; if isKnownUniquelyReferenced(&__next) \{ __work.append(__next) \} \}'
+                  save deinit-block
+                    '\n{pad(inner)}deinit \{\n{step-pad}var __work: [{held/name}] = []\n{join-texts(self-drains, '\n')}\n{step-pad}while let __cur = __work.popLast() \{\n{join-texts(cur-drains, '\n')}\n{step-pad}\}\n{pad(inner)}\}'
               save param-text, join-texts(params, ', ')
               save parts, make list
               push parts
                 'enum {pascal(form-name)} \{\n{join-texts(own, '\n')}\n{pad(depth)}\}'
               push parts
-                'final class {held/name} \{\n{join-texts(fields, '\n')}\n{pad(inner)}init({param-text}) \{ {join-texts(assigns, '; ')} \}\n{pad(depth)}\}'
+                'final class {held/name} \{\n{join-texts(fields, '\n')}\n{pad(inner)}init({param-text}) \{ {join-texts(assigns, '; ')} \}{deinit-block}\n{pad(depth)}\}'
               push parts
                 '// a node built in the one a match kept (`spare`), which nothing else holds, or a new one\n{pad(depth)}@inline(__always) func termNode{held/name}(_ spare: inout {held/name}?, {param-text}) -> {held/name} \{\n{pad(inner)}guard let node = spare else \{ return {held/name}({join-texts(passes, ', ')}) \}\n{pad(inner)}spare = nil\n{join-texts(builds, '\n')}\n{pad(inner)}return node\n{pad(depth)}\}'
               back join-texts(parts, '\n\n{pad(depth)}')
@@ -7874,21 +8243,56 @@ task emit-mask
         hold
           save inherits, ': {join-texts(supers, ', ')}'
       save methods, make list
+      # emit associatedtype declarations for mask type parameters (`mask-heads`)
+      walk mask-heads
+        take head
+        save bound-names, make list
+        walk head/bounds
+          take bound
+          push(bound-names, pascal(bound/mask))
+        fork test, and(is-equal(bound-names/length, 0), is-unequal(head/need, ''))
+          hold
+            push(bound-names, pascal(head/need))
+        save constraint, ''
+        fork test, is-above(bound-names/length, 0)
+          hold
+            save constraint, ': {join-texts(bound-names, ' & ')}'
+        push(methods, '{pad(add(depth, 1))}associatedtype {pascal(head/name)}{constraint}')
+      save sample-target, ''
       fork test, facts/instance-targets/has(mask-name)
         hold
           save targets, facts/instance-targets/get(mask-name)
           fork test, is-above(targets/length, 0)
             hold
-              save target, get(targets, 0)
+              save sample-target, get(targets, 0)
+      fork test, is-above(mask-tasks/length, 0)
+        hold
+          walk mask-tasks
+            take mask-entry
+            save sample-fn, make none
+            fork test, is-unequal(sample-target, '')
+              hold
+                save key, '{sample-target}:{mask-entry/name}'
+                fork test, facts/impl-fn/has(key)
+                  hold
+                    save found, facts/impl-fn/get(key)
+                    save sample-fn, make some, found
+            save line, protocol-method-from-task(mask-entry, mask-name, sample-fn, st, facts)
+            fork test, is-unequal(line, '')
+              hold
+                push(methods, '{pad(add(depth, 1))}{line}')
+        miss
+          fork test, is-unequal(sample-target, '')
+            hold
               walk mask-methods
                 take method
-                save key, '{target}:{method}'
+                save key, '{sample-target}:{method}'
                 save fn, make none
                 fork test, facts/impl-fn/has(key)
                   hold
                     save found, facts/impl-fn/get(key)
                     save fn, make some, found
-                save line, protocol-method(fn, target, mask-name, st, facts)
+                save line, protocol-method(fn, sample-target, mask-name, st, facts)
                 fork test, is-unequal(line, '')
                   hold
                     push(methods, '{pad(add(depth, 1))}{line}')
@@ -7926,10 +8330,11 @@ task extension-block
     fork test, is-unequal(line, '')
       hold
         push(methods, '{pad(add(depth, 1))}{line}')
+  save target-type, swift-target-type(target, facts/opaque)
   fork test, is-above(methods/length, 0)
     hold
-      back 'extension {pascal(target)}: {pascal(mask)} \{\n{join-texts(methods, '\n')}\n{pad(depth)}\}'
-  back 'extension {pascal(target)}: {pascal(mask)} \{\}'
+      back 'extension {target-type}: {pascal(mask)} \{\n{join-texts(methods, '\n')}\n{pad(depth)}\}'
+  back 'extension {target-type}: {pascal(mask)} \{\}'
 
 # an instance's extensions: one for its own mask, and one for each ancestor it
 # carries, with the tasks that ancestor
@@ -8005,8 +8410,7 @@ task emit-statement-in
       back emit-match(node, depth, field-scope, st, facts)
     case if
       back emit-if(node, depth, field-scope, st, facts)
-    # labelled, because a bare `break` inside a `switch` arm leaves the switch and
-    # not the loop
+    # labelled only when named or when the enclosing loop carried a label
     case break
       link break-label
       fork test, is-unequal(break-label, '')
@@ -8014,7 +8418,10 @@ task emit-statement-in
           back 'break {camel(break-label)}'
       fork test, is-above(st/loop-labels/length, 0)
         hold
-          back 'break {get(st/loop-labels, subtract(st/loop-labels/length, 1))}'
+          save top-label, get(st/loop-labels, subtract(st/loop-labels/length, 1))
+          fork test, is-unequal(top-label, '')
+            hold
+              back 'break {top-label}'
       back 'break'
     case continue
       link continue-label
@@ -8023,7 +8430,10 @@ task emit-statement-in
           back 'continue {camel(continue-label)}'
       fork test, is-above(st/loop-labels/length, 0)
         hold
-          back 'continue {get(st/loop-labels, subtract(st/loop-labels/length, 1))}'
+          save top-label, get(st/loop-labels, subtract(st/loop-labels/length, 1))
+          fork test, is-unequal(top-label, '')
+            hold
+              back 'continue {top-label}'
       back 'continue'
     case exit
       back 'exit(0)'

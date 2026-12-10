@@ -1,0 +1,1441 @@
+note 'hardening regression tests for sole/linear/loans, effects/slot-raises, purity, async resolution, missing waits, supervision, lost writes, instance search, disambiguation, and cubical ap'
+
+load @term/base/list
+  find list
+  find contains
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find severity
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/compile/node
+  find expression
+  find statement
+  find type
+  find generic-param
+  find function-param
+
+load @term/compiler/check/checker-switches
+  find checker-switches
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/check/sole-spending
+  find check-sole-uses
+  find check-sole-generics
+
+load @term/compiler/check/sole-holding
+  find check-sole-earned
+
+load @term/compiler/check/effects
+  find check-effects
+  find raise-sets-of
+  find check-slot-raises
+
+load @term/compiler/check/purity
+  find purity
+  find length-keeping-functions
+
+load @term/compiler/check/async-resolve
+  find resolve-async
+  find check-async-arguments
+
+load @term/compiler/check/async-slots
+  find async-slots
+
+load @term/compiler/check/missing-wait-refusals
+  find promise-text
+  find check-missing-waits
+
+load @term/compiler/check/supervise
+  find check-supervision
+
+load @term/compiler/check/lost-writes
+  find warn-lost-collection-writes
+
+load @term/compiler/check/instance-search
+  find build-search-table
+  find resolve-instance
+  find instance-goal
+  find local-bound
+
+load @term/compiler/check/disambiguate
+  find disambiguate
+  find file-scope
+
+load @term/compiler/check/cubical
+  find ap
+  find make-ivar
+  find make-loop
+  find make-constant
+  find cubical-term
+  find interval
+
+form parsed-program
+  link ok, like boolean
+  link frontend-errors, like number
+  link program, like list, like statement
+  link diagnostics, like list, like diagnostic
+
+task default-switches
+  like checker-switches
+
+  back
+    make checker-switches
+      bind await-outside, true
+      bind seam, false
+      bind strict, false
+      bind ambiguous, true
+      bind widths, false
+
+task parse-and-infer
+  take source-text, like text
+
+  like parsed-program
+
+  save file-name, '/pkg/code/main.term'
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+  fork test, not(parsed/ok)
+    hold
+      back
+        make parsed-program
+          bind ok, false
+          bind frontend-errors, parsed/diagnostics/length
+          bind program, make list
+          bind diagnostics, parsed/diagnostics
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed/tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save built, mill-tree(expanded, file-name, no-role, false)
+  fork test, not(built/ok)
+    hold
+      back
+        make parsed-program
+          bind ok, false
+          bind frontend-errors, built/diagnostics/length
+          bind program, make list
+          bind diagnostics, built/diagnostics
+  save no-groups, make hash
+  save no-scope, make none
+  save no-only, make none
+  save resolved, resolve-program(built/program, file-name, no-groups, no-scope, no-only)
+  save no-profile, make none
+  save infer-groups, make hash
+  save checked
+    infer-program built/program
+      file-name
+      false
+      no-only
+      default-switches()
+      no-profile
+      infer-groups
+  save front-errors, 0
+  walk resolved
+    take item
+    fork test, is-unequal(item/severity, make severity/warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  walk checked/diagnostics
+    take item
+    fork test, is-unequal(item/severity, make severity/warning)
+      hold
+        save front-errors, add(front-errors, 1)
+  back
+    make parsed-program
+      bind ok, is-equal(front-errors, 0)
+      bind frontend-errors, front-errors
+      bind program, checked/program
+      bind diagnostics, checked/diagnostics
+
+task parse-and-mill
+  take source-text, like text
+
+  like parsed-program
+
+  save file-name, '/pkg/code/main.term'
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+  fork test, not(parsed/ok)
+    hold
+      back
+        make parsed-program
+          bind ok, false
+          bind frontend-errors, parsed/diagnostics/length
+          bind program, make list
+          bind diagnostics, parsed/diagnostics
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed/tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save built, mill-tree(expanded, file-name, no-role, false)
+  back
+    make parsed-program
+      bind ok, built/ok
+      bind frontend-errors, built/diagnostics/length
+      bind program, built/program
+      bind diagnostics, built/diagnostics
+
+task has-diagnostic-code
+  take diagnostics, like list, like diagnostic
+  take code, like text
+
+  like boolean
+
+  walk diagnostics
+    take item
+    fork test, is-equal(item/name, code)
+      hold
+        back true
+  back false
+
+task has-diagnostic-message
+  take diagnostics, like list, like diagnostic
+  take snippet, like text
+
+  like boolean
+
+  walk diagnostics
+    take item
+    fork test, text-contains(item/message, snippet)
+      hold
+        back true
+  back false
+
+# ============================================================================
+# 1. P3-C2 remaining & P3-C3 & P3-m1/m2: sole-spending + sole-holding
+# ============================================================================
+
+test 'P3-C2: local-only loan conflict without top-level sole or loan signature is caught'
+  host source
+    role code
+      form loan
+        head a
+        link value, like a
+
+      form loan-mut
+        head a
+        link value, like a
+
+      form box
+        link count, like number
+
+      task run
+        like number
+        save holder
+          make box
+            bind count, 1
+        save shared-ref
+          make loan
+            bind value, read holder
+        save exclusive-ref
+          make loan-mut
+            bind value, read holder
+        save first, read shared-ref/value/count
+        save second, read exclusive-ref/value/count
+        send back, add(first, second)
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-sole-uses(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'sole-reused')
+
+test 'P3-C2: member write through immutable shared loan is refused, while loan-mut passes'
+  host bad-source
+    role code
+      form loan
+        head a
+        link value, like a
+
+      form permit
+        mark sole
+        link note, like text
+
+      task bad-write
+        take borrowed, like loan, like permit
+        like void
+        save borrowed/value/note, 'mutated'
+
+      task run
+        like void
+        save item
+          make permit
+            bind note, 'clean'
+        save shared-ref
+          make loan
+            bind value, read item
+        bad-write(shared-ref)
+  host bad-inferred, parse-and-infer(bad-source)
+  want hold, is-equal(bad-inferred/frontend-errors, 0)
+  host bad-issues, check-sole-uses(bad-inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(bad-issues, 'sole-reused')
+  want hold, has-diagnostic-message(bad-issues, 'immutable shared')
+
+  host good-source
+    role code
+      form loan-mut
+        head a
+        link value, like a
+
+      form permit
+        mark sole
+        link note, like text
+
+      task good-write
+        take borrowed, like loan-mut, like permit
+        like void
+        save borrowed/value/note, 'updated'
+
+      task run
+        like void
+        save item
+          make permit
+            bind note, 'clean'
+        save exclusive-ref
+          make loan-mut
+            bind value, read item
+        good-write(exclusive-ref)
+  host good-inferred, parse-and-infer(good-source)
+  want hold, is-equal(good-inferred/frontend-errors, 0)
+  host good-issues, check-sole-uses(good-inferred/program, '/pkg/code/main.term')
+  want hold, is-equal(good-issues/length, 0)
+
+test 'P3-C2: member write on owner while actively borrowed or after move is refused'
+  host borrowed-write
+    role code
+      form loan
+        head a
+        link value, like a
+
+      form permit
+        mark sole
+        link note, like text
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'orig'
+        save shared-ref
+          make loan
+            bind value, read item
+        save item/note, 'clobbered'
+        send back, read shared-ref/value/note
+  host b-inf, parse-and-infer(borrowed-write)
+  want hold, is-equal(b-inf/frontend-errors, 0)
+  host b-issues, check-sole-uses(b-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(b-issues, 'sole-reused')
+
+  host moved-write
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'orig'
+        save taken, consume(item)
+        save item/note, 'after-move'
+        send back, taken
+  host m-inf, parse-and-infer(moved-write)
+  want hold, is-equal(m-inf/frontend-errors, 0)
+  host m-issues, check-sole-uses(m-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(m-issues, 'sole-reused')
+
+test 'P3-C3: nested task capturing sole cannot be invoked twice, succeeds when invoked once'
+  host bad-nested
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'secret'
+        task drop-it
+          like text
+          send back, consume(item)
+        save first, drop-it()
+        send back, drop-it()
+  host b-inf, parse-and-infer(bad-nested)
+  want hold, is-equal(b-inf/frontend-errors, 0)
+  host b-issues, check-sole-uses(b-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(b-issues, 'sole-reused')
+
+  host ok-nested
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'secret'
+        task drop-it
+          like text
+          send back, consume(item)
+        send back, drop-it()
+  host o-inf, parse-and-infer(ok-nested)
+  want hold, is-equal(o-inf/frontend-errors, 0)
+  host o-issues, check-sole-uses(o-inf/program, '/pkg/code/main.term')
+  want hold, is-equal(o-issues/length, 0)
+
+test 'P3-C3: closure lexical shadowing later in body cannot hide earlier sole capture'
+  host source
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'outer'
+        save runner
+          task
+            like text
+            save out, consume(item)
+            save item, 0
+            send back, out
+        save first, runner()
+        send back, runner()
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-sole-uses(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'sole-reused')
+
+test 'P3-C3: one-shot closure passed to reusable task parameter or returned as plain task is refused'
+  host param-escape
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task call-twice
+        take runner
+          like task
+            like text
+        like text
+        save first, runner()
+        send back, runner()
+
+      task run
+        like text
+        save item
+          make permit
+            bind note, 'once'
+        save closure-task
+          task
+            like text
+            send back, consume(item)
+        send back, call-twice(closure-task)
+  host p-inf, parse-and-infer(param-escape)
+  want hold, is-equal(p-inf/frontend-errors, 0)
+  host p-issues, check-sole-uses(p-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(p-issues, 'sole-reused')
+
+  host return-escape
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      task consume
+        take item, like permit
+        like text
+        send back, read item/note
+
+      task leak-closure
+        like task
+          like text
+        save item
+          make permit
+            bind note, 'once'
+        send back
+          task
+            like text
+            send back, consume(item)
+  host r-inf, parse-and-infer(return-escape)
+  want hold, is-equal(r-inf/frontend-errors, 0)
+  host r-issues, check-sole-uses(r-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(r-issues, 'sole-reused')
+
+test 'P3-C3: strict linear value dropped via throw, labeled break, match destructuring, or list clear is refused'
+  host throw-drop
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task run
+        like text
+        save ticket
+          make once
+            bind value, 't1'
+        halt 'aborted'
+  host t-inf, parse-and-infer(throw-drop)
+  want hold, is-equal(t-inf/frontend-errors, 0)
+  host t-issues, check-sole-uses(t-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(t-issues, 'sole-reused')
+
+  host break-drop
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task consume-ticket
+        take ticket, like once, like text
+        like text
+        send back, read ticket/value
+
+      task run
+        like number
+        save outer-count, 0
+        walk test, name outer
+          hook test, is-below(outer-count, 2)
+          hook hold
+            save ticket
+              make once
+                bind value, 'loop-ticket'
+            save inner-count, 0
+            walk test
+              hook test, is-below(inner-count, 2)
+              hook hold
+                turn out, name outer
+            save ignored, consume-ticket(ticket)
+            save outer-count, add(outer-count, 1)
+        send back, outer-count
+  host b-inf, parse-and-infer(break-drop)
+  want hold, is-equal(b-inf/frontend-errors, 0)
+  host b-issues, check-sole-uses(b-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(b-issues, 'sole-reused')
+
+  host match-drop
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      form wrapped
+        mark sole
+        case full
+          link item, like once, like text
+        case empty
+
+      task run
+        like text
+        save box
+          make full
+            bind item
+              make once
+                bind value, 'inside'
+        sift box
+          case full
+            link inner
+            send back, 'dropped-inner'
+          case empty
+            send back, 'empty'
+  host m-inf, parse-and-infer(match-drop)
+  want hold, is-equal(m-inf/frontend-errors, 0)
+  host m-issues, check-sole-uses(m-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(m-issues, 'sole-reused')
+
+  host clear-drop
+    role code
+      form once
+        head a
+        mark sole
+        link value, like a
+
+      task run
+        take tickets, like list, like once, like text
+        like void
+        tickets/clear()
+  host c-inf, parse-and-infer(clear-drop)
+  want hold, is-equal(c-inf/frontend-errors, 0)
+  host c-issues, check-sole-uses(c-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(c-issues, 'sole-reused')
+  want hold, has-diagnostic-message(c-issues, 'clear')
+
+test 'P3-C3 & P3-m1: sole-holding rejects sole+shared, function field holding sole, and diamond cycles'
+  host dual-marked
+    role code
+      form broken
+        mark sole
+        mark shared
+        link note, like text
+  host d-inf, parse-and-infer(dual-marked)
+  want hold, is-equal(d-inf/frontend-errors, 0)
+  host d-issues, check-sole-earned(d-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(d-issues, 'sole-unearned')
+
+  host fn-field
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      form carrier
+        link produce
+          like task
+            like permit
+  host f-inf, parse-and-infer(fn-field)
+  want hold, is-equal(f-inf/frontend-errors, 0)
+  host f-issues, check-sole-earned(f-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(f-issues, 'sole-unearned')
+
+  host diamond
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      form leaf
+        link item, like permit
+
+      form branch-one
+        link child, like leaf
+
+      form branch-two
+        link child, like leaf
+
+      form top-node
+        link left, like branch-one
+        link right, like branch-two
+  host dm-inf, parse-and-infer(diamond)
+  want hold, is-equal(dm-inf/frontend-errors, 0)
+  host dm-issues, check-sole-earned(dm-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(dm-issues, 'sole-unearned')
+
+test 'P3-C3 & P3-m2: check-sole-generics rejects SharedBox<loan<Permit>>, loan<SharedBox<Permit>>, and local shared-box'
+  host nested-loans
+    role code
+      form loan
+        head a
+        link value, like a
+
+      form permit
+        mark sole
+        link note, like text
+
+      form shared-box
+        head a
+        mark shared
+        link item, like a
+
+      task bad-one
+        take x, like shared-box, like loan, like permit
+        like number
+        send back, 0
+
+      task bad-two
+        take y, like loan, like shared-box, like permit
+        like number
+        send back, 0
+  host nl-inf, parse-and-infer(nested-loans)
+  want hold, is-equal(nl-inf/frontend-errors, 0)
+  host nl-issues, check-sole-generics(nl-inf/program, '/pkg/code/main.term')
+  want hold, is-above(nl-issues/length, 1)
+  want hold, has-diagnostic-code(nl-issues, 'sole-generic')
+
+  host local-shared
+    role code
+      form permit
+        mark sole
+        link note, like text
+
+      form shared-box
+        head a
+        mark shared
+        link item, like a
+
+      task sneak
+        like number
+        save item
+          make permit
+            bind note, 'local'
+        save box
+          make shared-box
+            bind item, read item
+        send back, 1
+  host ls-inf, parse-and-infer(local-shared)
+  want hold, is-equal(ls-inf/frontend-errors, 0)
+  host ls-issues, check-sole-generics(ls-inf/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(ls-issues, 'sole-generic')
+
+# ============================================================================
+# 2. P3-C4 & P3-M1: effects.term
+# ============================================================================
+
+test 'P3-C4: nested raising task, closure local alias, 2-hop alias, array/map/positional slots, and closure in guard'
+  host slot-exploits
+    role code
+      form holder
+        link callback
+          like task
+            like void
+
+      task register
+        take callback
+          like task
+            like void
+        like holder
+        send back
+          make holder
+            bind callback, read callback
+
+      task register-all
+        take callbacks
+          like list
+            like task
+              like void
+        like number
+        send back, read callbacks/length
+
+      task via-local-and-two-hop
+        like holder
+        save first-cb
+          task
+            like void
+            halt 'boom-local'
+        save second-cb, read first-cb
+        send back, register(second-cb)
+
+      task via-nested-task
+        like holder
+        task nested-raiser
+          like void
+          halt 'boom-nested'
+        send back, register(nested-raiser)
+
+      task via-array-literal
+        like number
+        save items
+          make list
+            task
+              like void
+              halt 'boom-array'
+        send back, register-all(items)
+
+      task via-positional-record
+        like holder
+        send back
+          make holder
+            task
+              like void
+              halt 'boom-positional'
+
+      task closure-in-guard
+        like task
+          like void
+        save runner
+          task
+            like void
+            save nothing, 0
+        fork
+          mark unsafe
+          save runner
+            task
+              like void
+              halt 'boom-in-guard'
+        halt take
+          take problem
+          save skipped, 0
+        send back, read runner
+  host inferred, parse-and-infer(slot-exploits)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host slot-issues, check-slot-raises(inferred/program)
+  want hold, has-diagnostic-code(slot-issues, 'raise-escapes-slot')
+  want hold, is-above(slot-issues/length, 3)
+
+  host raised, raise-sets-of(inferred/program, make list)
+  want hold, raised/raises/has('closure-in-guard')
+  want hold, contains(raised/raises/get('closure-in-guard'), 'failure')
+  want hold, raised/raises/has('via-nested-task')
+  want hold, contains(raised/raises/get('via-nested-task'), 'failure')
+
+test 'P3-C4: handle-escapes-in does not clear escaping inside closure waiter'
+  host waiter-source
+    role code
+      form handle
+        head a
+        link value, like a
+
+      task handle_wait
+        mark async
+        take job, like handle, like text
+        like text
+        send back, read job/value
+
+      task spawn
+        take work
+          like task
+            mark async
+            like text
+        like handle, like text
+        send back
+          make handle
+            bind value, 'ok'
+
+      task fetch
+        mark async
+        like text
+        halt 'boom'
+
+      task leak-waiter
+        like task
+          mark async
+          like text
+        save job
+          spawn
+            task
+              mark async
+              like text
+              send back, fetch()
+        send back
+          task
+            mark async
+            like text
+            send back, handle_wait(job)
+  host inferred, parse-and-infer(waiter-source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-slot-raises(inferred/program)
+  want hold, has-diagnostic-code(issues, 'handle-escapes')
+
+test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync task, and template'
+  host source
+    role code
+      task fetch-text
+        mark async
+        like text
+        send back, 'ok'
+
+      task bad-guard
+        like text
+        fork
+          mark unsafe
+          send back, wait fetch-text()
+        halt take
+          take problem
+          send back, wait fetch-text()
+
+      task bad-closure
+        mark async
+        like task
+          like text
+        send back
+          task
+            like text
+            send back, wait fetch-text()
+
+      task bad-nested
+        mark async
+        like text
+        task inner-sync
+          like text
+          send back, wait fetch-text()
+        send back, inner-sync()
+
+      task bad-template
+        like text
+        send back, 'value={wait fetch-text()}'
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-effects(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'effect-error')
+  want hold, is-above(issues/length, 4)
+
+# ============================================================================
+# 3. P3-C5 & P5-C6 purity companion: purity.term
+# ============================================================================
+
+test 'P3-C5 & P5-C6: purity blocks shared global alias writes, dock tear-offs, impure binds, and HOF callbacks'
+  host source
+    role code
+      dock load
+        load 'node:fs', name fs
+
+      form counter-box
+        mark shared
+        link count, like number
+
+      bind opaque-ff
+        take value, like number
+        like number
+        case node
+          text 'Date.now() + $value'
+
+      bind bit-and
+        take left, like number
+        take right, like number
+        like number
+        case node
+          text '($left & $right)'
+
+      host global-box
+        make counter-box
+          bind count, 0
+
+      host global-number, 0
+
+      task bump-via-alias
+        like number
+        save local-ref, read global-box
+        save local-ref/count, 9
+        send back, read local-ref/count
+
+      task call-callback
+        take runner
+          like task
+            take path, like text
+            like void
+        take path, like text
+        like void
+        runner(path)
+
+      task tearoff-impure
+        take path, like text
+        like void
+        call-callback(read fs/unlink-sync, path)
+
+      task uses-impure-bind
+        take value, like number
+        like number
+        send back, opaque-ff(value)
+
+      task uses-pure-bind
+        take value, like number
+        like number
+        send back, bit-and(value, 7)
+
+      task writes-global-number
+        take items, like list, like number
+        like list, like number
+        save global-number, 42
+        send back, items
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host answer, purity(inferred/program)
+  want hold, not(contains(answer/pure, 'bump-via-alias'))
+  want hold, not(contains(answer/pure, 'tearoff-impure'))
+  want hold, not(contains(answer/pure, 'uses-impure-bind'))
+  want hold, contains(answer/pure, 'uses-pure-bind')
+  host keepers, length-keeping-functions(inferred/program, answer/pure, make(list), make(list))
+  want hold, not(contains(keepers, 'writes-global-number'))
+
+# ============================================================================
+# 4. P3-M2: async-resolve.term & async-slots.term
+# ============================================================================
+
+test 'P3-M2: async-resolve catches non-bare async callback expressions and generic sync callbacks'
+  host source
+    role code
+      task work-async
+        mark async
+        like number
+        send back, 1
+
+      task make-async-cb
+        like task
+          mark async
+          like number
+        send back, work-async
+
+      task run-sync
+        head t
+        take callback
+          like task
+            like t
+        like t
+        send back, callback()
+
+      task bad-expr-arg
+        like number
+        send back, run-sync(make-async-cb())
+
+      task bad-generic-arg
+        like number
+        send back, run-sync(work-async)
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host resolved-program, resolve-async(inferred/program)
+  host issues, check-async-arguments(resolved-program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'async-in-sync-slot')
+  want hold, is-above(issues/length, 1)
+
+test 'P3-M2: async-slots marks closures inside array literals handed to async list slots'
+  host source
+    role code
+      task run-all
+        mark async
+        take handlers
+          like list
+            like task
+              mark async
+              like number
+        like number
+        send back, read handlers/length
+
+      task driver
+        mark async
+        like number
+        save handlers
+          make list
+            task
+              like number
+              send back, 7
+        send back, run-all(handlers)
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host updated, async-slots(inferred/program)
+  save found-async-closure, false
+  walk updated
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, 'driver')
+          hold
+            walk body
+              take line
+              sift line
+                case let
+                  sift init
+                    case array
+                      walk items
+                        take item
+                        sift item
+                          case closure
+                            fork test, read async
+                              hold
+                                save found-async-closure, true
+                          miss turn next
+                    miss turn next
+                miss turn next
+      miss turn next
+  want hold, found-async-closure
+
+# ============================================================================
+# 5. P3-M3 & S6-M4: missing-wait-refusals, supervise, lost-writes
+# ============================================================================
+
+test 'P3-M3 & S6-M4: promise-text handles escaped backslashes and missing-wait isolates branch scopes'
+  want hold, not(promise-text('foo\\'))
+  want hold, promise-text('Promise.resolve("foo\\\\")')
+
+  host source
+    role code
+      dock load
+        load 'node:fs/promises', name fs-promises
+
+      task branch-isolated
+        mark async
+        take flag, like boolean
+        like void
+        fork test, read flag
+          hold
+            save fs-promises, 1
+        save ignored, fs-promises/read-file('a.txt')
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-missing-waits(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'missing-wait')
+
+test 'P3-M3: supervise inherits enclosing params and checks named quiet worker tasks'
+  host source
+    role code
+      form child
+        case worker
+          link name, like text
+          link run
+            like task
+              like void
+
+      task quiet-named-worker
+        like void
+        save count, 1
+
+      task make-named-child
+        like child
+        send back
+          make worker
+            bind name, 'quiet-one'
+            bind run, quiet-named-worker
+
+      task make-param-child
+        take risky
+          like task
+            like void
+            halt failure
+        like child
+        send back
+          make worker
+            bind name, 'param-one'
+            bind run
+              task
+                like void
+                risky()
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, check-supervision(inferred/program, '/pkg/code/main.term')
+  want hold, is-equal(issues/length, 1)
+  want hold, has-diagnostic-message(issues, 'quiet-one')
+
+test 'P3-M3: lost-writes catches writes in closures and recognizes map/positional holders'
+  host source
+    role code
+      form box
+        link items, like list, like number
+
+      task lost-in-closure
+        take items, like list, like number
+        like void
+        save runner
+          task
+            like void
+            items/push(1)
+        runner()
+
+      task kept-in-positional
+        take items, like list, like number
+        like box
+        items/push(1)
+        send back
+          make box
+            read items
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(inferred/frontend-errors, 0)
+  host issues, warn-lost-collection-writes(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-message(issues, 'lost-in-closure')
+  want hold, not(has-diagnostic-message(issues, 'kept-in-positional'))
+
+# ============================================================================
+# 6. P2-M2: instance-search.term
+# ============================================================================
+
+test 'P2-M2: open type inside container is not cached and diamond ambiguity is refused'
+  host diamond-source
+    role code
+      mask base-mask
+        task tag
+          take self
+          like number
+
+      mask left-mask
+        like base-mask
+        task left-tag
+          take self
+          like number
+
+      mask right-mask
+        like base-mask
+        task right-tag
+          take self
+          like number
+
+      form item
+        link value, like number
+
+      wear item, mask left-mask
+        task left-tag
+          take self
+          like number
+          send back, 1
+
+      wear item, mask right-mask
+        task right-tag
+          take self
+          like number
+          send back, 2
+  host milled, parse-and-mill(diamond-source)
+  want hold, milled/ok
+  save open-table, build-search-table(milled/program)
+  save open-list
+    make type/array
+      bind element
+        make type/variable
+          bind id, 1
+  save open-args, make list
+  push(open-args, open-list)
+  save open-goal
+    make instance-goal
+      bind mask, 'base-mask'
+      bind args, open-args
+  save ignored-open, resolve-instance(open-table, open-goal, make list)
+  want hold, is-equal(open-table/cache/keys()/length, 0)
+
+  save table, build-search-table(milled/program)
+  save item-type
+    make type/named
+      bind name, 'item'
+      bind args, make list
+      bind value-args, make list
+  save goal-args, make list
+  push(goal-args, item-type)
+  save goal
+    make instance-goal
+      bind mask, 'base-mask'
+      bind args, goal-args
+  save answer, resolve-instance(table, goal, make list)
+  save was-none, false
+  sift answer
+    case none
+      save was-none, true
+    case some
+      save was-none, false
+  want hold, was-none
+
+test 'P2-M2: local-bound solution does not poison global search cache'
+  host cache-source
+    role code
+      mask showable
+        task show-it
+          take self
+          like text
+
+      form gizmo
+        link value, like number
+  host milled, parse-and-mill(cache-source)
+  want hold, milled/ok
+  save table, build-search-table(milled/program)
+  save gizmo-type
+    make type/named
+      bind name, 'gizmo'
+      bind args, make list
+      bind value-args, make list
+  save goal-args, make list
+  push(goal-args, gizmo-type)
+  save goal
+    make instance-goal
+      bind mask, 'showable'
+      bind args, goal-args
+  save locals, make list
+  push locals
+    make local-bound
+      bind var-id, 0
+      bind var-name, 'gizmo'
+      bind mask, 'showable'
+      bind args, make list
+      bind dict-var, 'dict-showable-gizmo'
+  save with-local, resolve-instance(table, goal, locals)
+  save found-with-local, false
+  sift with-local
+    case some
+      save found-with-local, true
+    case none
+      save found-with-local, false
+  want hold, found-with-local
+  save without-local, resolve-instance(table, goal, make list)
+  save absent-without-local, false
+  sift without-local
+    case none
+      save absent-without-local, true
+    case some
+      save absent-without-local, false
+  want hold, absent-without-local
+  # exact arity check: a local bound with 0 extra args must not match a 2-arg goal
+  save extra-args, make list
+  push(extra-args, gizmo-type)
+  push(extra-args, gizmo-type)
+  save wider-goal
+    make instance-goal
+      bind mask, 'showable'
+      bind args, extra-args
+  save mismatched-arity, resolve-instance(table, wider-goal, locals)
+  save rejected-arity, false
+  sift mismatched-arity
+    case none
+      save rejected-arity, true
+    case some
+      save rejected-arity, false
+  want hold, rejected-arity
+
+# ============================================================================
+# 7. P2-M4: disambiguate.term
+# ============================================================================
+
+test 'P2-M4: disambiguate rewrites arity overloads inside member index and record positional'
+  host source
+    role code
+      form holder
+        link value, like number
+
+      task pick
+        take first, like number
+        like number
+        send back, first
+
+      task pick
+        take first, like number
+        take second, like number
+        like number
+        send back, add(first, second)
+
+      task driver
+        take items, like list, like number
+        like holder
+        save index-value, items/pick(1)
+        send back
+          make holder
+            pick(1, 2)
+  host milled, parse-and-mill(source)
+  want hold, milled/ok
+  save scopes, make list
+  save outcome, disambiguate(milled/program, scopes, make(list), '', '')
+  want hold, is-equal(outcome/diagnostics/length, 0)
+  save index-rewritten, false
+  save positional-rewritten, false
+  walk outcome/program
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, 'driver')
+          hold
+            walk body
+              take line
+              sift line
+                case let
+                  sift init
+                    case member
+                      sift index
+                        case some
+                          link key
+                          sift key
+                            case call
+                              sift callee
+                                case variable
+                                  fork test, text-contains(name, '__1')
+                                    hold
+                                      save index-rewritten, true
+                                miss turn next
+                            miss turn next
+                        case none
+                          turn next
+                    miss turn next
+                case return
+                  sift read value
+                    case some
+                      link returned
+                      sift returned
+                        case record
+                          walk positional
+                            take pos-arg
+                            sift pos-arg
+                              case call
+                                sift callee
+                                  case variable
+                                    fork test, text-contains(name, '__2')
+                                      hold
+                                        save positional-rewritten, true
+                                  miss turn next
+                              miss turn next
+                        miss turn next
+                    case none
+                      turn next
+                miss turn next
+      miss turn next
+  want hold, index-rewritten
+  want hold, positional-rewritten
+
+# ============================================================================
+# 8. P1-m3: cubical.term
+# ============================================================================
+
+test 'P1-m3: cubical ap shifts free interval variables when placing fun and path under plam'
+  save free-interval-var, make-ivar(0)
+  save fun-using-free
+    make cubical-term/papp
+      bind path, make-constant('f-path')
+      bind at, free-interval-var
+  save result, ap(fun-using-free, make-loop())
+  save shifted-ok, false
+  sift result
+    case plam
+      link inner-body
+      sift inner-body
+        case app
+          link app-fun
+          sift app-fun
+            case papp
+              link inner-path
+              link inner-at
+              sift inner-at
+                case ivar
+                  link idx
+                  fork test, is-equal(idx, 1)
+                    hold
+                      save shifted-ok, true
+                miss save nothing, 0
+            miss save nothing, 0
+        miss save nothing, 0
+    miss save nothing, 0
+  want hold, shifted-ok

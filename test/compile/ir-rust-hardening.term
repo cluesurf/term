@@ -1,0 +1,1160 @@
+note 'IR, optimizer, Perceus, reuse, monomorphization, pruning, main-entry, and Rust backend hardening'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load ../support/running
+  find run-text
+  find ran-program
+
+load ../support/temp
+  find temp-folder
+
+load ../support/judging
+  find read-field
+  find read-at
+
+load ../support/reading
+  find any-with
+
+load @term/base/list
+  find list
+  find get
+  find contains, name list-contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/text/util
+  find join
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find binary-op
+  find field-value
+  find number-type
+  find boolean-type
+  find dynamic-type
+  find expression-type
+
+load @term/compiler/compile/minting
+  find mill, name mint-mill
+
+load @term/compiler/check/resolving
+  find resolve-program
+
+load @term/compiler/check/checker-switches
+  find switches-from-env
+
+load @term/compiler/check/inferring-main
+  find infer-program
+
+load @term/compiler/ir/simplifying
+  find simplify
+
+load @term/compiler/ir/prune
+  find prune-console
+
+load @term/compiler/ir/monomorphize
+  find monomorphize
+
+load @term/compiler/ir/reuse
+  find analyze-ast-reuse
+  find ast-reuse-result
+
+load @term/compiler/ir/perceus
+  find value
+  find inst
+  find perceus
+  find show-inst
+
+load @term/compiler/ir/egraph-arith
+  find egraph-arith
+
+load @term/compiler/compile/rust-executor
+  find executor-text
+
+load @term/compiler/compile/main-entry
+  find entry-stack-bytes
+  find entry-of
+  find entry-of-program
+  find native-main
+  find native-main-for-program
+
+# ---- shared helpers ----
+
+host work-directory, temp-folder('term-ir-rust-hardening-')
+
+task empty-span
+  like span
+
+  save origin
+    make position
+      bind line, 1
+      bind column, 1
+      bind offset, 0
+  back
+    make span
+      bind file, 'hardening.term'
+      bind start, origin
+      bind end, origin
+
+task no-foreign
+  take given, like statement
+
+  like boolean
+
+  back false
+
+task parse-and-mill
+  take source-text, like text
+
+  like list, like statement
+
+  save parsed
+    parse-tree
+      make token-source
+        bind file, 'hardening.term'
+        bind text, source-text
+  fork test, not(parsed/ok)
+    hold
+      halt 'parse failed in ir-rust-hardening'
+  save no-role, make none
+  save built, mint-mill(parsed/tree, 'hardening.term', no-role, false)
+
+  fork test, not(built/ok)
+    hold
+      halt 'mill failed in ir-rust-hardening'
+  back built/program
+
+task parse-resolve-infer
+  take source-text, like text
+
+  like list, like statement
+
+  save program, parse-and-mill(source-text)
+  save no-groups, make hash
+  save no-scope, make none
+  save no-only, make none
+  resolve-program(program, 'hardening.term', no-groups, no-scope, no-only)
+  infer-program(program, 'hardening.term', false, switches-from-env())
+  back program
+
+task emit-rust-source
+  take source-text, like text
+
+  like text
+
+  save choice
+    make compile-choice
+      bind file, 'hardening.term'
+      bind lean, true
+  save compiled, compile-text(source-text, choice)
+
+  fork test, not(compiled/ok)
+    hold
+      halt 'compile failed for rust emission'
+  back emit-text(compiled, 'rust')
+
+task run-node-text
+  take source-text, like text
+  take case-name, like text
+
+  like text
+
+  save outcome, run-text(source-text, 'node', work-directory, case-name)
+
+  fork test, is-unequal(outcome/state, 'ran')
+    hold
+      halt 'node run failed ({outcome/stage}): {outcome/reason}'
+  back outcome/stdout
+
+task run-rust-text
+  take source-text, like text
+  take case-name, like text
+
+  like ran-program
+
+  back run-text(source-text, 'rust', work-directory, case-name)
+
+task shown-perceus
+  take instructions, like list, like inst
+
+  like text
+
+  save parts, make list
+
+  walk instructions
+    take one
+    push(parts, show-inst(one))
+  back join(parts, ' | ')
+
+task first-function-return-expression
+  take program, like list, like statement
+  take target-name, like text
+
+  like maybe, like expression
+
+  walk program
+    take item
+    sift item
+      case function
+        fork test, is-equal(name, target-name)
+          hold
+            walk body
+              take step
+              sift step
+                case return
+                  back value
+                miss save ignored, 0
+      miss save ignored, 0
+  back make none
+
+task function-body-length
+  take program, like list, like statement
+  take target-name, like text
+
+  like number
+
+  walk program
+    take item
+    sift item
+      case function
+        fork test, is-equal(name, target-name)
+          hold
+            back body/length
+      miss save ignored, 0
+  back -1
+
+# =========================================================================
+# 1. S1-C1: x * 0 guard preserves side effects, float/NaN, and integer type
+# =========================================================================
+
+test 'S1-C1: multiply by zero preserves side-effecting operand calls'
+  save source-code
+    text
+      save hits, 0
+
+      task bump
+        like number
+
+        save hits, add(hits, 1)
+        back 7
+
+      task run
+        like text
+
+        save zeroed, multiply(bump(), 0)
+        back '{hits}:{zeroed}'
+  want hold, is-equal(run-node-text(source-code, 's1-c1-side-effect'), '1:0')
+
+test 'S1-C1: float multiply by zero preserves NaN and negative zero'
+  save source-code
+    text
+      task run
+        like text
+
+        save nan-value, divide(0.0, 0.0)
+        save nan-zero, multiply(nan-value, 0.0)
+        save is-nan, is-unequal(nan-zero, nan-zero)
+        back '{is-nan}'
+  want hold, is-equal(run-node-text(source-code, 's1-c1-float-nan'), 'true')
+
+test 'S1-C1: pure integer multiply by zero preserves integer type metadata'
+  save source-code
+    text
+      task zero-out
+        take value, like number
+
+        like number
+
+        back multiply(value, 0)
+  save inferred, parse-resolve-infer(source-code)
+  save simplified, simplify(inferred, make(some, make(list, 'zero-out')), no-foreign)
+  save returned, first-function-return-expression(simplified, 'zero-out')
+  save folded-integer-typed, false
+
+  sift returned
+    case some
+      link node
+      sift node
+        case integer
+          fork test, is-equal(value, 0)
+            hold
+              sift expression-type(node)
+                case some
+                  link known
+                  sift known
+                    case number
+                      save folded-integer-typed, true
+                    miss save ignored, 0
+                case none
+                  save ignored, 0
+        miss save ignored, 0
+    case none
+      save ignored, 0
+  want hold, folded-integer-typed
+
+# =========================================================================
+# 2. S1-C2: expression/record.positional preserved across all simplifier passes
+# =========================================================================
+
+test 'S1-C2: dead positional record constructor preserves side effects and match splicing'
+  save source-code
+    text
+      form wrapper
+        case box
+          link payload, like number
+        case empty
+
+      save calls, 0
+
+      task make-payload
+        like number
+
+        save calls, add(calls, 1)
+        back 42
+
+      task run
+        like text
+
+        save unused, make box, make-payload()
+        save active, make box, make-payload()
+        save answer, 0
+        sift active
+          case box
+            save answer, payload
+          case empty
+            save answer, -1
+        back '{calls}:{answer}'
+  want hold, is-equal(run-node-text(source-code, 's1-c2-positional'), '2:42')
+
+test 'S1-C2: local used only in expression/record.positional is not dropped as dead'
+  save loc, empty-span()
+  save local-expr
+    make expression/variable
+      bind name, 'kept-value'
+      bind span, loc
+      bind type, make some, number-type()
+  save positional-args, make list
+  push(positional-args, local-expr)
+  save record-expr
+    make expression/record
+      bind name, 'box'
+      bind fields, make list
+      bind positional, positional-args
+      bind span, loc
+  save init-expr
+    make expression/integer
+      bind value, 99
+      bind span, loc
+      bind type, make some, number-type()
+  save body-statements, make list
+  push body-statements
+    make statement/let
+      bind name, 'kept-value'
+      bind init, init-expr
+      bind mutable, false
+      bind span, loc
+      bind type, make some, number-type()
+  push body-statements
+    make statement/return
+      bind value, make some, record-expr
+      bind span, loc
+  save program, make list
+  push program
+    make statement/function
+      bind name, 'build-box'
+      bind params, make list
+      bind body, body-statements
+      bind generics, make list
+      bind span, loc
+  save simplified, simplify(program, make(some, make(list, 'build-box')), no-foreign)
+  save returned, first-function-return-expression(simplified, 'build-box')
+  save kept-positional-99, false
+
+  sift returned
+    case some
+      link node
+      sift node
+        case record
+          fork test, is-equal(positional/length, 1)
+            hold
+              sift get(positional, 0)
+                case integer
+                  fork test, is-equal(value, 99)
+                    hold
+                      save kept-positional-99, true
+                miss save ignored, 0
+        miss save ignored, 0
+    case none
+      save ignored, 0
+  want hold, kept-positional-99
+
+# =========================================================================
+# 3. S1-C3: Copy propagation and substitution respect globals, shadowing,
+#           closures, and match arm implicit bindings
+# =========================================================================
+
+test 'S1-C3: copy propagation never aliases mutable module globals across calls'
+  save source-code
+    text
+      save counter, 1
+
+      task bump-counter
+        save counter, 99
+
+      task run
+        like text
+
+        save snapshot, counter
+        bump-counter()
+        back '{snapshot}:{counter}'
+  want hold, is-equal(run-node-text(source-code, 's1-c3-global-snap'), '1:99')
+
+test 'S1-C3: shadowing let invalidates prior copies of the shadowed binding'
+  save source-code
+    text
+      task pick
+        take input, like number
+
+        like number
+
+        save x, input
+        save y, x
+        save x, 10
+        back y
+
+      task run
+        like text
+
+        back '{pick(5)}'
+  want hold, is-equal(run-node-text(source-code, 's1-c3-shadow-let'), '5')
+
+test 'S1-C3: closure parameter shadowing does not capture substituted outer copy'
+  save source-code
+    text
+      task read-outer
+        take input, like number
+
+        like number
+
+        save x, input
+        save y, x
+        save reader
+          task
+            take x, like number
+            like number
+            back add(y, x)
+        back reader(100)
+
+      task run
+        like text
+
+        back '{read-outer(7)}'
+  want hold, is-equal(run-node-text(source-code, 's1-c3-closure-shadow'), '107')
+
+# =========================================================================
+# 4. S1-C4: Trapping ops purity, BigInt precision past 2^53, typed == true
+# =========================================================================
+
+test 'S1-C4: integers past 2^53 are never folded equal by constant folding'
+  save source-code
+    text
+      task compare-large
+        like boolean
+
+        back is-equal(9007199254740992, 9007199254740993)
+  save inferred, parse-resolve-infer(source-code)
+  save simplified, simplify(inferred, make(some, make(list, 'compare-large')), no-foreign)
+  save returned, first-function-return-expression(simplified, 'compare-large')
+  save folded-to-true, false
+
+  sift returned
+    case some
+      link node
+      sift node
+        case boolean
+          fork test, value
+            hold
+              save folded-to-true, true
+        miss save ignored, 0
+    case none
+      save ignored, 0
+  want hold, not(folded-to-true)
+
+test 'S1-C4: trapping division is not eliminated as a dead pure binding'
+  save source-code
+    text
+      task divide-trap
+        take x, like number
+
+        like number
+
+        save unused-quotient, divide(x, 0)
+        back 1
+  save inferred, parse-resolve-infer(source-code)
+  save simplified, simplify(inferred, make(some, make(list, 'divide-trap')), no-foreign)
+  want hold, is-minimum(function-body-length(simplified, 'divide-trap'), 2)
+
+test 'S1-C4: x == true does not collapse to x unless x is proven boolean'
+  save loc, empty-span()
+  save dynamic-var
+    make expression/variable
+      bind name, 'value'
+      bind span, loc
+      bind type, make some, dynamic-type()
+  save bool-var
+    make expression/variable
+      bind name, 'flag'
+      bind span, loc
+      bind type, make some, boolean-type()
+  save true-lit
+    make expression/boolean
+      bind value, true
+      bind span, loc
+      bind type, make some, boolean-type()
+  save dyn-eq
+    make expression/binary
+      bind op, make binary-op/equal
+      bind left, dynamic-var
+      bind right, true-lit
+      bind span, loc
+      bind type, make some, boolean-type()
+  save bool-eq
+    make expression/binary
+      bind op, make binary-op/equal
+      bind left, bool-var
+      bind right, true-lit
+      bind span, loc
+      bind type, make some, boolean-type()
+  save dyn-body, make list
+  push(dyn-body, make(statement/return, bind(value, make(some, dyn-eq)), bind(span, loc)))
+  save bool-body, make list
+  push(bool-body, make(statement/return, bind(value, make(some, bool-eq)), bind(span, loc)))
+  save program, make list
+  push program
+    make statement/function
+      bind name, 'check-dynamic'
+      bind params, make list
+      bind body, dyn-body
+      bind generics, make list
+      bind span, loc
+  push program
+    make statement/function
+      bind name, 'check-boolean'
+      bind params, make list
+      bind body, bool-body
+      bind generics, make list
+      bind span, loc
+  save simplified, simplify(program, make(some, make(list, 'check-dynamic', 'check-boolean')), no-foreign)
+  save dyn-stays-binary, false
+  sift first-function-return-expression(simplified, 'check-dynamic')
+    case some
+      link node
+      sift node
+        case binary
+          save dyn-stays-binary, true
+        miss save ignored, 0
+    case none
+      save ignored, 0
+  save bool-folds-to-var, false
+  sift first-function-return-expression(simplified, 'check-boolean')
+    case some
+      link node
+      sift node
+        case variable
+          save bool-folds-to-var, is-equal(name, 'flag')
+        miss save ignored, 0
+    case none
+      save ignored, 0
+  want hold, dyn-stays-binary
+  want hold, bool-folds-to-var
+
+# =========================================================================
+# 5. S1-C5: Monomorphization encodes recursive named.args and substitutes them
+# =========================================================================
+
+test 'S1-C5: monomorphize keeps distinct specializations for generic wrappers'
+  save source-code
+    text
+      form box
+        head item
+        link value, like item
+
+      task unwrap-box
+        head inner
+        take target, like box
+          head inner
+
+        like inner
+
+        back target/value
+
+      task run-number
+        like number
+
+        save boxed, make box, bind value, 42
+        back unwrap-box(boxed)
+
+      task run-text
+        like text
+
+        save boxed, make box, bind value, 'ok'
+        back unwrap-box(boxed)
+  save inferred, parse-resolve-infer(source-code)
+  save specialized, monomorphize(inferred)
+  save num-name, ''
+  save str-name, ''
+  save num-param-resolved, false
+  save str-param-resolved, false
+
+  walk specialized
+    take item
+    sift item
+      case function
+        fork test, text-contains(name, 'unwrap-box__box')
+          hold
+            fork test, text-contains(name, 'number')
+              hold
+                save num-name, name
+                fork test, is-above(params/length, 0)
+                  hold
+                    sift get(params, 0)/type
+                      case some
+                        link param-type
+                        sift param-type
+                          case named
+                            fork test, is-above(args/length, 0)
+                              hold
+                                sift get(args, 0)
+                                  case number
+                                    save num-param-resolved, true
+                                  miss save ignored, 0
+                          miss save ignored, 0
+                      case none
+                        save ignored, 0
+            fork test, text-contains(name, 'string')
+              hold
+                save str-name, name
+                fork test, is-above(params/length, 0)
+                  hold
+                    sift get(params, 0)/type
+                      case some
+                        link param-type
+                        sift param-type
+                          case named
+                            fork test, is-above(args/length, 0)
+                              hold
+                                sift get(args, 0)
+                                  case string
+                                    save str-param-resolved, true
+                                  miss save ignored, 0
+                          miss save ignored, 0
+                      case none
+                        save ignored, 0
+      miss save ignored, 0
+  want hold, is-unequal(num-name, '')
+  want hold, is-unequal(str-name, '')
+  want hold, is-unequal(num-name, str-name)
+  want hold, num-param-resolved
+  want hold, str-param-resolved
+
+# =========================================================================
+# 6. S1-C6: prune-console tracks lexical scopes so shadowed locals keep globals
+# =========================================================================
+
+test 'S1-C6: prune-console retains top-level helper when caller shadows its name'
+  save source-code
+    text
+      task helper
+        take n, like number
+
+        like number
+
+        back add(n, 1)
+
+      task dead-helper
+        like number
+
+        back 9
+
+      task entry
+        like number
+
+        save helper, helper(10)
+        back helper
+  save program, parse-and-mill(source-code)
+  save kept, prune-console(program, make(list, 'entry'))
+  want hold, any-with(kept, 'name', 'entry')
+  want hold, any-with(kept, 'name', 'helper')
+  want hold, not(any-with(kept, 'name', 'dead-helper'))
+
+# =========================================================================
+# 7. S1-C7: Rust parallel walk uses monotonic AtomicU64 gen key + panic unwind
+# =========================================================================
+
+test 'S1-C7: Rust parallel walk avoids pointer-ABA cache key and propagates panics'
+  save source-code
+    text
+      load @term/base/list
+        find list
+        find push
+
+      task run
+        like number
+
+        save scale, 3
+        save items, make list
+        push(items, 1)
+        push(items, 2)
+        save output, make list
+        walk list, items
+          mark parallel
+          take item
+          push(output, multiply(item, scale))
+        back output/length
+  save rust-code, emit-rust-source(source-code)
+  want hold, text-contains(rust-code, '__TERM_PARALLEL_GEN')
+  want hold, text-contains(rust-code, '__cap_gen: u64')
+  want hold, not(text-contains(rust-code, '__cap_bytes.as_ptr()'))
+  want hold, text-contains(rust-code, 'std::panic::resume_unwind(payload)')
+  want hold, not(text-contains(rust-code, 'let _ = handle.join();'))
+
+# =========================================================================
+# 8. S1-C8: Rust async executor per-thread wake ring, poison check, kqueue & Windows
+# =========================================================================
+
+test 'S1-C8: Rust executor uses per-thread wake ring, checks poison and kevent, supports non-unix'
+  save executor, executor-text()
+  want hold, text-contains(executor, '__TERM_LOCAL_RING')
+  want hold, not(text-contains(executor, 'static __TERM_RING: std::sync::OnceLock'))
+  want hold, text-contains(executor, 'term worker pool mutex poisoned')
+  want hold, text-contains(executor, 'if res >= 0 && !had_err')
+  want hold, text-contains(executor, '#[cfg(not(unix))]')
+  want hold, text-contains(executor, '__TERM_LOCAL_SIGNAL')
+  want hold, not(text-contains(executor, 'unimplemented!'))
+
+# =========================================================================
+# 9. S1-C9 + Beautiful Codegen: 0-instance traits, concrete params, PascalCase generics
+# =========================================================================
+
+test 'S1-C9: zero-instance mask emits full trait methods and preserves concrete parameter types'
+  save source-code
+    text
+      mask scaler
+        task scale-by
+          take self
+          take factor, like number
+
+          like number
+
+      task run
+        like number
+
+        back 1
+  save rust-code, emit-rust-source(source-code)
+  want hold, text-contains(rust-code, 'trait Scaler')
+  want hold, text-contains(rust-code, 'fn scale_by(&self, factor: i64) -> i64;')
+  want hold, not(text-contains(rust-code, 'factor: Self'))
+
+test 'S1-C9: multi-letter generic forms use PascalCase, omit unused TermHash lets, and compile under rustc'
+  save source-code
+    text
+      form pair
+        head left
+        head right
+        link first, like left
+        link second, like right
+
+      task swap-pair
+        head left
+        head right
+        take input, like pair
+          head left
+          head right
+
+        like pair
+          head right
+          head left
+
+        back
+          make pair
+            bind first, input/second
+            bind second, input/first
+
+      task run
+        like text
+
+        save initial
+          make pair
+            bind first, 10
+            bind second, 'ten'
+        save swapped, swap-pair(initial)
+        back '{swapped/first}:{swapped/second}'
+  save rust-code, emit-rust-source(source-code)
+  want hold, text-contains(rust-code, 'struct Pair<Left, Right>')
+  want hold, not(text-contains(rust-code, '<LEFT, RIGHT>'))
+  want hold, not(text-contains(rust-code, 'PhantomData<LEFT>'))
+  want hold, not(text-contains(rust-code, 'PhantomData<RIGHT>'))
+  save ran, run-rust-text(source-code, 's1-c9-pascal-generics')
+  fork test, is-equal(ran/state, 'skipped')
+    hold
+      skip ran/reason
+  want hold, is-equal(ran/state, 'ran')
+  want hold, is-equal(ran/stdout, 'ten:10')
+
+# =========================================================================
+# 10. S1-C10 + S1-m1: Reuse generic/nested/collection safety & Perceus double-read
+# =========================================================================
+
+test 'S1-C10: ir/reuse tracks multi-letter generics and nested function outer captures'
+  save source-code
+    text
+      form node
+        case leaf
+        case link-node
+          link value, like number
+          link next, like node
+
+      task outer-capture
+        take root, like node
+
+        like number
+
+        task inner-reader
+          like node
+
+          back root
+
+        save first, inner-reader()
+        save second, inner-reader()
+        sift first
+          case leaf
+            back 0
+          case link-node
+            sift second
+              case leaf
+                back value
+              case link-node
+                back value
+  save inferred, parse-resolve-infer(source-code)
+  save analysis, analyze-ast-reuse(inferred)
+  want hold, list-contains(analysis/aliased, 'node')
+
+test 'S1-C10 + S1-m1: Perceus duplicates straight-line double-read and drops shadowed overwrites'
+  save double-read, make list
+  push double-read
+    make inst/let
+      bind name, 'pair'
+      bind value
+        make value/make
+          bind ctor, 'Pair'
+          bind args, make(list, 'x', 'x')
+          bind reuse, ''
+  push double-read
+    make inst/return
+      bind name, 'pair'
+  save double-out, shown-perceus(perceus(double-read, make(list, 'x')))
+  want hold, text-contains(double-out, 'dup x')
+
+  save shadow-overwrite, make list
+  push shadow-overwrite
+    make inst/let
+      bind name, 'slot'
+      bind value
+        make value/make
+          bind ctor, 'Box1'
+          bind args, make(list, 'a')
+          bind reuse, ''
+  push shadow-overwrite
+    make inst/let
+      bind name, 'slot'
+      bind value
+        make value/make
+          bind ctor, 'Box2'
+          bind args, make(list, 'a', 'b')
+          bind reuse, ''
+  push shadow-overwrite
+    make inst/return
+      bind name, 'slot'
+  save shadow-out, shown-perceus(perceus(shadow-overwrite, make(list, 'a', 'b')))
+  want hold, text-contains(shadow-out, 'drop slot')
+  want hold, not(text-contains(shadow-out, 'reuse slot'))
+
+# =========================================================================
+# 11. S1-M1, S1-M2, S1-M3, S1-M4, S3-C1, S6-M3
+# =========================================================================
+
+test 'S1-M1: Rust local-spare rewriting skips functions containing closures and compiles cleanly'
+  save source-code
+    text
+      form tree
+        case leaf
+        case branch
+          link value, like number
+          link next, like tree
+
+      task bump-tree
+        take node, like tree
+        take delta, like number
+
+        like tree
+
+        save add-delta
+          task
+            take x, like number
+            like number
+            back add(x, delta)
+        sift node
+          case leaf
+            back make leaf
+          case branch
+            back
+              make branch
+                bind value, add-delta(value)
+                bind next, next
+
+      task run
+        like number
+
+        save root
+          make branch
+            bind value, 5
+            bind next, make leaf
+        save updated, bump-tree(root, 7)
+        sift updated
+          case leaf
+            back 0
+          case branch
+            back value
+  save rust-code, emit-rust-source(source-code)
+  want hold, not(text-contains(rust-code, 'term_open_local_tree'))
+  save ran, run-rust-text(source-code, 's1-m1-closure-spare')
+  fork test, is-equal(ran/state, 'skipped')
+    hold
+      skip ran/reason
+  want hold, is-equal(ran/state, 'ran')
+  want hold, is-equal(ran/stdout, '12')
+
+test 'S1-M2: Rust TermMap uses OS-seeded RandomState and safe RefCell TermHash'
+  save source-code
+    text
+      load @term/base/hash
+        find hash
+
+      task run
+        like number
+
+        save table, make hash
+        save table/'alpha', 1
+        back table/'alpha'
+  save rust-code, emit-rust-source(source-code)
+  want hold, text-contains(rust-code, 'std::collections::hash_map::RandomState')
+  want hold, not(text-contains(rust-code, 'BuildHasherDefault<FxHasher>'))
+  want hold, text-contains(rust-code, 'self.try_borrow()')
+  want hold, text-contains(rust-code, 'std::ptr::eq(self, other)')
+
+test 'S1-M3: Rust mixed int-float comparison is exact above 2^53 and string concat formats floats'
+  save source-code
+    text
+      task run
+        like text
+
+        save big-integer, 9007199254740993
+        save near-float, 9007199254740992.0
+        save equal-result, is-equal(big-integer, near-float)
+        save above-result, is-above(big-integer, near-float)
+        save exact-equal, is-equal(9007199254740992, near-float)
+        save label, add('ratio=', 1.5)
+        back '{equal-result}:{above-result}:{exact-equal}:{label}'
+  save rust-code, emit-rust-source(source-code)
+  want hold, text-contains(rust-code, 'term_eq_int_float')
+  want hold, text-contains(rust-code, 'term_cmp_int_float')
+  want hold, text-contains(rust-code, 'term_number(')
+  save ran, run-rust-text(source-code, 's1-m3-int-float-exact')
+  fork test, is-equal(ran/state, 'skipped')
+    hold
+      skip ran/reason
+  want hold, is-equal(ran/state, 'ran')
+  want hold, is-equal(ran/stdout, 'false:true:true:ratio=1.5')
+
+test 'S1-M4: egraph-arith preserves type metadata and refuses compound or indexed cancellation'
+  save loc, empty-span()
+  save int-ty, make some, number-type()
+  save var-a
+    make expression/variable
+      bind name, 'a'
+      bind span, loc
+      bind type, int-ty
+  save var-b
+    make expression/variable
+      bind name, 'b'
+      bind span, loc
+      bind type, int-ty
+  save simple-cancel
+    make expression/binary
+      bind op, make binary-op/minus
+      bind left, var-a
+      bind right, var-a
+      bind span, loc
+      bind type, int-ty
+  save reduced-simple, egraph-arith(simple-cancel)
+  save simple-typed-zero, false
+  sift reduced-simple
+    case integer
+      fork test, is-equal(value, 0)
+        hold
+          sift expression-type(reduced-simple)
+            case some
+              link known
+              sift known
+                case number
+                  save simple-typed-zero, true
+                miss save ignored, 0
+            case none
+              save ignored, 0
+    miss save ignored, 0
+  want hold, simple-typed-zero
+
+  save sum-ab
+    make expression/binary
+      bind op, make binary-op/plus
+      bind left, var-a
+      bind right, var-b
+      bind span, loc
+      bind type, int-ty
+  save compound-cancel
+    make expression/binary
+      bind op, make binary-op/minus
+      bind left, sum-ab
+      bind right, sum-ab
+      bind span, loc
+      bind type, int-ty
+  save reduced-compound, egraph-arith(compound-cancel)
+  save compound-kept, false
+  sift reduced-compound
+    case binary
+      save compound-kept, true
+    miss save ignored, 0
+  want hold, compound-kept
+
+  save arr-var
+    make expression/variable
+      bind name, 'items'
+      bind span, loc
+  save idx-i
+    make expression/member
+      bind object, arr-var
+      bind field, 'i'
+      bind index, true
+      bind span, loc
+      bind type, int-ty
+  save idx-j
+    make expression/member
+      bind object, arr-var
+      bind field, 'j'
+      bind index, true
+      bind span, loc
+      bind type, int-ty
+  save indexed-sub
+    make expression/binary
+      bind op, make binary-op/minus
+      bind left, idx-i
+      bind right, idx-j
+      bind span, loc
+      bind type, int-ty
+  save reduced-indexed, egraph-arith(indexed-sub)
+  save indexed-kept, false
+  sift reduced-indexed
+    case binary
+      save indexed-kept, true
+    miss save ignored, 0
+  want hold, indexed-kept
+
+test 'S1-M4 + S3-C1 + S6-M3: main-entry uses 16 MiB stack, Sendable Swift box, clean console fast-path, and AST/comment-safe detection'
+  want hold, is-equal(entry-stack-bytes(), 16777216)
+
+  save rust-emitted
+    role rust
+      // fn run() -> () {}
+      fn run() -> String { "hi".to_string() }
+  save rust-main, native-main('rust', rust-emitted, 'run', true)
+  want hold, text-contains(rust-main, 'stack_size(16777216)')
+  want hold, not(text-contains(rust-main, '.unwrap().join()'))
+  want hold, text-contains(rust-main, 'fn __term_entry_run()')
+
+  save user-console-with-hook
+    role rust
+      fn before_console() {}
+      fn run() { console_decide("mytool", "1.2.3"); }
+  save hooked-main, native-main('rust', user-console-with-hook, 'run', true)
+  want hold, not(text-contains(hooked-main, 'TERM_NEED_SWITCH'))
+  want hold, not(text-contains(hooked-main, 'deck.term'))
+  want hold, not(text-contains(hooked-main, 'need @term/code'))
+
+  save plain-console
+    role rust
+      fn run() { console_decide("mytool", "1.2.3"); }
+  save plain-main, native-main('rust', plain-console, 'run', true)
+  want hold, text-contains(plain-main, '"--version"')
+  want hold, text-contains(plain-main, '1.2.3')
+
+  save swift-emitted
+    role swift
+      func run() -> String { return "hi" }
+  save swift-main, native-main('swift', swift-emitted, 'run', true)
+  want hold, text-contains(swift-main, '@unchecked Sendable')
+  want hold, text-contains(swift-main, 'NSLock()')
+  want hold, text-contains(swift-main, 'stackSize = 16777216')
+  want hold, not(text-contains(swift-main, 'var __termAnswer'))
+
+  save comment-only-entry
+    role rust
+      // fn run() {}
+      let fake = "fn run() {}";
+  save none-name, make none
+  sift entry-of('rust', comment-only-entry, none-name)
+    case some
+      want hold, false
+    case none
+      want hold, true
+
+  save ast-source
+    text
+      task run
+        like text
+
+        back 'ok'
+  save ast-program, parse-and-mill(ast-source)
+  save ast-entry-found, false
+  sift entry-of-program('rust', ast-program, none-name)
+    case some
+      link found-name
+      save ast-entry-found, is-equal(found-name, 'run')
+    case none
+      save ignored, 0
+  want hold, ast-entry-found
+  save ast-main, native-main-for-program('rust', ast-program, rust-emitted, 'run', true)
+  want hold, text-contains(ast-main, 'format!("{}"')

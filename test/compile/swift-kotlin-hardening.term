@@ -1,0 +1,599 @@
+note 'Swift and Kotlin backend hardening regressions (Track I: S3-C2..S3-C11, S3-M1..S3-M6, S3-m1, and Tier-1 codegen)'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+  find file-text
+  find project-path
+
+load ../support/running
+  find run-tool
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/file
+  find write, name write-file
+
+load @term/base/pattern
+  find pattern
+  find matches
+
+load @term/base/text
+  find contains, name text-contains
+
+task compile-for
+  take backend, like text
+  take file, like text
+  take entry, like text
+  take source, like text
+
+  like text
+
+  host built
+    compile-text source
+      make(compile-choice, bind(file, file), bind(stdlib, backend), bind(env, backend), bind entry, entry)
+  fork test, not(built/ok)
+    hold
+      halt '{file} ({backend}) was refused'
+  back emit-text(built, backend)
+
+task swiftc-check
+  take label, like text
+  take swift-code, like text
+
+  like text
+
+  save folder, temp-folder('swift-hardening-')
+  save file, '{folder}/{label}.swift'
+  write-file(file, swift-code)
+  back run-tool(make list('swiftc', '-typecheck', file))
+
+task kotlinc-check
+  take label, like text
+  take kotlin-code, like text
+
+  like text
+
+  save folder, temp-folder('kotlin-hardening-')
+  save source-file, '{folder}/{label}.kt'
+  save output-jar, '{folder}/{label}.jar'
+  write-file(source-file, kotlin-code)
+  back run-tool(make list('kotlinc', source-file, '-d', output-jar))
+
+# ---- Fixture 1: Masks, primitive wear, 0-instance mask with heads, sealed class wear ----
+host mask-source
+  text
+    mask show
+      task show
+        take self, like self
+        like text
+
+    mask empty-box
+      head item
+      task peek
+        take self, like self
+        like item
+
+    form shape
+      case dot
+      case ring
+        link radius, like number
+
+    wear show, for shape
+      task show
+        take self, like shape
+        like text
+        fork case, read self
+          case dot
+            send back, 'dot'
+          case ring
+            send back, 'ring'
+
+    wear show, for number
+      task show
+        take self, like number
+        like text
+        send back, 'num'
+
+    task describe
+      head target
+        need show
+      take value, like target
+      like text
+      send back
+        call show
+          read value
+
+    task main
+      like text
+      save first
+        call describe
+          code 42
+      save second
+        call show
+          make dot
+      send back, read first
+
+host mask-swift, compile-for('swift', 'mask.term', 'main', mask-source)
+host mask-kotlin, compile-for('kotlin', 'mask.term', 'main', mask-source)
+
+# ---- Fixture 2: Multi-letter generics + invariant MutableList union ----
+host generic-source
+  text
+    form pair
+      head left
+      head right
+      link first, like left
+      link second, like right
+
+    form bucket
+      head value
+      case empty-bucket
+      case full-bucket
+        link items, like list, like value
+
+    task make-pair
+      head left
+      head right
+      take a, like left
+      take b, like right
+      like pair
+        like left
+        like right
+      send back
+        make pair
+          bind first, read a
+          bind second, read b
+
+    task swap-pair
+      head left
+      head right
+      take input, like pair
+        like left
+        like right
+      like pair
+        like right
+        like left
+      send back
+        make pair
+          bind first, read input/second
+          bind second, read input/first
+
+    task main
+      like number
+      save p
+        call make-pair
+          code 1
+          text 'hi'
+      save q
+        call swap-pair
+          read p
+      save b
+        make empty-bucket
+      send back, read q/second
+
+host generic-swift, compile-for('swift', 'generic.term', 'main', generic-source)
+host generic-kotlin, compile-for('kotlin', 'generic.term', 'main', generic-source)
+
+# ---- Fixture 3: Mutable var match subject + exception match carrier & rethrow ----
+host match-exception-source
+  text
+    form custom-error
+      link code, like number
+
+    form step
+      case idle
+      case active
+        link count, like number
+
+    task fail-now
+      take code, like number
+      like number
+      bust custom-error
+        bind code, read code
+
+    task inspect-var
+      take start, like step
+      like number
+      save current, read start
+      fork case, read current
+        case idle
+          save current
+            make active
+              bind count, code 1
+          send back, code 0
+        case active
+          send back, read count
+
+    task catch-or-rethrow
+      take n, like number
+      like number
+      guard
+        call fail-now
+          read n
+        catch err
+          fork case, read err
+            case custom-error
+              send back, read code
+
+    task main
+      like number
+      save a
+        call inspect-var
+          make idle
+      guard
+        call catch-or-rethrow
+          code 7
+        catch err
+          send back, read a
+      send back, read a
+
+host match-exception-swift, compile-for('swift', 'match-exc.term', 'main', match-exception-source)
+host match-exception-kotlin, compile-for('kotlin', 'match-exc.term', 'main', match-exception-source)
+
+# ---- Fixture 4: Async closure with early return (S3-C6 / S3-C9) ----
+host async-closure-source
+  text
+    task run-async-fn
+      take n, like number
+      like number
+      save fn
+        task
+          mark async
+          take x, like number
+          like number
+          fork test
+            hook test
+              call is-below
+                read x
+                code 0
+            hook hold
+              send back, code 0
+          send back
+            call add
+              read x
+              code 1
+      send back, read n
+
+host async-closure-swift, compile-for('swift', 'async-closure.term', 'run-async-fn', async-closure-source)
+host async-closure-kotlin, compile-for('kotlin', 'async-closure.term', 'run-async-fn', async-closure-source)
+
+# ---- Fixture 5: Unproven integer division in guard (S3-C10) + for-each scope isolation (S3-C9) ----
+host div-scope-source
+  text
+    task safe-div
+      take a, like number
+      take b, like number
+      like number
+      send back
+        call divide
+          read a
+          read b
+
+    task guarded-div
+      take a, like number
+      take b, like number
+      like number
+      guard
+        save q
+          call safe-div
+            read a
+            read b
+        send back, read q
+        catch err
+          send back, code -1
+
+    task sum-items
+      take items, like list, like number
+      like number
+      save total, code 0
+      walk items
+        take item
+        save total
+          call add
+            read total
+            read item
+      save item, code 10
+      send back
+        call add
+          read total
+          read item
+
+    task main
+      like number
+      save a
+        call guarded-div
+          code 10
+          code 0
+      save nums, make list
+        code 1
+        code 2
+        code 3
+      save b
+        call sum-items
+          read nums
+      send back
+        call add
+          read a
+          read b
+
+host div-scope-swift, compile-for('swift', 'div-scope.term', 'main', div-scope-source)
+host div-scope-kotlin, compile-for('kotlin', 'div-scope.term', 'main', div-scope-source)
+
+# ---- Fixture 6: Kotlin collections (slice/splice/pop) + Tier-1 codegen (long-of, kt-binary precedence, field-scoped var, value-ref inline) ----
+host kotlin-tier1-source
+  text
+    form point-a
+      link x, like number
+
+    form point-b
+      link x, like number
+
+    form tag-only
+
+    task helper-fn
+      take v, like number
+      like number
+      send back
+        call add
+          read v
+          code 1
+
+    task apply-fn
+      take f
+        like task
+          take v, like number
+          like number
+      take n, like number
+      like number
+      send back
+        call f
+          read n
+
+    task check-bounds
+      take a, like boolean
+      take b, like boolean
+      take c, like boolean
+      like boolean
+      send back
+        call and
+          call and
+            read a
+            read b
+          read c
+
+    task branch-value
+      take flag, like boolean
+      like number
+      fork test, read flag
+        hold
+          send back, code 1
+        miss
+          send back, code 2
+
+    task field-ops
+      take a, like point-a
+      take b, like point-b
+      like number
+      save ma, read a
+      save ma/x, code 9
+      save items, make list
+        code 1
+        code 2
+        code 3
+      save part
+        call slice
+          read items
+          code 0
+          code 2
+      save res
+        call apply-fn
+          read helper-fn
+          read b/x
+      send back
+        call add
+          read res
+          read ma/x
+
+    task main
+      like number
+      save a
+        make point-a
+          bind x, code 1
+      save b
+        make point-b
+          bind x, code 2
+      save empty
+        make tag-only
+      save ok
+        call check-bounds
+          code true
+          code true
+          code false
+      save chosen
+        call branch-value
+          read ok
+      send back
+        call add
+          read chosen
+          call field-ops
+            read a
+            read b
+
+host kotlin-tier1-code, compile-for('kotlin', 'tier1.term', 'main', kotlin-tier1-source)
+host swift-tier1-code, compile-for('swift', 'tier1.term', 'main', kotlin-tier1-source)
+
+# ---- Fixture 7: Swift recursive node class (towers -> iterative deinit + non-defer spare) + Kotlin ThreadLocal spare ----
+host towers-source, file-text('mark/towers/term.term')
+host towers-swift, compile-for('swift', project-path('.', 'mark/towers/term.term'), 'towers', towers-source)
+host towers-kotlin, compile-for('kotlin', project-path('.', 'mark/towers/term.term'), 'towers', towers-source)
+
+# ---- Fixture 8: Swift map UTF-8 keys + SeedList bounds checks ----
+host map-source
+  text
+    task main
+      like number
+      save m, make hash
+      call m/set
+        text 'café'
+        code 1
+      save xs, make list
+        code 10
+        code 20
+      save top
+        call xs/pop
+      send back, read top
+
+host map-swift, compile-for('swift', 'map.term', 'main', map-source)
+
+# ---- S3-C2 Tests ----
+test 'S3-C2: Kotlin sealed class conforms to worn mask interface'
+  want hold
+    matches
+      make(pattern, 'sealed class Shape : Show')
+      mask-kotlin
+  want hold, text-contains(mask-kotlin, 'override fun show')
+
+test 'S3-C2: Kotlin 0-instance mask derives methods and generic heads from mask-tasks'
+  want hold, text-contains(mask-kotlin, 'interface EmptyBox<Item>')
+  want hold, text-contains(mask-kotlin, 'fun peek(): Item')
+
+test 'S3-C2: Kotlin wear on primitive emits extension function and direct helper call'
+  want hold, text-contains(mask-kotlin, 'fun Long.show(')
+
+# ---- S3-C3 & Swift Multi-Letter Generic Casing Tests ----
+test 'S3-C3: Swift wear on number emits extension Int: Show'
+  want hold, text-contains(mask-swift, 'extension Int: Show')
+  want hold, not(text-contains(mask-swift, 'extension Number: Show'))
+
+test 'S3-C3: Swift 0-instance protocol emits associatedtype and method from mask-tasks'
+  want hold, text-contains(mask-swift, 'protocol EmptyBox')
+  want hold, text-contains(mask-swift, 'associatedtype Item')
+  want hold, text-contains(mask-swift, 'func peek() -> Item')
+
+test 'S3-C3: Swift multi-letter generic parameters use PascalCase'
+  want hold, text-contains(generic-swift, 'struct Pair<Left, Right>')
+  want hold, text-contains(generic-swift, 'func makePair<Left, Right>')
+  want hold, not(text-contains(generic-swift, '<LEFT, RIGHT>'))
+
+# ---- S3-C4 Tests ----
+test 'S3-C4: Kotlin reuse uses ThreadLocal spare instead of unsynchronized JvmField'
+  want hold, not(text-contains(towers-kotlin, '@JvmField var termSpare'))
+  want hold, not(text-contains(towers-kotlin, 'var termSpareStackDisk: StackDisk? = null'))
+
+# ---- S3-C5 & Kotlin Multi-Letter Generic Casing Tests ----
+test 'S3-C5: Kotlin non-covariant MutableList union omits out variance and UnsafeVariance'
+  want hold, text-contains(generic-kotlin, 'sealed class Bucket<Value>')
+  want hold, not(text-contains(generic-kotlin, 'sealed class Bucket<out Value>'))
+  want hold, not(text-contains(generic-kotlin, '@UnsafeVariance'))
+
+test 'S3-C5: Kotlin multi-letter generic parameters use PascalCase'
+  want hold, text-contains(generic-kotlin, 'data class Pair<Left, Right>')
+  want hold, text-contains(generic-kotlin, 'fun <Left, Right> makePair')
+  want hold, not(text-contains(generic-kotlin, '<LEFT, RIGHT>'))
+
+# ---- S3-C6 Tests ----
+test 'S3-C6: Kotlin async closure with early return does not emit illegal suspend fun'
+  want hold, not(text-contains(async-closure-kotlin, 'suspend fun('))
+  want hold, text-contains(async-closure-kotlin, 'kotlin.run<suspend')
+
+# ---- S3-C7 Tests ----
+test 'S3-C7: Kotlin match on mutable var binds immutable local val for smart cast'
+  want hold
+    matches
+      make(pattern, 'val subject\\d+ = current')
+      match-exception-kotlin
+
+test 'S3-C7: Kotlin exception match guards base cast with as? and single carrier binding'
+  want hold, text-contains(match-exception-kotlin, 'as? CustomError')
+
+# ---- S3-C8 Tests ----
+test 'S3-C8: Kotlin slice clamps in Long space and never emits undefined'
+  want hold, text-contains(kotlin-tier1-code, 'coerceIn(0L,')
+  want hold, not(text-contains(kotlin-tier1-code, 'undefined'))
+
+# ---- S3-C9 Tests ----
+test 'S3-C9: Swift exception match rethrows in default and uses safe pattern cast'
+  want hold, text-contains(match-exception-swift, 'throw ')
+  want hold, not(text-contains(match-exception-swift, 'fatalError'))
+  want hold, not(text-contains(match-exception-swift, 'as! CustomError'))
+  want hold, text-contains(match-exception-swift, 'let __raised as CustomError')
+
+test 'S3-C9: Swift async closure uses inferred return type'
+  want hold, text-contains(async-closure-swift, 'async throws -> Int in')
+
+test 'S3-C9: Swift for-each restores bound-names without leaking loop binder'
+  want hold, text-contains(div-scope-swift, 'let item = 10')
+
+# ---- S3-C10 Tests ----
+test 'S3-C10: Swift unproven integer division marks function throws and throws catchable defect'
+  want hold, text-contains(div-scope-swift, 'func safeDiv(a: Int, b: Int) throws -> Int')
+  want hold, text-contains(div-scope-swift, 'termDivideThrowing')
+
+# ---- S3-M1, S3-M2, S3-M3, S3-m1, Swift Tier-1 Tests ----
+test 'S3-M1: Swift recursive node class emits iterative deinit drain loop'
+  want hold, text-contains(towers-swift, 'deinit {')
+  want hold, text-contains(towers-swift, 'while let __cur = __work.popLast()')
+
+test 'S3-M2: Swift termKeyHash and termKeyEq compare String by UTF-8 bytes'
+  want hold, text-contains(map-swift, 'x.utf8.elementsEqual(y.utf8)')
+  want hold, text-contains(map-swift, 'for b in s.utf8')
+
+test 'S3-M3: Swift SeedOrdered clears removed slots immediately and SeedList checks bounds'
+  want hold, text-contains(map-swift, 'ks[i] = nil')
+  want hold, text-contains(map-swift, 'vs[i] = nil')
+  want hold, text-contains(map-swift, 'guard !data.isEmpty else')
+
+test 'S3-M3: Swift node spare capture runs directly without defer'
+  want hold, not(text-contains(towers-swift, 'defer { if isKnownUniquelyReferenced'))
+  want hold, text-contains(towers-swift, 'if isKnownUniquelyReferenced(&__node)')
+
+test 'S3-m1: Swift termSubtract checks b > 0 for shortage message'
+  want hold, text-contains(towers-swift, 'b > 0 ? "shortage:')
+
+test 'Tier-1 Swift: simple loops omit unnecessary loop1 label'
+  want hold, not(text-contains(div-scope-swift, 'loop1:'))
+
+# ---- S3-M5 & Kotlin Tier-1 Tests ----
+test 'S3-M5: Kotlin scopes assigned fields per form and keeps value-referenced fn un-inlined'
+  want hold, text-contains(kotlin-tier1-code, 'data class PointA(var x: Long)')
+  want hold, text-contains(kotlin-tier1-code, 'data class PointB(val x: Long)')
+  want hold, text-contains(kotlin-tier1-code, 'fun helperFn(')
+
+test 'Tier-1 Kotlin: long-of omits redundant toLong on typed number field'
+  want hold, not(text-contains(kotlin-tier1-code, '(b.x).toLong()'))
+
+test 'Tier-1 Kotlin: kt-binary precedence eliminates redundant parentheses on chained &&'
+  want hold, not(text-contains(kotlin-tier1-code, '(((a) && (b)) && (c))'))
+
+test 'Tier-1 Kotlin: exhaustive returning if/else omits dead unreachable throw'
+  want hold, not(text-contains(kotlin-tier1-code, 'IllegalStateException("unreachable")'))
+
+# ---- Live swiftc -typecheck verification ----
+test 'swiftc -typecheck: mask, generic, exception, division, and towers fixtures compile cleanly'
+  fork test, is-equal(find-tool('swiftc'), '')
+    hold
+      skip 'no swiftc'
+  want hold, is-equal(swiftc-check('mask', mask-swift), '')
+  want hold, is-equal(swiftc-check('generic', generic-swift), '')
+  want hold, is-equal(swiftc-check('match-exc', match-exception-swift), '')
+  want hold, is-equal(swiftc-check('async-closure', async-closure-swift), '')
+  want hold, is-equal(swiftc-check('div-scope', div-scope-swift), '')
+  want hold, is-equal(swiftc-check('towers', towers-swift), '')
+  want hold, is-equal(swiftc-check('map', map-swift), '')
+
+# ---- Live kotlinc compilation verification ----
+test 'kotlinc: mask, generic, exception, async-closure, and tier1 fixtures compile cleanly'
+  fork test, is-equal(find-tool('kotlinc'), '')
+    hold
+      skip 'no kotlinc'
+  want hold, is-equal(kotlinc-check('mask', mask-kotlin), '')
+  want hold, is-equal(kotlinc-check('generic', generic-kotlin), '')
+  want hold, is-equal(kotlinc-check('match-exc', match-exception-kotlin), '')
+  want hold, is-equal(kotlinc-check('async-closure', async-closure-kotlin), '')
+  want hold, is-equal(kotlinc-check('tier1', kotlin-tier1-code), '')

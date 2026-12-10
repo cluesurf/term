@@ -1867,16 +1867,16 @@ task emit-kotlin
     save place-owner, ''
     sift written-one/node
       case assign
-        link assign-target
-        sift named-name(expression-type(assign-target))
+        link target
+        sift named-name(expression-type(target))
           case some
             link owner-name
             save place-owner, owner-name
           case none
             save idle, 0
       case let
-        link let-init
-        sift named-name(expression-type(let-init))
+        link init
+        sift named-name(expression-type(init))
           case some
             link owner-name
             save place-owner, owner-name
@@ -2522,6 +2522,8 @@ task emit-kotlin
       bind case-fields, case-fields
       bind owned-field-names, classes/owned-field-names
       bind mask-methods, mask-methods
+      bind mask-tasks, mask-tasks-map
+      bind mask-heads, mask-heads-map
       bind self-results, flags-of(self-names)
       bind type-parameters, type-parameters
       bind fixed-params, fixed-params
@@ -2669,9 +2671,14 @@ task emit-kotlin
   # are computed by the caller as
   # arguments, so the spare is written only once all of them are in hand
   walk reuse-variants/keys()
-    take label
-    save reused, reuse-variants/get(label)
-    save cls, reuse-class(label, facts)
+    take reuse-key
+    save reused, reuse-variants/get(reuse-key)
+    save key-parts, split(reuse-key, '/')
+    save label, reuse-key
+    fork test, is-above(key-parts/length, 1)
+      hold
+        save label, get(key-parts, 1)
+    save cls, reuse-class(reuse-key, facts)
     sift first-variant(named-program, reused/form, label)
       case some
         link variant
@@ -2684,8 +2691,22 @@ task emit-kotlin
           push(params, '{field-name}: {kotlin-type-of(field/type, st, facts)}')
           push(sets, 'held.{field-name} = {field-name}')
           push(args, field-name)
+        save param-text, join-with(params, ', ')
+        save arg-text, join-with(args, ', ')
+        save set-text, join-with(sets, '; ')
         push body
-          '@JvmField var termSpare{cls}: {cls}? = null\n\nfun termReuse{cls}({join-with(params, ', ')}): {cls} \{\n    val held = termSpare{cls} ?: return {cls}({join-with(args, ', ')})\n    termSpare{cls} = null\n    {join-with(sets, '; ')}\n    return held\n\}'
+          text
+            private val termSpare{cls}Local = ThreadLocal<{cls}?>()
+            var termSpare{cls}: {cls}?
+                get() = termSpare{cls}Local.get()
+                set(value) \{ termSpare{cls}Local.set(value) \}
+
+            fun termReuse{cls}({param-text}): {cls} \{
+                val held = termSpare{cls}Local.get() ?: return {cls}({arg-text})
+                termSpare{cls}Local.set(null)
+                {set-text}
+                return held
+            \}
       case none
         save idle, 0
   # each task a guarded loop calls unchecked, once more with no overflow checks
@@ -2878,7 +2899,200 @@ task first-variant
 task kotlin-text-text
   like text
 
-  back 'object TermText \{\n    // the UTF-16 offset of code point i, the length when i is the count, -1 past that\n    private fun unit(s: String, i: Long): Int \{\n        var u = 0\n        var k = 0L\n        while (k < i) \{\n            if (u >= s.length) return -1\n            u += Character.charCount(s.codePointAt(u))\n            k++\n        \}\n        return if (u <= s.length) u else -1\n    \}\n    private fun white(c: Int): Boolean = c in 9..13 || c == 32 || c == 133 || c == 160 || c == 5760 || c in 8192..8202 || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288\n    fun length(s: String): Long = s.codePointCount(0, s.length).toLong()\n    fun charAt(s: String, i: Long): String \{\n        if (i < 0) return ""\n        val u = unit(s, i)\n        return if (u < 0 || u >= s.length) "" else s.substring(u, u + Character.charCount(s.codePointAt(u)))\n    \}\n    fun charCodeAt(s: String, i: Long): Long \{\n        if (i < 0) return -1L\n        val u = unit(s, i)\n        return if (u < 0 || u >= s.length) -1L else s.codePointAt(u).toLong()\n    \}\n    // an ASCII text (ir/facts/text.ts): a code point is one UTF-16 unit, read by its index\n    fun asciiCodeAt(s: CharSequence, i: Long): Long = if (i >= 0 && i < s.length) s[i.toInt()].code.toLong() else -1L\n    fun asciiCharAt(s: CharSequence, i: Long): String = if (i >= 0 && i < s.length) s[i.toInt()].toString() else ""\n    fun asciiAppend(out: StringBuilder, s: CharSequence, i: Long) \{ if (i >= 0 && i < s.length) out.append(s[i.toInt()]) \}\n    // both ends clamped to the text and swapped when reversed (the Term meaning), as unit indexes\n    fun asciiSubstring(s: String, a: Long, e: Long = s.length.toLong()): String \{\n        val n = s.length.toLong()\n        val x = a.coerceIn(0L, n)\n        val y = e.coerceIn(0L, n)\n        return if (x <= y) s.substring(x.toInt(), y.toInt()) else s.substring(y.toInt(), x.toInt())\n    \}\n    // a code point read through a cursor (backend.ts, textCursors): [code-point index, unit offset] of the last read,\n    // stepped forward or back from, or restarted at the start when that is nearer. A read past the end leaves it there\n    // the UTF-16 offset of code point i, the end past the last\n    fun cursorTo(s: String, i: Long, c: LongArray): Int \{\n        var k = c[0]\n        var u = c[1].toInt()\n        if (i < k) \{\n            if (i <= k - i) \{\n                k = 0L\n                u = 0\n            \} else \{\n                while (k > i) \{\n                    u--\n                    if (u > 0 && Character.isLowSurrogate(s[u]) && Character.isHighSurrogate(s[u - 1])) u--\n                    k--\n                \}\n            \}\n        \}\n        while (k < i && u < s.length) \{\n            u += Character.charCount(s.codePointAt(u))\n            k++\n        \}\n        c[0] = k\n        c[1] = u.toLong()\n        return u\n    \}\n    fun cursorAt(s: String, i: Long, c: LongArray): Int \{\n        if (i < 0) return -1\n        val u = cursorTo(s, i, c)\n        return if (c[0] == i && u < s.length) s.codePointAt(u) else -1\n    \}\n    // the code points from a to e through the cursor, both clamped and swapped when reversed: the cursor moves to the\n    // start, and the end is counted on from it\n    fun cursorSlice(s: String, a: Long, e: Long, c: LongArray): String \{\n        val x = kotlin.comparisons.maxOf(kotlin.comparisons.minOf(a, e), 0L)\n        val y = kotlin.comparisons.maxOf(kotlin.comparisons.maxOf(a, e), 0L)\n        val from = cursorTo(s, x, c)\n        var to = from\n        var k = c[0]\n        while (k < y && to < s.length) \{\n            to += Character.charCount(s.codePointAt(to))\n            k++\n        \}\n        return s.substring(from, to)\n    \}\n    fun cursorCodeAt(s: String, i: Long, c: LongArray): Long = cursorAt(s, i, c).toLong()\n    fun cursorCharAt(s: String, i: Long, c: LongArray): String \{ val x = cursorAt(s, i, c); return if (x < 0) "" else String(Character.toChars(x)) \}\n    fun indexOf(s: String, n: String, from: Long = 0L): Long \{\n        val u = if (from <= 0L) 0 else unit(s, from).let \{ if (it < 0) s.length else it \}\n        val r = s.indexOf(n, u)\n        return if (r < 0) -1L else s.codePointCount(0, r).toLong()\n    \}\n    fun lastIndexOf(s: String, n: String): Long \{\n        // Kotlin\'s String.lastIndexOf starts at the last INDEX, so it finds the empty text one before the end\n        if (n.isEmpty()) return length(s)\n        val r = s.lastIndexOf(n)\n        return if (r < 0) -1L else s.codePointCount(0, r).toLong()\n    \}\n    fun split(s: String, d: String): MutableList<String> \{\n        // the pieces straight into the one list returned, where split(d).toMutableList() built it twice\n        if (d.isNotEmpty()) \{\n            val out = ArrayList<String>()\n            var start = 0\n            while (true) \{\n                val at = s.indexOf(d, start)\n                if (at < 0) break\n                out.add(s.substring(start, at))\n                start = at + d.length\n            \}\n            out.add(s.substring(start))\n            return out\n        \}\n        val out = ArrayList<String>(s.length)\n        var u = 0\n        while (u < s.length) \{ val w = Character.charCount(s.codePointAt(u)); out.add(s.substring(u, u + w)); u += w \}\n        return out\n    \}\n    fun substring(s: String, a: Long, b: Long? = null): String \{\n        val count = s.codePointCount(0, s.length).toLong()\n        var x = a.coerceIn(0L, count)\n        var y = (b ?: count).coerceIn(0L, count)\n        if (x > y) \{ val t = x; x = y; y = t \}\n        if (x == y) return ""\n        val ux = s.offsetByCodePoints(0, x.toInt())\n        return s.substring(ux, s.offsetByCodePoints(ux, (y - x).toInt()))\n    \}\n    fun slice(s: String, a: Long, b: Long? = null): String = substring(s, a, b)\n    fun toLowerCase(s: String): String = s.lowercase()\n    fun toUpperCase(s: String): String = s.uppercase()\n    fun trimStart(s: String): String \{\n        var u = 0\n        while (u < s.length) \{ val c = s.codePointAt(u); if (!white(c)) break; u += Character.charCount(c) \}\n        return s.substring(u)\n    \}\n    fun trimEnd(s: String): String \{\n        var u = s.length\n        while (u > 0) \{ val c = s.codePointBefore(u); if (!white(c)) break; u -= Character.charCount(c) \}\n        return s.substring(0, u)\n    \}\n    fun trim(s: String): String = trimEnd(trimStart(s))\n    private fun pad(s: String, w: Long, f: String, front: Boolean): String \{\n        val n = length(s)\n        if (n >= w || f.isEmpty()) return s\n        val out = StringBuilder(s.length + (w - n).toInt() * 2)\n        if (!front) out.append(s)\n        var u = 0\n        for (i in 0 until (w - n).toInt()) \{\n            if (u >= f.length) u = 0\n            val c = f.codePointAt(u)\n            out.appendCodePoint(c)\n            u += Character.charCount(c)\n        \}\n        if (front) out.append(s)\n        return out.toString()\n    \}\n    fun padStart(s: String, w: Long, f: String): String = pad(s, w, f, true)\n    fun padEnd(s: String, w: Long, f: String): String = pad(s, w, f, false)\n    fun replace(s: String, a: String, b: String): String \{ val i = s.indexOf(a); return if (i < 0) s else s.substring(0, i) + b + s.substring(i + a.length) \}\n    fun replaceAll(s: String, a: String, b: String): String \{\n        if (a.isNotEmpty()) return s.replace(a, b)\n        val out = StringBuilder(s.length * (b.length + 1) + b.length)\n        out.append(b)\n        var u = 0\n        while (u < s.length) \{ val c = s.codePointAt(u); out.appendCodePoint(c); out.append(b); u += Character.charCount(c) \}\n        return out.toString()\n    \}\n    fun includes(s: String, n: String): Boolean = s.contains(n)\n    fun startsWith(s: String, n: String): Boolean = s.startsWith(n)\n    fun endsWith(s: String, n: String): Boolean = s.endsWith(n)\n    fun repeat(s: String, n: Long): String = if (n > 0) s.repeat(n.toInt()) else ""\n    fun concat(s: String, b: String): String = s + b\n    // code point order, read in place. Up to the first unit that differs both strings agree, so that unit\'s position\n    // is a code point boundary in both or the low half of the same high surrogate in both. Two units outside the\n    // surrogate range order as their code points, and only a surrogate needs the whole code point read\n    fun compare(a: String, b: String): Long \{\n        val n = kotlin.comparisons.minOf(a.length, b.length)\n        var i = 0\n        while (i < n) \{\n            val x = a[i]\n            val y = b[i]\n            if (x != y) \{\n                if (!x.isSurrogate() && !y.isSurrogate()) return if (x < y) -1L else 1L\n                val p = a.codePointAt(i)\n                val q = b.codePointAt(i)\n                return if (p < q) -1L else if (p > q) 1L else 0L\n            \}\n            i++\n        \}\n        return a.length.compareTo(b.length).toLong()\n    \}\n\}'
+  back
+    role kotlin
+      object TermText {
+          // the UTF-16 offset of code point i, the length when i is the count, -1 past that
+          private fun unit(s: String, i: Long): Int {
+              var u = 0
+              var k = 0L
+              while (k < i) {
+                  if (u >= s.length) return -1
+                  u += Character.charCount(s.codePointAt(u))
+                  k++
+              }
+              return if (u <= s.length) u else -1
+          }
+          private fun white(c: Int): Boolean = c in 9..13 || c == 32 || c == 133 || c == 160 || c == 5760 || c in 8192..8202 || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+          fun length(s: String): Long = s.codePointCount(0, s.length).toLong()
+          fun charAt(s: String, i: Long): String {
+              if (i < 0) return ""
+              val u = unit(s, i)
+              return if (u < 0 || u >= s.length) "" else s.substring(u, u + Character.charCount(s.codePointAt(u)))
+          }
+          fun charCodeAt(s: String, i: Long): Long {
+              if (i < 0) return -1L
+              val u = unit(s, i)
+              return if (u < 0 || u >= s.length) -1L else s.codePointAt(u).toLong()
+          }
+          // an ASCII text (ir/facts/text.ts): a code point is one UTF-16 unit, read by its index
+          fun asciiCodeAt(s: CharSequence, i: Long): Long = if (i >= 0 && i < s.length) s[i.toInt()].code.toLong() else -1L
+          fun asciiCharAt(s: CharSequence, i: Long): String = if (i >= 0 && i < s.length) s[i.toInt()].toString() else ""
+          fun asciiAppend(out: StringBuilder, s: CharSequence, i: Long) { if (i >= 0 && i < s.length) out.append(s[i.toInt()]) }
+          // both ends clamped to the text and swapped when reversed (the Term meaning), as unit indexes
+          fun asciiSubstring(s: String, a: Long, e: Long = s.length.toLong()): String {
+              val n = s.length.toLong()
+              val x = a.coerceIn(0L, n)
+              val y = e.coerceIn(0L, n)
+              return if (x <= y) s.substring(x.toInt(), y.toInt()) else s.substring(y.toInt(), x.toInt())
+          }
+          // a code point read through a cursor (backend.ts, textCursors): [code-point index, unit offset] of the last read,
+          // stepped forward or back from, or restarted at the start when that is nearer. A read past the end leaves it there
+          // the UTF-16 offset of code point i, the end past the last
+          fun cursorTo(s: String, i: Long, c: LongArray): Int {
+              var k = c[0]
+              var u = c[1].toInt()
+              if (i < k) {
+                  if (i <= k - i) {
+                      k = 0L
+                      u = 0
+                  } else {
+                      while (k > i) {
+                          u--
+                          if (u > 0 && Character.isLowSurrogate(s[u]) && Character.isHighSurrogate(s[u - 1])) u--
+                          k--
+                      }
+                  }
+              }
+              while (k < i && u < s.length) {
+                  u += Character.charCount(s.codePointAt(u))
+                  k++
+              }
+              c[0] = k
+              c[1] = u.toLong()
+              return u
+          }
+          fun cursorAt(s: String, i: Long, c: LongArray): Int {
+              if (i < 0) return -1
+              val u = cursorTo(s, i, c)
+              return if (c[0] == i && u < s.length) s.codePointAt(u) else -1
+          }
+          // the code points from a to e through the cursor, both clamped and swapped when reversed: the cursor moves to the
+          // start, and the end is counted on from it
+          fun cursorSlice(s: String, a: Long, e: Long, c: LongArray): String {
+              val x = kotlin.comparisons.maxOf(kotlin.comparisons.minOf(a, e), 0L)
+              val y = kotlin.comparisons.maxOf(kotlin.comparisons.maxOf(a, e), 0L)
+              val from = cursorTo(s, x, c)
+              var to = from
+              var k = c[0]
+              while (k < y && to < s.length) {
+                  to += Character.charCount(s.codePointAt(to))
+                  k++
+              }
+              return s.substring(from, to)
+          }
+          fun cursorCodeAt(s: String, i: Long, c: LongArray): Long = cursorAt(s, i, c).toLong()
+          fun cursorCharAt(s: String, i: Long, c: LongArray): String { val x = cursorAt(s, i, c); return if (x < 0) "" else String(Character.toChars(x)) }
+          fun indexOf(s: String, n: String, from: Long = 0L): Long {
+              val u = if (from <= 0L) 0 else unit(s, from).let { if (it < 0) s.length else it }
+              val r = s.indexOf(n, u)
+              return if (r < 0) -1L else s.codePointCount(0, r).toLong()
+          }
+          fun lastIndexOf(s: String, n: String): Long {
+              // Kotlin's String.lastIndexOf starts at the last INDEX, so it finds the empty text one before the end
+              if (n.isEmpty()) return length(s)
+              val r = s.lastIndexOf(n)
+              return if (r < 0) -1L else s.codePointCount(0, r).toLong()
+          }
+          fun split(s: String, d: String): MutableList<String> {
+              // the pieces straight into the one list returned, where split(d).toMutableList() built it twice
+              if (d.isNotEmpty()) {
+                  val out = ArrayList<String>()
+                  var start = 0
+                  while (true) {
+                      val at = s.indexOf(d, start)
+                      if (at < 0) break
+                      out.add(s.substring(start, at))
+                      start = at + d.length
+                  }
+                  out.add(s.substring(start))
+                  return out
+              }
+              val out = ArrayList<String>(s.length)
+              var u = 0
+              while (u < s.length) { val w = Character.charCount(s.codePointAt(u)); out.add(s.substring(u, u + w)); u += w }
+              return out
+          }
+          fun substring(s: String, a: Long, b: Long? = null): String {
+              val count = s.codePointCount(0, s.length).toLong()
+              var x = a.coerceIn(0L, count)
+              var y = (b ?: count).coerceIn(0L, count)
+              if (x > y) { val t = x; x = y; y = t }
+              if (x == y) return ""
+              val ux = s.offsetByCodePoints(0, x.toInt())
+              return s.substring(ux, s.offsetByCodePoints(ux, (y - x).toInt()))
+          }
+          fun slice(s: String, a: Long, b: Long? = null): String = substring(s, a, b)
+          fun toLowerCase(s: String): String = s.lowercase()
+          fun toUpperCase(s: String): String = s.uppercase()
+          fun trimStart(s: String): String {
+              var u = 0
+              while (u < s.length) { val c = s.codePointAt(u); if (!white(c)) break; u += Character.charCount(c) }
+              return s.substring(u)
+          }
+          fun trimEnd(s: String): String {
+              var u = s.length
+              while (u > 0) { val c = s.codePointBefore(u); if (!white(c)) break; u -= Character.charCount(c) }
+              return s.substring(0, u)
+          }
+          fun trim(s: String): String = trimEnd(trimStart(s))
+          private fun pad(s: String, w: Long, f: String, front: Boolean): String {
+              val n = length(s)
+              if (n >= w || f.isEmpty()) return s
+              val gap = Math.toIntExact(w - n)
+              val cap = kotlin.comparisons.minOf(s.length.toLong() + gap.toLong() * 2L, Int.MAX_VALUE.toLong()).toInt()
+              val out = StringBuilder(cap)
+              if (!front) out.append(s)
+              var u = 0
+              for (i in 0 until gap) {
+                  if (u >= f.length) u = 0
+                  val c = f.codePointAt(u)
+                  out.appendCodePoint(c)
+                  u += Character.charCount(c)
+              }
+              if (front) out.append(s)
+              return out.toString()
+          }
+          fun padStart(s: String, w: Long, f: String): String = pad(s, w, f, true)
+          fun padEnd(s: String, w: Long, f: String): String = pad(s, w, f, false)
+          fun replace(s: String, a: String, b: String): String { val i = s.indexOf(a); return if (i < 0) s else s.substring(0, i) + b + s.substring(i + a.length) }
+          fun replaceAll(s: String, a: String, b: String): String {
+              if (a.isNotEmpty()) return s.replace(a, b)
+              val out = StringBuilder(s.length * (b.length + 1) + b.length)
+              out.append(b)
+              var u = 0
+              while (u < s.length) { val c = s.codePointAt(u); out.appendCodePoint(c); out.append(b); u += Character.charCount(c) }
+              return out.toString()
+          }
+          fun includes(s: String, n: String): Boolean = s.contains(n)
+          fun startsWith(s: String, n: String): Boolean = s.startsWith(n)
+          fun endsWith(s: String, n: String): Boolean = s.endsWith(n)
+          fun repeat(s: String, n: Long): String {
+              if (n <= 0L) return ""
+              val count = Math.toIntExact(n)
+              return if (s.isEmpty()) "" else s.repeat(count)
+          }
+          fun concat(s: String, b: String): String = s + b
+          // code point order, read in place. Up to the first unit that differs both strings agree, so that unit's position
+          // is a code point boundary in both or the low half of the same high surrogate in both. Two units outside the
+          // surrogate range order as their code points, and only a surrogate needs the whole code point read
+          fun compare(a: String, b: String): Long {
+              val n = kotlin.comparisons.minOf(a.length, b.length)
+              var i = 0
+              while (i < n) {
+                  val x = a[i]
+                  val y = b[i]
+                  if (x != y) {
+                      if (!x.isSurrogate() && !y.isSurrogate()) return if (x < y) -1L else 1L
+                      val p = a.codePointAt(i)
+                      val q = b.codePointAt(i)
+                      return if (p < q) -1L else if (p > q) 1L else 0L
+                  }
+                  i++
+              }
+              return a.length.compareTo(b.length).toLong()
+          }
+      }
 
 # a float as text, ECMAScript's layout over the shortest round-trip digits
 task kotlin-number-text
@@ -2908,34 +3122,305 @@ task kotlin-error-text
 task kotlin-stop-text
   like text
 
-  back 'class TermStop(message: String) : Error(message)\n\nfun termAdd(a: Long, b: Long): Long = try \{ Math.addExact(a, b) \} catch (e: ArithmeticException) \{ throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") \}\n\nfun termSubtract(a: Long, b: Long): Long = try \{ Math.subtractExact(a, b) \} catch (e: ArithmeticException) \{ throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") \}\n\nfun termMultiply(a: Long, b: Long): Long = try \{ Math.multiplyExact(a, b) \} catch (e: ArithmeticException) \{ throw TermStop(if ((a < 0L) != (b < 0L)) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807") \}\n\nfun termNegate(a: Long): Long = try \{ Math.negateExact(a) \} catch (e: ArithmeticException) \{ throw TermStop("excess: a number past 9223372036854775807") \}'
+  back
+    role kotlin
+      class TermStop(message: String) : Error(message)
+
+      fun termAdd(a: Long, b: Long): Long = try {
+          Math.addExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if (a < 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
+
+      fun termSubtract(a: Long, b: Long): Long = try {
+          Math.subtractExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if (b > 0L) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
+
+      fun termMultiply(a: Long, b: Long): Long = try {
+          Math.multiplyExact(a, b)
+      } catch (e: ArithmeticException) {
+          throw TermStop(if ((a < 0L) != (b < 0L)) "shortage: a number past -9223372036854775808" else "excess: a number past 9223372036854775807")
+      }
+
+      fun termNegate(a: Long): Long = try {
+          Math.negateExact(a)
+      } catch (e: ArithmeticException) {
+          throw TermStop("excess: a number past 9223372036854775807")
+      }
 
 # integer division that stops where the JVM wraps, a zero divisor a `defect`
 task kotlin-divide-text
   like text
 
-  back 'fun termDivide(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else if (b == -1L) termNegate(a) else a / b\n\nfun termByZero(): TermException = TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), null, null)'
+  back
+    role kotlin
+      fun termDivide(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else if (b == -1L) termNegate(a) else a / b
+
+      fun termByZero(): TermException = TermException("@term/base", "defect", "Invalid", "", System.currentTimeMillis(), null, null)
 
 # an integer remainder, a zero divisor a `defect`
 task kotlin-remainder-text
   like text
 
-  back 'fun termRemainder(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else a % b'
+  back
+    role kotlin
+      fun termRemainder(a: Long, b: Long): Long = if (b == 0L) throw termByZero() else a % b
 
 # the one exception value of a Term program on this backend
 task kotlin-exception-text
   like text
 
-  back 'class TermException(val host: String, val form: String, val note: String, val code: String, val time: Long, val link: Any?, val base: Any?, val kind: String = "") : RuntimeException(form + ": " + note, null, false, false) \{\n    val flow: java.util.ArrayList<String> = java.util.ArrayList()\n    fun at(site: String): TermException \{\n        for (frame in site.split("\\n")) \{ if (flow.size >= 64) break; flow.add(frame) \}\n        return this\n    \}\n\}\n\nfun termException(thrown: Any?): TermException = if (thrown is TermException) thrown else TermException("", "failure", thrown?.toString() ?: "", "", 0L, null, thrown)\n\nfun termUnhandled(thrown: Throwable) \{\n    val raised = (if (thrown is ExceptionInInitializerError) thrown.cause else thrown) as? TermException ?: return\n    val text = StringBuilder(raised.form + ": " + raised.note + "\\n")\n    for (frame in raised.flow) text.append("  at ").append(frame).append("\\n")\n    System.err.print(text)\n    System.err.flush()\n    kotlin.system.exitProcess(1)\n\}'
+  back
+    role kotlin
+      class TermException(val host: String, val form: String, val note: String, val code: String, val time: Long, val link: Any?, val base: Any?, val kind: String = "") : RuntimeException(form + ": " + note, null, false, false) {
+          val flow: java.util.ArrayList<String> = java.util.ArrayList()
+          fun at(site: String): TermException {
+              for (frame in site.split("\n")) { if (flow.size >= 64) break; flow.add(frame) }
+              return this
+          }
+      }
+
+      @Volatile
+      var termUnhandledHandler: ((TermException) -> Unit)? = null
+
+      fun termException(thrown: Any?): TermException = if (thrown is TermException) thrown else TermException("", "failure", thrown?.toString() ?: "", "", 0L, null, thrown)
+
+      fun termUnhandled(thrown: Throwable) {
+          val raised = (if (thrown is ExceptionInInitializerError) thrown.cause else thrown) as? TermException ?: return
+          val handler = termUnhandledHandler
+          if (handler != null) {
+              handler(raised)
+              return
+          }
+          val text = StringBuilder(raised.form + ": " + raised.note + "\n")
+          for (frame in raised.flow) text.append("  at ").append(frame).append("\n")
+          System.err.print(text)
+          System.err.flush()
+          kotlin.system.exitProcess(1)
+      }
 
 # a coroutine started alone, and the event loop
 task kotlin-start-text
   like text
 
-  back 'import kotlin.coroutines.startCoroutine\n\nimport kotlin.coroutines.suspendCoroutine\n\nimport kotlin.coroutines.resume\n\nfun termStart(body: suspend () -> Unit) \{\n    body.startCoroutine(object : kotlin.coroutines.Continuation<Unit> \{\n        override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext\n        override fun resumeWith(result: Result<Unit>) \{\n            result.getOrThrow()\n        \}\n    \})\n\}\n\nobject termLoop \{\n    private val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()\n    // the timers set and the work handed out (note/project/term/decision/001-native-work-hands-back-to-the-loop.md),\n    // each settled when the loop RUNS its completion, so a hand-back nobody reads still leaves the count\n    private val pending = java.util.concurrent.atomic.AtomicInteger()\n    private val clock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor \{ r -> Thread(r).apply \{ isDaemon = true \} \}\n    // the runtime pool: 4 daemon workers, libuv\'s default and the size on every backend, started on the first hand-back\n    private val pool by kotlin.lazy \{ java.util.concurrent.Executors.newFixedThreadPool(4) \{ r -> Thread(r).apply \{ isDaemon = true \} \} \}\n    fun post(work: () -> Unit) \{ queue.put(work) \}\n    // `work` on the loop once `ms` have passed\n    fun after(ms: Long, work: () -> Unit) \{\n        pending.incrementAndGet()\n        clock.schedule(\{ post \{ pending.decrementAndGet(); work() \} \}, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)\n    \}\n    // a blocking call run on the pool, the waiting coroutine resumed with its answer on the loop\n    suspend fun <T> handBack(work: () -> T): T = suspendCoroutine \{ waiting ->\n        pending.incrementAndGet()\n        pool.execute \{ val answer = kotlin.runCatching(work); post \{ pending.decrementAndGet(); waiting.resumeWith(answer) \} \}\n    \}\n    // a platform future (`sendAsync`), its completion posted to the loop the same way, with no pool thread\n    suspend fun <T> await(future: java.util.concurrent.CompletableFuture<T>): T = suspendCoroutine \{ waiting ->\n        pending.incrementAndGet()\n        future.whenComplete \{ value, failure -> post \{ pending.decrementAndGet(); waiting.resumeWith(if (failure == null) Result.success(value) else Result.failure(failure)) \} \}\n    \}\n    // run an asynchronous entry to its answer on this thread, running what is posted meanwhile. With nothing posted,\n    // no timer set and nothing handed out, the program waits on work that nothing can finish, and it stops rather\n    // than hanging\n    fun <T> block(body: suspend () -> T): T \{\n        var outcome: Result<T>? = null\n        body.startCoroutine(object : kotlin.coroutines.Continuation<T> \{\n            override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext\n            override fun resumeWith(result: Result<T>) \{ outcome = result \}\n        \})\n        // `kotlin.error`, qualified: a program that loads @term/base/log defines its own `error`, which answers Unit\n        // and made `work` an Any that cannot be called (device-layer-0013, the Android cask)\n        while (outcome == null) \{\n            val work = queue.poll() ?: if (pending.get() == 0) kotlin.error("defect: the program waits on work that nothing can finish") else queue.take()\n            work()\n        \}\n        return outcome!!.getOrThrow()\n    \}\n    // run what is posted until nothing is (`run-pending`)\n    fun drain() \{ while (true) \{ val work = queue.poll() ?: return; work() \} \}\n\}\n\n// a wait that blocks nothing: the coroutine resumes on the loop once `ms` have passed\nsuspend fun termSleep(ms: Long) \{ suspendCoroutine<Unit> \{ waiting -> termLoop.after(ms) \{ waiting.resume(Unit) \} \} \}'
+  back
+    role kotlin
+      import kotlin.coroutines.startCoroutine
+
+      import kotlin.coroutines.suspendCoroutine
+
+      import kotlin.coroutines.resume
+
+      fun termStart(body: suspend () -> Unit) {
+          body.startCoroutine(object : kotlin.coroutines.Continuation<Unit> {
+              override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+              override fun resumeWith(result: kotlin.Result<Unit>) {
+                  result.getOrThrow()
+              }
+          })
+      }
+
+      object termLoop {
+          private class LoopInstance {
+              val queue = java.util.concurrent.LinkedBlockingQueue<() -> Unit>()
+              val pending = java.util.concurrent.atomic.AtomicInteger()
+              val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+          }
+
+          private val defaultLoop = LoopInstance()
+          private val localLoop = ThreadLocal<LoopInstance?>()
+          private val clock = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r).apply { isDaemon = true } }
+          private val pool by kotlin.lazy { java.util.concurrent.Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } } }
+
+          private fun active(): LoopInstance = localLoop.get() ?: defaultLoop
+
+          fun post(work: () -> Unit) {
+              active().queue.put(work)
+          }
+
+          fun cancel() {
+              val loop = active()
+              loop.cancelled.set(true)
+              loop.queue.offer {}
+          }
+
+          // `work` on the loop once `ms` have passed
+          fun after(ms: Long, work: () -> Unit) {
+              val target = active()
+              target.pending.incrementAndGet()
+              clock.schedule({
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (!target.cancelled.get()) work()
+                  }
+              }, kotlin.comparisons.maxOf(ms, 0L), java.util.concurrent.TimeUnit.MILLISECONDS)
+          }
+
+          // a blocking call run on the pool, the waiting coroutine resumed with its answer on the loop
+          suspend fun <T> handBack(work: () -> T): T = suspendCoroutine { waiting ->
+              val target = active()
+              target.pending.incrementAndGet()
+              pool.execute {
+                  val answer = kotlin.runCatching(work)
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (target.cancelled.get()) {
+                          waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                      } else {
+                          waiting.resumeWith(answer)
+                      }
+                  }
+              }
+          }
+
+          // a platform future (`sendAsync`), its completion posted to the loop the same way, with no pool thread
+          suspend fun <T> await(future: java.util.concurrent.CompletableFuture<T>): T = suspendCoroutine { waiting ->
+              val target = active()
+              target.pending.incrementAndGet()
+              future.whenComplete { value, failure ->
+                  target.queue.put {
+                      target.pending.decrementAndGet()
+                      if (target.cancelled.get()) {
+                          waiting.resumeWith(kotlin.Result.failure(java.util.concurrent.CancellationException("loop cancelled")))
+                      } else {
+                          waiting.resumeWith(if (failure == null) kotlin.Result.success(value) else kotlin.Result.failure(failure))
+                      }
+                  }
+              }
+          }
+
+          // run an asynchronous entry to its answer on this thread, running what is posted meanwhile
+          fun <T> block(body: suspend () -> T): T {
+              val previous = localLoop.get()
+              val loop = LoopInstance()
+              localLoop.set(loop)
+              val outcome = java.util.concurrent.atomic.AtomicReference<kotlin.Result<T>?>(null)
+              try {
+                  body.startCoroutine(object : kotlin.coroutines.Continuation<T> {
+                      override val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+                      override fun resumeWith(result: kotlin.Result<T>) {
+                          outcome.set(result)
+                          loop.queue.offer {}
+                      }
+                  })
+                  while (outcome.get() == null) {
+                      if (loop.cancelled.get()) throw java.util.concurrent.CancellationException("loop cancelled")
+                      val work = loop.queue.poll() ?: if (loop.pending.get() == 0) {
+                          if (outcome.get() != null) break
+                          kotlin.error("defect: the program waits on work that nothing can finish")
+                      } else {
+                          try {
+                              loop.queue.take()
+                          } catch (interrupted: InterruptedException) {
+                              loop.cancelled.set(true)
+                              Thread.currentThread().interrupt()
+                              throw java.util.concurrent.CancellationException("loop interrupted")
+                          }
+                      }
+                      work()
+                  }
+                  return outcome.get()!!.getOrThrow()
+              } finally {
+                  if (previous == null) localLoop.remove() else localLoop.set(previous)
+              }
+          }
+
+          // run what is posted until nothing is (`run-pending`)
+          fun drain() {
+              val loop = active()
+              while (true) {
+                  val work = loop.queue.poll() ?: return
+                  work()
+              }
+          }
+      }
+
+      // a wait that blocks nothing: the coroutine resumes on the loop once `ms` have passed
+      suspend fun termSleep(ms: Long) { suspendCoroutine<Unit> { waiting -> termLoop.after(ms) { waiting.resume(Unit) } } }
 
 # the two equalities a float needs told apart
 task kotlin-key-text
   like text
 
-  back 'interface TermValued \{ fun termValueEq(other: Any?): Boolean \}\n\nfun termFolds(v: Any?): Boolean = when (v) \{\n    is Double -> \{ val d: Double = v; d == 0.0 && 1.0 / d < 0.0 \}\n    is List<*> -> v.any \{ termFolds(it) \}\n    else -> false\n\}\n\n@Suppress("UNCHECKED_CAST")\nfun <T> termKey(v: T): T = when (v) \{\n    is Double -> \{ val d: Double = v; (if (d == 0.0) 0.0 else d) as T \}\n    is List<*> -> if (v.any \{ termFolds(it) \}) v.map \{ termKey(it) \}.toMutableList() as T else v\n    else -> v\n\}\n\nfun termKeyEq(a: Any?, b: Any?): Boolean = when \{\n    a is Double && b is Double -> \{ val x: Double = a; val y: Double = b; x == y || (x.isNaN() && y.isNaN()) \}\n    a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all \{ termKeyEq(a[it], b[it]) \}\n    a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all \{ termKeyEq(a[it], b[it]) \}\n    a is List<*> && b is List<*> -> a.size == b.size && a.indices.all \{ termKeyEq(a[it], b[it]) \}\n    a is LongArray && b is LongArray -> a.contentEquals(b)\n    else -> a == b\n\}\n\nfun termKeyHash(a: Any?): Int = when (a) \{\n    null -> 0\n    is Double -> \{ val d: Double = a; if (d == 0.0) 0 else d.hashCode() \}\n    is DoubleArray -> a.fold(1) \{ h, x -> 31 * h + termKeyHash(x) \}\n    is Array<*> -> a.fold(1) \{ h, x -> 31 * h + termKeyHash(x) \}\n    is List<*> -> a.fold(1) \{ h, x -> 31 * h + termKeyHash(x) \}\n    is LongArray -> a.contentHashCode()\n    else -> a.hashCode()\n\}\n\nfun termEqual(a: Any?, b: Any?): Boolean = when \{\n    a is Double && b is Double -> \{ val x: Double = a; val y: Double = b; x == y \}\n    a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all \{ val x: Double = a[it]; val y: Double = b[it]; x == y \}\n    a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all \{ termEqual(a[it], b[it]) \}\n    a is List<*> && b is List<*> -> a.size == b.size && a.indices.all \{ termEqual(a[it], b[it]) \}\n    a is Map<*, *> && b is Map<*, *> -> a.size == b.size && a.all \{ (k, v) -> b.containsKey(k) && termEqual(v, b[k]) \}\n    a is LongArray && b is LongArray -> a.contentEquals(b)\n    a is TermValued -> a.termValueEq(b)\n    else -> a == b\n\}'
+  back
+    role kotlin
+      interface TermValued { fun termValueEq(other: Any?): Boolean }
+
+      private fun termLongDoubleEq(l: Long, d: Double): Boolean =
+          d.isFinite() && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d % 1.0 == 0.0 && d.toLong() == l
+
+      fun termFolds(v: Any?): Boolean = when (v) {
+          is Double -> { val d: Double = v; d == 0.0 && 1.0 / d < 0.0 }
+          is List<*> -> v.any { termFolds(it) }
+          else -> false
+      }
+
+      @Suppress("UNCHECKED_CAST")
+      fun <T> termKey(v: T): T = when (v) {
+          is Double -> { val d: Double = v; (if (d == 0.0) 0.0 else d) as T }
+          is List<*> -> if (v.any { termFolds(it) }) v.map { termKey(it) }.toMutableList() as T else v
+          else -> v
+      }
+
+      fun termKeyEq(a: Any?, b: Any?): Boolean = when {
+          a is Double && b is Double -> { val x: Double = a; val y: Double = b; x == y || (x.isNaN() && y.isNaN()) }
+          a is Long && b is Double -> termLongDoubleEq(a, b)
+          a is Double && b is Long -> termLongDoubleEq(b, a)
+          a is Int && b is Long -> a.toLong() == b
+          a is Long && b is Int -> a == b.toLong()
+          a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
+          a is FloatArray && b is FloatArray -> a.size == b.size && a.indices.all { termKeyEq(a[it].toDouble(), b[it].toDouble()) }
+          a is LongArray && b is LongArray -> a.contentEquals(b)
+          a is IntArray && b is IntArray -> a.contentEquals(b)
+          a is ShortArray && b is ShortArray -> a.contentEquals(b)
+          a is ByteArray && b is ByteArray -> a.contentEquals(b)
+          a is CharArray && b is CharArray -> a.contentEquals(b)
+          a is BooleanArray && b is BooleanArray -> a.contentEquals(b)
+          a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
+          a is List<*> && b is List<*> -> a.size == b.size && a.indices.all { termKeyEq(a[it], b[it]) }
+          a is Map<*, *> && b is Map<*, *> -> a.size == b.size && a.all { (k, v) -> b.containsKey(k) && termKeyEq(v, b[k]) }
+          else -> a == b
+      }
+
+      fun termKeyHash(a: Any?): Int = when (a) {
+          null -> 0
+          is Double -> { val d: Double = a; if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
+          is Float -> { val d: Double = a.toDouble(); if (d.isNaN()) 0x7ff80000 else if (d == 0.0) 0 else d.hashCode() }
+          is DoubleArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is FloatArray -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is LongArray -> a.contentHashCode()
+          is IntArray -> a.contentHashCode()
+          is ShortArray -> a.contentHashCode()
+          is ByteArray -> a.contentHashCode()
+          is CharArray -> a.contentHashCode()
+          is BooleanArray -> a.contentHashCode()
+          is Array<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is List<*> -> a.fold(1) { h, x -> 31 * h + termKeyHash(x) }
+          is Map<*, *> -> a.entries.fold(0) { h, (k, v) -> h + (termKeyHash(k) xor termKeyHash(v)) }
+          else -> a.hashCode()
+      }
+
+      fun termEqual(a: Any?, b: Any?): Boolean = when {
+          a is Double && b is Double -> { val x: Double = a; val y: Double = b; x == y }
+          a is Long && b is Double -> termLongDoubleEq(a, b)
+          a is Double && b is Long -> termLongDoubleEq(b, a)
+          a is Int && b is Long -> a.toLong() == b
+          a is Long && b is Int -> a == b.toLong()
+          a is Float && b is Double -> a.toDouble() == b
+          a is Double && b is Float -> a == b.toDouble()
+          a is DoubleArray && b is DoubleArray -> a.size == b.size && a.indices.all { val x: Double = a[it]; val y: Double = b[it]; x == y }
+          a is FloatArray && b is FloatArray -> a.size == b.size && a.indices.all { val x: Float = a[it]; val y: Float = b[it]; x == y }
+          a is LongArray && b is LongArray -> a.contentEquals(b)
+          a is IntArray && b is IntArray -> a.contentEquals(b)
+          a is ShortArray && b is ShortArray -> a.contentEquals(b)
+          a is ByteArray && b is ByteArray -> a.contentEquals(b)
+          a is CharArray && b is CharArray -> a.contentEquals(b)
+          a is BooleanArray && b is BooleanArray -> a.contentEquals(b)
+          a is Array<*> && b is Array<*> -> a.size == b.size && a.indices.all { termEqual(a[it], b[it]) }
+          a is List<*> && b is List<*> -> a.size == b.size && a.indices.all { termEqual(a[it], b[it]) }
+          a is Map<*, *> && b is Map<*, *> -> a.size == b.size && a.all { (k, v) -> b.containsKey(k) && termEqual(v, b[k]) }
+          a is TermValued -> a.termValueEq(b)
+          else -> a == b
+      }
