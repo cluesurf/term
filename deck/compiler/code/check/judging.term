@@ -75,8 +75,102 @@ form struct-eta-info
 # reverse lookup for struct projection beta-reduction and guarded cofix unfolding
 form struct-proj-info
   link struct-name, like text
+  link ctor, like text
   link param-count, like number
+  link field-count, like number
   link field-index, like number
+
+# ---- kernel-native inductive specifications and runtime tables ----
+# one constructor of a kernel-declared inductive family
+form inductive-ctor-spec
+  link name, like text
+  link field-count, like number
+  link type, like kernel-term
+
+# one eliminator (recursor) for a kernel-declared inductive:
+#   kind = 'plain'     : (0 p..) -> (0 A : Sort) -> (x : T p..) -> b0 -> .. -> bn-1 -> A
+#   kind = 'dependent' : (0 p..) -> (P : T p.. -> Sort) -> b0 -> .. -> bn-1 -> (x : T p..) -> P x
+#   kind = 'indexed'   : (0 p..) -> (P : i.. -> T p.. i.. -> Sort) -> b0 -> .. -> bn-1 -> i.. -> (x : T p.. i..) -> P i.. x
+form inductive-elim-spec
+  link name, like text
+  link kind, like text
+  link target-is-prop, like boolean
+  link target-is-large, like boolean
+
+# one projection of a single-constructor record/mask inductive
+form inductive-proj-spec
+  link name, like text
+  link field-index, like number
+  link target-is-prop, like boolean
+
+# full specification of an inductive family verified directly by the kernel
+form inductive-spec
+  link name, like text
+  link param-count, like number
+  link param-kinds, like list, like kernel-term
+  link index-count, like number
+  link is-prop, like boolean
+  link is-truncation, like boolean
+  link is-struct, like boolean
+  link constructors, like list, like inductive-ctor-spec
+  link eliminators, like list, like inductive-elim-spec
+  link projections, like list, like inductive-proj-spec
+
+# runtime constructor metadata for kernel-native iota reduction
+form inductive-ctor-runtime
+  link index, like number
+  link field-count, like number
+  link param-count, like number
+
+# runtime eliminator rule for kernel-native iota reduction
+form inductive-elim-rule
+  link inductive-name, like text
+  link param-count, like number
+  link index-count, like number
+  link ctor-count, like number
+  link kind, like text
+  link arity, like number
+  link scrutinee-pos, like number
+  link first-branch-pos, like number
+  link ctors
+    like hash
+      like text
+      like inductive-ctor-runtime
+
+# registered kernel inductive metadata (strict positivity polarity + dependency graph)
+form registered-inductive
+  link name, like text
+  link param-count, like number
+  link index-count, like number
+  link is-prop, like boolean
+  link is-subsingleton, like boolean
+  link is-large, like boolean
+  link param-strictly-positive, like list, like boolean
+  link pos-deps, like list, like text
+  link neg-deps, like list, like text
+  link ctor-names, like list, like text
+
+# outcome of kernel inductive verification
+form inductive-declaration-result
+  link ok, like boolean
+  link reason, like text
+  link is-subsingleton, like boolean
+
+# ---- universe constraint graph ----
+# a difference constraint `from + weight <= to` (with `'__zero__'` pinned to 0)
+form level-edge
+  link from, like text
+  link to, like text
+  link weight, like number
+
+# result of solving the universe constraint graph
+form level-solution
+  link ok, like boolean
+  link reason, like text
+  link values
+    like hash
+      like text
+      like number
 
 form judge-state
   mark shared
@@ -120,6 +214,20 @@ form judge-state
     like hash
       like text
       like struct-proj-info
+  link inductives
+    like hash
+      like text
+      like registered-inductive
+  link inductive-elims
+    like hash
+      like text
+      like inductive-elim-rule
+  link level-edges, like list, like level-edge
+  link level-vars
+    like hash
+      like text
+      like boolean
+  link next-level-meta, like number
   link cofix
     like hash
       like text
@@ -156,6 +264,11 @@ task new-state
       bind structs, make hash
       bind struct-ctors, make hash
       bind struct-projs, make hash
+      bind inductives, make hash
+      bind inductive-elims, make hash
+      bind level-edges, make list
+      bind level-vars, make hash
+      bind next-level-meta, 0
       bind cofix, make hash
       bind globals, make hash
       bind meta-check-depth, 0
@@ -224,7 +337,9 @@ task register-struct-eta
     save pinfo
       make struct-proj-info
         bind struct-name, name
+        bind ctor, ctor
         bind param-count, param-count
+        bind field-count, projections/length
         bind field-index, fi
     st/struct-projs/set(proj-name, pinfo)
 
@@ -255,6 +370,29 @@ task enable-circle
 
   save st/circle, true
 
+task reset-level-constraints
+  take st, like judge-state
+
+  save st/level-edges, make list
+  save st/level-vars, make hash
+  save st/next-level-meta, 0
+
+task level-constraint-mark
+  take st, like judge-state
+
+  like number
+
+  back st/level-edges/length
+
+task level-constraint-undo
+  take st, like judge-state
+  take mark, like number
+
+  walk test
+    hook test, is-above(st/level-edges/length, mark)
+    hook hold
+      st/level-edges/pop()
+
 task reset-definitions
   take st, like judge-state
 
@@ -266,6 +404,8 @@ task reset-definitions
   save st/structs, make hash
   save st/struct-ctors, make hash
   save st/struct-projs, make hash
+  save st/inductives, make hash
+  save st/inductive-elims, make hash
   save st/cofix, make hash
   save st/eval-steps, 0
   save st/eval-depth, 0
@@ -278,6 +418,9 @@ task reset-metas
   save st/meta-trail, make list
   save st/next-meta, 0
   save st/meta-check-depth, 0
+  save st/level-edges, make list
+  save st/level-vars, make hash
+  save st/next-level-meta, 0
   save st/eval-steps, 0
   save st/eval-depth, 0
 
@@ -406,6 +549,7 @@ task kernel-call
   save steps, st/eval-steps
   save depth, st/eval-depth
   save metas, meta-mark(st)
+  save levels, level-constraint-mark(st)
 
   fork
     mark unsafe
@@ -419,6 +563,7 @@ task kernel-call
     save st/eval-steps, steps
     save st/eval-depth, depth
     meta-undo(st, metas)
+    level-constraint-undo(st, levels)
     sift problem
       case failure
         link note
@@ -634,14 +779,18 @@ task add-imax-pair
   # drop any pair already dominated by the non-imax part: imax(d, c) + off <= max(d,
   # c) + off <= base
   fork test
-    leq-level(shift-level(max-level(pair/domain, pair/codomain), pair/offset), base)
+    leq-level-direct
+      shift-level(max-level(pair/domain, pair/codomain), pair/offset)
+      base
     hold
       back
   walk out
     take existing
     fork test
       and
-        and(eq-level(existing/domain, pair/domain), eq-level(existing/codomain, pair/codomain))
+        and
+          eq-level-direct(existing/domain, pair/domain)
+          eq-level-direct(existing/codomain, pair/codomain)
         is-minimum(existing/offset, pair/offset)
       hold
         back
@@ -679,8 +828,49 @@ task max-level
     add-imax-pair(imaxes, base, pair)
   back make-level(base/constant, base/vars, imaxes)
 
-# impredicative max (`lock` in surface syntax, Lean's `Level.imax`):
-# imax(a, 0) = 0; imax(a, b) = max(a, b) when b >= 1; imax(u, u) = u; imax(0, b) = b
+# single-pair level `imax(domain, codomain) + offset`
+task single-imax-level
+  take pair, like level-pair
+
+  like level
+
+  mark private
+
+  save pairs, make list
+  push(pairs, pair)
+  save empty-vars, make hash
+  back make-level(0, empty-vars, pairs)
+
+# decompose a level into its atomic max-components: constant (if > 0), each `u + k`,
+# and each `imax(d, c) + off`
+task level-atoms
+  take lev, like level
+
+  like list, like level
+
+  mark private
+
+  save atoms, make list
+
+  fork test, is-above(lev/constant, 0)
+    hold
+      push(atoms, lit-level(lev/constant))
+  walk lev/vars/keys()
+    take key
+    push(atoms, one-var-level(key, lev/vars/get(key)))
+  walk imaxes-of(lev)
+    take pair
+    push(atoms, single-imax-level(pair))
+  back atoms
+
+# impredicative max (`lock` in surface syntax, Lean's `Level.imax`), fully normalized
+# and distributed over `max` in both arguments:
+#   imax(a, 0) = 0
+#   imax(a, b) = max(a, b) when b >= 1
+#   imax(a, b) = b when a <= b (covering imax(0, b) = b and imax(a, a) = a)
+#   imax(a, max(b, c)) = max(imax(a, b), imax(a, c))
+#   imax(max(a, b), c) = max(imax(a, c), imax(b, c))
+#   imax(a, imax(b, c)) = max(imax(a, c), imax(b, c))
 task imax-level
   take a, like level
   take b, like level
@@ -693,12 +883,48 @@ task imax-level
   fork test, is-positive-level(b)
     hold
       back max-level(a, b)
-  fork test, eq-level(a, b)
-    hold
-      back a
   fork test, is-zero-level(a)
     hold
       back b
+  fork test, leq-level-direct(a, b)
+    hold
+      back b
+  # distribute over `max` in the second argument
+  save b-atoms, level-atoms(b)
+  fork test, is-above(b-atoms/length, 1)
+    hold
+      save acc, lit-level(0)
+      walk b-atoms
+        take atom
+        save acc, max-level(acc, imax-level(a, atom))
+      back acc
+  # flatten nested `imax(a, imax(d, c)) = max(imax(a, c), imax(d, c))`
+  save b-imaxes, imaxes-of(b)
+  fork test, is-equal(b-imaxes/length, 1)
+    hold
+      save bpair, get(b-imaxes, 0)
+      back
+        max-level imax-level(a, bpair/codomain)
+          imax-level(bpair/domain, bpair/codomain)
+  # distribute over `max` in the first argument
+  save a-atoms, level-atoms(a)
+  fork test, is-above(a-atoms/length, 1)
+    hold
+      save acc, lit-level(0)
+      walk a-atoms
+        take atom
+        save acc, max-level(acc, imax-level(atom, b))
+      back acc
+  # simplify `imax(imax(d, v), v) = imax(d, v)`
+  save a-imaxes, imaxes-of(a)
+  fork test, is-equal(a-imaxes/length, 1)
+    hold
+      save apair, get(a-imaxes, 0)
+      fork test
+        and is-equal(apair/offset, 0)
+          eq-level-direct(apair/codomain, b)
+        hold
+          back a
   save pairs, make list
 
   save pair
@@ -721,8 +947,28 @@ task pi-level
 
   back max-level(domain-level, codomain-level)
 
-# a <= b for every instantiation of the level variables
-task leq-level
+# minimum guaranteed concrete value of `lev` across all non-negative valuations
+# (attained when every level variable is 0): max(constant, max(var offsets), max(imax offsets))
+task level-min-value
+  take lev, like level
+
+  like number
+
+  mark private
+
+  save best, lev/constant
+
+  walk lev/vars/keys()
+    take key
+    save best, larger(best, lev/vars/get(key))
+  walk imaxes-of(lev)
+    take pair
+    save best, larger(best, pair/offset)
+  back best
+
+# fast structural check for `a <= b` (no `subst-level` or `imax-level` recursion):
+# inspects `b/vars` AND `b/imaxes`, since `c + off <= imax(d, c) + off` universally
+task leq-level-direct
   take a, like level
   take b, like level
 
@@ -730,25 +976,41 @@ task leq-level
 
   mark private
 
-  fork test, is-above(a/constant, b/constant)
+  fork test, is-above(a/constant, level-min-value(b))
     hold
       back false
-  walk a/vars/keys()
-    take key
-    fork test, is-equal(b/vars/has(key), false)
-      hold
-        back false
-    fork test, is-below(b/vars/get(key), a/vars/get(key))
-      hold
-        back false
   save b-imaxes, imaxes-of(b)
 
+  walk a/vars/keys()
+    take key
+    save a-off, a/vars/get(key)
+    save var-covered, false
+    fork test, and(b/vars/has(key), is-minimum(b/vars/get(key), a-off))
+      hold
+        save var-covered, true
+    # `v + k <= c + off <= imax(d, c) + off <= b` holds universally because
+    # if `c = 0` then `v + k <= off` and if `c > 0` then `imax(d, c) = max(d, c) >= c`
+    fork test, is-equal(var-covered, false)
+      hold
+        save var-lev, one-var-level(key, a-off)
+        walk b-imaxes
+          take bpair
+          fork test
+            leq-level-direct(var-lev, shift-level(bpair/codomain, bpair/offset))
+            hold
+              save var-covered, true
+              halt
+    fork test, is-equal(var-covered, false)
+      hold
+        back false
   walk imaxes-of(a)
     take pair
     save covered, false
     # imax(d, c) + off <= max(d, c) + off <= b
     fork test
-      leq-level(shift-level(max-level(pair/domain, pair/codomain), pair/offset), b)
+      leq-level-direct
+        shift-level(max-level(pair/domain, pair/codomain), pair/offset)
+        b
       hold
         save covered, true
     fork test, is-equal(covered, false)
@@ -757,14 +1019,95 @@ task leq-level
           take bpair
           fork test
             and
-              and(leq-level(pair/domain, bpair/domain), leq-level(pair/codomain, bpair/codomain))
+              and
+                leq-level-direct(pair/domain, bpair/domain)
+                leq-level-direct(pair/codomain, bpair/codomain)
               is-maximum(pair/offset, bpair/offset)
             hold
               save covered, true
+              halt
     fork test, is-equal(covered, false)
       hold
         back false
   back true
+
+task eq-level-direct
+  take a, like level
+  take b, like level
+
+  like boolean
+
+  mark private
+
+  back and(leq-level-direct(a, b), leq-level-direct(b, a))
+
+# find an unresolved imax codomain variable for case-splitting (`v = 0` vs `v = v' + 1`)
+task imax-split-var
+  take lev, like level
+
+  like text
+
+  mark private
+
+  walk imaxes-of(lev)
+    take pair
+    save inner, imax-split-var(pair/codomain)
+    fork test, is-unequal(inner, '')
+      hold
+        back inner
+    save keys, pair/codomain/vars/keys()
+    fork test, is-above(keys/length, 0)
+      hold
+        back get(keys, 0)
+    save dom-inner, imax-split-var(pair/domain)
+    fork test, is-unequal(dom-inner, '')
+      hold
+        back dom-inner
+  back ''
+
+# complete decision procedure for `a <= b` under all valuations of level variables:
+# tries direct structural check first, then splits on unresolved `imax` codomain variables
+# (`v = 0` and `v = v' + 1`), reducing every `imax` to `0` or `max`
+task leq-level-at
+  take a, like level
+  take b, like level
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  fork test, leq-level-direct(a, b)
+    hold
+      back true
+  fork test, is-maximum(depth, 0)
+    hold
+      back false
+  save split, imax-split-var(a)
+  fork test, is-equal(split, '')
+    hold
+      save split, imax-split-var(b)
+  fork test, is-equal(split, '')
+    hold
+      back false
+  save a0, subst-level(a, split, lit-level(0))
+  save b0, subst-level(b, split, lit-level(0))
+  fork test, is-equal(leq-level-at(a0, b0, subtract(depth, 1)), false)
+    hold
+      back false
+  save vp1, one-var-level(split, 1)
+  save a1, subst-level(a, split, vp1)
+  save b1, subst-level(b, split, vp1)
+  back leq-level-at(a1, b1, subtract(depth, 1))
+
+# a <= b for every instantiation of the level variables
+task leq-level
+  take a, like level
+  take b, like level
+
+  like boolean
+
+  back leq-level-at(a, b, 6)
 
 task eq-level
   take a, like level
@@ -860,6 +1203,320 @@ task subst-level
     save result
       max-level(result, shift-level(imax-level(new-dom, new-cod), pair/offset))
   back result
+
+# ---- universe constraint graph and cycle/consistency solver ----
+task level-zero-node
+  like text
+
+  mark private
+
+  back '__zero__'
+
+task register-level-var
+  take st, like judge-state
+  take name, like text
+
+  mark private
+
+  fork test, is-unequal(name, level-zero-node())
+    hold
+      st/level-vars/set(name, true)
+
+# allocate a fresh universe metavariable `?u<id>` tracked in the constraint graph
+task fresh-level-meta
+  take st, like judge-state
+
+  like level
+
+  save id, st/next-level-meta
+  save st/next-level-meta, add(id, 1)
+  save name, '?u{id}'
+  st/level-vars/set(name, true)
+  back var-level(name)
+
+task is-level-meta-name
+  take st, like judge-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back and(starts-with(name, '?u'), st/level-vars/has(name))
+
+task has-level-meta
+  take st, like judge-state
+  take lev, like level
+
+  like boolean
+
+  mark private
+
+  walk lev/vars/keys()
+    take key
+    fork test, is-level-meta-name(st, key)
+      hold
+        back true
+  walk imaxes-of(lev)
+    take pair
+    fork test, or(has-level-meta(st, pair/domain), has-level-meta(st, pair/codomain))
+      hold
+        back true
+  back false
+
+# solve the difference-constraint graph `{ from + weight <= to }` over natural
+# numbers (`0 <= v` for all `v`, `'__zero__' = 0`) by longest-path Bellman-Ford.
+# Any strictly positive-weight directed cycle (`u + k <= u` with `k > 0`, or
+# `c_low <= u <= c_high` with `c_low > c_high`) is rejected cleanly; otherwise
+# returns the unique minimal non-negative integer assignment
+task solve-level-constraints
+  take st, like judge-state
+
+  like level-solution
+
+  save zero, level-zero-node()
+  save seen, make hash
+  save nodes, make list
+  seen/set(zero, true)
+  push(nodes, zero)
+
+  walk st/level-vars/keys()
+    take vname
+    fork test, is-equal(seen/has(vname), false)
+      hold
+        seen/set(vname, true)
+        push(nodes, vname)
+  walk st/level-edges
+    take edge
+    fork test, is-equal(seen/has(edge/from), false)
+      hold
+        seen/set(edge/from, true)
+        push(nodes, edge/from)
+    fork test, is-equal(seen/has(edge/to), false)
+      hold
+        seen/set(edge/to, true)
+        push(nodes, edge/to)
+  save dist, make hash
+  walk nodes
+    take node
+    dist/set(node, 0)
+  save pass, 0
+  save n, nodes/length
+
+  walk test
+    hook test, is-below(pass, n)
+    hook hold
+      save changed, false
+      walk st/level-edges
+        take edge
+        save cand, add(dist/get(edge/from), edge/weight)
+        fork test, is-above(cand, dist/get(edge/to))
+          hold
+            dist/set(edge/to, cand)
+            save changed, true
+      fork test, is-above(dist/get(zero), 0)
+        hold
+          back
+            make level-solution
+              bind ok, false
+              bind reason, 'universe constraint contradiction: lower bound exceeds upper bound'
+              bind values, make hash
+      fork test, is-equal(changed, false)
+        hold
+          halt
+      save pass, add(pass, 1)
+  # one final relaxation check: any further increase witnesses a positive cycle
+  walk st/level-edges
+    take edge
+    save cand, add(dist/get(edge/from), edge/weight)
+    fork test, is-above(cand, dist/get(edge/to))
+      hold
+        back
+          make level-solution
+            bind ok, false
+            bind reason, 'universe constraint cycle detected between {edge/from} and {edge/to}'
+            bind values, make hash
+  save out, make hash
+  walk nodes
+    take node
+    fork test, is-unequal(node, zero)
+      hold
+        out/set(node, dist/get(node))
+  back
+    make level-solution
+      bind ok, true
+      bind reason, ''
+      bind values, out
+
+# record a single edge `from + weight <= to` transactionally; returns false and
+# rolls back if the edge introduces a positive-weight cycle
+task add-level-edge
+  take st, like judge-state
+  take from, like text
+  take to, like text
+  take weight, like number
+
+  like boolean
+
+  save mark, level-constraint-mark(st)
+  register-level-var(st, from)
+  register-level-var(st, to)
+
+  save edge
+    make level-edge
+      bind from, from
+      bind to, to
+      bind weight, weight
+  push(st/level-edges, edge)
+
+  save sol, solve-level-constraints(st)
+  fork test, is-equal(sol/ok, false)
+    hold
+      level-constraint-undo(st, mark)
+      back false
+  back true
+
+# record a general universe inequality `lhs <= rhs` in the constraint graph;
+# returns false and rolls back if it causes an unsatisfiable cycle
+task add-level-constraint
+  take st, like judge-state
+  take lhs, like level
+  take rhs, like level
+
+  like boolean
+
+  fork test, leq-level(lhs, rhs)
+    hold
+      back true
+  save mark, level-constraint-mark(st)
+  save zero, level-zero-node()
+  save rhs-vars, rhs/vars/keys()
+  save rhs-imaxes, imaxes-of(rhs)
+
+  # Case 1: concrete constant upper bound `lhs <= c`
+  fork test, and(is-equal(rhs-vars/length, 0), is-equal(rhs-imaxes/length, 0))
+    hold
+      save c, rhs/constant
+      fork test, is-above(lhs/constant, c)
+        hold
+          level-constraint-undo(st, mark)
+          back false
+      walk imaxes-of(lhs)
+        take pair
+        fork test, is-above(pair/offset, c)
+          hold
+            level-constraint-undo(st, mark)
+            back false
+      walk lhs/vars/keys()
+        take u
+        save k, lhs/vars/get(u)
+        register-level-var(st, u)
+        push st/level-edges
+          make level-edge
+            bind from, u
+            bind to, zero
+            bind weight, subtract(k, c)
+      save sol, solve-level-constraints(st)
+      fork test, is-equal(sol/ok, false)
+        hold
+          level-constraint-undo(st, mark)
+          back false
+      back true
+  # Case 2: single-variable RHS `lhs <= max(c_r, v + k_r)`
+  fork test, and(is-equal(rhs-vars/length, 1), is-equal(rhs-imaxes/length, 0))
+    hold
+      save v, get(rhs-vars, 0)
+      save kr, rhs/vars/get(v)
+      register-level-var(st, v)
+      fork test, is-above(lhs/constant, larger(rhs/constant, kr))
+        hold
+          push st/level-edges
+            make level-edge
+              bind from, zero
+              bind to, v
+              bind weight, subtract(lhs/constant, kr)
+      walk lhs/vars/keys()
+        take u
+        save kl, lhs/vars/get(u)
+        register-level-var(st, u)
+        push st/level-edges
+          make level-edge
+            bind from, u
+            bind to, v
+            bind weight, subtract(kl, kr)
+      walk imaxes-of(lhs)
+        take pair
+        fork test
+          is-equal
+            leq-level(shift-level(max-level(pair/domain, pair/codomain), pair/offset), rhs)
+            false
+          hold
+            fork test
+              is-equal
+                add-level-constraint(st, shift-level(pair/codomain, pair/offset), rhs)
+                false
+              hold
+                level-constraint-undo(st, mark)
+                back false
+      save sol, solve-level-constraints(st)
+      fork test, is-equal(sol/ok, false)
+        hold
+          level-constraint-undo(st, mark)
+          back false
+      back true
+  # Case 3: compound LHS -> decompose into atomic LHS <= RHS
+  save lhs-atoms, level-atoms(lhs)
+  fork test, is-above(lhs-atoms/length, 1)
+    hold
+      walk lhs-atoms
+        take atom
+        fork test, is-equal(add-level-constraint(st, atom, rhs), false)
+          hold
+            level-constraint-undo(st, mark)
+            back false
+      back true
+  # Case 4: atomic LHS <= multi-atom or imax RHS -> try covering via any RHS atom
+  save rhs-atoms, level-atoms(rhs)
+  walk rhs-atoms
+    take ratom
+    save try-mark, level-constraint-mark(st)
+    fork test, add-level-constraint(st, lhs, ratom)
+      hold
+        back true
+    level-constraint-undo(st, try-mark)
+  level-constraint-undo(st, mark)
+  back false
+
+# enforce `lhs <= rhs`, raising a kernel type error on cycle or contradiction
+task assert-level-constraint
+  take st, like judge-state
+  take lhs, like level
+  take rhs, like level
+
+  fork test, is-equal(add-level-constraint(st, lhs, rhs), false)
+    hold
+      halt 'kernel-type:universe constraint cycle: cannot satisfy {show-level(lhs)} <= {show-level(rhs)}'
+
+# resolve universe metavariables in `lev` using the current minimal graph solution
+task resolve-level-metas
+  take st, like judge-state
+  take lev, like level
+
+  like level
+
+  save sol, solve-level-constraints(st)
+
+  fork test, is-equal(sol/ok, false)
+    hold
+      back lev
+  save out, lev
+
+  walk sol/values/keys()
+    take vname
+    fork test, is-level-meta-name(st, vname)
+      hold
+        save out, subst-level(out, vname, lit-level(sol/values/get(vname)))
+  back out
 
 # ---- multiplicities: the original's values, `0`, `1` and `'many'` ----
 task mult-zero
@@ -1029,6 +1686,55 @@ form kernel-closure
     link right, like kernel-value
     link second-left, like kernel-value
     link second-right, like kernel-value
+  # observational Id U (Pi x:A1. B1 x) (Pi y:A2. B2 y): codomain of the outer Sigma
+  # taking `eA : Id U A2 A1` to `(a2 : A2) -> Id U (B1 (cast A2 A1 eA a2)) (B2 a2)`
+  case id-type-pi-cod
+    link univ, like kernel-value
+    link pi-left, like kernel-value
+    link pi-right, like kernel-value
+    link dom-left, like kernel-value
+    link dom-right, like kernel-value
+    link cod-left, like kernel-closure
+    link cod-right, like kernel-closure
+  # pointwise codomain of `id-type-pi-cod` at `a2 : A2`
+  case id-type-pi-pointwise
+    link univ, like kernel-value
+    link dom-left, like kernel-value
+    link dom-right, like kernel-value
+    link cod-left, like kernel-closure
+    link cod-right, like kernel-closure
+    link eq-dom, like kernel-value
+  # observational Id U (Sigma x:A1. B1 x) (Sigma y:A2. B2 y): codomain of the outer
+  # Sigma taking `eA : Id U A1 A2` to `(a1 : A1) -> Id U (B1 a1) (B2 (cast A1 A2 eA a1))`
+  case id-type-sigma-cod
+    link univ, like kernel-value
+    link sig-left, like kernel-value
+    link sig-right, like kernel-value
+    link dom-left, like kernel-value
+    link dom-right, like kernel-value
+    link cod-left, like kernel-closure
+    link cod-right, like kernel-closure
+  # pointwise codomain of `id-type-sigma-cod` at `a1 : A1`
+  case id-type-sigma-pointwise
+    link univ, like kernel-value
+    link dom-left, like kernel-value
+    link dom-right, like kernel-value
+    link cod-left, like kernel-closure
+    link cod-right, like kernel-closure
+    link eq-dom, like kernel-value
+  # observational cast on Pi: `\a2. cast (B1 (cast A2 A1 eqDom a2)) (B2 a2) (eqCod a2) (f (cast A2 A1 eqDom a2))`
+  case cast-pi-body
+    link dom-left, like kernel-value
+    link dom-right, like kernel-value
+    link cod-left, like kernel-closure
+    link cod-right, like kernel-closure
+    link eq-dom, like kernel-value
+    link eq-cod, like kernel-value
+    link fun-val, like kernel-value
+  # second component of `refl U (Pi A B)` or `refl U (Sigma A B)`: `\a. refl U (B a)`
+  case refl-type-cod
+    link univ, like kernel-value
+    link codomain, like kernel-closure
 
 form kernel-elim
   mark tag, name e
@@ -1198,6 +1904,21 @@ task t-j
       bind motive, m
       bind base, b
       bind level, lev
+
+# observational equality cast term `obsCast A B eq x` (without adding a variant to
+# `kernel-term` so external exhaustive matches remain intact)
+task t-cast
+  take from-type, like kernel-term
+  take to-type, like kernel-term
+  take proof, like kernel-term
+  take value, like kernel-term
+
+  like kernel-term
+
+  back
+    t-app
+      t-app(t-app(t-app(t-const('obsCast'), from-type), to-type), proof)
+      value
 
 task neutral-var
   take lv, like number
@@ -1481,9 +2202,9 @@ task whnf-fuel
 
   back 262144
 
-# reduce a value to weak head normal form, unfolding transparent definitions at the
-# head and following metavariable
-# solutions, bounded by the fuel
+# reduce a value to weak head normal form, firing saturated kernel-native inductive
+# eliminators, struct projections, and observational cast, unfolding transparent
+# definitions at the head, and following metavariable solutions, bounded by fuel
 task whnf
   take st, like judge-state
   take val, like kernel-value
@@ -1499,6 +2220,17 @@ task whnf
       sift rigid-name(current)
         case some
           link name
+          sift reduce-rigid-value(st, name, rigid-spine(current))
+            case some
+              link reduced
+              fork test, is-maximum(fuel, 0)
+                hold
+                  back current
+              save fuel, subtract(fuel, 1)
+              save current, force(st, reduced)
+              turn next
+            case none
+              save nothing, 0
           fork test
             or(is-equal(st/definition/has(name), false), st/cofix/has(name))
             hold
@@ -1889,6 +2621,7 @@ task check-solution-ok
       save target, relax-erased-type-meta(st, expected, arity)
   save fuel, st/unfold-fuel
   save prev-globals, st/globals
+  save levels, level-constraint-mark(st)
   save st/meta-check-depth, add(st/meta-check-depth, 1)
 
   fork
@@ -1902,6 +2635,7 @@ task check-solution-ok
     save st/unfold-fuel, fuel
     save st/meta-check-depth, subtract(st/meta-check-depth, 1)
     save st/globals, prev-globals
+    level-constraint-undo(st, levels)
     back false
   back false
 
@@ -2193,14 +2927,33 @@ task apply-fst
     case refl
       link type
       link value
-      sift force(st, type)
+      save ty-f, force(st, type)
+      sift ty-f
         case sigma
           link domain
           back
             make kernel-value/refl
               bind type, domain
               bind value, apply-fst(st, value)
-        miss halt 'kernel-fault:fst of a non-pair'
+        miss
+          fork test, is-sort-value(ty-f)
+            hold
+              save inner, whnf(st, value)
+              sift inner
+                case pi
+                  link domain
+                  back
+                    make kernel-value/refl
+                      bind type, ty-f
+                      bind value, domain
+                case sigma
+                  link domain
+                  back
+                    make kernel-value/refl
+                      bind type, ty-f
+                      bind value, domain
+                miss halt 'kernel-fault:fst of a non-pair'
+          halt 'kernel-fault:fst of a non-pair'
     miss
       sift extend-stuck(val, e-fst())
         case some
@@ -2225,14 +2978,35 @@ task apply-snd
     case refl
       link type
       link value
-      sift force(st, type)
+      save ty-f, force(st, type)
+      sift ty-f
         case sigma
           link codomain
           back
             make kernel-value/refl
               bind type, close-over(st, codomain, apply-fst(st, value))
               bind value, apply-snd(st, value)
-        miss halt 'kernel-fault:snd of a non-pair'
+        miss
+          fork test, is-sort-value(ty-f)
+            hold
+              save inner, whnf(st, value)
+              sift inner
+                case pi
+                  link codomain
+                  save cl
+                    make kernel-closure/refl-type-cod
+                      bind univ, ty-f
+                      bind codomain, codomain
+                  back v-lam(cl)
+                case sigma
+                  link codomain
+                  save cl
+                    make kernel-closure/refl-type-cod
+                      bind univ, ty-f
+                      bind codomain, codomain
+                  back v-lam(cl)
+                miss halt 'kernel-fault:snd of a non-pair'
+          halt 'kernel-fault:snd of a non-pair'
     miss
       sift extend-stuck(val, e-snd())
         case some
@@ -2322,9 +3096,10 @@ task depends-on-argument
     miss back true
 
 # the observational identity, which makes extensionality COMPUTE:
-#   Id ((a:S) -> T a) f g   ==   (a:S) -> Id (T a) (f a) (g a)
-# Id ((x:A) * B) p q == (Id A p.1 q.1) * (Id B p.2 q.2), transported along the first
-# proof when B depends
+#   Id ((a:S) -> T a) f g        ==  (a:S) -> Id (T a) (f a) (g a)
+#   Id ((x:A) * B) p q           ==  (Id A p.1 q.1) * (Id B p.2 q.2)
+#   Id U (Pi x:A1.B1) (Pi y:A2.B2) == (eA : Id U A2 A1) * ((a2:A2) -> Id U (B1 (cast A2 A1 eA a2)) (B2 a2))
+#   Id U (Sigma x:A1.B1) (Sigma y:A2.B2) == (eA : Id U A1 A2) * ((a1:A1) -> Id U (B1 a1) (B2 (cast A1 A2 eA a1)))
 task id-value
   take st, like judge-state
   take ty, like kernel-value
@@ -2337,6 +3112,71 @@ task id-value
 
   save forced-ty, force(st, ty)
 
+  fork test, is-sort-value(forced-ty)
+    hold
+      save lhs-w, whnf(st, left-value)
+      save rhs-w, whnf(st, right-value)
+      sift lhs-w
+        case pi
+          link m1
+          link a1
+          link b1
+          sift rhs-w
+            case pi
+              link m2
+              link a2
+              link b2
+              fork test, is-equal(m1, m2)
+                hold
+                  save dom-id, id-value(st, forced-ty, a2, a1)
+                  save cod-cl
+                    make kernel-closure/id-type-pi-cod
+                      bind univ, forced-ty
+                      bind pi-left, lhs-w
+                      bind pi-right, rhs-w
+                      bind dom-left, a1
+                      bind dom-right, a2
+                      bind cod-left, b1
+                      bind cod-right, b2
+                  back
+                    make kernel-value/sigma
+                      bind mult, mult-many()
+                      bind domain, dom-id
+                      bind codomain, cod-cl
+            miss save nothing, 0
+        case sigma
+          link m1
+          link a1
+          link b1
+          sift rhs-w
+            case sigma
+              link m2
+              link a2
+              link b2
+              fork test, is-equal(m1, m2)
+                hold
+                  save dom-id, id-value(st, forced-ty, a1, a2)
+                  save cod-cl
+                    make kernel-closure/id-type-sigma-cod
+                      bind univ, forced-ty
+                      bind sig-left, lhs-w
+                      bind sig-right, rhs-w
+                      bind dom-left, a1
+                      bind dom-right, a2
+                      bind cod-left, b1
+                      bind cod-right, b2
+                  back
+                    make kernel-value/sigma
+                      bind mult, mult-many()
+                      bind domain, dom-id
+                      bind codomain, cod-cl
+            miss save nothing, 0
+        miss save nothing, 0
+      back
+        make kernel-value/id
+          bind type, forced-ty
+          bind left, left-value
+          bind right, right-value
   sift forced-ty
     case pi
       link mult
@@ -2450,6 +3290,93 @@ task close-over
       link second-right
       back
         id-value(st, second-type, apply-j(st, x, motive, second-left), second-right)
+    case id-type-pi-cod
+      link univ
+      link dom-left
+      link dom-right
+      link cod-left
+      link cod-right
+      save pw
+        make kernel-closure/id-type-pi-pointwise
+          bind univ, univ
+          bind dom-left, dom-left
+          bind dom-right, dom-right
+          bind cod-left, cod-left
+          bind cod-right, cod-right
+          bind eq-dom, x
+      back
+        make kernel-value/pi
+          bind mult, mult-many()
+          bind domain, dom-right
+          bind codomain, pw
+    case id-type-pi-pointwise
+      link univ
+      link dom-left
+      link dom-right
+      link cod-left
+      link cod-right
+      link eq-dom
+      save a1, apply-cast(st, dom-right, dom-left, eq-dom, x)
+      back
+        id-value st
+          univ
+          close-over(st, cod-left, a1)
+          close-over(st, cod-right, x)
+    case id-type-sigma-cod
+      link univ
+      link dom-left
+      link dom-right
+      link cod-left
+      link cod-right
+      save pw
+        make kernel-closure/id-type-sigma-pointwise
+          bind univ, univ
+          bind dom-left, dom-left
+          bind dom-right, dom-right
+          bind cod-left, cod-left
+          bind cod-right, cod-right
+          bind eq-dom, x
+      back
+        make kernel-value/pi
+          bind mult, mult-many()
+          bind domain, dom-left
+          bind codomain, pw
+    case id-type-sigma-pointwise
+      link univ
+      link dom-left
+      link dom-right
+      link cod-left
+      link cod-right
+      link eq-dom
+      save a2, apply-cast(st, dom-left, dom-right, eq-dom, x)
+      back
+        id-value st
+          univ
+          close-over(st, cod-left, x)
+          close-over(st, cod-right, a2)
+    case cast-pi-body
+      link dom-left
+      link dom-right
+      link cod-left
+      link cod-right
+      link eq-dom
+      link eq-cod
+      link fun-val
+      save a1, apply-cast(st, dom-right, dom-left, eq-dom, x)
+      save cod-eq, apply-value(st, eq-cod, x)
+      back
+        apply-cast st
+          close-over(st, cod-left, a1)
+          close-over(st, cod-right, x)
+          cod-eq
+          apply-value(st, fun-val, a1)
+    case refl-type-cod
+      link univ
+      link codomain
+      back
+        make kernel-value/refl
+          bind type, univ
+          bind value, close-over(st, codomain, x)
 
 task apply-value
   take st, like judge-state
@@ -2479,6 +3406,20 @@ task apply-value
     case rigid
       link name
       link spine
+      # observational equality cast: `obsCast A B eq x`
+      sift reduce-cast(st, name, spine, x)
+        case some
+          link casted
+          back casted
+        case none
+          save nothing, 0
+      # kernel-native inductive eliminator iota-reduction
+      sift reduce-inductive-elim(st, name, spine, x)
+        case some
+          link reduced-elim
+          back reduced-elim
+        case none
+          save nothing, 0
       # the circle's computation rules, once a signature has enabled them
       sift reduce-circle(st, name, spine, x)
         case some
@@ -2562,10 +3503,6 @@ task reduce-struct-proj
   fork test, is-unequal(sp/length, pinfo/param-count)
     hold
       back make none
-  fork test, is-equal(st/structs/has(pinfo/struct-name), false)
-    hold
-      back make none
-  save sinfo, st/structs/get(pinfo/struct-name)
   save target, unfold-cofix-once(st, x)
 
   sift target
@@ -2573,10 +3510,10 @@ task reduce-struct-proj
       link ctor-name
       link ctor-sp
       fork test
-        and is-equal(ctor-name, sinfo/ctor)
-          is-equal(ctor-sp/length, add(sinfo/param-count, sinfo/projections/length))
+        and is-equal(ctor-name, pinfo/ctor)
+          is-equal(ctor-sp/length, add(pinfo/param-count, pinfo/field-count))
         hold
-          save at, add(sinfo/param-count, pinfo/field-index)
+          save at, add(pinfo/param-count, pinfo/field-index)
           sift get(ctor-sp, at)
             case app
               link field-val
@@ -2584,6 +3521,414 @@ task reduce-struct-proj
             miss back make none
       back make none
     miss back make none
+
+# kernel-native inductive eliminator iota-reduction:
+#   plain     : `elim p.. A (C_i p.. f..) b0..bn-1 --> b_i f..`
+#   dependent : `elim p.. P b0..bn-1 (C_i p.. f..) --> b_i f..`
+#   indexed   : `elim p.. P b0..bn-1 ix.. (C_i p.. f..) --> b_i f..`
+task reduce-inductive-elim
+  take st, like judge-state
+  take name, like text
+  take sp, like list, like kernel-elim
+  take x, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  fork test, is-equal(st/inductive-elims/has(name), false)
+    hold
+      back make none
+  save rule, st/inductive-elims/get(name)
+
+  fork test, is-unequal(add(sp/length, 1), rule/arity)
+    hold
+      back make none
+  save args, make list
+  walk sp
+    take el
+    sift el
+      case app
+        link arg
+        push(args, arg)
+      miss back make none
+  push(args, x)
+
+  save scrutinee, get(args, rule/scrutinee-pos)
+  save major, unfold-cofix-once(st, scrutinee)
+
+  sift major
+    case rigid
+      link ctor-name
+      link ctor-sp
+      fork test, is-equal(rule/ctors/has(ctor-name), false)
+        hold
+          back make none
+      save cinfo, rule/ctors/get(ctor-name)
+      fork test, is-unequal(ctor-sp/length, add(cinfo/param-count, cinfo/field-count))
+        hold
+          back make none
+      save branch-pos, add(rule/first-branch-pos, cinfo/index)
+      fork test, is-minimum(branch-pos, args/length)
+        hold
+          back make none
+      save out, get(args, branch-pos)
+      save fi, 0
+      walk test
+        hook test, is-below(fi, cinfo/field-count)
+        hook hold
+          save fframe, get(ctor-sp, add(cinfo/param-count, fi))
+          sift fframe
+            case app
+              link fval
+              save out, apply-value(st, out, fval)
+            miss back make none
+          save fi, add(fi, 1)
+      back make some, out
+    miss back make none
+
+# ---- observational equality cast reduction ----
+task is-cast-const
+  take st, like judge-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(name, 'obsCast')
+    hold
+      back true
+  back
+    and is-equal(name, 'cast')
+      and(not(st/globals/has('cast')), not(st/structs/has('cast')))
+
+task can-project-pair
+  take val, like kernel-value
+
+  like boolean
+
+  mark private
+
+  sift val
+    case pair
+      back true
+    case refl
+      back true
+    case neutral
+      back true
+    case rigid
+      back true
+    case flex
+      back true
+    case j-elim
+      back true
+    miss back false
+
+task has-flex-value
+  take st, like judge-state
+  take given, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save val, force(st, given)
+
+  sift val
+    case flex
+      back true
+    case rigid
+      link spine
+      walk spine
+        take el
+        sift el
+          case app
+            link arg
+            fork test, has-flex-value(st, arg)
+              hold
+                back true
+          miss save nothing, 0
+      back false
+    case neutral
+      link spine
+      walk spine
+        take el
+        sift el
+          case app
+            link arg
+            fork test, has-flex-value(st, arg)
+              hold
+                back true
+          miss save nothing, 0
+      back false
+    miss back false
+
+task same-concrete-type
+  take st, like judge-state
+  take a, like kernel-value
+  take b, like kernel-value
+
+  like boolean
+
+  mark private
+
+  save ka, kind-of(a)
+  save kb, kind-of(b)
+
+  fork test, is-unequal(ka, kb)
+    hold
+      back false
+  fork test, is-equal(ka, 'prop')
+    hold
+      back true
+  fork test, or(is-equal(ka, 'type'), is-equal(ka, 'sort'))
+    hold
+      back eq-level(level-of(a), level-of(b))
+  fork test, or(is-equal(ka, 'rigid'), is-equal(ka, 'neutral'))
+    hold
+      fork test, or(has-flex-value(st, a), has-flex-value(st, b))
+        hold
+          back false
+      save mark, meta-mark(st)
+      save lmark, level-constraint-mark(st)
+      save eq, convert(st, 1000000, a, b)
+      meta-undo(st, mark)
+      level-constraint-undo(st, lmark)
+      back eq
+  back false
+
+# observational cast computation:
+#   cast A A refl x                       ~> x
+#   cast (Pi A1 B1) (Pi A2 B2) eq f       ~> \a2. cast (B1 (cast A2 A1 eq.1 a2)) (B2 a2) (eq.2 a2) (f (cast A2 A1 eq.1 a2))
+#   cast (Sigma A1 B1) (Sigma A2 B2) eq p ~> (cast A1 A2 eq.1 p.1, cast (B1 p.1) (B2 a2) (eq.2 p.1) p.2)
+#   cast A B eq x (A == B concrete)       ~> x
+task apply-cast
+  take st, like judge-state
+  take from-type, like kernel-value
+  take to-type, like kernel-value
+  take proof, like kernel-value
+  take val, like kernel-value
+
+  like kernel-value
+
+  mark private
+
+  save eq, force(st, proof)
+
+  fork test, is-refl-value(st, eq)
+    hold
+      back val
+  save a, whnf(st, from-type)
+  save b, whnf(st, to-type)
+
+  sift a
+    case pi
+      link m1
+      link a1
+      link b1
+      sift b
+        case pi
+          link m2
+          link a2
+          link b2
+          fork test, and(is-equal(m1, m2), can-project-pair(eq))
+            hold
+              save eq-dom, apply-fst(st, eq)
+              save eq-cod, apply-snd(st, eq)
+              save cl
+                make kernel-closure/cast-pi-body
+                  bind dom-left, a1
+                  bind dom-right, a2
+                  bind cod-left, b1
+                  bind cod-right, b2
+                  bind eq-dom, eq-dom
+                  bind eq-cod, eq-cod
+                  bind fun-val, val
+              back v-lam(cl)
+        miss save nothing, 0
+    case sigma
+      link m1
+      link a1
+      link b1
+      sift b
+        case sigma
+          link m2
+          link a2
+          link b2
+          fork test
+            and is-equal(m1, m2)
+              and(can-project-pair(eq), can-project-pair(val))
+            hold
+              save eq-dom, apply-fst(st, eq)
+              save eq-cod, apply-snd(st, eq)
+              save p1, apply-fst(st, val)
+              save p2, apply-snd(st, val)
+              save q1, apply-cast(st, a1, a2, eq-dom, p1)
+              save cod-eq, apply-value(st, eq-cod, p1)
+              save q2
+                apply-cast st
+                  close-over(st, b1, p1)
+                  close-over(st, b2, q1)
+                  cod-eq
+                  p2
+              back
+                make kernel-value/pair
+                  bind first, q1
+                  bind second, q2
+        miss save nothing, 0
+    miss save nothing, 0
+  fork test, same-concrete-type(st, a, b)
+    hold
+      back val
+  save sp, make list
+  push(sp, e-app(from-type))
+  push(sp, e-app(to-type))
+  push(sp, e-app(proof))
+  push(sp, e-app(val))
+  back
+    make kernel-value/rigid
+      bind name, 'obsCast'
+      bind spine, sp
+
+task reduce-cast
+  take st, like judge-state
+  take name, like text
+  take sp, like list, like kernel-elim
+  take x, like kernel-value
+
+  like maybe, like kernel-value
+
+  mark private
+
+  fork test, or(not(is-cast-const(st, name)), is-unequal(sp/length, 3))
+    hold
+      back make none
+  sift get(sp, 0)
+    case app
+      link from-type
+      sift get(sp, 1)
+        case app
+          link to-type
+          sift get(sp, 2)
+            case app
+              link proof
+              save out, apply-cast(st, from-type, to-type, proof, x)
+              sift out
+                case rigid
+                  link rname
+                  fork test, is-equal(rname, 'obsCast')
+                    hold
+                      back make none
+                  back make some, out
+                miss back make some, out
+            miss back make none
+        miss back make none
+    miss back make none
+
+# attempt a single kernel-native rigid reduction on a saturated or over-applied spine
+# (so delayed metavariables solved later still trigger iota / projection / cast reduction)
+task reduce-rigid-value
+  take st, like judge-state
+  take name, like text
+  take sp, like list, like kernel-elim
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save arity, -1
+  fork test, st/inductive-elims/has(name)
+    hold
+      save arity, st/inductive-elims/get(name)/arity
+    miss
+      fork test, st/struct-projs/has(name)
+        hold
+          save arity, add(st/struct-projs/get(name)/param-count, 1)
+        miss
+          fork test, is-cast-const(st, name)
+            hold
+              save arity, 4
+            miss
+              fork test, is-equal(name, 'arrayElim')
+                hold
+                  save arity, 5
+                miss
+                  fork test, is-equal(name, 'quotLift')
+                    hold
+                      save arity, 6
+                    miss
+                      fork test, and(st/circle, is-equal(name, 'circleRec'))
+                        hold
+                          save arity, 4
+                        miss
+                          fork test, and(st/circle, is-equal(name, 'circleApLoop'))
+                            hold
+                              save arity, 3
+  fork test, or(is-below(arity, 1), is-below(sp/length, arity))
+    hold
+      back make none
+  save prefix, slice-to(sp, subtract(arity, 1))
+  save last-frame, get(sp, subtract(arity, 1))
+  sift last-frame
+    case app
+      link arg
+      save step, make none
+      fork test, st/inductive-elims/has(name)
+        hold
+          save step, reduce-inductive-elim(st, name, prefix, arg)
+        miss
+          fork test, st/struct-projs/has(name)
+            hold
+              save step, reduce-struct-proj(st, name, prefix, arg)
+            miss
+              fork test, is-cast-const(st, name)
+                hold
+                  save step, reduce-cast(st, name, prefix, arg)
+                miss
+                  fork test, is-equal(name, 'arrayElim')
+                    hold
+                      save step, reduce-array(st, name, prefix, arg)
+                    miss
+                      fork test, is-equal(name, 'quotLift')
+                        hold
+                          save step, reduce-quotient(st, name, prefix, arg)
+                        miss
+                          save step, reduce-circle(st, name, prefix, arg)
+      sift step
+        case none
+          back make none
+        case some
+          link reduced
+          save out, reduced
+          save rest, slice-from(sp, arity)
+          walk rest
+            take el
+            save out, replay(st, out, el)
+          back make some, out
+    miss back make none
+
+task is-unfoldable-rigid
+  take st, like judge-state
+  take val, like kernel-value
+
+  like boolean
+
+  mark private
+
+  fork test, is-defined-rigid(st, val)
+    hold
+      back true
+  sift val
+    case rigid
+      link name
+      link spine
+      sift reduce-rigid-value(st, name, spine)
+        case some
+          back true
+        case none
+          back false
+    miss back false
 
 # the circle's rules: `circleRec A b l circleBase --> b` and `circleApLoop A b l -->
 # l`, none when the application is no
@@ -2993,7 +4338,11 @@ task is-match
   sift val
     case rigid
       link name
-      back or(starts-with(name, 'match__'), is-equal(name, 'cond'))
+      back
+        or starts-with(name, 'match__')
+          or
+            or(starts-with(name, 'matchProp__'), starts-with(name, 'matchDepProp__'))
+            or(starts-with(name, 'matchType__'), is-equal(name, 'cond'))
     miss back false
 
 task is-defined-rigid
@@ -3062,6 +4411,19 @@ task head-normal
       sift rigid-name(current)
         case some
           link name
+          fork test, is-equal(opaque(name), false)
+            hold
+              sift reduce-rigid-value(st, name, rigid-spine(current))
+                case some
+                  link reduced
+                  fork test, is-maximum(fuel, 0)
+                    hold
+                      back current
+                  save fuel, subtract(fuel, 1)
+                  save current, force(st, reduced)
+                  turn next
+                case none
+                  save nothing, 0
           fork test
             or or(is-equal(st/definition/has(name), false), st/cofix/has(name))
               opaque(name)
@@ -3076,13 +4438,21 @@ task head-normal
           # anything else it is stuck
           walk test
             hook test
-              and and(is-match(next), is-defined-rigid(st, next)), is-above(fuel, 0)
+              and and(is-match(next), is-unfoldable-rigid(st, next)), is-above(fuel, 0)
             hook hold
               save fuel, subtract(fuel, 1)
               sift rigid-name(next)
                 case some
                   link inner
-                  save next, force(st, unfold-rigid(st, inner, rigid-spine(next)))
+                  sift reduce-rigid-value(st, inner, rigid-spine(next))
+                    case some
+                      link reduced
+                      save next, force(st, reduced)
+                    case none
+                      fork test, is-defined-rigid(st, next)
+                        hold
+                          save next, force(st, unfold-rigid(st, inner, rigid-spine(next)))
+                        miss halt
                 case none
                   save next, next
           # a definition whose value is a function with nothing applied to it stays
@@ -3669,10 +5039,34 @@ task convert
       back true
   fork test, and(is-equal(ka, 'sort'), is-equal(kb, 'sort'))
     hold
-      back eq-level(level-of(a), level-of(b))
+      save la, level-of(a)
+      save lb, level-of(b)
+      fork test, eq-level(la, lb)
+        hold
+          back true
+      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+        hold
+          save lmark, level-constraint-mark(st)
+          fork test, and(add-level-constraint(st, la, lb), add-level-constraint(st, lb, la))
+            hold
+              back true
+          level-constraint-undo(st, lmark)
+      back false
   fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
     hold
-      back eq-level(level-of(a), level-of(b))
+      save la, level-of(a)
+      save lb, level-of(b)
+      fork test, eq-level(la, lb)
+        hold
+          back true
+      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+        hold
+          save lmark, level-constraint-mark(st)
+          fork test, and(add-level-constraint(st, la, lb), add-level-constraint(st, lb, la))
+            hold
+              back true
+          level-constraint-undo(st, lmark)
+      back false
   fork test, and(is-equal(ka, 'pi'), is-equal(kb, 'pi'))
     hold
       back
@@ -3770,36 +5164,36 @@ task convert
       # fast rigid-head rejection when neither side is unfoldable nor a struct
       # constructor
       fork test
-        and not(is-defined-rigid(st, a))
-          and(not(is-defined-rigid(st, b)), and(not(st/struct-ctors/has(a-name)), not(st/struct-ctors/has(b-name))))
+        and not(is-unfoldable-rigid(st, a))
+          and(not(is-unfoldable-rigid(st, b)), and(not(st/struct-ctors/has(a-name)), not(st/struct-ctors/has(b-name))))
         hold
           back false
   # fast rejection for an opaque non-struct rigid constant against a stuck neutral
   fork test
     and is-equal(ka, 'rigid')
-      and(is-equal(kb, 'neutral'), and(not(is-defined-rigid(st, a)), not(st/struct-ctors/has(rigid-name-of(a)))))
+      and(is-equal(kb, 'neutral'), and(not(is-unfoldable-rigid(st, a)), not(st/struct-ctors/has(rigid-name-of(a)))))
     hold
       back false
   fork test
     and is-equal(kb, 'rigid')
-      and(is-equal(ka, 'neutral'), and(not(is-defined-rigid(st, b)), not(st/struct-ctors/has(rigid-name-of(b)))))
+      and(is-equal(ka, 'neutral'), and(not(is-unfoldable-rigid(st, b)), not(st/struct-ctors/has(rigid-name-of(b)))))
     hold
       back false
-  # unfold non-constructor defined constants first so aliases of struct constructors
-  # hit the fast structural path
+  # unfold non-constructor defined or reducible constants first so aliases of struct
+  # constructors hit the fast structural path
   fork test
-    and(is-defined-rigid(st, a), not(st/struct-ctors/has(rigid-name-of(a))))
+    and(is-unfoldable-rigid(st, a), not(st/struct-ctors/has(rigid-name-of(a))))
     hold
       save unfolded, whnf(st, a)
-      fork test, is-defined-rigid(st, unfolded)
+      fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
       back convert-unfolding(st, lv, unfolded, b)
   fork test
-    and(is-defined-rigid(st, b), not(st/struct-ctors/has(rigid-name-of(b))))
+    and(is-unfoldable-rigid(st, b), not(st/struct-ctors/has(rigid-name-of(b))))
     hold
       save unfolded, whnf(st, b)
-      fork test, is-defined-rigid(st, unfolded)
+      fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
       back convert-unfolding(st, lv, a, unfolded)
@@ -3824,17 +5218,17 @@ task convert
               back true
   # the whole chain of transparent heads unfolded in one step; a head still
   # unfoldable after `whnf` spent its fuel
-  fork test, is-defined-rigid(st, a)
+  fork test, is-unfoldable-rigid(st, a)
     hold
       save unfolded, whnf(st, a)
-      fork test, is-defined-rigid(st, unfolded)
+      fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
       back convert-unfolding(st, lv, unfolded, b)
-  fork test, is-defined-rigid(st, b)
+  fork test, is-unfoldable-rigid(st, b)
     hold
       save unfolded, whnf(st, b)
-      fork test, is-defined-rigid(st, unfolded)
+      fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
       back convert-unfolding(st, lv, a, unfolded)
@@ -4067,6 +5461,7 @@ task are-convertible
   save st/eval-steps, 0
   save st/eval-depth, 0
   save metas, meta-mark(st)
+  save levels, level-constraint-mark(st)
   save answer, convert(st, lv, a, b)
   save st/eval-steps, prev-steps
   save st/eval-depth, prev-depth
@@ -4074,6 +5469,7 @@ task are-convertible
   fork test, is-equal(answer, false)
     hold
       meta-undo(st, metas)
+      level-constraint-undo(st, levels)
   back answer
 
 # ---- conversion modulo hypotheses ----
@@ -4515,22 +5911,20 @@ task convert-mod
           fork test, struct-eta-match-mod(st, lv, b, a, hyps)
             hold
               back true
-  fork test, is-defined-rigid(st, a)
+  fork test, is-unfoldable-rigid(st, a)
     hold
-      back
-        convert-mod-unfolding st
-          lv
-          unfold-rigid(st, rigid-name-of(a), spine-of(a))
-          b
-          hyps
-  fork test, is-defined-rigid(st, b)
+      save unfolded, whnf(st, a)
+      fork test, is-unfoldable-rigid(st, unfolded)
+        hold
+          back false
+      back convert-mod-unfolding(st, lv, unfolded, b, hyps)
+  fork test, is-unfoldable-rigid(st, b)
     hold
-      back
-        convert-mod-unfolding st
-          lv
-          a
-          unfold-rigid(st, rigid-name-of(b), spine-of(b))
-          hyps
+      save unfolded, whnf(st, b)
+      fork test, is-unfoldable-rigid(st, unfolded)
+        hold
+          back false
+      back convert-mod-unfolding(st, lv, a, unfolded, hyps)
   back false
 
 task convertible-modulo
@@ -4547,6 +5941,7 @@ task convertible-modulo
   save st/eval-steps, 0
   save st/eval-depth, 0
   save metas, meta-mark(st)
+  save levels, level-constraint-mark(st)
   save answer, convert-mod(st, lv, a, b, hyps)
   save st/eval-steps, prev-steps
   save st/eval-depth, prev-depth
@@ -4554,6 +5949,7 @@ task convertible-modulo
   fork test, is-equal(answer, false)
     hold
       meta-undo(st, metas)
+      level-constraint-undo(st, levels)
   back answer
 
 # subtyping with universe cumulativity (Prop is strict and NOT cumulative into Type)
@@ -4580,10 +5976,26 @@ task subtype
       back true
   fork test, and(is-equal(ka, 'sort'), is-equal(kb, 'sort'))
     hold
-      back leq-level(level-of(a), level-of(b))
+      save la, level-of(a)
+      save lb, level-of(b)
+      fork test, leq-level(la, lb)
+        hold
+          back true
+      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+        hold
+          back add-level-constraint(st, la, lb)
+      back false
   fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
     hold
-      back leq-level(level-of(a), level-of(b))
+      save la, level-of(a)
+      save lb, level-of(b)
+      fork test, leq-level(la, lb)
+        hold
+          back true
+      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
+        hold
+          back add-level-constraint(st, la, lb)
+      back false
   fork test, and(is-equal(ka, 'pi'), is-equal(kb, 'pi'))
     hold
       back
@@ -4942,6 +6354,97 @@ task v-type-of
 
   back v-type(lev)
 
+# ---- observational cast typing helpers ----
+form cast-args
+  link from-type, like kernel-term
+  link to-type, like kernel-term
+  link proof, like kernel-term
+  link value, like kernel-term
+
+task is-cast-const-in
+  take st, like judge-state
+  take ctx, like context
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(name, 'obsCast')
+    hold
+      back true
+  back
+    and is-equal(name, 'cast')
+      and(not(ctx/globals/has('cast')), not(st/structs/has('cast')))
+
+task peel-cast-args
+  take st, like judge-state
+  take ctx, like context
+  take trm, like kernel-term
+
+  like maybe, like cast-args
+
+  mark private
+
+  sift trm
+    case app
+      link f3
+      link a3
+      sift f3
+        case app
+          link f2
+          link a2
+          sift f2
+            case app
+              link f1
+              link a1
+              sift f1
+                case app
+                  link head
+                  link a0
+                  sift head
+                    case const
+                      link name
+                      fork test, is-cast-const-in(st, ctx, name)
+                        hold
+                          save found
+                            make cast-args
+                              bind from-type, a0
+                              bind to-type, a1
+                              bind proof, a2
+                              bind value, a3
+                          back make some, found
+                      back make none
+                    miss back make none
+                miss back make none
+            miss back make none
+        miss back make none
+    miss back make none
+
+task cast-common-sort
+  take sort-a, like kernel-value
+  take sort-b, like kernel-value
+
+  like kernel-value
+
+  mark private
+
+  save ka, kind-of(sort-a)
+  save kb, kind-of(sort-b)
+
+  fork test, and(is-equal(ka, 'prop'), is-equal(kb, 'prop'))
+    hold
+      back v-prop()
+  fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
+    hold
+      back v-type(max-level(level-of(sort-a), level-of(sort-b)))
+  fork test
+    or and(is-equal(ka, 'prop'), is-equal(kb, 'type'))
+      and(is-equal(ka, 'type'), is-equal(kb, 'prop'))
+    hold
+      halt 'kernel-type:cast cannot bridge Prop and Type'
+  back v-sort(max-level(sort-level(sort-a), sort-level(sort-b)))
+
 # ---- the judgments ----
 task infer
   take st, like judge-state
@@ -4994,6 +6497,21 @@ task infer
     case app
       link fun
       link arg
+      # observational equality cast: `obsCast A B eq x : B`
+      sift peel-cast-args(st, ctx, trm)
+        case some
+          link cargs
+          save sort-a, infer-sort(st, ctx, cargs/from-type)
+          save sort-b, infer-sort(st, ctx, cargs/to-type)
+          save common-sort, cast-common-sort(sort-a, sort-b)
+          save val-a, evaluate(st, ctx/env, cargs/from-type)
+          save val-b, evaluate(st, ctx/env, cargs/to-type)
+          save eq-ty, id-value(st, common-sort, val-a, val-b)
+          check(st, ctx, cargs/proof, eq-ty)
+          save val-usage, check(st, ctx, cargs/value, val-a)
+          back inferred-of(val-b, val-usage)
+        case none
+          save nothing, 0
       save got, infer(st, ctx, fun)
       save fun-type, force(st, got/type)
       # self elimination at application: a self-typed function unfolds to its body
@@ -5192,12 +6710,22 @@ task extract-identity
           link left
           link right
           back identity-info-of(sigma-type, left, right)
+        case id-type-pi-cod
+          link univ
+          link pi-left
+          link pi-right
+          back identity-info-of(univ, pi-left, pi-right)
+        case id-type-sigma-cod
+          link univ
+          link sig-left
+          link sig-right
+          back identity-info-of(univ, sig-left, sig-right)
         miss back make none
     miss
-      fork test, is-defined-rigid(st, val)
+      fork test, is-unfoldable-rigid(st, val)
         hold
           save reduced, whnf(st, val)
-          fork test, is-equal(is-defined-rigid(st, reduced), false)
+          fork test, is-equal(is-unfoldable-rigid(st, reduced), false)
             hold
               back extract-identity(st, reduced)
       back make none
@@ -5945,6 +7473,1320 @@ task instantiate-level
       back
         make kernel-term/self, bind body, instantiate-level(body, name, replacement)
     miss back trm
+
+# ---- kernel-native inductive declaration and verification (K-04) ----
+task make-inductive-ctor
+  take name, like text
+  take field-count, like number
+  take type, like kernel-term
+
+  like inductive-ctor-spec
+
+  back
+    make inductive-ctor-spec
+      bind name, name
+      bind field-count, field-count
+      bind type, type
+
+task make-inductive-elim
+  take name, like text
+  take kind, like text
+  take target-is-prop, like boolean
+  take target-is-large, like boolean
+
+  like inductive-elim-spec
+
+  back
+    make inductive-elim-spec
+      bind name, name
+      bind kind, kind
+      bind target-is-prop, target-is-prop
+      bind target-is-large, target-is-large
+
+task make-inductive-proj
+  take name, like text
+  take field-index, like number
+  take target-is-prop, like boolean
+
+  like inductive-proj-spec
+
+  back
+    make inductive-proj-spec
+      bind name, name
+      bind field-index, field-index
+      bind target-is-prop, target-is-prop
+
+task make-inductive-spec
+  take name, like text
+  take param-count, like number
+  take param-kinds, like list, like kernel-term
+  take index-count, like number
+  take is-prop, like boolean
+  take is-truncation, like boolean
+  take is-struct, like boolean
+  take constructors, like list, like inductive-ctor-spec
+  take eliminators, like list, like inductive-elim-spec
+  take projections, like list, like inductive-proj-spec
+
+  like inductive-spec
+
+  back
+    make inductive-spec
+      bind name, name
+      bind param-count, param-count
+      bind param-kinds, param-kinds
+      bind index-count, index-count
+      bind is-prop, is-prop
+      bind is-truncation, is-truncation
+      bind is-struct, is-struct
+      bind constructors, constructors
+      bind eliminators, eliminators
+      bind projections, projections
+
+task reject-inductive
+  take reason, like text
+
+  like inductive-declaration-result
+
+  mark private
+
+  back
+    make inductive-declaration-result
+      bind ok, false
+      bind reason, reason
+      bind is-subsingleton, false
+
+form kernel-term-spine
+  link head, like kernel-term
+  link args, like list, like kernel-term
+
+task peel-term-spine
+  take trm, like kernel-term
+
+  like kernel-term-spine
+
+  mark private
+
+  save rev, make list
+  save cur, trm
+
+  walk test
+    hook test, true
+    hook hold
+      sift cur
+        case app
+          link fun
+          link arg
+          push(rev, arg)
+          save cur, fun
+        miss halt
+  save args, make list
+  save i, subtract(rev/length, 1)
+
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      push(args, get(rev, i))
+      save i, subtract(i, 1)
+  back
+    make kernel-term-spine
+      bind head, cur
+      bind args, args
+
+task kernel-term-has-free-var
+  take trm, like kernel-term
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  sift trm
+    case var
+      link index
+      back is-minimum(index, depth)
+    case app
+      link fun
+      link arg
+      back
+        or
+          kernel-term-has-free-var(fun, depth)
+          kernel-term-has-free-var(arg, depth)
+    case lam
+      link body
+      back kernel-term-has-free-var(body, add(depth, 1))
+    case self
+      link body
+      back kernel-term-has-free-var(body, add(depth, 1))
+    case pi
+      link domain
+      link codomain
+      back
+        or
+          kernel-term-has-free-var(domain, depth)
+          kernel-term-has-free-var(codomain, add(depth, 1))
+    case sigma
+      link domain
+      link codomain
+      back
+        or
+          kernel-term-has-free-var(domain, depth)
+          kernel-term-has-free-var(codomain, add(depth, 1))
+    case ann
+      link term
+      link type
+      back
+        or
+          kernel-term-has-free-var(term, depth)
+          kernel-term-has-free-var(type, depth)
+    case pair
+      link first
+      link second
+      back
+        or
+          kernel-term-has-free-var(first, depth)
+          kernel-term-has-free-var(second, depth)
+    case fst
+      link pair
+      back kernel-term-has-free-var(pair, depth)
+    case snd
+      link pair
+      back kernel-term-has-free-var(pair, depth)
+    case id
+      link type
+      link left
+      link right
+      back
+        or
+          or(kernel-term-has-free-var(type, depth), kernel-term-has-free-var(left, depth))
+          kernel-term-has-free-var(right, depth)
+    case refl
+      link type
+      link value
+      back
+        or
+          kernel-term-has-free-var(type, depth)
+          kernel-term-has-free-var(value, depth)
+    case j
+      link proof
+      link motive
+      link base
+      back
+        or
+          or(kernel-term-has-free-var(proof, depth), kernel-term-has-free-var(motive, depth))
+          kernel-term-has-free-var(base, depth)
+    miss back false
+
+task kernel-term-mentions-universe
+  take trm, like kernel-term
+
+  like boolean
+
+  mark private
+
+  sift trm
+    case type
+      back true
+    case prop
+      back false
+    case sort
+      back true
+    case app
+      link fun
+      link arg
+      back
+        or
+          kernel-term-mentions-universe(fun)
+          kernel-term-mentions-universe(arg)
+    case lam
+      link body
+      back kernel-term-mentions-universe(body)
+    case self
+      link body
+      back kernel-term-mentions-universe(body)
+    case pi
+      link domain
+      link codomain
+      back
+        or
+          kernel-term-mentions-universe(domain)
+          kernel-term-mentions-universe(codomain)
+    case sigma
+      link domain
+      link codomain
+      back
+        or
+          kernel-term-mentions-universe(domain)
+          kernel-term-mentions-universe(codomain)
+    case ann
+      link term
+      link type
+      back
+        or
+          kernel-term-mentions-universe(term)
+          kernel-term-mentions-universe(type)
+    case pair
+      link first
+      link second
+      back
+        or
+          kernel-term-mentions-universe(first)
+          kernel-term-mentions-universe(second)
+    case fst
+      link pair
+      back kernel-term-mentions-universe(pair)
+    case snd
+      link pair
+      back kernel-term-mentions-universe(pair)
+    case id
+      link type
+      link left
+      link right
+      back
+        or
+          or(kernel-term-mentions-universe(type), kernel-term-mentions-universe(left))
+          kernel-term-mentions-universe(right)
+    case refl
+      link type
+      link value
+      back
+        or
+          kernel-term-mentions-universe(type)
+          kernel-term-mentions-universe(value)
+    case j
+      link proof
+      link motive
+      link base
+      back
+        or
+          or(kernel-term-mentions-universe(proof), kernel-term-mentions-universe(motive))
+          kernel-term-mentions-universe(base)
+    miss back false
+
+form peeled-ctor
+  link param-domains, like list, like kernel-term
+  link field-types, like list, like kernel-term
+  link return-type, like kernel-term
+
+task peel-ctor-type
+  take ctor-type, like kernel-term
+  take param-count, like number
+  take field-count, like number
+
+  like maybe, like peeled-ctor
+
+  mark private
+
+  save params, make list
+  save fields, make list
+  save cur, ctor-type
+  save p, 0
+
+  walk test
+    hook test, is-below(p, param-count)
+    hook hold
+      sift cur
+        case pi
+          link domain
+          link codomain
+          push(params, domain)
+          save cur, codomain
+        miss back make none
+      save p, add(p, 1)
+  save f, 0
+
+  walk test
+    hook test, is-below(f, field-count)
+    hook hold
+      sift cur
+        case pi
+          link domain
+          link codomain
+          push(fields, domain)
+          save cur, codomain
+        miss back make none
+      save f, add(f, 1)
+  save found
+    make peeled-ctor
+      bind param-domains, params
+      bind field-types, fields
+      bind return-type, cur
+  back make some, found
+
+task is-builtin-positive-container
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or(is-equal(name, 'Array'), is-equal(name, 'list'))
+      or
+        or(is-equal(name, 'maybe'), is-equal(name, 'hash'))
+        or(is-equal(name, 'or'), is-equal(name, 'union'))
+
+task param-is-positive-for
+  take st, like judge-state
+  take batch-polarity
+    like hash
+      like text
+      like boolean
+  take form-name, like text
+  take arg-index, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-builtin-positive-container(form-name)
+    hold
+      back true
+  save key, '{form-name} {arg-index}'
+
+  fork test, batch-polarity/has(key)
+    hold
+      back batch-polarity/get(key)
+  fork test, st/inductives/has(form-name)
+    hold
+      save reg, st/inductives/get(form-name)
+      fork test, is-below(arg-index, reg/param-strictly-positive/length)
+        hold
+          back get(reg/param-strictly-positive, arg-index)
+  back false
+
+# check whether de Bruijn level `target-level` occurs in ANY non-strictly-positive
+# position inside `trm` at binder `depth`
+task level-occurs-negatively
+  take st, like judge-state
+  take batch-polarity
+    like hash
+      like text
+      like boolean
+  take trm, like kernel-term
+  take target-level, like number
+  take depth, like number
+  take strict, like boolean
+
+  like boolean
+
+  mark private
+
+  sift trm
+    case var
+      link idx
+      fork test, is-equal(subtract(subtract(depth, idx), 1), target-level)
+        hold
+          back not(strict)
+      back false
+    case pi
+      link domain
+      link codomain
+      fork test
+        level-occurs-negatively(st, batch-polarity, domain, target-level, depth, false)
+        hold
+          back true
+      back
+        level-occurs-negatively st
+          batch-polarity
+          codomain
+          target-level
+          add(depth, 1)
+          strict
+    case sigma
+      link domain
+      link codomain
+      fork test
+        level-occurs-negatively(st, batch-polarity, domain, target-level, depth, strict)
+        hold
+          back true
+      back
+        level-occurs-negatively st
+          batch-polarity
+          codomain
+          target-level
+          add(depth, 1)
+          strict
+    case app
+      save sp, peel-term-spine(trm)
+      sift sp/head
+        case const
+          link hname
+          walk sp/args
+            take arg
+            take ai
+            save arg-strict
+              and(strict, param-is-positive-for(st, batch-polarity, hname, ai))
+            fork test
+              level-occurs-negatively st
+                batch-polarity
+                arg
+                target-level
+                depth
+                arg-strict
+              hold
+                back true
+          back false
+        miss
+          fork test
+            level-occurs-negatively st
+              batch-polarity
+              sp/head
+              target-level
+              depth
+              strict
+            hold
+              back true
+          walk sp/args
+            take arg
+            fork test
+              level-occurs-negatively(st, batch-polarity, arg, target-level, depth, false)
+              hold
+                back true
+          back false
+    case lam
+      link body
+      back
+        level-occurs-negatively st
+          batch-polarity
+          body
+          target-level
+          add(depth, 1)
+          false
+    case self
+      link body
+      back
+        level-occurs-negatively st
+          batch-polarity
+          body
+          target-level
+          add(depth, 1)
+          false
+    case pair
+      link first
+      link second
+      back
+        or
+          level-occurs-negatively(st, batch-polarity, first, target-level, depth, false)
+          level-occurs-negatively(st, batch-polarity, second, target-level, depth, false)
+    case fst
+      link pair
+      back
+        level-occurs-negatively(st, batch-polarity, pair, target-level, depth, false)
+    case snd
+      link pair
+      back
+        level-occurs-negatively(st, batch-polarity, pair, target-level, depth, false)
+    case ann
+      link term
+      link type
+      back
+        or
+          level-occurs-negatively(st, batch-polarity, term, target-level, depth, false)
+          level-occurs-negatively(st, batch-polarity, type, target-level, depth, false)
+    case id
+      link type
+      link left
+      link right
+      back
+        or
+          or
+            level-occurs-negatively(st, batch-polarity, type, target-level, depth, false)
+            level-occurs-negatively(st, batch-polarity, left, target-level, depth, false)
+          level-occurs-negatively(st, batch-polarity, right, target-level, depth, false)
+    case refl
+      link type
+      link value
+      back
+        or
+          level-occurs-negatively(st, batch-polarity, type, target-level, depth, false)
+          level-occurs-negatively(st, batch-polarity, value, target-level, depth, false)
+    case j
+      link proof
+      link motive
+      link base
+      back
+        or
+          or
+            level-occurs-negatively(st, batch-polarity, proof, target-level, depth, false)
+            level-occurs-negatively(st, batch-polarity, motive, target-level, depth, false)
+          level-occurs-negatively(st, batch-polarity, base, target-level, depth, false)
+    miss back false
+
+# collect every constant occurring strictly positively (`pos-out`) or
+# non-strictly-positively (`neg-out`) inside a constructor field type `trm`
+task collect-const-polarity
+  take st, like judge-state
+  take batch-polarity
+    like hash
+      like text
+      like boolean
+  take trm, like kernel-term
+  take strict, like boolean
+  take pos-out
+    like hash
+      like text
+      like boolean
+  take neg-out
+    like hash
+      like text
+      like boolean
+
+  mark private
+
+  sift trm
+    case const
+      link cname
+      fork test, strict
+        hold
+          pos-out/set(cname, true)
+        miss
+          neg-out/set(cname, true)
+    case pi
+      link domain
+      link codomain
+      collect-const-polarity(st, batch-polarity, domain, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, codomain, strict, pos-out, neg-out)
+    case sigma
+      link domain
+      link codomain
+      collect-const-polarity(st, batch-polarity, domain, strict, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, codomain, strict, pos-out, neg-out)
+    case app
+      save sp, peel-term-spine(trm)
+      sift sp/head
+        case const
+          link hname
+          fork test, strict
+            hold
+              pos-out/set(hname, true)
+            miss
+              neg-out/set(hname, true)
+          walk sp/args
+            take arg
+            take ai
+            save arg-strict
+              and(strict, param-is-positive-for(st, batch-polarity, hname, ai))
+            collect-const-polarity st
+              batch-polarity
+              arg
+              arg-strict
+              pos-out
+              neg-out
+        miss
+          collect-const-polarity(st, batch-polarity, sp/head, strict, pos-out, neg-out)
+          walk sp/args
+            take arg
+            collect-const-polarity(st, batch-polarity, arg, false, pos-out, neg-out)
+    case lam
+      link body
+      collect-const-polarity(st, batch-polarity, body, false, pos-out, neg-out)
+    case self
+      link body
+      collect-const-polarity(st, batch-polarity, body, false, pos-out, neg-out)
+    case pair
+      link first
+      link second
+      collect-const-polarity(st, batch-polarity, first, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, second, false, pos-out, neg-out)
+    case fst
+      link pair
+      collect-const-polarity(st, batch-polarity, pair, false, pos-out, neg-out)
+    case snd
+      link pair
+      collect-const-polarity(st, batch-polarity, pair, false, pos-out, neg-out)
+    case ann
+      link term
+      link type
+      collect-const-polarity(st, batch-polarity, term, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, type, false, pos-out, neg-out)
+    case id
+      link type
+      link left
+      link right
+      collect-const-polarity(st, batch-polarity, type, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, left, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, right, false, pos-out, neg-out)
+    case refl
+      link type
+      link value
+      collect-const-polarity(st, batch-polarity, type, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, value, false, pos-out, neg-out)
+    case j
+      link proof
+      link motive
+      link base
+      collect-const-polarity(st, batch-polarity, proof, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, motive, false, pos-out, neg-out)
+      collect-const-polarity(st, batch-polarity, base, false, pos-out, neg-out)
+    miss save nothing, 0
+
+form cycle-state
+  link node, like text
+  link saw-neg, like boolean
+
+# exact 2-state BFS: returns true iff there is a directed cycle from `start-name`
+# back to `start-name` crossing at least one non-strictly-positive edge
+task has-negative-inductive-cycle
+  take st, like judge-state
+  take batch-pos
+    like hash
+      like text
+      like list, like text
+  take batch-neg
+    like hash
+      like text
+      like list, like text
+  take start-name, like text
+
+  like boolean
+
+  mark private
+
+  save seen-pos, make hash
+  save seen-neg, make hash
+  save queue, make list
+  seen-pos/set(start-name, true)
+  push queue
+    make cycle-state
+      bind node, start-name
+      bind saw-neg, false
+
+  walk test
+    hook test, is-above(queue/length, 0)
+    hook hold
+      save cur, queue/pop()
+      save pdeps, make list
+      save ndeps, make list
+      fork test, batch-pos/has(cur/node)
+        hold
+          save pdeps, batch-pos/get(cur/node)
+          fork test, batch-neg/has(cur/node)
+            hold
+              save ndeps, batch-neg/get(cur/node)
+        miss
+          fork test, st/inductives/has(cur/node)
+            hold
+              save reg, st/inductives/get(cur/node)
+              save pdeps, reg/pos-deps
+              save ndeps, reg/neg-deps
+      walk pdeps
+        take nxt
+        fork test, and(cur/saw-neg, is-equal(nxt, start-name))
+          hold
+            back true
+        fork test, cur/saw-neg
+          hold
+            fork test, is-equal(seen-neg/has(nxt), false)
+              hold
+                seen-neg/set(nxt, true)
+                push queue
+                  make cycle-state
+                    bind node, nxt
+                    bind saw-neg, true
+          miss
+            fork test, is-equal(seen-pos/has(nxt), false)
+              hold
+                seen-pos/set(nxt, true)
+                push queue
+                  make cycle-state
+                    bind node, nxt
+                    bind saw-neg, false
+      walk ndeps
+        take nxt
+        fork test, is-equal(nxt, start-name)
+          hold
+            back true
+        fork test, is-equal(seen-neg/has(nxt), false)
+          hold
+            seen-neg/set(nxt, true)
+            push queue
+              make cycle-state
+                bind node, nxt
+                bind saw-neg, true
+  back false
+
+# verify that `field-type` inhabits `Prop` under `tctx`, via both O(depth) head
+# check and kernel `infer-sort` fallback
+task field-is-prop-in-ctx
+  take st, like judge-state
+  take tctx, like context
+  take field-type, like kernel-term
+
+  like boolean
+
+  mark private
+
+  save mark, meta-mark(st)
+  save lmark, level-constraint-mark(st)
+  save fuel, st/unfold-fuel
+  save steps, st/eval-steps
+  save depth, st/eval-depth
+
+  fork
+    mark unsafe
+    save fval, evaluate(st, tctx/env, field-type)
+    fork test, value-is-prop(st, tctx, fval)
+      hold
+        meta-undo(st, mark)
+        level-constraint-undo(st, lmark)
+        save st/unfold-fuel, fuel
+        save st/eval-steps, steps
+        save st/eval-depth, depth
+        back true
+    save sort, infer-sort(st, tctx, field-type)
+    meta-undo(st, mark)
+    level-constraint-undo(st, lmark)
+    save st/unfold-fuel, fuel
+    save st/eval-steps, steps
+    save st/eval-depth, depth
+    back is-equal(kind-of(sort), 'prop')
+  halt take
+    take problem
+    meta-undo(st, mark)
+    level-constraint-undo(st, lmark)
+    save st/unfold-fuel, fuel
+    save st/eval-steps, steps
+    save st/eval-depth, depth
+    back false
+  back false
+
+# whether field `j` of a single-constructor indexed inductive appears directly as an
+# output index variable `var(k - 1 - j)` in `ret-args[m .. m+l-1]` (e.g. `Eq.refl`)
+task field-forced-by-index
+  take ret-args, like list, like kernel-term
+  take param-count, like number
+  take field-count, like number
+  take field-index, like number
+
+  like boolean
+
+  mark private
+
+  save target-var, subtract(subtract(field-count, 1), field-index)
+  save i, param-count
+
+  walk test
+    hook test, is-below(i, ret-args/length)
+    hook hold
+      sift get(ret-args, i)
+        case var
+          link idx
+          fork test, is-equal(idx, target-var)
+            hold
+              back true
+        miss save nothing, 0
+      save i, add(i, 1)
+  back false
+
+# peel `count` arrows from a kernel Pi value to inspect its target sort
+task peel-pi-result
+  take st, like judge-state
+  take val, like kernel-value
+  take count, like number
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save cur, force(st, val)
+  save i, 0
+
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      sift cur
+        case pi
+          link codomain
+          save cur, force(st, close-over(st, codomain, neutral-var(i)))
+        miss back make none
+      save i, add(i, 1)
+  back make some, cur
+
+# peel `count` arrows from a kernel Pi value and return the domain of arrow `count`
+task peel-pi-domain-at
+  take st, like judge-state
+  take val, like kernel-value
+  take count, like number
+
+  like maybe, like kernel-value
+
+  mark private
+
+  save cur, force(st, val)
+  save i, 0
+
+  walk test
+    hook test, is-below(i, count)
+    hook hold
+      sift cur
+        case pi
+          link codomain
+          save cur, force(st, close-over(st, codomain, neutral-var(i)))
+        miss back make none
+      save i, add(i, 1)
+  sift cur
+    case pi
+      link domain
+      back make some, bind value, force(st, domain)
+    miss back make none
+
+# build the telescope context `[p_0 : K_0, ..., p_{m-1} : K_{m-1}]` for an inductive
+task inductive-param-context
+  take st, like judge-state
+  take ctx, like context
+  take param-kinds, like list, like kernel-term
+
+  like context
+
+  mark private
+
+  save tctx, ctx
+
+  walk param-kinds
+    take kterm
+    save kval, evaluate(st, tctx/env, kterm)
+    save tctx, bind-in(st, tctx, mult-zero(), kval, '')
+  back tctx
+
+# kernel-native verification and registration of one inductive family under precomputed
+# batch polarities and dependency tables
+task declare-inductive-with
+  take st, like judge-state
+  take ctx, like context
+  take spec, like inductive-spec
+  take batch-polarity
+    like hash
+      like text
+      like boolean
+  take batch-pos
+    like hash
+      like text
+      like list, like text
+  take batch-neg
+    like hash
+      like text
+      like list, like text
+
+  like inductive-declaration-result
+
+  mark private
+
+  save m, spec/param-count
+  save l, spec/index-count
+  save n, spec/constructors/length
+
+  fork test, is-unequal(spec/param-kinds/length, m)
+    hold
+      back
+        reject-inductive 'inductive {spec/name}: param-kinds length does not match param-count'
+  # 1. peel and verify every constructor's closedness, return head, and uniform parameters
+  save peeled-list, make list
+  save any-universe-field, false
+
+  walk spec/constructors
+    take ctor
+    fork test, kernel-term-has-free-var(ctor/type, 0)
+      hold
+        back
+          reject-inductive 'inductive {spec/name}: constructor {ctor/name} has unbound free variable'
+    sift peel-ctor-type(ctor/type, m, ctor/field-count)
+      case none
+        back
+          reject-inductive 'inductive {spec/name}: constructor {ctor/name} has fewer pi binders than param-count + field-count'
+      case some
+        link pc
+        save ret-sp, peel-term-spine(pc/return-type)
+        sift ret-sp/head
+          case const
+            link rhead
+            fork test, is-unequal(rhead, spec/name)
+              hold
+                back
+                  reject-inductive 'inductive {spec/name}: constructor {ctor/name} returns {rhead} instead of {spec/name}'
+          miss
+            back
+              reject-inductive 'inductive {spec/name}: constructor {ctor/name} does not return {spec/name}'
+        fork test, is-unequal(ret-sp/args/length, add(m, l))
+          hold
+            back
+              reject-inductive 'inductive {spec/name}: constructor {ctor/name} return arity mismatch'
+        save p, 0
+        walk test
+          hook test, is-below(p, m)
+          hook hold
+            save expected-idx, add(ctor/field-count, subtract(subtract(m, 1), p))
+            sift get(ret-sp/args, p)
+              case var
+                link vidx
+                fork test, is-unequal(vidx, expected-idx)
+                  hold
+                    back
+                      reject-inductive 'inductive {spec/name}: constructor {ctor/name} violates uniform parameter {p}'
+              miss
+                back
+                  reject-inductive 'inductive {spec/name}: constructor {ctor/name} violates uniform parameter {p}'
+            save p, add(p, 1)
+        walk pc/field-types
+          take ftype
+          fork test, kernel-term-mentions-universe(ftype)
+            hold
+              save any-universe-field, true
+        push(peeled-list, pc)
+  # 2. kernel-native strict positivity check (direct, nested, and mutual cycles)
+  save pos-map, make hash
+  save neg-map, make hash
+
+  walk peeled-list
+    take pc
+    walk pc/field-types
+      take ftype
+      collect-const-polarity(st, batch-polarity, ftype, true, pos-map, neg-map)
+  fork test, neg-map/has(spec/name)
+    hold
+      back
+        reject-inductive 'inductive {spec/name}: non-strictly-positive self-occurrence rejected by kernel'
+  save pos-list, pos-map/keys()
+  save neg-list, neg-map/keys()
+  save check-pos, make hash
+  save check-neg, make hash
+  walk batch-pos/keys()
+    take k
+    check-pos/set(k, batch-pos/get(k))
+  walk batch-neg/keys()
+    take k
+    check-neg/set(k, batch-neg/get(k))
+  check-pos/set(spec/name, pos-list)
+  check-neg/set(spec/name, neg-list)
+
+  fork test, has-negative-inductive-cycle(st, check-pos, check-neg, spec/name)
+    hold
+      back
+        reject-inductive 'inductive {spec/name}: non-strictly-positive mutual cycle rejected by kernel'
+  # compute each uniform parameter's strict positivity polarity for downstream nested inductives
+  save param-pos, make list
+  save p, 0
+  walk test
+    hook test, is-below(p, m)
+    hook hold
+      save is-pos, true
+      walk peeled-list
+        take pc
+        walk pc/field-types
+          take ftype
+          take fi
+          fork test
+            level-occurs-negatively(st, batch-polarity, ftype, p, add(m, fi), true)
+            hold
+              save is-pos, false
+      push(param-pos, is-pos)
+      save p, add(p, 1)
+  # 3. inspect the type former's sort in `ctx/globals` (if present) so the kernel never
+  # blindly trusts `spec/is-prop` or universe elevation flags
+  save effective-is-prop, spec/is-prop
+  save former-at-type-zero, true
+
+  fork test, ctx/globals/has(spec/name)
+    hold
+      sift peel-pi-result(st, ctx/globals/get(spec/name), add(m, l))
+        case some
+          link fsort
+          sift fsort
+            case prop
+              save effective-is-prop, true
+              save former-at-type-zero, false
+            case type
+              link flev
+              save former-at-type-zero, is-zero-level(flev)
+            case sort
+              link flev
+              fork test, is-zero-level(flev)
+                hold
+                  save effective-is-prop, true
+              save former-at-type-zero, false
+            miss save nothing, 0
+        case none
+          save nothing, 0
+  save is-large, and(any-universe-field, and(not(effective-is-prop), former-at-type-zero))
+
+  # 4. kernel-native Prop subsingleton elimination check
+  save is-subsingleton, true
+  save field-prop-flags, make list
+
+  fork test, effective-is-prop
+    hold
+      fork test, is-equal(n, 0)
+        hold
+          save is-subsingleton, true
+        miss
+          fork test, or(spec/is-truncation, is-above(n, 1))
+            hold
+              save is-subsingleton, false
+            miss
+              save pc0, get(peeled-list, 0)
+              save ret-sp0, peel-term-spine(pc0/return-type)
+              save tctx, inductive-param-context(st, ctx, spec/param-kinds)
+              save k0, pc0/field-types/length
+              walk pc0/field-types
+                take ftype
+                take fi
+                save forced, field-forced-by-index(ret-sp0/args, m, k0, fi)
+                save f-is-prop, field-is-prop-in-ctx(st, tctx, ftype)
+                push(field-prop-flags, f-is-prop)
+                fork test, and(not(forced), not(f-is-prop))
+                  hold
+                    save is-subsingleton, false
+                save fval, evaluate(st, tctx/env, ftype)
+                save tctx, bind-in(st, tctx, mult-many(), fval, '')
+  # 5. validate every requested eliminator against subsingleton and universe rules
+  walk spec/eliminators
+    take elim
+    save targets-prop, elim/target-is-prop
+    save targets-large, elim/target-is-large
+    fork test, ctx/globals/has(elim/name)
+      hold
+        sift peel-pi-domain-at(st, ctx/globals/get(elim/name), m)
+          case some
+            link motive-val
+            fork test, is-equal(elim/kind, 'plain')
+              hold
+                save actual-prop, is-equal(kind-of(motive-val), 'prop')
+                save actual-large
+                  and is-equal(kind-of(motive-val), 'type')
+                    is-positive-level(level-of(motive-val))
+                save targets-prop, and(targets-prop, actual-prop)
+                save targets-large, or(targets-large, actual-large)
+              miss
+                sift peel-pi-result(st, motive-val, add(l, 1))
+                  case some
+                    link target-sort
+                    save actual-prop, is-equal(kind-of(target-sort), 'prop')
+                    save actual-large
+                      and is-equal(kind-of(target-sort), 'type')
+                        is-positive-level(level-of(target-sort))
+                    save targets-prop, and(targets-prop, actual-prop)
+                    save targets-large, or(targets-large, actual-large)
+                  case none
+                    save targets-prop, false
+          case none
+            save targets-prop, false
+    fork test
+      and effective-is-prop, and(not(is-subsingleton), not(targets-prop))
+      hold
+        back
+          reject-inductive 'inductive {spec/name}: Prop inductive is not a subsingleton and cannot eliminate into Type via {elim/name}'
+    fork test, and(is-large, targets-large)
+      hold
+        back
+          reject-inductive 'inductive {spec/name}: large inductive carrying a universe field cannot have large elimination via {elim/name}'
+  # 6. validate every requested struct/mask projection
+  fork test, is-above(spec/projections/length, 0)
+    hold
+      fork test, or(not(spec/is-struct), is-unequal(n, 1))
+        hold
+          back
+            reject-inductive 'inductive {spec/name}: projections require a single-constructor struct'
+      save pc0, get(peeled-list, 0)
+      save k0, pc0/field-types/length
+      walk spec/projections
+        take proj
+        fork test, or(is-below(proj/field-index, 0), is-minimum(proj/field-index, k0))
+          hold
+            back
+              reject-inductive 'inductive {spec/name}: projection {proj/name} field index out of range'
+        save ftype, get(pc0/field-types, proj/field-index)
+        fork test, effective-is-prop
+          hold
+            save f-prop, false
+            fork test, is-below(proj/field-index, field-prop-flags/length)
+              hold
+                save f-prop, get(field-prop-flags, proj/field-index)
+            fork test, not(f-prop)
+              hold
+                back
+                  reject-inductive 'inductive {spec/name}: Prop struct cannot project non-Prop field {proj/name}'
+        fork test
+          and not(effective-is-prop)
+            and(former-at-type-zero, kernel-term-mentions-universe(ftype))
+          hold
+            back
+              reject-inductive 'inductive {spec/name}: large Type 0 struct cannot project universe-carrying field {proj/name}'
+  # 7. ALL CHECKS PASSED: register inductive metadata and install canonical iota rules
+  save ctor-names, make list
+  save ctor-table, make hash
+
+  walk spec/constructors
+    take ctor
+    take ci
+    push(ctor-names, ctor/name)
+    save crun
+      make inductive-ctor-runtime
+        bind index, ci
+        bind field-count, ctor/field-count
+        bind param-count, m
+    ctor-table/set(ctor/name, crun)
+  save reg
+    make registered-inductive
+      bind name, spec/name
+      bind param-count, m
+      bind index-count, l
+      bind is-prop, effective-is-prop
+      bind is-subsingleton, is-subsingleton
+      bind is-large, is-large
+      bind param-strictly-positive, param-pos
+      bind pos-deps, pos-list
+      bind neg-deps, neg-list
+      bind ctor-names, ctor-names
+  st/inductives/set(spec/name, reg)
+
+  fork test, effective-is-prop
+    hold
+      st/prop-types/set(spec/name, true)
+  walk spec/eliminators
+    take elim
+    save arity, add(add(m, n), 2)
+    save scrut-pos, add(m, 1)
+    save first-b, add(m, 2)
+    fork test, is-equal(elim/kind, 'dependent')
+      hold
+        save arity, add(add(m, n), 2)
+        save scrut-pos, add(add(m, n), 1)
+        save first-b, add(m, 1)
+    fork test, is-equal(elim/kind, 'indexed')
+      hold
+        save arity, add(add(add(m, n), l), 2)
+        save scrut-pos, add(add(add(m, n), l), 1)
+        save first-b, add(m, 1)
+    save erule
+      make inductive-elim-rule
+        bind inductive-name, spec/name
+        bind param-count, m
+        bind index-count, l
+        bind ctor-count, n
+        bind kind, elim/kind
+        bind arity, arity
+        bind scrutinee-pos, scrut-pos
+        bind first-branch-pos, first-b
+        bind ctors, ctor-table
+    st/inductive-elims/set(elim/name, erule)
+  fork test, and(spec/is-struct, is-equal(n, 1))
+    hold
+      save c0, get(spec/constructors, 0)
+      walk spec/projections
+        take proj
+        save pinfo
+          make struct-proj-info
+            bind struct-name, spec/name
+            bind ctor, c0/name
+            bind param-count, m
+            bind field-count, c0/field-count
+            bind field-index, proj/field-index
+        st/struct-projs/set(proj/name, pinfo)
+  back
+    make inductive-declaration-result
+      bind ok, true
+      bind reason, ''
+      bind is-subsingleton, is-subsingleton
+
+# declare and kernel-verify a single inductive family
+task declare-inductive
+  take st, like judge-state
+  take ctx, like context
+  take spec, like inductive-spec
+
+  like inductive-declaration-result
+
+  save empty-pol, make hash
+  save empty-pos, make hash
+  save empty-neg, make hash
+  back declare-inductive-with(st, ctx, spec, empty-pol, empty-pos, empty-neg)
+
+# declare and kernel-verify a batch of mutually/forward-referencing inductive families
+# (precomputing greatest-fixed-point parameter polarities and dependency edges inside the kernel)
+task declare-inductives
+  take st, like judge-state
+  take ctx, like context
+  take specs, like list, like inductive-spec
+
+  like list, like inductive-declaration-result
+
+  # Pass 1: initialize every batch parameter's polarity to true, then iterate to GFP
+  save batch-polarity, make hash
+  walk specs
+    take spec
+    save p, 0
+    walk test
+      hook test, is-below(p, spec/param-count)
+      hook hold
+        batch-polarity/set('{spec/name} {p}', true)
+        save p, add(p, 1)
+  save changed, true
+  walk test
+    hook test, changed
+    hook hold
+      save changed, false
+      walk specs
+        take spec
+        save p, 0
+        walk test
+          hook test, is-below(p, spec/param-count)
+          hook hold
+            save key, '{spec/name} {p}'
+            fork test, batch-polarity/get(key)
+              hold
+                walk spec/constructors
+                  take ctor
+                  sift peel-ctor-type(ctor/type, spec/param-count, ctor/field-count)
+                    case some
+                      link pc
+                      walk pc/field-types
+                        take ftype
+                        take fi
+                        fork test
+                          level-occurs-negatively st
+                            batch-polarity
+                            ftype
+                            p
+                            add(spec/param-count, fi)
+                            true
+                          hold
+                            batch-polarity/set(key, false)
+                            save changed, true
+                    case none
+                      save nothing, 0
+            save p, add(p, 1)
+  # Pass 2: precompute batch positive/negative dependency edges for mutual cycle detection
+  save batch-pos, make hash
+  save batch-neg, make hash
+  walk specs
+    take spec
+    save pmap, make hash
+    save nmap, make hash
+    walk spec/constructors
+      take ctor
+      sift peel-ctor-type(ctor/type, spec/param-count, ctor/field-count)
+        case some
+          link pc
+          walk pc/field-types
+            take ftype
+            collect-const-polarity(st, batch-polarity, ftype, true, pmap, nmap)
+        case none
+          save nothing, 0
+    batch-pos/set(spec/name, pmap/keys())
+    batch-neg/set(spec/name, nmap/keys())
+  # Pass 3: verify and register every inductive spec in order
+  save results, make list
+  walk specs
+    take spec
+    push results
+      declare-inductive-with st
+        ctx
+        spec
+        batch-polarity
+        batch-pos
+        batch-neg
+  back results
 
 # check a closed term against a closed type
 task checks

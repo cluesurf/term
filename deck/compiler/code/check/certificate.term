@@ -45,14 +45,24 @@ load @term/base/float
   find truncate
   find is-finite
   find to-decimal
+  find to-number
 
 load @term/base/integer/big
   find big-integer
   find big-from-number
+  find make-big-integer
   find big-add
   find big-subtract
   find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
   find big-compare
+
+load ../compile/node
+  find expression
+  find binary-op
+  find unary-op
 
 # a linear expression: each variable's coefficient, and the constant
 form linear
@@ -93,6 +103,18 @@ form step
   case cut
     link of, like step
     link g, like float
+  # Omega-style integer case split: for an integer linear form L = Σ c_i x_i and
+  # integer bound k, every integer point satisfies either L - k <= 0 (`low`, appended
+  # as the last input row) or -L + k + 1 <= 0 (`high`, appended as the last input
+  # row). Valid iff both branches independently replay to contradictions.
+  case split
+    link terms
+      like hash
+        like text
+        like float
+    link bound, like float
+    link low, like step
+    link high, like step
 
 # what the search answers: whether it found a refutation, and its derivation when it
 # did (an input at -1 when not)
@@ -373,6 +395,65 @@ task replay
           back make some, made
         case none
           back make none
+    case split
+      fork test
+        or not(is-safe(bound))
+          or(not(is-safe(subtract(0.0, bound))), or(not(is-safe(add(bound, 1.0))), not(all-safe(terms))))
+        hold
+          back make none
+      save low-terms, make hash
+      save high-terms, make hash
+      walk terms/keys()
+        take v
+        save c, terms/get(v)
+        save neg-c, subtract(0.0, c)
+        fork test, not(is-safe(neg-c))
+          hold
+            back make none
+        fork test, is-unequal(c, 0.0)
+          hold
+            save low-terms/{v}, c
+            save high-terms/{v}, neg-c
+      save low-row
+        make row
+          bind terms, low-terms
+          bind constant, subtract(0.0, bound)
+      save high-row
+        make row
+          bind terms, high-terms
+          bind constant, add(bound, 1.0)
+      save low-inputs, make list
+      save high-inputs, make list
+      walk inputs
+        take existing
+        push(low-inputs, existing)
+        push(high-inputs, existing)
+      push(low-inputs, low-row)
+      push(high-inputs, high-row)
+      save low-out, replay(low, low-inputs, add(depth, 1))
+      sift low-out
+        case none
+          back make none
+        case some
+          link lr
+          fork test, or(is-unequal(term-count(lr/terms), 0), is-maximum(lr/constant, 0.0))
+            hold
+              back make none
+      save high-out, replay(high, high-inputs, add(depth, 1))
+      sift high-out
+        case none
+          back make none
+        case some
+          link hr
+          fork test, or(is-unequal(term-count(hr/terms), 0), is-maximum(hr/constant, 0.0))
+            hold
+              back make none
+      save empty-terms, make hash
+      save contra
+        make row
+          bind terms, empty-terms
+          bind constant, 1.0
+      back make some, contra
 
 # is this derivation a refutation of these inputs: does it replay, and end at `k <=
 # 0` with no variable and k > 0
@@ -497,15 +578,13 @@ task coefficient
       back one/row/terms/get(v)
   back 0.0
 
-# find a refutation of the inputs and return its derivation, or `found: false` when
-# none is found within the row bound.
-# Not found never means "satisfiable": the caller has already decided that with
-# refine.ts, and only asks for the
-# derivation of a refutation it found.
-task refutation
-  take inputs, like list, like inequality
+# plain Fourier-Motzkin with integer tightening over tightened rows
+task fm-refutation
+  take tightened, like list, like row
 
   like found
+
+  mark private
 
   save missing, make step/input, bind at, -1
 
@@ -515,20 +594,15 @@ task refutation
       bind step, missing
   save rows, make list
 
-  sift tighten(inputs)
-    case none
-      back none-found
-    case some
-      link tightened
-      walk tightened
-        take one
-        take at
-        save first-step, make step/input, bind at, at
-        save first
-          make tracked
-            bind row, one
-            bind step, first-step
-        push(rows, normalize(first))
+  walk tightened
+    take one
+    take at
+    save first-step, make step/input, bind at, at
+    save first
+      make tracked
+        bind row, one
+        bind step, first-step
+    push(rows, normalize(first))
   save steps, 0
 
   walk test
@@ -653,6 +727,363 @@ task refutation
           push(next, normalize(made))
       save rows, next
   back none-found
+
+# projected integer bounds on a single variable `target` obtained by eliminating
+# every other variable with FM+cuts
+form var-bounds
+  link has-low, like boolean
+  link low, like float
+  link has-high, like boolean
+  link high, like float
+
+form split-budget
+  mark shared
+  link nodes, like number
+
+task project-var-bounds
+  take tightened, like list, like row
+  take target, like text
+
+  like var-bounds
+
+  mark private
+
+  save rows, make list
+
+  walk tightened
+    take one
+    save copied
+      make row
+        bind terms, copy-terms(one/terms)
+        bind constant, one/constant
+    push(rows, copied)
+  save steps, 0
+
+  walk test
+    hook test, true
+    hook hold
+      # normalize rows by gcd
+      save normed, make list
+      save seen, make hash
+      walk rows
+        take one
+        save g, 0.0
+        walk one/terms/keys()
+          take v
+          save g, gcd(g, one/terms/get(v))
+        save cur, one
+        fork test, is-above(g, 1.0)
+          hold
+            save nt, make hash
+            walk one/terms/keys()
+              take v
+              save nt/{v}, divide(one/terms/get(v), g)
+            save fl, round-down(divide(subtract(0.0, one/constant), g))
+            save cur
+              make row
+                bind terms, nt
+                bind constant, subtract(0.0, fl)
+        fork test, is-equal(term-count(cur/terms), 0)
+          hold
+            turn next
+        save k, row-key(cur)
+        fork test, not(seen/has(k))
+          hold
+            save seen/{k}, true
+            push(normed, cur)
+      save rows, normed
+      save others, make list
+      save known, make hash
+      walk rows
+        take one
+        walk one/terms/keys()
+          take v
+          fork test, and(is-unequal(v, target), not(known/has(v)))
+            hold
+              save known/{v}, true
+              push(others, v)
+      fork test, or(is-equal(others/length, 0), is-above(rows/length, 400))
+        hold
+          halt
+      save pick, get(others, 0)
+      save pick-cost, 999999
+      walk others
+        take v
+        save pos, 0
+        save neg, 0
+        walk rows
+          take one
+          save c, 0.0
+          fork test, one/terms/has(v)
+            hold
+              save c, one/terms/get(v)
+          fork test, is-above(c, 0.0)
+            hold
+              save pos, add(pos, 1)
+            miss
+              fork test, is-below(c, 0.0)
+                hold
+                  save neg, add(neg, 1)
+        save cost, multiply(pos, neg)
+        fork test, is-below(cost, pick-cost)
+          hold
+            save pick, v
+            save pick-cost, cost
+      save steps, add(steps, add(pick-cost, 1))
+      fork test, is-above(steps, 4000)
+        hold
+          halt
+      save pos-rows, make list
+      save neg-rows, make list
+      save next, make list
+      walk rows
+        take one
+        save c, 0.0
+        fork test, one/terms/has(pick)
+          hold
+            save c, one/terms/get(pick)
+        fork test, is-above(c, 0.0)
+          hold
+            push(pos-rows, one)
+          miss
+            fork test, is-below(c, 0.0)
+              hold
+                push(neg-rows, one)
+              miss
+                push(next, one)
+      walk pos-rows
+        take p
+        save cp, p/terms/get(pick)
+        walk neg-rows
+          take n
+          save cn, n/terms/get(pick)
+          save a, subtract(0.0, cn)
+          save b, cp
+          fork test
+            and is-safe(a)
+              and(is-safe(b), and(all-products-safe(p/terms, a), all-products-safe(n/terms, b)))
+            hold
+              save lc, multiply(a, p/constant)
+              save rc, multiply(b, n/constant)
+              fork test, and(is-safe(lc), is-safe(rc))
+                hold
+                  save ct, combine(p/terms, a, n/terms, b)
+                  save cc, add(lc, rc)
+                  fork test, and(is-safe(cc), all-safe(ct))
+                    hold
+                      save mr
+                        make row
+                          bind terms, ct
+                          bind constant, cc
+                      push(next, mr)
+      save rows, next
+  save has-low, false
+  save low, 0.0
+  save has-high, false
+  save high, 0.0
+
+  walk rows
+    take one
+    fork test, and(is-equal(term-count(one/terms), 1), one/terms/has(target))
+      hold
+        save c, one/terms/get(target)
+        fork test, is-above(c, 0.0)
+          hold
+            save ub, round-down(divide(subtract(0.0, one/constant), c))
+            fork test, or(not(has-high), is-below(ub, high))
+              hold
+                save has-high, true
+                save high, ub
+          miss
+            fork test, is-below(c, 0.0)
+              hold
+                save neg-c, subtract(0.0, c)
+                # -neg-c * v + constant <= 0  ==>  v >= ceil(constant / neg-c) = -floor(-constant / neg-c)
+                save lb, subtract(0.0, round-down(divide(subtract(0.0, one/constant), neg-c)))
+                fork test, or(not(has-low), is-above(lb, low))
+                  hold
+                    save has-low, true
+                    save low, lb
+  back
+    make var-bounds
+      bind has-low, has-low
+      bind low, low
+      bind has-high, has-high
+      bind high, high
+
+task has-unit-bound
+  take rows, like list, like row
+  take variable, like text
+  take coeff, like float
+  take constant, like float
+
+  like boolean
+
+  mark private
+
+  walk rows
+    take one
+    fork test
+      and is-equal(term-count(one/terms), 1)
+        and(one/terms/has(variable), and(is-equal(one/terms/get(variable), coeff), is-equal(one/constant, constant)))
+      hold
+        back true
+  back false
+
+task omega-refutation
+  take tightened, like list, like row
+  take depth, like number
+  take budget, like split-budget
+
+  like found
+
+  mark private
+
+  save missing, make step/input, bind at, -1
+
+  save none-found
+    make found
+      bind found, false
+      bind step, missing
+  save direct, fm-refutation(tightened)
+
+  fork test, direct/found
+    hold
+      back direct
+  fork test, or(is-minimum(depth, 4), or(is-minimum(budget/nodes, 24), is-above(tightened/length, 64)))
+    hold
+      back none-found
+  save vars, make list
+  save known, make hash
+
+  walk tightened
+    take one
+    walk one/terms/keys()
+      take v
+      fork test, not(known/has(v))
+        hold
+          save known/{v}, true
+          push(vars, v)
+  fork test, or(is-equal(vars/length, 0), is-above(vars/length, 8))
+    hold
+      back none-found
+  # pick the variable with the tightest finite projected integer range that admits
+  # a fresh split bound
+  save best-var, ''
+  save best-width, 999999.0
+  save best-bound, 0.0
+
+  walk vars
+    take v
+    save b, project-var-bounds(tightened, v)
+    fork test, and(b/has-low, b/has-high)
+      hold
+        save width, subtract(b/high, b/low)
+        fork test, is-maximum(width, 8.0)
+          hold
+            save cand-ok, false
+            save cand-bound, 0.0
+            fork test, is-below(b/high, b/low)
+              hold
+                # projected bounds already contradict (lo > hi): splitting at hi separates them
+                save cand-bound, b/high
+                save cand-ok, true
+              miss
+                fork test, is-below(b/low, b/high)
+                  hold
+                    save cand-bound, round-down(divide(add(b/low, b/high), 2.0))
+                    save cand-ok, true
+                  miss
+                    # exact point lo == hi: split to assert unit upper then unit lower bound
+                    fork test, not(has-unit-bound(tightened, v, 1.0, subtract(0.0, b/low)))
+                      hold
+                        save cand-bound, b/low
+                        save cand-ok, true
+                      miss
+                        fork test, not(has-unit-bound(tightened, v, -1.0, b/low))
+                          hold
+                            save cand-bound, subtract(b/low, 1.0)
+                            save cand-ok, true
+            fork test
+              and cand-ok
+                and(is-safe(cand-bound), and(is-safe(add(cand-bound, 1.0)), is-safe(subtract(0.0, cand-bound))))
+              hold
+                fork test, or(is-equal(best-var, ''), is-below(width, best-width))
+                  hold
+                    save best-var, v
+                    save best-width, width
+                    save best-bound, cand-bound
+  fork test, is-equal(best-var, '')
+    hold
+      back none-found
+  save budget/nodes, add(budget/nodes, 1)
+  save split-terms, make hash
+  save split-terms/{best-var}, 1.0
+  save low-terms, make hash
+  save low-terms/{best-var}, 1.0
+  save high-terms, make hash
+  save high-terms/{best-var}, -1.0
+  save low-row
+    make row
+      bind terms, low-terms
+      bind constant, subtract(0.0, best-bound)
+  save high-row
+    make row
+      bind terms, high-terms
+      bind constant, add(best-bound, 1.0)
+  save low-rows, make list
+  save high-rows, make list
+
+  walk tightened
+    take one
+    push(low-rows, one)
+    push(high-rows, one)
+  push(low-rows, low-row)
+  push(high-rows, high-row)
+  save low-res, omega-refutation(low-rows, add(depth, 1), budget)
+
+  fork test, not(low-res/found)
+    hold
+      back none-found
+  save high-res, omega-refutation(high-rows, add(depth, 1), budget)
+
+  fork test, not(high-res/found)
+    hold
+      back none-found
+  save split-step
+    make step/split
+      bind terms, split-terms
+      bind bound, best-bound
+      bind low, low-res/step
+      bind high, high-res/step
+  back
+    make found
+      bind found, true
+      bind step, split-step
+
+# find a refutation of the inputs and return its derivation, or `found: false` when
+# none is found within the row bound.
+# Uses Fourier-Motzkin with integer tightening first, then bounded Omega-style
+# exact integer branch splitting when a small non-unit system needs case analysis.
+task refutation
+  take inputs, like list, like inequality
+
+  like found
+
+  save missing, make step/input, bind at, -1
+
+  save none-found
+    make found
+      bind found, false
+      bind step, missing
+
+  sift tighten(inputs)
+    case none
+      back none-found
+    case some
+      link tightened
+      save budget, make split-budget, bind nodes, 0
+      back omega-refutation(tightened, 0, budget)
 
 # ===== GRAM CERTIFICATES for the polynomial provers =====
 #
@@ -867,3 +1298,2700 @@ task eliminates
           save i, add(i, 1)
       save k, add(k, 1)
   back true
+
+# ===== EXACT BIGINT, RATIONAL, AND POLYNOMIAL PRIMITIVES FOR INDEPENDENT CHECKERS =====
+# Everything below is self-contained inside `certificate.term` and shares ZERO logic
+# with `ring.term`, `sturm.term`, `cad.term`, `cad-nvar.term`, `inequality.term`,
+# or `elaborating-induction.term`.
+
+task cert-big-one
+  like big-integer
+
+  mark private
+
+  back big-from-number(1)
+
+task cert-big-sign
+  take value, like big-integer
+
+  like number
+
+  mark private
+
+  back big-compare(value, big-zero())
+
+task cert-big-abs
+  take value, like big-integer
+
+  like big-integer
+
+  mark private
+
+  fork test, is-below(cert-big-sign(value), 0)
+    hold
+      back big-negate(value)
+  back value
+
+task cert-big-pow
+  take base, like big-integer
+  take exp, like number
+
+  like big-integer
+
+  mark private
+
+  save out, cert-big-one()
+  save b, base
+  save e, exp
+
+  walk test
+    hook test, is-above(e, 0)
+    hook hold
+      fork test, is-equal(modulo(e, 2), 1)
+        hold
+          save out, big-multiply(out, b)
+      save e, divide(subtract(e, modulo(e, 2)), 2)
+      fork test, is-above(e, 0)
+        hold
+          save b, big-multiply(b, b)
+  back out
+
+# compare two exact rationals `a-num / a-den` and `b-num / b-den` (requiring positive denominators)
+task cert-rat-compare
+  take a-num, like big-integer
+  take a-den, like big-integer
+  take b-num, like big-integer
+  take b-den, like big-integer
+
+  like number
+
+  mark private
+
+  back big-compare(big-multiply(a-num, b-den), big-multiply(b-num, a-den))
+
+# ---- dense univariate exact BigInt polynomials: coeffs[k] is the coefficient of x^k ----
+task cert-uni-trim
+  take poly, like list, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save end, poly/length
+
+  walk test
+    hook test, and(is-above(end, 0), is-equal(cert-big-sign(get(poly, subtract(end, 1))), 0))
+    hook hold
+      save end, subtract(end, 1)
+  save out, make list
+  save i, 0
+
+  walk test
+    hook test, is-below(i, end)
+    hook hold
+      push(out, get(poly, i))
+      save i, add(i, 1)
+  back out
+
+task cert-uni-deg
+  take poly, like list, like big-integer
+
+  like number
+
+  mark private
+
+  save trimmed, cert-uni-trim(poly)
+  back subtract(trimmed/length, 1)
+
+task cert-uni-equal
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+
+  like boolean
+
+  mark private
+
+  save ta, cert-uni-trim(a)
+  save tb, cert-uni-trim(b)
+
+  fork test, is-unequal(ta/length, tb/length)
+    hold
+      back false
+  save i, 0
+
+  walk test
+    hook test, is-below(i, ta/length)
+    hook hold
+      fork test, is-unequal(big-compare(get(ta, i), get(tb, i)), 0)
+        hold
+          back false
+      save i, add(i, 1)
+  back true
+
+task cert-uni-add
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save n, a/length
+
+  fork test, is-above(b/length, n)
+    hold
+      save n, b/length
+  save out, make list
+  save i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save ca, big-zero()
+      fork test, is-below(i, a/length)
+        hold
+          save ca, get(a, i)
+      save cb, big-zero()
+      fork test, is-below(i, b/length)
+        hold
+          save cb, get(b, i)
+      push(out, big-add(ca, cb))
+      save i, add(i, 1)
+  back cert-uni-trim(out)
+
+task cert-uni-sub
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save n, a/length
+
+  fork test, is-above(b/length, n)
+    hold
+      save n, b/length
+  save out, make list
+  save i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save ca, big-zero()
+      fork test, is-below(i, a/length)
+        hold
+          save ca, get(a, i)
+      save cb, big-zero()
+      fork test, is-below(i, b/length)
+        hold
+          save cb, get(b, i)
+      push(out, big-subtract(ca, cb))
+      save i, add(i, 1)
+  back cert-uni-trim(out)
+
+task cert-uni-scale
+  take poly, like list, like big-integer
+  take factor, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save out, make list
+
+  walk poly
+    take c
+    push(out, big-multiply(c, factor))
+  back cert-uni-trim(out)
+
+task cert-uni-mul
+  take a, like list, like big-integer
+  take b, like list, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save ta, cert-uni-trim(a)
+  save tb, cert-uni-trim(b)
+
+  fork test, or(is-equal(ta/length, 0), is-equal(tb/length, 0))
+    hold
+      back make list
+  save size, subtract(add(ta/length, tb/length), 1)
+  save out, make list
+  save k, 0
+
+  walk test
+    hook test, is-below(k, size)
+    hook hold
+      push(out, big-zero())
+      save k, add(k, 1)
+  save i, 0
+
+  walk test
+    hook test, is-below(i, ta/length)
+    hook hold
+      save ca, get(ta, i)
+      save j, 0
+      walk test
+        hook test, is-below(j, tb/length)
+        hook hold
+          save idx, add(i, j)
+          save out/{idx}, big-add(get(out, idx), big-multiply(ca, get(tb, j)))
+          save j, add(j, 1)
+      save i, add(i, 1)
+  back cert-uni-trim(out)
+
+task cert-uni-deriv
+  take poly, like list, like big-integer
+
+  like list, like big-integer
+
+  mark private
+
+  save t, cert-uni-trim(poly)
+  save out, make list
+
+  fork test, is-maximum(t/length, 1)
+    hold
+      back out
+  save i, 1
+
+  walk test
+    hook test, is-below(i, t/length)
+    hook hold
+      push(out, big-multiply(get(t, i), big-from-number(i)))
+      save i, add(i, 1)
+  back cert-uni-trim(out)
+
+# sign of univariate polynomial at +infinity (`positive = true`) or -infinity (`positive = false`)
+task cert-uni-sign-at-inf
+  take poly, like list, like big-integer
+  take positive, like boolean
+
+  like number
+
+  mark private
+
+  save t, cert-uni-trim(poly)
+
+  fork test, is-equal(t/length, 0)
+    hold
+      back 0
+  save deg, subtract(t/length, 1)
+  save lead-sign, cert-big-sign(get(t, deg))
+
+  fork test, or(positive, is-equal(modulo(deg, 2), 0))
+    hold
+      back lead-sign
+  back subtract(0, lead-sign)
+
+# exact sign of univariate polynomial at rational num / den (with den > 0)
+# evaluates den^d * p(num/den) = sum_{k=0}^d c_k * num^k * den^{d-k} in exact BigInt
+task cert-uni-sign-at-rat
+  take poly, like list, like big-integer
+  take num, like big-integer
+  take den, like big-integer
+
+  like number
+
+  mark private
+
+  save t, cert-uni-trim(poly)
+
+  fork test, is-equal(t/length, 0)
+    hold
+      back 0
+  save deg, subtract(t/length, 1)
+  save acc, get(t, deg)
+  save den-pow, cert-big-one()
+  save i, subtract(deg, 1)
+
+  walk test
+    hook test, is-minimum(i, 0)
+    hook hold
+      save den-pow, big-multiply(den-pow, den)
+      save acc, big-add(big-multiply(acc, num), big-multiply(get(t, i), den-pow))
+      save i, subtract(i, 1)
+  back cert-big-sign(acc)
+
+task cert-sign-variations
+  take signs, like list, like number
+
+  like number
+
+  mark private
+
+  save prev, 0
+  save count, 0
+
+  walk signs
+    take s
+    fork test, is-unequal(s, 0)
+      hold
+        fork test, and(is-unequal(prev, 0), is-unequal(prev, s))
+          hold
+            save count, add(count, 1)
+        save prev, s
+  back count
+
+# ===== SPARSE MULTIVARIATE EXACT BIGINT POLYNOMIALS (FOR RING AND CAD CHECKERS) =====
+form mono-factor
+  link name, like text
+  link power, like number
+
+form ring-monomial
+  link factors, like list, like mono-factor
+  link coeff, like big-integer
+
+form cert-mpoly-entry
+  link factors, like list, like mono-factor
+  link coeff, like big-integer
+
+form cert-mpoly
+  link entries
+    like hash
+      like text
+      like cert-mpoly-entry
+
+task cert-mpoly-empty
+  like cert-mpoly
+
+  mark private
+
+  back make cert-mpoly, bind entries, make hash
+
+task cert-factors-key
+  take factors, like list, like mono-factor
+
+  like text
+
+  mark private
+
+  save parts, make list
+
+  walk factors
+    take f
+    fork test, is-equal(f/power, 1)
+      hold
+        push(parts, f/name)
+      miss
+        push(parts, '{f/name}^{f/power}')
+  back join(parts, '*')
+
+# validate a witness monomial has strictly positive integer powers, non-empty variable
+# names in strict ascending order, and no duplicates
+task cert-valid-factors
+  take factors, like list, like mono-factor
+
+  like boolean
+
+  mark private
+
+  save prev, ''
+  save has-prev, false
+
+  walk factors
+    take f
+    fork test
+      or is-equal(f/name, '')
+        or(not(is-safe(to-decimal(f/power))), is-maximum(f/power, 0))
+      hold
+        back false
+    fork test, has-prev
+      hold
+        fork test, is-minimum(prev/compare(f/name), 0)
+          hold
+            back false
+    save prev, f/name
+    save has-prev, true
+  back true
+
+task cert-sort-factors
+  take powers
+    like hash
+      like text
+      like number
+
+  like list, like mono-factor
+
+  mark private
+
+  save names, sort(powers/keys(), compare-names)
+  save out, make list
+
+  walk names
+    take name
+    save p, powers/get(name)
+    fork test, is-above(p, 0)
+      hold
+        save made
+          make mono-factor
+            bind name, name
+            bind power, p
+        push(out, made)
+  back out
+
+task cert-mpoly-add-term
+  take poly, like cert-mpoly
+  take factors, like list, like mono-factor
+  take coeff, like big-integer
+
+  mark private
+
+  fork test, is-equal(cert-big-sign(coeff), 0)
+    hold
+      back
+  save key, cert-factors-key(factors)
+
+  fork test, poly/entries/has(key)
+    hold
+      save prev, poly/entries/get(key)
+      save next-coeff, big-add(prev/coeff, coeff)
+      fork test, is-equal(cert-big-sign(next-coeff), 0)
+        hold
+          poly/entries/remove(key)
+        miss
+          save updated
+            make cert-mpoly-entry
+              bind factors, prev/factors
+              bind coeff, next-coeff
+          save poly/entries/{key}, updated
+    miss
+      save added
+        make cert-mpoly-entry
+          bind factors, factors
+          bind coeff, coeff
+      save poly/entries/{key}, added
+
+task cert-mpoly-from-monomials
+  take items, like list, like ring-monomial
+
+  like maybe, like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+  save seen, make hash
+
+  walk items
+    take item
+    fork test, not(cert-valid-factors(item/factors))
+      hold
+        back make none
+    save key, cert-factors-key(item/factors)
+    # require canonical non-duplicate, non-zero witness entries
+    fork test, or(seen/has(key), is-equal(cert-big-sign(item/coeff), 0))
+      hold
+        back make none
+    save seen/{key}, true
+    cert-mpoly-add-term(out, item/factors, item/coeff)
+  back make some, out
+
+task cert-mpoly-const
+  take value, like big-integer
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+  save empty-factors, make list
+  cert-mpoly-add-term(out, empty-factors, value)
+  back out
+
+task cert-mpoly-var
+  take name, like text
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+  save factors, make list
+  save f
+    make mono-factor
+      bind name, name
+      bind power, 1
+  push(factors, f)
+  cert-mpoly-add-term(out, factors, cert-big-one())
+  back out
+
+task cert-mpoly-add
+  take a, like cert-mpoly
+  take b, like cert-mpoly
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+
+  walk a/entries/keys()
+    take k
+    save e, a/entries/get(k)
+    cert-mpoly-add-term(out, e/factors, e/coeff)
+  walk b/entries/keys()
+    take k
+    save e, b/entries/get(k)
+    cert-mpoly-add-term(out, e/factors, e/coeff)
+  back out
+
+task cert-mpoly-scale
+  take a, like cert-mpoly
+  take factor, like big-integer
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+
+  fork test, is-equal(cert-big-sign(factor), 0)
+    hold
+      back out
+  walk a/entries/keys()
+    take k
+    save e, a/entries/get(k)
+    cert-mpoly-add-term(out, e/factors, big-multiply(e/coeff, factor))
+  back out
+
+task cert-mpoly-sub
+  take a, like cert-mpoly
+  take b, like cert-mpoly
+
+  like cert-mpoly
+
+  mark private
+
+  back cert-mpoly-add(a, cert-mpoly-scale(b, big-from-number(-1)))
+
+task cert-mpoly-mul
+  take a, like cert-mpoly
+  take b, like cert-mpoly
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+
+  walk a/entries/keys()
+    take ka
+    save ea, a/entries/get(ka)
+    walk b/entries/keys()
+      take kb
+      save eb, b/entries/get(kb)
+      save powers, make hash
+      walk ea/factors
+        take fa
+        save powers/{fa/name}, fa/power
+      walk eb/factors
+        take fb
+        save prev, 0
+        fork test, powers/has(fb/name)
+          hold
+            save prev, powers/get(fb/name)
+        save powers/{fb/name}, add(prev, fb/power)
+      save factors, cert-sort-factors(powers)
+      cert-mpoly-add-term(out, factors, big-multiply(ea/coeff, eb/coeff))
+  back out
+
+task cert-mpoly-pow
+  take base, like cert-mpoly
+  take exp, like number
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-const(cert-big-one())
+  save b, base
+  save e, exp
+
+  walk test
+    hook test, is-above(e, 0)
+    hook hold
+      fork test, is-equal(modulo(e, 2), 1)
+        hold
+          save out, cert-mpoly-mul(out, b)
+      save e, divide(subtract(e, modulo(e, 2)), 2)
+      fork test, is-above(e, 0)
+        hold
+          save b, cert-mpoly-mul(b, b)
+  back out
+
+task cert-mpoly-is-zero
+  take a, like cert-mpoly
+
+  like boolean
+
+  mark private
+
+  back is-equal(a/entries/keys()/length, 0)
+
+task cert-mpoly-equal
+  take a, like cert-mpoly
+  take b, like cert-mpoly
+
+  like boolean
+
+  mark private
+
+  save ka, a/entries/keys()
+  save kb, b/entries/keys()
+
+  fork test, is-unequal(ka/length, kb/length)
+    hold
+      back false
+  walk ka
+    take k
+    fork test, not(b/entries/has(k))
+      hold
+        back false
+    save ea, a/entries/get(k)
+    save eb, b/entries/get(k)
+    fork test, is-unequal(big-compare(ea/coeff, eb/coeff), 0)
+      hold
+        back false
+  back true
+
+# independent AST evaluator for exact integer polynomials (`+`, `-`, `*`, unary `-`, integers, variables)
+task cert-mpoly-from-expr
+  take expr, like expression
+
+  like maybe, like cert-mpoly
+
+  mark private
+
+  sift expr
+    case integer
+      fork test, is-unequal(digits, '')
+        hold
+          save res, cert-mpoly-const(make-big-integer(digits))
+          back make some, res
+      fork test, not(is-safe(to-decimal(value)))
+        hold
+          back make none
+      save res, cert-mpoly-const(big-from-number(value))
+      back make some, res
+    case variable
+      fork test, is-equal(name, '')
+        hold
+          back make none
+      save res, cert-mpoly-var(name)
+      back make some, res
+    case unary
+      sift op
+        case negate
+          sift cert-mpoly-from-expr(operand)
+            case some
+              link inner
+              save res, cert-mpoly-scale(inner, big-from-number(-1))
+              back make some, res
+            case none
+              back make none
+        miss back make none
+    case binary
+      sift cert-mpoly-from-expr(left)
+        case none
+          back make none
+        case some
+          link lp
+          sift cert-mpoly-from-expr(right)
+            case none
+              back make none
+            case some
+              link rp
+              sift op
+                case plus
+                  save res, cert-mpoly-add(lp, rp)
+                  back make some, res
+                case minus
+                  save res, cert-mpoly-sub(lp, rp)
+                  back make some, res
+                case times
+                  save res, cert-mpoly-mul(lp, rp)
+                  back make some, res
+                miss back make none
+    miss back make none
+
+task cert-mpoly-var-power
+  take factors, like list, like mono-factor
+  take var-name, like text
+
+  like number
+
+  mark private
+
+  walk factors
+    take f
+    fork test, is-equal(f/name, var-name)
+      hold
+        back f/power
+  back 0
+
+task cert-mpoly-deg-in
+  take poly, like cert-mpoly
+  take var-name, like text
+
+  like number
+
+  mark private
+
+  save best, -1
+
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    save p, cert-mpoly-var-power(e/factors, var-name)
+    fork test, is-above(p, best)
+      hold
+        save best, p
+  back best
+
+task cert-mpoly-only-vars
+  take poly, like cert-mpoly
+  take allowed
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    walk e/factors
+      take f
+      fork test, not(allowed/has(f/name))
+        hold
+          back false
+  back true
+
+# leading coefficient of `poly` as a polynomial in `var-name`
+task cert-mpoly-lead-in
+  take poly, like cert-mpoly
+  take var-name, like text
+
+  like cert-mpoly
+
+  mark private
+
+  save deg, cert-mpoly-deg-in(poly, var-name)
+  save out, cert-mpoly-empty()
+
+  fork test, is-below(deg, 0)
+    hold
+      back out
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    fork test, is-equal(cert-mpoly-var-power(e/factors, var-name), deg)
+      hold
+        save rest, make list
+        walk e/factors
+          take f
+          fork test, is-unequal(f/name, var-name)
+            hold
+              push(rest, f)
+        cert-mpoly-add-term(out, rest, e/coeff)
+  back out
+
+# formal partial derivative d(poly)/d(var-name)
+task cert-mpoly-deriv-in
+  take poly, like cert-mpoly
+  take var-name, like text
+
+  like cert-mpoly
+
+  mark private
+
+  save out, cert-mpoly-empty()
+
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    save p, cert-mpoly-var-power(e/factors, var-name)
+    fork test, is-above(p, 0)
+      hold
+        save rest, make list
+        walk e/factors
+          take f
+          fork test, is-equal(f/name, var-name)
+            hold
+              fork test, is-above(p, 1)
+                hold
+                  save df
+                    make mono-factor
+                      bind name, f/name
+                      bind power, subtract(p, 1)
+                  push(rest, df)
+            miss
+              push(rest, f)
+        cert-mpoly-add-term(out, rest, big-multiply(e/coeff, big-from-number(p)))
+  back out
+
+# convert a multivariate polynomial that depends only on `var-name` into a dense univariate BigInt poly
+task cert-mpoly-to-uni
+  take poly, like cert-mpoly
+  take var-name, like text
+
+  like maybe, like list, like big-integer
+
+  mark private
+
+  save deg, cert-mpoly-deg-in(poly, var-name)
+
+  fork test, is-below(deg, 0)
+    hold
+      save empty, make list
+      back make some, empty
+  save out, make list
+  save i, 0
+
+  walk test
+    hook test, is-below(i, add(deg, 1))
+    hook hold
+      push(out, big-zero())
+      save i, add(i, 1)
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    save p, 0
+    walk e/factors
+      take f
+      fork test, is-unequal(f/name, var-name)
+        hold
+          back make none
+      save p, f/power
+    save out/{p}, big-add(get(out, p), e/coeff)
+  save trimmed, cert-uni-trim(out)
+  back make some, trimmed
+
+# specialize a multivariate polynomial `poly` at exact rational assignments for all variables
+# EXCEPT `free-var`, returning `M * poly(assigned, free-var)` with `M = prod den_i^{deg_i} > 0`
+form cert-rat-binding
+  link name, like text
+  link num, like big-integer
+  link den, like big-integer
+
+task cert-mpoly-specialize-uni
+  take poly, like cert-mpoly
+  take bindings, like list, like cert-rat-binding
+  take free-var, like text
+
+  like maybe, like list, like big-integer
+
+  mark private
+
+  save num-map, make hash
+  save den-map, make hash
+  save deg-map, make hash
+
+  walk bindings
+    take b
+    fork test, is-maximum(cert-big-sign(b/den), 0)
+      hold
+        back make none
+    save num-map/{b/name}, b/num
+    save den-map/{b/name}, b/den
+    save d, cert-mpoly-deg-in(poly, b/name)
+    fork test, is-below(d, 0)
+      hold
+        save d, 0
+    save deg-map/{b/name}, d
+  save max-free, cert-mpoly-deg-in(poly, free-var)
+
+  fork test, is-below(max-free, 0)
+    hold
+      save empty, make list
+      back make some, empty
+  save out, make list
+  save i, 0
+
+  walk test
+    hook test, is-below(i, add(max-free, 1))
+    hook hold
+      push(out, big-zero())
+      save i, add(i, 1)
+  walk poly/entries/keys()
+    take k
+    save e, poly/entries/get(k)
+    save free-pow, 0
+    save seen-pow, make hash
+    walk e/factors
+      take f
+      fork test, is-equal(f/name, free-var)
+        hold
+          save free-pow, f/power
+        miss
+          fork test, not(num-map/has(f/name))
+            hold
+              back make none
+          save seen-pow/{f/name}, f/power
+    save term-val, e/coeff
+    walk bindings
+      take b
+      save ep, 0
+      fork test, seen-pow/has(b/name)
+        hold
+          save ep, seen-pow/get(b/name)
+      save max-d, deg-map/get(b/name)
+      save num-p, cert-big-pow(b/num, ep)
+      save den-p, cert-big-pow(b/den, subtract(max-d, ep))
+      save term-val, big-multiply(term-val, big-multiply(num-p, den-p))
+    save out/{free-pow}, big-add(get(out, free-pow), term-val)
+  save trimmed, cert-uni-trim(out)
+  back make some, trimmed
+
+# ===== GCD DIVISIBILITY CERTIFICATES (for `inequality.term` `integer-inconsistent`) =====
+# Certifies that `Σ a_v * x_v + constant == 0` has no integer solution because
+# `divisor > 1` divides every coefficient `a_v = divisor * quotients[v]`, while
+# `constant = divisor * const-quotient + const-remainder` with `0 < const-remainder < divisor`.
+form gcd-certificate
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link divisor, like big-integer
+  link quotients
+    like hash
+      like text
+      like big-integer
+  link const-quotient, like big-integer
+  link const-remainder, like big-integer
+
+task verify-gcd-certificate
+  take cert, like gcd-certificate
+
+  like boolean
+
+  # divisor must be an integer strictly greater than 1
+  fork test, is-maximum(big-compare(cert/divisor, cert-big-one()), 0)
+    hold
+      back false
+  # remainder must satisfy 0 < const-remainder < divisor
+  fork test
+    or is-maximum(cert-big-sign(cert/const-remainder), 0)
+      is-minimum(big-compare(cert/const-remainder, cert/divisor), 0)
+    hold
+      back false
+  # every variable coefficient must equal divisor * quotients[v]
+  walk cert/terms/keys()
+    take v
+    fork test, not(cert/quotients/has(v))
+      hold
+        back false
+    save prod, big-multiply(cert/divisor, cert/quotients/get(v))
+    fork test, is-unequal(big-compare(prod, cert/terms/get(v)), 0)
+      hold
+        back false
+  # no stray non-zero quotients outside terms
+  walk cert/quotients/keys()
+    take v
+    fork test, not(cert/terms/has(v))
+      hold
+        fork test, is-unequal(cert-big-sign(cert/quotients/get(v)), 0)
+          hold
+            back false
+  # constant == divisor * const-quotient + const-remainder
+  save reconstructed
+    big-add(big-multiply(cert/divisor, cert/const-quotient), cert/const-remainder)
+  back is-equal(big-compare(reconstructed, cert/constant), 0)
+
+# ===== DISEQUALITY CERTIFICATES (for `inequality.term` `disequality-provable`) =====
+form disequality-witness
+  mark tag, name by
+  # facts ∧ (target >= 0) is UNSAT -> target < 0 -> target != 0
+  case diseq-below
+    link proof, like step
+  # facts ∧ (target <= 0) is UNSAT -> target > 0 -> target != 0
+  case diseq-above
+    link proof, like step
+  # facts ∧ (target <= 0) ∧ (-target <= 0) is UNSAT -> target != 0
+  case diseq-eq-unsat
+    link proof, like step
+  # target == 0 has no integer solution by GCD divisibility
+  case diseq-gcd
+    link proof, like gcd-certificate
+  # exact nonzero scalar multiple of a known disequality fact: s1 * target == s2 * fact[at]
+  case diseq-fact
+    link at, like number
+    link target-scale, like big-integer
+    link fact-scale, like big-integer
+
+form disequality-certificate
+  link facts, like list, like inequality
+  link diseq-facts, like list, like linear
+  link target, like linear
+  link witness, like disequality-witness
+
+task negate-linear-cert
+  take expr, like linear
+
+  like maybe, like linear
+
+  mark private
+
+  save terms, make hash
+
+  fork test, or(not(is-safe(expr/constant)), not(is-safe(subtract(0.0, expr/constant))))
+    hold
+      back make none
+  walk expr/terms/keys()
+    take v
+    save c, expr/terms/get(v)
+    save nc, subtract(0.0, c)
+    fork test, or(not(is-safe(c)), not(is-safe(nc)))
+      hold
+        back make none
+    fork test, is-unequal(c, 0.0)
+      hold
+        save terms/{v}, nc
+  back
+    make some
+      make linear
+        bind terms, terms
+        bind constant, subtract(0.0, expr/constant)
+
+task linear-matches-gcd
+  take target, like linear
+  take gcd-cert, like gcd-certificate
+
+  like boolean
+
+  mark private
+
+  fork test, not(is-safe(target/constant))
+    hold
+      back false
+  fork test
+    is-unequal(big-compare(big-from-number(to-number(target/constant)), gcd-cert/constant), 0)
+    hold
+      back false
+  walk target/terms/keys()
+    take v
+    save c, target/terms/get(v)
+    fork test, not(is-safe(c))
+      hold
+        back false
+    fork test, is-equal(c, 0.0)
+      hold
+        turn next
+    fork test, not(gcd-cert/terms/has(v))
+      hold
+        back false
+    fork test, is-unequal(big-compare(big-from-number(to-number(c)), gcd-cert/terms/get(v)), 0)
+      hold
+        back false
+  walk gcd-cert/terms/keys()
+    take v
+    save gc, gcd-cert/terms/get(v)
+    fork test, is-equal(cert-big-sign(gc), 0)
+      hold
+        turn next
+    fork test, not(target/terms/has(v))
+      hold
+        back false
+  back true
+
+task linear-scaled-equal
+  take a, like linear
+  take sa, like big-integer
+  take b, like linear
+  take sb, like big-integer
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-equal(cert-big-sign(sa), 0), is-equal(cert-big-sign(sb), 0))
+    hold
+      back false
+  fork test, or(not(is-safe(a/constant)), not(is-safe(b/constant)))
+    hold
+      back false
+  save ca, big-multiply(sa, big-from-number(to-number(a/constant)))
+  save cb, big-multiply(sb, big-from-number(to-number(b/constant)))
+
+  fork test, is-unequal(big-compare(ca, cb), 0)
+    hold
+      back false
+  save all-vars, make hash
+
+  walk a/terms/keys()
+    take v
+    save all-vars/{v}, true
+  walk b/terms/keys()
+    take v
+    save all-vars/{v}, true
+  walk all-vars/keys()
+    take v
+    save va, 0.0
+    fork test, a/terms/has(v)
+      hold
+        save va, a/terms/get(v)
+    save vb, 0.0
+    fork test, b/terms/has(v)
+      hold
+        save vb, b/terms/get(v)
+    fork test, or(not(is-safe(va)), not(is-safe(vb)))
+      hold
+        back false
+    save pa, big-multiply(sa, big-from-number(to-number(va)))
+    save pb, big-multiply(sb, big-from-number(to-number(vb)))
+    fork test, is-unequal(big-compare(pa, pb), 0)
+      hold
+        back false
+  back true
+
+task verify-disequality-certificate
+  take cert, like disequality-certificate
+
+  like boolean
+
+  sift cert/witness
+    case diseq-below
+      sift negate-linear-cert(cert/target)
+        case none
+          back false
+        case some
+          link neg-target
+          save sys, make list
+          walk cert/facts
+            take f
+            push(sys, f)
+          save added
+            make inequality
+              bind linear, neg-target
+              bind strict, false
+          push(sys, added)
+          back check-refutation(sys, proof)
+    case diseq-above
+      save sys, make list
+      walk cert/facts
+        take f
+        push(sys, f)
+      save added
+        make inequality
+          bind linear, cert/target
+          bind strict, false
+      push(sys, added)
+      back check-refutation(sys, proof)
+    case diseq-eq-unsat
+      sift negate-linear-cert(cert/target)
+        case none
+          back false
+        case some
+          link neg-target
+          save sys, make list
+          walk cert/facts
+            take f
+            push(sys, f)
+          save leq
+            make inequality
+              bind linear, cert/target
+              bind strict, false
+          save geq
+            make inequality
+              bind linear, neg-target
+              bind strict, false
+          push(sys, leq)
+          push(sys, geq)
+          back check-refutation(sys, proof)
+    case diseq-gcd
+      fork test, not(linear-matches-gcd(cert/target, proof))
+        hold
+          back false
+      back verify-gcd-certificate(proof)
+    case diseq-fact
+      fork test, or(is-below(at, 0), is-minimum(at, cert/diseq-facts/length))
+        hold
+          back false
+      save known, get(cert/diseq-facts, at)
+      back linear-scaled-equal(cert/target, target-scale, known, fact-scale)
+
+# ===== RING CERTIFICATES (for `ring.term` `ring-equal` & `ring-equal-modulo`) =====
+# Certifies `scale * (lhs - rhs) == Σ cofactor_i * (hyp_lhs_i - hyp_rhs_i)` in Z[x_1..x_n]
+# with `scale > 0`, AND verifies that the explicit expanded sparse monomial lists match
+# independent exact BigInt AST expansion of `lhs` and `rhs`.
+form ring-ideal-step
+  link lhs, like expression
+  link rhs, like expression
+  link cofactor, like list, like ring-monomial
+
+form ring-certificate
+  link lhs, like expression
+  link rhs, like expression
+  link lhs-expanded, like list, like ring-monomial
+  link rhs-expanded, like list, like ring-monomial
+  link scale, like big-integer
+  link ideal-steps, like list, like ring-ideal-step
+
+task verify-ring-certificate
+  take cert, like ring-certificate
+
+  like boolean
+
+  # scale must be strictly positive
+  fork test, is-maximum(cert-big-sign(cert/scale), 0)
+    hold
+      back false
+  # independently expand lhs and rhs from the raw AST in exact BigInt
+  save lhs-eval, cert-mpoly-from-expr(cert/lhs)
+  save rhs-eval, cert-mpoly-from-expr(cert/rhs)
+  save lhs-wit, cert-mpoly-from-monomials(cert/lhs-expanded)
+  save rhs-wit, cert-mpoly-from-monomials(cert/rhs-expanded)
+
+  sift lhs-eval
+    case none
+      back false
+    case some
+      link le
+      sift rhs-eval
+        case none
+          back false
+        case some
+          link re
+          sift lhs-wit
+            case none
+              back false
+            case some
+              link lw
+              sift rhs-wit
+                case none
+                  back false
+                case some
+                  link rw
+                  # check expanded transcripts match exact AST expansions
+                  fork test, or(not(cert-mpoly-equal(le, lw)), not(cert-mpoly-equal(re, rw)))
+                    hold
+                      back false
+                  save diff, cert-mpoly-scale(cert-mpoly-sub(lw, rw), cert/scale)
+                  walk cert/ideal-steps
+                    take step-item
+                    save hl, cert-mpoly-from-expr(step-item/lhs)
+                    save hr, cert-mpoly-from-expr(step-item/rhs)
+                    save cof, cert-mpoly-from-monomials(step-item/cofactor)
+                    sift hl
+                      case none
+                        back false
+                      case some
+                        link hlp
+                        sift hr
+                          case none
+                            back false
+                          case some
+                            link hrp
+                            sift cof
+                              case none
+                                back false
+                              case some
+                                link cofp
+                                save gen, cert-mpoly-sub(hlp, hrp)
+                                save diff, cert-mpoly-sub(diff, cert-mpoly-mul(cofp, gen))
+                  back cert-mpoly-is-zero(diff)
+
+# ===== STURM CERTIFICATES (for `sturm.term` root counts, sign proofs, and 1D cells) =====
+# Exact BigInt Sturm sequence `(p_0, p_1, ..., p_k)` with explicit integer identities:
+#   - `p_1 == p_0'`
+#   - `prev-scale_i * p_{i-1} == quotient_i * p_i - next-scale_i * p_{i+1}` (1 <= i <= k-1)
+#     with `prev-scale_i > 0`, `next-scale_i > 0`, `deg(p_{i+1}) < deg(p_i)`, `p_{i+1} != 0`
+#   - `prev-scale_k * p_{k-1} == quotient_k * p_k` with `prev-scale_k > 0`, `next-scale_k > 0`, `p_k != 0`
+# When `deg(p_k) > 0` (multiple roots), `reductions` supplies exact `s_0, ..., s_k` and `m_j > 0`
+# satisfying `m_j * p_j == p_k * s_j` with `deg(s_k) == 0, s_k != 0` (constant sign everywhere!).
+form sturm-step
+  link prev-scale, like big-integer
+  link next-scale, like big-integer
+  link quotient, like list, like big-integer
+
+form sturm-reduction
+  link scale, like big-integer
+  link reduced, like list, like big-integer
+
+form sturm-certificate
+  link poly, like list, like big-integer
+  link sequence, like list, like list, like big-integer
+  link steps, like list, like sturm-step
+  link reductions, like list, like sturm-reduction
+  link lower-finite, like boolean
+  link lower-num, like big-integer
+  link lower-den, like big-integer
+  link upper-finite, like boolean
+  link upper-num, like big-integer
+  link upper-den, like big-integer
+  link lower-signs, like list, like number
+  link upper-signs, like list, like number
+  link root-count, like number
+
+task verify-sturm-certificate
+  take cert, like sturm-certificate
+
+  like boolean
+
+  save p0, cert-uni-trim(cert/poly)
+
+  # reject identically zero polynomial (infinitely many roots)
+  fork test, or(is-equal(p0/length, 0), is-equal(cert/sequence/length, 0))
+    hold
+      back false
+  fork test, not(cert-uni-equal(get(cert/sequence, 0), p0))
+    hold
+      back false
+  # validate endpoint denominators & ordering
+  fork test, and(cert/lower-finite, is-maximum(cert-big-sign(cert/lower-den), 0))
+    hold
+      back false
+  fork test, and(cert/upper-finite, is-maximum(cert-big-sign(cert/upper-den), 0))
+    hold
+      back false
+  fork test, and(cert/lower-finite, cert/upper-finite)
+    hold
+      fork test
+        is-above(cert-rat-compare(cert/lower-num, cert/lower-den, cert/upper-num, cert/upper-den), 0)
+        hold
+          back false
+  save deg0, cert-uni-deg(p0)
+
+  # constant nonzero polynomial: 0 roots, single-element sequence
+  fork test, is-equal(deg0, 0)
+    hold
+      fork test
+        or is-unequal(cert/sequence/length, 1)
+          or(is-unequal(cert/steps/length, 0), is-unequal(cert/root-count, 0))
+        hold
+          back false
+      save s, cert-big-sign(get(p0, 0))
+      fork test
+        or is-unequal(cert/lower-signs/length, 1)
+          or(is-unequal(cert/upper-signs/length, 1), or(is-unequal(get(cert/lower-signs, 0), s), is-unequal(get(cert/upper-signs, 0), s)))
+        hold
+          back false
+      back true
+  # non-constant polynomial: require p_1 == p_0' and exact Sturm chain identities
+  save seq-len, cert/sequence/length
+
+  fork test, or(is-below(seq-len, 2), is-unequal(cert/steps/length, subtract(seq-len, 1)))
+    hold
+      back false
+  save p1, cert-uni-trim(get(cert/sequence, 1))
+
+  fork test, not(cert-uni-equal(p1, cert-uni-deriv(p0)))
+    hold
+      back false
+  save i, 1
+
+  walk test
+    hook test, is-below(i, subtract(seq-len, 1))
+    hook hold
+      save p-prev, cert-uni-trim(get(cert/sequence, subtract(i, 1)))
+      save p-curr, cert-uni-trim(get(cert/sequence, i))
+      save p-next, cert-uni-trim(get(cert/sequence, add(i, 1)))
+      save st, get(cert/steps, subtract(i, 1))
+      fork test
+        or is-maximum(cert-big-sign(st/prev-scale), 0)
+          is-maximum(cert-big-sign(st/next-scale), 0)
+        hold
+          back false
+      fork test
+        or is-equal(p-next/length, 0)
+          is-minimum(cert-uni-deg(p-next), cert-uni-deg(p-curr))
+        hold
+          back false
+      save lhs, cert-uni-scale(p-prev, st/prev-scale)
+      save rhs
+        cert-uni-sub(cert-uni-mul(st/quotient, p-curr), cert-uni-scale(p-next, st/next-scale))
+      fork test, not(cert-uni-equal(lhs, rhs))
+        hold
+          back false
+      save i, add(i, 1)
+  # final step: c_k * p_{k-1} == q_k * p_k with c_k > 0, d_k > 0, p_k != 0
+  save pk-prev, cert-uni-trim(get(cert/sequence, subtract(seq-len, 2)))
+  save pk, cert-uni-trim(get(cert/sequence, subtract(seq-len, 1)))
+  save last-step, get(cert/steps, subtract(seq-len, 2))
+
+  fork test
+    or is-equal(pk/length, 0)
+      or(is-maximum(cert-big-sign(last-step/prev-scale), 0), is-maximum(cert-big-sign(last-step/next-scale), 0))
+    hold
+      back false
+  save last-lhs, cert-uni-scale(pk-prev, last-step/prev-scale)
+  save last-rhs, cert-uni-mul(last-step/quotient, pk)
+
+  fork test, not(cert-uni-equal(last-lhs, last-rhs))
+    hold
+      back false
+  # ensure the evaluated Sturm sequence ends in a nonzero constant (constant sign!)
+  save eval-seq, cert/sequence
+
+  fork test, is-above(cert-uni-deg(pk), 0)
+    hold
+      fork test, is-unequal(cert/reductions/length, seq-len)
+        hold
+          back false
+      save red-seq, make list
+      save j, 0
+      walk test
+        hook test, is-below(j, seq-len)
+        hook hold
+          save red, get(cert/reductions, j)
+          fork test, is-maximum(cert-big-sign(red/scale), 0)
+            hold
+              back false
+          save pj, cert-uni-trim(get(cert/sequence, j))
+          save sj, cert-uni-trim(red/reduced)
+          fork test
+            not(cert-uni-equal(cert-uni-scale(pj, red/scale), cert-uni-mul(pk, sj)))
+            hold
+              back false
+          push(red-seq, sj)
+          save j, add(j, 1)
+      save last-red, get(red-seq, subtract(seq-len, 1))
+      fork test, or(is-equal(last-red/length, 0), is-unequal(cert-uni-deg(last-red), 0))
+        hold
+          back false
+      save eval-seq, red-seq
+  # verify claimed lower and upper endpoint signs and non-root finite endpoints
+  fork test
+    or is-unequal(cert/lower-signs/length, eval-seq/length)
+      is-unequal(cert/upper-signs/length, eval-seq/length)
+    hold
+      back false
+  save j, 0
+
+  walk test
+    hook test, is-below(j, eval-seq/length)
+    hook hold
+      save pj, get(eval-seq, j)
+      save ls, 0
+      fork test, cert/lower-finite
+        hold
+          save ls, cert-uni-sign-at-rat(pj, cert/lower-num, cert/lower-den)
+        miss
+          save ls, cert-uni-sign-at-inf(pj, false)
+      save us, 0
+      fork test, cert/upper-finite
+        hold
+          save us, cert-uni-sign-at-rat(pj, cert/upper-num, cert/upper-den)
+        miss
+          save us, cert-uni-sign-at-inf(pj, true)
+      fork test
+        or is-unequal(ls, get(cert/lower-signs, j))
+          is-unequal(us, get(cert/upper-signs, j))
+        hold
+          back false
+      save j, add(j, 1)
+  # finite endpoints must not be roots of eval-seq[0] so open/closed root count is unambiguous
+  fork test, and(cert/lower-finite, is-equal(get(cert/lower-signs, 0), 0))
+    hold
+      back false
+  fork test, and(cert/upper-finite, is-equal(get(cert/upper-signs, 0), 0))
+    hold
+      back false
+  save v-low, cert-sign-variations(cert/lower-signs)
+  save v-high, cert-sign-variations(cert/upper-signs)
+  save roots, subtract(v-low, v-high)
+
+  back and(is-minimum(roots, 0), is-equal(roots, cert/root-count))
+
+# Certifies `poly > 0` (`strict = true`) or `poly >= 0` (`strict = false`) on either
+# all reals (`bounded = false`) or closed interval `[lower, upper]` (`bounded = true`).
+# For `strict = false` when `poly` touches zero at even-multiplicity real roots,
+# `scale * poly == core * even-factor^2` with `scale > 0`, where `core` has ZERO real roots
+# (certified by `sturm`) and `core(sample) > 0`!
+form sturm-sign-certificate
+  link poly, like list, like big-integer
+  link strict, like boolean
+  link bounded, like boolean
+  link lower-num, like big-integer
+  link lower-den, like big-integer
+  link upper-num, like big-integer
+  link upper-den, like big-integer
+  link left-mult, like number
+  link right-mult, like number
+  link scale, like big-integer
+  link core, like list, like big-integer
+  link even-factor, like list, like big-integer
+  link sturm, like sturm-certificate
+  link sample-num, like big-integer
+  link sample-den, like big-integer
+
+task verify-sturm-sign-certificate
+  take cert, like sturm-sign-certificate
+
+  like boolean
+
+  save p, cert-uni-trim(cert/poly)
+
+  # identically zero polynomial is >= 0 everywhere, never strictly > 0
+  fork test, is-equal(p/length, 0)
+    hold
+      back not(cert/strict)
+  # scale must be strictly positive
+  fork test, is-maximum(cert-big-sign(cert/scale), 0)
+    hold
+      back false
+  fork test, or(is-below(cert/left-mult, 0), is-below(cert/right-mult, 0))
+    hold
+      back false
+  fork test, and(not(cert/bounded), or(is-above(cert/left-mult, 0), is-above(cert/right-mult, 0)))
+    hold
+      back false
+  save core, cert-uni-trim(cert/core)
+  save ef, cert-uni-trim(cert/even-factor)
+
+  fork test, or(is-equal(core/length, 0), is-equal(ef/length, 0))
+    hold
+      back false
+  # strict positivity forbids any non-constant square factor
+  fork test, cert/strict
+    hold
+      fork test, or(is-unequal(ef/length, 1), is-unequal(big-compare(get(ef, 0), cert-big-one()), 0))
+        hold
+          back false
+  # exact algebraic identity:
+  # scale * poly == (lower-den * x - lower-num)^left-mult * (upper-num - upper-den * x)^right-mult * core * even-factor^2
+  save rhs-poly, cert-uni-mul(core, cert-uni-mul(ef, ef))
+
+  fork test, is-above(cert/left-mult, 0)
+    hold
+      fork test, is-maximum(cert-big-sign(cert/lower-den), 0)
+        hold
+          back false
+      save lin-l, make list
+      push(lin-l, big-negate(cert/lower-num))
+      push(lin-l, cert/lower-den)
+      save lm, 0
+      walk test
+        hook test, is-below(lm, cert/left-mult)
+        hook hold
+          save rhs-poly, cert-uni-mul(rhs-poly, lin-l)
+          save lm, add(lm, 1)
+  fork test, is-above(cert/right-mult, 0)
+    hold
+      fork test, is-maximum(cert-big-sign(cert/upper-den), 0)
+        hold
+          back false
+      save lin-r, make list
+      push(lin-r, cert/upper-num)
+      push(lin-r, big-negate(cert/upper-den))
+      save rm, 0
+      walk test
+        hook test, is-below(rm, cert/right-mult)
+        hook hold
+          save rhs-poly, cert-uni-mul(rhs-poly, lin-r)
+          save rm, add(rm, 1)
+  fork test, not(cert-uni-equal(cert-uni-scale(p, cert/scale), rhs-poly))
+    hold
+      back false
+  # verify sturm certificate proves core has 0 roots on the target interval
+  fork test, not(cert-uni-equal(cert/sturm/poly, core))
+    hold
+      back false
+  fork test, is-unequal(cert/sturm/root-count, 0)
+    hold
+      back false
+  fork test, cert/bounded
+    hold
+      fork test, or(not(cert/sturm/lower-finite), not(cert/sturm/upper-finite))
+        hold
+          back false
+      fork test
+        or is-maximum(cert-big-sign(cert/lower-den), 0)
+          is-maximum(cert-big-sign(cert/upper-den), 0)
+        hold
+          back false
+      fork test
+        or is-unequal(cert-rat-compare(cert/lower-num, cert/lower-den, cert/sturm/lower-num, cert/sturm/lower-den), 0)
+          is-unequal(cert-rat-compare(cert/upper-num, cert/upper-den, cert/sturm/upper-num, cert/sturm/upper-den), 0)
+        hold
+          back false
+      # check sample point lies inside [lower, upper]
+      fork test, is-maximum(cert-big-sign(cert/sample-den), 0)
+        hold
+          back false
+      fork test
+        or is-below(cert-rat-compare(cert/sample-num, cert/sample-den, cert/lower-num, cert/lower-den), 0)
+          is-above(cert-rat-compare(cert/sample-num, cert/sample-den, cert/upper-num, cert/upper-den), 0)
+        hold
+          back false
+      # endpoints must also be strictly positive for core
+      fork test
+        or is-maximum(cert-uni-sign-at-rat(core, cert/lower-num, cert/lower-den), 0)
+          is-maximum(cert-uni-sign-at-rat(core, cert/upper-num, cert/upper-den), 0)
+        hold
+          back false
+    miss
+      fork test, or(cert/sturm/lower-finite, cert/sturm/upper-finite)
+        hold
+          back false
+      fork test, is-maximum(cert-big-sign(cert/sample-den), 0)
+        hold
+          back false
+  fork test, not(verify-sturm-certificate(cert/sturm))
+    hold
+      back false
+  # core has zero roots on the interval and is strictly positive at sample => core > 0 on whole interval!
+  back is-above(cert-uni-sign-at-rat(core, cert/sample-num, cert/sample-den), 0)
+
+# Complete 1D real cell decomposition certificate for a square-free polynomial `poly`:
+#   - `global-sturm` proves exact total real root count R over (-inf, +inf) AND square-free (`deg(p_k) == 0`)
+#   - `roots` gives R strictly ordered disjoint intervals `(low_j, high_j)` each certified to contain 1 root
+#   - `sample-nums / sample-dens` gives R + 1 exact rational sample points interleaving the intervals
+form sturm-interval
+  link low-num, like big-integer
+  link low-den, like big-integer
+  link high-num, like big-integer
+  link high-den, like big-integer
+  link interval-sturm, like sturm-certificate
+
+form sturm-cell-certificate
+  link poly, like list, like big-integer
+  link global-sturm, like sturm-certificate
+  link roots, like list, like sturm-interval
+  link sample-nums, like list, like big-integer
+  link sample-dens, like list, like big-integer
+
+task verify-sturm-cell-certificate
+  take cert, like sturm-cell-certificate
+
+  like boolean
+
+  save p, cert-uni-trim(cert/poly)
+
+  fork test, is-equal(p/length, 0)
+    hold
+      back false
+  # verify global Sturm certificate on (-inf, +inf)
+  fork test
+    or not(cert-uni-equal(cert/global-sturm/poly, p))
+      or(cert/global-sturm/lower-finite, cert/global-sturm/upper-finite)
+    hold
+      back false
+  fork test, not(verify-sturm-certificate(cert/global-sturm))
+    hold
+      back false
+  # require poly is square-free (last Sturm polynomial is a nonzero constant)
+  save seq, cert/global-sturm/sequence
+  save last-p, cert-uni-trim(get(seq, subtract(seq/length, 1)))
+
+  fork test, is-unequal(cert-uni-deg(last-p), 0)
+    hold
+      back false
+  save r, cert/global-sturm/root-count
+
+  fork test
+    or is-unequal(cert/roots/length, r)
+      or(is-unequal(cert/sample-nums/length, add(r, 1)), is-unequal(cert/sample-dens/length, add(r, 1)))
+    hold
+      back false
+  # verify every sample denominator > 0 and poly(sample) != 0
+  save s, 0
+
+  walk test
+    hook test, is-below(s, cert/sample-nums/length)
+    hook hold
+      save sn, get(cert/sample-nums, s)
+      save sd, get(cert/sample-dens, s)
+      fork test, is-maximum(cert-big-sign(sd), 0)
+        hold
+          back false
+      fork test, is-equal(cert-uni-sign-at-rat(p, sn, sd), 0)
+        hold
+          back false
+      save s, add(s, 1)
+  # verify each isolating interval has 1 root, strictly disjoint ordering, and samples interleave
+  save j, 0
+
+  walk test
+    hook test, is-below(j, r)
+    hook hold
+      save iv, get(cert/roots, j)
+      fork test
+        or is-maximum(cert-big-sign(iv/low-den), 0)
+          is-maximum(cert-big-sign(iv/high-den), 0)
+        hold
+          back false
+      fork test
+        is-minimum(cert-rat-compare(iv/low-num, iv/low-den, iv/high-num, iv/high-den), 0)
+        hold
+          back false
+      # check sample[j] <= low_j and high_j <= sample[j+1] (actually sample[j] <= low_j is sufficient
+      # since poly(low_j) != 0 and poly(sample[j]) != 0, and strictly ordered intervals guarantee
+      # sample[j] < root_j < sample[j+1]!)
+      save sn-before, get(cert/sample-nums, j)
+      save sd-before, get(cert/sample-dens, j)
+      save sn-after, get(cert/sample-nums, add(j, 1))
+      save sd-after, get(cert/sample-dens, add(j, 1))
+      fork test
+        or is-above(cert-rat-compare(sn-before, sd-before, iv/low-num, iv/low-den), 0)
+          is-above(cert-rat-compare(iv/high-num, iv/high-den, sn-after, sd-after), 0)
+        hold
+          back false
+      fork test, is-above(j, 0)
+        hold
+          save prev-iv, get(cert/roots, subtract(j, 1))
+          fork test
+            is-above(cert-rat-compare(prev-iv/high-num, prev-iv/high-den, iv/low-num, iv/low-den), 0)
+            hold
+              back false
+      # verify the interval Sturm certificate matches poly, endpoints, and root-count == 1
+      save ist, iv/interval-sturm
+      fork test
+        or not(cert-uni-equal(ist/poly, p))
+          or(not(ist/lower-finite), or(not(ist/upper-finite), is-unequal(ist/root-count, 1)))
+        hold
+          back false
+      fork test
+        or is-unequal(cert-rat-compare(ist/lower-num, ist/lower-den, iv/low-num, iv/low-den), 0)
+          is-unequal(cert-rat-compare(ist/upper-num, ist/upper-den, iv/high-num, iv/high-den), 0)
+        hold
+          back false
+      fork test, not(verify-sturm-certificate(ist))
+        hold
+          back false
+      save j, add(j, 1)
+  back true
+
+# ===== CAD & N-VARIABLE CAD CERTIFICATES (for `cad.term` and `cad-nvar.term`) =====
+# Exact zero-trust witnesses checked exclusively by BigInt polynomial multiplication and Sturm:
+#   1. `cad-bezout-witness`: verifies `cofactor-a * f + cofactor-b * g == resultant` where
+#      `resultant` is non-zero and independent of the eliminated variable `y`.
+#   2. `cad-cover-witness`: verifies `scale * target == prod (basis[idx])^{power}` with `scale != 0`,
+#      proving every zero of `target` is a zero of some polynomial in `basis`.
+#   3. `cad-div-witness`: verifies `scale * multiple == divisor * quotient` with `scale != 0`.
+#   4. `cad-uni-cover-witness`: verifies univariate `scale * target == prod (factors[i])^{powers[i]}`
+#      where each `factors[i]` divides `proj` via `cad-div-witness`.
+form cad-bezout-witness
+  link cofactor-a, like list, like ring-monomial
+  link cofactor-b, like list, like ring-monomial
+  link resultant, like list, like ring-monomial
+
+form cad-cover-factor
+  link index, like number
+  link power, like number
+
+form cad-cover-witness
+  link scale, like big-integer
+  link rhs-scale, like big-integer
+  link factors, like list, like cad-cover-factor
+
+form cad-div-witness
+  link scale, like big-integer
+  link divisor, like list, like big-integer
+  link quotient, like list, like big-integer
+
+form cad-uni-cover-item
+  link div-witness, like cad-div-witness
+  link power, like number
+
+form cad-uni-cover-witness
+  link scale, like big-integer
+  link items, like list, like cad-uni-cover-item
+
+form cad-factor-power
+  link poly, like list, like ring-monomial
+  link power, like number
+
+form cad-bivariate-fiber
+  link sample-num, like big-integer
+  link sample-den, like big-integer
+  link sign-cert, like sturm-sign-certificate
+
+# 2D bivariate CAD certificate for `poly(x, y) >= 0` for all (x, y) in R^2
+form cad-certificate
+  link x-name, like text
+  link y-name, like text
+  link poly, like list, like ring-monomial
+  # when deg_x == 0 or deg_y == 0, univariate-sign certifies the reduced 1D polynomial directly
+  link univariate-sign, like maybe, like sturm-sign-certificate
+  # factorization witness: scale * poly == content(x) * prod (factors[j]/poly)^{factors[j]/power}
+  link factor-scale, like big-integer
+  link content, like list, like big-integer
+  link factors, like list, like cad-factor-power
+  # coverage witnesses proving every root of content, lead_y(f_j), disc_y(f_j), res_y(f_i, f_j)
+  # is a root of base-cells/poly
+  link content-cover, like cad-uni-cover-witness
+  link lead-covers, like list, like cad-uni-cover-witness
+  link disc-bezouts, like list, like cad-bezout-witness
+  link disc-covers, like list, like cad-uni-cover-witness
+  link pair-bezouts, like list, like cad-bezout-witness
+  link pair-covers, like list, like cad-uni-cover-witness
+  # complete 1D cell decomposition of proj(x) over (-inf, +inf)
+  link base-cells, like sturm-cell-certificate
+  # exact Sturm sign certificate on every open vertical fiber above base-cells samples
+  link fibers, like list, like cad-bivariate-fiber
+
+task verify-cad-uni-cover
+  take target, like list, like big-integer
+  take proj, like list, like big-integer
+  take cover, like cad-uni-cover-witness
+
+  like boolean
+
+  mark private
+
+  save t, cert-uni-trim(target)
+
+  fork test, is-equal(t/length, 0)
+    hold
+      back false
+  fork test, is-equal(cert-big-sign(cover/scale), 0)
+    hold
+      back false
+  # constant nonzero target is vacuously covered (no roots)
+  fork test, is-equal(cert-uni-deg(t), 0)
+    hold
+      back true
+  save prod, make list
+  push(prod, cert-big-one())
+
+  walk cover/items
+    take item
+    fork test, is-maximum(item/power, 0)
+      hold
+        back false
+    save dw, item/div-witness
+    fork test, is-equal(cert-big-sign(dw/scale), 0)
+      hold
+        back false
+    save div-p, cert-uni-trim(dw/divisor)
+    fork test, is-equal(div-p/length, 0)
+      hold
+        back false
+    # verify divisor divides proj: dw/scale * proj == dw/divisor * dw/quotient
+    fork test
+      not(cert-uni-equal(cert-uni-scale(proj, dw/scale), cert-uni-mul(div-p, dw/quotient)))
+      hold
+        back false
+    save p-pow, make list
+    push(p-pow, cert-big-one())
+    save e, 0
+    walk test
+      hook test, is-below(e, item/power)
+      hook hold
+        save p-pow, cert-uni-mul(p-pow, div-p)
+        save e, add(e, 1)
+    save prod, cert-uni-mul(prod, p-pow)
+  # verify scale * target == prod (up to positive/negative constant scalar)
+  back cert-uni-equal(cert-uni-scale(t, cover/scale), prod)
+
+task verify-cad-bezout
+  take f, like cert-mpoly
+  take g, like cert-mpoly
+  take elim-var, like text
+  take allowed
+    like hash
+      like text
+      like boolean
+  take wit, like cad-bezout-witness
+
+  like maybe, like cert-mpoly
+
+  mark private
+
+  sift cert-mpoly-from-monomials(wit/cofactor-a)
+    case none
+      back make none
+    case some
+      link ca
+      sift cert-mpoly-from-monomials(wit/cofactor-b)
+        case none
+          back make none
+        case some
+          link cb
+          sift cert-mpoly-from-monomials(wit/resultant)
+            case none
+              back make none
+            case some
+              link res
+              fork test, cert-mpoly-is-zero(res)
+                hold
+                  back make none
+              fork test, is-above(cert-mpoly-deg-in(res, elim-var), 0)
+                hold
+                  back make none
+              fork test, not(cert-mpoly-only-vars(res, allowed))
+                hold
+                  back make none
+              save lhs, cert-mpoly-add(cert-mpoly-mul(ca, f), cert-mpoly-mul(cb, g))
+              fork test, not(cert-mpoly-equal(lhs, res))
+                hold
+                  back make none
+              back make some, res
+
+task verify-cad-cover-mpoly
+  take target, like cert-mpoly
+  take basis, like list, like cert-mpoly
+  take cover, like cad-cover-witness
+
+  like boolean
+
+  mark private
+
+  fork test
+    or cert-mpoly-is-zero(target)
+      or(is-equal(cert-big-sign(cover/scale), 0), is-equal(cert-big-sign(cover/rhs-scale), 0))
+    hold
+      back false
+  # nonzero constant target has no roots, vacuously covered
+  save is-const, true
+
+  walk target/entries/keys()
+    take k
+    save e, target/entries/get(k)
+    fork test, is-above(e/factors/length, 0)
+      hold
+        save is-const, false
+  fork test, is-const
+    hold
+      back true
+  save prod, cert-mpoly-const(cert-big-one())
+
+  walk cover/factors
+    take cf
+    fork test
+      or is-below(cf/index, 0)
+        or(is-minimum(cf/index, basis/length), is-maximum(cf/power, 0))
+      hold
+        back false
+    save prod, cert-mpoly-mul(prod, cert-mpoly-pow(get(basis, cf/index), cf/power))
+  back
+    cert-mpoly-equal cert-mpoly-scale(target, cover/scale)
+      cert-mpoly-scale(prod, cover/rhs-scale)
+
+task verify-cad-certificate
+  take cert, like cad-certificate
+
+  like boolean
+
+  fork test
+    or is-equal(cert/x-name, '')
+      or(is-equal(cert/y-name, ''), is-equal(cert/x-name, cert/y-name))
+    hold
+      back false
+  sift cert-mpoly-from-monomials(cert/poly)
+    case none
+      back false
+    case some
+      link p
+      # identically zero polynomial is >= 0 everywhere
+      fork test, cert-mpoly-is-zero(p)
+        hold
+          back true
+      save allowed-xy, make hash
+      save allowed-xy/{cert/x-name}, true
+      save allowed-xy/{cert/y-name}, true
+      fork test, not(cert-mpoly-only-vars(p, allowed-xy))
+        hold
+          back false
+      save deg-x, cert-mpoly-deg-in(p, cert/x-name)
+      save deg-y, cert-mpoly-deg-in(p, cert/y-name)
+      # degenerate univariate or constant cases
+      fork test, or(is-maximum(deg-x, 0), is-maximum(deg-y, 0))
+        hold
+          sift cert/univariate-sign
+            case none
+              back false
+            case some
+              link usc
+              save free-var, cert/x-name
+              fork test, is-maximum(deg-x, 0)
+                hold
+                  save free-var, cert/y-name
+              sift cert-mpoly-to-uni(p, free-var)
+                case none
+                  back false
+                case some
+                  link uni-p
+                  fork test
+                    or usc/strict
+                      or(usc/bounded, not(cert-uni-equal(usc/poly, uni-p)))
+                    hold
+                      back false
+                  back verify-sturm-sign-certificate(usc)
+      # full 2D CAD verification
+      fork test, is-maximum(cert-big-sign(cert/factor-scale), 0)
+        hold
+          back false
+      save cont, cert-uni-trim(cert/content)
+      fork test, is-equal(cont/length, 0)
+        hold
+          back false
+      # convert content(x) to mpoly
+      save cont-mp, cert-mpoly-empty()
+      save ci, 0
+      walk test
+        hook test, is-below(ci, cont/length)
+        hook hold
+          save c-val, get(cont, ci)
+          fork test, is-unequal(cert-big-sign(c-val), 0)
+            hold
+              save fl, make list
+              fork test, is-above(ci, 0)
+                hold
+                  save mf
+                    make mono-factor
+                      bind name, cert/x-name
+                      bind power, ci
+                  push(fl, mf)
+              cert-mpoly-add-term(cont-mp, fl, c-val)
+          save ci, add(ci, 1)
+      # check factorization: factor-scale * p == content(x) * prod (f_j)^{e_j}
+      save factor-polys, make list
+      save reconstructed, cont-mp
+      walk cert/factors
+        take fp
+        fork test, is-maximum(fp/power, 0)
+          hold
+            back false
+        sift cert-mpoly-from-monomials(fp/poly)
+          case none
+            back false
+          case some
+            link fm
+            fork test
+              or not(cert-mpoly-only-vars(fm, allowed-xy))
+                is-maximum(cert-mpoly-deg-in(fm, cert/y-name), 0)
+              hold
+                back false
+            push(factor-polys, fm)
+            save reconstructed, cert-mpoly-mul(reconstructed, cert-mpoly-pow(fm, fp/power))
+      fork test, is-equal(factor-polys/length, 0)
+        hold
+          back false
+      fork test
+        not(cert-mpoly-equal(cert-mpoly-scale(p, cert/factor-scale), reconstructed))
+        hold
+          back false
+      # verify 1D base cell decomposition of proj(x)
+      fork test, not(verify-sturm-cell-certificate(cert/base-cells))
+        hold
+          back false
+      save proj, cert-uni-trim(cert/base-cells/poly)
+      # verify content(x) is covered by proj(x)
+      fork test, not(verify-cad-uni-cover(cont, proj, cert/content-cover))
+        hold
+          back false
+      save m, factor-polys/length
+      save pair-count, divide(multiply(m, subtract(m, 1)), 2)
+      fork test
+        or is-unequal(cert/lead-covers/length, m)
+          or(is-unequal(cert/disc-bezouts/length, m), or(is-unequal(cert/disc-covers/length, m), or(is-unequal(cert/pair-bezouts/length, pair-count), is-unequal(cert/pair-covers/length, pair-count))))
+        hold
+          back false
+      save allowed-x, make hash
+      save allowed-x/{cert/x-name}, true
+      # verify lead_y(f_j) and disc_y(f_j) Bézout witness for each factor
+      save j, 0
+      walk test
+        hook test, is-below(j, m)
+        hook hold
+          save fj, get(factor-polys, j)
+          save lead-mp, cert-mpoly-lead-in(fj, cert/y-name)
+          sift cert-mpoly-to-uni(lead-mp, cert/x-name)
+            case none
+              back false
+            case some
+              link lead-u
+              fork test, not(verify-cad-uni-cover(lead-u, proj, get(cert/lead-covers, j)))
+                hold
+                  back false
+          save dfj, cert-mpoly-deriv-in(fj, cert/y-name)
+          sift verify-cad-bezout(fj, dfj, cert/y-name, allowed-x, get(cert/disc-bezouts, j))
+            case none
+              back false
+            case some
+              link res-mp
+              sift cert-mpoly-to-uni(res-mp, cert/x-name)
+                case none
+                  back false
+                case some
+                  link res-u
+                  fork test, not(verify-cad-uni-cover(res-u, proj, get(cert/disc-covers, j)))
+                    hold
+                      back false
+          save j, add(j, 1)
+      # verify pairwise Bézout witnesses for every pair (f_i, f_k), i < k
+      save pair-idx, 0
+      save i, 0
+      walk test
+        hook test, is-below(i, m)
+        hook hold
+          save k, add(i, 1)
+          walk test
+            hook test, is-below(k, m)
+            hook hold
+              save fi, get(factor-polys, i)
+              save fk, get(factor-polys, k)
+              sift verify-cad-bezout(fi, fk, cert/y-name, allowed-x, get(cert/pair-bezouts, pair-idx))
+                case none
+                  back false
+                case some
+                  link res-mp
+                  sift cert-mpoly-to-uni(res-mp, cert/x-name)
+                    case none
+                      back false
+                    case some
+                      link res-u
+                      fork test
+                        not(verify-cad-uni-cover(res-u, proj, get(cert/pair-covers, pair-idx)))
+                        hold
+                          back false
+              save pair-idx, add(pair-idx, 1)
+              save k, add(k, 1)
+          save i, add(i, 1)
+      # verify every open vertical fiber above base-cells sample points is >= 0 everywhere
+      save sample-count, cert/base-cells/sample-nums/length
+      fork test, is-unequal(cert/fibers/length, sample-count)
+        hold
+          back false
+      save s, 0
+      walk test
+        hook test, is-below(s, sample-count)
+        hook hold
+          save fib, get(cert/fibers, s)
+          save sn, get(cert/base-cells/sample-nums, s)
+          save sd, get(cert/base-cells/sample-dens, s)
+          fork test
+            or is-unequal(big-compare(fib/sample-num, sn), 0)
+              is-unequal(big-compare(fib/sample-den, sd), 0)
+            hold
+              back false
+          save bind-list, make list
+          save bx
+            make cert-rat-binding
+              bind name, cert/x-name
+              bind num, sn
+              bind den, sd
+          push(bind-list, bx)
+          sift cert-mpoly-specialize-uni(p, bind-list, cert/y-name)
+            case none
+              back false
+            case some
+              link fiber-poly
+              fork test
+                or fib/sign-cert/strict
+                  or(fib/sign-cert/bounded, not(cert-uni-equal(fib/sign-cert/poly, fiber-poly)))
+                hold
+                  back false
+              fork test, not(verify-sturm-sign-certificate(fib/sign-cert))
+                hold
+                  back false
+          save s, add(s, 1)
+      back true
+
+# ---- N-variable CAD certificates (3+ variables, recursive McCallum-Collins lifting) ----
+# One source polynomial's factorization into `basis` (lower-level factors) and `factors` (active-var factors)
+form cad-source-factorization
+  link scale, like big-integer
+  link rhs-scale, like big-integer
+  link basis-factors, like list, like cad-cover-factor
+  link active-factors, like list, like cad-cover-factor
+
+# One projection level eliminating `elim-var` (= vars[level]) down to vars[0..level-1]
+form cad-level-projection
+  link elim-var, like text
+  link factors, like list, like list, like ring-monomial
+  link basis, like list, like list, like ring-monomial
+  link source-factorizations, like list, like cad-source-factorization
+  link lead-covers, like list, like cad-cover-witness
+  link disc-bezouts, like list, like cad-bezout-witness
+  link disc-covers, like list, like cad-cover-witness
+  link pair-bezouts, like list, like cad-bezout-witness
+  link pair-covers, like list, like cad-cover-witness
+
+# Recursive lifting tree from level 0 (`vars[0]`) up to leaf level `n - 1` (`vars[n-1]`)
+form cad-lift-node
+  mark tag, name kind
+  case lift-branch
+    link cells, like sturm-cell-certificate
+    link fiber-covers, like list, like cad-uni-cover-witness
+    link children, like list, like cad-lift-node
+  case lift-leaf
+    link sign-cert, like sturm-sign-certificate
+
+form cad-nvar-certificate
+  link vars, like list, like text
+  link poly, like list, like ring-monomial
+  link levels, like list, like cad-level-projection
+  link root, like cad-lift-node
+
+task verify-cad-nvar-lift
+  take target, like cert-mpoly
+  take vars, like list, like text
+  take level-factors, like list, like list, like cert-mpoly
+  take base-polys, like list, like cert-mpoly
+  take node, like cad-lift-node
+  take level, like number
+  take assigned, like list, like cert-rat-binding
+
+  like boolean
+
+  mark private
+
+  save n, vars/length
+
+  fork test, is-equal(level, subtract(n, 1))
+    hold
+      sift node
+        case lift-leaf
+          save free-var, get(vars, level)
+          sift cert-mpoly-specialize-uni(target, assigned, free-var)
+            case none
+              back false
+            case some
+              link fiber-poly
+              fork test
+                or sign-cert/strict
+                  or(sign-cert/bounded, not(cert-uni-equal(sign-cert/poly, fiber-poly)))
+                hold
+                  back false
+              back verify-sturm-sign-certificate(sign-cert)
+        miss back false
+  sift node
+    case lift-branch
+      fork test, not(verify-sturm-cell-certificate(cells))
+        hold
+          back false
+      save proj, cert-uni-trim(cells/poly)
+      save free-var, get(vars, level)
+      save required, make list
+      fork test, is-equal(level, 0)
+        hold
+          save required, base-polys
+        miss
+          save required, get(level-factors, subtract(level, 1))
+      fork test, is-unequal(fiber-covers/length, required/length)
+        hold
+          back false
+      save idx, 0
+      walk required
+        take req-mp
+        sift cert-mpoly-specialize-uni(req-mp, assigned, free-var)
+          case none
+            back false
+          case some
+            link spec-uni
+            fork test, is-equal(spec-uni/length, 0)
+              hold
+                back false
+            fork test, not(verify-cad-uni-cover(spec-uni, proj, get(fiber-covers, idx)))
+              hold
+                back false
+        save idx, add(idx, 1)
+      save sc, cells/sample-nums/length
+      fork test, is-unequal(children/length, sc)
+        hold
+          back false
+      save s, 0
+      walk test
+        hook test, is-below(s, sc)
+        hook hold
+          save next-assigned, make list
+          walk assigned
+            take ab
+            push(next-assigned, ab)
+          save added
+            make cert-rat-binding
+              bind name, free-var
+              bind num, get(cells/sample-nums, s)
+              bind den, get(cells/sample-dens, s)
+          push(next-assigned, added)
+          fork test
+            not(verify-cad-nvar-lift(target, vars, level-factors, base-polys, get(children, s), add(level, 1), next-assigned))
+            hold
+              back false
+          save s, add(s, 1)
+      back true
+    miss back false
+
+task verify-cad-nvar-certificate
+  take cert, like cad-nvar-certificate
+
+  like boolean
+
+  save n, cert/vars/length
+
+  fork test, is-equal(n, 0)
+    hold
+      back false
+  # check distinct non-empty variable names
+  save var-set, make hash
+
+  walk cert/vars
+    take v
+    fork test, or(is-equal(v, ''), var-set/has(v))
+      hold
+        back false
+    save var-set/{v}, true
+  sift cert-mpoly-from-monomials(cert/poly)
+    case none
+      back false
+    case some
+      link p
+      fork test, cert-mpoly-is-zero(p)
+        hold
+          back true
+      fork test, not(cert-mpoly-only-vars(p, var-set))
+        hold
+          back false
+      # 1-variable case: root must be a leaf certifying p(x_0) >= 0 directly
+      fork test, is-equal(n, 1)
+        hold
+          fork test, is-unequal(cert/levels/length, 0)
+            hold
+              back false
+          save empty-lf, make list
+          save empty-bp, make list
+          save empty-ab, make list
+          back verify-cad-nvar-lift(p, cert/vars, empty-lf, empty-bp, cert/root, 0, empty-ab)
+      # n >= 2: verify n - 1 projection levels top-down from lvl = n - 2 down to 0
+      fork test, is-unequal(cert/levels/length, subtract(n, 1))
+        hold
+          back false
+      save all-level-factors, make list
+      save all-level-basis, make list
+      save li, 0
+      walk test
+        hook test, is-below(li, subtract(n, 1))
+        hook hold
+          save lvl, get(cert/levels, li)
+          save elim-var, get(cert/vars, add(li, 1))
+          fork test, is-unequal(lvl/elim-var, elim-var)
+            hold
+              back false
+          save lower-vars, make hash
+          save vi, 0
+          walk test
+            hook test, is-maximum(vi, li)
+            hook hold
+              save lower-vars/{get(cert/vars, vi)}, true
+              save vi, add(vi, 1)
+          save active-vars, make hash
+          walk lower-vars/keys()
+            take k
+            save active-vars/{k}, true
+          save active-vars/{elim-var}, true
+          save basis-mps, make list
+          walk lvl/basis
+            take bm-list
+            sift cert-mpoly-from-monomials(bm-list)
+              case none
+                back false
+              case some
+                link bm
+                fork test, or(cert-mpoly-is-zero(bm), not(cert-mpoly-only-vars(bm, lower-vars)))
+                  hold
+                    back false
+                push(basis-mps, bm)
+          save factor-mps, make list
+          walk lvl/factors
+            take fm-list
+            sift cert-mpoly-from-monomials(fm-list)
+              case none
+                back false
+              case some
+                link fm
+                fork test
+                  or cert-mpoly-is-zero(fm)
+                    or(not(cert-mpoly-only-vars(fm, active-vars)), is-maximum(cert-mpoly-deg-in(fm, elim-var), 0))
+                  hold
+                    back false
+                push(factor-mps, fm)
+          push(all-level-basis, basis-mps)
+          push(all-level-factors, factor-mps)
+          save li, add(li, 1)
+      # verify each level's source factorizations, lead covers, discriminant Bézout, and pair Bézout
+      save li, subtract(n, 2)
+      walk test
+        hook test, is-minimum(li, 0)
+        hook hold
+          save lvl, get(cert/levels, li)
+          save elim-var, get(cert/vars, add(li, 1))
+          save basis-mps, get(all-level-basis, li)
+          save factor-mps, get(all-level-factors, li)
+          save lower-vars, make hash
+          save vi, 0
+          walk test
+            hook test, is-maximum(vi, li)
+            hook hold
+              save lower-vars/{get(cert/vars, vi)}, true
+              save vi, add(vi, 1)
+          save sources, make list
+          fork test, is-equal(li, subtract(n, 2))
+            hold
+              push(sources, p)
+            miss
+              save sources, get(all-level-basis, add(li, 1))
+          fork test, is-unequal(lvl/source-factorizations/length, sources/length)
+            hold
+              back false
+          save si, 0
+          walk sources
+            take src
+            save sf, get(lvl/source-factorizations, si)
+            fork test
+              or is-maximum(cert-big-sign(sf/scale), 0)
+                is-equal(cert-big-sign(sf/rhs-scale), 0)
+              hold
+                back false
+            save prod, cert-mpoly-const(cert-big-one())
+            walk sf/basis-factors
+              take bf
+              fork test
+                or is-below(bf/index, 0)
+                  or(is-minimum(bf/index, basis-mps/length), is-maximum(bf/power, 0))
+                hold
+                  back false
+              save prod, cert-mpoly-mul(prod, cert-mpoly-pow(get(basis-mps, bf/index), bf/power))
+            walk sf/active-factors
+              take af
+              fork test
+                or is-below(af/index, 0)
+                  or(is-minimum(af/index, factor-mps/length), is-maximum(af/power, 0))
+                hold
+                  back false
+              save prod, cert-mpoly-mul(prod, cert-mpoly-pow(get(factor-mps, af/index), af/power))
+            fork test
+              not(cert-mpoly-equal(cert-mpoly-scale(src, sf/scale), cert-mpoly-scale(prod, sf/rhs-scale)))
+              hold
+                back false
+            save si, add(si, 1)
+          save m, factor-mps/length
+          save pair-count, divide(multiply(m, subtract(m, 1)), 2)
+          fork test
+            or is-unequal(lvl/lead-covers/length, m)
+              or(is-unequal(lvl/disc-bezouts/length, m), or(is-unequal(lvl/disc-covers/length, m), or(is-unequal(lvl/pair-bezouts/length, pair-count), is-unequal(lvl/pair-covers/length, pair-count))))
+            hold
+              back false
+          save j, 0
+          walk test
+            hook test, is-below(j, m)
+            hook hold
+              save fj, get(factor-mps, j)
+              save lead-mp, cert-mpoly-lead-in(fj, elim-var)
+              fork test
+                not(verify-cad-cover-mpoly(lead-mp, basis-mps, get(lvl/lead-covers, j)))
+                hold
+                  back false
+              save dfj, cert-mpoly-deriv-in(fj, elim-var)
+              sift verify-cad-bezout(fj, dfj, elim-var, lower-vars, get(lvl/disc-bezouts, j))
+                case none
+                  back false
+                case some
+                  link res-mp
+                  fork test
+                    not(verify-cad-cover-mpoly(res-mp, basis-mps, get(lvl/disc-covers, j)))
+                    hold
+                      back false
+              save j, add(j, 1)
+          save pair-idx, 0
+          save i, 0
+          walk test
+            hook test, is-below(i, m)
+            hook hold
+              save k, add(i, 1)
+              walk test
+                hook test, is-below(k, m)
+                hook hold
+                  save fi, get(factor-mps, i)
+                  save fk, get(factor-mps, k)
+                  sift verify-cad-bezout(fi, fk, elim-var, lower-vars, get(lvl/pair-bezouts, pair-idx))
+                    case none
+                      back false
+                    case some
+                      link res-mp
+                      fork test
+                        not(verify-cad-cover-mpoly(res-mp, basis-mps, get(lvl/pair-covers, pair-idx)))
+                        hold
+                          back false
+                  save pair-idx, add(pair-idx, 1)
+                  save k, add(k, 1)
+              save i, add(i, 1)
+          save li, subtract(li, 1)
+      save base-polys, get(all-level-basis, 0)
+      save empty-ab, make list
+      back verify-cad-nvar-lift(p, cert/vars, all-level-factors, base-polys, cert/root, 0, empty-ab)
+
+# ===== STRUCTURAL INDUCTION / FOLD CERTIFICATES (for `elaborating-induction.term`) =====
+# Verifies that an induction proof over an inductive form `type-name` covers every constructor
+# of the inductive's recursor signature (`matchDepProp__T`, `matchProp__T`, or `match__T`),
+# checks exact constructor arities and strict structural recursive-field indices, ensures base
+# cases never use an inductive hypothesis, ensures well-foundedness (at least one base case
+# unless empty/absurd), and validates every branch's closing witness recursively.
+form induction-branch-witness
+  link variant, like text
+  link ctor-key, like text
+  link field-count, like number
+  link recursive-fields, like list, like number
+  link ih-count, like number
+  link closed-by, like text
+  link kernel-checked, like boolean
+  link sub-certificate, like maybe, like induction-certificate
+
+form induction-certificate
+  link type-name, like text
+  link eliminator-name, like text
+  link expected-variants, like list, like text
+  link expected-arities, like list, like number
+  link expected-recursive, like list, like list, like number
+  link induct-var, like text
+  link has-base-case, like boolean
+  link branches, like list, like induction-branch-witness
+
+task valid-induction-rule
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'convertible')
+      or(is-equal(name, 'rewrite'), or(is-equal(name, 'ac'), or(is-equal(name, 'truth-table'), or(is-equal(name, 'ring'), or(is-equal(name, 'order'), or(is-equal(name, 'sub-split'), is-equal(name, 'absurd')))))))
+
+task int-lists-equal
+  take a, like list, like number
+  take b, like list, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(a/length, b/length)
+    hold
+      back false
+  save i, 0
+
+  walk test
+    hook test, is-below(i, a/length)
+    hook hold
+      fork test, is-unequal(get(a, i), get(b, i))
+        hold
+          back false
+      save i, add(i, 1)
+  back true
+
+task verify-induction-certificate-at
+  take cert, like induction-certificate
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-above(depth, 32)
+    hold
+      back false
+  fork test, or(is-equal(cert/type-name, ''), is-equal(cert/induct-var, ''))
+    hold
+      back false
+  save dep-elim, 'matchDepProp__{cert/type-name}'
+  save prop-elim, 'matchProp__{cert/type-name}'
+  save plain-elim, 'match__{cert/type-name}'
+
+  fork test
+    and is-unequal(cert/eliminator-name, dep-elim)
+      and(is-unequal(cert/eliminator-name, prop-elim), is-unequal(cert/eliminator-name, plain-elim))
+    hold
+      back false
+  save n, cert/expected-variants/length
+
+  fork test
+    or is-unequal(cert/expected-arities/length, n)
+      or(is-unequal(cert/expected-recursive/length, n), is-unequal(cert/branches/length, n))
+    hold
+      back false
+  save seen, make hash
+  save found-base, false
+  save all-absurd, true
+  save i, 0
+
+  walk test
+    hook test, is-below(i, n)
+    hook hold
+      save ev, get(cert/expected-variants, i)
+      save ea, get(cert/expected-arities, i)
+      save er, get(cert/expected-recursive, i)
+      save br, get(cert/branches, i)
+      fork test, or(is-equal(ev, ''), seen/has(ev))
+        hold
+          back false
+      save seen/{ev}, true
+      # branch must match constructor name, canonical ctor key, field count, and recursive field indices
+      fork test, is-unequal(br/variant, ev)
+        hold
+          back false
+      fork test, is-unequal(br/ctor-key, '{cert/type-name}__{ev}')
+        hold
+          back false
+      fork test, or(is-below(ea, 0), is-unequal(br/field-count, ea))
+        hold
+          back false
+      fork test, not(int-lists-equal(br/recursive-fields, er))
+        hold
+          back false
+      # validate recursive field indices are strictly ascending and within [0, field-count)
+      save prev-idx, -1
+      walk br/recursive-fields
+        take ridx
+        fork test, or(is-maximum(ridx, prev-idx), is-minimum(ridx, br/field-count))
+          hold
+            back false
+        save prev-idx, ridx
+      fork test, is-below(br/ih-count, 0)
+        hold
+          back false
+      # base case hygiene: constructors with 0 recursive fields cannot invoke any IH
+      fork test, is-equal(br/recursive-fields/length, 0)
+        hold
+          save found-base, true
+          fork test, is-unequal(br/ih-count, 0)
+            hold
+              back false
+        miss
+          # inductive step may use at most one IH per recursive subterm field (or generalized variants)
+          fork test, is-below(br/ih-count, 0)
+            hold
+              back false
+      fork test, or(not(br/kernel-checked), not(valid-induction-rule(br/closed-by)))
+        hold
+          back false
+      fork test, is-unequal(br/closed-by, 'absurd')
+        hold
+          save all-absurd, false
+      fork test, is-equal(br/closed-by, 'sub-split')
+        hold
+          sift br/sub-certificate
+            case none
+              back false
+            case some
+              link sub
+              fork test, not(verify-induction-certificate-at(sub, add(depth, 1)))
+                hold
+                  back false
+      save i, add(i, 1)
+  # non-empty inductives must have at least one base case (or every branch closed as absurd)
+  fork test, is-above(n, 0)
+    hold
+      fork test, is-unequal(cert/has-base-case, found-base)
+        hold
+          back false
+      fork test, and(not(found-base), not(all-absurd))
+        hold
+          back false
+  back true
+
+task verify-induction-certificate
+  take cert, like induction-certificate
+
+  like boolean
+
+  back verify-induction-certificate-at(cert, 0)

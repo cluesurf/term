@@ -21,6 +21,12 @@
 load @term/base/list
   find list
 
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
 load @term/base/float
   find round-down
   find to-decimal
@@ -39,6 +45,36 @@ load ./expression-grammar
   find enumerate
   find eval-expr
   find constant-of
+
+load ./smt-query
+  find smt-term
+  find smt-sort
+  find smt-decl
+  find formula
+  find oracle-hint
+  find lowered-expr
+  find lowered-obligation
+  find value-term
+  find name-term
+  find related
+  find both
+  find negated
+  find formula-text
+  find eval-smt-term
+  find eval-smt-formula
+  find bounded-check-sat
+  find lowered-to-smt-term
+  find lowered-to-formula
+  find lowered-obligation-to-smt
+  find hint-counterexample
+  find hint-invariant
+  find hint-unknown
+
+load ./weakest-precondition
+  find lowered-stmt
+  find lowered-loop
+  find wp-lowered-stmt
+  find wp-loop-candidates
 
 form synthesis-result
   link ok, like boolean
@@ -301,3 +337,395 @@ task synthesize
     unsynthesized 'did not converge within the candidate budget'
       counterexamples
       tried
+
+# ---- lowered compiler obligation & loop CEGIS hint synthesis (untrusted) ----
+task copy-int-env
+  take env
+    like hash
+      like text
+      like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save out, make hash
+
+  walk env/keys()
+    take k
+    save out/{k}, env/get(k)
+  back out
+
+task empty-bool-env
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  back make hash
+
+task empty-real-env
+  like hash
+    like text
+    like float
+
+  mark private
+
+  back make hash
+
+task holds-under
+  take f, like formula
+  take int-env
+    like hash
+      like text
+      like number
+  take bool-env
+    like hash
+      like text
+      like boolean
+  take real-env
+    like hash
+      like text
+      like float
+
+  like boolean
+
+  mark private
+
+  sift eval-smt-formula(f, int-env, bool-env, real-env)
+    case some
+      link flag
+      back flag
+    case none
+      back false
+
+# search for a shrunk concrete counterexample to a lowered compiler obligation
+task cegis-counterexample-hint
+  take ob, like lowered-obligation
+
+  like oracle-hint
+
+  host smt-ob, lowered-obligation-to-smt(ob)
+  host found, bounded-check-sat(smt-ob/id, smt-ob/decls, smt-ob/assertion, 512)
+
+  fork test, not(is-equal(found/status, 'sat'))
+    hold
+      back hint-unknown('no counterexample found in CEGIS bounded domain')
+  save int-env, make hash
+  save bool-env, empty-bool-env()
+  save real-env, empty-real-env()
+  save idx, 0
+
+  walk ob/decls
+    take d
+    fork test, is-below(idx, found/values/length)
+      hold
+        sift d/sort
+          case sort-bool
+            save bool-env/{d/name}, is-unequal(get(found/values, idx), 0)
+          case sort-real
+            save real-env/{d/name}, to-decimal(get(found/values, idx))
+          miss
+            save int-env/{d/name}, get(found/values, idx)
+    save idx, add(idx, 1)
+  # greedily shrink integer variables toward 0 while preserving violation
+  save shrinking, true
+  save pass, 0
+
+  walk test
+    hook test, and(shrinking, is-below(pass, 32))
+    hook hold
+      save pass, add(pass, 1)
+      save shrinking, false
+      walk ob/decls
+        take d
+        sift d/sort
+          case sort-int
+            save cur, int-env/get(d/name)
+            walk shrink-int(cur)
+              take smaller
+              save trial, copy-int-env(int-env)
+              save trial/{d/name}, smaller
+              fork test, holds-under(smt-ob/assertion, trial, bool-env, real-env)
+                hold
+                  save int-env, trial
+                  save shrinking, true
+                  halt
+          miss
+            turn next
+  # final independent re-evaluation of the shrunk assignment
+  fork test, not(holds-under(smt-ob/assertion, int-env, bool-env, real-env))
+    hold
+      back hint-unknown('shrunk candidate failed independent verification')
+  save text-vals, make hash
+
+  walk int-env/keys()
+    take k
+    save text-vals/{k}, '{int-env/get(k)}'
+  walk bool-env/keys()
+    take k
+    fork test, bool-env/get(k)
+      hold
+        save text-vals/{k}, 'true'
+      miss
+        save text-vals/{k}, 'false'
+  walk real-env/keys()
+    take k
+    save text-vals/{k}, '{real-env/get(k)}'
+  back hint-counterexample(int-env, text-vals, 'cegis-verified-counterexample')
+
+# concrete execution of one lowered statement step for CEGIS trace generation
+task exec-lowered-stmt
+  take stmt, like lowered-stmt
+  take int-env
+    like hash
+      like text
+      like number
+  take bool-env
+    like hash
+      like text
+      like boolean
+  take real-env
+    like hash
+      like text
+      like float
+
+  like boolean
+
+  mark private
+
+  sift stmt
+    case stmt-noop
+      back true
+    case stmt-hold
+      back true
+    case stmt-let
+      save v, eval-smt-term(lowered-to-smt-term(init), int-env, bool-env, real-env)
+      sift v
+        case eval-int
+          save int-env/{name}, n
+          back true
+        case eval-bool
+          save bool-env/{name}, flag
+          back true
+        case eval-real
+          save real-env/{name}, r
+          back true
+        miss back false
+    case stmt-assign
+      save v, eval-smt-term(lowered-to-smt-term(value), int-env, bool-env, real-env)
+      sift v
+        case eval-int
+          fork test, is-equal(op, '=')
+            hold
+              save int-env/{target}, n
+              back true
+          fork test, not(int-env/has(target))
+            hold
+              back false
+          save prev, int-env/get(target)
+          fork test, is-equal(op, '+=')
+            hold
+              save int-env/{target}, add(prev, n)
+              back true
+          fork test, is-equal(op, '-=')
+            hold
+              save int-env/{target}, subtract(prev, n)
+              back true
+          fork test, is-equal(op, '*=')
+            hold
+              save int-env/{target}, multiply(prev, n)
+              back true
+          back false
+        miss back false
+    case stmt-seq
+      fork test, not(exec-lowered-stmt(first, int-env, bool-env, real-env))
+        hold
+          back false
+      back exec-lowered-stmt(second, int-env, bool-env, real-env)
+    case stmt-if
+      sift eval-smt-formula(lowered-to-formula(cond), int-env, bool-env, real-env)
+        case some
+          link taken
+          fork test, taken
+            hold
+              back exec-lowered-stmt(then-body, int-env, bool-env, real-env)
+          back exec-lowered-stmt(else-body, int-env, bool-env, real-env)
+        case none
+          back false
+    case stmt-while
+      back false
+
+task cegis-template-formulas
+  take loop-spec, like lowered-loop
+
+  like list, like formula
+
+  mark private
+
+  host out, make list
+
+  # include WP candidates first
+  walk wp-loop-candidates(loop-spec)
+    take h
+    out/push(h/formula)
+  # collect integer variable names from declarations
+  host int-vars, make list
+
+  walk loop-spec/decls
+    take d
+    sift d/sort
+      case sort-int
+        int-vars/push(d/name)
+      miss
+        turn next
+  # unary bounds: v >= 0
+  walk int-vars
+    take v
+    out/push(related('>=', name-term(v), value-term(0)))
+  # pairwise ordering and sum/diff templates
+  save i, 0
+
+  walk test
+    hook test, is-below(i, int-vars/length)
+    hook hold
+      save j, add(i, 1)
+      walk test
+        hook test, is-below(j, int-vars/length)
+        hook hold
+          host a, name-term(get(int-vars, i))
+          host b, name-term(get(int-vars, j))
+          out/push(related('<=', a, b))
+          out/push(related('>=', a, b))
+          out/push(related('=', a, b))
+          # 3-variable sum conservation: a + b == c
+          save k, 0
+          walk test
+            hook test, is-below(k, int-vars/length)
+            hook hold
+              fork test, and(is-unequal(k, i), is-unequal(k, j))
+                hold
+                  host c, name-term(get(int-vars, k))
+                  host sum-ab, make plus, bind(left, a), bind right, b
+                  out/push(related('=', sum-ab, c))
+              save k, add(k, 1)
+          save j, add(j, 1)
+      save i, add(i, 1)
+  back out
+
+# CEGIS loop-invariant candidate synthesis on a lowered compiler loop (untrusted!)
+task cegis-loop-invariant-hint
+  take loop-spec, like lowered-loop
+
+  like oracle-hint
+
+  host pre-items, make list
+
+  walk loop-spec/pre
+    take p
+    pre-items/push(lowered-to-formula(p))
+  host pre-f, make all-of, bind items, pre-items
+  host cond-f, lowered-to-formula(loop-spec/cond)
+  host post-f, lowered-to-formula(loop-spec/post)
+  # gather concrete reachable trace states from an entry assignment
+  host states, make list
+  host start, bounded-check-sat('cegis-entry', loop-spec/decls, pre-f, 256)
+
+  fork test, is-equal(start/status, 'sat')
+    hold
+      save int-env, make hash
+      save bool-env, empty-bool-env()
+      save real-env, empty-real-env()
+      save idx, 0
+      walk loop-spec/decls
+        take d
+        fork test, is-below(idx, start/values/length)
+          hold
+            sift d/sort
+              case sort-bool
+                save bool-env/{d/name}, is-unequal(get(start/values, idx), 0)
+              case sort-real
+                save real-env/{d/name}, to-decimal(get(start/values, idx))
+              miss
+                save int-env/{d/name}, get(start/values, idx)
+        save idx, add(idx, 1)
+      states/push(copy-int-env(int-env))
+      save step, 0
+      walk test
+        hook test, is-below(step, 8)
+        hook hold
+          fork test, not(holds-under(cond-f, int-env, bool-env, real-env))
+            hold
+              # loop exited on a reachable trace: if postcondition fails, report counterexample
+              fork test, not(holds-under(post-f, int-env, bool-env, real-env))
+                hold
+                  save text-vals, make hash
+                  walk int-env/keys()
+                    take k
+                    save text-vals/{k}, '{int-env/get(k)}'
+                  back
+                    hint-counterexample copy-int-env(int-env)
+                      text-vals
+                      'cegis-trace-exit-violates-post'
+              halt
+          fork test, not(exec-lowered-stmt(loop-spec/body, int-env, bool-env, real-env))
+            hold
+              halt
+          states/push(copy-int-env(int-env))
+          save step, add(step, 1)
+  host templates, cegis-template-formulas(loop-spec)
+  host surviving, make list
+  host bool-empty, empty-bool-env()
+  host real-empty, empty-real-env()
+
+  walk templates
+    take cand
+    # 1. must hold on every collected reachable trace state
+    save ok-trace, true
+    walk states
+      take st
+      fork test, not(holds-under(cand, st, bool-empty, real-empty))
+        hold
+          save ok-trace, false
+          halt
+    fork test, not(ok-trace)
+      hold
+        turn next
+    # 2. initiation not refuted in bounded domain
+    host init-bad
+      bounded-check-sat 'cegis-init'
+        loop-spec/decls
+        both(pre-f, negated(cand))
+        128
+    fork test, is-equal(init-bad/status, 'sat')
+      hold
+        turn next
+    # 3. consecution not refuted in bounded domain
+    host wp-cand, wp-lowered-stmt(loop-spec/body, cand)
+    host step-bad
+      bounded-check-sat 'cegis-step'
+        loop-spec/decls
+        both(both(cand, cond-f), negated(wp-cand))
+        128
+    fork test, is-equal(step-bad/status, 'sat')
+      hold
+        turn next
+    surviving/push(cand)
+    # 4. if cand && !cond => post is not refuted, return immediately
+    host exit-bad
+      bounded-check-sat 'cegis-exit'
+        loop-spec/decls
+        both(both(cand, negated(cond-f)), negated(post-f))
+        128
+    fork test, not(is-equal(exit-bad/status, 'sat'))
+      hold
+        back hint-invariant(formula-text(cand), cand, 'cegis-inductive-post-candidate')
+  # combine surviving inductive templates into a joint conjunction candidate
+  fork test, is-above(surviving/length, 0)
+    hold
+      host joint, make all-of, bind items, surviving
+      back hint-invariant(formula-text(joint), joint, 'cegis-joint-inductive-candidate')
+  back hint-unknown('no consistent CEGIS invariant template found')

@@ -14,6 +14,12 @@
 load @term/base/list
   find list
 
+load @term/base/hash
+  find hash
+
+load @term/base/float
+  find to-decimal
+
 load ./expression-grammar
   find expression
   find show-expr
@@ -21,7 +27,23 @@ load ./expression-grammar
 
 load ./smt-query
   find smt-term
+  find smt-decl
   find formula
+  find oracle-hint
+  find lowered-obligation
+  find check-sat-batch
+  find eval-smt-formula
+  find lowered-obligation-to-smt
+  find hint-counterexample
+  find hint-unknown
+
+load ./weakest-precondition
+  find lowered-loop
+  find hint-for-loop
+
+load ./cegis-search
+  find cegis-counterexample-hint
+  find cegis-loop-invariant-hint
 
 load ./smt-proof
   find smt-result
@@ -135,3 +157,70 @@ task show-state
     hold
       back '  {state/name}: REFUTED - fails at [{join(state/counterexample, ',')}]'
   back '  {state/name}: OPEN - {state/reason}'
+
+# ---- untrusted oracle hint drivers for real lowered compiler obligations & loops ----
+# NEVER returns a trusted proof: either returns an independently verified concrete
+# counterexample, a candidate invariant for certified replay, or `unknown`.
+task hammer-obligation-hint
+  mark async
+  take ob, like lowered-obligation
+  take timeout-ms, like number
+
+  like oracle-hint
+
+  host local-hit, cegis-counterexample-hint(ob)
+
+  fork test, is-equal(local-hit/kind, 'counterexample')
+    hold
+      back local-hit
+  host smt-ob, lowered-obligation-to-smt(ob)
+  host batch, make list(smt-ob)
+  host answers, check-sat-batch(batch, timeout-ms)
+
+  fork test, is-equal(answers/length, 0)
+    hold
+      back hint-unknown('batched oracle returned no result')
+  host one, get(answers, 0)
+
+  fork test, is-equal(one/status, 'sat')
+    hold
+      save int-env, make hash
+      save bool-env, make hash
+      save real-env, make hash
+      save idx, 0
+      walk ob/decls
+        take d
+        fork test, is-below(idx, one/values/length)
+          hold
+            sift d/sort
+              case sort-bool
+                save bool-env/{d/name}, is-unequal(get(one/values, idx), 0)
+              case sort-real
+                save real-env/{d/name}, to-decimal(get(one/values, idx))
+              miss
+                save int-env/{d/name}, get(one/values, idx)
+        save idx, add(idx, 1)
+      # independent pure-Term check before accepting any solver counterexample
+      sift eval-smt-formula(smt-ob/assertion, int-env, bool-env, real-env)
+        case some
+          link verified
+          fork test, verified
+            hold
+              back hint-counterexample(int-env, one/bindings, 'hammer-verified-counterexample')
+          back hint-unknown('solver model failed independent verification')
+        case none
+          back hint-unknown('solver model failed independent verification')
+  # `unsat` from an external oracle is NEVER trusted as a proof
+  back hint-unknown('external oracle verdict is untrusted; replay through certified checker')
+
+task hammer-loop-hint
+  take loop-spec, like lowered-loop
+
+  like oracle-hint
+
+  host cegis-hit, cegis-loop-invariant-hint(loop-spec)
+
+  fork test, not(is-equal(cegis-hit/kind, 'unknown'))
+    hold
+      back cegis-hit
+  back hint-for-loop(loop-spec)
