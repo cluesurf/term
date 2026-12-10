@@ -1,12 +1,12 @@
-# Native Rust HTTP/1.1 transport over hyper 1 + tokio (`LocalSet` on a
-# current-thread runtime so Term's single-threaded
-# `Rc`/`RefCell` router and handlers run directly with zero thread-hopping). Matches
-# the exact uniform `request`,
-# `response`, `headers`, and multi-value `extra-headers` contract of
-# `native/node/serve` and `native/cloudflare/serve`.
-# All route matching stays in the shared trie router (`../../http` `handle-request`)
-# and all answer classification stays
-# in `../answer-kind`.
+# Native Rust HTTP/1.1 + streaming + WebSocket transport over hyper 1, tokio
+# (`LocalSet` on a current-thread runtime so Term's single-threaded `Rc`/`RefCell`
+# router and async handlers run directly with zero thread-hopping),
+# `http-body-util::StreamBody`, and `tokio-tungstenite`. Matches the exact uniform
+# `request`, `response`, `headers`, multi-value `extra-headers`, streaming
+# `stream-producer`, and WebSocket upgrade contract of `native/node/serve` and
+# `native/cloudflare/serve`. All route matching stays in the shared trie router
+# (`../../http` `handle-request`) and all answer classification stays in
+# `../answer-kind`.
 load ../../http
   find server
   find request
@@ -14,6 +14,21 @@ load ../../http
   find header-pair
   find handle-request
   find all-response-headers
+  find stream-writer
+  find stream-producer
+  find stream-close
+
+load ../../websocket
+  find websocket-socket
+  find websocket-handler
+  find find-websocket-handler
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+
+load ./websocket
+  find open-rust-websocket
 
 load ../answer-kind
   find answer-path-extension
@@ -35,6 +50,9 @@ load @term/base/hash
   find keys
   find get-or-default
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/bytes
   find from-text
   find to-text
@@ -42,19 +60,26 @@ load @term/base/bytes
   find from-base64
 
 # Wire-level HTTP response handed from Term back to the hyper 1 writer.
+# When `stream` is `some`, hyper emits a live chunked `StreamBody` instead of a
+# buffered `Full` body.
 form wire-response
   link status, like u16
   link headers, like list, like header-pair
   link body, like bytes
   link omit-body, like boolean
+  link stream, like maybe, like stream-producer
+    fall make none
 
-# Run a hyper 1 + tokio HTTP/1.1 server bound to `host:port`, invoking `dispatch`
-# for every incoming request and
-# stopping cleanly on Ctrl-C.
+# Run a hyper 1 + tokio async HTTP/1.1 server bound to `host:port`, invoking async
+# `dispatch` for every incoming HTTP request, streaming chunked bodies via
+# `tokio::sync::mpsc::unbounded_channel` + `http_body_util::StreamBody`, handling
+# WebSocket upgrades via `hyper::upgrade::on` + `tokio-tungstenite`, and stopping
+# cleanly on Ctrl-C.
 bind rust-http-listen, take host, like text
   take port, like u16
   take dispatch
     like task
+      mark async
       take method, like text
       take path, like text
       take query
@@ -67,9 +92,88 @@ bind rust-http-listen, take host, like text
           like text
       take body, like bytes
       like wire-response
+  take start-stream
+    like task
+      mark async
+      take producer, like stream-producer
+      take write-fn
+        like task
+          take chunk, like text
+          like void
+      take flush-fn
+        like task
+          like void
+      take close-fn
+        like task
+          like void
+      take on-close-fn
+        like task
+          take handler
+            like task
+              like void
+          like void
+      like void
+  take ws-handlers, like list, like websocket-handler
+  take match-ws
+    like task
+      take handlers, like list, like websocket-handler
+      take path, like text
+      like maybe, like websocket-handler
+  take make-ws-req
+    like task
+      take method, like text
+      take path, like text
+      take query
+        like hash
+          like text
+          like text
+      take headers
+        like hash
+          like text
+          like text
+      like request
+  take ws-open
+    like task
+      take upgrade, like websocket-handler
+      take req, like request
+      take send-text-fn
+        like task
+          take data, like text
+          like void
+      take send-bytes-fn
+        like task
+          take data, like bytes
+          like void
+      take close-fn
+        like task
+          take code, like number
+          take reason, like text
+          like void
+      like websocket-socket
+  take ws-text
+    like task
+      take sock, like websocket-socket
+      take data, like text
+      like void
+  take ws-bin
+    like task
+      take sock, like websocket-socket
+      take data, like bytes
+      like void
+  take ws-close
+    like task
+      take sock, like websocket-socket
+      take code, like number
+      take reason, like text
+      like void
+  take ws-err
+    like task
+      take sock, like websocket-socket
+      take message, like text
+      like void
   like void
   case rust
-    text '\{ fn decode_query_part(raw: &str) -> String \{ let raw_bytes = raw.as_bytes(); let mut decoded: Vec<u8> = Vec::with_capacity(raw_bytes.len()); let mut idx = 0; while idx < raw_bytes.len() \{ match raw_bytes[idx] \{ b\'+\' => \{ decoded.push(b\' \'); idx += 1; \} b\'%\' if idx + 2 < raw_bytes.len() => \{ let hi = (raw_bytes[idx + 1] as char).to_digit(16); let lo = (raw_bytes[idx + 2] as char).to_digit(16); if let (Some(h), Some(l)) = (hi, lo) \{ decoded.push(((h << 4) | l) as u8); idx += 3; \} else \{ decoded.push(b\'%\'); idx += 1; \} \} byte => \{ decoded.push(byte); idx += 1; \} \} \} String::from_utf8_lossy(&decoded).into_owned() \} if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() \{ let local = tokio::task::LocalSet::new(); let bind_host = ($host).clone(); let bind_port = ($port) as u16; let handler = ($dispatch).clone(); local.block_on(&rt, async move \{ let listener = match tokio::net::TcpListener::bind((bind_host.as_str(), bind_port)).await \{ Ok(l) => l, Err(err) => \{ eprintln!("http bind \{\}:\{\} failed: \{\}", bind_host, bind_port, err); return; \} \}; let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port); eprintln!("listening on http://\{\}:\{\}", bind_host, bound_port); loop \{ tokio::select! \{ _ = tokio::signal::ctrl_c() => \{ break; \} accepted = listener.accept() => \{ let (stream, _) = match accepted \{ Ok(pair) => pair, Err(_) => continue, \}; let conn_handler = handler.clone(); tokio::task::spawn_local(async move \{ let io = hyper_util::rt::TokioIo::new(stream); let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| \{ let req_handler = conn_handler.clone(); async move \{ let method = req.method().as_str().to_string(); let path = req.uri().path().to_string(); let mut query_map = TermMap::new(); if let Some(raw_q) = req.uri().query() \{ for pair in raw_q.split(\'&\') \{ if pair.is_empty() \{ continue; \} let (raw_k, raw_v) = match pair.split_once(\'=\') \{ Some((k, v)) => (k, v), None => (pair, ""), \}; let k = decode_query_part(raw_k); let v = decode_query_part(raw_v); query_map.insert(k.as_str().into(), v); \} \} let mut header_map = TermMap::new(); for (name, value) in req.headers().iter() \{ let key = name.as_str().to_ascii_lowercase(); let val = String::from_utf8_lossy(value.as_bytes()).into_owned(); let next_val = match header_map.get(key.as_str()) \{ Some(existing) => format!("\{\}, \{\}", existing, val), None => val, \}; header_map.insert(key.as_str().into(), next_val); \} let body_bytes: Vec<u8> = match http_body_util::BodyExt::collect(req.into_body()).await \{ Ok(collected) => collected.to_bytes().to_vec(), Err(_) => Vec::new(), \}; let wire = req_handler(method, path, std::rc::Rc::new(std::cell::RefCell::new(query_map)), std::rc::Rc::new(std::cell::RefCell::new(header_map)), body_bytes); let status = hyper::StatusCode::from_u16(wire.status as u16).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR); let mut builder = hyper::Response::builder().status(status); let mut has_content_length = false; for pair in wire.headers.borrow().iter() \{ if pair.name.eq_ignore_ascii_case("content-length") \{ has_content_length = true; \} if let (Ok(hname), Ok(hval)) = (hyper::header::HeaderName::from_bytes(pair.name.as_bytes()), hyper::header::HeaderValue::from_str(pair.value.as_str())) \{ builder = builder.header(hname, hval); \} \} let out_bytes = if wire.omit_body \{ Vec::new() \} else \{ wire.body \}; if !wire.omit_body && !has_content_length \{ if let Ok(len_val) = hyper::header::HeaderValue::from_str(&out_bytes.len().to_string()) \{ builder = builder.header(hyper::header::CONTENT_LENGTH, len_val); \} \} let reply = builder.body(http_body_util::Full::new(bytes::Bytes::from(out_bytes))).unwrap_or_else(|_| hyper::Response::new(http_body_util::Full::new(bytes::Bytes::new()))); Ok::<_, std::convert::Infallible>(reply) \} \}); let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await; \}); \} \} \} \}); \} \}'
+    text '\{ struct __TermChunkStream \{ rx: tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>, _drop_tx: Option<tokio::sync::oneshot::Sender<()>> \} impl futures_util::Stream for __TermChunkStream \{ type Item = Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>; fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<\'_>) -> std::task::Poll<Option<Self::Item>> \{ match self.rx.poll_recv(cx) \{ std::task::Poll::Ready(Some(chunk)) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk)))), std::task::Poll::Ready(None) => std::task::Poll::Ready(None), std::task::Poll::Pending => std::task::Poll::Pending \} \} \} fn decode_query_part(raw: &str) -> String \{ let raw_bytes = raw.as_bytes(); let mut decoded: Vec<u8> = Vec::with_capacity(raw_bytes.len()); let mut idx = 0; while idx < raw_bytes.len() \{ match raw_bytes[idx] \{ b\'+\' => \{ decoded.push(b\' \'); idx += 1; \} b\'%\' if idx + 2 < raw_bytes.len() => \{ let hi = (raw_bytes[idx + 1] as char).to_digit(16); let lo = (raw_bytes[idx + 2] as char).to_digit(16); if let (Some(h), Some(l)) = (hi, lo) \{ decoded.push(((h << 4) | l) as u8); idx += 3; \} else \{ decoded.push(b\'%\'); idx += 1; \} \} byte => \{ decoded.push(byte); idx += 1; \} \} \} String::from_utf8_lossy(&decoded).into_owned() \} if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() \{ let local = tokio::task::LocalSet::new(); let bind_host = ($host).clone(); let bind_port = ($port) as u16; let handler = ($dispatch).clone(); let stream_starter = ($start-stream).clone(); let ws_list = ($ws-handlers).clone(); let ws_matcher = ($match-ws).clone(); let ws_req_builder = ($make-ws-req).clone(); let ws_opener = ($ws-open).clone(); let ws_on_text = ($ws-text).clone(); let ws_on_bin = ($ws-bin).clone(); let ws_on_close = ($ws-close).clone(); let ws_on_err = ($ws-err).clone(); local.block_on(&rt, async move \{ let listener = match tokio::net::TcpListener::bind((bind_host.as_str(), bind_port)).await \{ Ok(l) => l, Err(err) => \{ eprintln!("http bind \{\}:\{\} failed: \{\}", bind_host, bind_port, err); return; \} \}; let bound_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(bind_port); eprintln!("listening on http://\{\}:\{\}", bind_host, bound_port); loop \{ tokio::select! \{ _ = tokio::signal::ctrl_c() => \{ break; \} accepted = listener.accept() => \{ let (stream, _) = match accepted \{ Ok(pair) => pair, Err(_) => continue, \}; let conn_handler = handler.clone(); let conn_stream_starter = stream_starter.clone(); let conn_ws_list = ws_list.clone(); let conn_ws_matcher = ws_matcher.clone(); let conn_ws_req_builder = ws_req_builder.clone(); let conn_ws_opener = ws_opener.clone(); let conn_ws_on_text = ws_on_text.clone(); let conn_ws_on_bin = ws_on_bin.clone(); let conn_ws_on_close = ws_on_close.clone(); let conn_ws_on_err = ws_on_err.clone(); tokio::task::spawn_local(async move \{ let io = hyper_util::rt::TokioIo::new(stream); let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| \{ let req_handler = conn_handler.clone(); let req_stream_starter = conn_stream_starter.clone(); let req_ws_list = conn_ws_list.clone(); let req_ws_matcher = conn_ws_matcher.clone(); let req_ws_req_builder = conn_ws_req_builder.clone(); let req_ws_opener = conn_ws_opener.clone(); let req_ws_on_text = conn_ws_on_text.clone(); let req_ws_on_bin = conn_ws_on_bin.clone(); let req_ws_on_close = conn_ws_on_close.clone(); let req_ws_on_err = conn_ws_on_err.clone(); async move \{ let method = req.method().as_str().to_string(); let path = req.uri().path().to_string(); let mut query_map = TermMap::new(); if let Some(raw_q) = req.uri().query() \{ for pair in raw_q.split(\'&\') \{ if pair.is_empty() \{ continue; \} let (raw_k, raw_v) = match pair.split_once(\'=\') \{ Some((k, v)) => (k, v), None => (pair, ""), \}; let k = decode_query_part(raw_k); let v = decode_query_part(raw_v); query_map.insert(k.as_str().into(), v); \} \} let mut header_map = TermMap::new(); for (name, value) in req.headers().iter() \{ let key = name.as_str().to_ascii_lowercase(); let val = String::from_utf8_lossy(value.as_bytes()).into_owned(); let next_val = match header_map.get(key.as_str()) \{ Some(existing) => format!("\{\}, \{\}", existing, val), None => val, \}; header_map.insert(key.as_str().into(), next_val); \} let is_ws_upgrade = req.headers().get(hyper::header::UPGRADE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("websocket")); let ws_key = req.headers().get("sec-websocket-key").and_then(|v| v.to_str().ok()).map(|s| s.to_string()); let query_rc = std::rc::Rc::new(std::cell::RefCell::new(query_map)); let header_rc = std::rc::Rc::new(std::cell::RefCell::new(header_map)); if is_ws_upgrade \{ if let Some(client_key) = ws_key \{ if let Maybe::Some \{ value: ws_upgrade \} = req_ws_matcher(req_ws_list.clone(), path.clone()) \{ let accept_key = tokio_tungstenite::tungstenite::handshake::derive_accept_key(client_key.as_bytes()); let term_req = req_ws_req_builder(method.clone(), path.clone(), query_rc.clone(), header_rc.clone()); let on_upgrade = hyper::upgrade::on(req); tokio::task::spawn_local(async move \{ if let Ok(upgraded) = on_upgrade.await \{ let ws_io = hyper_util::rt::TokioIo::new(upgraded); let mut ws_stream = tokio_tungstenite::WebSocketStream::from_raw_socket(ws_io, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await; let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<tokio_tungstenite::tungstenite::Message>(); let out_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(out_tx))); let send_text_slot = out_slot.clone(); let send_text_fn: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |data: String| \{ if let Some(tx) = send_text_slot.borrow().as_ref() \{ let _ = tx.send(tokio_tungstenite::tungstenite::Message::Text(data.into())); \} \}); let send_bin_slot = out_slot.clone(); let send_bin_fn: std::rc::Rc<dyn Fn(Vec<u8>)> = std::rc::Rc::new(move |data: Vec<u8>| \{ if let Some(tx) = send_bin_slot.borrow().as_ref() \{ let _ = tx.send(tokio_tungstenite::tungstenite::Message::Binary(data.into())); \} \}); let close_slot = out_slot.clone(); let close_fn: std::rc::Rc<dyn Fn(i64, String)> = std::rc::Rc::new(move |code: i64, reason: String| \{ if let Some(tx) = close_slot.borrow_mut().take() \{ let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame \{ code: (code as u16).into(), reason: reason.into() \}; let _ = tx.send(tokio_tungstenite::tungstenite::Message::Close(Some(frame))); \} \}); let term_sock = req_ws_opener(ws_upgrade, term_req, send_text_fn, send_bin_fn, close_fn); let mut closed_reported = false; loop \{ tokio::select! \{ outbound = out_rx.recv() => \{ match outbound \{ Some(msg) => \{ let is_close = matches!(msg, tokio_tungstenite::tungstenite::Message::Close(_)); if futures_util::SinkExt::send(&mut ws_stream, msg).await.is_err() || is_close \{ break; \} \} None => break, \} \} inbound = futures_util::StreamExt::next(&mut ws_stream) => \{ match inbound \{ Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) => \{ req_ws_on_text(term_sock.clone(), txt.to_string()); \} Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bin))) => \{ req_ws_on_bin(term_sock.clone(), bin.to_vec()); \} Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload))) => \{ let _ = futures_util::SinkExt::send(&mut ws_stream, tokio_tungstenite::tungstenite::Message::Pong(payload)).await; \} Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame))) => \{ let (code, reason) = match frame \{ Some(f) => (u16::from(f.code) as i64, f.reason.to_string()), None => (1000_i64, String::new()), \}; closed_reported = true; req_ws_on_close(term_sock.clone(), code, reason); break; \} Some(Ok(_)) => \{\} Some(Err(err)) => \{ req_ws_on_err(term_sock.clone(), err.to_string()); break; \} None => break, \} \} \} \} if !closed_reported \{ req_ws_on_close(term_sock, 1006_i64, String::new()); \} \} \}); let reply = hyper::Response::builder().status(hyper::StatusCode::SWITCHING_PROTOCOLS).header(hyper::header::UPGRADE, "websocket").header(hyper::header::CONNECTION, "Upgrade").header("sec-websocket-accept", accept_key).body(http_body_util::Either::Left(http_body_util::Full::new(bytes::Bytes::new()))).unwrap_or_else(|_| hyper::Response::new(http_body_util::Either::Left(http_body_util::Full::new(bytes::Bytes::new())))); return Ok::<_, std::convert::Infallible>(reply); \} \} \} let body_bytes: Vec<u8> = match http_body_util::BodyExt::collect(req.into_body()).await \{ Ok(collected) => collected.to_bytes().to_vec(), Err(_) => Vec::new(), \}; let wire = req_handler(method, path, query_rc, header_rc, body_bytes).await; let status = hyper::StatusCode::from_u16(wire.status as u16).unwrap_or(hyper::StatusCode::INTERNAL_SERVER_ERROR); let mut builder = hyper::Response::builder().status(status); if let (false, Maybe::Some \{ value: producer \}) = (wire.omit_body, wire.stream) \{ for pair in wire.headers.borrow().iter() \{ if pair.name.eq_ignore_ascii_case("content-length") \{ continue; \} if let (Ok(hname), Ok(hval)) = (hyper::header::HeaderName::from_bytes(pair.name.as_bytes()), hyper::header::HeaderValue::from_str(pair.value.as_str())) \{ builder = builder.header(hname, hval); \} \} let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<bytes::Bytes>(); let (drop_tx, drop_rx) = tokio::sync::oneshot::channel::<()>(); let tx_slot = std::rc::Rc::new(std::cell::RefCell::new(Some(tx))); let close_cbs: std::rc::Rc<std::cell::RefCell<Vec<std::rc::Rc<dyn Fn()>>>> = std::rc::Rc::new(std::cell::RefCell::new(Vec::new())); let notified = std::rc::Rc::new(std::cell::Cell::new(false)); let drop_tx_slot = tx_slot.clone(); let drop_cbs = close_cbs.clone(); let drop_notified = notified.clone(); tokio::task::spawn_local(async move \{ let _ = drop_rx.await; *drop_tx_slot.borrow_mut() = None; if !drop_notified.replace(true) \{ let pending = std::mem::take(&mut *drop_cbs.borrow_mut()); for cb in pending \{ cb(); \} \} \}); let write_slot = tx_slot.clone(); let write_fn: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |chunk: String| \{ if let Some(sender) = write_slot.borrow().as_ref() \{ let _ = sender.send(bytes::Bytes::from(chunk.into_bytes())); \} \}); let flush_fn: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(|| \{\}); let close_tx_slot = tx_slot.clone(); let close_cbs_ref = close_cbs.clone(); let close_notified = notified.clone(); let close_fn: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || \{ *close_tx_slot.borrow_mut() = None; if !close_notified.replace(true) \{ let pending = std::mem::take(&mut *close_cbs_ref.borrow_mut()); for cb in pending \{ cb(); \} \} \}); let reg_cbs = close_cbs.clone(); let reg_notified = notified.clone(); let on_close_fn: std::rc::Rc<dyn Fn(std::rc::Rc<dyn Fn()>)> = std::rc::Rc::new(move |cb: std::rc::Rc<dyn Fn()>| \{ if reg_notified.get() \{ cb(); \} else \{ reg_cbs.borrow_mut().push(cb); \} \}); tokio::task::spawn_local(async move \{ req_stream_starter(producer, write_fn, flush_fn, close_fn, on_close_fn).await; \}); let stream_body = http_body_util::StreamBody::new(__TermChunkStream \{ rx, _drop_tx: Some(drop_tx) \}); let reply = builder.body(http_body_util::Either::Right(stream_body)).unwrap_or_else(|_| hyper::Response::new(http_body_util::Either::Left(http_body_util::Full::new(bytes::Bytes::new())))); return Ok::<_, std::convert::Infallible>(reply); \} let mut has_content_length = false; for pair in wire.headers.borrow().iter() \{ if pair.name.eq_ignore_ascii_case("content-length") \{ has_content_length = true; \} if let (Ok(hname), Ok(hval)) = (hyper::header::HeaderName::from_bytes(pair.name.as_bytes()), hyper::header::HeaderValue::from_str(pair.value.as_str())) \{ builder = builder.header(hname, hval); \} \} let out_bytes = if wire.omit_body \{ Vec::new() \} else \{ wire.body \}; if !wire.omit_body && !has_content_length \{ if let Ok(len_val) = hyper::header::HeaderValue::from_str(&out_bytes.len().to_string()) \{ builder = builder.header(hyper::header::CONTENT_LENGTH, len_val); \} \} let reply = builder.body(http_body_util::Either::Left(http_body_util::Full::new(bytes::Bytes::from(out_bytes)))).unwrap_or_else(|_| hyper::Response::new(http_body_util::Either::Left(http_body_util::Full::new(bytes::Bytes::new())))); Ok::<_, std::convert::Infallible>(reply) \} \}); let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).with_upgrades().await; \}); \} \} \} \}); \} \}'
 
 # Merge `second` headers over `first` without mutating either map.
 task merge-headers
@@ -169,6 +273,20 @@ task build-wire-response
   save given, read answer/headers
   save extra, read answer/extra-headers
   save is-head, call is-equal, read(method), text 'HEAD'
+
+  # streaming response (live SSE, chunked streaming SSR, or custom producer)
+  fork case, read answer/stream
+    case some
+      send back
+        make wire-response
+          bind status, read code
+          bind headers, call collect-wire-headers, read(given), read extra
+          bind body, call from-text, text ''
+          bind omit-body, read is-head
+          bind stream, read answer/stream
+    case none
+      read code
+
   save redirect, call answer-is-redirect, read code
   save proxied, call is-equal, read(code), code 1
   save extension, call answer-path-extension, read path
@@ -277,6 +395,75 @@ task build-wire-response
       bind body, call from-text, read out
       bind omit-body, read is-head
 
+# Run a Term `stream-producer` against the Rust hyper channel callbacks, closing
+# cleanly on exception.
+task run-rust-stream
+  mark private
+  mark async
+  mark roam
+  take producer, like stream-producer
+  take write-fn
+    like task
+      take chunk, like text
+      like void
+  take flush-fn
+    like task
+      like void
+  take close-fn
+    like task
+      like void
+  take on-close-fn
+    like task
+      take handler
+        like task
+          like void
+      like void
+
+  like void
+
+  save writer
+    make stream-writer
+      bind write, read write-fn
+      bind flush, read flush-fn
+      bind close, read close-fn
+      bind on-close, read on-close-fn
+      bind closed, false
+  call on-close-fn
+    task sync-closed
+      like void
+      save writer/closed, true
+  fork
+    mark unsafe
+    call producer/start, read(writer), wait true
+  halt take
+    take problem
+    read problem
+    call stream-close, read writer
+
+# Build a Term `request` for an incoming WebSocket upgrade handshake.
+task build-ws-request
+  mark private
+  take method, like text
+  take path, like text
+  take query
+    like hash
+      like text
+      like text
+  take headers
+    like hash
+      like text
+      like text
+
+  like request
+
+  send back
+    make request
+      bind method, read method
+      bind path, read path
+      bind body, text ''
+      bind headers, read headers
+      bind query, read query
+
 # Start the native Rust HTTP/1.1 server on `0.0.0.0:port`.
 task serve
   take server, like server
@@ -287,17 +474,83 @@ task serve
     text '0.0.0.0'
     read port
 
+# Start the native Rust HTTP/1.1 + WebSocket server on `0.0.0.0:port`.
+task serve-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  call serve-host-with-websockets
+    read server
+    text '0.0.0.0'
+    read port
+    read ws-handlers
+
 # Start the native Rust HTTP/1.1 server on an explicit `host` and `port`.
 task serve-host
   take server, like server
   take host, like text
   take port, like u16
 
+  save no-ws, like list, like websocket-handler
+    make list
+  call serve-host-with-websockets, read(server), read(host), read(port), read no-ws
+
+# Start the native Rust HTTP/1.1 + WebSocket server on an explicit `host` and `port`.
+task serve-host-with-websockets
+  take server, like server
+  take host, like text
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  call serve-async-host
+    bind host, read host
+    bind port, read port
+    bind ws-handlers, read ws-handlers
+    bind handler
+      task dispatch-sync-router
+        mark async
+        take req, like request
+
+        like response
+
+        save answer, call handle-request, read(server), read req
+
+        fork test
+          hook test
+            call and
+              call is-equal, read(req/method), text 'HEAD'
+              call is-equal, read(answer/status), code 404
+          hook hold
+            save get-req
+              make request
+                bind method, text 'GET'
+                bind path, read req/path
+                bind body, read req/body
+                bind headers, read req/headers
+                bind query, read req/query
+            save answer, call handle-request, read(server), read get-req
+        send back, read answer
+
+# Start an async Tokio + hyper 1 HTTP/1.1 server on `host:port` dispatching every
+# request to async `handler`, supporting both plain and live streamed responses as
+# well as `tokio-tungstenite` WebSocket upgrades on `ws-handlers`.
+task serve-async-host
+  take host, like text
+  take port, like u16
+  take handler
+    like task
+      mark async
+      take req, like request
+      like response
+  take ws-handlers, like list, like websocket-handler
+
   call rust-http-listen
     bind host, read host
     bind port, read port
     bind dispatch
       task on-incoming
+        mark async
         take method, like text
         take path, like text
         take query
@@ -332,20 +585,14 @@ task serve-host
             bind body, read body-text
             bind headers, read headers
             bind query, read query
-        save answer, call handle-request, read(server), read req
-
-        fork test
-          hook test
-            call and
-              call is-equal, read(method), text 'HEAD'
-              call is-equal, read(answer/status), code 404
-          hook hold
-            save get-req
-              make request
-                bind method, text 'GET'
-                bind path, read path
-                bind body, read body-text
-                bind headers, read headers
-                bind query, read query
-            save answer, call handle-request, read(server), read get-req
+        save answer, call handler, read(req), wait true
         send back, call build-wire-response, read(method), read(path), read answer
+    bind start-stream, read run-rust-stream
+    bind ws-handlers, read ws-handlers
+    bind match-ws, read find-websocket-handler
+    bind make-ws-req, read build-ws-request
+    bind ws-open, read open-rust-websocket
+    bind ws-text, read dispatch-websocket-message
+    bind ws-bin, read dispatch-websocket-binary
+    bind ws-close, read dispatch-websocket-close
+    bind ws-err, read dispatch-websocket-error

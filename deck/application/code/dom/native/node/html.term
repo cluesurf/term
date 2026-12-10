@@ -18,6 +18,7 @@ load @term/base/list
   find list
   find push
   find join
+  find contains
 
 load @term/base/maybe
   find maybe
@@ -28,6 +29,7 @@ load @term/base/text
   find trim
 
 load ./view
+  find view
   find page-element
 
 # one attribute, style or meta tag, a name and its value. Not the stdlib `pair`
@@ -39,6 +41,22 @@ form page-pair
   link name, like text
   link value, like text
 
+# One pending async SSR Suspense boundary registered during the initial render pass.
+# Resolved concurrently during streaming SSR and flushed out-of-order as an
+# XSS-safe `<template id="term-r-N">...</template><script>...</script>` swap chunk.
+form suspense-boundary
+  link id, like number
+  link resolve
+    like task
+      mark async
+      like text
+      halt exception
+  link on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+
 # what the matched route set for this request, drained by the shell and the host.
 # One per request inside
 # `with-render-scope`, falling back to `fallback-stash` when called outside a scope
@@ -49,6 +67,9 @@ form html-stash
   link proxy, like text
   link status, like maybe, like number
   link data, like text
+  link stylesheets, like list, like text
+  link next-suspense-id, like number
+  link pending-boundaries, like list, like suspense-boundary
 
 task make-stash
   like html-stash
@@ -60,6 +81,9 @@ task make-stash
       bind proxy, text ''
       bind status, make none
       bind data, text ''
+      bind stylesheets, make list
+      bind next-suspense-id, code 0
+      bind pending-boundaries, make list
 
 host fallback-stash, call make-stash
 
@@ -118,14 +142,15 @@ task with-render-scope
       wait true
 
 # what is read once per process: the asset manifest (the parsed
-# `build/asset-manifest.json`, or null with none) and the
-# import map's script tag
+# `build/asset-manifest.json`, or null with none), the import map's script tag,
+# and any process-configured default stylesheets
 form html-memo
   mark shared
   link manifest-read, like boolean
   link manifest, like dynamic
   link import-map-read, like boolean
   link import-map, like text
+  link default-stylesheets, like list, like text
 
 host memo
   make html-memo
@@ -133,6 +158,7 @@ host memo
     bind manifest, call host-null
     bind import-map-read, false
     bind import-map, text ''
+    bind default-stylesheets, make list
 
 # ---- the host's answers ----
 # the HTML mode asked for: `TERM_HTML` since the Seed rename, the `SEED_` spelling
@@ -241,9 +267,8 @@ task pretty-wanted
 
 host pretty, call pretty-wanted
 
-# dev live reload: a small inline poller of `/base/__id` (bumped on every style
-# rebuild) that reloads the page when it
-# changes. Dev only
+# dev live reload: event-driven EventSource('/__hmr') hook for CSS hot-swap,
+# build-error overlay, and full reloads. Dev only.
 host development, call not, call is-production
 
 # ---- the stash ----
@@ -298,6 +323,126 @@ task reset-meta
   save active/title, make none
   save active/meta, make list
   save active/data, text ''
+  save active/stylesheets, make list
+
+# Register a process-wide stylesheet (logical asset path like `style/theme.css`
+# or absolute URL like `/assets/app.css`) included on every rendered document.
+task register-stylesheet
+  take href, like text
+
+  fork test
+    hook test
+      call and
+        call is-unequal, read(href), text ''
+        call not, call contains, read(memo/default-stylesheets), read href
+    hook hold
+      call push
+        bind list, read memo/default-stylesheets
+        bind item, read href
+
+# Clear all process-wide registered stylesheets (restoring default `style/look.css`
+# fallback when no per-request stylesheets are added).
+task clear-registered-stylesheets
+  save memo/default-stylesheets, make list
+
+# Add a per-request stylesheet for the active SSR render scope.
+task add-stylesheet
+  take href, like text
+
+  save active, call current-stash
+  fork test
+    hook test
+      call and
+        call is-unequal, read(href), text ''
+        call not, call contains, read(active/stylesheets), read href
+    hook hold
+      call push
+        bind list, read active/stylesheets
+        bind item, read href
+
+# Replace the per-request stylesheet list for the active SSR render scope.
+task set-stylesheets
+  take hrefs, like list, like text
+
+  save active, call current-stash
+  save next, like list, like text
+    make list
+  walk list, read hrefs
+    hook next
+      take site, name href
+      fork test
+        hook test
+          call and
+            call is-unequal, read(href), text ''
+            call not, call contains, read(next), read href
+        hook hold
+          call push
+            bind list, read next
+            bind item, read href
+  save active/stylesheets, read next
+
+# Resolve a stylesheet entry to its `<link>` `href`: explicit `/` or `http(s)://`
+# URLs pass through as given; logical asset paths resolve through `asset-url`.
+task resolve-stylesheet-href
+  take entry, like text
+
+  like text
+
+  fork test
+    hook test
+      call or
+        call starts-with, read(entry), text '/'
+        call or
+          call starts-with, read(entry), text 'http://'
+          call starts-with, read(entry), text 'https://'
+    hook hold
+      send back, read entry
+  send back, call asset-url, read entry
+
+# Build `<link rel="stylesheet" href="...">` tags from configured + per-request
+# stylesheets, defaulting to `style/look.css` when none are registered.
+task active-stylesheet-tags
+  like list, like text
+
+  save active, call current-stash
+  save hrefs, like list, like text
+    make list
+
+  walk list, read memo/default-stylesheets
+    hook next
+      take site, name entry
+      fork test
+        hook test, call not, call contains, read(hrefs), read entry
+        hook hold
+          call push
+            bind list, read hrefs
+            bind item, read entry
+  walk list, read active/stylesheets
+    hook next
+      take site, name entry
+      fork test
+        hook test, call not, call contains, read(hrefs), read entry
+        hook hold
+          call push
+            bind list, read hrefs
+            bind item, read entry
+  fork test
+    hook test, call is-equal, read(hrefs/length), code 0
+    hook hold
+      call push
+        bind list, read hrefs
+        bind item, call asset-url, text 'style/look.css'
+  save out, like list, like text
+    make list
+  walk list, read hrefs
+    hook next
+      take site, name entry
+      save resolved, call resolve-stylesheet-href, read entry
+      call push
+        bind list, read out
+        bind item
+          text '<link rel="stylesheet" href="{escape-attribute(resolved)}">'
+  send back, read out
 
 # stash serialized initial route data for client hydration (<script
 # id="__term_data__" type="application/json">)
@@ -385,6 +530,304 @@ task escape-script-json
   like text
 
   send back, call escape-script-json-host, read raw
+
+# Neutralize `</template` and `<script`/`</script` tags (case-insensitively) so
+# resolved Suspense chunks can never break out of `<template id="term-r-N">` or
+# inject executable script blocks.
+bind sanitize-template-html-host, take value, like text
+  like text
+  case node
+    text 'String($value ?? \'\').replace(/<\\s*\\/\\s*template/gi, \'&lt;/template\').replace(/<\\s*\\/\\s*script/gi, \'&lt;/script\').replace(/<\\s*script(?=\\s|>|\\/)/gi, \'&lt;script\')'
+  case cloudflare
+    text 'String($value ?? \'\').replace(/<\\s*\\/\\s*template/gi, \'&lt;/template\').replace(/<\\s*\\/\\s*script/gi, \'&lt;/script\').replace(/<\\s*script(?=\\s|>|\\/)/gi, \'&lt;script\')'
+
+task sanitize-template-html
+  take raw, like text
+
+  like text
+
+  send back, call sanitize-template-html-host, read raw
+
+# ---- streaming SSR Suspense boundaries ----
+# Register an async Suspense boundary on the active render scope and return its
+# monotonic integer boundary id `N`.
+task register-suspense-boundary
+  take resolve
+    like task
+      mark async
+      like text
+      halt exception
+  take on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+
+  like number
+
+  save active, call current-stash
+  save next-id, call add, read(active/next-suspense-id), code 1
+  save active/next-suspense-id, read next-id
+
+  call push
+    bind list, read active/pending-boundaries
+    bind item
+      make suspense-boundary
+        bind id, read next-id
+        bind resolve, read resolve
+        bind on-error, read on-error
+  send back, read next-id
+
+# Emit the initial placeholder markup for pending Suspense boundary `id`:
+# `<template id="term-s-N"></template><div id="term-b-N" data-term-suspense="pending">...</div>`.
+task suspense-placeholder
+  take id, like number
+  take fallback-html, like text
+
+  like text
+
+  send back
+    text '<template id="term-s-{id}"></template><div id="term-b-{id}" data-term-suspense="pending">{fallback-html}</div>'
+
+# Emit the out-of-order resolution swap chunk for Suspense boundary `id`:
+# `<template id="term-r-N">...</template><script>...</script>` with XSS-safe
+# template escaping and zero user-data interpolation into JS strings.
+task suspense-swap-chunk
+  take id, like number
+  take resolved-html, like text
+
+  like text
+
+  save safe-html, call sanitize-template-html, read resolved-html
+
+  send back
+    text '<template id="term-r-{id}">{safe-html}</template><script>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
+
+# Build an in-memory DOM node wrapper (`view`) without circular dependency on `./dom`.
+task make-html-node
+  mark private
+
+  take tag, like text
+  take attrs, like list, like page-pair
+  take kids, like list, like view
+
+  like view
+
+  save out
+    make view
+      bind handle
+        make page-element
+          bind tag, read tag
+          bind text, text ''
+          bind value, text ''
+          bind attributes, read attrs
+          bind styles, make list
+          bind classes, make list
+          bind children, read kids
+          bind listeners, make list
+          bind parent, make none
+  walk list, read kids
+    hook next
+      take site, name child
+      save child/handle/parent, make some, bind value, read out
+  send back, read out
+
+# Register a pending Suspense view boundary during SSR: returns a real placeholder
+# DOM subtree containing `<template id="term-s-N"></template>` and
+# `<div id="term-b-N" data-term-suspense="pending">{fallback}</div>`, and queues
+# `resolve-view` to flush its out-of-order swap chunk as soon as it resolves.
+task register-suspense-view
+  take fallback-view, like view
+  take resolve-view
+    like task
+      mark async
+      like view
+      halt exception
+  take failed-view
+    like task
+      take message, like text
+      like view
+      halt exception
+
+  like view
+
+  save id
+    call register-suspense-boundary
+      bind resolve
+        task resolve-to-html
+          mark async
+          like text
+          save ready-node, call resolve-view, wait true
+          send back, call compact-node, read ready-node/handle
+      bind on-error
+        task error-to-html
+          take message, like text
+          like text
+          save err-node, call failed-view, read message
+          send back, call compact-node, read err-node/handle
+  save tpl-attrs, like list, like page-pair
+    make list
+  call push
+    bind list, read tpl-attrs
+    bind item
+      make page-pair
+        bind name, text 'id'
+        bind value, text 'term-s-{id}'
+  save tpl-node
+    call make-html-node
+      bind tag, text 'template'
+      bind attrs, read tpl-attrs
+      bind kids, make list
+
+  save box-attrs, like list, like page-pair
+    make list
+  call push
+    bind list, read box-attrs
+    bind item
+      make page-pair
+        bind name, text 'id'
+        bind value, text 'term-b-{id}'
+  call push
+    bind list, read box-attrs
+    bind item
+      make page-pair
+        bind name, text 'data-term-suspense'
+        bind value, text 'pending'
+  save box-kids, like list, like view
+    make list
+  call push
+    bind list, read box-kids
+    bind item, read fallback-view
+  save box-node
+    call make-html-node
+      bind tag, text 'div'
+      bind attrs, read box-attrs
+      bind kids, read box-kids
+
+  save slot-attrs, like list, like page-pair
+    make list
+  call push
+    bind list, read slot-attrs
+    bind item
+      make page-pair
+        bind name, text 'data-term-suspense-slot'
+        bind value, text '{id}'
+  save slot-kids, like list, like view
+    make list
+  call push
+    bind list, read slot-kids
+    bind item, read tpl-node
+  call push
+    bind list, read slot-kids
+    bind item, read box-node
+  send back
+    call make-html-node
+      bind tag, text 'span'
+      bind attrs, read slot-attrs
+      bind kids, read slot-kids
+
+# Streaming SSR `render-gate` companion: mounts `ready` or `failed` immediately
+# when already settled, or emits a `<template id="term-s-N">` / `<div id="term-b-N">`
+# fallback placeholder and registers the async boundary when `status()` is `pending`.
+task stream-gate
+  take host, like view
+  take status
+    like task
+      like text
+      halt exception
+  take pending
+    like task
+      like view
+      halt exception
+  take failed
+    like task
+      like view
+      halt exception
+  take ready
+    like task
+      like view
+      halt exception
+  take await-ready
+    like task
+      mark async
+      like void
+      halt exception
+
+  like void
+
+  save state, text 'error'
+  fork
+    mark unsafe
+    save state, call status
+  halt take
+    take problem
+    read problem
+    save state, text 'error'
+
+  save mounted
+    call make-html-node
+      bind tag, text 'span'
+      bind attrs, make list
+      bind kids, make list
+  fork test
+    hook test, call is-equal, read(state), text 'pending'
+    hook hold
+      save fallback, call pending
+      save mounted
+        call register-suspense-view
+          bind fallback-view, read fallback
+          bind resolve-view
+            task resolve-gate
+              mark async
+              like view
+              call await-ready, wait true
+              save next-state, text 'error'
+              fork
+                mark unsafe
+                save next-state, call status
+              halt take
+                take err
+                read err
+                save next-state, text 'error'
+              fork test
+                hook test, call is-equal, read(next-state), text 'error'
+                hook hold
+                  send back, call failed
+              send back, call ready
+          bind failed-view
+            task fail-gate
+              take message, like text
+              like view
+              read message
+              send back, call failed
+    hook miss
+      fork test
+        hook test, call is-equal, read(state), text 'error'
+        hook hold
+          save mounted, call failed
+        hook miss
+          save mounted, call ready
+  call push
+    bind list, read host/handle/children
+    bind item, read mounted
+  save mounted/handle/parent, make some, bind value, read host
+
+# Return whether any pending Suspense boundaries are registered in the current scope.
+task has-suspense-boundaries
+  like boolean
+
+  save active, call current-stash
+  send back, call is-above, read(active/pending-boundaries/length), code 0
+
+# Drain all pending Suspense boundaries from the current render scope.
+task take-suspense-boundaries
+  like list, like suspense-boundary
+
+  save active, call current-stash
+  save out, read active/pending-boundaries
+  save active/pending-boundaries, make list
+  save active/next-suspense-id, code 0
+  send back, read out
 
 # the elements with no end tag and no children
 host void-tags
@@ -650,14 +1093,23 @@ task import-map-script
     save memo/import-map, text ''
   send back, read memo/import-map
 
+# Event-driven development HMR client script subscribing to `EventSource('/__hmr')`.
+# Handles `css-update` (live stylesheet hot-swap without page reload), `error` /
+# `clear-error` (XSS-safe textContent overlay), `reload` (full refresh), and
+# bounded exponential-backoff reconnection on drop. Zero polling loops.
+task hmr-client-script
+  like text
+
+  send back
+    text '<script>(function()\{var es,delay=500,timer,dead=false;function rmErr()\{var el=document.getElementById("__term_hmr_error__");if(el&&el.parentNode)el.parentNode.removeChild(el);\}function showErr(msg)\{rmErr();var box=document.createElement("div");box.id="__term_hmr_error__";box.setAttribute("role","alert");box.style.cssText="position:fixed;inset:16px;z-index:2147483647;background:#18181b;color:#fafafa;padding:20px;border-radius:4px;overflow:auto;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap";var btn=document.createElement("button");btn.type="button";btn.textContent="Dismiss";btn.style.cssText="float:right;background:#27272a;color:#fafafa;border:0;padding:4px 10px;border-radius:4px;cursor:pointer";btn.onclick=rmErr;var pre=document.createElement("pre");pre.style.margin="0";pre.textContent=String(msg||"Build error");box.appendChild(btn);box.appendChild(pre);(document.body||document.documentElement).appendChild(box);\}function swapCss(href,ver)\{var links=document.querySelectorAll("link[rel=stylesheet]");var bust=encodeURIComponent(String(ver||Date.now()));for(var i=0;i<links.length;i++)\{var link=links[i];var cur=link.getAttribute("href")||"";var base=cur.split("?")[0];if(href&&base!==href&&cur!==href&&!base.endsWith(href))continue;var next=link.cloneNode();next.setAttribute("href",base+"?v="+bust);next.onload=(function(old)\{return function()\{if(old.parentNode)old.parentNode.removeChild(old);\}\})(link);link.parentNode.insertBefore(next,link.nextSibling);\}\}function handle(type,raw)\{var data=raw;if(typeof raw==="string")\{try\{data=JSON.parse(raw);\}catch(e)\{data=\{message:raw\};\}\}var kind=type||(data&&data.type)||"";if(kind==="css-update")\{rmErr();swapCss(data&&data.href,data&&data.version);\}else if(kind==="error")\{showErr((data&&data.message)||raw);\}else if(kind==="clear-error")\{rmErr();\}else if(kind==="reload")\{location.reload();\}\}function connect()\{if(dead||typeof EventSource!=="function")return;try\{es=new EventSource("/__hmr");\}catch(e)\{schedule();return;\}es.onopen=function()\{delay=500;\};es.onmessage=function(ev)\{handle("",ev.data);\};es.addEventListener("css-update",function(ev)\{handle("css-update",ev.data);\});es.addEventListener("error",function(ev)\{if(ev&&typeof ev.data==="string"&&ev.data)handle("error",ev.data);\});es.addEventListener("clear-error",function()\{handle("clear-error","");\});es.addEventListener("reload",function()\{handle("reload","");\});es.onerror=function()\{if(es)\{try\{es.close();\}catch(e)\{\}es=null;\}schedule();\};\}function schedule()\{if(dead||timer)return;timer=setTimeout(function()\{timer=null;connect();\},delay);delay=Math.min(5000,delay*2);\}window.addEventListener("beforeunload",function()\{dead=true;if(timer)clearTimeout(timer);if(es)try\{es.close();\}catch(e)\{\}\});connect();\})()</script>'
+
 task dev-reload-script
   like text
 
   fork test
     hook test, read development
     hook hold
-      send back
-        text '<script>(function()\{var id;function p()\{fetch("/base/__id",\{cache:"no-store"\}).then(function(r)\{return r.text()\}).then(function(t)\{if(id===undefined)\{id=t\}else if(t!==id)\{location.reload()\}\}).catch(function()\{\})\}setInterval(p,500)\})()</script>'
+      send back, call hmr-client-script
   send back, text ''
 
 # one <meta> tag: og:* and article:* by `property=` (Open Graph), the rest
@@ -681,13 +1133,10 @@ task meta-tag
   send back
     text '\<meta {attribute}="{escape-attribute(name)}" content="{escape-attribute(content)}">'
 
-# the whole response: the stylesheet linked as an external file, the client bundle
-# as a module script (both served by
-# the host's static `/base/` route), and the route's title and meta drained into the
-# <head>, the stash cleared for the
-# next request
-task document-shell
-  take body, like text
+# Emit the opening document shell through `<body data-term-ssr="1">`, draining
+# title, meta tags, configured + per-request stylesheets, import map, initial
+# hydration JSON, module script, and dev HMR hook. Used as Chunk 1 of streaming SSR.
+task document-shell-head
   take fallback-title, like text
     fall ''
   take icon, like text
@@ -695,7 +1144,7 @@ task document-shell
 
   like text
 
-  save style-href, call asset-url, text 'style/look.css'
+  save style-tags, call active-stylesheet-tags
   save script-src, call asset-url, text 'boot.js'
   save import-map, call import-map-script
   save active, call current-stash
@@ -747,17 +1196,7 @@ task document-shell
     hook test, call not, read pretty
     hook hold
       send back
-        text '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}\<link rel="stylesheet" href="{style-href}">{import-map}{data-tag}\<script type="module" src="{script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1">{body}\</body></html>'
-  # the body indented two more levels, so it nests under <body>
-  save body-lines, make list
-  save body-parts, call split, read(body), text '\n'
-
-  walk list, read body-parts
-    hook next
-      take site, name line
-      call push
-        bind list, read body-lines
-        bind item, text '    {line}'
+        text '\<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{import-map}{data-tag}\<script type="module" src="{script-src}"></script>{dev-reload-script()}\</head><body data-term-ssr="1">'
   save lines, make list
 
   call push
@@ -794,9 +1233,12 @@ task document-shell
       call push
         bind list, read lines
         bind item, text '    {tag}'
-  call push
-    bind list, read lines
-    bind item, text '    <link rel="stylesheet" href="{style-href}">'
+  walk list, read style-tags
+    hook next
+      take site, name style-tag
+      call push
+        bind list, read lines
+        bind item, text '    {style-tag}'
   fork test
     hook test, call is-unequal, read(import-map), text ''
     hook hold
@@ -824,13 +1266,46 @@ task document-shell
   call push
     bind list, read lines
     bind item, text '  <body data-term-ssr="1">'
-  call push
-    bind list, read lines
-    bind item, call join, read(body-lines), text '\n'
-  call push
-    bind list, read lines
-    bind item, text '  </body>'
-  call push
-    bind list, read lines
-    bind item, text '\</html>'
-  send back, call join, read(lines), text '\n'
+  send back, text '{join(lines, '\n')}\n'
+
+# Emit the closing document tail (`</body></html>`).
+task document-shell-tail
+  like text
+
+  fork test
+    hook test, call not, read pretty
+    hook hold
+      send back, text '</body></html>'
+  send back, text '\n  </body>\n</html>'
+
+# the whole response: configured/per-request stylesheets linked as external files,
+# the client bundle as a module script (both served by the host's static `/base/`
+# route), and the route's title and meta drained into the <head>, the stash
+# cleared for the next request
+task document-shell
+  take body, like text
+  take fallback-title, like text
+    fall ''
+  take icon, like text
+    fall ''
+
+  like text
+
+  save head, call document-shell-head, read(fallback-title), read icon
+  save tail, call document-shell-tail
+
+  fork test
+    hook test, call not, read pretty
+    hook hold
+      send back, text '{head}{body}{tail}'
+  # the body indented two more levels, so it nests under <body>
+  save body-lines, make list
+  save body-parts, call split, read(body), text '\n'
+
+  walk list, read body-parts
+    hook next
+      take site, name line
+      call push
+        bind list, read body-lines
+        bind item, text '    {line}'
+  send back, text '{head}{join(body-lines, '\n')}{tail}'

@@ -14,6 +14,15 @@ load ../../http
   find response
   find header-pair
   find handle-request
+  find stream-writer
+  find stream-producer
+  find stream-close
+
+load ../../websocket
+  find websocket-handler
+
+load ./websocket
+  find attach-websocket-upgrade
 
 load ../answer-kind
   find answer-path-extension
@@ -40,13 +49,14 @@ host tree-code-limit, code 67108864
 host tree-code-pack-above, code 256
 
 # a node:http server answering every request through `run`, listening on `port`
+# (returns the `http.Server` handle so WebSocket upgrades can attach to it)
 bind node-listen
   take run
     like task
       take incoming, like dynamic
       take outgoing, like dynamic
   take port, like number
-  like void
+  like dynamic
   case node
     text '(process.getBuiltinModule(\'node:http\') as typeof import(\'node:http\')).createServer($run).listen($port)'
 
@@ -244,6 +254,42 @@ bind node-write, take outgoing, like dynamic
   case node
     text '((outgoing: \{ req?: \{ method?: string \}; writeHead: (status: number, headers: Record<string, string | string[]>) => void; end: (body?: string | Uint8Array) => void \}, status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>, given: string | Uint8Array | null): void => \{ const body = outgoing.req?.method === \'HEAD\' ? null : given; const record: Record<string, string | string[]> = \{\}; const pushHeader = (name: string, value: string): void => \{ const lower = name.toLowerCase(); const found = Object.keys(record).find((k) => k.toLowerCase() === lower); if (found !== undefined) \{ const prev = record[found]!; record[found] = Array.isArray(prev) ? [...prev, value] : [prev, value] \} else \{ record[name] = value \} \}; for (const [name, value] of headers) record[name] = value; for (const pair of extra) pushHeader(pair.name, pair.value); if (body !== null && !Object.keys(record).some((name) => name.toLowerCase() === \'content-length\')) record[\'content-length\'] = String(typeof body === \'string\' ? Buffer.byteLength(body) : body.byteLength); outgoing.writeHead(status, record); if (body === null) outgoing.end(); else outgoing.end(body) \})($outgoing, $status, $headers, $extra, $body)'
 
+# Flush headers immediately without `Content-Length` and stream UTF-8 chunks live
+# via `res.write` / `res.flushHeaders?.()`, wiring `req.on('close')` and
+# `res.on('close')` to `on-close` for disconnect cleanup.
+bind node-write-stream
+  take incoming, like dynamic
+  take outgoing, like dynamic
+  take status, like number
+  take headers
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  take run-producer
+    like task
+      mark async
+      take write-fn
+        like task
+          take chunk, like text
+          like void
+      take flush-fn
+        like task
+          like void
+      take close-fn
+        like task
+          like void
+      take on-close-fn
+        like task
+          take handler
+            like task
+              like void
+          like void
+      like void
+  like void
+  case node
+    text '((incoming: any, outgoing: any, status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>, runProducer: any): void => \{ const record: Record<string, string | string[]> = \{\}; const pushHeader = (name: string, value: string): void => \{ const lower = name.toLowerCase(); const found = Object.keys(record).find((k) => k.toLowerCase() === lower); if (found !== undefined) \{ const prev = record[found]!; record[found] = Array.isArray(prev) ? [...prev, value] : [prev, value]; \} else \{ record[name] = value; \} \}; for (const [name, value] of headers) \{ if (name.toLowerCase() !== \'content-length\') record[name] = value; \} for (const pair of extra) \{ if (pair.name.toLowerCase() !== \'content-length\') pushHeader(pair.name, pair.value); \} const ctKey = Object.keys(record).find((k) => k.toLowerCase() === \'content-type\'); const ctVal = ctKey ? String(record[ctKey]).toLowerCase() : \'\'; if (ctVal.includes(\'text/event-stream\')) \{ if (!Object.keys(record).some((k) => k.toLowerCase() === \'cache-control\')) record[\'Cache-Control\'] = \'no-cache, no-transform\'; if (!Object.keys(record).some((k) => k.toLowerCase() === \'connection\')) record[\'Connection\'] = \'keep-alive\'; \} outgoing.writeHead(status, record); if (typeof outgoing.flushHeaders === \'function\') outgoing.flushHeaders(); if (incoming?.method === \'HEAD\') \{ outgoing.end(); return; \} let closed = false; let notified = false; const closeHandlers: Array<() => void> = []; const notifyClose = (): void => \{ if (notified) return; notified = true; closed = true; for (const fn of closeHandlers.splice(0)) \{ try \{ fn(); \} catch \{\} \} \}; if (typeof incoming?.on === \'function\') incoming.on(\'close\', notifyClose); if (typeof outgoing?.on === \'function\') outgoing.on(\'close\', notifyClose); const writeFn = (chunk: string): void => \{ if (!closed && !outgoing.writableEnded) \{ try \{ outgoing.write(chunk); \} catch \{ notifyClose(); \} \} \}; const flushFn = (): void => \{ if (!closed && !outgoing.writableEnded) \{ if (typeof outgoing.flush === \'function\') outgoing.flush(); else if (typeof outgoing.flushHeaders === \'function\') outgoing.flushHeaders(); \} \}; const closeFn = (): void => \{ closed = true; notifyClose(); if (!outgoing.writableEnded) \{ try \{ outgoing.end(); \} catch \{\} \} \}; const onCloseFn = (fn: () => void): void => \{ if (notified) \{ try \{ fn(); \} catch \{\} \} else \{ closeHandlers.push(fn); \} \}; Promise.resolve().then(() => runProducer(writeFn, flushFn, closeFn, onCloseFn)).catch(() => closeFn()); \})($incoming, $outgoing, $status, $headers, $extra, $run-producer)'
+
 # the dev header alone, or nothing in production
 task dev-headers
   mark private
@@ -302,13 +348,32 @@ task serve
   take server, like server
   take port, like u16
 
-  call node-listen
-    task on-incoming
-      take incoming, like dynamic
-      take outgoing, like dynamic
+  save handle
+    call node-listen
+      task on-incoming
+        take incoming, like dynamic
+        take outgoing, like dynamic
 
-      tick answer-incoming, read(server), read(incoming), read outgoing
-    read port
+        tick answer-incoming, read(server), read(incoming), read outgoing
+      read port
+  read handle
+
+# Start the Node HTTP server on `port` and attach `ws` WebSocket upgrade routes
+# onto the same `node:http` server's `'upgrade'` event.
+task serve-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  save handle
+    call node-listen
+      task on-incoming
+        take incoming, like dynamic
+        take outgoing, like dynamic
+
+        tick answer-incoming, read(server), read(incoming), read outgoing
+      read port
+  call attach-websocket-upgrade, read(handle), read ws-handlers
 
 # one request answered. A raise anywhere is answered 500, as hono's error handler
 # answered it
@@ -432,7 +497,7 @@ task answer-request
               bind body, read body
               bind headers, read headers
               bind query, call node-url-query, read url
-      call write-answer, read(outgoing), read(path), read(headers), read answer
+      call write-answer, read(incoming), read(outgoing), read(path), read(headers), read answer
       call node-log-request
         read method
         read path
@@ -441,12 +506,77 @@ task answer-request
           call node-now-ms
           read started
 
-# the answer written the way the shim chose: tree/code, a typed body, the proxy, a
-# redirect, an asset, a page, or text
+# Run a `stream-producer` against live Node write/flush/close/on-close callbacks,
+# closing the stream cleanly if the producer raises.
+task start-node-stream
+  mark private
+
+  take incoming, like dynamic
+  take outgoing, like dynamic
+  take status, like number
+  take headers
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  take producer, like stream-producer
+
+  like void
+
+  call node-write-stream
+    bind incoming, read incoming
+    bind outgoing, read outgoing
+    bind status, read status
+    bind headers, read headers
+    bind extra, read extra
+    bind run-producer
+      task run-prod
+        mark async
+        take write-fn
+          like task
+            take chunk, like text
+            like void
+        take flush-fn
+          like task
+            like void
+        take close-fn
+          like task
+            like void
+        take on-close-fn
+          like task
+            take handler
+              like task
+                like void
+            like void
+
+        like void
+
+        save writer
+          make stream-writer
+            bind write, read write-fn
+            bind flush, read flush-fn
+            bind close, read close-fn
+            bind on-close, read on-close-fn
+            bind closed, false
+        call on-close-fn
+          task sync-closed
+            like void
+            save writer/closed, true
+        fork
+          mark unsafe
+          call producer/start, read(writer), wait true
+        halt take
+          take problem
+          read problem
+          call stream-close, read writer
+
+# the answer written the way the shim chose: live stream, tree/code, a typed body,
+# the proxy, a redirect, an asset, a page, or text
 task write-answer
   mark private
 
   mark async
+  take incoming, like dynamic
   take outgoing, like dynamic
   take path, like text
   take asked
@@ -459,6 +589,23 @@ task write-answer
   save code, read answer/status
   save given, read answer/headers
   save extra, read answer/extra-headers
+
+  # streaming response (live SSE, chunked HTML SSR, or custom chunk producer)
+  sift answer/stream
+    case some
+      link producer
+      save sent, call with-dev, read given
+      call start-node-stream
+        read incoming
+        read outgoing
+        read code
+        read sent
+        read extra
+        read producer
+      send back
+    case none
+      read code
+
   save redirect, call answer-is-redirect, read code
   save proxied, call is-equal, read(code), code 1
   save extension, call answer-path-extension, read path

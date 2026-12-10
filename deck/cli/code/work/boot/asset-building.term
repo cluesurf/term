@@ -22,10 +22,33 @@ load @term/cli/boot-plan
 load @term/compiler/term/hash
   find hash-text
 
+load @term/base/list
+  find list
+  find get, name list-get
+  find join, name list-join
+  find sort
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/hash
+  find hash
+  find set, name hash-set
+  find has, name hash-has
+  find entries, name hash-entries
+
+load @term/base/pair
+  find pair
+
 load @term/base/text
   find ends-with
+  find starts-with
   find substring
   find char-count
+  find char-at
+  find contains, name text-contains
+  find split
 
 load @term/cli/work/output/printer
   find count
@@ -37,6 +60,24 @@ load @term/cli/work/output/printer
 
 load @term/compiler/parser/diagnostic
   find diagnostic
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find node
+  find parse
+  find root-node
+
+load @term/compiler/compile/look-css
+  find check-look
+  find compile-look-css-scoped
+  find scoped-look
+  find head-name
+  find arg-name
+
+load @term/compiler/compile/side-files
+  find is-look-tree
 
 load @term/cli/work/output/diagnostic-report
   find problem-entry
@@ -52,6 +93,7 @@ load @term/base/file/blocking
   find write-path
   find list, name list-folder
   find path-entry
+  find entry-kind
 
 load @term/base/file/directory
   find make, name make-folder
@@ -61,6 +103,7 @@ load @term/base/file/remove
 
 load @term/base/path
   find join, name path-join
+  find relative-path
 
 load @term/base/time
   find now, name clock-now
@@ -68,8 +111,11 @@ load @term/base/time
 load @term/base/json
   find parse, name json-parse
   find make-object, name json-object
+  find make-array, name json-array
+  find push-item, name json-push
   find set-field, name json-set
   find from-text, name json-text
+  find from-boolean, name json-boolean
   find is-object, name json-is-object
   find object-keys, name json-keys
   find field-text, name json-field-text
@@ -90,10 +136,6 @@ load @term/base/clock/timer
   find cancel-timer
   find timer
 
-load @term/compiler/compile/program-entry
-  find text-request
-  find compile-text
-
 # the style watcher's state, read by the watch loop, the debounce timer and the stop
 # function: the watcher once the
 # loop opened it, the timer while one is set, and whether the stop came
@@ -107,6 +149,44 @@ form style-watch
 form hashed-asset
   link logical, like text
   link hashed, like text
+
+# one discovered look stylesheet in the project
+form look-sheet-entry
+  link file, like text
+  link relative, like text
+  link logical, like text
+  link scoped, like boolean
+  link scope-key, like text
+
+# one compiled stylesheet output with its optional module scope and class map
+form style-sheet-output
+  link file, like text
+  link logical, like text
+  link scope, like text
+  link class-map
+    like hash
+      like text
+      like text
+
+# one diagnostic produced while validating a look stylesheet
+form style-build-error
+  link file, like text
+  link diagnostic, like diagnostic
+  link source, like text
+
+# full summary of compiling all project look stylesheets
+form style-build-result
+  link ok, like boolean
+  link sheets, like list, like text
+  link outputs, like list, like style-sheet-output
+  link errors, like list, like style-build-error
+  link used-names, like list, like text
+  link purged, like boolean
+
+# candidate class tokens extracted from project views and helper code
+form scanned-look-names
+  link names, like list, like text
+  link scanned-files, like number
 
 # a text written whole, or a raise naming the file, where writeFileSync threw
 task write-asset-file
@@ -188,6 +268,55 @@ task hash-assets
     hold
       write-manifest(build-dir, manifest-file)
 
+# Collect every logical build asset to content-hash: the standard asset sources
+# (`style/look.css`, `boot.js`) plus every compiled `.css` stylesheet under
+# `build/style/`.
+task all-manifest-sources
+  take build-dir, like text
+
+  like list, like text
+
+  mark private
+
+  save out, make list
+  save seen
+    like hash
+      like text
+      like boolean
+    make hash
+  walk asset-sources()
+    take logical
+    fork test, not(hash-has(seen, logical))
+      hold
+        hash-set(seen, logical, true)
+        out/push(logical)
+  save style-dir, path-join(build-dir, 'style')
+
+  fork test, path-exists(style-dir)
+    hold
+      save extra, like list, like text
+        make list
+      fork
+        mark unsafe
+        walk list-folder(style-dir)
+          take entry, like path-entry
+          sift entry/kind
+            case file
+              fork test, ends-with(entry/name, '.css')
+                hold
+                  extra/push('style/{entry/name}')
+            miss save skip, 0
+      halt take
+        take problem
+        save ignored, problem
+      walk sort(extra, from-texts)
+        take logical
+        fork test, not(hash-has(seen, logical))
+          hold
+            hash-set(seen, logical, true)
+            out/push(logical)
+  back out
+
 task write-manifest
   take build-dir, like text
   take manifest-file, like text
@@ -198,7 +327,7 @@ task write-manifest
 
   save assets, make list
 
-  walk asset-sources()
+  walk all-manifest-sources(build-dir)
     take logical
     save file, path-join(build-dir, logical)
     fork test, path-exists(file)
@@ -244,8 +373,8 @@ task write-build-id
     take problem
     save ignored, problem
 
-# Locate the project's Look stylesheet folder in normalized order: `code/style`
-# (default), `view/style`, or legacy `site/style`.
+# Locate the project's primary Look stylesheet folder in normalized order:
+# `code/style` (default), `view/style`, or legacy `site/style`.
 task find-style-dir
   take app-dir, like text
 
@@ -270,30 +399,503 @@ task find-style-dir
       back site-style
   back ''
 
-# recompile every look stylesheet (`code/style/*.tree`, `view/style/*.tree`, or
-# legacy `site/style/*.tree`) to
-# `build/style/*.css`. Look files are self-contained, so they compile with no
-# resolver. A refused sheet is reported,
-# and its last good `.css` stays served
+task is-ignored-dir
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(name, 'build')
+      or(is-equal(name, 'node_modules'), or(is-equal(name, '.base'), or(is-equal(name, 'host'), or(is-equal(name, '.git'), or(is-equal(name, 'tmp'), is-equal(name, '.cache'))))))
+
+task is-term-source-file
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back or(ends-with(name, '.term'), ends-with(name, '.tree'))
+
+# Whether a project-relative path (with forward slashes) is a look stylesheet:
+# either `*.look.term` / `*.look.tree` anywhere, or any `.term`/`.tree` inside a
+# `style/` directory.
+task is-look-sheet-path
+  take rel, like text
+
+  like boolean
+
+  fork test, not(is-term-source-file(rel))
+    hold
+      back false
+  fork test, or(ends-with(rel, '.look.term'), ends-with(rel, '.look.tree'))
+    hold
+      back true
+  fork test
+    or starts-with(rel, 'code/style/')
+      or(starts-with(rel, 'view/style/'), or(starts-with(rel, 'site/style/'), starts-with(rel, 'style/')))
+    hold
+      back true
+  back text-contains(rel, '/style/')
+
+task is-style-folder-sheet
+  take rel, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(is-term-source-file(rel))
+    hold
+      back false
+  fork test
+    or starts-with(rel, 'code/style/')
+      or(starts-with(rel, 'view/style/'), or(starts-with(rel, 'site/style/'), starts-with(rel, 'style/')))
+    hold
+      back true
+  back text-contains(rel, '/style/')
+
+task strip-prefix
+  take value, like text
+  take prefix, like text
+
+  like text
+
+  mark private
+
+  fork test, starts-with(value, prefix)
+    hold
+      back substring(value, char-count(prefix), char-count(value))
+  back value
+
+task replace-slashes
+  take value, like text
+
+  like text
+
+  mark private
+
+  back list-join(split(value, '/'), '-')
+
+# Map a discovered look stylesheet's project-relative path to its logical output
+# path under `build/style/*.css`.
+task logical-css-path
+  take rel, like text
+  take scoped, like boolean
+
+  like text
+
+  mark private
+
+  save clean, rel
+
+  fork test, not(scoped)
+    hold
+      save clean, strip-prefix(clean, 'code/style/')
+      save clean, strip-prefix(clean, 'view/style/')
+      save clean, strip-prefix(clean, 'site/style/')
+      save clean, strip-prefix(clean, 'style/')
+      save css-name, style-css-name(replace-slashes(clean))
+      back 'style/{css-name}'
+  fork test, starts-with(clean, 'code/')
+    hold
+      save clean, strip-prefix(clean, 'code/')
+    miss
+      fork test, starts-with(clean, 'view/')
+        hold
+          save clean, strip-prefix(clean, 'view/')
+        miss
+          save clean, strip-prefix(clean, 'site/')
+  save stem, clean
+
+  fork test, or(ends-with(stem, '.look.term'), ends-with(stem, '.look.tree'))
+    hold
+      save stem, substring(stem, 0, subtract(char-count(stem), 10))
+    miss
+      save stem, substring(stem, 0, subtract(char-count(stem), 5))
+  back 'style/{replace-slashes(stem)}.css'
+
+form file-collector
+  mark shared
+  link files, like list, like text
+
+form token-scan-state
+  mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+  link names, like list, like text
+
+task walk-project-files
+  take root-dir, like text
+  take current-dir, like text
+  take collector, like file-collector
+
+  like void
+
+  mark private
+  mark roam
+
+  fork
+    mark unsafe
+    walk list-folder(current-dir)
+      take entry, like path-entry
+      save name, entry/name
+      save full, path-join(current-dir, name)
+      sift entry/kind
+        case directory
+          fork test, not(is-ignored-dir(name))
+            hold
+              walk-project-files(root-dir, full, collector)
+        case file
+          fork test, is-term-source-file(name)
+            hold
+              collector/files/push(full)
+        miss save skip, 0
+  halt take
+    take problem
+    save ignored, problem
+
+task order-sheet-entries
+  take left, like look-sheet-entry
+  take right, like look-sheet-entry
+
+  like ordering
+
+  mark private
+
+  fork test
+    and is-equal(left/logical, 'style/look.css')
+      is-unequal(right/logical, 'style/look.css')
+    hold
+      back from-texts('a', 'b')
+  fork test
+    and is-equal(right/logical, 'style/look.css')
+      is-unequal(left/logical, 'style/look.css')
+    hold
+      back from-texts('b', 'a')
+  back from-texts(left/logical, right/logical)
+
+# Discover every look stylesheet in `app-dir`: all `.term`/`.tree` files inside
+# `style/` directories (unscoped) plus all `*.look.term` / `*.look.tree` component
+# sheets anywhere in the project (module-scoped).
+task discover-look-sheets
+  take app-dir, like text
+
+  like list, like look-sheet-entry
+
+  save collector, make file-collector, bind files, make list
+  walk-project-files(app-dir, app-dir, collector)
+  save out, like list, like look-sheet-entry
+    make list
+  walk collector/files
+    take file, like text
+    save rel, relative-path(app-dir, file)
+    fork test, is-look-sheet-path(rel)
+      hold
+        save is-component-look
+          or(ends-with(rel, '.look.term'), ends-with(rel, '.look.tree'))
+        save in-style-dir, is-style-folder-sheet(rel)
+        save scoped, and(is-component-look, not(in-style-dir))
+        save scope-key, ''
+        fork test, scoped
+          hold
+            save scope-key, rel
+        save logical, logical-css-path(rel, scoped)
+        out/push
+          make look-sheet-entry
+            bind file, file
+            bind relative, rel
+            bind logical, logical
+            bind scoped, scoped
+            bind scope-key, scope-key
+  back sort(out, order-sheet-entries)
+
+# ---- JIT view / source class scanner ----
+task is-class-separator
+  take ch, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(ch, ' ')
+      or(is-equal(ch, '\t'), or(is-equal(ch, '\n'), or(is-equal(ch, '\r'), or(is-equal(ch, '"'), or(is-equal(ch, '\''), or(is-equal(ch, '='), or(is-equal(ch, '<'), or(is-equal(ch, '>'), or(is-equal(ch, '\{'), or(is-equal(ch, '\}'), or(is-equal(ch, '('), or(is-equal(ch, ')'), or(is-equal(ch, ','), is-equal(ch, ';'))))))))))))))
+
+task add-candidate-tokens
+  take raw, like text
+  take state, like token-scan-state
+
+  like void
+
+  mark private
+
+  save count, char-count(raw)
+  save at, 0
+  save token, ''
+
+  walk test
+    hook test, is-maximum(at, count)
+    hook hold
+      save ch, ''
+      fork test, is-below(at, count)
+        hold
+          save ch, char-at(raw, at)
+      fork test, or(is-equal(at, count), is-class-separator(ch))
+        hold
+          fork test, and(is-unequal(token, ''), not(hash-has(state/seen, token)))
+            hold
+              hash-set(state/seen, token, true)
+              state/names/push(token)
+          save token, ''
+        miss
+          save token, '{token}{ch}'
+      save at, add(at, 1)
+
+task is-class-binding-keyword
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(word, 'bind')
+      or(is-equal(word, 'seed'), or(is-equal(word, 'class'), or(is-equal(word, 'look'), or(is-equal(word, 'text'), or(is-equal(word, 'read'), is-equal(word, 'call'))))))
+
+task collect-tokens-from-node
+  take one, like node
+  take in-class-binding, like boolean
+  take state, like token-scan-state
+
+  like void
+
+  mark private
+  mark roam
+
+  sift one
+    case chunk
+      link chunk-text
+      add-candidate-tokens(chunk-text, state)
+    case text
+      walk parts
+        take part
+        collect-tokens-from-node(part, in-class-binding, state)
+    case name
+      fork test, in-class-binding
+        hold
+          walk parts
+            take part
+            sift part
+              case chunk
+                link word
+                fork test, not(is-class-binding-keyword(word))
+                  hold
+                    add-candidate-tokens(word, state)
+              miss save skip, 0
+    case group
+      save head, head-name(one)
+      # skip documentation notes and module import paths so prose/paths never
+      # keep unused utility classes alive
+      fork test
+        or is-equal(head, 'note')
+          or(is-equal(head, 'load'), is-equal(head, 'dock'))
+        hold
+          back
+      save is-binding
+        and or(is-equal(head, 'bind'), is-equal(head, 'seed'))
+          or(is-equal(arg-name(one, 0), 'class'), is-equal(arg-name(one, 0), 'look'))
+      save next-binding, or(in-class-binding, is-binding)
+      save start-index, 1
+      fork test, is-equal(head, 'test')
+        hold
+          save start-index, 2
+      walk nodes
+        take child
+        take idx
+        fork test, is-minimum(idx, start-index)
+          hold
+            collect-tokens-from-node(child, next-binding, state)
+    miss save skip, 0
+
+# Scan all non-look `.term`/`.tree` source files in `app-dir` to extract
+# referenced look / class names for automatic JIT CSS purging.
+task scan-project-look-names
+  take app-dir, like text
+
+  like scanned-look-names
+
+  save collector, make file-collector, bind files, make list
+  walk-project-files(app-dir, app-dir, collector)
+  save seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save state
+    make token-scan-state
+      bind seen, seen
+      bind names, make list
+  save scanned-files, 0
+
+  walk collector/files
+    take file, like text
+    save rel, relative-path(app-dir, file)
+    fork test
+      or is-look-sheet-path(rel)
+        or(is-equal(rel, 'deck.term'), is-equal(rel, 'deck.tree'))
+      hold
+        turn next
+    fork
+      mark unsafe
+      save content, read-whole(file)
+      save src
+        make token-source
+          bind file, file
+          bind text, content
+      save parsed, parse(src)
+      fork test, parsed/ok
+        hold
+          fork test, is-look-tree(parsed/tree)
+            hold
+              turn next
+          save scanned-files, add(scanned-files, 1)
+          sift parsed/tree
+            case root
+              walk nodes
+                take top
+                collect-tokens-from-node(top, false, state)
+    halt take
+      take problem
+      save ignored, problem
+  back
+    make scanned-look-names
+      bind names, sort(state/names, from-texts)
+      bind scanned-files, scanned-files
+
+# Write `build/style/sheets.json` summarizing every compiled stylesheet, its
+# optional module scope id, and its logical-to-scoped class name map.
+task write-sheets-manifest
+  take out-dir, like text
+  take outputs, like list, like style-sheet-output
+  take purged, like boolean
+
+  like void
+
+  mark private
+
+  save root, json-object()
+  json-set(root, 'purged', json-boolean(purged))
+  save list-arr, json-array()
+
+  walk outputs
+    take one, like style-sheet-output
+    save obj, json-object()
+    json-set(obj, 'logical', json-text(one/logical))
+    json-set(obj, 'scope', json-text(one/scope))
+    save map-obj, json-object()
+    walk hash-entries(one/class-map)
+      take entry
+        like pair
+          like text
+          like text
+      json-set(map-obj, entry/first, json-text(entry/second))
+    json-set(obj, 'classMap', map-obj)
+    json-push(list-arr, obj)
+  json-set(root, 'stylesheets', list-arr)
+  write-asset-file(path-join(out-dir, 'sheets.json'), stringify-indented(root, 2))
+
+# Recompile every discovered look stylesheet (`style/*.term` and `*.look.term`)
+# into `build/style/*.css` with automatic JIT class purging and module scoping.
+# Returns structured sheet outputs and validation errors for the dev SSE server.
+task build-styles-detailed
+  take app-dir, like text
+
+  like style-build-result
+
+  save discovered, discover-look-sheets(app-dir)
+  save scanned, scan-project-look-names(app-dir)
+  save restricted, is-above(scanned/scanned-files, 0)
+  save written-sheets, like list, like text
+    make list
+  save outputs, like list, like style-sheet-output
+    make list
+  save errors, like list, like style-build-error
+    make list
+  save all-ok, true
+
+  fork test, is-above(discovered/length, 0)
+    hold
+      save build-dir, path-join(app-dir, 'build')
+      save out-dir, path-join(build-dir, 'style')
+      make-folder(out-dir)
+      walk discovered
+        take entry, like look-sheet-entry
+        fork
+          mark unsafe
+          save source-text, read-whole(entry/file)
+          save src
+            make token-source
+              bind file, entry/file
+              bind text, source-text
+          save diagnostics, check-look(src)
+          fork test, is-above(diagnostics/length, 0)
+            hold
+              save all-ok, false
+              save problems, make list
+              walk diagnostics
+                take diag, like diagnostic
+                problems/push
+                  make(problem-entry, bind(diagnostic, diag), bind text, make some, source-text)
+                errors/push
+                  make style-build-error
+                    bind file, entry/file
+                    bind diagnostic, diag
+                    bind source, source-text
+              report-problems(problems, app-dir)
+            miss
+              save compiled
+                compile-look-css-scoped
+                  bind source, src
+                  bind scope-key, entry/scope-key
+                  bind only, scanned/names
+                  bind restricted, restricted
+              write-asset-file(path-join(build-dir, entry/logical), compiled/css)
+              written-sheets/push(entry/logical)
+              outputs/push
+                make style-sheet-output
+                  bind file, entry/file
+                  bind logical, entry/logical
+                  bind scope, compiled/scope
+                  bind class-map, compiled/class-map
+        halt take
+          take problem
+          save all-ok, false
+      write-sheets-manifest(out-dir, outputs, restricted)
+  back
+    make style-build-result
+      bind ok, all-ok
+      bind sheets, written-sheets
+      bind outputs, outputs
+      bind errors, errors
+      bind used-names, scanned/names
+      bind purged, restricted
+
+# recompile every look stylesheet (`code/style/*.term`, `view/style/*.term`,
+# `site/style/*.term`, and `*.look.term`) to `build/style/*.css` with automatic
+# JIT purging. A refused sheet is reported, and its last good `.css` stays served.
 task build-styles
   take app-dir, like text
 
   like void
 
-  save style-dir, find-style-dir(app-dir)
+  save ignored, build-styles-detailed(app-dir)
 
-  fork test, is-unequal(style-dir, '')
-    hold
-      save out-dir, path-join(path-join(app-dir, 'build'), 'style')
-      make-folder(out-dir)
-      walk list-folder(style-dir)
-        take entry, like path-entry
-        save name, entry/name
-        fork test, or(ends-with(name, '.term'), ends-with(name, '.tree'))
-          hold
-            build-style(app-dir, out-dir, path-join(style-dir, name), name)
-
-# a stylesheet's output name: `look.tree` is `look.css`
+# a stylesheet's output name: `look.tree` or `look.term` is `look.css`
 task style-css-name
   take name, like text
 
@@ -301,53 +903,24 @@ task style-css-name
 
   back '{substring(name, 0, subtract(char-count(name), 5))}.css'
 
-task build-style
-  take app-dir, like text
-  take out-dir, like text
-  take file, like text
-  take name, like text
-
-  like void
-
-  mark private
-
-  # a single bad stylesheet must not crash the dev loop
-  fork
-    mark unsafe
-    save text, read-whole(file)
-    save result, compile-text(text-request(file, text))
-    fork test, not(result/ok)
-      hold
-        save problems, make list
-        walk result/diagnostics
-          take diagnostic, like diagnostic
-          problems/push
-            make(problem-entry, bind(diagnostic, diagnostic), bind text, make some, text)
-        report-problems(problems, app-dir)
-      miss
-        sift result/css
-          case some
-            link sheet
-            write-asset-file(path-join(out-dir, style-css-name(name)), sheet)
-          case none
-            save nothing, 0
-  halt take
-    take problem
-    save ignored, problem
-
 # the sheets rebuilt and the reload id bumped, the timer's task once the edits
 # settle
 task restyle
   take app-dir, like text
   take state, like style-watch
+  take on-rebuilt
+    like task
+      take result, like style-build-result
+      like void
 
   like void
 
   mark private
 
   save state/timer, make none
-  build-styles(app-dir)
+  save result, build-styles-detailed(app-dir)
   write-build-id(app-dir)
+  on-rebuilt(result)
 
   report-typed
     make-typed-item(make(item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'reload'), bind(subject, 'styles'), bind fields, no-item-fields()))
@@ -368,14 +941,18 @@ task clear-restyle
     case none
       save nothing, 0
 
-# each edit under `site/style` puts the rebuild off 60 ms past it, until the stop
-# closes the watcher and next answers
-# the empty event. A watch the host refuses ends the loop and nothing more: the dev
-# loop goes on without hot styles
+# each look-sheet edit under `app-dir` puts the rebuild off 60 ms past it, until
+# the stop closes the watcher and next answers the empty event. A watch the host
+# refuses ends the loop and nothing more: the dev loop goes on without hot styles.
 task style-watch-loop
   take app-dir, like text
-  take style-dir, like text
+  take watch-root, like text
+  take filter-look-only, like boolean
   take state, like style-watch
+  take on-rebuilt
+    like task
+      take result, like style-build-result
+      like void
 
   like void
 
@@ -384,7 +961,7 @@ task style-watch-loop
 
   fork
     mark unsafe
-    save eye, watch-path(style-dir, true)
+    save eye, watch-path(watch-root, true)
     save state/watcher, make some, eye
     # a stop that came before the watcher opened closes it at once
     fork test, state/stopped
@@ -399,14 +976,24 @@ task style-watch-loop
           hold
             save going, false
           miss
-            clear-restyle(state)
-            save rebuild
-              task
-                like void
+            save match, true
+            fork test, filter-look-only
+              hold
+                save rel, event/path
+                fork test, starts-with(rel, app-dir)
+                  hold
+                    save rel, relative-path(app-dir, rel)
+                save match, is-look-sheet-path(rel)
+            fork test, match
+              hold
+                clear-restyle(state)
+                save rebuild
+                  task
+                    like void
 
-                restyle(app-dir, state)
-            save pending, set-timer(60, rebuild)
-            save state/timer, make some, pending
+                    restyle(app-dir, state, on-rebuilt)
+                save pending, set-timer(60, rebuild)
+                save state/timer, make some, pending
   halt take
     take problem
     save ignored, problem
@@ -431,21 +1018,24 @@ task stop-styles
     case none
       save nothing, 0
 
-# dev hot-reload for styles: `code/style` (or `view/style` / legacy `site/style`)
-# watched, and on each edit the sheets
-# recompiled and the reload id bumped, debounced 60 ms. Answers a stop function, a
-# Term task that raises what stopping
-# the watcher raises (decision 086 rule 1, item term-self-host-001-1542)
-task watch-styles
+# dev hot-reload for all project look sheets (`style/*.term` and `*.look.term`),
+# notifying `on-rebuilt` after every debounced style rebuild so the dev SSE hub
+# can broadcast `css-update` or `error` without restarting the app server.
+task watch-styles-with
   take app-dir, like text
+  take on-rebuilt
+    like task
+      take result, like style-build-result
+      like void
 
   like task
     like void
     halt failure
 
   save style-dir, find-style-dir(app-dir)
+  save sheets, discover-look-sheets(app-dir)
 
-  fork test, is-equal(style-dir, '')
+  fork test, and(is-equal(style-dir, ''), is-equal(sheets/length, 0))
     hold
       back
         task
@@ -457,10 +1047,28 @@ task watch-styles
       bind watcher, make none
       bind timer, make none
       bind stopped, false
-  tick style-watch-loop(app-dir, style-dir, state)
+  tick style-watch-loop(app-dir, app-dir, true, state, on-rebuilt)
 
   back
     task
       like void
 
       stop-styles(state)
+
+# dev hot-reload for styles: watches all look stylesheets in `app-dir`, recompiles
+# them on edit, and bumps the reload id, debounced 60 ms.
+task watch-styles
+  take app-dir, like text
+
+  like task
+    like void
+    halt failure
+
+  back
+    watch-styles-with app-dir
+      task
+        take result, like style-build-result
+
+        like void
+
+        save ignored, result/ok
