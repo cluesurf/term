@@ -1,0 +1,697 @@
+note 'deterministic VOPR simulation testing: SplitMix64, virtual clock, 4,096-bit fault mask, 1-minimal ddmin shrinking, in-memory network and VFS crash recovery'
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains
+  find char-count
+  find substring
+
+load @term/test/simulate
+  find simulation-random
+  find make-simulation-random
+  find next-word
+  find next-integer
+  find next-range
+  find chance-percent
+  find make-virtual-clock
+  find now-milliseconds
+  find advance-milliseconds
+  find schedule-timer
+  find cancel-timer
+  find next-timer-deadline
+  find collect-due-timers
+  find advance-to-next-timer
+  find fault-mask
+  find make-empty-fault-mask
+  find make-full-fault-mask
+  find make-seeded-fault-mask
+  find fault-bit-index
+  find get-fault-bit
+  find set-fault-bit
+  find should-inject-fault
+  find active-fault-bits
+  find count-active-faults
+  find fault-mask-from-bits
+  find serialize-fault-mask
+  find serialize-fault-mask-hex
+  find deserialize-fault-mask
+  find category-name-for-bit
+  find fault-network-drop
+  find fault-network-delay
+  find fault-network-reorder
+  find fault-network-partition
+  find fault-file-torn-write
+  find fault-file-io-error
+  find fault-file-fsync-loss
+  find fault-clock-skew
+  find fault-memory-exhaustion
+  find fault-schedule-preempt
+  find fault-node-crash
+  find make-simulation-scheduler
+  find spawn-task
+  find run-scheduler
+  find read-trace
+  find format-trace
+  find format-trace-lines
+  find step-yield
+  find step-sleep
+  find step-block
+  find step-done
+  find task-step-outcome
+  find shrink-fault-mask
+  find simulation-outcome
+  find make-campaign-options
+  find run-simulation-campaign
+  find format-campaign-failure
+  find read-simulation-environment
+
+load @term/test/simulate-network
+  find make-simulated-network
+  find register-node
+  find partition-nodes
+  find heal-partition
+  find send-packet
+  find deliver-due-packets
+  find receive-all-packets
+
+load @term/test/simulate-filesystem
+  find simulated-filesystem
+  find make-simulated-filesystem
+  find write-file
+  find append-file
+  find read-file
+  find sync-file
+  find rename-atomic
+  find delete-file
+  find crash-and-reboot
+  find maybe-crash-and-reboot
+  find file-exists
+
+# ---- Protocol 1: Buggy Replicated Key-Value Store ----
+# Fails an invariant ONLY when BOTH:
+#   (a) a `network-partition` fault blocks replication of the commit packet, AND
+#   (b) a `file-torn-write` fault truncates the replica's fallback checkpoint file
+#       (which the buggy replica blindly commits without checking `write-result/ok`).
+# Neither fault alone breaks the invariant:
+#   - Without partition, replication delivers the clean full value and overwrites fallback.
+#   - Without torn write, the fallback checkpoint has the complete value.
+
+form kv-protocol-state
+  mark shared
+  link phase, like number
+  link primary-value, like text
+  link replica-value, like text
+  link invariant-ok, like boolean
+  link failure-detail, like text
+
+task run-buggy-replicated-kv
+  take seed, like number
+  take mask, like fault-mask
+
+  like simulation-outcome
+
+  save scheduler, make-simulation-scheduler(seed, mask, 200, 128)
+  save network, make-simulated-network(scheduler, 10, 4)
+  save replica-disk, make-simulated-filesystem(scheduler, 'replica')
+  register-node(network, 'primary')
+  register-node(network, 'replica')
+
+  save expected-value, 'account:alpha=balance:1000'
+  save state
+    make kv-protocol-state
+      bind phase, 0
+      bind primary-value, ''
+      bind replica-value, ''
+      bind invariant-ok, true
+      bind failure-detail, ''
+
+  save primary-handler
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      fork test, is-equal(state/phase, 0)
+        hold
+          # Primary commits expected-value and replicates over simulated network
+          save state/primary-value, expected-value
+          send-packet(network, 'primary', 'replica', 'replicate', expected-value)
+          save state/phase, 1
+          back step-sleep(30)
+      back step-done()
+
+  save replica-handler
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      # Wait past maximum normal/delayed/reordered delivery window (600ms) before falling back
+      fork test, or(is-below(state/phase, 1), is-below(current-milliseconds, 600))
+        hold
+          back step-sleep(300)
+      deliver-due-packets(network)
+      save packets, receive-all-packets(network, 'replica')
+      fork test, is-above(packets/length, 0)
+        hold
+          # Replication arrived intact: replica stores the clean replicated value
+          save packet, get(packets, 0)
+          save state/replica-value, packet/payload
+          back step-done()
+      # Buggy fallback path when replication packet did not arrive:
+      # Replica handles explicit io-error by retrying, but IGNORES torn-write partial bytes!
+      save fallback-write, write-file(replica-disk, '/data/fallback.kv', expected-value)
+      fork test, is-equal(fallback-write/error-kind, 'io-error')
+        hold
+          save state/replica-value, expected-value
+          back step-done()
+      save state/replica-value, fallback-write/value
+      fork test, is-unequal(state/replica-value, state/primary-value)
+        hold
+          save state/invariant-ok, false
+          save state/failure-detail, 'replica diverged after partition and torn fallback write: got "{state/replica-value}" expected "{state/primary-value}"'
+      back step-done()
+
+  spawn-task(scheduler, 'primary', primary-handler)
+  spawn-task(scheduler, 'replica', replica-handler)
+  run-scheduler(scheduler)
+
+  back
+    make simulation-outcome
+      bind passed, state/invariant-ok
+      bind failure-reason, state/failure-detail
+      bind trace-lines, format-trace-lines(scheduler, 32)
+
+# ---- Protocol 2: Fixed Crash-Safe Write-Ahead-Log (WAL) ----
+# Every WAL record is framed as `REC|<sequence>|<value>|END` with a clean delimiter.
+# A write is ONLY acknowledged after `append-file` returns `ok` AND `sync-file`
+# returns `ok`. On any torn write, I/O error, fsync loss, or crash-and-reboot,
+# recovery reads the durable WAL, drops any incomplete/unframed tail, and retries.
+# Network replication uses idempotent sequence-numbered packets with retry until
+# replica acknowledges every committed sequence.
+
+task parse-valid-wal-records
+  take raw-content, like text
+
+  like list, like text
+
+  save records, like list, like text
+    make list
+  fork test, is-equal(raw-content, '')
+    hold
+      back records
+  walk split(raw-content, ';')
+    take frame, like text
+    fork test, and(starts-with(frame, 'REC|'), ends-with(frame, '|END'))
+      hold
+        records/push(frame)
+  back records
+
+task rebuild-clean-wal-text
+  take records, like list, like text
+
+  like text
+
+  fork test, is-equal(records/length, 0)
+    hold
+      back ''
+  save joined, join(records, ';')
+  back '{joined};'
+
+# Recovers clean durable state on primary after crash or torn write, discarding any
+# incomplete partial frame that lacked its closing `|END` marker.
+task recover-wal-file
+  take filesystem, like simulated-filesystem
+  take wal-path, like text
+
+  like list, like text
+
+  save attempts, 0
+  save raw-content, ''
+  save read-ok, false
+  walk test
+    hook test, and(not(read-ok), is-below(attempts, 16))
+    hook hold
+      save read-result, read-file(filesystem, wal-path)
+      fork test, read-result/ok
+        hold
+          save raw-content, read-result/value
+          save read-ok, true
+        miss
+          fork test, is-equal(read-result/error-kind, 'not-found')
+            hold
+              save raw-content, ''
+              save read-ok, true
+      save attempts, add(attempts, 1)
+  back parse-valid-wal-records(raw-content)
+
+task durable-wal-append
+  take filesystem, like simulated-filesystem
+  take wal-path, like text
+  take frame, like text
+
+  like boolean
+
+  save existing-records, recover-wal-file(filesystem, wal-path)
+  save clean-prefix, rebuild-clean-wal-text(existing-records)
+  save full-content, '{clean-prefix}{frame};'
+  # Stage into temporary file, verify full write, fsync temp, rename, fsync target
+  save stage-path, '{wal-path}.stage'
+  save stage-write, write-file(filesystem, stage-path, full-content)
+  fork test, not(stage-write/ok)
+    hold
+      back false
+  save stage-sync, sync-file(filesystem, stage-path)
+  fork test, not(stage-sync/ok)
+    hold
+      back false
+  save renamed, rename-atomic(filesystem, stage-path, wal-path)
+  fork test, not(renamed/ok)
+    hold
+      back false
+  save target-sync, sync-file(filesystem, wal-path)
+  fork test, not(target-sync/ok)
+    hold
+      back false
+  back true
+
+task run-crash-safe-wal-protocol
+  take seed, like number
+  take mask, like fault-mask
+
+  like simulation-outcome
+
+  save scheduler, make-simulation-scheduler(seed, mask, 2000, 128)
+  save network, make-simulated-network(scheduler, 10, 5)
+  save primary-disk, make-simulated-filesystem(scheduler, 'primary')
+  register-node(network, 'primary')
+  register-node(network, 'replica')
+
+  save wal-path, '/wal/ledger.log'
+  save committed-frames, like list, like text
+    make list
+  save replica-seen
+    like hash
+      like text
+      like boolean
+    make hash
+  save replica-frames, like list, like text
+    make list
+
+  # Execute 5 durable commits under heavy disk/crash/network fault injection
+  save sequence, 1
+  walk test
+    hook test, is-maximum(sequence, 5)
+    hook hold
+      save frame, 'REC|{sequence}|val-{sequence}|END'
+      save committed, false
+      save retry, 0
+      walk test
+        hook test, and(not(committed), is-below(retry, 24))
+        hook hold
+          save ok, durable-wal-append(primary-disk, wal-path, frame)
+          # Inject mid-flight crash faults during write/commit cycle
+          maybe-crash-and-reboot(primary-disk, 'commit-{sequence}-retry-{retry}')
+          fork test, ok
+            hold
+              # Verify the committed frame survived any crash on durable disk
+              save recovered-check, recover-wal-file(primary-disk, wal-path)
+              save present, false
+              walk recovered-check
+                take item, like text
+                fork test, is-equal(item, frame)
+                  hold
+                    save present, true
+              fork test, present
+                hold
+                  save committed, true
+                  committed-frames/push(frame)
+          save retry, add(retry, 1)
+      # Replicate committed frame idempotently to replica with deterministic retries
+      fork test, committed
+        hold
+          save delivered-to-replica, false
+          save send-attempt, 0
+          walk test
+            hook test, and(not(delivered-to-replica), is-below(send-attempt, 32))
+            hook hold
+              send-packet(network, 'primary', 'replica', 'wal-frame', frame)
+              advance-milliseconds(scheduler/clock, 550)
+              deliver-due-packets(network)
+              save inbox, receive-all-packets(network, 'replica')
+              walk inbox
+                take packet
+                fork test, not(replica-seen/has(packet/payload))
+                  hold
+                    replica-seen/set(packet/payload, true)
+                    replica-frames/push(packet/payload)
+                fork test, is-equal(packet/payload, frame)
+                  hold
+                    save delivered-to-replica, true
+              save send-attempt, add(send-attempt, 1)
+      save sequence, add(sequence, 1)
+
+  # Force a final crash-and-reboot on primary and verify EVERY acknowledged commit survived intact
+  crash-and-reboot(primary-disk)
+  # Use a clean read pass after reboot (no read IO error during invariant oracle verification)
+  save final-recovered, parse-valid-wal-records(primary-disk/files/get(wal-path)/synced-content)
+  fork test, is-equal(committed-frames/length, 0)
+    hold
+      back
+        make simulation-outcome
+          bind passed, true
+          bind failure-reason, ''
+          bind trace-lines, format-trace-lines(scheduler, 16)
+
+  # Invariant 1: Every acknowledged commit exists intact in durable WAL after crash-and-reboot
+  walk committed-frames
+    take expected-frame, like text
+    save found-on-disk, false
+    walk final-recovered
+      take disk-frame, like text
+      fork test, is-equal(disk-frame, expected-frame)
+        hold
+          save found-on-disk, true
+    fork test, not(found-on-disk)
+      hold
+        back
+          make simulation-outcome
+            bind passed, false
+            bind failure-reason, 'acknowledged frame lost after crash-and-reboot: {expected-frame}'
+            bind trace-lines, format-trace-lines(scheduler, 32)
+
+  # Invariant 2: No duplicate entries in replica state despite reordered/duplicated packets
+  fork test, is-unequal(replica-frames/length, replica-seen/length())
+    hold
+      back
+        make simulation-outcome
+          bind passed, false
+          bind failure-reason, 'replica applied duplicate frame'
+          bind trace-lines, format-trace-lines(scheduler, 32)
+
+  # Invariant 3: Every frame received by replica was genuinely committed on primary
+  walk replica-frames
+    take replicated-frame, like text
+    save was-committed, false
+    walk committed-frames
+      take committed-frame, like text
+      fork test, is-equal(replicated-frame, committed-frame)
+        hold
+          save was-committed, true
+    fork test, not(was-committed)
+      hold
+        back
+          make simulation-outcome
+            bind passed, false
+            bind failure-reason, 'replica received uncommitted phantom frame: {replicated-frame}'
+            bind trace-lines, format-trace-lines(scheduler, 32)
+
+  back
+    make simulation-outcome
+      bind passed, true
+      bind failure-reason, ''
+      bind trace-lines, format-trace-lines(scheduler, 16)
+
+# ---- Determinism Helper Scenario ----
+
+task run-deterministic-trace-scenario
+  take seed, like number
+  take mask, like fault-mask
+
+  like text
+
+  save scheduler, make-simulation-scheduler(seed, mask, 200, 256)
+  save network, make-simulated-network(scheduler, 10, 5)
+  save filesystem, make-simulated-filesystem(scheduler, 'worker-a')
+  register-node(network, 'worker-a')
+  register-node(network, 'worker-b')
+
+  save counter-a, make list(0)
+  save counter-b, make list(0)
+
+  save handler-a
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      save step-number, get(counter-a, 0)
+      counter-a/set(0, add(step-number, 1))
+      fork test, is-below(step-number, 3)
+        hold
+          write-file(filesystem, '/tmp/a.log', 'step-{step-number}-at-{current-milliseconds}')
+          sync-file(filesystem, '/tmp/a.log')
+          send-packet(network, 'worker-a', 'worker-b', 'ping', 'seq-{step-number}')
+          back step-sleep(20)
+      back step-done()
+
+  save handler-b
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      save step-number, get(counter-b, 0)
+      counter-b/set(0, add(step-number, 1))
+      deliver-due-packets(network)
+      receive-all-packets(network, 'worker-b')
+      fork test, is-below(step-number, 4)
+        hold
+          back step-sleep(18)
+      back step-done()
+
+  spawn-task(scheduler, 'worker-a', handler-a)
+  spawn-task(scheduler, 'worker-b', handler-b)
+  save summary, run-scheduler(scheduler)
+  save trace-body, format-trace(scheduler, 256)
+  back 'steps={summary/steps}|time={summary/final-time-milliseconds}|sent={network/statistics/sent-count}|deliv={network/statistics/delivered-count}|torn={filesystem/statistics/torn-write-count}|{trace-body}'
+
+# ---- Test Cases ----
+
+test 'SplitMix64 PRNG is 100% deterministic per seed and diverges across seeds'
+  save first, make-simulation-random(42)
+  save second, make-simulation-random(42)
+  save other, make-simulation-random(43)
+  save index, 0
+  save all-match, true
+  save any-differ, false
+  walk test
+    hook test, is-below(index, 32)
+    hook hold
+      save value-one, next-word(first)
+      save value-two, next-word(second)
+      save value-other, next-word(other)
+      fork test, is-unequal(value-one, value-two)
+        hold
+          save all-match, false
+      fork test, is-unequal(value-one, value-other)
+        hold
+          save any-differ, true
+      save index, add(index, 1)
+  want hold, and(all-match, any-differ)
+
+test 'virtual clock advances monotonically and fires timers in deterministic deadline order'
+  save clock, make-virtual-clock(100)
+  save first-id, schedule-timer(clock, 50, 'late')
+  save second-id, schedule-timer(clock, 20, 'early')
+  save cancelled-id, schedule-timer(clock, 10, 'cancelled')
+  save cancelled-ok, cancel-timer(clock, cancelled-id)
+  save next-deadline, next-timer-deadline(clock)
+  save jumped, advance-to-next-timer(clock)
+  save due-early, collect-due-timers(clock)
+  advance-milliseconds(clock, 40)
+  save due-late, collect-due-timers(clock)
+  want hold
+    and
+      and(cancelled-ok, is-equal(next-deadline, 120))
+      and
+        and(is-equal(jumped, 120), is-equal(now-milliseconds(clock), 160))
+        and
+          and(is-equal(due-early/length, 1), is-equal(get(due-early, 0)/identifier, second-id))
+          and(is-equal(due-late/length, 1), is-equal(get(due-late, 0)/identifier, first-id))
+
+test '4,096-bit fault mask round-trips through sparse bits and dense hex serialization'
+  # Sparse mask round-trip
+  save sparse, make-empty-fault-mask()
+  save bit-a, fault-bit-index(fault-network-partition, 3)
+  save bit-b, fault-bit-index(fault-file-torn-write, 7)
+  save bit-c, fault-bit-index(fault-node-crash, 255)
+  set-fault-bit(sparse, bit-a, true)
+  set-fault-bit(sparse, bit-b, true)
+  set-fault-bit(sparse, bit-c, true)
+  save sparse-text, serialize-fault-mask(sparse)
+  save sparse-decoded, deserialize-fault-mask(sparse-text)
+  save sparse-ok
+    and
+      starts-with(sparse-text, 'bits:')
+      and
+        is-equal(count-active-faults(sparse-decoded), 3)
+        and
+          should-inject-fault(sparse-decoded, fault-network-partition, 3)
+          and
+            should-inject-fault(sparse-decoded, fault-file-torn-write, 7)
+            should-inject-fault(sparse-decoded, fault-node-crash, 255)
+
+  # Dense 4,096-bit mask hex round-trip
+  save dense, make-seeded-fault-mask(99, 30)
+  save dense-count, count-active-faults(dense)
+  save dense-text, serialize-fault-mask(dense)
+  save dense-decoded, deserialize-fault-mask(dense-text)
+  save dense-hex-one, serialize-fault-mask-hex(dense)
+  save dense-hex-two, serialize-fault-mask-hex(dense-decoded)
+  want hold
+    and
+      sparse-ok
+      and
+        starts-with(dense-text, 'hex:')
+        and
+          is-above(dense-count, 800)
+          and
+            is-equal(count-active-faults(dense-decoded), dense-count)
+            is-equal(dense-hex-one, dense-hex-two)
+
+test '100% seed determinism: seed 42 produces byte-identical traces and final state'
+  save mask-one, make-seeded-fault-mask(42, 30)
+  save mask-two, make-seeded-fault-mask(42, 30)
+  save run-one, run-deterministic-trace-scenario(42, mask-one)
+  save run-two, run-deterministic-trace-scenario(42, mask-two)
+  want hold, and(is-above(char-count(run-one), 80), is-equal(run-one, run-two))
+
+test 'cooperative scheduler detects deadlock and livelock cleanly'
+  save dead-scheduler, make-simulation-scheduler(7, make-empty-fault-mask(), 50, 32)
+  save blocker
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      back step-block()
+  spawn-task(dead-scheduler, 'stuck-task', blocker)
+  save dead-summary, run-scheduler(dead-scheduler)
+
+  save live-scheduler, make-simulation-scheduler(7, make-empty-fault-mask(), 25, 32)
+  save spinner
+    task
+      take task-identifier, like number
+      take current-milliseconds, like number
+
+      like task-step-outcome
+
+      back step-yield()
+  spawn-task(live-scheduler, 'busy-loop', spinner)
+  save live-summary, run-scheduler(live-scheduler)
+
+  want hold
+    and
+      and(dead-summary/deadlock-detected, is-equal(dead-summary/halt-reason, 'deadlock'))
+      and(live-summary/livelock-detected, is-equal(live-summary/halt-reason, 'livelock'))
+
+test 'in-memory VFS crash-and-reboot preserves synced data and discards unsynced writes'
+  save scheduler, make-simulation-scheduler(11, make-empty-fault-mask(), 100, 64)
+  save filesystem, make-simulated-filesystem(scheduler, 'storage-0')
+  write-file(filesystem, '/db/durable.txt', 'committed-v1')
+  sync-file(filesystem, '/db/durable.txt')
+  write-file(filesystem, '/db/durable.txt', 'uncommitted-v2')
+  write-file(filesystem, '/db/ephemeral.txt', 'unsynced-temp')
+  save lost-count, crash-and-reboot(filesystem)
+  save recovered, read-file(filesystem, '/db/durable.txt')
+  want hold
+    and
+      is-equal(lost-count, 2)
+      and
+        and(recovered/ok, is-equal(recovered/value, 'committed-v1'))
+        not(file-exists(filesystem, '/db/ephemeral.txt'))
+
+test 'in-memory network partition blocks packets until healed'
+  save scheduler, make-simulation-scheduler(19, make-empty-fault-mask(), 100, 64)
+  save network, make-simulated-network(scheduler, 10, 0)
+  register-node(network, 'alpha')
+  register-node(network, 'beta')
+  partition-nodes(network, 'alpha', 'beta')
+  save blocked-send, send-packet(network, 'alpha', 'beta', 'msg', 'blocked')
+  heal-partition(network, 'alpha', 'beta')
+  save healed-send, send-packet(network, 'alpha', 'beta', 'msg', 'delivered')
+  advance-milliseconds(scheduler/clock, 20)
+  save delivered-count, deliver-due-packets(network)
+  save received, receive-all-packets(network, 'beta')
+  want hold
+    and
+      and(not(blocked-send), healed-send)
+      and
+        is-equal(delivered-count, 1)
+        and(is-equal(received/length, 1), is-equal(get(received, 0)/payload, 'delivered'))
+
+test 'buggy replicated KV store: campaign discovers bug, ddmin shrinks to exact 2 minimal bits, and serialized replay reproduces failure'
+  save options, make-campaign-options('test/test/simulate-vopr.term', 1, 32, 45, true, true, '')
+  save result, run-simulation-campaign(options, run-buggy-replicated-kv)
+  want hold, and(not(result/all-passed), is-equal(result/failures/length, 1))
+
+  save failure, get(result/failures, 0)
+  # Original dense mask had hundreds of active bits; 1-minimal shrinker isolates exact 2 bits!
+  want hold, is-above(failure/original-fault-count, 500)
+  want hold, is-equal(failure/shrunk-fault-count, 2)
+
+  save first-bit, get(failure/active-fault-indices, 0)
+  save second-bit, get(failure/active-fault-indices, 1)
+  save first-category, category-name-for-bit(first-bit)
+  save second-category, category-name-for-bit(second-bit)
+  save first-is-network-cut, or(is-equal(first-category, fault-network-partition), is-equal(first-category, fault-network-drop))
+  save second-is-network-cut, or(is-equal(second-category, fault-network-partition), is-equal(second-category, fault-network-drop))
+  save categories-exact
+    or
+      and(first-is-network-cut, is-equal(second-category, fault-file-torn-write))
+      and(is-equal(first-category, fault-file-torn-write), second-is-network-cut)
+  want hold, categories-exact
+
+  # Verify strict 1-minimality: dropping EITHER bit alone makes the protocol PASS!
+  save only-first, fault-mask-from-bits(make list(first-bit))
+  save only-second, fault-mask-from-bits(make list(second-bit))
+  save without-second-outcome, run-buggy-replicated-kv(failure/seed, only-first)
+  save without-first-outcome, run-buggy-replicated-kv(failure/seed, only-second)
+  want hold, and(without-second-outcome/passed, without-first-outcome/passed)
+
+  # Verify exact replay from serialized --seed + --fault-mask
+  save serialized-mask, serialize-fault-mask(failure/minimal-mask)
+  save replayed-mask, deserialize-fault-mask(serialized-mask)
+  save replayed-outcome, run-buggy-replicated-kv(failure/seed, replayed-mask)
+  save formatted-report, format-campaign-failure(failure)
+  want hold
+    and
+      not(replayed-outcome/passed)
+      and
+        is-equal(replayed-outcome/failure-reason, failure/failure-reason)
+        and
+          contains(failure/replay-command, '--simulate --seed')
+          and
+            contains(failure/replay-command, '--fault-mask')
+            contains(formatted-report, 'Replay: ')
+
+test 'fixed crash-safe WAL passes 64 deterministic seeds under heavy disk, crash, and network faults'
+  save environment-config, read-simulation-environment()
+  save base-seed, 100
+  save run-count, 64
+  fork test, environment-config/enabled
+    hold
+      save base-seed, environment-config/seed
+      save run-count, environment-config/run-count
+  save options, make-campaign-options('test/test/simulate-vopr.term', base-seed, run-count, 35, true, true, environment-config/fault-mask-text)
+  save campaign, run-simulation-campaign(options, run-crash-safe-wal-protocol)
+  want hold
+    and
+      campaign/all-passed
+      and(is-equal(campaign/passed-runs, run-count), is-equal(campaign/failed-runs, 0))
