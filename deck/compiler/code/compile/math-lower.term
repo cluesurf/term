@@ -1,0 +1,5450 @@
+# Math lowering pass: turns Typst math grammar literals (`$...$`, `math(...)`,
+# `role math`) into typed Term CST in proof, contract, calc-chain, condition,
+# assertion, and typed value positions, while leaving string/untyped/renderer
+# positions untouched for `scope.term` to unwrap as `node/text`.
+#
+# Runs before `scope.term`'s generic scope expansion so both `loading.term`
+# (`scan-parsed`) and `minting.term` (`mill`) see the lowered CST and every
+# auto-injected `@term/base/*` / `@term/grammar/text/math/*` load.
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find split
+  find starts-with
+  find ends-with
+  find contains
+  find substring
+  find trim
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/base/text/number
+  find plain-decimal
+
+load @term/base/unit
+  find unit-entry
+  find dimension-power
+
+load @term/grammar/text/math/form
+  find math-binder
+  find math-big-op-call
+  find math-node
+  find math-row
+  find math-problem
+  find math-document
+
+load @term/grammar/text/math/read
+  find parse-math
+  find extract-big-op-body
+
+load ../parser/diagnostic
+  find span
+  find position
+  find diagnostic
+  find diagnostic-input
+  find diagnose
+  find diagnostic-name
+
+load ../parser/token
+  find token-source
+  find raw-content
+  find math-raw-content
+
+load ../parser/tree
+  find node
+  find root-node
+  find parse
+  find render-head
+
+# a module import required by lowered math code
+form math-need
+  link path, like text
+  link name, like text
+  link alias, like text
+
+# outcome handed back to `scope.term`
+form math-lower-result
+  link nodes, like list, like node
+  link needs, like list, like math-need
+  link diagnostics, like list, like diagnostic
+
+# mutable state carried across one file's math lowering walk
+form math-context
+  mark shared
+  link file, like text
+  link registry, like list, like unit-entry
+  link math-aliases, like list, like text
+  link math-shadowed, like boolean
+  link needs, like list, like math-need
+  link diagnostics, like list, like diagnostic
+
+# where a math literal begins in source coordinates
+form math-place
+  link line, like number
+  link column, like number
+
+# an interpolated Term CST node spliced out before calling `parse-math`
+form math-splice
+  link source, like text
+  link path, like maybe, like text
+
+# extracted raw math text plus interpolation splice table
+form math-extracted
+  link source, like text
+  link splices
+    like hash
+      like text
+      like math-splice
+  link has-interpolation, like boolean
+
+# exact integer rational `numerator / denominator` (`denominator > 0`, reduced)
+form exact-rational
+  link valid, like boolean
+  link numerator, like number
+  link denominator, like number
+
+# one parsed unit factor inside a compound unit expression (`m/s^2`)
+form math-unit-factor
+  link entry, like unit-entry
+  link power, like number
+
+# static dimension map returned by value across dimension operations
+form static-dimension
+  link bases, like list, like text
+  link powers, like list, like number
+
+# parsed compound unit expression with static dimension map and exact base scale
+form parsed-unit
+  link ok, like boolean
+  link factors, like list, like math-unit-factor
+  link dimension-bases, like list, like text
+  link dimension-powers, like list, like number
+  link scale-rational, like exact-rational
+  link scale-source, like text
+  link dimension-source, like text
+  link error-message, like text
+
+# result of lowering one `math-node` expression
+form math-lowered
+  link source, like text
+  link kind, like text
+  link path, like maybe, like text
+  link has-dimension, like boolean
+  link dimension-bases, like list, like text
+  link dimension-powers, like list, like number
+  link base-expression, like text
+  link base-denominator, like number
+  link base-is-exact, like boolean
+  link unit-text, like text
+  link ok, like boolean
+
+# hoisted binders and guards extracted from a `rule` `show` proposition
+form hoisted-rule-claim
+  link binders, like list, like math-binder
+  link antecedents, like list, like math-node
+  link goal, like math-node
+
+# extracted `show` / `want` / `fork` / `hook` mode and optional math literal
+form targeted-math
+  link matched, like boolean
+  link mode, like text
+  link literal, like maybe, like node
+  link trailing, like list, like node
+
+# constant integer evaluation result
+form constant-integer
+  link known, like boolean
+  link value, like number
+
+# lowering environment for one math expression
+form math-environment
+  mark shared
+  link proof-mode, like boolean
+  link expected-type, like text
+  link place, like math-place
+  link source, like text
+  link splices
+    like hash
+      like text
+      like math-splice
+  link bound-variables
+    like hash
+      like text
+      like boolean
+  link substitutions
+    like hash
+      like text
+      like number
+
+# ---- public entry point ----
+task lower-math-nodes
+  take nodes, like list, like node
+  take file, like text
+  take registry, like list, like unit-entry
+  take math-aliases, like list, like text
+  take math-shadowed, like boolean
+
+  like math-lower-result
+
+  save context
+    make math-context
+      bind file, file
+      bind registry, registry
+      bind math-aliases, math-aliases
+      bind math-shadowed, math-shadowed
+      bind needs, make list
+      bind diagnostics, make list
+  save bound-variables, collect-block-bindings(nodes, make hash)
+  save output, make list
+
+  walk nodes
+    take item
+    push(output, walk-node(context, item, false, '', bound-variables))
+  back
+    make math-lower-result
+      bind nodes, output
+      bind needs, context/needs
+      bind diagnostics, context/diagnostics
+
+# ---- CST context walk (Dual-Context Dispatch Rules A, B, C) ----
+task walk-node
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+
+  fork test, is-equal(children/length, 0)
+    hold
+      back current
+  save head, head-word(current)
+
+  # Rule A: `rule` with quantifier/implication hoisting and proof/calc lowering
+  fork test, is-equal(head, 'rule')
+    hold
+      back lower-rule-group(context, current, bound-variables)
+  # Rule B container: `task` sets `return-type` for `back` / `send back`
+  fork test, is-equal(head, 'task')
+    hold
+      save task-return, direct-like-type(current)
+      save task-bound, collect-block-bindings(children, clone-boolean-table(bound-variables))
+      back walk-children(context, current, false, task-return, task-bound)
+  # Rule B: typed `save x, like <T>, <math>` / `host x, like <T>, <math>`
+  fork test, or(is-equal(head, 'save'), is-equal(head, 'host'))
+    hold
+      back lower-typed-binding(context, current, inside-proof, return-type, bound-variables)
+  # Rule B: `back <math>` inside a typed `task`
+  fork test, is-equal(head, 'back')
+    hold
+      back lower-return-group(context, current, inside-proof, return-type, bound-variables)
+  # Rule B: `send back, <math>` / `send back <math>` inside a typed `task`
+  fork test, is-equal(head, 'send')
+    hold
+      back lower-send-group(context, current, inside-proof, return-type, bound-variables)
+  # Rule A: contracts and proofs (`have`, `must`, `down`, `hold`, `base`, `line`)
+  fork test, is-equal(head, 'have')
+    hold
+      back lower-have-group(context, current, bound-variables)
+  fork test, or(is-equal(head, 'must'), is-equal(head, 'down'))
+    hold
+      back lower-proof-children(context, current, true, return-type, bound-variables)
+  fork test, is-equal(head, 'hold')
+    hold
+      back lower-hold-group(context, current, inside-proof, return-type, bound-variables)
+  fork test, or(is-equal(head, 'base'), is-equal(head, 'line'))
+    hold
+      back lower-proof-children(context, current, true, return-type, bound-variables)
+  fork test, is-equal(head, 'link')
+    hold
+      fork test, inside-proof
+        hold
+          back walk-children(context, current, true, return-type, bound-variables)
+      back walk-children(context, current, false, return-type, bound-variables)
+  fork test, is-equal(head, 'sift')
+    hold
+      fork test, inside-proof
+        hold
+          back lower-proof-children(context, current, true, return-type, bound-variables)
+      back walk-children(context, current, false, return-type, bound-variables)
+  # Rule A: conditions and test assertions (`fork test`, `hook test`, `want hold`, `want miss`)
+  fork test, is-equal(head, 'fork')
+    hold
+      back lower-fork-group(context, current, inside-proof, return-type, bound-variables)
+  fork test, is-equal(head, 'hook')
+    hold
+      back lower-hook-group(context, current, inside-proof, return-type, bound-variables)
+  fork test, is-equal(head, 'want')
+    hold
+      back lower-want-group(context, current, bound-variables)
+  fork test, is-equal(head, 'test')
+    hold
+      save test-bound, collect-block-bindings(children, clone-boolean-table(bound-variables))
+      back walk-children(context, current, false, '', test-bound)
+  # Rule C: every other group (including function calls like `parse-math($...$)`,
+  # untyped bindings, and `like text`) leaves direct math scopes intact while
+  # recursing into non-math sub-groups.
+  back walk-children(context, current, inside-proof, return-type, bound-variables)
+
+task walk-children
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save output, make list
+  save index, 0
+
+  walk children
+    take child
+    fork test, is-equal(index, 0)
+      hold
+        push(output, child)
+        save index, 1
+        turn next
+    # leave direct math scopes untouched under Rule C
+    fork test, is-some-node(extract-math-literal(context, child))
+      hold
+        push(output, child)
+        save index, add(index, 1)
+        turn next
+    push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+    save index, add(index, 1)
+  back rebuild-group(current, output)
+
+# ---- Rule A: `rule` with quantifier & implication hoisting ----
+task lower-rule-group
+  take context, like math-context
+  take current, like node
+  take outer-bound
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save rule-bound, clone-boolean-table(outer-bound)
+  save existing-seats, make hash
+  save existing-haves, make hash
+
+  # pre-scan explicit `seat`, `take`, `find`, and `have` labels in this `rule`
+  save scan-index, 1
+
+  walk test
+    hook test, is-below(scan-index, children/length)
+    hook hold
+      save child, get(children, scan-index)
+      save child-head, head-word(child)
+      save child-kids, node-children(child)
+      fork test
+        and or(is-equal(child-head, 'seat'), or(is-equal(child-head, 'take'), is-equal(child-head, 'find')))
+          is-above(child-kids/length, 1)
+        hold
+          save declared-name, head-word(get(child-kids, 1))
+          fork test, is-unequal(declared-name, '')
+            hold
+              rule-bound/set(declared-name, true)
+              fork test, is-equal(child-head, 'seat')
+                hold
+                  existing-seats/set(declared-name, true)
+      fork test, and(is-equal(child-head, 'have'), is-above(child-kids/length, 1))
+        hold
+          save label-name, head-word(get(child-kids, 1))
+          fork test, is-unequal(label-name, '')
+            hold
+              existing-haves/set(label-name, true)
+      save scan-index, add(scan-index, 1)
+  save output, make list
+  push(output, get(children, 0))
+  save next-guard-index, 0
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      save child-head, head-word(child)
+      fork test, is-equal(child-head, 'show')
+        hold
+          save targeted, extract-show-math(context, child)
+          fork test, targeted/matched
+            hold
+              sift targeted/literal
+                case some
+                  link literal
+                  save show-span, node-span(child)
+                  save hoisted-nodes
+                    lower-rule-show-math
+                      context
+                      literal
+                      targeted/mode
+                      show-span
+                      rule-bound
+                      existing-seats
+                      existing-haves
+                      next-guard-index
+                  walk hoisted-nodes
+                    take emitted
+                    push(output, emitted)
+                  save next-guard-index, add(next-guard-index, hoisted-nodes/length)
+                case none
+                  push(output, child)
+              save index, add(index, 1)
+              turn next
+      fork test, is-equal(child-head, 'have')
+        hold
+          save have-children, node-children(child)
+          fork test, and(is-above(have-children/length, 1), is-some-node(extract-math-literal(context, get(have-children, 1))))
+            hold
+              walk test
+                hook test, existing-haves/has('h_{next-guard-index}')
+                hook hold
+                  save next-guard-index, add(next-guard-index, 1)
+              save synthetic-label, 'h_{next-guard-index}'
+              existing-haves/set(synthetic-label, true)
+              save next-guard-index, add(next-guard-index, 1)
+              save labeled-children, make list
+              push(labeled-children, get(have-children, 0))
+              save label-parts, make list
+              push(label-parts, name-node(synthetic-label, node-span(child)))
+              push(labeled-children, plain-group(label-parts))
+              save rest-index, 1
+              walk test
+                hook test, is-below(rest-index, have-children/length)
+                hook hold
+                  push(labeled-children, get(have-children, rest-index))
+                  save rest-index, add(rest-index, 1)
+              push(output, lower-have-group(context, rebuild-group(child, labeled-children), rule-bound))
+            miss
+              push(output, lower-have-group(context, child, rule-bound))
+          save index, add(index, 1)
+          turn next
+      fork test, is-equal(child-head, 'find')
+        hold
+          push(output, lower-rule-find-group(context, child, rule-bound))
+          save index, add(index, 1)
+          turn next
+      push(output, walk-node(context, child, true, '', rule-bound))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task extract-show-math
+  take context, like math-context
+  take show-node, like node
+
+  like targeted-math
+
+  mark private
+
+  save children, node-children(show-node)
+
+  fork test, is-below(children/length, 2)
+    hold
+      back no-targeted-math()
+  save first, get(children, 1)
+  save first-head, head-word(first)
+
+  # `show hold, $...$` or `show miss, $...$`
+  fork test, or(is-equal(first-head, 'hold'), is-equal(first-head, 'miss'))
+    hold
+      save first-children, node-children(first)
+      # `show hold $...$` (no comma: math nested inside `hold`)
+      fork test, is-equal(first-children/length, 2)
+        hold
+          sift extract-math-literal(context, get(first-children, 1))
+            case some
+              link literal
+              back make-targeted-math(first-head, literal, slice-nodes(children, 2))
+            case none
+              back no-targeted-math()
+      # `show hold, $...$` or indented `show hold / $...$`
+      fork test, is-above(children/length, 2)
+        hold
+          sift extract-math-literal(context, get(children, 2))
+            case some
+              link literal
+              back make-targeted-math(first-head, literal, slice-nodes(children, 3))
+            case none
+              back no-targeted-math()
+      back no-targeted-math()
+  # `show $...$`
+  sift extract-math-literal(context, first)
+    case some
+      link literal
+      back make-targeted-math('', literal, slice-nodes(children, 2))
+    case none
+      back no-targeted-math()
+
+task lower-rule-show-math
+  take context, like math-context
+  take literal, like node
+  take mode, like text
+  take where, like span
+  take rule-bound
+    like hash
+      like text
+      like boolean
+  take existing-seats
+    like hash
+      like text
+      like boolean
+  take existing-haves
+    like hash
+      like text
+      like boolean
+  take start-guard-index, like number
+
+  like list, like node
+
+  mark private
+  mark roam
+
+  save extracted, extract-math-source(context, literal, true, '', rule-bound)
+  save place, literal-place(literal)
+  save document, parse-math(extracted/source)
+  save emitted, make list
+
+  fork test, not(document/ok)
+    hold
+      report-parse-problem(context, document, place, extracted/source, where)
+      push(emitted, rebuild-show-node(mode, literal, where))
+      back emitted
+  sift document/body
+    case none
+      push(emitted, rebuild-show-node(mode, literal, where))
+      back emitted
+    case some
+      link root-expression
+      save local-bound, clone-boolean-table(rule-bound)
+      save hoisted
+        make hoisted-rule-claim
+          bind binders, make list
+          bind antecedents, make list
+          bind goal, root-expression
+      fork test, is-unequal(mode, 'miss')
+        hold
+          save hoisted, hoist-rule-quantifiers-and-guards(root-expression)
+      # determine whether ℝ should lower to `float` (decimal/transcendental) or `number`
+      save real-is-float, claim-needs-float(hoisted)
+      walk hoisted/binders
+        take binder
+        save ascii-name, normalize-binder-name(binder/name)
+        local-bound/set(ascii-name, true)
+        local-bound/set(binder/name, true)
+        fork test, not(existing-seats/has(ascii-name))
+          hold
+            save seat-type, domain-to-term-type(context, binder/domain, real-is-float)
+            existing-seats/set(ascii-name, true)
+            push(emitted, parse-statement-node(context, 'seat {ascii-name}, like {seat-type}', where))
+      save environment
+        make math-environment
+          bind proof-mode, true
+          bind expected-type, 'boolean'
+          bind place, place
+          bind source, extracted/source
+          bind splices, extracted/splices
+          bind bound-variables, local-bound
+          bind substitutions, make hash
+      save guard-number, start-guard-index
+      walk hoisted/antecedents
+        take antecedent
+        save lowered-guard, lower-math-node(context, environment, antecedent)
+        fork test, lowered-guard/ok
+          hold
+            register-used-loads(context, lowered-guard/source)
+            walk test
+              hook test, existing-haves/has('h_{guard-number}')
+              hook hold
+                save guard-number, add(guard-number, 1)
+            save label, 'h_{guard-number}'
+            existing-haves/set(label, true)
+            save guard-number, add(guard-number, 1)
+            push(emitted, parse-statement-node(context, 'have {label}, {lowered-guard/source}', where))
+      save lowered-goal, lower-math-node(context, environment, hoisted/goal)
+      fork test, not(lowered-goal/ok)
+        hold
+          push(emitted, rebuild-show-node(mode, literal, where))
+          back emitted
+      register-used-loads(context, lowered-goal/source)
+      save goal-node, parse-value-node(context, lowered-goal/source, where)
+      push(emitted, rebuild-show-node(mode, goal-node, where))
+      back emitted
+
+task rebuild-show-node
+  take mode, like text
+  take claim-node, like node
+  take where, like span
+
+  like node
+
+  mark private
+
+  save children, make list
+  push(children, name-node('show', where))
+
+  fork test, is-unequal(mode, '')
+    hold
+      save mode-children, make list
+      push(mode-children, name-node(mode, where))
+      push(children, plain-group(mode-children))
+  push(children, claim-node)
+  back plain-group(children)
+
+task hoist-rule-quantifiers-and-guards
+  take root-expression, like math-node
+
+  like hoisted-rule-claim
+
+  mark private
+  mark roam
+
+  save binders, make list
+  save antecedents, make list
+  save current, unwrap-parens(root-expression)
+  save advancing, true
+
+  walk test
+    hook test, advancing
+    hook hold
+      save advancing, false
+      save current, unwrap-parens(current)
+      sift current
+        case quantified
+          link start-offset
+          link end-offset
+          link quantifier-name
+          link local-binders
+          link body-node
+          fork test, is-equal(quantifier-name, 'forall')
+            hold
+              walk local-binders
+                take binder
+                push(binders, binder)
+              save current, body-node
+              save advancing, true
+        case binary
+          link start-offset
+          link end-offset
+          link operator-name
+          link left-node
+          link right-node
+          fork test
+            or(is-equal(operator-name, '=>'), or(is-equal(operator-name, 'implies'), is-equal(operator-name, '->')))
+            hold
+              save antecedents, collect-conjuncts(left-node, antecedents)
+              save current, right-node
+              save advancing, true
+        miss save advancing, false
+  back
+    make hoisted-rule-claim
+      bind binders, binders
+      bind antecedents, antecedents
+      bind goal, current
+
+task collect-conjuncts
+  take expression, like math-node
+  take output, like list, like math-node
+
+  like list, like math-node
+
+  mark private
+  mark roam
+
+  save unwrapped, unwrap-parens(expression)
+
+  sift unwrapped
+    case binary
+      link start-offset
+      link end-offset
+      link operator-name
+      link left-node
+      link right-node
+      fork test, is-equal(operator-name, 'and')
+        hold
+          save after-left, collect-conjuncts(left-node, output)
+          back collect-conjuncts(right-node, after-left)
+      push(output, unwrapped)
+      back output
+    miss
+      push(output, unwrapped)
+      back output
+
+task claim-needs-float
+  take hoisted, like hoisted-rule-claim
+
+  like boolean
+
+  mark private
+
+  walk hoisted/antecedents
+    take antecedent
+    fork test, node-needs-float(antecedent)
+      hold
+        back true
+  back node-needs-float(hoisted/goal)
+
+task node-needs-float
+  take expression, like math-node
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift expression
+    case number
+      link start-offset
+      link end-offset
+      link literal-value
+      back or(contains(literal-value, '.'), or(contains(literal-value, 'e'), contains(literal-value, 'E')))
+    case symbol
+      link start-offset
+      link end-offset
+      link symbol-name
+      link unicode-text
+      link latex-text
+      link typst-text
+      back is-equal(symbol-name, 'pi')
+    case ident
+      link start-offset
+      link end-offset
+      link identifier-name
+      back false
+    case sqrt
+      link start-offset
+      link end-offset
+      link radicand-node
+      back true
+    case root
+      link start-offset
+      link end-offset
+      link degree-node
+      link radicand-node
+      back true
+    case apply
+      link start-offset
+      link end-offset
+      link function-name
+      link call-arguments
+      fork test, is-transcendental-name(function-name)
+        hold
+          back true
+      walk call-arguments
+        take argument
+        fork test, node-needs-float(argument)
+          hold
+            back true
+      back false
+    case sequence
+      link start-offset
+      link end-offset
+      link items
+      walk items
+        take item
+        fork test, node-needs-float(item)
+          hold
+            back true
+      back false
+    case superscript
+      link start-offset
+      link end-offset
+      link base-node
+      link superscript-node
+      back or(node-needs-float(base-node), node-needs-float(superscript-node))
+    case subscript
+      link start-offset
+      link end-offset
+      link base-node
+      link subscript-node
+      back or(node-needs-float(base-node), node-needs-float(subscript-node))
+    case attach
+      link start-offset
+      link end-offset
+      link base-node
+      link subscript-node
+      link superscript-node
+      back or(node-needs-float(base-node), or(node-needs-float(subscript-node), node-needs-float(superscript-node)))
+    case fraction
+      link start-offset
+      link end-offset
+      link numerator-node
+      link denominator-node
+      back or(node-needs-float(numerator-node), node-needs-float(denominator-node))
+    case group
+      link start-offset
+      link end-offset
+      link open-text
+      link close-text
+      link body-node
+      back node-needs-float(body-node)
+    case juxtapose
+      link start-offset
+      link end-offset
+      link items
+      walk items
+        take item
+        fork test, node-needs-float(item)
+          hold
+            back true
+      back false
+    case unary
+      link start-offset
+      link end-offset
+      link operator-name
+      link operand-node
+      back node-needs-float(operand-node)
+    case binary
+      link start-offset
+      link end-offset
+      link operator-name
+      link left-node
+      link right-node
+      back or(node-needs-float(left-node), node-needs-float(right-node))
+    case chain
+      link start-offset
+      link end-offset
+      link operands
+      link operators
+      walk operands
+        take operand
+        fork test, node-needs-float(operand)
+          hold
+            back true
+      back false
+    case quantified
+      link start-offset
+      link end-offset
+      link quantifier-name
+      link binders
+      link body-node
+      back node-needs-float(body-node)
+    case interval
+      link start-offset
+      link end-offset
+      link low-node
+      link high-node
+      link low-open
+      link high-open
+      back or(node-needs-float(low-node), node-needs-float(high-node))
+    case postfix-op
+      link start-offset
+      link end-offset
+      link operator-name
+      link operand-node
+      back node-needs-float(operand-node)
+    case member
+      link start-offset
+      link end-offset
+      link target-node
+      link field-name
+      back node-needs-float(target-node)
+    case index
+      link start-offset
+      link end-offset
+      link target-node
+      link index-node
+      back or(node-needs-float(target-node), node-needs-float(index-node))
+    case vector
+      link start-offset
+      link end-offset
+      link items
+      walk items
+        take item
+        fork test, node-needs-float(item)
+          hold
+            back true
+      back false
+    case matrix
+      link start-offset
+      link end-offset
+      link rows
+      walk rows
+        take row
+        walk row/cells
+          take cell
+          fork test, node-needs-float(cell)
+            hold
+              back true
+      back false
+    miss back false
+
+task is-transcendental-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  walk split('sin cos tan asin arcsin acos arccos atan arctan atan2 exp ln log log2 log10 sinh cosh tanh', ' ')
+    take entry
+    fork test, is-equal(name, entry)
+      hold
+        back true
+  back false
+
+task domain-to-term-type
+  take context, like math-context
+  take domain, like maybe, like math-node
+  take real-is-float, like boolean
+
+  like text
+
+  mark private
+
+  sift domain
+    case none
+      back 'number'
+    case some
+      link domain-node
+      save domain-name, ''
+      sift unwrap-parens(domain-node)
+        case symbol
+          link start-offset
+          link end-offset
+          link symbol-name
+          link unicode-text
+          link latex-text
+          link typst-text
+          save domain-name, symbol-name
+        case ident
+          link start-offset
+          link end-offset
+          link identifier-name
+          save domain-name, identifier-name
+        miss save domain-name, ''
+      fork test
+        or(is-equal(domain-name, 'NN'), or(is-equal(domain-name, 'ℕ'), or(is-equal(domain-name, 'Nat'), is-equal(domain-name, 'natural-number'))))
+        hold
+          back 'natural-number'
+      fork test
+        or(is-equal(domain-name, 'ZZ'), or(is-equal(domain-name, 'ℤ'), or(is-equal(domain-name, 'Int'), or(is-equal(domain-name, 'integer'), is-equal(domain-name, 'number')))))
+        hold
+          back 'number'
+      fork test
+        or(is-equal(domain-name, 'RR'), or(is-equal(domain-name, 'ℝ'), or(is-equal(domain-name, 'Real'), is-equal(domain-name, 'real'))))
+        hold
+          fork test, real-is-float
+            hold
+              back 'float'
+          back 'number'
+      fork test
+        or(is-equal(domain-name, 'QQ'), or(is-equal(domain-name, 'ℚ'), or(is-equal(domain-name, 'Rat'), is-equal(domain-name, 'rational'))))
+        hold
+          require-need(context, '@term/base/rational', 'rational', 'rational')
+          back 'rational'
+      fork test
+        or(is-equal(domain-name, 'CC'), or(is-equal(domain-name, 'ℂ'), is-equal(domain-name, 'complex')))
+        hold
+          require-need(context, '@term/base/complex', 'complex', 'complex')
+          back 'complex'
+      fork test
+        or(is-equal(domain-name, 'BB'), or(is-equal(domain-name, '𝔹'), or(is-equal(domain-name, 'Bool'), is-equal(domain-name, 'boolean'))))
+        hold
+          back 'boolean'
+      fork test, is-unequal(domain-name, '')
+        hold
+          back domain-name
+      back 'number'
+
+# ---- Rule A: `have`, `find`, `hold`, `must`, `down`, `base`, `line`, `sift`, `fork`, `hook`, `want` ----
+task lower-have-group
+  take context, like math-context
+  take current, like node
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save output, make list
+  push(output, get(children, 0))
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      # `have <math>` or `have h, <math>`
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+          save index, add(index, 1)
+          turn next
+        case none
+          save child-kids, node-children(child)
+          # `have h <math>` (without comma)
+          fork test, and(is-equal(index, 1), is-equal(child-kids/length, 2))
+            hold
+              sift extract-math-literal(context, get(child-kids, 1))
+                case some
+                  link literal
+                  save label-only, make list
+                  push(label-only, get(child-kids, 0))
+                  push(output, plain-group(label-only))
+                  push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+                  save index, add(index, 1)
+                  turn next
+                case none
+                  push(output, walk-node(context, child, true, '', bound-variables))
+                  save index, add(index, 1)
+                  turn next
+          push(output, walk-node(context, child, true, '', bound-variables))
+          save index, add(index, 1)
+  back rebuild-group(current, output)
+
+# result of lifting a trailing inline math scope out of `like <T>, <math>`
+form lifted-like-math
+  link trimmed, like node
+  link trailing, like maybe, like node
+
+task lift-trailing-math-from-like
+  take context, like math-context
+  take like-node, like node
+
+  like lifted-like-math
+
+  mark private
+  mark roam
+
+  save children, node-children(like-node)
+
+  fork test, is-below(children/length, 3)
+    hold
+      back
+        make lifted-like-math
+          bind trimmed, like-node
+          bind trailing, make none
+  save last-index, subtract(children/length, 1)
+  save last-child, get(children, last-index)
+
+  fork test, is-some-node(extract-math-literal(context, last-child))
+    hold
+      save prefix, slice-prefix-nodes(children, last-index)
+      back
+        make lifted-like-math
+          bind trimmed, rebuild-group(like-node, prefix)
+          bind trailing, make some, last-child
+  # handle chained generic annotation `save xs, like set, like number, ${1, 2}$`
+  fork test, is-equal(head-word(last-child), 'like')
+    hold
+      save nested, lift-trailing-math-from-like(context, last-child)
+      sift nested/trailing
+        case some
+          link found
+          save prefix, slice-prefix-nodes(children, last-index)
+          push(prefix, nested/trimmed)
+          back
+            make lifted-like-math
+              bind trimmed, rebuild-group(like-node, prefix)
+              bind trailing, make some, found
+        case none
+          back
+            make lifted-like-math
+              bind trimmed, like-node
+              bind trailing, make none
+  back
+    make lifted-like-math
+      bind trimmed, like-node
+      bind trailing, make none
+
+task lift-inline-like-math
+  take context, like math-context
+  take children, like list, like node
+
+  like list, like node
+
+  mark private
+
+  save output, make list
+
+  walk children
+    take child
+    fork test, is-equal(head-word(child), 'like')
+      hold
+        save lifted, lift-trailing-math-from-like(context, child)
+        push(output, lifted/trimmed)
+        sift lifted/trailing
+          case some
+            link trailing-node
+            push(output, trailing-node)
+          case none
+            turn next
+      miss
+        push(output, child)
+  back output
+
+task slice-prefix-nodes
+  take nodes, like list, like node
+  take end-index, like number
+
+  like list, like node
+
+  mark private
+
+  save output, make list
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, end-index), is-below(index, nodes/length))
+    hook hold
+      push(output, get(nodes, index))
+      save index, add(index, 1)
+  back output
+
+task lower-rule-find-group
+  take context, like math-context
+  take current, like node
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save expected, direct-like-type(current)
+  save children, lift-inline-like-math(context, node-children(current))
+  save output, make list
+  push(output, get(children, 0))
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, expected, bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, true, '', bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-proof-children
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save output, make list
+  push(output, get(children, 0))
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, '', bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-hold-group
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save has-direct-math, false
+  save check-index, 1
+
+  walk test
+    hook test, is-below(check-index, children/length)
+    hook hold
+      fork test, is-some-node(extract-math-literal(context, get(children, check-index)))
+        hold
+          save has-direct-math, true
+      save check-index, add(check-index, 1)
+  fork test, has-direct-math
+    hold
+      back lower-proof-children(context, current, true, return-type, bound-variables)
+  back walk-children(context, current, inside-proof, return-type, bound-variables)
+
+task lower-fork-group
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+
+  fork test, or(is-below(children/length, 2), is-unequal(head-word(get(children, 1)), 'test'))
+    hold
+      back walk-children(context, current, inside-proof, return-type, bound-variables)
+  save test-child, get(children, 1)
+  save test-kids, node-children(test-child)
+  save output, make list
+  push(output, get(children, 0))
+
+  # `fork test $...$` (without comma: math nested inside `test`)
+  fork test, is-equal(test-kids/length, 2)
+    hold
+      sift extract-math-literal(context, get(test-kids, 1))
+        case some
+          link literal
+          save test-only, make list
+          push(test-only, get(test-kids, 0))
+          push(output, plain-group(test-only))
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(test-child)))
+          save tail-index, 2
+          walk test
+            hook test, is-below(tail-index, children/length)
+            hook hold
+              push(output, walk-node(context, get(children, tail-index), inside-proof, return-type, bound-variables))
+              save tail-index, add(tail-index, 1)
+          back rebuild-group(current, output)
+        case none
+          save index, 1
+          push(output, test-child)
+          save index, 2
+          walk test
+            hook test, is-below(index, children/length)
+            hook hold
+              save child, get(children, index)
+              sift extract-math-literal(context, child)
+                case some
+                  link literal
+                  push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+                case none
+                  push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+              save index, add(index, 1)
+          back rebuild-group(current, output)
+  push(output, test-child)
+  save index, 2
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-hook-group
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+
+  fork test, or(is-below(children/length, 2), is-unequal(head-word(get(children, 1)), 'test'))
+    hold
+      back walk-children(context, current, inside-proof, return-type, bound-variables)
+  save test-child, get(children, 1)
+  save test-kids, node-children(test-child)
+  save output, make list
+  push(output, get(children, 0))
+
+  # `hook test $...$` (without comma)
+  fork test, is-equal(test-kids/length, 2)
+    hold
+      sift extract-math-literal(context, get(test-kids, 1))
+        case some
+          link literal
+          save test-only, make list
+          push(test-only, get(test-kids, 0))
+          push(output, plain-group(test-only))
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(test-child)))
+          save tail-index, 2
+          walk test
+            hook test, is-below(tail-index, children/length)
+            hook hold
+              push(output, walk-node(context, get(children, tail-index), inside-proof, return-type, bound-variables))
+              save tail-index, add(tail-index, 1)
+          back rebuild-group(current, output)
+        case none
+          push(output, test-child)
+          save index, 2
+          walk test
+            hook test, is-below(index, children/length)
+            hook hold
+              save child, get(children, index)
+              sift extract-math-literal(context, child)
+                case some
+                  link literal
+                  push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+                case none
+                  push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+              save index, add(index, 1)
+          back rebuild-group(current, output)
+  push(output, test-child)
+  save index, 2
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-want-group
+  take context, like math-context
+  take current, like node
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+
+  fork test, is-below(children/length, 2)
+    hold
+      back current
+  save first, get(children, 1)
+  save first-head, head-word(first)
+
+  fork test, not(or(is-equal(first-head, 'hold'), is-equal(first-head, 'miss')))
+    hold
+      back walk-children(context, current, false, '', bound-variables)
+  save first-kids, node-children(first)
+  save output, make list
+  push(output, get(children, 0))
+
+  # `want hold $...$` / `want miss $...$` (without comma)
+  fork test, is-equal(first-kids/length, 2)
+    hold
+      sift extract-math-literal(context, get(first-kids, 1))
+        case some
+          link literal
+          save mode-only, make list
+          push(mode-only, get(first-kids, 0))
+          push(output, plain-group(mode-only))
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(first)))
+          save tail-index, 2
+          walk test
+            hook test, is-below(tail-index, children/length)
+            hook hold
+              push(output, walk-node(context, get(children, tail-index), false, '', bound-variables))
+              save tail-index, add(tail-index, 1)
+          back rebuild-group(current, output)
+        case none
+          push(output, first)
+          save index, 2
+          walk test
+            hook test, is-below(index, children/length)
+            hook hold
+              save child, get(children, index)
+              sift extract-math-literal(context, child)
+                case some
+                  link literal
+                  push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+                case none
+                  push(output, walk-node(context, child, false, '', bound-variables))
+              save index, add(index, 1)
+          back rebuild-group(current, output)
+  push(output, first)
+  save index, 2
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-literal(context, literal, true, 'boolean', bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, false, '', bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+# ---- Rule B: typed `save` / `host` / `back` / `send back` ----
+task lower-typed-binding
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save lifted-children, lift-inline-like-math(context, node-children(current))
+  save normalized, rebuild-group(current, lifted-children)
+  save target-type, direct-like-type(normalized)
+
+  fork test, is-equal(target-type, 'math-document')
+    hold
+      back lower-document-children(context, normalized, inside-proof, return-type, bound-variables)
+  fork test, is-typed-math-type(target-type)
+    hold
+      register-type-load(context, target-type)
+      save output, make list
+      push(output, get(lifted-children, 0))
+      save index, 1
+      walk test
+        hook test, is-below(index, lifted-children/length)
+        hook hold
+          save child, get(lifted-children, index)
+          sift extract-math-literal(context, child)
+            case some
+              link literal
+              push(output, lower-math-literal(context, literal, false, target-type, bound-variables, node-span(child)))
+            case none
+              push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+          save index, add(index, 1)
+      back rebuild-group(normalized, output)
+  # Rule C: untyped or `like text` leaves direct math scopes untouched
+  back walk-children(context, normalized, inside-proof, return-type, bound-variables)
+
+task lower-return-group
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  fork test, is-equal(return-type, 'math-document')
+    hold
+      back lower-document-children(context, current, inside-proof, return-type, bound-variables)
+  fork test, is-typed-math-type(return-type)
+    hold
+      register-type-load(context, return-type)
+      save children, node-children(current)
+      save output, make list
+      push(output, get(children, 0))
+      save index, 1
+      walk test
+        hook test, is-below(index, children/length)
+        hook hold
+          save child, get(children, index)
+          sift extract-math-literal(context, child)
+            case some
+              link literal
+              push(output, lower-math-literal(context, literal, false, return-type, bound-variables, node-span(child)))
+            case none
+              push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+          save index, add(index, 1)
+      back rebuild-group(current, output)
+  back walk-children(context, current, inside-proof, return-type, bound-variables)
+
+task lower-send-group
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+
+  fork test, or(is-below(children/length, 2), is-unequal(head-word(get(children, 1)), 'back'))
+    hold
+      back walk-children(context, current, inside-proof, return-type, bound-variables)
+  save is-document, is-equal(return-type, 'math-document')
+  save is-typed, is-typed-math-type(return-type)
+
+  fork test, not(or(is-document, is-typed))
+    hold
+      back walk-children(context, current, inside-proof, return-type, bound-variables)
+  fork test, is-typed
+    hold
+      register-type-load(context, return-type)
+  save back-child, get(children, 1)
+  save back-kids, node-children(back-child)
+  save output, make list
+  push(output, get(children, 0))
+
+  # `send back $...$` (without comma: math nested inside `back`)
+  fork test, is-equal(back-kids/length, 2)
+    hold
+      sift extract-math-literal(context, get(back-kids, 1))
+        case some
+          link literal
+          save back-only, make list
+          push(back-only, get(back-kids, 0))
+          push(output, plain-group(back-only))
+          fork test, is-document
+            hold
+              push(output, lower-math-document-literal(context, literal, node-span(back-child)))
+            miss
+              push(output, lower-math-literal(context, literal, false, return-type, bound-variables, node-span(back-child)))
+          save tail-index, 2
+          walk test
+            hook test, is-below(tail-index, children/length)
+            hook hold
+              push(output, walk-node(context, get(children, tail-index), inside-proof, return-type, bound-variables))
+              save tail-index, add(tail-index, 1)
+          back rebuild-group(current, output)
+        case none
+          push(output, back-child)
+          save index, 2
+          walk test
+            hook test, is-below(index, children/length)
+            hook hold
+              save child, get(children, index)
+              sift extract-math-literal(context, child)
+                case some
+                  link literal
+                  fork test, is-document
+                    hold
+                      push(output, lower-math-document-literal(context, literal, node-span(child)))
+                    miss
+                      push(output, lower-math-literal(context, literal, false, return-type, bound-variables, node-span(child)))
+                case none
+                  push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+              save index, add(index, 1)
+          back rebuild-group(current, output)
+  push(output, back-child)
+  save index, 2
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          fork test, is-document
+            hold
+              push(output, lower-math-document-literal(context, literal, node-span(child)))
+            miss
+              push(output, lower-math-literal(context, literal, false, return-type, bound-variables, node-span(child)))
+        case none
+          push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-document-children
+  take context, like math-context
+  take current, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like node
+
+  mark private
+  mark roam
+
+  save children, node-children(current)
+  save output, make list
+  push(output, get(children, 0))
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      sift extract-math-literal(context, child)
+        case some
+          link literal
+          push(output, lower-math-document-literal(context, literal, node-span(child)))
+        case none
+          push(output, walk-node(context, child, inside-proof, return-type, bound-variables))
+      save index, add(index, 1)
+  back rebuild-group(current, output)
+
+task lower-math-document-literal
+  take context, like math-context
+  take literal, like node
+  take where, like span
+
+  like node
+
+  mark private
+
+  require-need(context, '@term/grammar/text/math/form', 'math-document', 'math-document')
+  require-need(context, '@term/grammar/text/math/read', 'parse-math', 'parse-math')
+
+  sift literal
+    case text
+      link text-parts
+      link text-raw
+      link text-scope
+      link text-comments
+      sift text-raw
+        case some
+          link raw-source
+          back parse-value-node(context, 'parse-math(\'{escape-single-quoted(raw-source)}\')', where)
+        case none
+          # interpolated text: pass directly as argument to `parse-math(...)`
+          save call-children, make list
+          push(call-children, name-node('parse-math', where))
+          save unwrapped-text
+            make text
+              bind parts, text-parts
+              bind raw, make none
+              bind scope, make none
+              bind comments, text-comments
+          push(call-children, unwrapped-text)
+          back respan-node(plain-group(call-children), where)
+    miss back literal
+
+task is-typed-math-type
+  take type-name, like text
+
+  like boolean
+
+  mark private
+
+  walk split('number integer natural-number float boolean quantity rational complex range set list', ' ')
+    take entry
+    fork test, is-equal(type-name, entry)
+      hold
+        back true
+  back false
+
+task register-type-load
+  take context, like math-context
+  take type-name, like text
+
+  mark private
+
+  fork test, is-equal(type-name, 'quantity')
+    hold
+      require-need(context, '@term/base/unit', 'quantity', 'quantity')
+  fork test, is-equal(type-name, 'rational')
+    hold
+      require-need(context, '@term/base/rational', 'rational', 'rational')
+  fork test, is-equal(type-name, 'complex')
+    hold
+      require-need(context, '@term/base/complex', 'complex', 'complex')
+  fork test, is-equal(type-name, 'range')
+    hold
+      require-need(context, '@term/base/range', 'range', 'range')
+  fork test, is-equal(type-name, 'set')
+    hold
+      require-need(context, '@term/base/set', 'set', 'set')
+
+# ---- lowering one math literal to a CST value node ----
+task lower-math-literal
+  take context, like math-context
+  take literal, like node
+  take proof-mode, like boolean
+  take expected-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+  take where, like span
+
+  like node
+
+  mark private
+  mark roam
+
+  save extracted, extract-math-source(context, literal, proof-mode, expected-type, bound-variables)
+  save place, literal-place(literal)
+  save document, parse-math(extracted/source)
+
+  fork test, not(document/ok)
+    hold
+      report-parse-problem(context, document, place, extracted/source, where)
+      back literal
+  sift document/body
+    case none
+      back literal
+    case some
+      link root-expression
+      save environment
+        make math-environment
+          bind proof-mode, proof-mode
+          bind expected-type, expected-type
+          bind place, place
+          bind source, extracted/source
+          bind splices, extracted/splices
+          bind bound-variables, bound-variables
+          bind substitutions, make hash
+      save lowered, lower-math-node(context, environment, root-expression)
+      fork test, not(lowered/ok)
+        hold
+          back literal
+      save final-source, finalize-top-level(context, environment, lowered)
+      register-used-loads(context, final-source)
+      back parse-value-node(context, final-source, where)
+
+task finalize-top-level
+  take context, like math-context
+  take environment, like math-environment
+  take lowered, like math-lowered
+
+  like text
+
+  mark private
+
+  fork test, and(is-equal(environment/expected-type, 'float'), is-equal(lowered/kind, 'whole'))
+    hold
+      back '{lowered/source}.0'
+  fork test, and(is-equal(environment/expected-type, 'rational'), is-equal(lowered/kind, 'whole'))
+    hold
+      back 'make-rational({lowered/source}, 1)'
+  fork test, and(is-equal(environment/expected-type, 'complex'), or(is-equal(lowered/kind, 'whole'), is-equal(lowered/kind, 'decimal')))
+    hold
+      back 'make-complex({as-float-source(lowered)}, 0.0)'
+  back lowered/source
+
+# ---- interpolation splice extraction ----
+task extract-math-source
+  take context, like math-context
+  take literal, like node
+  take inside-proof, like boolean
+  take return-type, like text
+  take bound-variables
+    like hash
+      like text
+      like boolean
+
+  like math-extracted
+
+  mark private
+  mark roam
+
+  save splices, make hash
+
+  sift literal
+    case text
+      link text-parts
+      link text-raw
+      link text-scope
+      link text-comments
+      sift text-raw
+        case some
+          link raw-text
+          back
+            make math-extracted
+              bind source, raw-text
+              bind splices, splices
+              bind has-interpolation, false
+        case none
+          save is-text-scope, false
+          sift text-scope
+            case some
+              link scope-kind
+              save is-text-scope, starts-with(scope-kind, 'text-')
+            case none
+              save is-text-scope, false
+          save pieces, make list
+          save splice-count, 0
+          walk text-parts
+            take part
+            sift part
+              case chunk
+                link chunk-text
+                link chunk-span
+                link chunk-follows
+                fork test, is-text-scope
+                  hold
+                    push(pieces, math-raw-content(chunk-text))
+                  miss
+                    push(pieces, raw-content(chunk-text))
+              case interpolation
+                link hole-depth
+                link hole-group
+                link hole-call
+                sift hole-group
+                  case some
+                    link inner-node
+                    save expanded-inner, walk-node(context, inner-node, inside-proof, return-type, bound-variables)
+                    save slot-key, 'math-splice-{splice-count}'
+                    save splice-count, add(splice-count, 1)
+                    save rendered-splice, make-splice-entry(expanded-inner)
+                    splices/set(slot-key, rendered-splice)
+                    push(pieces, '\{{slot-key}\}')
+                  case none
+                    push(pieces, '')
+              miss push(pieces, '')
+          back
+            make math-extracted
+              bind source, join(pieces, '')
+              bind splices, splices
+              bind has-interpolation, is-above(splice-count, 0)
+    miss
+      back
+        make math-extracted
+          bind source, ''
+          bind splices, splices
+          bind has-interpolation, false
+
+task make-splice-entry
+  take inner-node, like node
+
+  like math-splice
+
+  mark private
+
+  save rendered, render-head(inner-node)
+  save kids, node-children(inner-node)
+
+  # single bare variable or path (`{radius}`, `{p/x}`) -> `read(radius)` with path preserved
+  fork test, is-equal(kids/length, 1)
+    hold
+      sift get(kids, 0)
+        case name
+          link name-parts
+          fork test, or(is-equal(rendered, 'true'), is-equal(rendered, 'false'))
+            hold
+              back
+                make math-splice
+                  bind source, rendered
+                  bind path, make none
+          back
+            make math-splice
+              bind source, 'read({rendered})'
+              bind path, make some, rendered
+        miss
+          back
+            make math-splice
+              bind source, rendered
+              bind path, make none
+  sift inner-node
+    case name
+      link name-parts
+      fork test, or(is-equal(rendered, 'true'), is-equal(rendered, 'false'))
+        hold
+          back
+            make math-splice
+              bind source, rendered
+              bind path, make none
+      back
+        make math-splice
+          bind source, 'read({rendered})'
+          bind path, make some, rendered
+    miss
+      back
+        make math-splice
+          bind source, rendered
+          bind path, make none
+
+# ---- core AST lowering (`math-node` -> `math-lowered`) ----
+task lower-math-node
+  take context, like math-context
+  take environment, like math-environment
+  take expression, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  sift expression
+    case number
+      link start-offset
+      link end-offset
+      link literal-value
+      back lower-number-literal(environment, literal-value)
+    case ident
+      link start-offset
+      link end-offset
+      link identifier-name
+      back lower-identifier(environment, identifier-name)
+    case symbol
+      link start-offset
+      link end-offset
+      link symbol-name
+      link unicode-text
+      link latex-text
+      link typst-text
+      back lower-symbol(environment, symbol-name)
+    case interp
+      link start-offset
+      link end-offset
+      link splice-expression
+      back lower-interpolation(environment, splice-expression)
+    case member
+      link start-offset
+      link end-offset
+      link target-node
+      link field-name
+      save base, lower-math-node(context, environment, target-node)
+      fork test, not(base/ok)
+        hold
+          back base
+      sift base/path
+        case some
+          link path-text
+          back read-lowered('{path-text}/{field-name}')
+        case none
+          back plain-lowered('{base/source}/{field-name}', 'other')
+    case index
+      link start-offset
+      link end-offset
+      link target-node
+      link index-node
+      save base, lower-math-node(context, environment, target-node)
+      save key, lower-math-node(context, integer-environment(environment), index-node)
+      fork test, not(and(base/ok, key/ok))
+        hold
+          back refused-math()
+      back plain-lowered('get({base/source}, {key/source})', 'other')
+    case quantity
+      link start-offset
+      link end-offset
+      link amount-text
+      link unit-text
+      back lower-quantity-literal(context, environment, amount-text, unit-text, start-offset)
+    case unary
+      link start-offset
+      link end-offset
+      link operator-name
+      link operand-node
+      back lower-unary(context, environment, operator-name, operand-node)
+    case binary
+      link start-offset
+      link end-offset
+      link operator-name
+      link left-node
+      link right-node
+      save left, lower-math-node(context, environment, left-node)
+      save right, lower-math-node(context, environment, right-node)
+      fork test, not(and(left/ok, right/ok))
+        hold
+          back refused-math()
+      back lower-binary(context, environment, operator-name, left, right, start-offset)
+    case fraction
+      link start-offset
+      link end-offset
+      link numerator-node
+      link denominator-node
+      save numerator, lower-math-node(context, environment, numerator-node)
+      save denominator, lower-math-node(context, environment, denominator-node)
+      fork test, not(and(numerator/ok, denominator/ok))
+        hold
+          back refused-math()
+      back lower-binary(context, environment, '/', numerator, denominator, start-offset)
+    case chain
+      link start-offset
+      link end-offset
+      link operands
+      link operators
+      back lower-chain(context, environment, operands, operators, start-offset)
+    case superscript
+      link start-offset
+      link end-offset
+      link base-node
+      link superscript-node
+      back lower-superscript(context, environment, base-node, superscript-node, start-offset)
+    case subscript
+      link start-offset
+      link end-offset
+      link base-node
+      link subscript-node
+      back lower-subscript(context, environment, base-node, subscript-node)
+    case attach
+      link start-offset
+      link end-offset
+      link base-node
+      link subscript-node
+      link superscript-node
+      save indexed, lower-subscript(context, environment, base-node, subscript-node)
+      fork test, not(indexed/ok)
+        hold
+          back indexed
+      back lower-power-of(context, environment, indexed, superscript-node, start-offset)
+    case group
+      link start-offset
+      link end-offset
+      link open-text
+      link close-text
+      link body-node
+      back lower-delimited-group(context, environment, open-text, body-node)
+    case juxtapose
+      link start-offset
+      link end-offset
+      link items
+      back lower-juxtapose(context, environment, expression, items, start-offset)
+    case sqrt
+      link start-offset
+      link end-offset
+      link radicand-node
+      save inner, lower-math-node(context, environment, radicand-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-square-root({as-float-source(inner)})', 'decimal')
+      back plain-lowered('square-root({inner/source})', 'other')
+    case root
+      link start-offset
+      link end-offset
+      link degree-node
+      link radicand-node
+      save degree, lower-math-node(context, environment, degree-node)
+      save radicand, lower-math-node(context, environment, radicand-node)
+      fork test, not(and(degree/ok, radicand/ok))
+        hold
+          back refused-math()
+      back plain-lowered('decimal-power({as-float-source(radicand)}, divide(1.0, {as-float-source(degree)}))', 'decimal')
+    case apply
+      link start-offset
+      link end-offset
+      link function-name
+      link call-arguments
+      back lower-application(context, environment, function-name, call-arguments)
+    case interval
+      link start-offset
+      link end-offset
+      link low-node
+      link high-node
+      link low-open
+      link high-open
+      save low, lower-math-node(context, integer-environment(environment), low-node)
+      save high, lower-math-node(context, integer-environment(environment), high-node)
+      fork test, not(and(low/ok, high/ok))
+        hold
+          back refused-math()
+      save first, low/source
+      fork test, low-open
+        hold
+          save first, 'add({low/source}, 1)'
+      save last, 'add({high/source}, 1)'
+      fork test, high-open
+        hold
+          save last, high/source
+      back plain-lowered('make-range({first}, {last})', 'range')
+    case postfix-op
+      link start-offset
+      link end-offset
+      link operator-name
+      link operand-node
+      back lower-postfix(context, environment, operator-name, operand-node, start-offset)
+    case sequence
+      link start-offset
+      link end-offset
+      link items
+      back lower-sequence(context, environment, items)
+    case vector
+      link start-offset
+      link end-offset
+      link items
+      save parts, lower-all-nodes(context, environment, items)
+      fork test, not(all-lowered-ok(parts))
+        hold
+          back refused-math()
+      fork test, is-equal(parts/length, 0)
+        hold
+          back plain-lowered('make(list)', 'other')
+      back plain-lowered('make(list, {join-lowered-sources(parts)})', 'other')
+    case matrix
+      link start-offset
+      link end-offset
+      link rows
+      save row-sources, make list
+      walk rows
+        take row
+        save parts, lower-all-nodes(context, environment, row/cells)
+        fork test, not(all-lowered-ok(parts))
+          hold
+            back refused-math()
+        fork test, is-equal(parts/length, 0)
+          hold
+            push(row-sources, 'make(list)')
+          miss
+            push(row-sources, 'make(list, {join-lowered-sources(parts)})')
+      fork test, is-equal(row-sources/length, 0)
+        hold
+          back plain-lowered('make(list)', 'other')
+      back plain-lowered('make(list, {join(row-sources, ', ')})', 'other')
+    case quantified
+      link start-offset
+      link end-offset
+      link quantifier-name
+      link binders
+      link body-node
+      refuse-math-at context
+        environment/place
+        environment/source
+        start-offset
+        'quantifier `{quantifier-name}` cannot be lowered inside an inner expression'
+        'place universal quantifiers at the front of a `rule` `show hold` proposition'
+      back refused-math()
+    case prime
+      link start-offset
+      link end-offset
+      link base-node
+      link prime-count
+      link call-arguments
+      refuse-math-at context
+        environment/place
+        environment/source
+        start-offset
+        'symbolic derivative notation is not executable directly'
+        'use `diff-math` to differentiate a math expression symbolically'
+      back refused-math()
+    case big-op
+      link start-offset
+      link end-offset
+      link operator-name
+      link subscript-node
+      link superscript-node
+      refuse-math-at context
+        environment/place
+        environment/source
+        start-offset
+        'big operator `{operator-name}` requires a body expression'
+        'write a finite sum or product such as `∑_(i=1)^4 i^2`'
+      back refused-math()
+    case quantifier
+      link start-offset
+      link end-offset
+      link quantifier-name
+      refuse-math-at context
+        environment/place
+        environment/source
+        start-offset
+        'bare quantifier `{quantifier-name}` has no bound variables or body'
+        'write `∀ x ∈ ℝ, x^2 ≥ 0`'
+      back refused-math()
+    case differential
+      link start-offset
+      link end-offset
+      link variable-node
+      refuse-math-at context
+        environment/place
+        environment/source
+        start-offset
+        'differential notation cannot be lowered outside a symbolic integral'
+        'use `parse-math` when inspecting symbolic integrals'
+      back refused-math()
+
+# ---- atoms & identifiers ----
+task lower-number-literal
+  take environment, like math-environment
+  take literal-value, like text
+
+  like math-lowered
+
+  mark private
+
+  save is-decimal
+    or(contains(literal-value, '.'), or(contains(literal-value, 'e'), contains(literal-value, 'E')))
+
+  fork test, is-decimal
+    hold
+      back plain-lowered(plain-decimal(literal-value), 'decimal')
+  fork test, is-equal(environment/expected-type, 'float')
+    hold
+      back plain-lowered('{literal-value}.0', 'decimal')
+  back plain-lowered(literal-value, 'whole')
+
+task lower-identifier
+  take environment, like math-environment
+  take identifier-name, like text
+
+  like math-lowered
+
+  mark private
+
+  fork test, environment/substitutions/has(identifier-name)
+    hold
+      save substituted, environment/substitutions/get(identifier-name)
+      fork test, is-equal(environment/expected-type, 'float')
+        hold
+          back plain-lowered('{substituted}.0', 'decimal')
+      back plain-lowered('{substituted}', 'whole')
+  fork test, or(is-equal(identifier-name, 'true'), is-equal(identifier-name, 'false'))
+    hold
+      back plain-lowered(identifier-name, 'boolean')
+  fork test, and(is-equal(identifier-name, 'e'), not(environment/bound-variables/has('e')))
+    hold
+      back plain-lowered('2.718281828459045', 'decimal')
+  fork test
+    and is-equal(identifier-name, 'i')
+      and(is-equal(environment/expected-type, 'complex'), not(environment/bound-variables/has('i')))
+    hold
+      back plain-lowered('make-complex(0.0, 1.0)', 'complex')
+  back read-lowered(identifier-name)
+
+task lower-symbol
+  take environment, like math-environment
+  take symbol-name, like text
+
+  like math-lowered
+
+  mark private
+
+  fork test, is-equal(symbol-name, 'pi')
+    hold
+      back plain-lowered('3.141592653589793', 'decimal')
+  fork test, is-equal(symbol-name, 'emptyset')
+    hold
+      back plain-lowered('make-set(make(list))', 'other')
+  fork test, environment/substitutions/has(symbol-name)
+    hold
+      save substituted, environment/substitutions/get(symbol-name)
+      back plain-lowered('{substituted}', 'whole')
+  back read-lowered(symbol-name)
+
+task lower-interpolation
+  take environment, like math-environment
+  take splice-expression, like text
+
+  like math-lowered
+
+  mark private
+
+  fork test, environment/splices/has(splice-expression)
+    hold
+      save entry, environment/splices/get(splice-expression)
+      back
+        make math-lowered
+          bind source, entry/source
+          bind kind, 'other'
+          bind path, entry/path
+          bind has-dimension, false
+          bind dimension-bases, make list
+          bind dimension-powers, make list
+          bind base-expression, ''
+          bind base-denominator, 1
+          bind base-is-exact, false
+          bind unit-text, ''
+          bind ok, true
+  back read-lowered(splice-expression)
+
+# ---- delimited groups, sequences, subscript, superscript, postfix ----
+task lower-delimited-group
+  take context, like math-context
+  take environment, like math-environment
+  take open-text, like text
+  take body-node, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  fork test, is-equal(open-text, '(')
+    hold
+      back lower-math-node(context, environment, body-node)
+  fork test, or(is-equal(open-text, '\{'), is-equal(open-text, '\\\{'))
+    hold
+      sift body-node
+        case sequence
+          link start-offset
+          link end-offset
+          link items
+          save parts, lower-all-nodes(context, plain-environment(environment), items)
+          fork test, not(all-lowered-ok(parts))
+            hold
+              back refused-math()
+          fork test, is-equal(parts/length, 0)
+            hold
+              back plain-lowered('make-set(make(list))', 'set')
+          back plain-lowered('make-set(make(list, {join-lowered-sources(parts)}))', 'set')
+        miss
+          save single, lower-math-node(context, plain-environment(environment), body-node)
+          fork test, not(single/ok)
+            hold
+              back single
+          back plain-lowered('make-set(make(list, {single/source}))', 'set')
+  fork test, is-equal(open-text, '|')
+    hold
+      save inner, lower-math-node(context, environment, body-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-absolute({as-float-source(inner)})', 'decimal')
+      back plain-lowered('absolute({inner/source})', 'other')
+  fork test, is-equal(open-text, '⌊')
+    hold
+      save inner, lower-math-node(context, environment, body-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-round-down({as-float-source(inner)})', 'decimal')
+      back plain-lowered('round-down({inner/source})', 'other')
+  fork test, is-equal(open-text, '⌈')
+    hold
+      save inner, lower-math-node(context, environment, body-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-round-up({as-float-source(inner)})', 'decimal')
+      back plain-lowered('round-up({inner/source})', 'other')
+  fork test, is-equal(open-text, '‖')
+    hold
+      save inner, lower-math-node(context, environment, body-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-absolute({as-float-source(inner)})', 'decimal')
+      back plain-lowered('absolute({inner/source})', 'other')
+  fork test, is-equal(open-text, '[')
+    hold
+      sift body-node
+        case sequence
+          link start-offset
+          link end-offset
+          link items
+          save parts, lower-all-nodes(context, plain-environment(environment), items)
+          fork test, not(all-lowered-ok(parts))
+            hold
+              back refused-math()
+          fork test, is-equal(parts/length, 0)
+            hold
+              back plain-lowered('make(list)', 'other')
+          back plain-lowered('make(list, {join-lowered-sources(parts)})', 'other')
+        miss
+          save inner, lower-math-node(context, plain-environment(environment), body-node)
+          fork test, not(inner/ok)
+            hold
+              back inner
+          fork test, is-equal(environment/expected-type, 'list')
+            hold
+              back plain-lowered('make(list, {inner/source})', 'other')
+          back inner
+  back lower-math-node(context, environment, body-node)
+
+task lower-sequence
+  take context, like math-context
+  take environment, like math-environment
+  take items, like list, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  fork test, is-equal(items/length, 0)
+    hold
+      back plain-lowered('void', 'other')
+  fork test, is-equal(items/length, 1)
+    hold
+      back lower-math-node(context, environment, get(items, 0))
+  save parts, lower-all-nodes(context, environment, items)
+
+  fork test, not(all-lowered-ok(parts))
+    hold
+      back refused-math()
+  fork test, environment/proof-mode
+    hold
+      save folded, get(parts, 0)/source
+      save index, 1
+      walk test
+        hook test, is-below(index, parts/length)
+        hook hold
+          save folded, 'and({folded}, {get(parts, index)/source})'
+          save index, add(index, 1)
+      back plain-lowered(folded, 'boolean')
+  back plain-lowered('make(list, {join-lowered-sources(parts)})', 'other')
+
+task subscript-variable-name
+  take base-node, like math-node
+  take subscript-node, like math-node
+
+  like text
+
+  mark private
+
+  sift base-node
+    case ident
+      link base-start
+      link base-end
+      link base-name
+      sift unwrap-parens(subscript-node)
+        case number
+          link number-start
+          link number-end
+          link number-text
+          back '{base-name}_{number-text}'
+        case ident
+          link subscript-start
+          link subscript-end
+          link subscript-name
+          back '{base-name}_{subscript-name}'
+        miss back ''
+    miss back ''
+
+task lower-subscript
+  take context, like math-context
+  take environment, like math-environment
+  take base-node, like math-node
+  take subscript-node, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  # simple `x_0` / `x_i` where `x` is a bare identifier and subscript is a bare
+  # number or identifier -> `read(x_0)` if bound, else `get(read(x), ...)`
+  save combined, subscript-variable-name(base-node, subscript-node)
+
+  fork test, and(is-unequal(combined, ''), environment/bound-variables/has(combined))
+    hold
+      back read-lowered(combined)
+  save lowered-base, lower-math-node(context, environment, base-node)
+  save lowered-index, lower-math-node(context, integer-environment(environment), subscript-node)
+
+  fork test, not(and(lowered-base/ok, lowered-index/ok))
+    hold
+      back refused-math()
+  back plain-lowered('get({lowered-base/source}, {lowered-index/source})', 'other')
+
+task lower-superscript
+  take context, like math-context
+  take environment, like math-environment
+  take base-node, like math-node
+  take superscript-node, like math-node
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  # Euler's `e^x` -> `exponent(x)` when `e` is not a bound variable
+  sift base-node
+    case ident
+      link base-start
+      link base-end
+      link base-name
+      fork test, and(is-equal(base-name, 'e'), not(environment/bound-variables/has('e')))
+        hold
+          save power-value, lower-math-node(context, environment, superscript-node)
+          fork test, not(power-value/ok)
+            hold
+              back power-value
+          back plain-lowered('exponent({as-float-source(power-value)})', 'decimal')
+    miss save base-node, base-node
+  save lowered-base, lower-math-node(context, environment, base-node)
+
+  fork test, not(lowered-base/ok)
+    hold
+      back lowered-base
+  back lower-power-of(context, environment, lowered-base, superscript-node, at-offset)
+
+task lower-power-of
+  take context, like math-context
+  take environment, like math-environment
+  take base, like math-lowered
+  take superscript-node, like math-node
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  save constant-power, evaluate-constant-integer(environment, superscript-node)
+
+  fork test, and(constant-power/known, and(is-minimum(constant-power/value, 0), is-maximum(constant-power/value, 8)))
+    hold
+      save exponent, constant-power/value
+      fork test, is-equal(exponent, 0)
+        hold
+          fork test, or(is-equal(base/kind, 'decimal'), is-equal(environment/expected-type, 'float'))
+            hold
+              back plain-lowered('1.0', 'decimal')
+          back plain-lowered('1', 'whole')
+      fork test, is-equal(exponent, 1)
+        hold
+          back base
+      # unroll `2..8` into explicit `multiply` trees so `ring`/`sturm`/`cad` see pure polynomials
+      save accumulator, base
+      save step, 1
+      walk test
+        hook test, is-below(step, exponent)
+        hook hold
+          save accumulator, lower-binary(context, environment, '*', accumulator, base, at-offset)
+          fork test, not(accumulator/ok)
+            hold
+              back accumulator
+          save step, add(step, 1)
+      back accumulator
+  fork test, base/has-dimension
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'a dimensional quantity can only be raised to a small constant whole power (0 to 8)'
+        'multiply quantities explicitly or use an integer exponent such as `(3m)^2`'
+      back refused-math()
+  save lowered-exponent, lower-math-node(context, integer-environment(environment), superscript-node)
+
+  fork test, not(lowered-exponent/ok)
+    hold
+      back lowered-exponent
+  fork test, or(is-equal(base/kind, 'decimal'), or(is-equal(lowered-exponent/kind, 'decimal'), is-equal(environment/expected-type, 'float')))
+    hold
+      back plain-lowered('decimal-power({as-float-source(base)}, {as-float-source(lowered-exponent)})', 'decimal')
+  back plain-lowered('power({base/source}, {lowered-exponent/source})', 'other')
+
+task lower-postfix
+  take context, like math-context
+  take environment, like math-environment
+  take operator-name, like text
+  take operand-node, like math-node
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  fork test, is-equal(operator-name, '!')
+    hold
+      save constant, evaluate-constant-integer(environment, operand-node)
+      fork test, and(constant/known, and(is-minimum(constant/value, 0), is-maximum(constant/value, 20)))
+        hold
+          back plain-lowered(exact-factorial-text(constant/value), 'whole')
+      save inner, lower-math-node(context, integer-environment(environment), operand-node)
+      fork test, not(inner/ok)
+        hold
+          back inner
+      back plain-lowered('factorial({inner/source})', 'other')
+  refuse-math-at context
+    environment/place
+    environment/source
+    at-offset
+    'postfix operator `{operator-name}` has no lowering in Term yet'
+    'write an explicit function call'
+  back refused-math()
+
+task exact-factorial-text
+  take count, like number
+
+  like text
+
+  mark private
+
+  # 19! and 20! exceed IEEE-754 exact safe integer precision on JS, so emit exact strings
+  fork test, is-equal(count, 19)
+    hold
+      back '121645100408832000'
+  fork test, is-equal(count, 20)
+    hold
+      back '2432902008176640000'
+  save product, 1
+  save factor, 2
+
+  walk test
+    hook test, is-maximum(factor, count)
+    hook hold
+      save product, multiply(product, factor)
+      save factor, add(factor, 1)
+  back '{product}'
+
+# ---- juxtaposition: finite big-op (`∑`, `∏`) unrolling + implicit multiplication ----
+task lower-juxtapose
+  take context, like math-context
+  take environment, like math-environment
+  take original-node, like math-node
+  take items, like list, like math-node
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  # FIRST: check for `∑_(i=lo)^hi expr` and `∏_(i=lo)^hi expr` via `extract-big-op-body`
+  sift extract-big-op-body(original-node)
+    case some
+      link big-call
+      back lower-big-operator(context, environment, big-call, at-offset)
+    case none
+      save lowered-items, lower-all-nodes(context, environment, items)
+      fork test, not(all-lowered-ok(lowered-items))
+        hold
+          back refused-math()
+      fork test, is-equal(lowered-items/length, 0)
+        hold
+          back plain-lowered('1', 'whole')
+      save accumulator, get(lowered-items, 0)
+      save index, 1
+      walk test
+        hook test, is-below(index, lowered-items/length)
+        hook hold
+          save accumulator, lower-binary(context, environment, '*', accumulator, get(lowered-items, index), at-offset)
+          fork test, not(accumulator/ok)
+            hold
+              back accumulator
+          save index, add(index, 1)
+      back accumulator
+
+task lower-big-operator
+  take context, like math-context
+  take environment, like math-environment
+  take big-call, like math-big-op-call
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  save is-sum, is-equal(big-call/name, 'sum')
+  save is-product, is-equal(big-call/name, 'product')
+
+  fork test, not(or(is-sum, is-product))
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'big operator `{big-call/name}` cannot be lowered directly to Term code'
+        'finite `∑_(i=lo)^hi` and `∏_(i=lo)^hi` unroll statically; use symbolic tools for integrals and limits'
+      back refused-math()
+  save loop-variable, ''
+  save lower-bound-node, big-call/body
+  save has-lower, false
+
+  sift big-call/sub
+    case some
+      link raw-subscript
+      sift unwrap-parens(raw-subscript)
+        case binary
+          link start-offset
+          link end-offset
+          link operator-name
+          link left-node
+          link right-node
+          fork test, is-equal(operator-name, '=')
+            hold
+              save loop-variable, identifier-name-of(left-node)
+              save lower-bound-node, right-node
+              save has-lower, is-unequal(loop-variable, '')
+        miss save has-lower, false
+    case none
+      save has-lower, false
+  save upper-bound-node, big-call/body
+  save has-upper, false
+
+  sift big-call/sup
+    case some
+      link raw-superscript
+      save upper-bound-node, unwrap-parens(raw-superscript)
+      save has-upper, true
+    case none
+      save has-upper, false
+  fork test, not(and(has-lower, has-upper))
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'finite `{big-call/name}` requires both lower (`_(i=lo)`) and upper (`^hi`) bounds'
+        'write `∑_(i=1)^4 i^2` or `∏_(k=1)^5 k`'
+      back refused-math()
+  save lower-constant, evaluate-constant-integer(environment, lower-bound-node)
+  save upper-constant, evaluate-constant-integer(environment, upper-bound-node)
+
+  fork test, not(and(lower-constant/known, upper-constant/known))
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'finite `{big-call/name}` bounds must be compile-time integer constants'
+        'write integer bounds such as `∑_(i=1)^4 i^2`'
+      back refused-math()
+  save span-length, subtract(upper-constant/value, lower-constant/value)
+
+  fork test, is-below(span-length, 0)
+    hold
+      fork test, is-sum
+        hold
+          back plain-lowered('0', 'whole')
+      back plain-lowered('1', 'whole')
+  fork test, is-above(span-length, 64)
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'finite `{big-call/name}` exceeds the static unroll limit of 64 steps'
+        'use a runtime `walk` loop for sums or products over more than 64 terms'
+      back refused-math()
+  save had-previous, environment/substitutions/has(loop-variable)
+  save previous-value, 0
+
+  fork test, had-previous
+    hold
+      save previous-value, environment/substitutions/get(loop-variable)
+  save operator-symbol, '*'
+
+  fork test, is-sum
+    hold
+      save operator-symbol, '+'
+  save current-value, lower-constant/value
+  environment/substitutions/set(loop-variable, current-value)
+  save accumulator, lower-math-node(context, environment, big-call/body)
+  save current-value, add(current-value, 1)
+
+  walk test
+    hook test, and(accumulator/ok, is-maximum(current-value, upper-constant/value))
+    hook hold
+      environment/substitutions/set(loop-variable, current-value)
+      save term, lower-math-node(context, environment, big-call/body)
+      fork test, not(term/ok)
+        hold
+          save accumulator, term
+        miss
+          save accumulator, lower-binary(context, environment, operator-symbol, accumulator, term, at-offset)
+      save current-value, add(current-value, 1)
+  fork test, had-previous
+    hold
+      environment/substitutions/set(loop-variable, previous-value)
+    miss
+      environment/substitutions/remove(loop-variable)
+  back accumulator
+
+# ---- unary, binary, chained relations, function calls ----
+task lower-unary
+  take context, like math-context
+  take environment, like math-environment
+  take operator-name, like text
+  take operand-node, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  save inner, lower-math-node(context, environment, operand-node)
+
+  fork test, not(inner/ok)
+    hold
+      back inner
+  fork test, is-equal(operator-name, '+')
+    hold
+      back inner
+  fork test, is-equal(operator-name, 'not')
+    hold
+      back plain-lowered('not({inner/source})', 'boolean')
+  fork test, is-equal(operator-name, '-')
+    hold
+      # negative numeric literal stays a literal
+      sift operand-node
+        case number
+          link start-offset
+          link end-offset
+          link literal-value
+          back plain-lowered('-{inner/source}', inner/kind)
+        miss save operator-name, operator-name
+      fork test, inner/has-dimension
+        hold
+          save negated-base, negate-integer-expression(inner/base-expression)
+          back
+            make math-lowered
+              bind source, 'quantity-multiply(-1.0, {inner/source})'
+              bind kind, 'quantity'
+              bind path, make none
+              bind has-dimension, true
+              bind dimension-bases, inner/dimension-bases
+              bind dimension-powers, inner/dimension-powers
+              bind base-expression, negated-base
+              bind base-denominator, inner/base-denominator
+              bind base-is-exact, inner/base-is-exact
+              bind unit-text, inner/unit-text
+              bind ok, true
+      fork test, or(is-equal(inner/kind, 'decimal'), is-equal(environment/expected-type, 'float'))
+        hold
+          back plain-lowered('subtract(0.0, {inner/source})', 'decimal')
+      back plain-lowered('subtract(0, {inner/source})', inner/kind)
+  back inner
+
+task lower-chain
+  take context, like math-context
+  take environment, like math-environment
+  take operands, like list, like math-node
+  take operators, like list, like text
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  save lowered-operands, lower-all-nodes(context, plain-environment(environment), operands)
+
+  fork test, not(all-lowered-ok(lowered-operands))
+    hold
+      back refused-math()
+  save first-comparison
+    lower-binary(context, environment, get(operators, 0), get(lowered-operands, 0), get(lowered-operands, 1), at-offset)
+
+  fork test, not(first-comparison/ok)
+    hold
+      back first-comparison
+  save folded, first-comparison/source
+  save index, 1
+
+  walk test
+    hook test, is-below(index, operators/length)
+    hook hold
+      save next-comparison
+        lower-binary(context, environment, get(operators, index), get(lowered-operands, index), get(lowered-operands, add(index, 1)), at-offset)
+      fork test, not(next-comparison/ok)
+        hold
+          back next-comparison
+      save folded, 'and({folded}, {next-comparison/source})'
+      save index, add(index, 1)
+  back plain-lowered(folded, 'boolean')
+
+task lower-binary
+  take context, like math-context
+  take environment, like math-environment
+  take operator-name, like text
+  take left, like math-lowered
+  take right, like math-lowered
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+
+  save has-quantity, or(left/has-dimension, right/has-dimension)
+  save both-quantities, and(left/has-dimension, right/has-dimension)
+
+  # ---- arithmetic: +, -, *, /, % ----
+  save arithmetic-name, arithmetic-task-name(operator-name)
+
+  fork test, is-unequal(arithmetic-name, '')
+    hold
+      fork test, has-quantity
+        hold
+          back lower-quantity-arithmetic(context, environment, operator-name, arithmetic-name, left, right, both-quantities, at-offset)
+      # rational arithmetic in `like rational` context
+      fork test, is-equal(environment/expected-type, 'rational')
+        hold
+          fork test, and(is-equal(operator-name, '/'), and(is-equal(left/kind, 'whole'), is-equal(right/kind, 'whole')))
+            hold
+              back plain-lowered('make-rational({left/source}, {right/source})', 'rational')
+          save left-rational, as-rational-source(left)
+          save right-rational, as-rational-source(right)
+          back plain-lowered('{arithmetic-name}({left-rational}, {right-rational})', 'rational')
+      # complex arithmetic in `like complex` context
+      fork test, or(is-equal(left/kind, 'complex'), is-equal(right/kind, 'complex'))
+        hold
+          save left-complex, as-complex-source(left)
+          save right-complex, as-complex-source(right)
+          back plain-lowered('{arithmetic-name}({left-complex}, {right-complex})', 'complex')
+      save result-kind, combine-numeric-kind(left/kind, right/kind)
+      fork test, is-equal(result-kind, 'decimal')
+        hold
+          back plain-lowered('{arithmetic-name}({as-float-source(left)}, {as-float-source(right)})', 'decimal')
+      back plain-lowered('{arithmetic-name}({left/source}, {right/source})', result-kind)
+  # ---- comparisons: =, !=, <, <=, >, >= ----
+  save comparison-name, comparison-task-name(operator-name)
+
+  fork test, is-unequal(comparison-name, '')
+    hold
+      fork test, has-quantity
+        hold
+          back lower-quantity-comparison(context, environment, comparison-name, left, right, both-quantities, at-offset)
+      fork test, or(is-equal(left/kind, 'decimal'), is-equal(right/kind, 'decimal'))
+        hold
+          back plain-lowered('{comparison-name}({as-float-source(left)}, {as-float-source(right)})', 'boolean')
+      back plain-lowered('{comparison-name}({left/source}, {right/source})', 'boolean')
+  # ---- logical connectives ----
+  fork test, or(is-equal(operator-name, 'and'), is-equal(operator-name, 'or'))
+    hold
+      back plain-lowered('{operator-name}({left/source}, {right/source})', 'boolean')
+  fork test, or(is-equal(operator-name, '=>'), or(is-equal(operator-name, 'implies'), is-equal(operator-name, '->')))
+    hold
+      back plain-lowered('or(not({left/source}), {right/source})', 'boolean')
+  fork test, or(is-equal(operator-name, '\<=='), is-equal(operator-name, '\<-'))
+    hold
+      back plain-lowered('or(not({right/source}), {left/source})', 'boolean')
+  fork test, or(is-equal(operator-name, '\<=>'), is-equal(operator-name, '\<->'))
+    hold
+      back plain-lowered('is-equal({left/source}, {right/source})', 'boolean')
+  # ---- set and range operations ----
+  fork test, is-equal(operator-name, 'in')
+    hold
+      fork test, is-equal(right/kind, 'range')
+        hold
+          back plain-lowered('contains({right/source}, {left/source})', 'boolean')
+      back plain-lowered('has({right/source}, {left/source})', 'boolean')
+  fork test, is-equal(operator-name, 'notin')
+    hold
+      fork test, is-equal(right/kind, 'range')
+        hold
+          back plain-lowered('not(contains({right/source}, {left/source}))', 'boolean')
+      back plain-lowered('not(has({right/source}, {left/source}))', 'boolean')
+  fork test, is-equal(operator-name, 'union')
+    hold
+      back plain-lowered('union({left/source}, {right/source})', 'set')
+  fork test, or(is-equal(operator-name, 'sect'), is-equal(operator-name, 'intersect'))
+    hold
+      back plain-lowered('intersection({left/source}, {right/source})', 'set')
+  fork test, or(is-equal(operator-name, 'setminus'), is-equal(operator-name, '\\'))
+    hold
+      back plain-lowered('difference({left/source}, {right/source})', 'set')
+  fork test, or(is-equal(operator-name, 'subset'), is-equal(operator-name, 'subseteq'))
+    hold
+      back plain-lowered('is-subset({left/source}, {right/source})', 'boolean')
+  fork test, or(is-equal(operator-name, 'supset'), is-equal(operator-name, 'supseteq'))
+    hold
+      back plain-lowered('is-superset({left/source}, {right/source})', 'boolean')
+  refuse-math-at context
+    environment/place
+    environment/source
+    at-offset
+    'math operator `{operator-name}` has no lowering in Term yet'
+    'write an explicit Term function call'
+  back refused-math()
+
+task lower-application
+  take context, like math-context
+  take environment, like math-environment
+  take function-name, like text
+  take call-arguments, like list, like math-node
+
+  like math-lowered
+
+  mark private
+  mark roam
+
+  save lowered-arguments, lower-all-nodes(context, plain-environment(environment), call-arguments)
+
+  fork test, not(all-lowered-ok(lowered-arguments))
+    hold
+      back refused-math()
+  save float-target, mapped-float-function(function-name)
+
+  fork test, is-unequal(float-target, '')
+    hold
+      save float-arguments, make list
+      walk lowered-arguments
+        take item
+        push(float-arguments, as-float-source(item))
+      back plain-lowered('{float-target}({join(float-arguments, ', ')})', 'decimal')
+  fork test, and(is-equal(function-name, 'log'), is-equal(lowered-arguments/length, 2))
+    hold
+      save base-argument, as-float-source(get(lowered-arguments, 0))
+      save value-argument, as-float-source(get(lowered-arguments, 1))
+      back plain-lowered('divide(natural-logarithm({value-argument}), natural-logarithm({base-argument}))', 'decimal')
+  fork test, and(is-equal(function-name, 'log'), is-equal(lowered-arguments/length, 1))
+    hold
+      back plain-lowered('natural-logarithm({as-float-source(get(lowered-arguments, 0))})', 'decimal')
+  fork test, and(is-equal(function-name, 'abs'), is-equal(lowered-arguments/length, 1))
+    hold
+      save inner, get(lowered-arguments, 0)
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-absolute({as-float-source(inner)})', 'decimal')
+      back plain-lowered('absolute({inner/source})', 'other')
+  fork test, and(is-equal(function-name, 'floor'), is-equal(lowered-arguments/length, 1))
+    hold
+      save inner, get(lowered-arguments, 0)
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-round-down({as-float-source(inner)})', 'decimal')
+      back plain-lowered('round-down({inner/source})', 'other')
+  fork test, and(is-equal(function-name, 'ceil'), is-equal(lowered-arguments/length, 1))
+    hold
+      save inner, get(lowered-arguments, 0)
+      fork test, or(is-equal(environment/expected-type, 'float'), is-equal(inner/kind, 'decimal'))
+        hold
+          back plain-lowered('decimal-round-up({as-float-source(inner)})', 'decimal')
+      back plain-lowered('round-up({inner/source})', 'other')
+  fork test, and(is-equal(function-name, 'min'), is-minimum(lowered-arguments/length, 2))
+    hold
+      save folded, get(lowered-arguments, 0)/source
+      save index, 1
+      walk test
+        hook test, is-below(index, lowered-arguments/length)
+        hook hold
+          save folded, 'minimum({folded}, {get(lowered-arguments, index)/source})'
+          save index, add(index, 1)
+      back plain-lowered(folded, 'other')
+  fork test, and(is-equal(function-name, 'max'), is-minimum(lowered-arguments/length, 2))
+    hold
+      save folded, get(lowered-arguments, 0)/source
+      save index, 1
+      walk test
+        hook test, is-below(index, lowered-arguments/length)
+        hook hold
+          save folded, 'maximum({folded}, {get(lowered-arguments, index)/source})'
+          save index, add(index, 1)
+      back plain-lowered(folded, 'other')
+  fork test, is-equal(function-name, 'gcd')
+    hold
+      back plain-lowered('greatest-common-divisor({join-lowered-sources(lowered-arguments)})', 'other')
+  fork test, is-equal(function-name, 'lcm')
+    hold
+      back plain-lowered('least-common-multiple({join-lowered-sources(lowered-arguments)})', 'other')
+  back plain-lowered('{function-name}({join-lowered-sources(lowered-arguments)})', 'other')
+
+task mapped-float-function
+  take name, like text
+
+  like text
+
+  mark private
+
+  save pairs
+    split 'sin sine cos cosine tan tangent asin arc-sine arcsin arc-sine acos arc-cosine arccos arc-cosine atan arc-tangent arctan arc-tangent atan2 arc-tangent-of exp exponent ln natural-logarithm log2 logarithm-2 log10 logarithm-10 sinh hyperbolic-sine cosh hyperbolic-cosine tanh hyperbolic-tangent'
+      ' '
+  back paired-lookup(pairs, name)
+
+# ---- compile-time dimensional analysis & exact base-unit proof normalization ----
+task lower-quantity-literal
+  take context, like math-context
+  take environment, like math-environment
+  take amount-text, like text
+  take unit-text, like text
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+
+  save unit-parsed, parse-unit-expression(context/registry, unit-text)
+
+  fork test, not(unit-parsed/ok)
+    hold
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        unit-parsed/error-message
+        'use a registered unit from @term/base/unit such as `m`, `km`, `s`, `kg`, `MB/s`, `m/s^2`'
+      back refused-math()
+  save float-amount, plain-decimal(amount-text)
+  save quantity-source
+    'quantity-of({float-amount}, \'{escape-single-quoted(unit-text)}\', {unit-parsed/scale-source}, {unit-parsed/dimension-source})'
+  save amount-rational, parse-decimal-rational(float-amount)
+  save combined-rational, multiply-rationals(amount-rational, unit-parsed/scale-rational)
+  save base-source, ''
+  save base-denominator-value, 1
+  save base-exact, false
+
+  fork test, combined-rational/valid
+    hold
+      save base-source, '{combined-rational/numerator}'
+      save base-denominator-value, combined-rational/denominator
+      save base-exact, true
+    miss
+      save base-source, 'multiply({float-amount}, {unit-parsed/scale-source})'
+      save base-denominator-value, 1
+      save base-exact, false
+  back
+    make math-lowered
+      bind source, quantity-source
+      bind kind, 'quantity'
+      bind path, make none
+      bind has-dimension, true
+      bind dimension-bases, unit-parsed/dimension-bases
+      bind dimension-powers, unit-parsed/dimension-powers
+      bind base-expression, base-source
+      bind base-denominator, base-denominator-value
+      bind base-is-exact, base-exact
+      bind unit-text, unit-text
+      bind ok, true
+
+task lower-quantity-arithmetic
+  take context, like math-context
+  take environment, like math-environment
+  take operator-name, like text
+  take arithmetic-name, like text
+  take left, like math-lowered
+  take right, like math-lowered
+  take both-quantities, like boolean
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+
+  # addition & subtraction require identical static dimensions
+  fork test, or(is-equal(operator-name, '+'), is-equal(operator-name, '-'))
+    hold
+      fork test, not(both-quantities)
+        hold
+          save action-word, 'add'
+          fork test, is-equal(operator-name, '-')
+            hold
+              save action-word, 'subtract'
+          save existing-dimension, format-dimension(left/dimension-bases, left/dimension-powers)
+          fork test, not(left/has-dimension)
+            hold
+              save existing-dimension, format-dimension(right/dimension-bases, right/dimension-powers)
+          fork test, or(is-numeric-literal-kind(left/kind), is-numeric-literal-kind(right/kind))
+            hold
+              refuse-math-at context
+                environment/place
+                environment/source
+                at-offset
+                'dimensional mismatch: cannot {action-word} `{existing-dimension}` and a dimensionless number'
+                'give both operands matching units, such as `1km + 500m`'
+              back refused-math()
+          # one side is an untyped variable (`read(q)`) and the other is a quantity literal
+          back
+            make math-lowered
+              bind source, 'quantity-{arithmetic-name}({left/source}, {right/source})'
+              bind kind, 'quantity'
+              bind path, make none
+              bind has-dimension, false
+              bind dimension-bases, make list
+              bind dimension-powers, make list
+              bind base-expression, ''
+              bind base-denominator, 1
+              bind base-is-exact, false
+              bind unit-text, ''
+              bind ok, true
+      fork test
+        not(dimensions-equal(left/dimension-bases, left/dimension-powers, right/dimension-bases, right/dimension-powers))
+        hold
+          save action-word, 'add'
+          fork test, is-equal(operator-name, '-')
+            hold
+              save action-word, 'subtract'
+          save left-dimension, format-dimension(left/dimension-bases, left/dimension-powers)
+          save right-dimension, format-dimension(right/dimension-bases, right/dimension-powers)
+          refuse-math-at context
+            environment/place
+            environment/source
+            at-offset
+            'dimensional mismatch: cannot {action-word} `{left-dimension}` and `{right-dimension}`'
+            'quantities added or subtracted must measure the same dimension'
+          back refused-math()
+      save combined-base, ''
+      save combined-denominator, 1
+      save combined-exact, false
+      fork test, and(left/base-is-exact, right/base-is-exact)
+        hold
+          save divisor, greatest-common-divisor-number(left/base-denominator, right/base-denominator)
+          save left-factor, divide(right/base-denominator, divisor)
+          save right-factor, divide(left/base-denominator, divisor)
+          save common-denominator, multiply(divide(left/base-denominator, divisor), right/base-denominator)
+          save left-scaled, scale-integer-expression(left/base-expression, left-factor)
+          save right-scaled, scale-integer-expression(right/base-expression, right-factor)
+          save combined-base, '{arithmetic-name}({left-scaled}, {right-scaled})'
+          save combined-denominator, common-denominator
+          save combined-exact, true
+      back
+        make math-lowered
+          bind source, 'quantity-{arithmetic-name}({left/source}, {right/source})'
+          bind kind, 'quantity'
+          bind path, make none
+          bind has-dimension, true
+          bind dimension-bases, left/dimension-bases
+          bind dimension-powers, left/dimension-powers
+          bind base-expression, combined-base
+          bind base-denominator, combined-denominator
+          bind base-is-exact, combined-exact
+          bind unit-text, left/unit-text
+          bind ok, true
+  # multiplication: quantity * quantity OR scalar * quantity OR quantity * scalar
+  fork test, or(is-equal(operator-name, '*'), or(is-equal(operator-name, 'dot'), is-equal(operator-name, 'times')))
+    hold
+      fork test, both-quantities
+        hold
+          save merged
+            combine-dimensions(left/dimension-bases, left/dimension-powers, right/dimension-bases, right/dimension-powers, 1)
+          save product-base, ''
+          save product-denominator, 1
+          save product-exact, false
+          fork test, and(left/base-is-exact, right/base-is-exact)
+            hold
+              save left-constant, parse-plain-integer(left/base-expression)
+              save right-constant, parse-plain-integer(right/base-expression)
+              fork test, and(left-constant/known, right-constant/known)
+                hold
+                  save reduced, reduce-rational(multiply(left-constant/value, right-constant/value), multiply(left/base-denominator, right/base-denominator))
+                  fork test, reduced/valid
+                    hold
+                      save product-base, '{reduced/numerator}'
+                      save product-denominator, reduced/denominator
+                      save product-exact, true
+              fork test, not(product-exact)
+                hold
+                  save product-base, 'multiply({left/base-expression}, {right/base-expression})'
+                  save product-denominator, multiply(left/base-denominator, right/base-denominator)
+                  save product-exact, true
+          back
+            make math-lowered
+              bind source, 'quantity-multiply({left/source}, {right/source})'
+              bind kind, 'quantity'
+              bind path, make none
+              bind has-dimension, true
+              bind dimension-bases, merged/bases
+              bind dimension-powers, merged/powers
+              bind base-expression, product-base
+              bind base-denominator, product-denominator
+              bind base-is-exact, product-exact
+              bind unit-text, '{left/unit-text}*{right/unit-text}'
+              bind ok, true
+      save quantity-side, left
+      save scalar-side, right
+      fork test, not(left/has-dimension)
+        hold
+          save quantity-side, right
+          save scalar-side, left
+      save scaled-base, ''
+      save scaled-denominator, quantity-side/base-denominator
+      save scaled-exact, false
+      fork test, quantity-side/base-is-exact
+        hold
+          fork test, is-numeric-literal-kind(scalar-side/kind)
+            hold
+              save scalar-rational, parse-decimal-rational(plain-decimal(scalar-side/source))
+              save quantity-constant, parse-plain-integer(quantity-side/base-expression)
+              fork test, and(scalar-rational/valid, quantity-constant/known)
+                hold
+                  save quantity-rational, reduce-rational(quantity-constant/value, quantity-side/base-denominator)
+                  save product-rational, multiply-rationals(quantity-rational, scalar-rational)
+                  fork test, product-rational/valid
+                    hold
+                      save scaled-base, '{product-rational/numerator}'
+                      save scaled-denominator, product-rational/denominator
+                      save scaled-exact, true
+              fork test, and(not(scaled-exact), scalar-rational/valid)
+                hold
+                  save scaled-base, scale-integer-expression(quantity-side/base-expression, scalar-rational/numerator)
+                  save scaled-denominator, multiply(quantity-side/base-denominator, scalar-rational/denominator)
+                  save scaled-exact, true
+            miss
+              save scaled-base, 'multiply({scalar-side/source}, {quantity-side/base-expression})'
+              save scaled-denominator, quantity-side/base-denominator
+              save scaled-exact, true
+      back
+        make math-lowered
+          bind source, 'quantity-multiply({as-float-source(left)}, {as-float-source(right)})'
+          bind kind, 'quantity'
+          bind path, make none
+          bind has-dimension, true
+          bind dimension-bases, quantity-side/dimension-bases
+          bind dimension-powers, quantity-side/dimension-powers
+          bind base-expression, scaled-base
+          bind base-denominator, scaled-denominator
+          bind base-is-exact, scaled-exact
+          bind unit-text, quantity-side/unit-text
+          bind ok, true
+  # division: quantity / quantity OR quantity / scalar
+  fork test, and(or(is-equal(operator-name, '/'), is-equal(operator-name, 'div')), left/has-dimension)
+    hold
+      fork test, right/has-dimension
+        hold
+          save merged
+            combine-dimensions(left/dimension-bases, left/dimension-powers, right/dimension-bases, right/dimension-powers, -1)
+          save quotient-base, ''
+          save quotient-denominator, 1
+          save quotient-exact, false
+          fork test, and(left/base-is-exact, right/base-is-exact)
+            hold
+              save left-constant, parse-plain-integer(left/base-expression)
+              save right-constant, parse-plain-integer(right/base-expression)
+              fork test, and(right-constant/known, is-unequal(right-constant/value, 0))
+                hold
+                  fork test, left-constant/known
+                    hold
+                      save reduced, reduce-rational(multiply(left-constant/value, right/base-denominator), multiply(left/base-denominator, right-constant/value))
+                      fork test, reduced/valid
+                        hold
+                          save quotient-base, '{reduced/numerator}'
+                          save quotient-denominator, reduced/denominator
+                          save quotient-exact, true
+                  fork test, not(quotient-exact)
+                    hold
+                      save factor-rational, reduce-rational(right/base-denominator, multiply(left/base-denominator, right-constant/value))
+                      fork test, factor-rational/valid
+                        hold
+                          save quotient-base, scale-integer-expression(left/base-expression, factor-rational/numerator)
+                          save quotient-denominator, factor-rational/denominator
+                          save quotient-exact, true
+          back
+            make math-lowered
+              bind source, 'quantity-divide({left/source}, {right/source})'
+              bind kind, 'quantity'
+              bind path, make none
+              bind has-dimension, true
+              bind dimension-bases, merged/bases
+              bind dimension-powers, merged/powers
+              bind base-expression, quotient-base
+              bind base-denominator, quotient-denominator
+              bind base-is-exact, quotient-exact
+              bind unit-text, '{left/unit-text}/{right/unit-text}'
+              bind ok, true
+      # quantity / scalar
+      save scalar-quotient-base, ''
+      save scalar-quotient-denominator, left/base-denominator
+      save scalar-quotient-exact, false
+      fork test, and(left/base-is-exact, is-numeric-literal-kind(right/kind))
+        hold
+          save scalar-rational, parse-decimal-rational(plain-decimal(right/source))
+          fork test, and(scalar-rational/valid, is-unequal(scalar-rational/numerator, 0))
+            hold
+              save inverse-rational, reduce-rational(scalar-rational/denominator, scalar-rational/numerator)
+              save left-constant, parse-plain-integer(left/base-expression)
+              fork test, and(inverse-rational/valid, left-constant/known)
+                hold
+                  save combined, multiply-rationals(reduce-rational(left-constant/value, left/base-denominator), inverse-rational)
+                  fork test, combined/valid
+                    hold
+                      save scalar-quotient-base, '{combined/numerator}'
+                      save scalar-quotient-denominator, combined/denominator
+                      save scalar-quotient-exact, true
+              fork test, and(not(scalar-quotient-exact), inverse-rational/valid)
+                hold
+                  save scalar-quotient-base, scale-integer-expression(left/base-expression, inverse-rational/numerator)
+                  save scalar-quotient-denominator, multiply(left/base-denominator, inverse-rational/denominator)
+                  save scalar-quotient-exact, true
+      back
+        make math-lowered
+          bind source, 'quantity-divide({left/source}, {as-float-source(right)})'
+          bind kind, 'quantity'
+          bind path, make none
+          bind has-dimension, true
+          bind dimension-bases, left/dimension-bases
+          bind dimension-powers, left/dimension-powers
+          bind base-expression, scalar-quotient-base
+          bind base-denominator, scalar-quotient-denominator
+          bind base-is-exact, scalar-quotient-exact
+          bind unit-text, left/unit-text
+          bind ok, true
+  refuse-math-at context
+    environment/place
+    environment/source
+    at-offset
+    '`{operator-name}` is not defined between a quantity and a number in this order'
+    'quantities support `+`, `-`, `*`, `/`, and comparisons with matching dimensions'
+  back refused-math()
+
+task lower-quantity-comparison
+  take context, like math-context
+  take environment, like math-environment
+  take comparison-name, like text
+  take left, like math-lowered
+  take right, like math-lowered
+  take both-quantities, like boolean
+  take at-offset, like number
+
+  like math-lowered
+
+  mark private
+
+  fork test, both-quantities
+    hold
+      fork test
+        not(dimensions-equal(left/dimension-bases, left/dimension-powers, right/dimension-bases, right/dimension-powers))
+        hold
+          save left-dimension, format-dimension(left/dimension-bases, left/dimension-powers)
+          save right-dimension, format-dimension(right/dimension-bases, right/dimension-powers)
+          refuse-math-at context
+            environment/place
+            environment/source
+            at-offset
+            'dimensional mismatch: cannot compare `{left-dimension}` and `{right-dimension}`'
+            'quantities compared must measure the same dimension'
+          back refused-math()
+      # In proof/assertion mode, normalize exact matching-dimension quantities into
+      # coherent integer base units so Term's `ring`/`sturm`/`cad` provers discharge them!
+      fork test, and(environment/proof-mode, and(left/base-is-exact, right/base-is-exact))
+        hold
+          save divisor, greatest-common-divisor-number(left/base-denominator, right/base-denominator)
+          save left-factor, divide(right/base-denominator, divisor)
+          save right-factor, divide(left/base-denominator, divisor)
+          save left-scaled, scale-integer-expression(left/base-expression, left-factor)
+          save right-scaled, scale-integer-expression(right/base-expression, right-factor)
+          back plain-lowered('{comparison-name}({left-scaled}, {right-scaled})', 'boolean')
+      back plain-lowered('{comparison-name}(quantity-compare({left/source}, {right/source}), 0)', 'boolean')
+  # one side is a quantity, the other is a plain numeric literal -> dimensional error!
+  fork test, or(is-numeric-literal-kind(left/kind), is-numeric-literal-kind(right/kind))
+    hold
+      save existing-dimension, format-dimension(left/dimension-bases, left/dimension-powers)
+      fork test, not(left/has-dimension)
+        hold
+          save existing-dimension, format-dimension(right/dimension-bases, right/dimension-powers)
+      refuse-math-at context
+        environment/place
+        environment/source
+        at-offset
+        'dimensional mismatch: cannot compare `{existing-dimension}` and a dimensionless number'
+        'give both operands matching units, such as `5m < 2km`'
+      back refused-math()
+  # one side is a runtime variable (`v = 10m/s`), compare via `quantity-compare`
+  back plain-lowered('{comparison-name}(quantity-compare({left/source}, {right/source}), 0)', 'boolean')
+
+# ---- unit expression parsing & static dimension helpers ----
+task parse-unit-expression
+  take registry, like list, like unit-entry
+  take unit-text, like text
+
+  like parsed-unit
+
+  mark private
+  mark roam
+
+  save runes, to-runes(unit-text)
+  save factors, make list
+  save index, 0
+  save sign, 1
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      # scan unit symbol until `*`, `/`, or `^`
+      save symbol-start, index
+      walk test
+        hook test
+          and is-below(index, runes/length)
+            and(is-unequal(get(runes, index), 42), and(is-unequal(get(runes, index), 47), is-unequal(get(runes, index), 94)))
+        hook hold
+          save index, add(index, 1)
+      save symbol-text, from-runes(runes/slice(symbol-start, index))
+      save exponent, 1
+      fork test, and(is-below(index, runes/length), is-equal(get(runes, index), 94))
+        hold
+          save index, add(index, 1)
+          save exponent-sign, 1
+          fork test, and(is-below(index, runes/length), is-equal(get(runes, index), 45))
+            hold
+              save exponent-sign, -1
+              save index, add(index, 1)
+          save digits-start, index
+          walk test
+            hook test, and(is-below(index, runes/length), and(is-minimum(get(runes, index), 48), is-maximum(get(runes, index), 57)))
+            hook hold
+              save index, add(index, 1)
+          save digits-text, from-runes(runes/slice(digits-start, index))
+          save parsed-exponent, parse-plain-integer(digits-text)
+          fork test, parsed-exponent/known
+            hold
+              save exponent, multiply(exponent-sign, parsed-exponent/value)
+      save found-entry, find-unit-entry(registry, symbol-text)
+      sift found-entry
+        case none
+          back
+            make parsed-unit
+              bind ok, false
+              bind factors, make list
+              bind dimension-bases, make list
+              bind dimension-powers, make list
+              bind scale-rational, invalid-rational()
+              bind scale-source, '1.0'
+              bind dimension-source, 'make(list)'
+              bind error-message, '`{symbol-text}` is not a registered unit'
+        case some
+          link entry
+          push factors
+            make math-unit-factor
+              bind entry, entry
+              bind power, multiply(sign, exponent)
+      fork test, is-below(index, runes/length)
+        hold
+          save separator, get(runes, index)
+          save index, add(index, 1)
+          fork test, is-equal(separator, 47)
+            hold
+              save sign, -1
+            miss
+              save sign, 1
+  save accumulated
+    make static-dimension
+      bind bases, make list
+      bind powers, make list
+  save total-scale, valid-rational(1, 1)
+
+  walk factors
+    take factor
+    walk factor/entry/dimension
+      take part
+      save added-power, multiply(part/power, factor/power)
+      save accumulated, add-dimension-entry(accumulated, part/base, added-power)
+    save factor-scale, parse-decimal-rational(plain-decimal(factor/entry/scale))
+    save total-scale, apply-rational-power(total-scale, factor-scale, factor/power)
+  save clean-bases, make list
+  save clean-powers, make list
+  save clean-index, 0
+
+  walk test
+    hook test, is-below(clean-index, accumulated/bases/length)
+    hook hold
+      fork test, is-unequal(get(accumulated/powers, clean-index), 0)
+        hold
+          push(clean-bases, get(accumulated/bases, clean-index))
+          push(clean-powers, get(accumulated/powers, clean-index))
+      save clean-index, add(clean-index, 1)
+  back
+    make parsed-unit
+      bind ok, true
+      bind factors, factors
+      bind dimension-bases, clean-bases
+      bind dimension-powers, clean-powers
+      bind scale-rational, total-scale
+      bind scale-source, unit-scale-source(factors)
+      bind dimension-source, unit-dimension-source(clean-bases, clean-powers)
+      bind error-message, ''
+
+task find-unit-entry
+  take registry, like list, like unit-entry
+  take symbol-text, like text
+
+  like maybe, like unit-entry
+
+  mark private
+
+  walk registry
+    take entry
+    fork test, is-equal(entry/symbol, symbol-text)
+      hold
+        back make some, entry
+  back make none
+
+task add-dimension-entry
+  take dimension, like static-dimension
+  take base-name, like text
+  take delta, like number
+
+  like static-dimension
+
+  mark private
+
+  save bases, dimension/bases
+  save powers, dimension/powers
+  save position, index-in-texts(bases, base-name)
+
+  fork test, is-below(position, 0)
+    hold
+      push(bases, base-name)
+      push(powers, delta)
+    miss
+      save powers/{position}, add(get(powers, position), delta)
+  back
+    make static-dimension
+      bind bases, bases
+      bind powers, powers
+
+task combine-dimensions
+  take left-bases, like list, like text
+  take left-powers, like list, like number
+  take right-bases, like list, like text
+  take right-powers, like list, like number
+  take sign, like number
+
+  like static-dimension
+
+  mark private
+  mark roam
+
+  save accumulated
+    make static-dimension
+      bind bases, make list
+      bind powers, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, left-bases/length)
+    hook hold
+      save accumulated, add-dimension-entry(accumulated, get(left-bases, index), get(left-powers, index))
+      save index, add(index, 1)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, right-bases/length)
+    hook hold
+      save accumulated, add-dimension-entry(accumulated, get(right-bases, index), multiply(sign, get(right-powers, index)))
+      save index, add(index, 1)
+  save clean-bases, make list
+  save clean-powers, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, accumulated/bases/length)
+    hook hold
+      fork test, is-unequal(get(accumulated/powers, index), 0)
+        hold
+          push(clean-bases, get(accumulated/bases, index))
+          push(clean-powers, get(accumulated/powers, index))
+      save index, add(index, 1)
+  back
+    make static-dimension
+      bind bases, clean-bases
+      bind powers, clean-powers
+
+task dimensions-equal
+  take left-bases, like list, like text
+  take left-powers, like list, like number
+  take right-bases, like list, like text
+  take right-powers, like list, like number
+
+  like boolean
+
+  mark private
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, left-bases/length)
+    hook hold
+      save base-name, get(left-bases, index)
+      save left-power, get(left-powers, index)
+      save right-power, power-for-base(right-bases, right-powers, base-name)
+      fork test, is-unequal(left-power, right-power)
+        hold
+          back false
+      save index, add(index, 1)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, right-bases/length)
+    hook hold
+      save base-name, get(right-bases, index)
+      save right-power, get(right-powers, index)
+      save left-power, power-for-base(left-bases, left-powers, base-name)
+      fork test, is-unequal(left-power, right-power)
+        hold
+          back false
+      save index, add(index, 1)
+  back true
+
+task power-for-base
+  take bases, like list, like text
+  take powers, like list, like number
+  take wanted, like text
+
+  like number
+
+  mark private
+
+  save position, index-in-texts(bases, wanted)
+
+  fork test, is-below(position, 0)
+    hold
+      back 0
+  back get(powers, position)
+
+task format-dimension
+  take bases, like list, like text
+  take powers, like list, like number
+
+  like text
+
+  mark private
+
+  save positive-parts, make list
+  save negative-parts, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, bases/length)
+    hook hold
+      save base-name, get(bases, index)
+      save power, get(powers, index)
+      fork test, is-above(power, 0)
+        hold
+          fork test, is-equal(power, 1)
+            hold
+              push(positive-parts, base-name)
+            miss
+              push(positive-parts, '{base-name}^{power}')
+      fork test, is-below(power, 0)
+        hold
+          save positive-power, subtract(0, power)
+          fork test, is-equal(positive-power, 1)
+            hold
+              push(negative-parts, base-name)
+            miss
+              push(negative-parts, '{base-name}^{positive-power}')
+      save index, add(index, 1)
+  fork test, and(is-equal(positive-parts/length, 0), is-equal(negative-parts/length, 0))
+    hold
+      back '1'
+  save numerator-text, '1'
+
+  fork test, is-above(positive-parts/length, 0)
+    hold
+      save numerator-text, join(positive-parts, '*')
+  fork test, is-equal(negative-parts/length, 0)
+    hold
+      back numerator-text
+  back '{numerator-text}/{join(negative-parts, '*')}'
+
+task unit-scale-source
+  take factors, like list, like math-unit-factor
+
+  like text
+
+  mark private
+
+  save over, make list
+  save under, make list
+
+  walk factors
+    take factor
+    save count, factor/power
+    fork test, is-below(count, 0)
+      hold
+        save count, subtract(0, count)
+    save step, 0
+    walk test
+      hook test, is-below(step, count)
+      hook hold
+        fork test, is-above(factor/power, 0)
+          hold
+            push(over, factor/entry/scale)
+          miss
+            push(under, factor/entry/scale)
+        save step, add(step, 1)
+  save top, product-source(over)
+
+  fork test, is-equal(under/length, 0)
+    hold
+      back top
+  back 'divide({top}, {product-source(under)})'
+
+task product-source
+  take values, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(values/length, 0)
+    hold
+      back '1.0'
+  save output, get(values, 0)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, values/length)
+    hook hold
+      save output, 'multiply({output}, {get(values, index)})'
+      save index, add(index, 1)
+  back output
+
+task unit-dimension-source
+  take bases, like list, like text
+  take powers, like list, like number
+
+  like text
+
+  mark private
+
+  save entries, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, bases/length)
+    hook hold
+      push entries
+        'make(dimension-power, \'{escape-single-quoted(get(bases, index))}\', {get(powers, index)})'
+      save index, add(index, 1)
+  fork test, is-equal(entries/length, 0)
+    hold
+      back 'make(list)'
+  back 'make(list, {join(entries, ', ')})'
+
+# ---- exact rational arithmetic for base-unit normalization ----
+task valid-rational
+  take numerator, like number
+  take denominator, like number
+
+  like exact-rational
+
+  mark private
+
+  back
+    make exact-rational
+      bind valid, true
+      bind numerator, numerator
+      bind denominator, denominator
+
+task invalid-rational
+  like exact-rational
+
+  mark private
+
+  back
+    make exact-rational
+      bind valid, false
+      bind numerator, 0
+      bind denominator, 1
+
+task absolute-number
+  take value, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(value, 0)
+    hold
+      back subtract(0, value)
+  back value
+
+task greatest-common-divisor-number
+  take first, like number
+  take second, like number
+
+  like number
+
+  mark private
+  mark roam
+
+  save left, absolute-number(first)
+  save right, absolute-number(second)
+
+  walk test
+    hook test, is-above(right, 0)
+    hook hold
+      save remainder, modulo(left, right)
+      save left, right
+      save right, remainder
+  fork test, is-equal(left, 0)
+    hold
+      back 1
+  back left
+
+task reduce-rational
+  take numerator, like number
+  take denominator, like number
+
+  like exact-rational
+
+  mark private
+
+  fork test, is-equal(denominator, 0)
+    hold
+      back invalid-rational()
+  save signed-numerator, numerator
+  save signed-denominator, denominator
+
+  fork test, is-below(signed-denominator, 0)
+    hold
+      save signed-numerator, subtract(0, signed-numerator)
+      save signed-denominator, subtract(0, signed-denominator)
+  save divisor, greatest-common-divisor-number(signed-numerator, signed-denominator)
+  save reduced-numerator, divide(signed-numerator, divisor)
+  save reduced-denominator, divide(signed-denominator, divisor)
+
+  fork test, or(is-above(absolute-number(reduced-numerator), 900000000000000), is-above(reduced-denominator, 900000000000000))
+    hold
+      back invalid-rational()
+  back valid-rational(reduced-numerator, reduced-denominator)
+
+task multiply-rationals
+  take left, like exact-rational
+  take right, like exact-rational
+
+  like exact-rational
+
+  mark private
+
+  fork test, not(and(left/valid, right/valid))
+    hold
+      back invalid-rational()
+  # cross-reduce before multiplying to avoid intermediate overflow
+  save divisor-one, greatest-common-divisor-number(left/numerator, right/denominator)
+  save divisor-two, greatest-common-divisor-number(right/numerator, left/denominator)
+  save top-left, divide(left/numerator, divisor-one)
+  save bottom-right, divide(right/denominator, divisor-one)
+  save top-right, divide(right/numerator, divisor-two)
+  save bottom-left, divide(left/denominator, divisor-two)
+
+  fork test, or(is-above(absolute-number(top-left), 30000000), is-above(absolute-number(top-right), 30000000))
+    hold
+      fork test, and(is-above(absolute-number(top-left), 1000000), is-above(absolute-number(top-right), 1000000))
+        hold
+          back invalid-rational()
+  fork test, and(is-above(bottom-left, 1000000), is-above(bottom-right, 1000000))
+    hold
+      back invalid-rational()
+  back reduce-rational(multiply(top-left, top-right), multiply(bottom-left, bottom-right))
+
+task apply-rational-power
+  take accumulator, like exact-rational
+  take base, like exact-rational
+  take power, like number
+
+  like exact-rational
+
+  mark private
+
+  fork test, not(and(accumulator/valid, base/valid))
+    hold
+      back invalid-rational()
+  save step-base, base
+  save remaining, power
+
+  fork test, is-below(remaining, 0)
+    hold
+      save step-base, reduce-rational(base/denominator, base/numerator)
+      save remaining, subtract(0, remaining)
+  save result, accumulator
+
+  walk test
+    hook test, and(result/valid, is-above(remaining, 0))
+    hook hold
+      save result, multiply-rationals(result, step-base)
+      save remaining, subtract(remaining, 1)
+  back result
+
+# parse a `plain-decimal` string (`-?digits.digits`) into an exact reduced rational
+task parse-decimal-rational
+  take decimal-text, like text
+
+  like exact-rational
+
+  mark private
+
+  save runes, to-runes(decimal-text)
+
+  fork test, is-equal(runes/length, 0)
+    hold
+      back invalid-rational()
+  save index, 0
+  save sign, 1
+
+  fork test, is-equal(get(runes, 0), 45)
+    hold
+      save sign, -1
+      save index, 1
+  save digits, make list
+  save fraction-count, 0
+  save after-point, false
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save code, get(runes, index)
+      fork test, is-equal(code, 46)
+        hold
+          save after-point, true
+        miss
+          fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+            hold
+              push(digits, subtract(code, 48))
+              fork test, after-point
+                hold
+                  save fraction-count, add(fraction-count, 1)
+            miss back invalid-rational()
+      save index, add(index, 1)
+  # strip trailing fractional zeros so `1000.0` is `1000 / 1` and `0.010` is `1 / 100`
+  save end-index, digits/length
+
+  walk test
+    hook test, and(is-above(fraction-count, 0), and(is-above(end-index, 0), is-equal(get(digits, subtract(end-index, 1)), 0)))
+    hook hold
+      save end-index, subtract(end-index, 1)
+      save fraction-count, subtract(fraction-count, 1)
+  fork test, or(is-above(end-index, 15), is-above(fraction-count, 12))
+    hold
+      back invalid-rational()
+  save numerator, 0
+  save position, 0
+
+  walk test
+    hook test, is-below(position, end-index)
+    hook hold
+      save numerator, add(multiply(numerator, 10), get(digits, position))
+      save position, add(position, 1)
+  save denominator, 1
+  save zero-step, 0
+
+  walk test
+    hook test, is-below(zero-step, fraction-count)
+    hook hold
+      save denominator, multiply(denominator, 10)
+      save zero-step, add(zero-step, 1)
+  back reduce-rational(multiply(sign, numerator), denominator)
+
+task scale-integer-expression
+  take expression-text, like text
+  take factor, like number
+
+  like text
+
+  mark private
+
+  fork test, is-equal(factor, 1)
+    hold
+      back expression-text
+  save parsed, parse-plain-integer(expression-text)
+
+  fork test, parsed/known
+    hold
+      back '{multiply(parsed/value, factor)}'
+  back 'multiply({expression-text}, {factor})'
+
+task negate-integer-expression
+  take expression-text, like text
+
+  like text
+
+  mark private
+
+  save parsed, parse-plain-integer(expression-text)
+
+  fork test, parsed/known
+    hold
+      back '{subtract(0, parsed/value)}'
+  back 'subtract(0, {expression-text})'
+
+# ---- constant integer evaluation (for powers, factorials, finite ∑ / ∏ bounds) ----
+task evaluate-constant-integer
+  take environment, like math-environment
+  take expression, like math-node
+
+  like constant-integer
+
+  mark private
+  mark roam
+
+  sift unwrap-parens(expression)
+    case number
+      link start-offset
+      link end-offset
+      link literal-value
+      back parse-plain-integer(literal-value)
+    case ident
+      link start-offset
+      link end-offset
+      link identifier-name
+      fork test, environment/substitutions/has(identifier-name)
+        hold
+          back known-integer(environment/substitutions/get(identifier-name))
+      back unknown-integer()
+    case unary
+      link start-offset
+      link end-offset
+      link operator-name
+      link operand-node
+      save inner, evaluate-constant-integer(environment, operand-node)
+      fork test, not(inner/known)
+        hold
+          back unknown-integer()
+      fork test, is-equal(operator-name, '+')
+        hold
+          back inner
+      fork test, is-equal(operator-name, '-')
+        hold
+          back known-integer(subtract(0, inner/value))
+      back unknown-integer()
+    case binary
+      link start-offset
+      link end-offset
+      link operator-name
+      link left-node
+      link right-node
+      save left, evaluate-constant-integer(environment, left-node)
+      save right, evaluate-constant-integer(environment, right-node)
+      fork test, not(and(left/known, right/known))
+        hold
+          back unknown-integer()
+      fork test, is-equal(operator-name, '+')
+        hold
+          back known-integer(add(left/value, right/value))
+      fork test, is-equal(operator-name, '-')
+        hold
+          back known-integer(subtract(left/value, right/value))
+      fork test, or(is-equal(operator-name, '*'), or(is-equal(operator-name, 'dot'), is-equal(operator-name, 'times')))
+        hold
+          back known-integer(multiply(left/value, right/value))
+      back unknown-integer()
+    miss back unknown-integer()
+
+task parse-plain-integer
+  take text-value, like text
+
+  like constant-integer
+
+  mark private
+
+  save runes, to-runes(text-value)
+
+  fork test, is-equal(runes/length, 0)
+    hold
+      back unknown-integer()
+  save index, 0
+  save sign, 1
+
+  fork test, is-equal(get(runes, 0), 45)
+    hold
+      save sign, -1
+      save index, 1
+  fork test, is-minimum(index, runes/length)
+    hold
+      back unknown-integer()
+  save total, 0
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save code, get(runes, index)
+      fork test, not(and(is-minimum(code, 48), is-maximum(code, 57)))
+        hold
+          back unknown-integer()
+      save total, add(multiply(total, 10), subtract(code, 48))
+      save index, add(index, 1)
+  back known-integer(multiply(sign, total))
+
+task known-integer
+  take value, like number
+
+  like constant-integer
+
+  mark private
+
+  back
+    make constant-integer
+      bind known, true
+      bind value, value
+
+task unknown-integer
+  like constant-integer
+
+  mark private
+
+  back
+    make constant-integer
+      bind known, false
+      bind value, 0
+
+# ---- auto-injected load registration based on final emitted source ----
+task register-used-loads
+  take context, like math-context
+  take source-text, like text
+
+  mark private
+
+  # @term/base/unit
+  register-if-used(context, source-text, 'quantity-of(', '@term/base/unit', 'quantity-of', 'quantity-of')
+  register-if-used(context, source-text, 'dimension-power', '@term/base/unit', 'dimension-power', 'dimension-power')
+  register-if-used(context, source-text, 'quantity-add(', '@term/base/unit', 'quantity-add', 'quantity-add')
+  register-if-used(context, source-text, 'quantity-subtract(', '@term/base/unit', 'quantity-subtract', 'quantity-subtract')
+  register-if-used(context, source-text, 'quantity-multiply(', '@term/base/unit', 'quantity-multiply', 'quantity-multiply')
+  register-if-used(context, source-text, 'quantity-divide(', '@term/base/unit', 'quantity-divide', 'quantity-divide')
+  register-if-used(context, source-text, 'quantity-compare(', '@term/base/unit', 'quantity-compare', 'quantity-compare')
+
+  # @term/base/math
+  register-if-used(context, source-text, 'power(', '@term/base/math', 'power', 'power')
+  register-if-used(context, source-text, 'square-root(', '@term/base/math', 'square-root', 'square-root')
+  register-if-used(context, source-text, 'absolute(', '@term/base/math', 'absolute', 'absolute')
+  register-if-used(context, source-text, 'round-down(', '@term/base/math', 'round-down', 'round-down')
+  register-if-used(context, source-text, 'round-up(', '@term/base/math', 'round-up', 'round-up')
+  register-if-used(context, source-text, 'minimum(', '@term/base/math', 'minimum', 'minimum')
+  register-if-used(context, source-text, 'maximum(', '@term/base/math', 'maximum', 'maximum')
+  register-if-used(context, source-text, 'factorial(', '@term/base/math', 'factorial', 'factorial')
+  register-if-used(context, source-text, 'greatest-common-divisor(', '@term/base/math', 'greatest-common-divisor', 'greatest-common-divisor')
+  register-if-used(context, source-text, 'least-common-multiple(', '@term/base/math', 'least-common-multiple', 'least-common-multiple')
+
+  # @term/base/float (aliased where name overlaps @term/base/math)
+  register-if-used(context, source-text, 'decimal-power(', '@term/base/float', 'power', 'decimal-power')
+  register-if-used(context, source-text, 'decimal-square-root(', '@term/base/float', 'square-root', 'decimal-square-root')
+  register-if-used(context, source-text, 'decimal-absolute(', '@term/base/float', 'absolute', 'decimal-absolute')
+  register-if-used(context, source-text, 'decimal-round-down(', '@term/base/float', 'round-down', 'decimal-round-down')
+  register-if-used(context, source-text, 'decimal-round-up(', '@term/base/float', 'round-up', 'decimal-round-up')
+  register-if-used(context, source-text, 'sine(', '@term/base/float', 'sine', 'sine')
+  register-if-used(context, source-text, 'cosine(', '@term/base/float', 'cosine', 'cosine')
+  register-if-used(context, source-text, 'tangent(', '@term/base/float', 'tangent', 'tangent')
+  register-if-used(context, source-text, 'arc-sine(', '@term/base/float', 'arc-sine', 'arc-sine')
+  register-if-used(context, source-text, 'arc-cosine(', '@term/base/float', 'arc-cosine', 'arc-cosine')
+  register-if-used(context, source-text, 'arc-tangent(', '@term/base/float', 'arc-tangent', 'arc-tangent')
+  register-if-used(context, source-text, 'arc-tangent-of(', '@term/base/float', 'arc-tangent-of', 'arc-tangent-of')
+  register-if-used(context, source-text, 'exponent(', '@term/base/float', 'exponent', 'exponent')
+  register-if-used(context, source-text, 'natural-logarithm(', '@term/base/float', 'natural-logarithm', 'natural-logarithm')
+  register-if-used(context, source-text, 'logarithm-2(', '@term/base/float', 'logarithm-2', 'logarithm-2')
+  register-if-used(context, source-text, 'logarithm-10(', '@term/base/float', 'logarithm-10', 'logarithm-10')
+  register-if-used(context, source-text, 'hyperbolic-sine(', '@term/base/float', 'hyperbolic-sine', 'hyperbolic-sine')
+  register-if-used(context, source-text, 'hyperbolic-cosine(', '@term/base/float', 'hyperbolic-cosine', 'hyperbolic-cosine')
+  register-if-used(context, source-text, 'hyperbolic-tangent(', '@term/base/float', 'hyperbolic-tangent', 'hyperbolic-tangent')
+
+  # @term/base/range, @term/base/set, @term/base/list, @term/base/rational, @term/base/complex
+  fork test, contains(source-text, 'make-range(')
+    hold
+      require-need(context, '@term/base/range', 'range', 'range')
+      require-need(context, '@term/base/range', 'make-range', 'make-range')
+  fork test, or(contains(source-text, 'make-set('), or(contains(source-text, 'union('), or(contains(source-text, 'intersection('), or(contains(source-text, 'difference('), or(contains(source-text, 'is-subset('), contains(source-text, 'is-superset('))))))
+    hold
+      require-need(context, '@term/base/set', 'set', 'set')
+      fork test, contains(source-text, 'make-set(')
+        hold
+          require-need(context, '@term/base/set', 'make-set', 'make-set')
+  register-if-used(context, source-text, 'get(', '@term/base/list', 'get', 'get')
+  fork test, contains(source-text, 'make-rational(')
+    hold
+      require-need(context, '@term/base/rational', 'rational', 'rational')
+      require-need(context, '@term/base/rational', 'make-rational', 'make-rational')
+  fork test, contains(source-text, 'make-complex(')
+    hold
+      require-need(context, '@term/base/complex', 'complex', 'complex')
+      require-need(context, '@term/base/complex', 'make-complex', 'make-complex')
+
+task register-if-used
+  take context, like math-context
+  take source-text, like text
+  take needle, like text
+  take path, like text
+  take name, like text
+  take alias, like text
+
+  mark private
+
+  # avoid matching `decimal-power(` as `power(` or `decimal-square-root(` as `square-root(`
+  fork test, contains-standalone-call(source-text, needle)
+    hold
+      require-need(context, path, name, alias)
+
+task contains-standalone-call
+  take source-text, like text
+  take needle, like text
+
+  like boolean
+
+  mark private
+
+  fork test, not(contains(source-text, needle))
+    hold
+      back false
+  save source-runes, to-runes(source-text)
+  save needle-runes, to-runes(needle)
+  save limit, subtract(source-runes/length, needle-runes/length)
+  save index, 0
+
+  walk test
+    hook test, is-maximum(index, limit)
+    hook hold
+      save matched, true
+      save offset, 0
+      walk test
+        hook test, and(matched, is-below(offset, needle-runes/length))
+        hook hold
+          fork test, is-unequal(get(source-runes, add(index, offset)), get(needle-runes, offset))
+            hold
+              save matched, false
+          save offset, add(offset, 1)
+      fork test, matched
+        hold
+          fork test, is-equal(index, 0)
+            hold
+              back true
+          save before, get(source-runes, subtract(index, 1))
+          save is-ident-before
+            or and(is-minimum(before, 97), is-maximum(before, 122))
+              or and(is-minimum(before, 65), is-maximum(before, 90))
+                or(and(is-minimum(before, 48), is-maximum(before, 57)), or(is-equal(before, 45), is-equal(before, 95)))
+          fork test, not(is-ident-before)
+            hold
+              back true
+      save index, add(index, 1)
+  back false
+
+task require-need
+  take context, like math-context
+  take path, like text
+  take name, like text
+  take alias, like text
+
+  mark private
+
+  walk context/needs
+    take entry
+    fork test, and(is-equal(entry/path, path), is-equal(entry/alias, alias))
+      hold
+        back
+  push context/needs
+    make math-need
+      bind path, path
+      bind name, name
+      bind alias, alias
+
+# ---- small AST, CST, and helper utilities ----
+task extract-math-literal
+  take context, like math-context
+  take candidate, like node
+
+  like maybe, like node
+
+  mark private
+
+  save children, node-children(candidate)
+
+  fork test, is-below(children/length, 2)
+    hold
+      back make none
+  save head, head-word(candidate)
+
+  # `role math, ...` and `role math(...)` / `role math / ...`
+  fork test, and(is-equal(head, 'role'), is-group-node(get(children, 1)))
+    hold
+      save named, head-word(get(children, 1))
+      fork test, is-unequal(named, 'math')
+        hold
+          back make none
+      fork test, and(is-equal(children/length, 3), is-text-node(get(children, 2)))
+        hold
+          save literal-node, get(children, 2)
+          back make some, literal-node
+      save inner, node-children(get(children, 1))
+      fork test, and(is-equal(children/length, 2), and(is-equal(inner/length, 2), is-text-node(get(inner, 1))))
+        hold
+          save literal-node, get(inner, 1)
+          back make some, literal-node
+      back make none
+  # explicit `load @term/grammar/text/math / find math, name <alias>`
+  fork test, and(is-above(index-in-texts(context/math-aliases, head), -1), and(is-equal(children/length, 2), is-text-node(get(children, 1))))
+    hold
+      save literal-node, get(children, 1)
+      back make some, literal-node
+  # built-in `$...$` or `math(...)` or `math ...`, unless `math` was aliased to another grammar (e.g. `note`)
+  fork test, and(is-equal(head, 'math'), and(not(context/math-shadowed), and(is-equal(children/length, 2), is-scoped-text-node(get(children, 1)))))
+    hold
+      save literal-node, get(children, 1)
+      back make some, literal-node
+  back make none
+
+task direct-like-type
+  take parent, like node
+
+  like text
+
+  mark private
+  mark roam
+
+  save children, node-children(parent)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, children/length)
+    hook hold
+      save child, get(children, index)
+      fork test, is-equal(head-word(child), 'like')
+        hold
+          save like-children, node-children(child)
+          fork test, is-above(like-children/length, 1)
+            hold
+              back head-word(get(like-children, 1))
+      save index, add(index, 1)
+  back ''
+
+task collect-block-bindings
+  take nodes, like list, like node
+  take initial
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save table, initial
+
+  walk nodes
+    take item
+    save head, head-word(item)
+    save children, node-children(item)
+    fork test
+      and or(is-equal(head, 'take'), or(is-equal(head, 'save'), or(is-equal(head, 'host'), or(is-equal(head, 'seat'), is-equal(head, 'find')))))
+        is-above(children/length, 1)
+      hold
+        save name, head-word(get(children, 1))
+        fork test, is-unequal(name, '')
+          hold
+            table/set(name, true)
+  back table
+
+task clone-boolean-table
+  take source
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save copy, make hash
+
+  walk source/keys()
+    take key
+    copy/set(key, source/get(key))
+  back copy
+
+task integer-environment
+  take environment, like math-environment
+
+  like math-environment
+
+  mark private
+
+  back
+    make math-environment
+      bind proof-mode, environment/proof-mode
+      bind expected-type, 'number'
+      bind place, environment/place
+      bind source, environment/source
+      bind splices, environment/splices
+      bind bound-variables, environment/bound-variables
+      bind substitutions, environment/substitutions
+
+task plain-environment
+  take environment, like math-environment
+
+  like math-environment
+
+  mark private
+
+  back
+    make math-environment
+      bind proof-mode, environment/proof-mode
+      bind expected-type, ''
+      bind place, environment/place
+      bind source, environment/source
+      bind splices, environment/splices
+      bind bound-variables, environment/bound-variables
+      bind substitutions, environment/substitutions
+
+task plain-lowered
+  take source-text, like text
+  take kind-text, like text
+
+  like math-lowered
+
+  mark private
+
+  back
+    make math-lowered
+      bind source, source-text
+      bind kind, kind-text
+      bind path, make none
+      bind has-dimension, false
+      bind dimension-bases, make list
+      bind dimension-powers, make list
+      bind base-expression, ''
+      bind base-denominator, 1
+      bind base-is-exact, false
+      bind unit-text, ''
+      bind ok, true
+
+task read-lowered
+  take path-text, like text
+
+  like math-lowered
+
+  mark private
+
+  back
+    make math-lowered
+      bind source, 'read({path-text})'
+      bind kind, 'other'
+      bind path, make some, path-text
+      bind has-dimension, false
+      bind dimension-bases, make list
+      bind dimension-powers, make list
+      bind base-expression, ''
+      bind base-denominator, 1
+      bind base-is-exact, false
+      bind unit-text, ''
+      bind ok, true
+
+task refused-math
+  like math-lowered
+
+  mark private
+
+  back
+    make math-lowered
+      bind source, ''
+      bind kind, 'other'
+      bind path, make none
+      bind has-dimension, false
+      bind dimension-bases, make list
+      bind dimension-powers, make list
+      bind base-expression, ''
+      bind base-denominator, 1
+      bind base-is-exact, false
+      bind unit-text, ''
+      bind ok, false
+
+task lower-all-nodes
+  take context, like math-context
+  take environment, like math-environment
+  take nodes, like list, like math-node
+
+  like list, like math-lowered
+
+  mark private
+  mark roam
+
+  save output, make list
+
+  walk nodes
+    take item
+    push(output, lower-math-node(context, environment, item))
+  back output
+
+task all-lowered-ok
+  take items, like list, like math-lowered
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, not(item/ok)
+      hold
+        back false
+  back true
+
+task join-lowered-sources
+  take items, like list, like math-lowered
+
+  like text
+
+  mark private
+
+  save sources, make list
+
+  walk items
+    take item
+    push(sources, item/source)
+  back join(sources, ', ')
+
+task unwrap-parens
+  take expression, like math-node
+
+  like math-node
+
+  mark private
+  mark roam
+
+  sift expression
+    case group
+      link start-offset
+      link end-offset
+      link open-text
+      link close-text
+      link body-node
+      fork test, and(is-equal(open-text, '('), is-equal(close-text, ')'))
+        hold
+          back unwrap-parens(body-node)
+      back expression
+    miss back expression
+
+task identifier-name-of
+  take expression, like math-node
+
+  like text
+
+  mark private
+
+  sift unwrap-parens(expression)
+    case ident
+      link start-offset
+      link end-offset
+      link identifier-name
+      back identifier-name
+    case symbol
+      link start-offset
+      link end-offset
+      link symbol-name
+      link unicode-text
+      link latex-text
+      link typst-text
+      back symbol-name
+    miss back ''
+
+task normalize-binder-name
+  take raw-name, like text
+
+  like text
+
+  mark private
+
+  save pairs
+    split 'α alpha β beta γ gamma δ delta ε epsilon ϵ varepsilon ζ zeta η eta θ theta ϑ vartheta ι iota κ kappa λ lambda μ mu ν nu ξ xi π pi ρ rho σ sigma τ tau υ upsilon φ phi ϕ varphi χ chi ψ psi ω omega Γ Gamma Δ Delta Θ Theta Λ Lambda Ξ Xi Π Pi Σ Sigma Υ Upsilon Φ Phi Ψ Psi Ω Omega'
+      ' '
+  save mapped, paired-lookup(pairs, raw-name)
+
+  fork test, is-unequal(mapped, '')
+    hold
+      back mapped
+  back raw-name
+
+task is-numeric-literal-kind
+  take kind-text, like text
+
+  like boolean
+
+  mark private
+
+  back or(is-equal(kind-text, 'whole'), is-equal(kind-text, 'decimal'))
+
+task combine-numeric-kind
+  take left-kind, like text
+  take right-kind, like text
+
+  like text
+
+  mark private
+
+  fork test, or(is-equal(left-kind, 'decimal'), is-equal(right-kind, 'decimal'))
+    hold
+      back 'decimal'
+  fork test, and(is-equal(left-kind, 'whole'), is-equal(right-kind, 'whole'))
+    hold
+      back 'whole'
+  back 'other'
+
+task as-float-source
+  take lowered, like math-lowered
+
+  like text
+
+  mark private
+
+  fork test, is-equal(lowered/kind, 'whole')
+    hold
+      back '{lowered/source}.0'
+  back lowered/source
+
+task as-rational-source
+  take lowered, like math-lowered
+
+  like text
+
+  mark private
+
+  fork test, is-equal(lowered/kind, 'whole')
+    hold
+      back 'make-rational({lowered/source}, 1)'
+  back lowered/source
+
+task as-complex-source
+  take lowered, like math-lowered
+
+  like text
+
+  mark private
+
+  fork test, is-equal(lowered/kind, 'complex')
+    hold
+      back lowered/source
+  fork test, is-numeric-literal-kind(lowered/kind)
+    hold
+      back 'make-complex({as-float-source(lowered)}, 0.0)'
+  back lowered/source
+
+task arithmetic-task-name
+  take operator-name, like text
+
+  like text
+
+  mark private
+
+  save pairs, split('+ add - subtract * multiply dot multiply times multiply / divide div divide % modulo mod modulo', ' ')
+  back paired-lookup(pairs, operator-name)
+
+task comparison-task-name
+  take operator-name, like text
+
+  like text
+
+  mark private
+
+  save pairs
+    split '= is-equal != is-unequal \< is-below \> is-above \<= is-maximum \>= is-minimum'
+      ' '
+  back paired-lookup(pairs, operator-name)
+
+task paired-lookup
+  take pairs, like list, like text
+  take key, like text
+
+  like text
+
+  mark private
+  mark roam
+
+  save index, 0
+
+  walk test
+    hook test, is-below(add(index, 1), pairs/length)
+    hook hold
+      fork test, is-equal(get(pairs, index), key)
+        hold
+          back get(pairs, add(index, 1))
+      save index, add(index, 2)
+  back ''
+
+task index-in-texts
+  take values, like list, like text
+  take wanted, like text
+
+  like number
+
+  mark private
+
+  save index, 0
+
+  walk values
+    take item
+    fork test, is-equal(item, wanted)
+      hold
+        back index
+    save index, add(index, 1)
+  back -1
+
+task no-targeted-math
+  like targeted-math
+
+  mark private
+
+  back
+    make targeted-math
+      bind matched, false
+      bind mode, ''
+      bind literal, make none
+      bind trailing, make list
+
+task make-targeted-math
+  take mode, like text
+  take literal, like node
+  take trailing, like list, like node
+
+  like targeted-math
+
+  mark private
+
+  back
+    make targeted-math
+      bind matched, true
+      bind mode, mode
+      bind literal, make some, literal
+      bind trailing, trailing
+
+task slice-nodes
+  take nodes, like list, like node
+  take start-index, like number
+
+  like list, like node
+
+  mark private
+
+  save output, make list
+  save index, start-index
+
+  walk test
+    hook test, is-below(index, nodes/length)
+    hook hold
+      push(output, get(nodes, index))
+      save index, add(index, 1)
+  back output
+
+task escape-single-quoted
+  take text-value, like text
+
+  like text
+
+  mark private
+
+  save output, make list
+
+  walk to-runes(text-value)
+    take code
+    fork test, or(is-equal(code, 39), or(is-equal(code, 123), or(is-equal(code, 125), is-equal(code, 92))))
+      hold
+        push(output, 92)
+    push(output, code)
+  back from-runes(output)
+
+# ---- CST node reading, re-parsing, and respanning ----
+task node-children
+  take item, like node
+
+  like list, like node
+
+  mark private
+
+  sift item
+    case group
+      link children
+      link optional-flag
+      link comments-list
+      back children
+    miss back make list
+
+task is-group-node
+  take item, like node
+
+  like boolean
+
+  mark private
+
+  sift item
+    case group
+      link children
+      link optional-flag
+      link comments-list
+      back true
+    miss back false
+
+task is-text-node
+  take item, like node
+
+  like boolean
+
+  mark private
+
+  sift item
+    case text
+      link parts-list
+      link raw-value
+      link scope-value
+      link comments-list
+      back true
+    miss back false
+
+task is-scoped-text-node
+  take item, like node
+
+  like boolean
+
+  mark private
+
+  sift item
+    case text
+      link parts-list
+      link raw-value
+      link scope-value
+      link comments-list
+      sift scope-value
+        case some
+          link known-scope
+          back true
+        case none
+          back false
+    miss back false
+
+task is-some-node
+  take value, like maybe, like node
+
+  like boolean
+
+  mark private
+
+  sift value
+    case some
+      link held
+      back true
+    case none
+      back false
+
+task head-word
+  take item, like node
+
+  like text
+
+  mark private
+  mark roam
+
+  sift item
+    case group
+      link children
+      link optional-flag
+      link comments-list
+      fork test, is-equal(children/length, 0)
+        hold
+          back ''
+      back head-word(get(children, 0))
+    case name
+      link name-parts
+      fork test, is-unequal(name-parts/length, 1)
+        hold
+          back ''
+      save first-part, get(name-parts, 0)
+      sift first-part
+        case chunk
+          link chunk-text
+          link chunk-span
+          link chunk-follows
+          back chunk-text
+        miss back ''
+    miss back ''
+
+task literal-place
+  take literal, like node
+
+  like math-place
+
+  mark private
+
+  sift literal
+    case text
+      link parts-list
+      link raw-value
+      link scope-value
+      link comments-list
+      walk parts-list
+        take part
+        sift part
+          case chunk
+            link chunk-text
+            link chunk-span
+            link chunk-follows
+            back
+              make math-place
+                bind line, chunk-span/start/line
+                bind column, chunk-span/start/column
+          miss turn next
+      back
+        make math-place
+          bind line, 0
+          bind column, 0
+    miss
+      back
+        make math-place
+          bind line, 0
+          bind column, 0
+
+task span-at-offset
+  take place, like math-place
+  take source-text, like text
+  take offset, like number
+
+  like span
+
+  mark private
+
+  save runes, to-runes(source-text)
+  save line, place/line
+  save column, place/column
+  save index, 0
+
+  walk test
+    hook test, and(is-below(index, offset), is-below(index, runes/length))
+    hook hold
+      fork test, is-equal(get(runes, index), 10)
+        hold
+          save line, add(line, 1)
+          save column, place/column
+        miss
+          save column, add(column, 1)
+      save index, add(index, 1)
+  back
+    make span
+      bind start, make-position(line, column)
+      bind end, make-position(line, add(column, 1))
+
+task make-position
+  take line, like number
+  take column, like number
+
+  like position
+
+  mark private
+
+  back
+    make position
+      bind line, line
+      bind column, column
+
+task empty-span
+  like span
+
+  mark private
+
+  back
+    make span
+      bind start, make-position(0, 0)
+      bind end, make-position(0, 0)
+
+task first-span
+  take item, like node
+
+  like maybe, like span
+
+  mark private
+  mark roam
+
+  sift item
+    case group
+      link children
+      link optional-flag
+      link comments-list
+      walk children
+        take child
+        sift first-span(child)
+          case some
+            link found
+            back make some, found
+          case none
+            turn next
+      back make none
+    case name
+      link name-parts
+      walk name-parts
+        take part
+        sift first-span(part)
+          case some
+            link found
+            back make some, found
+          case none
+            turn next
+      back make none
+    case text
+      link parts-list
+      link raw-value
+      link scope-value
+      link comments-list
+      walk parts-list
+        take part
+        sift first-span(part)
+          case some
+            link found
+            back make some, found
+          case none
+            turn next
+      back make none
+    case chunk
+      link chunk-text
+      link chunk-span
+      link chunk-follows
+      back make some, chunk-span
+    case integer
+      link whole
+      link written
+      link integer-span
+      link integer-comments
+      back make some, integer-span
+    case decimal
+      link fraction
+      link written
+      link decimal-span
+      link decimal-comments
+      back make some, decimal-span
+    case radix
+      link whole
+      link written
+      link radix-span
+      link radix-comments
+      link radix-base
+      back make some, radix-span
+    case interpolation
+      link hole-depth
+      link hole-group
+      link hole-call
+      back make none
+
+task node-span
+  take item, like node
+
+  like span
+
+  mark private
+
+  sift first-span(item)
+    case some
+      link found
+      back found
+    case none
+      back empty-span()
+
+task plain-group
+  take children, like list, like node
+
+  like node
+
+  mark private
+
+  back
+    make node/group
+      bind nodes, children
+      bind optional, make none
+      bind comments, make none
+
+task rebuild-group
+  take original, like node
+  take children, like list, like node
+
+  like node
+
+  mark private
+
+  sift original
+    case group
+      link old-children
+      link optional-flag
+      link comments-list
+      back
+        make node/group
+          bind nodes, children
+          bind optional, optional-flag
+          bind comments, comments-list
+    miss back original
+
+task name-node
+  take word, like text
+  take where, like span
+
+  like node
+
+  mark private
+
+  save parts, make list
+  push parts
+    make chunk
+      bind text, word
+      bind span, where
+      bind follows, make none
+  back make name, bind parts, parts
+
+task parse-value-node
+  take context, like math-context
+  take expression-source, like text
+  take where, like span
+
+  like node
+
+  mark private
+
+  save wrapped, 'scope {expression-source}'
+  save parsed
+    parse
+      make token-source
+        bind file, context/file
+        bind text, wrapped
+  save top, make list
+
+  sift parsed/tree
+    case root
+      link given
+      save top, given
+  fork test, or(not(parsed/ok), is-equal(top/length, 0))
+    hold
+      refuse-math context
+        where
+        'this math expression lowered to code that does not parse: {expression-source}'
+        'check the math expression syntax or report this compiler lowering defect'
+      back name-node('scope', where)
+  save group-children, node-children(get(top, 0))
+
+  fork test, is-below(group-children/length, 2)
+    hold
+      back name-node('scope', where)
+  back respan-node(get(group-children, 1), where)
+
+task parse-statement-node
+  take context, like math-context
+  take statement-source, like text
+  take where, like span
+
+  like node
+
+  mark private
+
+  save parsed
+    parse
+      make token-source
+        bind file, context/file
+        bind text, statement-source
+  save top, make list
+
+  sift parsed/tree
+    case root
+      link given
+      save top, given
+  fork test, or(not(parsed/ok), is-equal(top/length, 0))
+    hold
+      refuse-math context
+        where
+        'this math declaration lowered to code that does not parse: {statement-source}'
+        'check the quantifier binder or hypothesis syntax'
+      back name-node('scope', where)
+  back respan-node(get(top, 0), where)
+
+task respan-node
+  take item, like node
+  take where, like span
+
+  like node
+
+  mark private
+  mark roam
+
+  sift item
+    case group
+      link children
+      link optional-flag
+      link comments-list
+      save output, make list
+      walk children
+        take child
+        push(output, respan-node(child, where))
+      back
+        make node/group
+          bind nodes, output
+          bind optional, optional-flag
+          bind comments, comments-list
+    case name
+      link name-parts
+      back make name, bind parts, respan-node-list(name-parts, where)
+    case text
+      link parts-list
+      link raw-value
+      link scope-value
+      link comments-list
+      back
+        make text
+          bind parts, respan-node-list(parts-list, where)
+          bind raw, raw-value
+          bind scope, scope-value
+          bind comments, comments-list
+    case interpolation
+      link hole-depth
+      link hole-group
+      link hole-call
+      sift hole-group
+        case some
+          link held
+          save moved, respan-node(held, where)
+          back
+            make interpolation
+              bind depth, hole-depth
+              bind group, make some, moved
+              bind call, hole-call
+        case none
+          back item
+    case chunk
+      link chunk-text
+      link chunk-span
+      link chunk-follows
+      back
+        make chunk
+          bind text, chunk-text
+          bind span, where
+          bind follows, chunk-follows
+    case integer
+      link whole
+      link written
+      link integer-span
+      link integer-comments
+      back
+        make integer
+          bind value, whole
+          bind text, written
+          bind span, where
+          bind comments, integer-comments
+    case decimal
+      link fraction
+      link written
+      link decimal-span
+      link decimal-comments
+      back
+        make decimal
+          bind value, fraction
+          bind text, written
+          bind span, where
+          bind comments, decimal-comments
+    case radix
+      link whole
+      link written
+      link radix-span
+      link radix-comments
+      link radix-base
+      back
+        make radix
+          bind value, whole
+          bind text, written
+          bind span, where
+          bind comments, radix-comments
+          bind radix, radix-base
+
+task respan-node-list
+  take nodes, like list, like node
+  take where, like span
+
+  like list, like node
+
+  mark private
+  mark roam
+
+  save output, make list
+
+  walk nodes
+    take item
+    push(output, respan-node(item, where))
+  back output
+
+# ---- diagnostics ----
+task report-parse-problem
+  take context, like math-context
+  take document, like math-document
+  take place, like math-place
+  take source-text, like text
+  take fallback-span, like span
+
+  mark private
+
+  fork test, is-above(document/problems/length, 0)
+    hold
+      save first, get(document/problems, 0)
+      refuse-math-at context
+        place
+        source-text
+        first/at
+        first/message
+        first/hint
+      back
+  refuse-math context
+    fallback-span
+    'math expression could not be parsed'
+    'write a Typst math expression such as `x^2 + 1`'
+
+task refuse-math
+  take context, like math-context
+  take where, like span
+  take message, like text
+  take hint, like text
+
+  mark private
+
+  save input
+    make diagnostic-input
+      bind file, context/file
+      bind span, where
+      bind message, make some, message
+      bind hint, make some, hint
+  push(context/diagnostics, diagnose(make(scope-refused), input))
+
+task refuse-math-at
+  take context, like math-context
+  take place, like math-place
+  take source-text, like text
+  take offset, like number
+  take message, like text
+  take hint, like text
+
+  mark private
+
+  refuse-math context
+    span-at-offset(place, source-text, offset)
+    message
+    hint

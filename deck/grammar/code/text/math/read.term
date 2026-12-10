@@ -21,6 +21,13 @@ load @term/base/text
 load @term/base/text/unicode
   find to-runes
 
+load @term/base/float
+  find to-decimal
+
+load @term/base/unit
+  find unit-entry
+  find unit-table
+
 load @term/compiler/parser/tree
   find parse
 
@@ -28,6 +35,7 @@ load @term/compiler/parser/token
   find token-source
 
 load @term/compiler/compile/feed-compile
+  find feed-rule
   find read-feed-mine-grammar
 
 load @term/compiler/compile/mine-text
@@ -44,6 +52,8 @@ load ./grammar
 
 load ./form
   find math-row
+  find math-binder
+  find math-big-op-call
   find math-node
   find math-problem
   find math-document
@@ -68,7 +78,15 @@ host symbol-table-cache
       like symbol-entry
   make hash
 
-# Build the text grammar engine for `./mine.term`.
+host currency-table-cache
+  like hash
+    like text
+    like hash
+      like text
+      like text
+  make hash
+
+# Build the text grammar engine for `./mine.term`, injecting the unit registry from `@term/base/unit`.
 task math-engine
   like mine-engine
 
@@ -78,7 +96,7 @@ task math-engine
       bind text, math-grammar-text()
   save parsed, parse(source)
   save rules, read-feed-mine-grammar(parsed/tree)
-  back make-mine-engine(rules, make hash)
+  back make-mine-engine(rules, registry-rules(unit-table()))
 
 task cached-math-engine
   like mine-engine
@@ -91,6 +109,170 @@ task cached-math-engine
   save engine, math-engine()
   math-engine-cache/set('default', engine)
   back engine
+
+# ---- unit registry rules injected into mine-text ----
+task registry-rules
+  take registry, like list, like unit-entry
+
+  like hash
+    like text
+    like list, like feed-rule
+
+  mark private
+
+  save rules, make hash
+  save ordered, longest-first(registry)
+  save choices, make list
+  save signs, make list
+  save k, 0
+
+  walk ordered
+    take entry
+    save rule-name, 'registered-unit-{k}'
+    save body, make list
+    push(body, text-rule(entry/symbol))
+    push(body, not-unit-rune())
+    save rules/{rule-name}, body
+    push(choices, form-rule(rule-name))
+    fork test, is-unequal(entry/prefix, '')
+      hold
+        push(signs, text-rule(entry/prefix))
+    save k, add(k, 1)
+  save unit-body, make list
+  push(unit-body, any-rule(choices))
+  save unit-name, 'registered-unit'
+  save rules/{unit-name}, unit-body
+  save sign-body, make list
+  push(sign-body, any-rule(signs))
+  save sign-name, 'currency-sign'
+  save rules/{sign-name}, sign-body
+  back rules
+
+task longest-first
+  take registry, like list, like unit-entry
+
+  like list, like unit-entry
+
+  mark private
+
+  save out, make list
+  save longest, 0
+
+  walk registry
+    take entry
+    save size, to-runes(entry/symbol)/length
+    fork test, is-above(size, longest)
+      hold
+        save longest, size
+  save size, longest
+
+  walk test
+    hook test, is-above(size, 0)
+    hook hold
+      walk registry
+        take entry
+        fork test, is-equal(to-runes(entry/symbol)/length, size)
+          hold
+            push(out, entry)
+      save size, subtract(size, 1)
+  back out
+
+task text-rule
+  take literal, like text
+
+  like feed-rule
+
+  mark private
+
+  back
+    make text
+      bind literal, literal
+      bind send, make none
+
+task form-rule
+  take name, like text
+
+  like feed-rule
+
+  mark private
+
+  back
+    make form
+      bind name, name
+      bind send, make none
+      bind args, make none
+
+task any-rule
+  take children, like list, like feed-rule
+
+  like feed-rule
+
+  mark private
+
+  back
+    make any
+      bind children, children
+      bind send, make none
+
+# No registered unit may run on into letters, digits, `_`, `µ`, `(`, or prime marks:
+# keeps `2ab`, `2g(x)`, `2g'(x)`, and `10%3` as math expressions rather than quantities.
+task not-unit-rune
+  like feed-rule
+
+  mark private
+
+  save codes, make list
+  push(codes, 39.0)
+  push(codes, 40.0)
+  push(codes, 95.0)
+  push(codes, 181.0)
+  push(codes, 8242.0)
+  push(codes, 8243.0)
+  save code, 48
+
+  walk test
+    hook test, is-maximum(code, 57)
+    hook hold
+      push(codes, to-decimal(code))
+      save code, add(code, 1)
+  save code, 65
+
+  walk test
+    hook test, is-maximum(code, 90)
+    hook hold
+      push(codes, to-decimal(code))
+      save code, add(code, 1)
+  save code, 97
+
+  walk test
+    hook test, is-maximum(code, 122)
+    hook hold
+      push(codes, to-decimal(code))
+      save code, add(code, 1)
+  back make not, bind codes, codes
+
+task currency-code-of
+  take sign, like text
+
+  like text
+
+  mark private
+
+  fork test, not(currency-table-cache/has('default'))
+    hold
+      save table, make hash
+      walk unit-table()
+        take entry
+        fork test, is-unequal(entry/prefix, '')
+          hold
+            table/set(entry/prefix, entry/symbol)
+      currency-table-cache/set('default', table)
+  save table, currency-table-cache/get('default')
+
+  fork test, table/has(sign)
+    hold
+      back table/get(sign)
+  back sign
 
 # Parse Typst math source into a structured `math-document` via the `math` mine
 # mill.
@@ -170,6 +352,72 @@ task parse-math
           bind end, root/end
           bind body, make some, body-node
           bind problems, make list
+
+# Extract the structured big-operator call (`∑_(i=1)^n f(i)`, `∏_(i=1)^n f(i)`,
+# `∫_a^b f(x) dif x`, `lim_(x -> 0) f(x)`) from a `juxtapose` node while keeping
+# `big-op` rendering byte-identical.
+task extract-big-op-body
+  take node, like math-node
+
+  like maybe, like math-big-op-call
+
+  sift node
+    case juxtapose
+      link jux-start
+      link jux-end
+      link items
+      fork test, is-below(items/length, 2)
+        hold
+          back make none
+      save head, get(items, 0)
+      sift head
+        case big-op
+          link head-start
+          link head-end
+          link operator-name
+          link operator-sub
+          link operator-sup
+          save body-end, items/length
+          save differential-node, make none
+          fork test, is-minimum(items/length, 3)
+            hold
+              save last-item, get(items, subtract(items/length, 1))
+              sift last-item
+                case differential
+                  link diff-start
+                  link diff-end
+                  link variable
+                  save differential-node, make some, variable
+                  save body-end, subtract(items/length, 1)
+                miss save body-end, body-end
+          save body-items, make list
+          save index, 1
+          walk test
+            hook test, is-below(index, body-end)
+            hook hold
+              push(body-items, get(items, index))
+              save index, add(index, 1)
+          fork test, is-equal(body-items/length, 0)
+            hold
+              back make none
+          save body-expression, get(body-items, 0)
+          fork test, is-above(body-items/length, 1)
+            hold
+              save body-expression
+                make juxtapose
+                  bind start, node-start(get(body-items, 0))
+                  bind end, node-end(get(body-items, subtract(body-items/length, 1)))
+                  bind items, body-items
+          back
+            make some
+              make math-big-op-call
+                bind name, operator-name
+                bind sub, operator-sub
+                bind sup, operator-sup
+                bind body, body-expression
+                bind differential, differential-node
+        miss back make none
+    miss back make none
 
 # ---- symbol table ----
 task add-sym
@@ -252,12 +500,13 @@ task symbol-table
   add-sym(t, 'Psi', 'Ψ', '\\Psi', 'Psi')
   add-sym(t, 'Omega', 'Ω', '\\Omega', 'Omega')
 
-  # blackboard bold number sets
+  # blackboard bold number and boolean sets
   add-sym(t, 'NN', 'ℕ', '\\mathbb\{N\}', 'NN')
   add-sym(t, 'ZZ', 'ℤ', '\\mathbb\{Z\}', 'ZZ')
   add-sym(t, 'QQ', 'ℚ', '\\mathbb\{Q\}', 'QQ')
   add-sym(t, 'RR', 'ℝ', '\\mathbb\{R\}', 'RR')
   add-sym(t, 'CC', 'ℂ', '\\mathbb\{C\}', 'CC')
+  add-sym(t, 'BB', '𝔹', '\\mathbb\{B\}', 'BB')
   add-sym(t, 'HH', 'ℍ', '\\mathbb\{H\}', 'HH')
   add-sym(t, 'PP', 'ℙ', '\\mathbb\{P\}', 'PP')
 
@@ -358,6 +607,20 @@ task node-start
       back start
     case interp
       back start
+    case quantified
+      back start
+    case chain
+      back start
+    case interval
+      back start
+    case postfix-op
+      back start
+    case member
+      back start
+    case index
+      back start
+    case quantity
+      back start
 
 task node-end
   take node, like math-node
@@ -411,6 +674,20 @@ task node-end
       back end
     case interp
       back end
+    case quantified
+      back end
+    case chain
+      back end
+    case interval
+      back end
+    case postfix-op
+      back end
+    case member
+      back end
+    case index
+      back end
+    case quantity
+      back end
 
 task normalize-op
   take raw, like text
@@ -421,6 +698,27 @@ task normalize-op
 
   save op, trim(raw)
 
+  fork test, is-equal(op, '==')
+    hold
+      back '='
+  fork test, is-equal(op, '&&')
+    hold
+      back 'and'
+  fork test, is-equal(op, '||')
+    hold
+      back 'or'
+  fork test, is-equal(op, '!')
+    hold
+      back 'not'
+  fork test, is-equal(op, 'intersect')
+    hold
+      back 'sect'
+  fork test, is-equal(op, '\\')
+    hold
+      back 'setminus'
+  fork test, is-equal(op, '%')
+    hold
+      back 'mod'
   fork test, is-equal(op, '⇒')
     hold
       back '=>'
@@ -528,6 +826,23 @@ task normalize-op
       back 'parallel'
   back op
 
+task normalize-quantifier
+  take raw, like text
+
+  like text
+
+  mark private
+
+  save q, trim(raw)
+
+  fork test, is-equal(q, '∀')
+    hold
+      back 'forall'
+  fork test, is-equal(q, '∃')
+    hold
+      back 'exists'
+  back q
+
 task shape-statement
   take source, like text
   take match, like mine-match
@@ -536,7 +851,123 @@ task shape-statement
 
   mark private
 
-  back shape-binary-chain(source, only-named(match, 'implication'))
+  back shape-node(source, get(match/children, 0))
+
+task shape-quantified
+  take source, like text
+  take match, like mine-match
+
+  like math-node
+
+  mark private
+
+  save q-match, only-named(match, 'quantifier')
+  save q-name, normalize-quantifier(match-text(q-match, source))
+  save binders, make list
+
+  sift match-named(match, 'quant-typed-quant')
+    case some
+      link tq
+      save tlist, only-named(tq, 'quant-typed-list')
+      walk matches-named(tlist, 'quant-typed-group')
+        take group-match
+        save bare, only-named(group-match, 'quant-bare-typed')
+        sift match-named(group-match, 'quant-paren-typed')
+          case some
+            link paren-match
+            save bare, only-named(paren-match, 'quant-bare-typed')
+          case none
+            save nothing, 0
+        save names-match, only-named(bare, 'quant-name-list')
+        save dom-match, only-named(bare, 'set-op-level')
+        save dom-node, shape-node(source, dom-match)
+        walk matches-named(names-match, 'quant-binder-name')
+          take nm
+          push binders
+            make math-binder
+              bind name, trim(match-text(nm, source))
+              bind domain, make some, dom-node
+      save body, shape-statement(source, only-named(tq, 'statement'))
+      back
+        make quantified
+          bind start, match/start
+          bind end, match/end
+          bind quantifier, q-name
+          bind binders, binders
+          bind body, body
+    case none
+      save tail, only-named(match, 'quant-untyped-tail')
+      save body, collect-untyped-tail(source, tail, binders)
+      back
+        make quantified
+          bind start, match/start
+          bind end, match/end
+          bind quantifier, q-name
+          bind binders, binders
+          bind body, body
+
+task collect-untyped-tail
+  take source, like text
+  take tail, like mine-match
+  take binders, like list, like math-binder
+
+  like math-node
+
+  mark private
+
+  sift match-named(tail, 'quant-untyped-more')
+    case some
+      link more
+      save nm, only-named(more, 'quant-binder-name')
+      push binders
+        make math-binder
+          bind name, trim(match-text(nm, source))
+          bind domain, make none
+      back collect-untyped-tail(source, only-named(more, 'quant-untyped-tail'), binders)
+    case none
+      save end-match, only-named(tail, 'quant-untyped-end')
+      save names-match, only-named(end-match, 'quant-space-names')
+      walk matches-named(names-match, 'quant-binder-name')
+        take nm
+        push binders
+          make math-binder
+            bind name, trim(match-text(nm, source))
+            bind domain, make none
+      back shape-statement(source, only-named(end-match, 'statement'))
+
+task shape-relation
+  take source, like text
+  take match, like mine-match
+
+  like math-node
+
+  mark private
+
+  save parts, non-space-children(match)
+
+  fork test, is-equal(parts/length, 1)
+    hold
+      back shape-node(source, get(parts, 0))
+  fork test, is-equal(parts/length, 3)
+    hold
+      back shape-binary-chain(source, match)
+  save operands, make list
+  save operators, make list
+  push(operands, shape-node(source, get(parts, 0)))
+  save i, 1
+
+  walk test
+    hook test, is-below(add(i, 1), parts/length)
+    hook hold
+      push(operators, normalize-op(match-text(get(parts, i), source)))
+      push(operands, shape-node(source, get(parts, add(i, 1))))
+      save i, add(i, 2)
+  back
+    make chain
+      bind start, node-start(get(operands, 0))
+      bind end, node-end(get(operands, subtract(operands/length, 1)))
+      bind operands, operands
+      bind operators, operators
 
 task shape-binary-chain
   take source, like text
@@ -575,20 +1006,59 @@ task shape-node
 
   save rule, match/rule
 
+  fork test, is-equal(rule, 'quantified')
+    hold
+      back shape-quantified(source, match)
+  fork test, is-equal(rule, 'relation')
+    hold
+      back shape-relation(source, match)
   fork test
     or is-equal(rule, 'implication')
-      or(is-equal(rule, 'logic'), or(is-equal(rule, 'relation'), or(is-equal(rule, 'set-op-level'), or(is-equal(rule, 'additive'), is-equal(rule, 'multiplicative')))))
+      or is-equal(rule, 'logic-or')
+        or is-equal(rule, 'logic-and')
+          or is-equal(rule, 'set-op-level')
+            or is-equal(rule, 'additive')
+              or is-equal(rule, 'multiplicative')
+                or is-equal(rule, 'abs-set-op')
+                  or(is-equal(rule, 'abs-additive'), is-equal(rule, 'abs-multiplicative'))
     hold
       back shape-binary-chain(source, match)
+  fork test, is-equal(rule, 'range-level')
+    hold
+      save parts, non-space-children(match)
+      fork test, is-equal(parts/length, 1)
+        hold
+          back shape-node(source, get(parts, 0))
+      save low, shape-node(source, get(parts, 0))
+      save op, trim(match-text(get(parts, 1), source))
+      save high, shape-node(source, get(parts, 2))
+      back
+        make interval
+          bind start, node-start(low)
+          bind end, node-end(high)
+          bind low, low
+          bind high, high
+          bind low-open, false
+          bind high-open, is-equal(op, '..\<')
   fork test, is-equal(rule, 'statement')
     hold
       back shape-statement(source, match)
-  fork test, is-equal(rule, 'unary')
+  fork test
+    or is-equal(rule, 'implication-rhs')
+      or is-equal(rule, 'logic-or-rhs')
+        or is-equal(rule, 'logic-and-rhs')
+          or is-equal(rule, 'logic-not')
+            or is-equal(rule, 'logic-not-target')
+              or is-equal(rule, 'unary')
+                or is-equal(rule, 'abs-body')
+                  or(is-equal(rule, 'abs-unary'), is-equal(rule, 'fraction-rhs'))
     hold
       back shape-node(source, get(match/children, 0))
   fork test
-    or is-equal(rule, 'signed')
-      or(is-equal(rule, 'signed-scripted'), is-equal(rule, 'signed-script-atom'))
+    or is-equal(rule, 'negated')
+      or is-equal(rule, 'signed')
+        or is-equal(rule, 'abs-signed')
+          or(is-equal(rule, 'signed-scripted'), is-equal(rule, 'signed-script-atom'))
     hold
       save parts, non-space-children(match)
       save op, normalize-op(match-text(get(parts, 0), source))
@@ -614,7 +1084,7 @@ task shape-node
           bind start, match/start
           bind end, match/end
           bind radicand, inner
-  fork test, is-equal(rule, 'juxtapose')
+  fork test, or(is-equal(rule, 'juxtapose'), is-equal(rule, 'abs-juxtapose'))
     hold
       save parts, non-space-children(match)
       fork test, is-equal(parts/length, 1)
@@ -629,7 +1099,7 @@ task shape-node
           bind start, match/start
           bind end, match/end
           bind items, items
-  fork test, is-equal(rule, 'fraction')
+  fork test, or(is-equal(rule, 'fraction'), is-equal(rule, 'fraction-no-abs'))
     hold
       save parts, non-space-children(match)
       save acc, shape-node(source, get(parts, 0))
@@ -646,19 +1116,18 @@ task shape-node
               bind denominator, rhs
           save i, add(i, 1)
       back acc
-  fork test, is-equal(rule, 'fraction-rhs')
-    hold
-      back shape-node(source, get(match/children, 0))
-  fork test, is-equal(rule, 'scripted')
+  fork test, or(is-equal(rule, 'scripted'), is-equal(rule, 'scripted-no-abs'))
     hold
       back shape-scripted(source, match)
-  fork test, is-equal(rule, 'script-arg')
+  fork test, or(is-equal(rule, 'postfix'), is-equal(rule, 'postfix-no-abs'))
     hold
-      back shape-node(source, get(match/children, 0))
-  fork test, is-equal(rule, 'script-atom')
-    hold
-      back shape-node(source, get(match/children, 0))
-  fork test, or(is-equal(rule, 'postfix'), is-equal(rule, 'primary'))
+      back shape-postfix(source, match)
+  fork test
+    or is-equal(rule, 'script-arg')
+      or is-equal(rule, 'script-atom')
+        or is-equal(rule, 'postfix-base')
+          or is-equal(rule, 'postfix-base-no-abs')
+            or(is-equal(rule, 'primary'), is-equal(rule, 'primary-no-abs'))
     hold
       back shape-node(source, get(match/children, 0))
   fork test, is-equal(rule, 'sqrt-form')
@@ -714,19 +1183,11 @@ task shape-node
           bind sup, make none
   fork test, is-equal(rule, 'quantifier')
     hold
-      save raw, trim(match-text(match, source))
-      save q-name, raw
-      fork test, is-equal(raw, '∀')
-        hold
-          save q-name, 'forall'
-      fork test, is-equal(raw, '∃')
-        hold
-          save q-name, 'exists'
       back
         make quantifier
           bind start, match/start
           bind end, match/end
-          bind name, q-name
+          bind name, normalize-quantifier(match-text(match, source))
   fork test, is-equal(rule, 'differential')
     hold
       save target-match, only-named(match, 'dif-target')
@@ -769,16 +1230,70 @@ task shape-node
           bind end, match/end
           bind name, match-text(name-match, source)
           bind arguments, args
-  fork test, is-equal(rule, 'group')
+  fork test, is-equal(rule, 'bracket-interval')
+    hold
+      save stmts, matches-named(match, 'statement')
+      save low, shape-statement(source, get(stmts, 0))
+      save high, shape-statement(source, get(stmts, 1))
+      save high-open, false
+      sift match-named(match, 'interval-close-paren')
+        case some
+          save high-open, true
+        case none
+          save high-open, false
+      back
+        make interval
+          bind start, match/start
+          bind end, match/end
+          bind low, low
+          bind high, high
+          bind low-open, false
+          bind high-open, high-open
+  fork test, is-equal(rule, 'open-closed-interval')
+    hold
+      save stmts, matches-named(match, 'statement')
+      save low, shape-statement(source, get(stmts, 0))
+      save high, shape-statement(source, get(stmts, 1))
+      back
+        make interval
+          bind start, match/start
+          bind end, match/end
+          bind low, low
+          bind high, high
+          bind low-open, true
+          bind high-open, false
+  fork test, is-equal(rule, 'bracket-group')
     hold
       save inner, shape-statement(source, only-named(match, 'statement'))
       back
         make group
           bind start, match/start
           bind end, match/end
+          bind open, '['
+          bind close, ']'
+          bind body, inner
+  fork test, is-equal(rule, 'group')
+    hold
+      save stmts, matches-named(match, 'statement')
+      save body, shape-statement(source, get(stmts, 0))
+      fork test, is-above(stmts/length, 1)
+        hold
+          save items, make list
+          walk stmts
+            take stmt
+            push(items, shape-statement(source, stmt))
+          save body
+            make sequence
+              bind start, match/start
+              bind end, match/end
+              bind items, items
+      back
+        make group
+          bind start, match/start
+          bind end, match/end
           bind open, '('
           bind close, ')'
-          bind body, inner
+          bind body, body
   fork test
     or(is-equal(rule, 'escaped-set-group'), is-equal(rule, 'bare-set-group'))
     hold
@@ -821,6 +1336,26 @@ task shape-node
               bind open, '\{'
               bind close, '\}'
               bind body, body
+  fork test, is-equal(rule, 'floor-group')
+    hold
+      save inner, shape-statement(source, only-named(match, 'statement'))
+      back
+        make group
+          bind start, match/start
+          bind end, match/end
+          bind open, '⌊'
+          bind close, '⌋'
+          bind body, inner
+  fork test, is-equal(rule, 'ceil-group')
+    hold
+      save inner, shape-statement(source, only-named(match, 'statement'))
+      back
+        make group
+          bind start, match/start
+          bind end, match/end
+          bind open, '⌈'
+          bind close, '⌉'
+          bind body, inner
   fork test, is-equal(rule, 'angle-group')
     hold
       save args, shape-arg-list(source, only-named(match, 'arg-list'))
@@ -849,6 +1384,24 @@ task shape-node
           bind open, '‖'
           bind close, '‖'
           bind body, inner
+  fork test, is-equal(rule, 'abs-group')
+    hold
+      save inner, shape-node(source, only-named(match, 'abs-body'))
+      back
+        make group
+          bind start, match/start
+          bind end, match/end
+          bind open, '|'
+          bind close, '|'
+          bind body, inner
+  fork test, is-equal(rule, 'double-interp')
+    hold
+      save body-match, only-named(match, 'double-interp-body')
+      back
+        make interp
+          bind start, match/start
+          bind end, match/end
+          bind expression, trim(match-text(body-match, source))
   fork test, is-equal(rule, 'interp')
     hold
       save ident-match, only-named(match, 'interp-ident')
@@ -857,6 +1410,27 @@ task shape-node
           bind start, match/start
           bind end, match/end
           bind expression, trim(match-text(ident-match, source))
+  fork test, is-equal(rule, 'quantity')
+    hold
+      save num-match, only-named(match, 'number')
+      save unit-match, only-named(match, 'unit-expression')
+      back
+        make quantity
+          bind start, match/start
+          bind end, match/end
+          bind amount, match-text(num-match, source)
+          bind unit, match-text(unit-match, source)
+  fork test, is-equal(rule, 'money')
+    hold
+      save sign-match, only-named(match, 'currency-sign')
+      save num-match, only-named(match, 'number')
+      save sign, match-text(sign-match, source)
+      back
+        make quantity
+          bind start, match/start
+          bind end, match/end
+          bind amount, match-text(num-match, source)
+          bind unit, currency-code-of(sign)
   fork test, is-equal(rule, 'number')
     hold
       back
@@ -963,7 +1537,7 @@ task shape-ident-or-symbol
       bind end, match/end
       bind name, raw
 
-task shape-scripted
+task shape-postfix
   take source, like text
   take match, like mine-match
 
@@ -971,27 +1545,55 @@ task shape-scripted
 
   mark private
 
-  save base-match, only-named(match, 'postfix')
-  save base, shape-node(source, base-match)
-  save scripts, matches-named(match, 'script-part')
+  save cur, shape-node(source, get(match/children, 0))
 
-  fork test, is-equal(scripts/length, 0)
+  walk matches-named(match, 'postfix-suffix')
+    take suffix
+    save inner, get(suffix/children, 0)
+    fork test, is-equal(inner/rule, 'member-suffix')
+      hold
+        save name-match, only-named(inner, 'member-ident')
+        save cur
+          make member
+            bind start, node-start(cur)
+            bind end, inner/end
+            bind target, cur
+            bind name, match-text(name-match, source)
+      miss
+        save idx-node, shape-statement(source, only-named(inner, 'statement'))
+        save cur
+          make index
+            bind start, node-start(cur)
+            bind end, inner/end
+            bind target, cur
+            bind index, idx-node
+  back cur
+
+task attach-scripts
+  take base, like math-node
+  take sub-node, like maybe, like math-node
+  take sup-node, like maybe, like math-node
+  take end-pos, like number
+
+  like math-node
+
+  mark private
+
+  save has-any, false
+
+  sift sub-node
+    case some
+      save has-any, true
+    case none
+      save nothing, 0
+  sift sup-node
+    case some
+      save has-any, true
+    case none
+      save nothing, 0
+  fork test, not(has-any)
     hold
       back base
-  save sub-node, make none
-  save sup-node, make none
-  save end-pos, match/end
-
-  walk scripts
-    take part
-    save inner, get(part/children, 0)
-    save arg-match, only-named(inner, 'script-arg')
-    save arg-node, shape-node(source, arg-match)
-    fork test, is-equal(inner/rule, 'sub-part')
-      hold
-        save sub-node, make some, arg-node
-      miss
-        save sup-node, make some, arg-node
   # big operators carry sub and sup directly on the big-op node
   sift base
     case big-op
@@ -1035,3 +1637,45 @@ task shape-scripted
               bind sup, s-sup
         case none
           back base
+
+task shape-scripted
+  take source, like text
+  take match, like mine-match
+
+  like math-node
+
+  mark private
+
+  save cur, shape-node(source, get(match/children, 0))
+  save parts, matches-named(match, 'script-or-factorial')
+
+  fork test, is-equal(parts/length, 0)
+    hold
+      back cur
+  save sub-node, make none
+  save sup-node, make none
+
+  walk parts
+    take part
+    save inner, get(part/children, 0)
+    fork test, is-equal(inner/rule, 'factorial-part')
+      hold
+        save cur, attach-scripts(cur, sub-node, sup-node, part/start)
+        save sub-node, make none
+        save sup-node, make none
+        save cur
+          make postfix-op
+            bind start, node-start(cur)
+            bind end, part/end
+            bind operator, '!'
+            bind operand, cur
+      miss
+        save script-inner, get(inner/children, 0)
+        save arg-match, only-named(script-inner, 'script-arg')
+        save arg-node, shape-node(source, arg-match)
+        fork test, is-equal(script-inner/rule, 'sub-part')
+          hold
+            save sub-node, make some, arg-node
+          miss
+            save sup-node, make some, arg-node
+  back attach-scripts(cur, sub-node, sup-node, match/end)

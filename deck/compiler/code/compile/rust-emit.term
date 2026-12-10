@@ -98,6 +98,7 @@ load ./node
   find expression
   find statement
   find expression-type
+  find expression-span
   find field-value
   find function-param
   find match-case
@@ -230,6 +231,13 @@ load ./lowered-members
 load ../check/arm
   find arm-locals
   find arm-local
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-statement-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what crosses ----
 form bound-limit
@@ -744,6 +752,9 @@ form rust-state
       like hash
         like number
         like boolean
+  # proof-driven overflow and bounds elision state
+  link elision, like elision-facts
+  link top-elision-constants, like list, like statement
   # hardware floating-point control-register isolation (MXCSR/FPCR) around native `dock` FFI calls
   link float-guard-used, like boolean
   link float-guard-emitted, like boolean
@@ -832,6 +843,8 @@ task new-rust-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind elision, empty-elision-facts()
+      bind top-elision-constants, make list
       bind float-guard-used, false
       bind float-guard-emitted, false
 
@@ -3450,6 +3463,7 @@ task guarded-list-read
 task collection-expr
   take op, like collection-op
   take args, like list, like expression
+  take elided-index, like boolean
   take st, like rust-state
   take facts, like rust-facts
 
@@ -3619,7 +3633,7 @@ task collection-expr
       back '(\{ let __popped = {target}.borrow_mut().pop(); match __popped \{ std::option::Option::Some(__v) => __v, std::option::Option::None => {on-empty} \} \})'
   fork test, is-equal(name, 'set')
     hold
-      fork test, st/unchecked-ints
+      fork test, or(st/unchecked-ints, elided-index)
         hold
           fork test, bind-target
             hold
@@ -3665,7 +3679,7 @@ task collection-expr
       facts
   fork test, or(is-equal(name, 'at'), is-equal(name, 'get'))
     hold
-      fork test, st/unchecked-ints
+      fork test, or(st/unchecked-ints, elided-index)
         hold
           back '{data}[{as-usize(first)}].clone()'
       back guarded-list-read(data, first, '.clone()', st)
@@ -4505,11 +4519,12 @@ task emit-binary
               back '!{check}'
         case none
           save nothing, 0
+      save elided-arith, is-arith-elided(st/elision, expression-span(node))
       save checked, checked-name(op)
       fork test
         and
           and(is-unequal(checked, ''), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number')))
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
@@ -4520,7 +4535,7 @@ task emit-binary
       fork test
         and
           and(or(is-equal(op, '/'), is-equal(op, '%')), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number')))
-          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(binary-right)))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), and(not(is-safe-divisor(binary-right)), not(elided-arith)))
         hold
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
@@ -5848,7 +5863,7 @@ task emit-member
               st
               facts
           save idx-expr, emit-expr(index, st, facts)
-          fork test, st/unchecked-ints
+          fork test, or(st/unchecked-ints, is-index-elided(st/elision, expression-span(node)))
             hold
               back '{seen}[{as-usize(idx-expr)}]{suffix}'
           back guarded-list-read(seen, idx-expr, suffix, st)
@@ -6718,7 +6733,7 @@ task emit-unary
       save op, to-text(unary-op)
       fork test
         and and(is-equal(op, '-'), is-equal(kind-of-node(unary-operand), 'number'))
-          not(is-form(unary-operand, 'integer'))
+          and(not(is-form(unary-operand, 'integer')), not(is-arith-elided(st/elision, expression-span(node))))
         hold
           back 'i64::checked_neg({emit-expr(unary-operand, st, facts)}).expect("excess: a number past i64")'
       back '{op}{emit-expr(unary-operand, st, facts)}'
@@ -7391,7 +7406,12 @@ task emit-call
       sift collection-call(call-callee)
         case some
           link operation
-          back collection-expr(operation, call-args, st, facts)
+          back
+            collection-expr operation
+              call-args
+              is-index-elided(st/elision, expression-span(node))
+              st
+              facts
         case none
           save nothing, 0
       # a host string method lowers to Rust's str API
@@ -12569,6 +12589,10 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
+      save previous-elision, st/elision
+      fork test, is-equal(depth, 0)
+        hold
+          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       # the names this function binds itself shadow a module-level constant of the
       # same name
       save locals, make hash
@@ -12929,6 +12953,7 @@ task emit-function
       save st/cell-vars, previous-cells
       save st/assigned-vars, previous-assigned
       save st/erased-vars, previous-erased-vars
+      save st/elision, previous-elision
       facts/leave-task()
       save async-mark, ''
       fork test, fn-async
@@ -12988,6 +13013,9 @@ task emit-statement
       save st/statement-uses, make hash
   sift node
     case let
+      fork test, is-equal(depth, 0)
+        hold
+          push(st/top-elision-constants, node)
       back emit-let(node, st, facts)
     case assign
       back emit-assign(node, st, facts)

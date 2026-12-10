@@ -542,10 +542,254 @@ task ring-pairs
         save right, hs/host/unfold-definitions(right)
     save eq
       make ring-equation
-        bind left, left
-        bind right, right
+        bind left, normalize-ring-expression(left)
+        bind right, normalize-ring-expression(right)
     push(out, eq)
   back out
+
+# expand unary negation and small literal integer powers into +/-/* so the ring and
+# order provers handle `-x` and `power(e, k)` uniformly without losing exactness
+task normalize-ring-expression
+  take given, like expression
+
+  like expression
+
+  mark private
+
+  sift given
+    case unary
+      link unary-op
+      link operand
+      link unary-span
+      sift unary-op
+        case negate
+          save zero-literal
+            make expression/integer
+              bind value, 0
+              bind span, unary-span
+          back
+            make expression/binary
+              bind op, make binary-op/minus
+              bind left, zero-literal
+              bind right, normalize-ring-expression(operand)
+              bind span, unary-span
+        case not
+          back
+            make expression/unary
+              bind op, unary-op
+              bind operand, normalize-ring-expression(operand)
+              bind span, unary-span
+    case binary
+      link bin-op
+      link bin-left
+      link bin-right
+      link bin-span
+      back
+        make expression/binary
+          bind op, bin-op
+          bind left, normalize-ring-expression(bin-left)
+          bind right, normalize-ring-expression(bin-right)
+          bind span, bin-span
+    case call
+      link callee
+      link arguments
+      link call-span
+      sift callee
+        case variable
+          link callee-name
+          fork test, and(is-equal(callee-name, 'power'), is-equal(arguments/length, 2))
+            hold
+              save base-expr, normalize-ring-expression(get(arguments, 0))
+              save exponent-expr, get(arguments, 1)
+              sift exponent-expr
+                case integer
+                  link exponent-value
+                  link exponent-digits
+                  fork test
+                    and is-equal(exponent-digits, '')
+                      and(is-minimum(exponent-value, 0), is-maximum(exponent-value, 16))
+                    hold
+                      fork test, is-equal(exponent-value, 0)
+                        hold
+                          back
+                            make expression/integer
+                              bind value, 1
+                              bind span, call-span
+                      save product, base-expr
+                      save step-index, 1
+                      walk test
+                        hook test, is-below(step-index, exponent-value)
+                        hook hold
+                          save product
+                            make expression/binary
+                              bind op, make binary-op/times
+                              bind left, product
+                              bind right, base-expr
+                              bind span, call-span
+                          save step-index, add(step-index, 1)
+                      back product
+                miss save nothing, 0
+        miss save nothing, 0
+      save normalized-arguments, make list
+      walk arguments
+        take argument
+        push(normalized-arguments, normalize-ring-expression(argument))
+      back
+        make expression/call
+          bind callee, callee
+          bind args, normalized-arguments
+          bind span, call-span
+    case record
+      link record-name
+      link record-fields
+      link record-span
+      save normalized-fields, make list
+      walk record-fields
+        take field
+        save normalized-field
+          make field-value
+            bind name, field/name
+            bind value, normalize-ring-expression(field/value)
+        push(normalized-fields, normalized-field)
+      back
+        make expression/record
+          bind name, record-name
+          bind fields, normalized-fields
+          bind span, record-span
+    miss back given
+
+# check whether two expressions are equal by commutative-ring normalization (raw or
+# after unfolding pure polynomial tasks, and optionally modulo equational assumptions)
+task ring-discharges-equality
+  take hs, like hold-state
+  take left-expr, like expression
+  take right-expr, like expression
+  take assumptions, like list, like expression-pair
+
+  like boolean
+
+  mark private
+
+  save raw-left, normalize-ring-expression(left-expr)
+  save raw-right, normalize-ring-expression(right-expr)
+
+  fork test, ring-equal(raw-left, raw-right)
+    hold
+      back true
+  save unfolded-left, hs/host/unfold-definitions(left-expr)
+  save unfolded-right, hs/host/unfold-definitions(right-expr)
+  save paired, hs/host/eta-pair(unfolded-left, unfolded-right)
+  save norm-unfolded-left, normalize-ring-expression(paired/left)
+  save norm-unfolded-right, normalize-ring-expression(paired/right)
+
+  fork test, ring-equal(norm-unfolded-left, norm-unfolded-right)
+    hold
+      back true
+  fork test, is-above(assumptions/length, 0)
+    hold
+      fork test
+        ring-equal-modulo raw-left
+          raw-right
+          ring-pairs(hs, assumptions, false)
+        hold
+          back true
+      fork test
+        ring-equal-modulo norm-unfolded-left
+          norm-unfolded-right
+          ring-pairs(hs, assumptions, true)
+        hold
+          back true
+  back false
+
+# flatten conjunction guards and include natural-number refinements for order chains
+task push-guard-facts
+  take guard-expr, like expression
+  take initial, like list, like expression
+
+  like list, like expression
+
+  mark private
+
+  save out, initial
+
+  sift guard-expr
+    case binary
+      link guard-op
+      link guard-left
+      link guard-right
+      sift guard-op
+        case both
+          save out, push-guard-facts(guard-left, out)
+          save out, push-guard-facts(guard-right, out)
+          back out
+        case equal
+          push(out, normalize-ring-expression(guard-expr))
+          back out
+        case unequal
+          push(out, normalize-ring-expression(guard-expr))
+          back out
+        miss
+          fork test, is-order-goal(guard-expr)
+            hold
+              push(out, normalize-ring-expression(guard-expr))
+          back out
+    miss
+      fork test, is-order-goal(guard-expr)
+        hold
+          push(out, normalize-ring-expression(guard-expr))
+  back out
+
+task collect-order-facts
+  take hs, like hold-state
+
+  like list, like expression
+
+  mark private
+
+  save facts, make list
+
+  sift hs/within
+    case some
+      link owner-statement
+      sift owner-statement
+        case function
+          link params
+          walk params
+            take parameter
+            sift parameter/refine
+              case some
+                link refined
+                sift refined
+                  case natural
+                    save param-var
+                      make expression/variable
+                        bind name, parameter/name
+                        bind span, hs/is/no-span
+                    save zero-literal
+                      make expression/integer
+                        bind value, 0
+                        bind span, hs/is/no-span
+                    save nonneg-fact
+                      make expression/binary
+                        bind op, make binary-op/at-least
+                        bind left, param-var
+                        bind right, zero-literal
+                        bind span, hs/is/no-span
+                    push(facts, nonneg-fact)
+              case none
+                save nothing, 0
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  sift rule-guards(hs/within)
+    case some
+      link guard-list
+      walk guard-list
+        take guard-one
+        save facts, push-guard-facts(guard-one, facts)
+    case none
+      save nothing, 0
+  back facts
 
 # the name of the numeric-literal constant a value computes to, none when it is not
 # one
@@ -1457,8 +1701,8 @@ task settle
           link goal-op
           link left-node
           link right-node
-          save unfolded-left, hs/host/unfold-definitions(left-node)
-          save unfolded-right, hs/host/unfold-definitions(right-node)
+          save unfolded-left, normalize-ring-expression(hs/host/unfold-definitions(left-node))
+          save unfolded-right, normalize-ring-expression(hs/host/unfold-definitions(right-node))
           save holds, ring-equal(unfolded-left, unfolded-right)
           save modulo, false
           fork test, and(is-equal(holds, false), is-above(assumptions/length, 0))
@@ -2321,8 +2565,18 @@ task check-order-single
     fork test, same-expr-shape(goal, fact)
       hold
         back true
-  fork test
-    and(is-syntactically-linear(goal), hs/is/order-follows(goal, order-facts))
+  save normalized-goal, normalize-ring-expression(goal)
+  save normalized-facts, make list
+
+  walk order-facts
+    take fact
+    push(normalized-facts, normalize-ring-expression(fact))
+  walk normalized-facts
+    take fact
+    fork test, same-expr-shape(normalized-goal, fact)
+      hold
+        back true
+  fork test, hs/is/order-follows(normalized-goal, normalized-facts)
     hold
       back true
   sift goal
@@ -2331,24 +2585,42 @@ task check-order-single
       link left
       link right
       link goal-span
-      save ul, hs/host/unfold-definitions(left)
-      save ur, hs/host/unfold-definitions(right)
+      save ul, normalize-ring-expression(hs/host/unfold-definitions(left))
+      save ur, normalize-ring-expression(hs/host/unfold-definitions(right))
       save unfolded-goal
         make expression/binary
           bind op, op
           bind left, ul
           bind right, ur
           bind span, goal-span
-      fork test
-        and is-syntactically-linear(unfolded-goal)
-          hs/is/order-follows(unfolded-goal, order-facts)
+      fork test, hs/is/order-follows(unfolded-goal, normalized-facts)
         hold
           back true
+      save one-literal
+        make expression/integer
+          bind value, 1
+          bind span, goal-span
       sift op
         case at-least
           back non-negative-difference(ul, ur)
         case at-most
           back non-negative-difference(ur, ul)
+        case above
+          save shifted-right
+            make expression/binary
+              bind op, make binary-op/plus
+              bind left, ur
+              bind right, one-literal
+              bind span, goal-span
+          back non-negative-difference(ul, shifted-right)
+        case below
+          save shifted-left
+            make expression/binary
+              bind op, make binary-op/plus
+              bind left, ul
+              bind right, one-literal
+              bind span, goal-span
+          back non-negative-difference(ur, shifted-left)
         miss back false
     miss back false
 
@@ -2516,6 +2788,8 @@ task is-rich-eq-proof
 # (<just>)`
 task check-eq-calc
   take hs, like hold-state
+  take goal-left, like expression
+  take goal-right, like expression
   take start-val, like kernel-value
   take end-val, like kernel-value
   take items, like list, like proof
@@ -2563,14 +2837,25 @@ task check-eq-calc
       save prev-node, pe
     case none
       back 'fail'
+  save start-ok, false
   sift expr(ts, prev-node, scope, ctx, no-value())
     case some
       link bt
       save bv, evaluate(st, ctx/env, bt)
-      fork test, is-equal(are-convertible(st, ctx/level, start-val, bv), false)
+      fork test, are-convertible(st, ctx/level, start-val, bv)
         hold
-          back 'fail'
+          save start-ok, true
     case none
+      save nothing, 0
+  fork test, not(start-ok)
+    hold
+      fork test
+        or same-expr-shape(prev-node, goal-left)
+          ring-discharges-equality(hs, prev-node, goal-left, assumptions)
+        hold
+          save start-ok, true
+  fork test, not(start-ok)
+    hold
       back 'fail'
   save i, 1
 
@@ -2603,16 +2888,27 @@ task check-eq-calc
           back sub-verdict
       save prev-node, next-node
       save i, add(i, 1)
+  save end-ok, false
   sift expr(ts, prev-node, scope, ctx, no-value())
     case some
       link et
       save ev, evaluate(st, ctx/env, et)
       fork test, are-convertible(st, ctx/level, ev, end-val)
         hold
-          back 'ok'
-      back 'fail'
+          save end-ok, true
     case none
-      back 'fail'
+      save nothing, 0
+  fork test, not(end-ok)
+    hold
+      fork test
+        or same-expr-shape(prev-node, goal-right)
+          ring-discharges-equality(hs, prev-node, goal-right, assumptions)
+        hold
+          save end-ok, true
+  fork test, end-ok
+    hold
+      back 'ok'
+  back 'fail'
 
 # check an order `link` calc chain (`below`, `at-most`, `above`, `at-least`): `base
 # e0 / line e1 / ... / line ek`
@@ -2659,23 +2955,25 @@ task check-order-calc
       back 'fail'
   fork test, not(same-expr-shape(prev-node, goal-left))
     hold
-      save sides, elaborate-goal-sides(ts, prev-node, goal-left, scope, ctx)
-      save ok-start, false
-      sift sides/left
-        case some
-          link lt
-          sift sides/right
+      save ok-start, ring-discharges-equality(hs, prev-node, goal-left, assumptions)
+      fork test, not(ok-start)
+        hold
+          save sides, elaborate-goal-sides(ts, prev-node, goal-left, scope, ctx)
+          sift sides/left
             case some
-              link rt
-              save ok-start
-                are-convertible st
-                  ctx/level
-                  evaluate(st, ctx/env, lt)
-                  evaluate(st, ctx/env, rt)
+              link lt
+              sift sides/right
+                case some
+                  link rt
+                  save ok-start
+                    are-convertible st
+                      ctx/level
+                      evaluate(st, ctx/env, lt)
+                      evaluate(st, ctx/env, rt)
+                case none
+                  save ok-start, false
             case none
               save ok-start, false
-        case none
-          save ok-start, false
       fork test, not(ok-start)
         hold
           back 'fail'
@@ -2749,6 +3047,11 @@ task check-order-calc
               fork test, is-equal(eq-v, 'ok')
                 hold
                   save step-ok, true
+              fork test
+                and is-equal(eq-v, 'bad')
+                  and(is-equal(j0/head, 'cite'), not(hs/is/ls/rule-stmts/has(j0/arg)))
+                hold
+                  back 'bad'
       fork test, not(step-ok)
         hold
           fork test, check-order-single(hs, strict-goal, order-facts)
@@ -2768,6 +3071,28 @@ task check-order-calc
             and(not(step-ok), try-mono-rule(hs, relaxed-goal, '', order-facts))
             hold
               save step-ok, true
+          fork test
+            and not(step-ok)
+              and(is-equal(line-step/children/length, 0), ring-discharges-equality(hs, prev-node, next-node, assumptions))
+            hold
+              save step-ok, true
+          fork test
+            and not(step-ok)
+              is-equal(line-step/children/length, 0)
+            hold
+              save auto-eq
+                run-eq-tactics hs
+                  prev-node
+                  next-node
+                  line-step/children
+                  scope
+                  ctx
+                  assumptions
+                  local-rules
+                  order-facts
+              fork test, is-equal(auto-eq, 'ok')
+                hold
+                  save step-ok, true
       fork test, not(step-ok)
         hold
           back 'fail'
@@ -2777,6 +3102,9 @@ task check-order-calc
     hold
       back 'fail'
   fork test, same-expr-shape(prev-node, goal-right)
+    hold
+      back 'ok'
+  fork test, ring-discharges-equality(hs, prev-node, goal-right, assumptions)
     hold
       back 'ok'
   save end-sides, elaborate-goal-sides(ts, prev-node, goal-right, scope, ctx)
@@ -3303,7 +3631,7 @@ task verify-claim
         case equal
           fork test, is-equal(steps/length, 0)
             hold
-              fork test, ring-equal(left, right)
+              fork test, ring-discharges-equality(hs, left, right, assumptions)
                 hold
                   back 'ok'
               save sides, elaborate-goal-sides(ts, left, right, scope, ctx)
@@ -3445,12 +3773,58 @@ task run-eq-tactics
       link found-l
       save lt, found-l
     case none
+      fork test
+        and is-equal(steps/length, 0)
+          ring-discharges-equality(hs, goal-left, goal-right, assumptions)
+        hold
+          back 'ok'
+      fork test
+        and is-equal(steps/length, 1)
+          and is-equal(get(steps, 0)/head, 'link')
+            and(is-above(get(steps, 0)/children/length, 1), is-equal(get(get(steps, 0)/children, 0)/head, 'base'))
+        hold
+          save dummy-val, evaluate(st, ctx/env, type-zero())
+          back
+            check-eq-calc hs
+              goal-left
+              goal-right
+              dummy-val
+              dummy-val
+              get(steps, 0)/children
+              scope
+              ctx
+              assumptions
+              base-local
+              order-facts
       back 'fail'
   sift sides/right
     case some
       link found-r
       save rt, found-r
     case none
+      fork test
+        and is-equal(steps/length, 0)
+          ring-discharges-equality(hs, goal-left, goal-right, assumptions)
+        hold
+          back 'ok'
+      fork test
+        and is-equal(steps/length, 1)
+          and is-equal(get(steps, 0)/head, 'link')
+            and(is-above(get(steps, 0)/children/length, 1), is-equal(get(get(steps, 0)/children, 0)/head, 'base'))
+        hold
+          save dummy-val, evaluate(st, ctx/env, type-zero())
+          back
+            check-eq-calc hs
+              goal-left
+              goal-right
+              dummy-val
+              dummy-val
+              get(steps, 0)/children
+              scope
+              ctx
+              assumptions
+              base-local
+              order-facts
       back 'fail'
   save lv, evaluate(st, ctx/env, lt)
   save rv, evaluate(st, ctx/env, rt)
@@ -3505,6 +3879,24 @@ task run-eq-vals
       fork test, are-convertible(st, ctx/level, cur-left, cur-right)
         hold
           back 'ok'
+      fork test, ring-discharges-equality(hs, goal-left, goal-right, cur-assumptions)
+        hold
+          back 'ok'
+      fork test, is-above(cur-orders/length, 0)
+        hold
+          save order-equality
+            make expression/binary
+              bind op, make binary-op/equal
+              bind left, normalize-ring-expression(goal-left)
+              bind right, normalize-ring-expression(goal-right)
+              bind span, hs/is/no-span
+          save normalized-orders, make list
+          walk cur-orders
+            take order-one
+            push(normalized-orders, normalize-ring-expression(order-one))
+          fork test, hs/is/order-follows(order-equality, normalized-orders)
+            hold
+              back 'ok'
       back 'fail'
   save closed, false
 
@@ -3837,6 +4229,12 @@ task run-eq-vals
           hold
             save closed, true
             turn next
+        fork test
+          and is-equal(steps/length, 1)
+            ring-discharges-equality(hs, goal-left, goal-right, cur-assumptions)
+          hold
+            save closed, true
+            turn next
         back 'fail'
     fork test, is-equal(h, 'melt')
       hold
@@ -3925,6 +4323,8 @@ task run-eq-vals
           hold
             save cv
               check-eq-calc hs
+                goal-left
+                goal-right
                 cur-left
                 cur-right
                 step/children
@@ -4420,17 +4820,7 @@ task check-hold
               save handle-general, true
       fork test, handle-general
         hold
-          save order-facts, make list
-          sift rule-guards(hs/within)
-            case some
-              link g-list
-              walk g-list
-                take g-one
-                fork test, is-order-goal(g-one)
-                  hold
-                    push(order-facts, g-one)
-            case none
-              save nothing, 0
+          save order-facts, collect-order-facts(hs)
           save empty-local, make hash
           save gverdict
             verify-claim hs
@@ -4519,17 +4909,7 @@ task check-hold
         case equal
           fork test, is-rich-eq-proof(is/ls, all-steps)
             hold
-              save order-facts, make list
-              sift rule-guards(hs/within)
-                case some
-                  link g-list
-                  walk g-list
-                    take g-one
-                    fork test, is-order-goal(g-one)
-                      hold
-                        push(order-facts, g-one)
-                case none
-                  save nothing, 0
+              save order-facts, collect-order-facts(hs)
               save empty-local, make hash
               save rverdict
                 run-eq-tactics hs
@@ -4737,8 +5117,8 @@ task check-hold
       # non-negativity by a sum-of-squares certificate
       fork test, is-equal(has-proof, false)
         hold
-          save order-left, host/unfold-definitions left
-          save order-right, host/unfold-definitions right
+          save order-left, normalize-ring-expression(host/unfold-definitions(left))
+          save order-right, normalize-ring-expression(host/unfold-definitions(right))
           sift op
             case at-least
               fork test, non-negative-difference(order-left, order-right)
@@ -4761,7 +5141,9 @@ task check-hold
       save unfolded-left, host/unfold-definitions left
       save unfolded-right, host/unfold-definitions right
       save ring, host/eta-pair unfolded-left, unfolded-right
-      fork test, and(is-equal(has-proof, false), ring-equal(ring/left, ring/right))
+      save ring-left, normalize-ring-expression(ring/left)
+      save ring-right, normalize-ring-expression(ring/right)
+      fork test, and(is-equal(has-proof, false), ring-equal(ring-left, ring-right))
         hold
           discharge(hs, statement)
           record-scoped-lemma-rule ts
@@ -4775,7 +5157,7 @@ task check-hold
           back
       fork test
         and is-above(assumptions/length, 0)
-          ring-equal-modulo(ring/left, ring/right, ring-pairs(hs, assumptions, true))
+          ring-equal-modulo(ring-left, ring-right, ring-pairs(hs, assumptions, true))
         hold
           discharge(hs, statement)
           record-scoped-lemma-rule ts

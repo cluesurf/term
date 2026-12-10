@@ -1,0 +1,1822 @@
+# Symbolic algebra, expansion, exact calculus differentiation, and
+# declarative pattern-rewrite engine for the Typst-based `math` AST
+# (@term/grammar/text/math).
+load @term/base/list
+  find list
+  find get
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/text
+  find contains
+
+load @term/base/text/number
+  find parse-float
+
+load @term/base/float
+  find absolute, name float-absolute
+  find round
+  find power, name float-power
+  find to-decimal
+  find to-number
+
+load ./form
+  find math-row
+  find math-node
+  find math-document
+
+load ./read
+  find parse-math
+
+load ./render
+  find node-to-typst
+  find node-to-latex
+
+form math-rewrite-rule
+  link name, like text
+  link pattern, like math-node
+  link replacement, like math-node
+
+form symbolic-factor
+  link base, like math-node
+  link exponent, like float
+
+form symbolic-term
+  link coefficient, like float
+  link factors, like list, like symbolic-factor
+
+form collected-term
+  link signature, like text
+  link coefficient, like float
+  link factors, like list, like symbolic-factor
+
+# ---- AST constructors ----
+task make-number-node
+  take value, like float
+
+  like math-node
+
+  mark private
+  mark roam
+
+  fork test, is-below(value, 0.0)
+    hold
+      back
+        make math-node/unary
+          bind start, 0
+          bind end, 0
+          bind operator, '-'
+          bind operand, make-number-node(subtract(0.0, value))
+  save rounded, round(value)
+
+  fork test, is-below(float-absolute(subtract(value, rounded)), 0.000000000001)
+    hold
+      save whole-number, to-number(rounded)
+      back
+        make math-node/number
+          bind start, 0
+          bind end, 0
+          bind value, '{whole-number}'
+  back
+    make math-node/number
+      bind start, 0
+      bind end, 0
+      bind value, '{value}'
+
+task make-unary-node
+  take operator, like text
+  take operand, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/unary
+      bind start, 0
+      bind end, 0
+      bind operator, operator
+      bind operand, operand
+
+task make-binary-node
+  take operator, like text
+  take left, like math-node
+  take right, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/binary
+      bind start, 0
+      bind end, 0
+      bind operator, operator
+      bind left, left
+      bind right, right
+
+task make-fraction-node
+  take numerator, like math-node
+  take denominator, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/fraction
+      bind start, 0
+      bind end, 0
+      bind numerator, numerator
+      bind denominator, denominator
+
+task make-superscript-node
+  take base, like math-node
+  take exponent-node, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/superscript
+      bind start, 0
+      bind end, 0
+      bind base, base
+      bind sup, exponent-node
+
+task make-apply-node
+  take name, like text
+  take arguments, like list, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/apply
+      bind start, 0
+      bind end, 0
+      bind name, name
+      bind arguments, arguments
+
+task make-single-apply
+  take name, like text
+  take argument, like math-node
+
+  like math-node
+
+  mark private
+
+  save arguments, make list
+  push(arguments, argument)
+  back make-apply-node(name, arguments)
+
+task make-paren-group
+  take body, like math-node
+
+  like math-node
+
+  mark private
+
+  back
+    make math-node/group
+      bind start, 0
+      bind end, 0
+      bind open, '('
+      bind close, ')'
+      bind body, body
+
+task unwrap-group
+  take node, like math-node
+
+  like math-node
+
+  mark private
+  mark roam
+
+  sift node
+    case group
+      fork test, is-equal(open, '(')
+        hold
+          back unwrap-group(body)
+      back node
+    miss back node
+
+task parse-required-node
+  take source, like text
+
+  like math-node
+
+  mark private
+
+  save document, parse-math(source)
+
+  fork test, not(document/ok)
+    hold
+      halt 'failed to parse math expression: {source}'
+  sift document/body
+    case some
+      link root
+      back root
+    case none
+      halt 'math expression has no body: {source}'
+
+# ---- constant & dependency queries ----
+task try-numeric-constant
+  take node, like math-node
+
+  like maybe, like float
+
+  mark private
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  sift clean
+    case number
+      back make some, bind value, parse-float(value)
+    case unary
+      fork test, is-equal(operator, '-')
+        hold
+          sift try-numeric-constant(operand)
+            case some
+              link inner
+              back make some, bind value, subtract(0.0, inner)
+            case none
+              back make none
+      fork test, is-equal(operator, '+')
+        hold
+          back try-numeric-constant(operand)
+      back make none
+    miss back make none
+
+task is-constant-zero
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  sift try-numeric-constant(node)
+    case some
+      link numeric
+      back is-below(float-absolute(numeric), 0.000000000001)
+    case none
+      back false
+
+task is-constant-one
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  sift try-numeric-constant(node)
+    case some
+      link numeric
+      back is-below(float-absolute(subtract(numeric, 1.0)), 0.000000000001)
+    case none
+      back false
+
+task is-additive-node
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  sift unwrap-group(node)
+    case binary
+      back or(is-equal(operator, '+'), is-equal(operator, '-'))
+    miss back false
+
+task wrap-if-additive
+  take node, like math-node
+
+  like math-node
+
+  mark private
+
+  fork test, is-additive-node(node)
+    hold
+      back make-paren-group(node)
+  back node
+
+task wrap-if-compound-base
+  take node, like math-node
+
+  like math-node
+
+  mark private
+
+  sift unwrap-group(node)
+    case binary
+      back make-paren-group(node)
+    case fraction
+      back make-paren-group(node)
+    case unary
+      back make-paren-group(node)
+    case juxtapose
+      back make-paren-group(node)
+    miss back node
+
+task depends-on-variable
+  take node, like math-node
+  take variable, like text
+
+  like boolean
+
+  mark private
+  mark roam
+
+  sift node
+    case number
+      back false
+    case symbol
+      back is-equal(name, variable)
+    case ident
+      back is-equal(name, variable)
+    case quantity
+      back false
+    case group
+      back depends-on-variable(body, variable)
+    case unary
+      back depends-on-variable(operand, variable)
+    case postfix-op
+      back depends-on-variable(operand, variable)
+    case binary
+      back or(depends-on-variable(left, variable), depends-on-variable(right, variable))
+    case fraction
+      back or(depends-on-variable(numerator, variable), depends-on-variable(denominator, variable))
+    case superscript
+      back or(depends-on-variable(base, variable), depends-on-variable(sup, variable))
+    case subscript
+      back or(depends-on-variable(base, variable), depends-on-variable(sub, variable))
+    case attach
+      back or(depends-on-variable(base, variable), or(depends-on-variable(sub, variable), depends-on-variable(sup, variable)))
+    case sqrt
+      back depends-on-variable(radicand, variable)
+    case root
+      back or(depends-on-variable(degree, variable), depends-on-variable(radicand, variable))
+    case apply
+      walk arguments
+        take argument
+        fork test, depends-on-variable(argument, variable)
+          hold
+            back true
+      back false
+    case juxtapose
+      walk items
+        take item
+        fork test, depends-on-variable(item, variable)
+          hold
+            back true
+      back false
+    case sequence
+      walk items
+        take item
+        fork test, depends-on-variable(item, variable)
+          hold
+            back true
+      back false
+    miss back false
+
+task nodes-structurally-equal
+  take left, like math-node
+  take right, like math-node
+
+  like boolean
+
+  back is-equal(node-to-typst(unwrap-group(left)), node-to-typst(unwrap-group(right)))
+
+# ---- canonical polynomial term flattening & like-term collection ----
+task factor-sort-key
+  take factor, like symbolic-factor
+
+  like text
+
+  mark private
+
+  save rendered, node-to-typst(factor/base)
+
+  sift factor/base
+    case ident
+      back '0:{rendered}'
+    case symbol
+      back '1:{rendered}'
+    miss back '2:{rendered}'
+
+task compare-factors
+  take left, like symbolic-factor
+  take right, like symbolic-factor
+
+  like ordering
+
+  mark private
+
+  back from-texts(factor-sort-key(left), factor-sort-key(right))
+
+task add-factor-to-list
+  take factors, like list, like symbolic-factor
+  take base-node, like math-node
+  take power-value, like float
+
+  like list, like symbolic-factor
+
+  mark private
+
+  save updated, make list
+  save merged, false
+  save key, node-to-typst(base-node)
+
+  walk factors
+    take existing
+    fork test, and(not(merged), is-equal(node-to-typst(existing/base), key))
+      hold
+        save combined-power, add(existing/exponent, power-value)
+        fork test, is-above(float-absolute(combined-power), 0.000000000001)
+          hold
+            push updated
+              make symbolic-factor
+                bind base, existing/base
+                bind exponent, combined-power
+        save merged, true
+      miss
+        push(updated, existing)
+  fork test, and(not(merged), is-above(float-absolute(power-value), 0.000000000001))
+    hold
+      push updated
+        make symbolic-factor
+          bind base, base-node
+          bind exponent, power-value
+  back updated
+
+task flatten-product-term
+  take node, like math-node
+
+  like symbolic-term
+
+  mark private
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  sift try-numeric-constant(clean)
+    case some
+      link numeric
+      back
+        make symbolic-term
+          bind coefficient, numeric
+          bind factors, make list
+    case none
+      sift clean
+        case unary
+          fork test, is-equal(operator, '-')
+            hold
+              save inner, flatten-product-term(operand)
+              back
+                make symbolic-term
+                  bind coefficient, subtract(0.0, inner/coefficient)
+                  bind factors, inner/factors
+          fork test, is-equal(operator, '+')
+            hold
+              back flatten-product-term(operand)
+          save single, make list
+          push single
+            make symbolic-factor
+              bind base, clean
+              bind exponent, 1.0
+          back
+            make symbolic-term
+              bind coefficient, 1.0
+              bind factors, single
+        case binary
+          fork test, or(is-equal(operator, '*'), or(is-equal(operator, 'dot'), is-equal(operator, 'times')))
+            hold
+              save left-term, flatten-product-term(left)
+              save right-term, flatten-product-term(right)
+              save merged-factors, left-term/factors
+              walk right-term/factors
+                take right-factor
+                save merged-factors, add-factor-to-list(merged-factors, right-factor/base, right-factor/exponent)
+              back
+                make symbolic-term
+                  bind coefficient, multiply(left-term/coefficient, right-term/coefficient)
+                  bind factors, merged-factors
+          save single, make list
+          push single
+            make symbolic-factor
+              bind base, clean
+              bind exponent, 1.0
+          back
+            make symbolic-term
+              bind coefficient, 1.0
+              bind factors, single
+        case juxtapose
+          save total-coefficient, 1.0
+          save merged-factors, make list
+          walk items
+            take item
+            save item-term, flatten-product-term(item)
+            save total-coefficient, multiply(total-coefficient, item-term/coefficient)
+            walk item-term/factors
+              take item-factor
+              save merged-factors, add-factor-to-list(merged-factors, item-factor/base, item-factor/exponent)
+          back
+            make symbolic-term
+              bind coefficient, total-coefficient
+              bind factors, merged-factors
+        case superscript
+          sift try-numeric-constant(sup)
+            case some
+              link numeric-exponent
+              save single, make list
+              save merged, add-factor-to-list(single, unwrap-group(base), numeric-exponent)
+              back
+                make symbolic-term
+                  bind coefficient, 1.0
+                  bind factors, merged
+            case none
+              save single, make list
+              push single
+                make symbolic-factor
+                  bind base, clean
+                  bind exponent, 1.0
+              back
+                make symbolic-term
+                  bind coefficient, 1.0
+                  bind factors, single
+        miss
+          save single, make list
+          push single
+            make symbolic-factor
+              bind base, clean
+              bind exponent, 1.0
+          back
+            make symbolic-term
+              bind coefficient, 1.0
+              bind factors, single
+
+task factors-signature
+  take factors, like list, like symbolic-factor
+
+  like text
+
+  mark private
+
+  save sorted, sort(factors, compare-factors)
+  save result, ''
+  save index, 0
+
+  walk sorted
+    take factor
+    save piece, '{node-to-typst(factor/base)}^{factor/exponent}'
+    fork test, is-equal(index, 0)
+      hold
+        save result, piece
+      miss
+        save result, '{result}*{piece}'
+    save index, add(index, 1)
+  back result
+
+task build-factor-node
+  take factor, like symbolic-factor
+
+  like math-node
+
+  mark private
+
+  fork test, is-below(float-absolute(subtract(factor/exponent, 1.0)), 0.000000000001)
+    hold
+      back factor/base
+  back make-superscript-node(wrap-if-compound-base(factor/base), make-number-node(factor/exponent))
+
+task build-term-magnitude-node
+  take magnitude, like float
+  take factors, like list, like symbolic-factor
+
+  like math-node
+
+  mark private
+
+  save sorted, sort(factors, compare-factors)
+
+  fork test, is-equal(sorted/length, 0)
+    hold
+      back make-number-node(magnitude)
+  save pieces, make list
+
+  fork test, is-above(float-absolute(subtract(magnitude, 1.0)), 0.000000000001)
+    hold
+      push(pieces, make-number-node(magnitude))
+  walk sorted
+    take factor
+    push(pieces, wrap-if-additive(build-factor-node(factor)))
+  fork test, is-equal(pieces/length, 1)
+    hold
+      back get(pieces, 0)
+  back
+    make math-node/juxtapose
+      bind start, 0
+      bind end, 0
+      bind items, pieces
+
+task collect-additive-terms
+  take node, like math-node
+  take sign, like float
+  take output, like list, like symbolic-term
+
+  like list, like symbolic-term
+
+  mark private
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  sift clean
+    case binary
+      fork test, is-equal(operator, '+')
+        hold
+          save after-left, collect-additive-terms(left, sign, output)
+          back collect-additive-terms(right, sign, after-left)
+      fork test, is-equal(operator, '-')
+        hold
+          save after-left, collect-additive-terms(left, sign, output)
+          back collect-additive-terms(right, subtract(0.0, sign), after-left)
+      save term, flatten-product-term(clean)
+      push output
+        make symbolic-term
+          bind coefficient, multiply(sign, term/coefficient)
+          bind factors, term/factors
+      back output
+    case unary
+      fork test, is-equal(operator, '-')
+        hold
+          back collect-additive-terms(operand, subtract(0.0, sign), output)
+      fork test, is-equal(operator, '+')
+        hold
+          back collect-additive-terms(operand, sign, output)
+      save term, flatten-product-term(clean)
+      push output
+        make symbolic-term
+          bind coefficient, multiply(sign, term/coefficient)
+          bind factors, term/factors
+      back output
+    miss
+      save term, flatten-product-term(clean)
+      push output
+        make symbolic-term
+          bind coefficient, multiply(sign, term/coefficient)
+          bind factors, term/factors
+      back output
+
+task combine-like-terms
+  take node, like math-node
+
+  like math-node
+
+  mark private
+  mark roam
+
+  save raw-terms, collect-additive-terms(node, 1.0, make list)
+  save buckets, make list
+
+  walk raw-terms
+    take term
+    fork test, is-below(float-absolute(term/coefficient), 0.000000000001)
+      hold
+        turn next
+    save signature, factors-signature(term/factors)
+    save updated, make list
+    save found, false
+    walk buckets
+      take bucket
+      fork test, and(not(found), is-equal(bucket/signature, signature))
+        hold
+          push updated
+            make collected-term
+              bind signature, bucket/signature
+              bind coefficient, add(bucket/coefficient, term/coefficient)
+              bind factors, bucket/factors
+          save found, true
+        miss
+          push(updated, bucket)
+    fork test, not(found)
+      hold
+        push updated
+          make collected-term
+            bind signature, signature
+            bind coefficient, term/coefficient
+            bind factors, sort(term/factors, compare-factors)
+    save buckets, updated
+  save non-zero, make list
+
+  walk buckets
+    take bucket
+    fork test, is-above(float-absolute(bucket/coefficient), 0.000000000001)
+      hold
+        push(non-zero, bucket)
+  fork test, is-equal(non-zero/length, 0)
+    hold
+      back make-number-node(0.0)
+  save first, get(non-zero, 0)
+  save accumulator, build-term-magnitude-node(float-absolute(first/coefficient), first/factors)
+
+  fork test, is-below(first/coefficient, 0.0)
+    hold
+      save accumulator, make-unary-node('-', accumulator)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, non-zero/length)
+    hook hold
+      save entry, get(non-zero, index)
+      save entry-node, build-term-magnitude-node(float-absolute(entry/coefficient), entry/factors)
+      fork test, is-below(entry/coefficient, 0.0)
+        hold
+          save accumulator, make-binary-node('-', accumulator, entry-node)
+        miss
+          save accumulator, make-binary-node('+', accumulator, entry-node)
+      save index, add(index, 1)
+  back accumulator
+
+# ---- simplification ----
+task simplify-node-once
+  take node, like math-node
+
+  like math-node
+
+  mark private
+  mark roam
+
+  sift node
+    case group
+      fork test, is-equal(open, '(')
+        hold
+          back simplify-node-once(body)
+      back
+        make math-node/group
+          bind start, start
+          bind end, end
+          bind open, open
+          bind close, close
+          bind body, simplify-node-once(body)
+    case unary
+      save simplified-operand, simplify-node-once(operand)
+      fork test, is-equal(operator, '+')
+        hold
+          back simplified-operand
+      fork test, is-equal(operator, '-')
+        hold
+          fork test, is-constant-zero(simplified-operand)
+            hold
+              back make-number-node(0.0)
+          sift try-numeric-constant(simplified-operand)
+            case some
+              link numeric
+              back make-number-node(subtract(0.0, numeric))
+            case none
+              sift simplified-operand
+                case unary
+                  link inner-start
+                  link inner-end
+                  link inner-operator
+                  link inner-operand
+                  fork test, is-equal(inner-operator, '-')
+                    hold
+                      back inner-operand
+                  back make-unary-node('-', simplified-operand)
+                miss back make-unary-node('-', simplified-operand)
+      back make-unary-node(operator, simplified-operand)
+    case fraction
+      save simplified-numerator, simplify-node-once(numerator)
+      save simplified-denominator, simplify-node-once(denominator)
+      fork test, is-constant-zero(simplified-numerator)
+        hold
+          back make-number-node(0.0)
+      fork test, is-constant-one(simplified-denominator)
+        hold
+          back simplified-numerator
+      fork test, nodes-structurally-equal(simplified-numerator, simplified-denominator)
+        hold
+          back make-number-node(1.0)
+      sift try-numeric-constant(simplified-numerator)
+        case some
+          link top-number
+          sift try-numeric-constant(simplified-denominator)
+            case some
+              link bottom-number
+              fork test, is-above(float-absolute(bottom-number), 0.000000000001)
+                hold
+                  save quotient, divide(top-number, bottom-number)
+                  save rounded, round(quotient)
+                  fork test, is-below(float-absolute(subtract(quotient, rounded)), 0.000000000001)
+                    hold
+                      back make-number-node(rounded)
+              back make-fraction-node(simplified-numerator, simplified-denominator)
+            case none
+              back make-fraction-node(simplified-numerator, simplified-denominator)
+        case none
+          back make-fraction-node(simplified-numerator, simplified-denominator)
+    case superscript
+      save simplified-base, simplify-node-once(base)
+      save simplified-exponent, simplify-node-once(sup)
+      fork test, is-constant-zero(simplified-exponent)
+        hold
+          back make-number-node(1.0)
+      fork test, is-constant-one(simplified-exponent)
+        hold
+          back simplified-base
+      fork test, is-constant-one(simplified-base)
+        hold
+          back make-number-node(1.0)
+      sift try-numeric-constant(simplified-exponent)
+        case some
+          link numeric-exponent
+          fork test, and(is-constant-zero(simplified-base), is-above(numeric-exponent, 0.0))
+            hold
+              back make-number-node(0.0)
+          sift try-numeric-constant(simplified-base)
+            case some
+              link numeric-base
+              back make-number-node(float-power(numeric-base, numeric-exponent))
+            case none
+              sift simplified-base
+                case superscript
+                  link inner-start
+                  link inner-end
+                  link inner-base
+                  link inner-superscript
+                  sift try-numeric-constant(inner-superscript)
+                    case some
+                      link inner-exponent
+                      back
+                        simplify-node-once
+                          make-superscript-node(inner-base, make-number-node(multiply(inner-exponent, numeric-exponent)))
+                    case none
+                      back make-superscript-node(wrap-if-compound-base(simplified-base), simplified-exponent)
+                miss back make-superscript-node(wrap-if-compound-base(simplified-base), simplified-exponent)
+        case none
+          back make-superscript-node(wrap-if-compound-base(simplified-base), simplified-exponent)
+    case sqrt
+      save simplified-radicand, simplify-node-once(radicand)
+      fork test, is-constant-zero(simplified-radicand)
+        hold
+          back make-number-node(0.0)
+      fork test, is-constant-one(simplified-radicand)
+        hold
+          back make-number-node(1.0)
+      back
+        make math-node/sqrt
+          bind start, start
+          bind end, end
+          bind radicand, simplified-radicand
+    case root
+      back
+        make math-node/root
+          bind start, start
+          bind end, end
+          bind degree, simplify-node-once(degree)
+          bind radicand, simplify-node-once(radicand)
+    case apply
+      save simplified-arguments, make list
+      walk arguments
+        take argument
+        push(simplified-arguments, simplify-node-once(argument))
+      fork test, and(is-equal(name, 'ln'), is-equal(simplified-arguments/length, 1))
+        hold
+          fork test, is-constant-one(get(simplified-arguments, 0))
+            hold
+              back make-number-node(0.0)
+      fork test, and(is-equal(name, 'exp'), is-equal(simplified-arguments/length, 1))
+        hold
+          fork test, is-constant-zero(get(simplified-arguments, 0))
+            hold
+              back make-number-node(1.0)
+      fork test, and(is-equal(name, 'sin'), is-equal(simplified-arguments/length, 1))
+        hold
+          fork test, is-constant-zero(get(simplified-arguments, 0))
+            hold
+              back make-number-node(0.0)
+      fork test, and(is-equal(name, 'cos'), is-equal(simplified-arguments/length, 1))
+        hold
+          fork test, is-constant-zero(get(simplified-arguments, 0))
+            hold
+              back make-number-node(1.0)
+      back make-apply-node(name, simplified-arguments)
+    case juxtapose
+      save simplified-items, make list
+      walk items
+        take item
+        push(simplified-items, simplify-node-once(item))
+      save rebuilt
+        make math-node/juxtapose
+          bind start, start
+          bind end, end
+          bind items, simplified-items
+      back combine-like-terms(rebuilt)
+    case binary
+      save simplified-left, simplify-node-once(left)
+      save simplified-right, simplify-node-once(right)
+      fork test, or(is-equal(operator, '+'), is-equal(operator, '-'))
+        hold
+          back combine-like-terms(make-binary-node(operator, simplified-left, simplified-right))
+      fork test, or(is-equal(operator, '*'), or(is-equal(operator, 'dot'), is-equal(operator, 'times')))
+        hold
+          back combine-like-terms(make-binary-node('*', simplified-left, simplified-right))
+      fork test, or(is-equal(operator, '/'), is-equal(operator, 'div'))
+        hold
+          back simplify-node-once(make-fraction-node(simplified-left, simplified-right))
+      back make-binary-node(operator, simplified-left, simplified-right)
+    miss back node
+
+task simplify-math
+  take node, like math-node
+
+  like math-node
+
+  save current, node
+  save pass, 0
+
+  walk test
+    hook test, is-below(pass, 8)
+    hook hold
+      save next-node, simplify-node-once(current)
+      fork test, is-equal(node-to-typst(next-node), node-to-typst(current))
+        hold
+          back next-node
+      save current, next-node
+      save pass, add(pass, 1)
+  back current
+
+task simplify-math-text
+  take source, like text
+
+  like text
+
+  back node-to-typst(simplify-math(parse-required-node(source)))
+
+# ---- polynomial expansion ----
+task split-additive-summands
+  take node, like math-node
+  take output, like list, like math-node
+
+  like list, like math-node
+
+  mark private
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  sift clean
+    case binary
+      fork test, is-equal(operator, '+')
+        hold
+          save after-left, split-additive-summands(left, output)
+          back split-additive-summands(right, after-left)
+      fork test, is-equal(operator, '-')
+        hold
+          save after-left, split-additive-summands(left, output)
+          back split-additive-summands(make-unary-node('-', right), after-left)
+      push(output, clean)
+      back output
+    case unary
+      fork test, is-equal(operator, '-')
+        hold
+          save inner-summands, split-additive-summands(operand, make list)
+          walk inner-summands
+            take summand
+            push(output, make-unary-node('-', summand))
+          back output
+      fork test, is-equal(operator, '+')
+        hold
+          back split-additive-summands(operand, output)
+      push(output, clean)
+      back output
+    miss
+      push(output, clean)
+      back output
+
+task distribute-two-nodes
+  take left, like math-node
+  take right, like math-node
+
+  like math-node
+
+  mark private
+
+  save left-summands, split-additive-summands(left, make list)
+  save right-summands, split-additive-summands(right, make list)
+  save products, make list
+
+  walk left-summands
+    take left-item
+    walk right-summands
+      take right-item
+      push(products, make-binary-node('*', left-item, right-item))
+  fork test, is-equal(products/length, 0)
+    hold
+      back make-number-node(0.0)
+  save accumulator, get(products, 0)
+  save index, 1
+
+  walk test
+    hook test, is-below(index, products/length)
+    hook hold
+      save accumulator, make-binary-node('+', accumulator, get(products, index))
+      save index, add(index, 1)
+  back simplify-math(accumulator)
+
+task expand-math
+  take node, like math-node
+
+  like math-node
+
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  sift clean
+    case unary
+      save expanded-operand, expand-math(operand)
+      fork test, is-equal(operator, '-')
+        hold
+          back distribute-two-nodes(make-number-node(subtract(0.0, 1.0)), expanded-operand)
+      fork test, is-equal(operator, '+')
+        hold
+          back expanded-operand
+      back simplify-math(make-unary-node(operator, expanded-operand))
+    case binary
+      save expanded-left, expand-math(left)
+      save expanded-right, expand-math(right)
+      fork test, or(is-equal(operator, '*'), or(is-equal(operator, 'dot'), is-equal(operator, 'times')))
+        hold
+          back distribute-two-nodes(expanded-left, expanded-right)
+      fork test, or(is-equal(operator, '+'), is-equal(operator, '-'))
+        hold
+          back simplify-math(make-binary-node(operator, expanded-left, expanded-right))
+      back simplify-math(make-binary-node(operator, expanded-left, expanded-right))
+    case juxtapose
+      fork test, is-equal(items/length, 0)
+        hold
+          back make-number-node(1.0)
+      save accumulator, expand-math(get(items, 0))
+      save index, 1
+      walk test
+        hook test, is-below(index, items/length)
+        hook hold
+          save accumulator, distribute-two-nodes(accumulator, expand-math(get(items, index)))
+          save index, add(index, 1)
+      back simplify-math(accumulator)
+    case superscript
+      save expanded-base, expand-math(base)
+      save expanded-exponent, simplify-math(expand-math(sup))
+      sift try-numeric-constant(expanded-exponent)
+        case some
+          link numeric-exponent
+          save rounded, round(numeric-exponent)
+          fork test
+            and
+              is-below(float-absolute(subtract(numeric-exponent, rounded)), 0.000000000001)
+              and(is-minimum(rounded, 0.0), is-maximum(rounded, 12.0))
+            hold
+              save whole-power, to-number(rounded)
+              fork test, is-equal(whole-power, 0)
+                hold
+                  back make-number-node(1.0)
+              fork test, is-equal(whole-power, 1)
+                hold
+                  back expanded-base
+              save accumulator, expanded-base
+              save step, 1
+              walk test
+                hook test, is-below(step, whole-power)
+                hook hold
+                  save accumulator, distribute-two-nodes(accumulator, expanded-base)
+                  save step, add(step, 1)
+              back simplify-math(accumulator)
+          back simplify-math(make-superscript-node(wrap-if-compound-base(expanded-base), expanded-exponent))
+        case none
+          back simplify-math(make-superscript-node(wrap-if-compound-base(expanded-base), expanded-exponent))
+    case fraction
+      back simplify-math(make-fraction-node(expand-math(numerator), expand-math(denominator)))
+    case apply
+      save expanded-arguments, make list
+      walk arguments
+        take argument
+        push(expanded-arguments, expand-math(argument))
+      back simplify-math(make-apply-node(name, expanded-arguments))
+    miss back simplify-math(clean)
+
+task expand-math-text
+  take source, like text
+
+  like text
+
+  back node-to-typst(expand-math(parse-required-node(source)))
+
+# ---- exact symbolic differentiation ----
+task differentiate-raw
+  take node, like math-node
+  take variable, like text
+
+  like math-node
+
+  mark private
+  mark roam
+
+  save clean, unwrap-group(node)
+
+  fork test, not(depends-on-variable(clean, variable))
+    hold
+      back make-number-node(0.0)
+  sift clean
+    case number
+      back make-number-node(0.0)
+    case symbol
+      fork test, is-equal(name, variable)
+        hold
+          back make-number-node(1.0)
+      back make-number-node(0.0)
+    case ident
+      fork test, is-equal(name, variable)
+        hold
+          back make-number-node(1.0)
+      back make-number-node(0.0)
+    case unary
+      fork test, is-equal(operator, '-')
+        hold
+          back make-unary-node('-', differentiate-raw(operand, variable))
+      fork test, is-equal(operator, '+')
+        hold
+          back differentiate-raw(operand, variable)
+      halt 'cannot differentiate unary operator: {operator}'
+    case binary
+      fork test, is-equal(operator, '+')
+        hold
+          back make-binary-node('+', differentiate-raw(left, variable), differentiate-raw(right, variable))
+      fork test, is-equal(operator, '-')
+        hold
+          back make-binary-node('-', differentiate-raw(left, variable), differentiate-raw(right, variable))
+      fork test, or(is-equal(operator, '*'), or(is-equal(operator, 'dot'), is-equal(operator, 'times')))
+        hold
+          save first-product, make-binary-node('*', differentiate-raw(left, variable), right)
+          save second-product, make-binary-node('*', left, differentiate-raw(right, variable))
+          back make-binary-node('+', first-product, second-product)
+      fork test, or(is-equal(operator, '/'), is-equal(operator, 'div'))
+        hold
+          back differentiate-raw(make-fraction-node(left, right), variable)
+      halt 'cannot differentiate binary operator: {operator}'
+    case juxtapose
+      fork test, is-equal(items/length, 0)
+        hold
+          back make-number-node(0.0)
+      fork test, is-equal(items/length, 1)
+        hold
+          back differentiate-raw(get(items, 0), variable)
+      save product, get(items, 0)
+      save index, 1
+      walk test
+        hook test, is-below(index, items/length)
+        hook hold
+          save product, make-binary-node('*', product, get(items, index))
+          save index, add(index, 1)
+      back differentiate-raw(product, variable)
+    case fraction
+      fork test, not(depends-on-variable(denominator, variable))
+        hold
+          back make-fraction-node(differentiate-raw(numerator, variable), denominator)
+      save left-term, make-binary-node('*', denominator, differentiate-raw(numerator, variable))
+      save right-term, make-binary-node('*', numerator, differentiate-raw(denominator, variable))
+      save top-difference, make-binary-node('-', left-term, right-term)
+      save squared-denominator, make-superscript-node(wrap-if-compound-base(denominator), make-number-node(2.0))
+      back make-fraction-node(top-difference, squared-denominator)
+    case superscript
+      save base-varies, depends-on-variable(base, variable)
+      save exponent-varies, depends-on-variable(sup, variable)
+      fork test, and(base-varies, not(exponent-varies))
+        hold
+          # Power rule + chain rule: n * u^(n - 1) * du
+          save reduced-exponent, simplify-math(make-binary-node('-', sup, make-number-node(1.0)))
+          save powered, make-superscript-node(wrap-if-compound-base(base), reduced-exponent)
+          save scaled, make-binary-node('*', sup, powered)
+          back make-binary-node('*', scaled, differentiate-raw(base, variable))
+      fork test, and(not(base-varies), exponent-varies)
+        hold
+          # Exponential rule: a^v * ln(a) * dv (or e^v * dv)
+          save exponent-derivative, differentiate-raw(sup, variable)
+          sift unwrap-group(base)
+            case ident
+              link base-start
+              link base-end
+              link base-name
+              fork test, is-equal(base-name, 'e')
+                hold
+                  back make-binary-node('*', clean, exponent-derivative)
+              back make-binary-node('*', make-binary-node('*', clean, make-single-apply('ln', base)), exponent-derivative)
+            miss back make-binary-node('*', make-binary-node('*', clean, make-single-apply('ln', base)), exponent-derivative)
+      # General u^v: u^v * (dv * ln(u) + v * du / u)
+      save log-term, make-binary-node('*', differentiate-raw(sup, variable), make-single-apply('ln', base))
+      save ratio-term, make-fraction-node(make-binary-node('*', sup, differentiate-raw(base, variable)), base)
+      back make-binary-node('*', clean, make-binary-node('+', log-term, ratio-term))
+    case sqrt
+      save radicand-derivative, differentiate-raw(radicand, variable)
+      save two-sqrt, make-binary-node('*', make-number-node(2.0), clean)
+      back make-fraction-node(radicand-derivative, two-sqrt)
+    case root
+      save reciprocal, make-fraction-node(make-number-node(1.0), degree)
+      back differentiate-raw(make-superscript-node(radicand, reciprocal), variable)
+    case apply
+      fork test, is-unequal(arguments/length, 1)
+        hold
+          halt 'symbolic differentiation only supports single-argument functions, got {name}'
+      save inner, get(arguments, 0)
+      save inner-derivative, differentiate-raw(inner, variable)
+      fork test, is-equal(name, 'sin')
+        hold
+          back make-binary-node('*', make-single-apply('cos', inner), inner-derivative)
+      fork test, is-equal(name, 'cos')
+        hold
+          back make-binary-node('*', make-unary-node('-', make-single-apply('sin', inner)), inner-derivative)
+      fork test, is-equal(name, 'tan')
+        hold
+          save cosine-squared, make-superscript-node(make-single-apply('cos', inner), make-number-node(2.0))
+          back make-fraction-node(inner-derivative, cosine-squared)
+      fork test, is-equal(name, 'exp')
+        hold
+          back make-binary-node('*', make-single-apply('exp', inner), inner-derivative)
+      fork test, is-equal(name, 'ln')
+        hold
+          back make-fraction-node(inner-derivative, inner)
+      fork test, is-equal(name, 'log')
+        hold
+          save denominator-product, make-binary-node('*', inner, make-single-apply('ln', make-number-node(10.0)))
+          back make-fraction-node(inner-derivative, denominator-product)
+      fork test, is-equal(name, 'sqrt')
+        hold
+          save two-sqrt, make-binary-node('*', make-number-node(2.0), make-single-apply('sqrt', inner))
+          back make-fraction-node(inner-derivative, two-sqrt)
+      fork test, is-equal(name, 'sinh')
+        hold
+          back make-binary-node('*', make-single-apply('cosh', inner), inner-derivative)
+      fork test, is-equal(name, 'cosh')
+        hold
+          back make-binary-node('*', make-single-apply('sinh', inner), inner-derivative)
+      fork test, is-equal(name, 'tanh')
+        hold
+          save cosh-squared, make-superscript-node(make-single-apply('cosh', inner), make-number-node(2.0))
+          back make-fraction-node(inner-derivative, cosh-squared)
+      fork test, or(is-equal(name, 'asin'), is-equal(name, 'arcsin'))
+        hold
+          save radicand-difference, make-binary-node('-', make-number-node(1.0), make-superscript-node(wrap-if-compound-base(inner), make-number-node(2.0)))
+          back make-fraction-node(inner-derivative, make-single-apply('sqrt', radicand-difference))
+      fork test, or(is-equal(name, 'acos'), is-equal(name, 'arccos'))
+        hold
+          save radicand-difference, make-binary-node('-', make-number-node(1.0), make-superscript-node(wrap-if-compound-base(inner), make-number-node(2.0)))
+          back make-unary-node('-', make-fraction-node(inner-derivative, make-single-apply('sqrt', radicand-difference)))
+      fork test, or(is-equal(name, 'atan'), is-equal(name, 'arctan'))
+        hold
+          save one-plus-square, make-binary-node('+', make-number-node(1.0), make-superscript-node(wrap-if-compound-base(inner), make-number-node(2.0)))
+          back make-fraction-node(inner-derivative, one-plus-square)
+      halt 'unsupported function in symbolic differentiation: {name}'
+    miss halt 'cannot symbolically differentiate expression: {node-to-typst(clean)}'
+
+task differentiate-math
+  take node, like math-node
+  take variable, like text
+
+  like math-node
+
+  back simplify-math(differentiate-raw(node, variable))
+
+task differentiate-math-text
+  take source, like text
+  take variable, like text
+
+  like text
+
+  back node-to-typst(differentiate-math(parse-required-node(source), variable))
+
+task differentiate-math-latex
+  take source, like text
+  take variable, like text
+
+  like text
+
+  back node-to-latex(differentiate-math(parse-required-node(source), variable))
+
+# ---- declarative structural rewrite engine ----
+task make-rewrite-rule
+  take name, like text
+  take pattern-source, like text
+  take replacement-source, like text
+
+  like math-rewrite-rule
+
+  back
+    make math-rewrite-rule
+      bind name, name
+      bind pattern, parse-required-node(pattern-source)
+      bind replacement, parse-required-node(replacement-source)
+
+task match-node-list
+  take pattern-items, like list, like math-node
+  take target-items, like list, like math-node
+  take bindings
+    like hash
+      like text
+      like math-node
+
+  like maybe
+    like hash
+      like text
+      like math-node
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(pattern-items/length, target-items/length)
+    hold
+      back make none
+  save current-bindings, bindings
+  save index, 0
+
+  walk test
+    hook test, is-below(index, pattern-items/length)
+    hook hold
+      sift match-pattern(get(pattern-items, index), get(target-items, index), current-bindings)
+        case some
+          link next-bindings
+          save current-bindings, next-bindings
+        case none
+          back make none
+      save index, add(index, 1)
+  back make some, bind value, current-bindings
+
+task match-two-children
+  take pattern-first, like math-node
+  take pattern-second, like math-node
+  take target-first, like math-node
+  take target-second, like math-node
+  take bindings
+    like hash
+      like text
+      like math-node
+
+  like maybe
+    like hash
+      like text
+      like math-node
+
+  mark private
+  mark roam
+
+  sift match-pattern(pattern-first, target-first, bindings)
+    case some
+      link after-first
+      back match-pattern(pattern-second, target-second, after-first)
+    case none
+      back make none
+
+task match-pattern
+  take pattern, like math-node
+  take target, like math-node
+  take bindings
+    like hash
+      like text
+      like math-node
+
+  like maybe
+    like hash
+      like text
+      like math-node
+
+  mark private
+  mark roam
+
+  save clean-pattern, unwrap-group(pattern)
+  save clean-target, unwrap-group(target)
+
+  sift clean-pattern
+    case interp
+      link pattern-start
+      link pattern-end
+      link pattern-variable
+      fork test, bindings/has(pattern-variable)
+        hold
+          fork test, nodes-structurally-equal(bindings/get(pattern-variable), clean-target)
+            hold
+              back make some, bind value, bindings
+          back make none
+      bindings/set(pattern-variable, clean-target)
+      back make some, bind value, bindings
+    case number
+      link pattern-start
+      link pattern-end
+      link pattern-value
+      sift clean-target
+        case number
+          link target-start
+          link target-end
+          link target-value
+          fork test, is-equal(pattern-value, target-value)
+            hold
+              back make some, bind value, bindings
+          back make none
+        miss back make none
+    case ident
+      link pattern-start
+      link pattern-end
+      link pattern-name
+      sift clean-target
+        case ident
+          link target-start
+          link target-end
+          link target-name
+          fork test, is-equal(pattern-name, target-name)
+            hold
+              back make some, bind value, bindings
+          back make none
+        miss back make none
+    case symbol
+      link pattern-start
+      link pattern-end
+      link pattern-name
+      link pattern-unicode
+      link pattern-latex
+      link pattern-typst
+      sift clean-target
+        case symbol
+          link target-start
+          link target-end
+          link target-name
+          link target-unicode
+          link target-latex
+          link target-typst
+          fork test, is-equal(pattern-name, target-name)
+            hold
+              back make some, bind value, bindings
+          back make none
+        miss back make none
+    case unary
+      link pattern-start
+      link pattern-end
+      link pattern-operator
+      link pattern-operand
+      sift clean-target
+        case unary
+          link target-start
+          link target-end
+          link target-operator
+          link target-operand
+          fork test, is-equal(pattern-operator, target-operator)
+            hold
+              back match-pattern(pattern-operand, target-operand, bindings)
+          back make none
+        miss back make none
+    case binary
+      link pattern-start
+      link pattern-end
+      link pattern-operator
+      link pattern-left
+      link pattern-right
+      sift clean-target
+        case binary
+          link target-start
+          link target-end
+          link target-operator
+          link target-left
+          link target-right
+          fork test, is-equal(pattern-operator, target-operator)
+            hold
+              back match-two-children(pattern-left, pattern-right, target-left, target-right, bindings)
+          back make none
+        case juxtapose
+          link target-start
+          link target-end
+          link target-items
+          fork test, and(is-equal(pattern-operator, '*'), is-equal(target-items/length, 2))
+            hold
+              back match-two-children(pattern-left, pattern-right, get(target-items, 0), get(target-items, 1), bindings)
+          back make none
+        miss back make none
+    case fraction
+      link pattern-start
+      link pattern-end
+      link pattern-numerator
+      link pattern-denominator
+      sift clean-target
+        case fraction
+          link target-start
+          link target-end
+          link target-numerator
+          link target-denominator
+          back match-two-children(pattern-numerator, pattern-denominator, target-numerator, target-denominator, bindings)
+        miss back make none
+    case superscript
+      link pattern-start
+      link pattern-end
+      link pattern-base
+      link pattern-superscript
+      sift clean-target
+        case superscript
+          link target-start
+          link target-end
+          link target-base
+          link target-superscript
+          back match-two-children(pattern-base, pattern-superscript, target-base, target-superscript, bindings)
+        miss back make none
+    case subscript
+      link pattern-start
+      link pattern-end
+      link pattern-base
+      link pattern-subscript
+      sift clean-target
+        case subscript
+          link target-start
+          link target-end
+          link target-base
+          link target-subscript
+          back match-two-children(pattern-base, pattern-subscript, target-base, target-subscript, bindings)
+        miss back make none
+    case sqrt
+      link pattern-start
+      link pattern-end
+      link pattern-radicand
+      sift clean-target
+        case sqrt
+          link target-start
+          link target-end
+          link target-radicand
+          back match-pattern(pattern-radicand, target-radicand, bindings)
+        miss back make none
+    case root
+      link pattern-start
+      link pattern-end
+      link pattern-degree
+      link pattern-radicand
+      sift clean-target
+        case root
+          link target-start
+          link target-end
+          link target-degree
+          link target-radicand
+          back match-two-children(pattern-degree, pattern-radicand, target-degree, target-radicand, bindings)
+        miss back make none
+    case apply
+      link pattern-start
+      link pattern-end
+      link pattern-name
+      link pattern-arguments
+      sift clean-target
+        case apply
+          link target-start
+          link target-end
+          link target-name
+          link target-arguments
+          fork test, is-equal(pattern-name, target-name)
+            hold
+              back match-node-list(pattern-arguments, target-arguments, bindings)
+          back make none
+        miss back make none
+    case juxtapose
+      link pattern-start
+      link pattern-end
+      link pattern-items
+      sift clean-target
+        case juxtapose
+          link target-start
+          link target-end
+          link target-items
+          back match-node-list(pattern-items, target-items, bindings)
+        miss back make none
+    case postfix-op
+      link pattern-start
+      link pattern-end
+      link pattern-operator
+      link pattern-operand
+      sift clean-target
+        case postfix-op
+          link target-start
+          link target-end
+          link target-operator
+          link target-operand
+          fork test, is-equal(pattern-operator, target-operator)
+            hold
+              back match-pattern(pattern-operand, target-operand, bindings)
+          back make none
+        miss back make none
+    miss
+      fork test, nodes-structurally-equal(clean-pattern, clean-target)
+        hold
+          back make some, bind value, bindings
+      back make none
+
+task substitute-pattern
+  take replacement, like math-node
+  take bindings
+    like hash
+      like text
+      like math-node
+
+  like math-node
+
+  mark private
+  mark roam
+
+  sift replacement
+    case interp
+      fork test, bindings/has(expression)
+        hold
+          back bindings/get(expression)
+      back replacement
+    case unary
+      back make-unary-node(operator, substitute-pattern(operand, bindings))
+    case binary
+      back make-binary-node(operator, substitute-pattern(left, bindings), substitute-pattern(right, bindings))
+    case fraction
+      back make-fraction-node(substitute-pattern(numerator, bindings), substitute-pattern(denominator, bindings))
+    case superscript
+      back make-superscript-node(substitute-pattern(base, bindings), substitute-pattern(sup, bindings))
+    case subscript
+      back
+        make math-node/subscript
+          bind start, start
+          bind end, end
+          bind base, substitute-pattern(base, bindings)
+          bind sub, substitute-pattern(sub, bindings)
+    case group
+      back
+        make math-node/group
+          bind start, start
+          bind end, end
+          bind open, open
+          bind close, close
+          bind body, substitute-pattern(body, bindings)
+    case sqrt
+      back
+        make math-node/sqrt
+          bind start, start
+          bind end, end
+          bind radicand, substitute-pattern(radicand, bindings)
+    case root
+      back
+        make math-node/root
+          bind start, start
+          bind end, end
+          bind degree, substitute-pattern(degree, bindings)
+          bind radicand, substitute-pattern(radicand, bindings)
+    case apply
+      save substituted, make list
+      walk arguments
+        take argument
+        push(substituted, substitute-pattern(argument, bindings))
+      back make-apply-node(name, substituted)
+    case juxtapose
+      save substituted, make list
+      walk items
+        take item
+        push(substituted, substitute-pattern(item, bindings))
+      back
+        make math-node/juxtapose
+          bind start, start
+          bind end, end
+          bind items, substituted
+    case postfix-op
+      back
+        make math-node/postfix-op
+          bind start, start
+          bind end, end
+          bind operator, operator
+          bind operand, substitute-pattern(operand, bindings)
+    miss back replacement
+
+task rewrite-bottom-up-pass
+  take node, like math-node
+  take rules, like list, like math-rewrite-rule
+
+  like math-node
+
+  mark private
+  mark roam
+
+  save rewritten, node
+
+  sift node
+    case unary
+      save rewritten, make-unary-node(operator, rewrite-bottom-up-pass(operand, rules))
+    case binary
+      save rewritten
+        make-binary-node
+          operator
+          rewrite-bottom-up-pass(left, rules)
+          rewrite-bottom-up-pass(right, rules)
+    case fraction
+      save rewritten
+        make-fraction-node
+          rewrite-bottom-up-pass(numerator, rules)
+          rewrite-bottom-up-pass(denominator, rules)
+    case superscript
+      save rewritten
+        make-superscript-node
+          rewrite-bottom-up-pass(base, rules)
+          rewrite-bottom-up-pass(sup, rules)
+    case subscript
+      save rewritten
+        make math-node/subscript
+          bind start, start
+          bind end, end
+          bind base, rewrite-bottom-up-pass(base, rules)
+          bind sub, rewrite-bottom-up-pass(sub, rules)
+    case group
+      save rewritten
+        make math-node/group
+          bind start, start
+          bind end, end
+          bind open, open
+          bind close, close
+          bind body, rewrite-bottom-up-pass(body, rules)
+    case sqrt
+      save rewritten
+        make math-node/sqrt
+          bind start, start
+          bind end, end
+          bind radicand, rewrite-bottom-up-pass(radicand, rules)
+    case root
+      save rewritten
+        make math-node/root
+          bind start, start
+          bind end, end
+          bind degree, rewrite-bottom-up-pass(degree, rules)
+          bind radicand, rewrite-bottom-up-pass(radicand, rules)
+    case apply
+      save rewritten-arguments, make list
+      walk arguments
+        take argument
+        push(rewritten-arguments, rewrite-bottom-up-pass(argument, rules))
+      save rewritten, make-apply-node(name, rewritten-arguments)
+    case juxtapose
+      save rewritten-items, make list
+      walk items
+        take item
+        push(rewritten-items, rewrite-bottom-up-pass(item, rules))
+      save rewritten
+        make math-node/juxtapose
+          bind start, start
+          bind end, end
+          bind items, rewritten-items
+    case postfix-op
+      save rewritten
+        make math-node/postfix-op
+          bind start, start
+          bind end, end
+          bind operator, operator
+          bind operand, rewrite-bottom-up-pass(operand, rules)
+    miss save rewritten, node
+  walk rules
+    take rule
+    sift match-pattern(rule/pattern, rewritten, make hash)
+      case some
+        link matched-bindings
+        back substitute-pattern(rule/replacement, matched-bindings)
+      case none
+        turn next
+  back rewritten
+
+task apply-rewrite-rules
+  take node, like math-node
+  take rules, like list, like math-rewrite-rule
+
+  like math-node
+
+  save current, node
+  save pass, 0
+
+  walk test
+    hook test, is-below(pass, 64)
+    hook hold
+      save next-node, rewrite-bottom-up-pass(current, rules)
+      fork test, is-equal(node-to-typst(next-node), node-to-typst(current))
+        hold
+          back next-node
+      save current, next-node
+      save pass, add(pass, 1)
+  back current
+
+task apply-rewrite-rules-text
+  take source, like text
+  take rules, like list, like math-rewrite-rule
+
+  like text
+
+  back node-to-typst(apply-rewrite-rules(parse-required-node(source), rules))

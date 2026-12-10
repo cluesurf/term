@@ -1,0 +1,800 @@
+# ISOLATED TINY-TCB EXACT BIGINT CERTIFICATE VERIFIER
+#
+# Strict import boundary: this module imports ONLY pure `@term/base/*` primitives
+# (`list`, `hash`, `maybe`, `ordering`, `text`, `integer/big`, `cryptography/digest`).
+# It has ZERO imports from compiler IR, emitters, nonlinear/CAD/Sturm solvers, or
+# linear search heuristics. Every coefficient, multiplier, divisor, and bound uses
+# exact arbitrary-precision `big-integer` arithmetic with zero float64 rounding.
+#
+# Semantics of a `sparse-row`:
+#   non-strict (`strict = false`):  sum_i (coefficient_i * variable_i) + constant <= 0
+#   strict     (`strict = true`):   sum_i (coefficient_i * variable_i) + constant <  0
+#
+# Domain discipline:
+#   `integer-domain`  variables range over Z; Chvatal-Gomory cuts and integer splits are sound.
+#   `rational-domain` variables range over Q; only non-negative linear (Farkas) combinations
+#                     are sound; integer cutting planes and integer case splits are refused.
+
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/text
+  find substring
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+  find make-big-integer
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+form row-domain
+  mark tag, name kind
+  case integer-domain
+  case rational-domain
+
+form sparse-entry
+  link variable, like text
+  link coefficient, like big-integer
+
+form sparse-row
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link strict, like boolean
+  link domain, like row-domain
+
+form farkas-multiplier
+  link row-index, like number
+  link weight, like big-integer
+
+form cutting-plane-step
+  mark tag, name kind
+  case load-input
+    link row-index, like number
+  case combine-rows
+    link first, like cutting-plane-step
+    link second, like cutting-plane-step
+    link first-weight, like big-integer
+    link second-weight, like big-integer
+  case gomory-cut
+    link inner, like cutting-plane-step
+    link divisor, like big-integer
+  case integer-split
+    link terms
+      like hash
+        like text
+        like big-integer
+    link bound, like big-integer
+    link low-branch, like cutting-plane-step
+    link high-branch, like cutting-plane-step
+
+form replay-step
+  mark tag, name kind
+  case farkas-combine
+    link multipliers, like list, like farkas-multiplier
+  case gomory-cut-step
+    link source-index, like number
+    link divisor, like big-integer
+  case integer-split-refutation
+    link terms, like list, like sparse-entry
+    link bound, like big-integer
+    link low-steps, like list, like replay-step
+    link high-steps, like list, like replay-step
+
+form replay-artifact
+  link interface-digest, like text
+  link hypotheses, like list, like sparse-row
+  link goal, like sparse-row
+  link certificate-steps, like list, like replay-step
+
+task big-zero-value
+  like big-integer
+
+  mark private
+
+  back big-from-number(0)
+
+task big-one-value
+  like big-integer
+
+  mark private
+
+  back big-from-number(1)
+
+task integer-domain-value
+  like row-domain
+
+  back make row-domain/integer-domain
+
+task rational-domain-value
+  like row-domain
+
+  back make row-domain/rational-domain
+
+task is-integer-domain
+  take domain, like row-domain
+
+  like boolean
+
+  sift domain
+    case integer-domain
+      back true
+    case rational-domain
+      back false
+
+task combine-domains
+  take first, like row-domain
+  take second, like row-domain
+
+  like row-domain
+
+  fork test, and(is-integer-domain(first), is-integer-domain(second))
+    hold
+      back make row-domain/integer-domain
+  back make row-domain/rational-domain
+
+task all-integer-domain
+  take rows, like list, like sparse-row
+
+  like boolean
+
+  mark private
+
+  walk rows
+    take current
+    fork test, not(is-integer-domain(current/domain))
+      hold
+        back false
+  back true
+
+# exact Euclidean floor division `floor(numerator / divisor)` for `divisor > 0`
+task floor-divide-big
+  take numerator, like big-integer
+  take divisor, like big-integer
+
+  like big-integer
+
+  save quotient, big-divide(numerator, divisor)
+  save remainder, big-remainder(numerator, divisor)
+
+  fork test, is-below(big-compare(remainder, big-zero-value()), 0)
+    hold
+      back big-subtract(quotient, big-one-value())
+  back quotient
+
+# add `weight * source` into `target`, eagerly removing any entry that cancels to zero
+task accumulate-scaled-terms
+  take target
+    like hash
+      like text
+      like big-integer
+  take source
+    like hash
+      like text
+      like big-integer
+  take weight, like big-integer
+
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  save zero, big-zero-value()
+
+  fork test, is-equal(big-compare(weight, zero), 0)
+    hold
+      back target
+  walk source/keys()
+    take variable
+    save coefficient, source/get(variable)
+    save scaled, big-multiply(weight, coefficient)
+    fork test, is-equal(big-compare(scaled, zero), 0)
+      hold
+        turn next
+    fork test, target/has(variable)
+      hold
+        save combined, big-add(target/get(variable), scaled)
+        fork test, is-equal(big-compare(combined, zero), 0)
+          hold
+            target/delete(variable)
+          miss
+            save target/{variable}, combined
+      miss
+        save target/{variable}, scaled
+  back target
+
+task clean-sparse-terms
+  take source
+    like hash
+      like text
+      like big-integer
+
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  save zero, big-zero-value()
+  save cleaned, make hash
+
+  walk source/keys()
+    take variable
+    save coefficient, source/get(variable)
+    fork test, is-unequal(big-compare(coefficient, zero), 0)
+      hold
+        save cleaned/{variable}, coefficient
+  back cleaned
+
+task terms-from-entries
+  take entries, like list, like sparse-entry
+
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  save zero, big-zero-value()
+  save terms, make hash
+
+  walk entries
+    take entry
+    save coefficient, entry/coefficient
+    fork test, is-equal(big-compare(coefficient, zero), 0)
+      hold
+        turn next
+    fork test, terms/has(entry/variable)
+      hold
+        save combined, big-add(terms/get(entry/variable), coefficient)
+        fork test, is-equal(big-compare(combined, zero), 0)
+          hold
+            terms/delete(entry/variable)
+          miss
+            save terms/{entry/variable}, combined
+      miss
+        save terms/{entry/variable}, coefficient
+  back terms
+
+task make-sparse-row
+  take entries, like list, like sparse-entry
+  take constant, like big-integer
+  take strict, like boolean
+  take domain, like row-domain
+
+  like sparse-row
+
+  back
+    make sparse-row
+      bind terms, terms-from-entries(entries)
+      bind constant, constant
+      bind strict, strict
+      bind domain, domain
+
+task make-sparse-row-from-terms
+  take terms
+    like hash
+      like text
+      like big-integer
+  take constant, like big-integer
+  take strict, like boolean
+  take domain, like row-domain
+
+  like sparse-row
+
+  back
+    make sparse-row
+      bind terms, clean-sparse-terms(terms)
+      bind constant, constant
+      bind strict, strict
+      bind domain, domain
+
+# a derived row is an exact contradiction when all variable coefficients cancelled to
+# zero and either `constant > 0` (for `<= 0`) or `constant >= 0` (for `< 0`)
+task is-contradiction-row
+  take candidate, like sparse-row
+
+  like boolean
+
+  save zero, big-zero-value()
+
+  walk candidate/terms/keys()
+    take variable
+    fork test, is-unequal(big-compare(candidate/terms/get(variable), zero), 0)
+      hold
+        back false
+  save constant-sign, big-compare(candidate/constant, zero)
+
+  fork test, candidate/strict
+    hold
+      back is-minimum(constant-sign, 0)
+  back is-above(constant-sign, 0)
+
+# exact sparse non-negative linear combination of `inputs` using `multipliers`
+task combine-farkas-rows
+  take inputs, like list, like sparse-row
+  take multipliers, like list, like farkas-multiplier
+
+  like maybe, like sparse-row
+
+  mark private
+
+  save zero, big-zero-value()
+  save terms, make hash
+  save constant, zero
+  save strict, false
+  save domain, make row-domain/integer-domain
+  save has-positive, false
+
+  walk multipliers
+    take multiplier
+    save index, multiplier/row-index
+    fork test, or(is-below(index, 0), is-minimum(index, inputs/length))
+      hold
+        back make none
+    save weight, multiplier/weight
+    save weight-sign, big-compare(weight, zero)
+    fork test, is-below(weight-sign, 0)
+      hold
+        back make none
+    fork test, is-equal(weight-sign, 0)
+      hold
+        turn next
+    save current, get(inputs, index)
+    save terms, accumulate-scaled-terms(terms, current/terms, weight)
+    save constant, big-add(constant, big-multiply(weight, current/constant))
+    fork test, current/strict
+      hold
+        save strict, true
+    save domain, combine-domains(domain, current/domain)
+    save has-positive, true
+  fork test, not(has-positive)
+    hold
+      save domain, make row-domain/rational-domain
+  back
+    make some
+      make sparse-row
+        bind terms, terms
+        bind constant, constant
+        bind strict, strict
+        bind domain, domain
+
+# verify an exact sparse Farkas refutation over `inputs`
+task verify-sparse-farkas-exact
+  take inputs, like list, like sparse-row
+  take multipliers, like list, like farkas-multiplier
+
+  like boolean
+
+  sift combine-farkas-rows(inputs, multipliers)
+    case some
+      link derived
+      back is-contradiction-row(derived)
+    case none
+      back false
+
+# exact Chvatal-Gomory cut: divide all coefficients by `divisor > 0` and round bound down.
+# Refused on rational-domain rows and on strict rows.
+task apply-gomory-cut-exact
+  take inner-row, like sparse-row
+  take divisor, like big-integer
+
+  like maybe, like sparse-row
+
+  mark private
+
+  save zero, big-zero-value()
+
+  fork test, or(not(is-integer-domain(inner-row/domain)), inner-row/strict)
+    hold
+      back make none
+  fork test, is-maximum(big-compare(divisor, zero), 0)
+    hold
+      back make none
+  save next-terms, make hash
+
+  walk inner-row/terms/keys()
+    take variable
+    save coefficient, inner-row/terms/get(variable)
+    fork test, is-unequal(big-compare(big-remainder(coefficient, divisor), zero), 0)
+      hold
+        back make none
+    save divided, big-divide(coefficient, divisor)
+    fork test, is-unequal(big-compare(divided, zero), 0)
+      hold
+        save next-terms/{variable}, divided
+  save floored, floor-divide-big(big-negate(inner-row/constant), divisor)
+
+  back
+    make some
+      make sparse-row
+        bind terms, next-terms
+        bind constant, big-negate(floored)
+        bind strict, false
+        bind domain, make row-domain/integer-domain
+
+# replay a tree-structured exact BigInt cutting-plane and integer-split derivation
+task replay-cutting-plane-exact
+  take derivation, like cutting-plane-step
+  take inputs, like list, like sparse-row
+  take depth, like number
+
+  like maybe, like sparse-row
+
+  fork test, is-above(depth, 10000)
+    hold
+      back make none
+  save zero, big-zero-value()
+
+  sift derivation
+    case load-input
+      fork test, or(is-below(row-index, 0), is-minimum(row-index, inputs/length))
+        hold
+          back make none
+      save loaded, get(inputs, row-index)
+      back
+        make some
+          make sparse-row
+            bind terms, clean-sparse-terms(loaded/terms)
+            bind constant, loaded/constant
+            bind strict, loaded/strict
+            bind domain, loaded/domain
+    case combine-rows
+      fork test
+        or is-maximum(big-compare(first-weight, zero), 0)
+          is-maximum(big-compare(second-weight, zero), 0)
+        hold
+          back make none
+      save left-result, replay-cutting-plane-exact(first, inputs, add(depth, 1))
+      save right-result, replay-cutting-plane-exact(second, inputs, add(depth, 1))
+      sift left-result
+        case some
+          link left-row
+          sift right-result
+            case some
+              link right-row
+              save combined-terms, make hash
+              save combined-terms, accumulate-scaled-terms(combined-terms, left-row/terms, first-weight)
+              save combined-terms, accumulate-scaled-terms(combined-terms, right-row/terms, second-weight)
+              save combined-constant
+                big-add
+                  big-multiply(first-weight, left-row/constant)
+                  big-multiply(second-weight, right-row/constant)
+              save combined-strict, or(left-row/strict, right-row/strict)
+              save combined-domain, combine-domains(left-row/domain, right-row/domain)
+              back
+                make some
+                  make sparse-row
+                    bind terms, combined-terms
+                    bind constant, combined-constant
+                    bind strict, combined-strict
+                    bind domain, combined-domain
+            case none
+              back make none
+        case none
+          back make none
+    case gomory-cut
+      save inner-result, replay-cutting-plane-exact(inner, inputs, add(depth, 1))
+      sift inner-result
+        case some
+          link inner-row
+          back apply-gomory-cut-exact(inner-row, divisor)
+        case none
+          back make none
+    case integer-split
+      fork test, not(all-integer-domain(inputs))
+        hold
+          back make none
+      save low-terms, make hash
+      save high-terms, make hash
+      walk terms/keys()
+        take variable
+        save coefficient, terms/get(variable)
+        fork test, is-unequal(big-compare(coefficient, zero), 0)
+          hold
+            save low-terms/{variable}, coefficient
+            save high-terms/{variable}, big-negate(coefficient)
+      save low-row
+        make sparse-row
+          bind terms, low-terms
+          bind constant, big-negate(bound)
+          bind strict, false
+          bind domain, make row-domain/integer-domain
+      save high-row
+        make sparse-row
+          bind terms, high-terms
+          bind constant, big-add(bound, big-one-value())
+          bind strict, false
+          bind domain, make row-domain/integer-domain
+      save low-inputs, make list
+      save high-inputs, make list
+      walk inputs
+        take existing
+        push(low-inputs, existing)
+        push(high-inputs, existing)
+      push(low-inputs, low-row)
+      push(high-inputs, high-row)
+      save low-result, replay-cutting-plane-exact(low-branch, low-inputs, add(depth, 1))
+      sift low-result
+        case none
+          back make none
+        case some
+          link derived-low
+          fork test, not(is-contradiction-row(derived-low))
+            hold
+              back make none
+      save high-result, replay-cutting-plane-exact(high-branch, high-inputs, add(depth, 1))
+      sift high-result
+        case none
+          back make none
+        case some
+          link derived-high
+          fork test, not(is-contradiction-row(derived-high))
+            hold
+              back make none
+      back
+        make some
+          make sparse-row
+            bind terms, make hash
+            bind constant, big-one-value()
+            bind strict, false
+            bind domain, make row-domain/integer-domain
+
+# verify an exact cutting-plane derivation refutes `inputs`
+task verify-cutting-plane-exact
+  take inputs, like list, like sparse-row
+  take derivation, like cutting-plane-step
+
+  like boolean
+
+  sift replay-cutting-plane-exact(derivation, inputs, 0)
+    case some
+      link derived
+      back is-contradiction-row(derived)
+    case none
+      back false
+
+# negate a non-strict goal row `L(x) + g_0 <= 0` for refutation:
+# - when `system-domain` is integer: `-L(x) + (1 - g_0) <= 0` (exact over Z)
+# - when `system-domain` is rational: `-L(x) - g_0 < 0` (strict over Q, no +1 tightening)
+task negate-goal-row
+  take goal, like sparse-row
+  take system-domain, like row-domain
+
+  like sparse-row
+
+  save zero, big-zero-value()
+  save negated-terms, make hash
+
+  walk goal/terms/keys()
+    take variable
+    save coefficient, goal/terms/get(variable)
+    fork test, is-unequal(big-compare(coefficient, zero), 0)
+      hold
+        save negated-terms/{variable}, big-negate(coefficient)
+  fork test, is-integer-domain(system-domain)
+    hold
+      back
+        make sparse-row
+          bind terms, negated-terms
+          bind constant, big-add(big-negate(goal/constant), big-one-value())
+          bind strict, false
+          bind domain, make row-domain/integer-domain
+  back
+    make sparse-row
+      bind terms, negated-terms
+      bind constant, big-negate(goal/constant)
+      bind strict, true
+      bind domain, make row-domain/rational-domain
+
+# replay a flat sequence of replay steps against `initial-rows`; valid iff every step
+# succeeds and the final derived row is a contradiction
+task replay-step-sequence
+  take initial-rows, like list, like sparse-row
+  take steps, like list, like replay-step
+  take depth, like number
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-above(depth, 100), is-equal(steps/length, 0))
+    hold
+      back false
+  save rows, make list
+
+  walk initial-rows
+    take existing
+    push(rows, existing)
+  save last-derived, make none
+
+  walk steps
+    take current-step
+    sift current-step
+      case farkas-combine
+        sift combine-farkas-rows(rows, multipliers)
+          case some
+            link derived
+            push(rows, derived)
+            save last-derived, make some, derived
+          case none
+            back false
+      case gomory-cut-step
+        fork test, or(is-below(source-index, 0), is-minimum(source-index, rows/length))
+          hold
+            back false
+        save target-row, get(rows, source-index)
+        sift apply-gomory-cut-exact(target-row, divisor)
+          case some
+            link derived
+            push(rows, derived)
+            save last-derived, make some, derived
+          case none
+            back false
+      case integer-split-refutation
+        fork test, not(all-integer-domain(rows))
+          hold
+            back false
+        save low-terms, terms-from-entries(terms)
+        save high-terms, make hash
+        walk low-terms/keys()
+          take variable
+          save high-terms/{variable}, big-negate(low-terms/get(variable))
+        save low-row
+          make sparse-row
+            bind terms, low-terms
+            bind constant, big-negate(bound)
+            bind strict, false
+            bind domain, make row-domain/integer-domain
+        save high-row
+          make sparse-row
+            bind terms, high-terms
+            bind constant, big-add(bound, big-one-value())
+            bind strict, false
+            bind domain, make row-domain/integer-domain
+        save low-rows, make list
+        save high-rows, make list
+        walk rows
+          take existing
+          push(low-rows, existing)
+          push(high-rows, existing)
+        push(low-rows, low-row)
+        push(high-rows, high-row)
+        fork test, not(replay-step-sequence(low-rows, low-steps, add(depth, 1)))
+          hold
+            back false
+        fork test, not(replay-step-sequence(high-rows, high-steps, add(depth, 1)))
+          hold
+            back false
+        save contradiction
+          make sparse-row
+            bind terms, make hash
+            bind constant, big-one-value()
+            bind strict, false
+            bind domain, make row-domain/integer-domain
+        push(rows, contradiction)
+        save last-derived, make some, contradiction
+  sift last-derived
+    case some
+      link final-row
+      back is-contradiction-row(final-row)
+    case none
+      back false
+
+# verify a self-contained proof replay artifact end-to-end:
+# 1. `interface-digest` must be non-empty and match `expected-interface-digest`.
+# 2. `goal` must be non-strict (`<= 0`).
+# 3. `system-domain` is integer iff every hypothesis and `goal` is integer-domain;
+#    otherwise rational-domain (preventing mixed-domain integer tightening forgery).
+# 4. Replaying `certificate-steps` over `[hypotheses..., negate-goal-row(goal, system-domain)]`
+#    must terminate in an exact contradiction.
+task verify-replay-artifact-exact
+  take artifact, like replay-artifact
+  take expected-interface-digest, like text
+
+  like boolean
+
+  fork test, or(is-equal(expected-interface-digest, ''), is-unequal(artifact/interface-digest, expected-interface-digest))
+    hold
+      back false
+  fork test, artifact/goal/strict
+    hold
+      back false
+  save system-domain, artifact/goal/domain
+
+  walk artifact/hypotheses
+    take hypothesis
+    save system-domain, combine-domains(system-domain, hypothesis/domain)
+  save refutation-rows, make list
+
+  walk artifact/hypotheses
+    take hypothesis
+    push
+      refutation-rows
+      make sparse-row
+        bind terms, clean-sparse-terms(hypothesis/terms)
+        bind constant, hypothesis/constant
+        bind strict, hypothesis/strict
+        bind domain, hypothesis/domain
+  push(refutation-rows, negate-goal-row(artifact/goal, system-domain))
+  back replay-step-sequence(refutation-rows, artifact/certificate-steps, 0)
+
+task compare-variable-names
+  take left, like text
+  take right, like text
+
+  like ordering
+
+  mark private
+
+  back from-texts(left, right)
+
+task canonical-row-text
+  take current, like sparse-row
+
+  like text
+
+  mark private
+
+  save cleaned, clean-sparse-terms(current/terms)
+  save names, sort(cleaned/keys(), compare-variable-names)
+  save entries, make list
+
+  walk names
+    take variable
+    save coefficient, cleaned/get(variable)
+    push(entries, '{variable}={coefficient/text()}')
+  save domain-tag, 'rational'
+
+  fork test, is-integer-domain(current/domain)
+    hold
+      save domain-tag, 'integer'
+  save relation-tag, '<='
+
+  fork test, current/strict
+    hold
+      save relation-tag, '<'
+  save joined-entries, join(entries, ',')
+  back '{domain-tag}:{relation-tag}:{joined-entries}|{current/constant/text()}'
+
+# compute a canonical 32-hex SHA-256 digest of a replay artifact's statement and interface
+task replay-artifact-digest
+  take artifact, like replay-artifact
+
+  like text
+
+  save parts, make list
+  push(parts, 'replay-v1')
+  push(parts, artifact/interface-digest)
+
+  walk artifact/hypotheses
+    take hypothesis
+    push(parts, canonical-row-text(hypothesis))
+  push(parts, 'goal')
+  push(parts, canonical-row-text(artifact/goal))
+  back substring(digest-sha256-text(join(parts, '|')), 0, 32)

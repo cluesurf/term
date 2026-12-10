@@ -56,6 +56,7 @@ load ./node
   find type-index
   find match-case
   find expression-type
+  find expression-span
 
 load ./swift-names
   find escape
@@ -141,6 +142,13 @@ load ../term/quote
 load ./frames
   find frames-of
   find raise-frames
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-statement-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what the face hands in ----
 # a form held by node class (swift.ts `nodeClasses`): its payload case, the class's
@@ -562,6 +570,9 @@ form swift-state
     like hash
       like text
       like text
+  # proof-driven overflow and bounds elision state
+  link elision, like elision-facts
+  link top-elision-constants, like list, like statement
 
 task new-swift-state
   take needs
@@ -614,6 +625,8 @@ task new-swift-state
       bind parallel-lock, ''
       bind parallel-index, ''
       bind parallel-slots, make hash
+      bind elision, empty-elision-facts()
+      bind top-elision-constants, make list
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task swift-is-erased-record-type
@@ -2680,7 +2693,7 @@ task emit-expr
       # literal is folded by swiftc
       fork test
         and and(is-equal(op, '-'), is-equal(kind-of-node(operand), 'number'))
-          and(not(st/unchecked-ints), not(is-integer-literal(operand)))
+          and(and(not(st/unchecked-ints), not(is-integer-literal(operand))), not(is-arith-elided(st/elision, expression-span(node))))
         hold
           back need(st, 'stop', 'termNegate({operand-text})')
       back '{op}{operand-text}'
@@ -2910,11 +2923,12 @@ task emit-binary
             hold
               back '(!{compared})'
           back compared
+      save elided-arith, is-arith-elided(st/elision, expression-span(node))
       save arithmetic
         and or(or(is-equal(op, '+'), is-equal(op, '-')), is-equal(op, '*'))
           and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number'))
-      # a counted step the range fact proved cannot overflow is the wrapping `&+`
-      fork test, and(arithmetic, facts/is-proven(node))
+      # a counted step or proof-elided operation proven not to overflow uses `&+`
+      fork test, and(arithmetic, or(facts/is-proven(node), elided-arith))
         hold
           back '({mark}{left-text} &{op} {right-text})'
       # in a task's unchecked copy every integer `+`, `-` and `*` is proven inside
@@ -2943,7 +2957,7 @@ task emit-binary
       fork test
         and
           and(or(is-equal(op, '/'), is-equal(op, '%')), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number')))
-          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(right)))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), and(not(is-safe-divisor(right)), not(elided-arith)))
         hold
           mark-need(st, 'stop')
           save int-ty, swift-type(expression-type(node), st, facts)
@@ -3283,7 +3297,13 @@ task emit-call
       sift collection-call(callee)
         case some
           link operation
-          back collection-expr(operation, args, field-scope, st, facts)
+          back
+            collection-expr operation
+              args
+              is-index-elided(st/elision, expression-span(node))
+              field-scope
+              st
+              facts
         case none
           save nothing, 0
       # a host string method lowers to the code-point text runtime
@@ -3669,6 +3689,7 @@ task string-expr
 task collection-expr
   take op, like collection-op
   take args, like list, like expression
+  take elided-index, like boolean
   take field-scope
     like hash
       like text
@@ -3745,7 +3766,9 @@ task collection-expr
       back '{target}.popping()'
   fork test, or(is-equal(name, 'at'), is-equal(name, 'get'))
     hold
-      fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+      fork test
+        and and(can-throw, has-elem)
+          and(is-equal(st/fast-loops/length, 0), not(elided-index))
         hold
           mark-need(st, 'exception')
           save read-arr-ty, '[{elem-type-text}]'
@@ -3759,12 +3782,15 @@ task collection-expr
       fork test, target-contiguous
         hold
           fork test
-            and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+            and and(can-throw, has-elem)
+              and(is-equal(st/fast-loops/length, 0), not(elided-index))
             hold
               mark-need(st, 'exception')
               back '(try (\{ (__a: inout ContiguousArray<{elem-type-text}\>, __i: Int, __v: {elem-type-text}) throws in if __i < 0 || __i >= __a.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\(__a.count)"], base: nil) \}; __a[__i] = __v \})(&{target}, {first}, {second}))'
           back '(\{ () in {target}[{first}] = {second} \})()'
-      fork test, and(and(can-throw, has-elem), is-equal(st/fast-loops/length, 0))
+      fork test
+        and and(can-throw, has-elem)
+          and(is-equal(st/fast-loops/length, 0), not(elided-index))
         hold
           mark-need(st, 'exception')
           back '(try (\{ (__l: SeedList<{elem-type-text}\>, __i: Int, __v: {elem-type-text}) throws in if __i < 0 || __i >= __l.data.count \{ throw TermException(host: "@term/base", form: "defect", note: "Invalid", code: "", time: 0, link: ["thing": "a list write at \\(__i) of \\(__l.data.count)"], base: nil) \}; __l.storing(__i, __v) \})({target}, {first}, {second}))'
@@ -4485,7 +4511,7 @@ task emit-member
           fork test
             and
               and(not(was-writing), is-equal(kind-of-node(member-target), 'array'))
-              and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0))
+              and(and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0)), not(is-index-elided(st/elision, expression-span(node))))
             hold
               save elem-ty
                 swift-type(element-of(expression-type(member-target)), st, facts)
@@ -4528,7 +4554,7 @@ task emit-member
               facts
           fork test
             and not(st/writing-target)
-              and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0))
+              and(and(or(st/current-throws, is-above(st/guard-depth, 0)), is-equal(st/fast-loops/length, 0)), not(is-index-elided(st/elision, expression-span(node))))
             hold
               save elem-ty
                 swift-type(element-of(expression-type(member-target)), st, facts)
@@ -7646,6 +7672,10 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
+      save previous-elision, st/elision
+      fork test, is-equal(depth, 0)
+        hold
+          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       save generics, generic-clause(node, st, facts)
       save escaping, escaping-params(node)
       save lend, make hash
@@ -7890,6 +7920,7 @@ task emit-function
       save st/slot-names, previous-slots
       save st/current-fn, previous-fn
       save st/erased-vars, previous-erased-vars
+      save st/elision, previous-elision
       save fresh, st/emitting-fresh
       save st/emitting-fresh, previous-fresh
       # a task answering a fresh list answers the plain array
@@ -8252,6 +8283,9 @@ task emit-statement-in
 
   sift node
     case let
+      fork test, is-equal(depth, 0)
+        hold
+          push(st/top-elision-constants, node)
       back emit-let(node, field-scope, st, facts)
     case assign
       back emit-assign(node, field-scope, st, facts)

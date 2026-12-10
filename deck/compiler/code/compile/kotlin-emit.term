@@ -55,6 +55,7 @@ load ./node
   find match-case
   find generic-param
   find expression-type
+  find expression-span
   find binary-op
   find assign-op
   find unary-op
@@ -153,6 +154,13 @@ load ./frames
   find frames-of
   find raise-frames
   find passes-raise
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what the face hands in ----
 # one bound a loop's guard checks (ir/facts/bounds.ts `BoundCheck`): `base + offset`
@@ -595,6 +603,9 @@ form kotlin-state
       like hash
         like number
         like text
+  # proof-driven overflow and bounds elision state (lazy, computed once per program)
+  link elision-ready, like boolean
+  link elision, like elision-facts
 
 task new-kotlin-state
   like kotlin-state
@@ -641,6 +652,8 @@ task new-kotlin-state
       bind emitted-extensions, make hash
       bind emitted-adapters, make hash
       bind bounded-params, make hash
+      bind elision-ready, false
+      bind elision, empty-elision-facts()
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task kt-is-erased-record-type
@@ -2818,6 +2831,21 @@ task fill-item-ok
       back true
     miss back false
 
+# lazily compute proof-elide facts once per emitted program
+task elision-of
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like elision-facts
+
+  mark private
+
+  fork test, not(st/elision-ready)
+    hold
+      save st/elision, compute-elision-facts(facts/program)
+      save st/elision-ready, true
+  back st/elision
+
 # whether an expression is proven inside [0, 2147483647] by interval analysis, safe
 # for `.toInt()` without `Math.toIntExact`
 task is-proven-int
@@ -3059,8 +3087,8 @@ task kt-expr
       link operand
       # `-Long.MIN_VALUE` is MIN_VALUE again on the JVM: termNegate stops instead
       fork test
-        and is-equal(to-text(unary-op), '-')
-          is-equal(expression-kind(operand), 'number')
+        and and(is-equal(to-text(unary-op), '-'), is-equal(expression-kind(operand), 'number'))
+          not(is-arith-elided(elision-of(st, facts), expression-span(node)))
         hold
           needs-add('stop', st)
           back 'termNegate({long-of(operand, st, facts)})'
@@ -3205,6 +3233,7 @@ task kt-binary
       # program stops: `Math.*Exact` throws
       # past i64 it is a STOP (TermStop, an Error no guard catches), never a Term
       # exception (D15)
+      save elided-arith, is-arith-elided(elision-of(st, facts), expression-span(node))
       save exact, ''
       fork test, is-equal(op-text, '+')
         hold
@@ -3217,7 +3246,7 @@ task kt-binary
           save exact, 'termMultiply'
       fork test
         and and(is-unequal(exact, ''), numbers)
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           needs-add('stop', st)
           back '{exact}({long-of(left, st, facts)}, {long-of(right, st, facts)})'
@@ -3225,7 +3254,7 @@ task kt-binary
       # backend does
       fork test, and(is-equal(op-text, '/'), numbers)
         hold
-          fork test, or(st/unchecked-ints, facts/is-proven(node))
+          fork test, or(or(st/unchecked-ints, facts/is-proven(node)), elided-arith)
             hold
               back '({long-of(left, st, facts)} / {long-of(right, st, facts)})'
           needs-add('exception', st)
@@ -3237,7 +3266,7 @@ task kt-binary
       # a remainder by an unproven divisor raises the `defect` a division does
       fork test
         and and(is-equal(op-text, '%'), numbers)
-          and(not(st/unchecked-ints), not(facts/is-proven(node)))
+          and(and(not(st/unchecked-ints), not(facts/is-proven(node))), not(elided-arith))
         hold
           needs-add('exception', st)
           needs-add('divide', st)
@@ -3474,7 +3503,12 @@ task kt-call
       sift collection-call(call-callee)
         case some
           link operation
-          back kt-collection(operation, call-args, st, facts)
+          back
+            kt-collection operation
+              call-args
+              is-index-elided(elision-of(st, facts), expression-span(node))
+              st
+              facts
         case none
           save nothing, 0
       # a host string method lowers to TermText
@@ -3796,6 +3830,7 @@ task crossed-at
 task kt-collection
   take op, like collection-op
   take args, like list, like expression
+  take elided-index, like boolean
   take st, like kotlin-state
   take facts, like kotlin-facts
 
@@ -3863,20 +3898,31 @@ task kt-collection
     hold
       save idx-text, arg-at(arg, 0)
       save idx-narrow, 'Math.toIntExact({idx-text})'
-      fork test, is-above(args/length, 0)
+      fork test, elided-index
         hold
-          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+          save idx-narrow, to-int-expr(idx-text)
+        miss
+          fork test, is-above(args/length, 0)
+            hold
+              save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
       fork test, target-unboxed
         hold
+          fork test, elided-index
+            hold
+              back '{target}.data[{idx-narrow}]'
           back '{target}.getLong({idx-narrow})'
       back '{target}[{idx-narrow}]'
   fork test, is-equal(name, 'set')
     hold
       save idx-text, arg-at(arg, 0)
       save idx-narrow, 'Math.toIntExact({idx-text})'
-      fork test, is-above(args/length, 0)
+      fork test, elided-index
         hold
-          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+          save idx-narrow, to-int-expr(idx-text)
+        miss
+          fork test, is-above(args/length, 0)
+            hold
+              save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
       fork test, and(target-unboxed, is-above(args/length, 1))
         hold
           back 'kotlin.run \{ {target}.setLong({idx-narrow}, {long-of(get(args, 1), st, facts)}) \}'
@@ -4926,11 +4972,12 @@ task kt-member
           save inside
             and is-above(st/int-lists/length, 0)
               has-text(st/int-lists, key-or-empty(member-target))
+          save elided-index, is-index-elided(elision-of(st, facts), expression-span(node))
           save index-text, kt-expr(index-node, st, facts)
           save narrowed, index-text
           fork test, is-equal(expression-kind(member-target), 'array')
             hold
-              fork test, or(inside, is-proven-int(index-node, st, facts))
+              fork test, or(or(inside, elided-index), is-proven-int(index-node, st, facts))
                 hold
                   save narrowed, to-int-expr(index-text)
                 miss
@@ -4941,7 +4988,7 @@ task kt-member
             or owned-path(member-target, facts)
               and(is-unequal(target-name, ''), st/unboxed-longs/has(target-name))
             hold
-              fork test, inside
+              fork test, or(inside, elided-index)
                 hold
                   back '{kt-target(member-target, st, facts)}.data[{narrowed}]'
               back '{kt-target(member-target, st, facts)}.getLong({narrowed})'
