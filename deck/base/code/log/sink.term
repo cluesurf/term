@@ -1,45 +1,259 @@
-mark draft
+# Composable log sinks: stream (pretty/minimal/quiet/json/otel), browser
+# DevTools, bounded in-memory capture, level filtering, fan-out combinators,
+# and custom handlers with graceful degradation.
+mark stable
 
-# SHELVED 2026-10-02 (base-v1-0019): a stub with no native. It declared tasks that
-# bound nothing, so a call built clean and
-# threw `stub` at run time; out of the build until it has bodies.
-form sink
-  link dock
+load @term/base/list
+  find list
 
-task console
-  take format, like text
-    fall text 'text'
+load @term/base/log/event
+  find level-rank
+  find log-event
+  find log-level
+  find log-mode
+
+load @term/base/log/render
+  find render-browser-payload
+  find render-event
+
+load @term/base/native/{platform}/log
+  find write-browser-event
+  find write-line
+
+form memory-store
+  mark shared
+  link events, like list, like log-event
+  link max-size, like number
+  link dropped, like number
+
+form log-sink
+  case stream
+    link mode, like log-mode
+    link color, like boolean
+    link show-stdlib-frames, like boolean
+    link stream-name, like text
+  case browser
+  case memory
+    link store, like memory-store
+  case filter
+    link inner, like log-sink
+    link minimum, like log-level
+    link maximum, like log-level
+  case combine
+    link sinks, like list, like log-sink
+  case custom
+    link handler
+      like task
+        take event, like log-event
+        like void
+        halt failure
+
+task make-memory-store
+  take max-size, like number
+
+  like memory-store
+
+  save items, like list, like log-event
+    make list
+
+  back
+    make memory-store
+      bind events, items
+      bind max-size, max-size
+      bind dropped, code 0
+
+task memory-store-push
+  take store, like memory-store
+  take event, like log-event
+
+  like void
+
+  save existing, store/events
+  fork test, and(is-above(store/max-size, 0), is-minimum(existing/length, store/max-size))
+    hold
+      save keep-from, add(subtract(existing/length, store/max-size), 1)
+      save trimmed, existing/slice(keep-from, existing/length)
+      trimmed/push(event)
+      save store/events, trimmed
+      save store/dropped, add(store/dropped, keep-from)
+    miss
+      existing/push(event)
+
+task memory-store-events
+  take store, like memory-store
+
+  like list, like log-event
+
+  back store/events/copy()
+
+task memory-store-dropped
+  take store, like memory-store
+
+  like number
+
+  back store/dropped
+
+task memory-store-clear
+  take store, like memory-store
+
+  like void
+
+  save empty, like list, like log-event
+    make list
+  save store/events, empty
+  save store/dropped, code 0
+
+# ---- sink constructors ----
+
+task stream-sink
+  take mode, like log-mode
   take color, like boolean
-    fall true
+  take show-stdlib-frames, like boolean
+  take stream-name, like text
 
-  like sink
+  like log-sink
 
-task file
-  take path, like text
-  take format, like text
-    fall text 'json'
-  take rotate, like boolean
-    fall false
-  take max-size, like size
-    fall 10485760
+  back
+    make stream
+      bind mode, mode
+      bind color, color
+      bind show-stdlib-frames, show-stdlib-frames
+      bind stream-name, stream-name
 
-  like sink
+task browser-sink
+  like log-sink
 
-task filter
-  take sink, like sink
-  take minimum, like text
-    fall text 'trace'
-  take maximum, like text
-    fall text 'fatal'
+  back make browser
 
-  like sink
+task memory-sink-of
+  take store, like memory-store
 
-task combine
-  take sinks, like list
+  like log-sink
 
-  like sink
+  back make memory, bind store, store
 
-task make
-  take handler, like task
+task filter-sink
+  take inner, like log-sink
+  take minimum, like log-level
+  take maximum, like log-level
 
-  like sink
+  like log-sink
+
+  back
+    make filter
+      bind inner, inner
+      bind minimum, minimum
+      bind maximum, maximum
+
+task combine-sinks
+  take sinks, like list, like log-sink
+
+  like log-sink
+
+  back make combine, bind sinks, sinks
+
+task custom-sink
+  take handler
+    like task
+      take event, like log-event
+      like void
+      halt failure
+
+  like log-sink
+
+  back make custom, bind handler, handler
+
+task memory-sink-events
+  take sink, like log-sink
+
+  like list, like log-event
+
+  sift sink
+    case memory
+      link store
+      back memory-store-events(store)
+    miss
+      save empty, like list, like log-event
+        make list
+      back empty
+
+task memory-sink-dropped
+  take sink, like log-sink
+
+  like number
+
+  sift sink
+    case memory
+      link store
+      back memory-store-dropped(store)
+    miss
+      back code 0
+
+task memory-sink-clear
+  take sink, like log-sink
+
+  like void
+
+  sift sink
+    case memory
+      link store
+      memory-store-clear(store)
+    miss
+      save keep, sink
+      read keep
+
+# ---- delivery with graceful degradation ----
+
+task deliver-to-sink
+  take sink, like log-sink
+  take event, like log-event
+
+  like void
+
+  sift sink
+    case stream
+      link mode
+      link color
+      link show-stdlib-frames
+      link stream-name
+      save rendered, render-event(event, mode, color, show-stdlib-frames)
+      fork test, is-unequal(rendered, '')
+        hold
+          fork
+            mark unsafe
+            write-line(stream-name, rendered)
+          halt take
+            take failure
+            read failure
+    case browser
+      save payload, render-browser-payload(event)
+      fork
+        mark unsafe
+        write-browser-event(payload)
+      halt take
+        take failure
+        read failure
+    case memory
+      link store
+      memory-store-push(store, event)
+    case filter
+      link inner
+      link minimum
+      link maximum
+      save rank, level-rank(event/level)
+      fork test, and(is-minimum(rank, level-rank(minimum)), is-maximum(rank, level-rank(maximum)))
+        hold
+          deliver-to-sink(inner, event)
+    case combine
+      link sinks
+      walk sinks
+        take branch
+        deliver-to-sink(branch, event)
+    case custom
+      link handler
+      fork
+        mark unsafe
+        call handler, read event
+      halt take
+        take failure
+        read failure

@@ -33,6 +33,15 @@ load @term/base/text/string
   find starts-with
   find replace
 
+load @term/base/log/event
+  find log-error
+  find no-log-error
+
+load ./logging
+  find begin-http-request-scope
+  find end-http-request-scope
+  find make-http-log-error
+
 # one repeated or extra response header pair (used for multi-value headers such as
 # multiple `Set-Cookie` lines)
 form header-pair
@@ -508,13 +517,23 @@ task bind-params
             call get, read(segments), read spec/index
   send back, read into
 
-# find the matching handler and call it with the request + bound params; 404 when
-# nothing matches. O(path-depth).
-task handle-request
+# Internal dispatch result carrying the response plus any caught handler error
+# for standardized request logging.
+form dispatch-outcome
+  mark hide
+  link answer, like response
+  link failure, like maybe, like log-error
+
+# Match `request` in the trie and run its handler without creating a request
+# logging scope. Used by async transports (`serve`) that manage their own async
+# request logging and context boundary.
+task dispatch-route-outcome
+  mark private
+
   take server, like server
   take request, like request
 
-  like response
+  like dispatch-outcome
 
   save segments, call split, read(request/path), text '/'
 
@@ -533,18 +552,58 @@ task handle-request
         make response
           bind status, code 500
           bind body, text 'internal error'
+      save failure, call no-log-error
       fork
         mark unsafe
         save answered, call found/value/handle, read(request), read params
       halt take
         take problem
-        save skip, code 0
-      send back, read answered
+        save failure
+          make some
+            bind value
+              call make-http-log-error, read(problem/form), read(problem/code), read problem/note
+      send back
+        make dispatch-outcome
+          bind answer, read answered
+          bind failure, read failure
     case none
       send back
-        make response
-          bind status, code 404
-          bind body, text 'not found'
+        make dispatch-outcome
+          bind answer
+            make response
+              bind status, code 404
+              bind body, text 'not found'
+          bind failure, call no-log-error
+
+# Match and invoke a route handler without opening a request logging scope.
+task dispatch-route
+  take server, like server
+  take request, like request
+
+  like response
+
+  save outcome, call dispatch-route-outcome, read(server), read request
+  send back, read outcome/answer
+
+# Find the matching handler and call it with the request + bound params inside
+# an automatic HTTP request context and standardized `@term/base/log` access
+# log; 404 when nothing matches. O(path-depth).
+task handle-request
+  take server, like server
+  take request, like request
+
+  like response
+
+  save request-scope, call begin-http-request-scope, read request/headers
+  save outcome, call dispatch-route-outcome, read(server), read request
+  call end-http-request-scope
+    read request-scope
+    read request/method
+    read request/path
+    read outcome/answer/status
+    read request/headers
+    read outcome/failure
+  send back, read outcome/answer
 
 # shallow-copy a text header hash so helpers never mutate a caller's response
 # headers in place
