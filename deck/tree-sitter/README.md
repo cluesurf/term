@@ -2,7 +2,7 @@
 
 Tree-sitter grammar for the [Term](https://term.surf) (`.term` and `.tree`) programming language.
 
-Supports indentation-scoped blocks via a zero-UB C99 external scanner (`src/scanner.c`), `<...>` text literals with `{expr}` interpolation and escapes, raw/multiline `<<...>>` literals, dot member access (`grid.cells`), slash paths (`/`, `@scope/pkg/path`, `./rel`, `/api/todos/:id`), inline calls, proofs (`have`, `must`, `rule`, `want`), declarative views (`view`), stylesheets (`look`, `face`), and package manifests (`deck`, `dock`, `hook`).
+Supports indentation-scoped blocks via a zero-UB C99 external scanner (`src/scanner.c`), single-quoted text literals (`'...'`) with `{expr}` interpolation and backslash escapes, indented multiline `text` / `role text` blocks, `<...>` and raw `<<...>>` literals, embedded host language blocks (`role rust`, `role typescript`, `role sql`, `role css`, `role html`, `role markdown`, `role python`, `role shell`, `role code(...)`) with injections, built-in grammar scopes (`math`, `query`, `pattern`, `glob`, `schedule`, `$...$`), dot member access (`grid.cells.length`, `user.name`, `matrix.0.1`, `table.{key}`, `a.b(x).c(y)`, `user.name?`, `make statement.dock`), slash paths for imports, routes, and globs (`/`, `./rel`, `../parent`, `@scope/pkg/path`, `/api/todos/:id`, `@/book/**/(code|view)/**/*.term`, `**/*.term`), inline calls, proofs (`have`, `must`, `rule`, `want`), declarative views (`view`), stylesheets (`look`, `face`), package manifests (`deck`, `dock`, `hook`), and six query files (`highlights.scm`, `indents.scm`, `folds.scm`, `locals.scm`, `injections.scm`, `tags.scm`).
 
 ## Development
 
@@ -87,7 +87,7 @@ Then run `hx --grammar fetch && hx --grammar build`.
 
 ### GitHub Linguist
 
-The grammar declares scope `source.tree` and file extensions `.term` and `.tree` in `tree-sitter.json` and `package.json`, with query paths for `highlights.scm`, `indents.scm`, `locals.scm`, `folds.scm`, and `injections.scm`.
+The grammar declares scope `source.tree` and file extensions `.term` and `.tree` in `tree-sitter.json` and `package.json`, with query paths for `highlights.scm`, `indents.scm`, `locals.scm`, `folds.scm`, `injections.scm`, and `tags.scm`.
 
 ## License
 

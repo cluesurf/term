@@ -1,4 +1,4 @@
-; Term (.tree) syntax highlighting queries
+; Term (.term and .tree) syntax highlighting queries
 ; Matches Term's clean non-italic semantic palette across GitHub Linguist, Zed, Neovim, and Helix.
 
 ; ---- Comments ----
@@ -36,14 +36,26 @@
   "{{" @punctuation.special
   "}}" @punctuation.special)
 
+; ---- Member access, paths & route parameters ----
+
+(member_expression "." @punctuation.delimiter)
+(member_expression "?." @operator)
+(member_expression "?" @operator)
+(member_expression property: (identifier) @property)
+
+(path_expression "/" @operator)
+(path_expression "./" @operator)
+(path_expression "../" @operator)
+(path_expression "**/" @operator)
+(path_expression "*/" @operator)
+(path_expression "@" @punctuation.special)
+(glob_segment) @string.special
+(route_parameter) @variable.parameter
+
 ; ---- Generic statement & call heads (placed before specific keyword overrides) ----
 
 (statement
   head: (identifier) @function.call)
-
-(statement
-  head: (path_expression
-    property: (identifier) @function.method.call))
 
 (statement
   head: (member_expression
@@ -51,10 +63,6 @@
 
 (call_expression
   function: (identifier) @function.call)
-
-(call_expression
-  function: (path_expression
-    property: (identifier) @function.method.call))
 
 (call_expression
   function: (member_expression
@@ -70,6 +78,12 @@
 
 (mask_declaration "mask" @keyword.type)
 (mask_declaration name: (identifier) @type.definition)
+
+(suit_declaration "suit" @keyword.type)
+(suit_declaration name: (identifier) @type)
+
+(band_declaration "band" @keyword.type)
+(band_declaration name: (identifier) @type.definition)
 
 (wear_declaration "wear" @keyword.type)
 (wear_declaration name: (identifier) @type)
@@ -88,6 +102,9 @@
 
 (rule_declaration "rule" @keyword.conditional)
 (rule_declaration name: (identifier) @function)
+
+(fact_declaration "fact" @keyword.conditional)
+(fact_declaration name: (identifier) @function)
 
 (test_declaration "test" @keyword)
 (test_declaration name: (identifier) @function)
@@ -109,9 +126,15 @@
 (mint_declaration "mint" @keyword.function)
 (mint_declaration name: (identifier) @function)
 
-; ---- Imports ----
+(sandbox_declaration "sandbox" @keyword.directive)
+(sandbox_declaration name: (identifier) @module)
+
+(allow_clause "allow" @keyword.directive)
+
+; ---- Imports & re-exports ----
 
 (load_statement "load" @keyword.import)
+(bear_statement "bear" @keyword.import)
 
 (find_statement "find" @keyword.import)
 (find_statement name: (identifier) @variable)
@@ -125,11 +148,15 @@
 ; ---- Control flow ----
 
 (fork_statement "fork" @keyword.conditional)
+(hold_statement "hold" @keyword.conditional)
+(miss_statement "miss" @keyword.conditional)
 (sift_statement "sift" @keyword.conditional)
 (walk_statement "walk" @keyword.repeat)
 (back_statement "back" @keyword.return)
+(halt_statement "halt" @keyword.return)
+(wait_statement "wait" @keyword)
 
-; ---- 3-role variables, parameters, types & fields ----
+; ---- Variables, parameters, types & fields ----
 
 (take_clause "take" @keyword)
 (take_clause name: (identifier) @variable.parameter)
@@ -138,7 +165,7 @@
 (like_clause type: (identifier) @type)
 (like_clause
   type: (identifier) @type.builtin
-  (#match? @type.builtin "^(text|number|boolean|void|list|hash|maybe|float|integer|bytes|rune|dynamic|task|self|name|view|form|term|seed|signal|world)$"))
+  (#match? @type.builtin "^(text|number|boolean|void|list|hash|maybe|result|float|integer|natural-number|size|bytes|rune|dynamic|unknown|task|self|name|view|form|term|seed|signal|world)$"))
 
 (link_clause "link" @keyword)
 (link_clause name: (identifier) @variable.member)
@@ -161,20 +188,16 @@
 ; ---- Secondary 4-letter Term keywords at statement & inline clause head ----
 
 (statement
-  head: (identifier) @keyword.conditional
-  (#match? @keyword.conditional "^(hold|miss)$"))
-
-(statement
   head: (identifier) @keyword.return
-  (#match? @keyword.return "^(halt|turn|next|send|give)$"))
+  (#match? @keyword.return "^(turn|next|send|give)$"))
 
 (statement
   head: (identifier) @keyword
-  (#match? @keyword "^(make|read|call|fall|need|note|boot|lock|loan|name|code|site|beam|slot|tell|lace|zone|skip|base|show|free|rest|stem|seed|role|risk|seek|suit|bear|kink|roll|wait|book|term|tone|tint|mill|twin|list|hash|line|pick|mesh|move|drop|seat|file|meet|cite|calm|melt|hint|fold|ease|bust|cast|hide|mold|tick|well|in)$"))
+  (#match? @keyword "^(make|read|call|fall|need|note|boot|lock|loan|name|code|site|beam|slot|tell|lace|zone|skip|base|show|free|rest|stem|seed|role|risk|seek|kink|roll|book|term|tone|tint|mill|twin|list|hash|line|pick|mesh|move|drop|seat|file|meet|cite|calm|melt|hint|fold|ease|bust|cast|hide|mold|tick|well|down|in)$"))
 
 (inline_clause
   head: (identifier) @keyword
-  (#match? @keyword "^(make|read|call|fall|need|note|loan|name|code|text|tint|back|role|hold|miss|list|hash|base)$"))
+  (#match? @keyword "^(make|read|call|fall|need|note|loan|name|code|text|tint|back|role|hold|miss|wait|halt|list|hash|base)$"))
 
 ; ---- Logical operators ----
 
@@ -185,15 +208,6 @@
 (call_expression
   function: (identifier) @keyword.operator
   (#match? @keyword.operator "^(and|or|not)$"))
-
-; ---- Paths & route parameters ----
-
-(path_expression "/" @operator)
-(path_expression "@" @punctuation.special)
-(path_expression property: (identifier) @property)
-(member_expression "." @punctuation.delimiter)
-(member_expression property: (identifier) @property)
-(route_parameter) @variable.parameter
 
 ; ---- Punctuation ----
 

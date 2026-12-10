@@ -1,4 +1,4 @@
-; Term (.tree) code folding regions
+; Term (.term and .tree) code folding regions
 
 [
   (deck_declaration)
@@ -8,17 +8,24 @@
   (look_declaration)
   (face_declaration)
   (rule_declaration)
+  (fact_declaration)
   (test_declaration)
   (hook_declaration)
   (dock_declaration)
   (mask_declaration)
+  (suit_declaration)
+  (band_declaration)
   (wear_declaration)
   (tree_declaration)
   (fuse_statement)
   (mine_declaration)
   (mint_declaration)
+  (sandbox_declaration)
   (load_statement)
+  (bear_statement)
   (fork_statement)
+  (hold_statement)
+  (miss_statement)
   (walk_statement)
   (sift_statement)
   (case_clause)

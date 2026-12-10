@@ -1,10 +1,10 @@
-; Term (.tree and .term) language injections
+; Term (.term and .tree) language injections
 
-; 1. SQL in `query(...)` and `role query` grammar literals
+; 1. SQL in `query(...)`, `role query`, and `role sql` blocks
 ((grammar_literal
   name: (identifier) @_lang
   body: (grammar_body) @injection.content)
-  (#eq? @_lang "query")
+  (#match? @_lang "^(query|sql)$")
   (#set! injection.language "sql"))
 
 ; 2. Typst math in `math(...)`, `role math`, and `$...$` shorthand
@@ -59,6 +59,12 @@
 ((grammar_literal
   name: (identifier) @_lang
   body: (grammar_body) @injection.content)
+  (#eq? @_lang "python")
+  (#set! injection.language "python"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
   (#eq? @_lang "json")
   (#set! injection.language "json"))
 
@@ -77,5 +83,35 @@
 ((grammar_literal
   name: (identifier) @_lang
   body: (grammar_body) @injection.content)
-  (#eq? @_lang "shell")
+  (#eq? @_lang "markdown")
+  (#set! injection.language "markdown"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "yaml")
+  (#set! injection.language "yaml"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "toml")
+  (#set! injection.language "toml"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "xml")
+  (#set! injection.language "xml"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#eq? @_lang "graphql")
+  (#set! injection.language "graphql"))
+
+((grammar_literal
+  name: (identifier) @_lang
+  body: (grammar_body) @injection.content)
+  (#match? @_lang "^(shell|bash)$")
   (#set! injection.language "bash"))
