@@ -87,12 +87,15 @@ load @term/base/process/current
 load @term/base/time
   find now, name now-ms
 
-# the debounce timer: set past the last change, cleared by the next one
-# (term-self-host-001-1479)
-load @term/base/clock/timer
-  find timer
-  find set-timer
-  find cancel-timer
+load @term/base/clock
+  find sleep
+
+load @term/base/task
+  find handle
+
+load @term/base/channel
+  find channel
+  find make-channel
 
 # the watcher, pull on every backend: a loop over next, started with tick, hands
 # each change on (ruling 1480,
@@ -105,14 +108,8 @@ load @term/base/file/watch
 
 form serving
   mark shared
-  link root, like text
   link started, like boolean
   link server, like maybe, like dev-server
-  # none until the watch loop opens one
-  link watcher, like maybe, like watcher
-  link timer, like maybe, like timer
-  link timed, like boolean
-  link pending, like list, like text
 
 form server-ask
   link root, like text
@@ -120,31 +117,6 @@ form server-ask
   link port, like number
   link env, like text
   link boot, like boolean
-
-# the one server this process runs, read by the ctrl-c handler, the watcher and the
-# timer
-host states, make hash
-
-task state
-  like serving
-
-  mark private
-
-  save key, 'serving'
-
-  fork test, not(states.has(key))
-    hold
-      save fresh
-        make serving
-          bind root, ''
-          bind started, false
-          bind server, make none
-          bind watcher, make none
-          bind timer, make none
-          bind timed, false
-          bind pending, make list
-      save states.{key}, fresh
-  back states.get(key)
 
 # `term feed`: the development server is `term boot`, and this says so. The entry,
 # port and env the retired line
@@ -216,47 +188,13 @@ task opening
       bind facts, facts
       bind counts, no-tallies()
 
-# ctrl-c, answered from the opening item on, the port checks and the cold build
-# included: the server and the watcher
-# closed when they were started, then the run closed, `Stopped` with the uptime or
-# `Not started`. A signal handler
-# raises nothing (listen's handler slot), so a raise here ends the run typed through
-# end-raised
-# (term-self-host-001-1487)
-task stop-on-interrupt
-  like void
-
-  mark private
-
-  fork
-    mark unsafe
-    save one, state()
-    save verdict, 'Not started'
-    fork test, one.started
-      hold
-        close-watching(one)
-        save held-server, one.server
-        sift held-server
-          case some
-            link srv
-            tick srv.close()
-          case none
-            save nothing, 0
-        save verdict, 'Stopped'
-    end-process
-      close-typed-run(make(run-closing, bind(verdict, verdict), bind(failure, 'interrupted'), bind(uptime, one.started), bind counts, no-tallies()))
-  halt take
-    take problem
-    end-raised(problem)
-
-# a raise no Term caller can reach, in the ctrl-c handler or the debounce timer's
-# action (both slots raise nothing,
-# term-self-host-001-1487), ends the run as a raise in serve does: fail-raised-run's
-# report, a failure exit 1, a
-# defect exit 70 with a crash log. Only the exit itself is left to raise here, where
-# the host refuses to end the
-# process (never on node), and then nothing is left to report to
+# a raise no Term caller can reach, in the ctrl-c handler or the background watch
+# loop, ends the run as a raise in serve does: fail-raised-run's report, a failure
+# exit 1, a defect exit 70 with a crash log. Only the exit itself is left to raise
+# here, where the host refuses to end the process (never on node), and then nothing
+# is left to report to
 task end-raised
+  take root, like text
   take problem, like exception
 
   like void
@@ -265,31 +203,42 @@ task end-raised
 
   fork
     mark unsafe
-    save one, state()
-    end-process(fail-raised-run(problem, one.root))
+    end-process(fail-raised-run(problem, root))
   halt take
     take failed
     save dropped, 0
 
-# the watcher closed, when the loop opened one, which ends the loop on the empty
-# event. close is async, started with
-# tick: on node its body awaits nothing, so the watcher is closed before tick
-# returns and the run ends
-task close-watching
-  take one, like serving
+task send-watch-stop
+  take stop-channel, like channel, like boolean
 
   like void
 
+  mark async
   mark private
 
-  save held, one.watcher
+  fork
+    mark unsafe
+    stop-channel.send(true)
+  halt take
+    take problem
+    save ignored, problem
 
-  sift held
-    case some
-      link eye
-      tick close-watch(eye)
-    case none
-      save nothing, 0
+task close-watch-on-stop
+  take stop-channel, like channel, like boolean
+  take eye, like watcher
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save signal, stop-channel.receive()
+    close-watch(eye)
+  halt take
+    take problem
+    save ignored, problem
 
 # a page entry with a `boot` task that nothing calls: the shell calls it once the
 # module loads. Read by the parser,
@@ -314,59 +263,59 @@ task defines-boot
       back is-equal(form.forms.0.head, 'boot')
   back false
 
+# report one hot-reloaded file as a typed lifecycle item
+task report-reloaded
+  take root, like text
+  take changed, like text
+  take update-type, like text
+  take took, like number
+
+  like void
+
+  mark private
+
+  save facts, make list
+  facts.push(update-type)
+  report-typed
+    make-typed-item(make(item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'reload'), bind(subject, '{show-path(changed, root)} changed'), bind(facts, facts), bind(fields, no-item-fields()), bind duration, took))
+
 # every file the watcher saw change since the last flush, hot-applied, one `reload`
-# item each. The debounce timer's
-# action raises nothing (set-timer's slot), so a raise in an update or a report ends
-# the run typed through end-raised,
-# as node's setTimeout callback that threw ended the process
-# (term-self-host-001-1487)
-task flush-pending
+# item each
+task flush-pending-files
+  take root, like text
+  take server, like dev-server
+  take pending, like list, like text
+  take on-reloaded
+    like task
+      take root, like text
+      take changed, like text
+      take update-type, like text
+      take took, like number
+      like void
+
   like void
 
   mark async
   mark private
 
-  fork
-    mark unsafe
-    save one, state()
-    save one.timed, false
-    save held-server, one.server
-    sift held-server
-      case some
-        link srv
-        walk one.pending
-          take changed
-          save begun, now-ms()
-          # the dev server's update answers once its rebuild is done (it transforms
-          # through the bundle task, item 1051)
-          save result, wait srv.update(changed)
-          save took, subtract(now-ms(), begun)
-          save facts, make list
-          facts.push(result.type)
-          report-typed
-            make-typed-item(make(item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'reload'), bind(subject, '{show-path(changed, one.root)} changed'), bind(facts, facts), bind(fields, no-item-fields()), bind duration, took))
-      case none
-        save nothing, 0
-    save one.pending, make list
-  halt take
-    take problem
-    end-raised(problem)
+  walk pending
+    take changed
+    save begun, now-ms()
+    # the dev server's update answers once its rebuild is done (it transforms
+    # through the bundle task, item 1051)
+    save result, wait server.update(changed)
+    save took, subtract(now-ms(), begun)
+    on-reloaded(root, changed, result.type, took)
 
-task flush-debounced
-  like void
-
-  mark private
-
-  tick flush-pending()
-
-# one change the watcher saw, `file` relative to the project root: a `.tree` file of
-# the project's own, not under a
-# toolchain home or a host/ folder, added to the pending files, and the flush put
-# off 30 ms past the last change
-task on-change
+# one change the watcher saw, `file` relative to the project root: a `.term` or
+# `.tree` file of the project's own, not under a toolchain home or a host/ folder,
+# added to `pending`
+task record-change
+  take root, like text
   take file, like text
+  take pending, like list, like text
 
-  like void
+  like boolean
 
   mark private
 
@@ -378,41 +327,38 @@ task on-change
       save rooted, '/{file}'
       fork test, not(or(names-any-home(rooted), rooted.includes('/host/')))
         hold
-          save one, state()
-          save full, path-join(one.root, file)
+          save full, path-join(root, file)
           fork test, file-exists(full)
             hold
               save real, resolve-real(full)
-              fork test, not(contains(one.pending, real))
+              fork test, not(contains(pending, real))
                 hold
-                  one.pending.push(real)
-              fork test, one.timed
-                hold
-                  save held-timer, one.timer
-                  sift held-timer
-                    case some
-                      link pending
-                      cancel-timer(pending)
-                    case none
-                      save nothing, 0
-              save next-timer, set-timer(30, flush-debounced)
-              save held-next, make some, bind value, read next-timer
-              save one.timer, held-next
-              save one.timed, true
+                  pending.push(real)
+              back true
+  back false
 
-# watch the project for `.tree` edits, each change's path made relative to the root
-# and handed to on-change, until
-# stop-on-interrupt closes the watcher and next answers the empty event. A change
-# node names no file for is the root
-# itself, `.`, which on-change passes over as it passed over the empty name. A watch
-# the host refuses (base watch
-# raises failure with node's words, `EACCES: permission denied, watch '<root>'`)
-# ends the run as a raise in serve
+# watch the project for `.term`/`.tree` edits, debounced 30 ms past the last change,
+# until the stop channel closes the watcher and next answers the empty event. A
+# watch the host refuses (base watch raises failure with node's words,
+# `EACCES: permission denied, watch '<root>'`) ends the run as a raise in serve
 # does, exit 1 (term-self-host-001-1519): the loop is started with tick, so
-# serve-browser-development's guard never
-# sees it
+# serve-browser-development's guard never sees it
 task watch-changes
   take root, like text
+  take server, like dev-server
+  take stop-channel, like channel, like boolean
+  take on-reloaded
+    like task
+      take root, like text
+      take changed, like text
+      take update-type, like text
+      take took, like number
+      like void
+  take on-error
+    like task
+      take root, like text
+      take problem, like exception
+      like void
 
   like void
 
@@ -421,13 +367,22 @@ task watch-changes
 
   fork
     mark unsafe
-    watch-loop(root)
+    watch-loop(root, server, stop-channel, on-reloaded)
   halt take
     take error
-    end-process(fail-raised-run(error, root))
+    on-error(root, error)
 
 task watch-loop
   take root, like text
+  take server, like dev-server
+  take stop-channel, like channel, like boolean
+  take on-reloaded
+    like task
+      take root, like text
+      take changed, like text
+      take update-type, like text
+      take took, like number
+      like void
 
   like void
 
@@ -435,20 +390,54 @@ task watch-loop
   mark private
 
   save eye, watch-path(root, true)
-  save one, state()
-  save held, make some, read eye
-  save one.watcher, held
+  tick close-watch-on-stop(stop-channel, eye)
+  save ask, tick next-event(eye)
+  save pending, like list, like text
+    make list
   save going, true
 
   walk test
     hook test, going
     hook hold
-      save event, next-event(eye)
+      save event, ask.wait()
       fork test, is-equal(event.kind, '')
         hold
           save going, false
         miss
-          on-change(relative-path(root, event.path))
+          save matched
+            record-change(root, relative-path(root, event.path), pending)
+          save ask, tick next-event(eye)
+          fork test, matched
+            hold
+              save settling, true
+              walk test
+                hook test, settling
+                hook hold
+                  sleep(30)
+                  fork test, ask.alive()
+                    hold
+                      save settling, false
+                    miss
+                      save more, true
+                      walk test
+                        hook test, more
+                        hook hold
+                          save next-change, ask.wait()
+                          fork test, is-equal(next-change.kind, '')
+                            hold
+                              save going, false
+                              save settling, false
+                              save more, false
+                            miss
+                              save extra
+                                record-change(root, relative-path(root, next-change.path), pending)
+                              save ask, tick next-event(eye)
+                              sleep(1)
+                              save more, not(ask.alive())
+              fork test, going
+                hold
+                  flush-pending-files(root, server, pending, on-reloaded)
+                  save pending, make list
 
 task serve-browser-development
   take root, like text
@@ -465,13 +454,39 @@ task serve-browser-development
       facts.push('development')
       facts.push('browser')
       open-typed-run(opening('boot', root, facts))
-  save one, state()
-  save one.root, root
-  listen-for('interrupt', stop-on-interrupt)
+  save run-state
+    make serving
+      bind started, false
+      bind server, make none
+  save stop-channel, like channel, like boolean
+    make-channel()
+  listen-for 'interrupt'
+    task
+      like void
+
+      fork
+        mark unsafe
+        save verdict, 'Not started'
+        fork test, run-state.started
+          hold
+            tick send-watch-stop(stop-channel)
+            save held-server, run-state.server
+            sift held-server
+              case some
+                link active-server
+                tick active-server.close()
+              case none
+                save nothing, 0
+            save verdict, 'Stopped'
+        end-process
+          close-typed-run(make(run-closing, bind(verdict, verdict), bind(failure, 'interrupted'), bind(uptime, run-state.started), bind counts, no-tallies()))
+      halt take
+        take problem
+        end-raised(root, problem)
 
   fork
     mark unsafe
-    serve(root, entry, port, env)
+    serve(root, entry, port, env, run-state, stop-channel)
   # a raise ends the run typed: a failure exit 1, a defect exit 70 with a crash log
   # (term/compiler decision 021 point 10)
   halt take
@@ -483,6 +498,8 @@ task serve
   take entry, like text
   take port, like maybe, like number
   take env, like text
+  take run-state, like serving
+  take stop-channel, like channel, like boolean
 
   like void
 
@@ -507,7 +524,7 @@ task serve
       close-typed-run
         make(run-closing, bind(verdict, 'Not started'), bind(failure, 'usage'), bind counts, no-tallies())
     miss
-      serve-entry(root, path, port, env)
+      serve-entry(root, path, port, env, run-state, stop-channel)
 
 # findEntry's answer as a text: the path, or the empty text when it found none
 task entry-path-of
@@ -527,6 +544,8 @@ task serve-entry
   take entry, like text
   take given, like maybe, like number
   take env, like text
+  take run-state, like serving
+  take stop-channel, like channel, like boolean
 
   like void
 
@@ -562,7 +581,7 @@ task serve-entry
           and(not(named), and(not(port-is-free(port)), is-below(port, 5273)))
         hook hold
           save port, add(port, 1)
-      start-server(root, entry, port, env, started)
+      start-server(root, entry, port, env, started, run-state, stop-channel)
 
 task start-server
   take root, like text
@@ -570,6 +589,8 @@ task start-server
   take port, like number
   take env, like text
   take started, like number
+  take run-state, like serving
+  take stop-channel, like channel, like boolean
 
   like void
 
@@ -600,13 +621,12 @@ task start-server
   save server
     start-dev-server
       make(server-ask, bind(root, root), bind(entry, entry), bind(port, port), bind(env, target), bind boot, and(defined, not(hooked)))
-  save one, state()
-  save one.server, make some, server
+  save run-state.server, make some, server
 
-  # watch the project for `.tree` edits and hot-apply each change. Started, not
-  # waited on: on node the watcher is
-  # opened before tick returns, as the docked watch opened it
-  tick watch-changes(root)
+  # watch the project for `.term`/`.tree` edits and hot-apply each change. Started,
+  # not waited on: on node the watcher is opened before tick returns, as the docked
+  # watch opened it
+  tick watch-changes(root, server, stop-channel, report-reloaded, end-raised)
   save facts, make list
   facts.push('hot reload')
   save took, subtract(now-ms(), started)
@@ -614,5 +634,4 @@ task start-server
   report-typed
     make-typed-item(make(item-input, bind(glyph, 'done'), bind(kind, 'lifecycle'), bind(verb, 'start'), bind(subject, 'http://localhost:{port}'), bind(facts, facts), bind(fields, no-item-fields()), bind duration, took))
   # stay alive until interrupted, then close the watcher and the server
-  # (stop-on-interrupt)
-  save one.started, true
+  save run-state.started, true

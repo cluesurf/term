@@ -71,6 +71,10 @@ load @term/base/channel
   find channel
   find make-channel
 
+load @term/base/atomic
+  find atomic
+  find make-atomic
+
 load ../cask/host-value
   find is-truthy
   find value-or
@@ -230,13 +234,50 @@ task work-env-of
     case none
       back empty-record()
 
-# the loop as it runs: what it was started with, what it keeps warm between builds
-# (one Kotlin compiler, the Term
-# compiler's parsed modules, and the parses the scope check walks), the build count,
-# the running app, the build in
-# flight, whether a change came during it, the settle timer and whether a change
-# waits out its settle, whether the loop
-# was stopped, and the watcher
+# build tasks passed into the session actor as immutable values so the actor stays
+# free of module-level state crossing task boundaries
+form compose-runner
+  link build-desktop
+    like task
+      take ask, like compose-ask
+      like compose-built
+      halt failure
+  link build-android
+    like task
+      take ask, like compose-android-ask
+      like compose-android-built
+      halt failure
+
+# immutable configuration handed once into the session actor when the loop starts
+form work-configuration
+  link root, like text
+  link target, like text
+  link entry, like text
+  link out, like text
+  link identifier, like text
+  link address, like text
+  link env, like dynamic
+  link on-event, like dynamic
+  link kotlin, like kotlin-session
+  link graph, like dynamic
+  link store, like dynamic
+  link runner, like compose-runner
+
+# commands delivered over the session channel to the single owner loop
+form session-command
+  case file-changed
+    link file, like text
+  case settle-fired
+    link token, like number
+  case ask-idle
+    link reply, like channel, like boolean
+  case check-idle
+  case stop-session-command
+
+# the loop as it runs: owned exclusively by the session actor task, holding what it
+# keeps warm between builds (one Kotlin compiler, the build graph and machine store),
+# the build count, the running app, the settle timer and token, and any callers
+# awaiting idle
 form work-session
   mark shared
   link root, like text
@@ -253,16 +294,20 @@ form work-session
   # check, and its store's mill entries are term make's
   link graph, like dynamic
   link store, like dynamic
+  link runner, like compose-runner
+  link commands, like channel, like session-command
+  link stopped-flag, like atomic
   link generation, like number
   # when the last build began reading its files (milliseconds), 0 before the first
   link read-at, like number
   link running, like maybe, like running-face
-  link building, like maybe, like handle, like void
-  link dirty, like boolean
   link timer, like maybe, like timer
+  link settle-token, like number
   link scheduled, like boolean
-  link stopped, like boolean
-  link watcher, like maybe, like watcher
+  link idle-waiters
+    like list
+      like channel
+        like boolean
 
 # the loop as a caller holds it: `idle` resolves once no build is running or
 # waiting, `stop` stops the running app and
@@ -413,6 +458,32 @@ form bridge-child
           like void
       like void
 
+form bridge-message
+  case subscribe-out
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case subscribe-err
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case subscribe-close
+    link name, like text
+    link handler
+      like task
+        take value, like dynamic
+        like void
+  case out-line
+    link chunk, like text
+  case err-line
+    link chunk, like text
+  case child-done
+  case close-bridge
+
 # ---- cross-backend helpers ----
 task make-stream-state
   like bridge-stream-state
@@ -438,8 +509,74 @@ task make-bridge-state
       bind close-listeners, make list
       bind closed, false
 
-task stream-face
+task send-bridge-message
+  take inbox, like channel, like bridge-message
+  take message, like bridge-message
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    inbox.send(message)
+  halt take
+    take problem
+    save dropped, problem
+
+task attach-stream-listener
   take state, like bridge-stream-state
+  take name, like text
+  take handler
+    like task
+      take value, like dynamic
+      like void
+
+  like void
+
+  mark private
+
+  fork test, is-equal(name, 'data')
+    hold
+      save pending, state.buffered
+      save state.buffered, make list
+      walk pending
+        take chunk, like text
+        handler(chunk)
+      state.data-listeners.push(handler)
+      back
+  fork test, is-equal(name, 'end')
+    hold
+      fork test, state.ended
+        hold
+          handler(0)
+        miss
+          state.end-listeners.push(handler)
+
+task attach-close-listener
+  take state, like bridge-child-state
+  take name, like text
+  take handler
+    like task
+      take value, like dynamic
+      like void
+
+  like void
+
+  mark private
+
+  fork test, or(is-equal(name, 'close'), is-equal(name, 'exit'))
+    hold
+      fork test, state.closed
+        hold
+          handler(0)
+        miss
+          state.close-listeners.push(handler)
+
+task stream-face
+  take inbox, like channel, like bridge-message
+  take is-error, like boolean
 
   like bridge-stream
 
@@ -455,22 +592,11 @@ task stream-face
 
       like void
 
-      fork test, is-equal(name, 'data')
+      fork test, is-error
         hold
-          save pending, state.buffered
-          save state.buffered, make list
-          walk pending
-            take chunk, like text
-            handler(chunk)
-          state.data-listeners.push(handler)
-          back
-      fork test, is-equal(name, 'end')
-        hold
-          fork test, state.ended
-            hold
-              handler(0)
-            miss
-              state.end-listeners.push(handler)
+          tick send-bridge-message(inbox, make(subscribe-err, bind(name, name), bind(handler, handler)))
+        miss
+          tick send-bridge-message(inbox, make(subscribe-out, bind(name, name), bind(handler, handler)))
   back make bridge-stream, bind on, subscribe
 
 task emit-stream-line
@@ -504,7 +630,7 @@ task finish-stream
   save state.end-listeners, make list
 
 task make-bridge-child
-  take state, like bridge-child-state
+  take inbox, like channel, like bridge-message
 
   like bridge-child
 
@@ -520,17 +646,11 @@ task make-bridge-child
 
       like void
 
-      fork test, or(is-equal(name, 'close'), is-equal(name, 'exit'))
-        hold
-          fork test, state.closed
-            hold
-              handler(0)
-            miss
-              state.close-listeners.push(handler)
+      tick send-bridge-message(inbox, make(subscribe-close, bind(name, name), bind(handler, handler)))
   back
     make bridge-child
-      bind stdout, stream-face(state.out)
-      bind stderr, stream-face(state.err)
+      bind stdout, stream-face(inbox, false)
+      bind stderr, stream-face(inbox, true)
       bind on, subscribe
 
 task finish-bridge-child
@@ -547,9 +667,31 @@ task finish-bridge-child
     handler(0)
   save state.close-listeners, make list
 
-task pump-bridge-child
+task event-callback-of
+  take value, like dynamic
+
+  like task
+    take event, like dynamic
+    like void
+
+  mark private
+
+  back value
+
+task emit-event
+  take on-event, like dynamic
+  take event, like dynamic
+
+  like void
+
+  mark private
+
+  save callback, event-callback-of(on-event)
+  callback(event)
+
+task pump-child-lines
   take child, like base-child
-  take state, like bridge-child-state
+  take inbox, like channel, like bridge-message
 
   like void
 
@@ -569,29 +711,87 @@ task pump-bridge-child
           miss
             fork test, is-equal(got.kind, 'error')
               hold
-                emit-stream-line(state.err, '{got.line}\n')
+                inbox.send(make(err-line, bind(chunk, '{got.line}\n')))
               miss
-                emit-stream-line(state.out, '{got.line}\n')
-    finish-stream(state.out)
-    finish-stream(state.err)
+                inbox.send(make(out-line, bind(chunk, '{got.line}\n')))
     save waited, wait-child(child)
-    finish-bridge-child(state)
+    inbox.send(make child-done)
   halt take
     take problem
-    finish-stream(state.out)
-    finish-stream(state.err)
-    finish-bridge-child(state)
+    fork
+      mark unsafe
+      inbox.send(make child-done)
+    halt take
+      take send-problem
+      save dropped, send-problem
 
-task event-callback-of
-  take value, like dynamic
+task drive-bridge-actor
+  take inbox, like channel, like bridge-message
+  take finished, like channel, like boolean
+  take on-event, like dynamic
+  take generation, like number
+  take notify-exit, like boolean
 
-  like task
-    take event, like dynamic
-    like void
+  like void
 
+  mark async
   mark private
 
-  back value
+  save state, make-bridge-state()
+  save going, true
+  walk test
+    hook test, going
+    hook hold
+      fork
+        mark unsafe
+        save message, inbox.receive()
+        sift message
+          case subscribe-out
+            link name
+            link handler
+            attach-stream-listener(state.out, name, handler)
+          case subscribe-err
+            link name
+            link handler
+            attach-stream-listener(state.err, name, handler)
+          case subscribe-close
+            link name
+            link handler
+            attach-close-listener(state, name, handler)
+          case out-line
+            link chunk
+            emit-stream-line(state.out, chunk)
+          case err-line
+            link chunk
+            emit-stream-line(state.err, chunk)
+          case child-done
+            finish-stream(state.out)
+            finish-stream(state.err)
+            finish-bridge-child(state)
+            fork test, notify-exit
+              hold
+                emit-event(on-event, make(exit-event, bind(kind, 'exit'), bind(generation, generation)))
+            finished.send(true)
+          case close-bridge
+            save going, false
+      halt take
+        take problem
+        save going, false
+
+task wait-finished
+  take finished, like channel, like boolean
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save done, finished.receive()
+  halt take
+    take problem
+    save dropped, problem
 
 # the desktop app's environment additions over this process's inherited variables:
 # what the caller adds, and the dev address
@@ -739,19 +939,108 @@ task cancel-android-poll
     case none
       save dropped, 0
 
-task has-building
-  take session, like work-session
-
-  like boolean
+task make-compose-runner
+  like compose-runner
 
   mark private
 
-  sift session.building
-    case some
-      link active
-      back true
-    case none
-      back false
+  save desktop-task
+    task
+      take ask, like compose-ask
+
+      like compose-built
+      halt failure
+
+      fork
+        mark unsafe
+        back build-compose(ask)
+      halt take
+        take problem
+        halt '{raised-message(problem)}'
+  save android-task
+    task
+      take ask, like compose-android-ask
+
+      like compose-android-built
+      halt failure
+
+      fork
+        mark unsafe
+        back build-compose-android(ask)
+      halt take
+        take problem
+        halt '{raised-message(problem)}'
+  back
+    make compose-runner
+      bind build-desktop, desktop-task
+      bind build-android, android-task
+
+task send-session-command
+  take commands, like channel, like session-command
+  take command, like session-command
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    commands.send(command)
+  halt take
+    take problem
+    save dropped, problem
+
+task send-watch-stop
+  take stop-watch, like channel, like boolean
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    stop-watch.send(true)
+  halt take
+    take problem
+    save dropped, problem
+
+task close-compose-watch-on-stop
+  take stop-watch, like channel, like boolean
+  take eye, like watcher
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save signal, stop-watch.receive()
+    close-watch(eye)
+  halt take
+    take problem
+    save dropped, problem
+
+task notify-idle-waiters
+  take session, like work-session
+
+  like void
+
+  mark async
+  mark private
+
+  save waiting, session.idle-waiters
+  save session.idle-waiters, make list
+  walk waiting
+    take reply, like channel, like boolean
+    fork
+      mark unsafe
+      reply.send(true)
+    halt take
+      take problem
+      save dropped, problem
 
 # ---- the loop ----
 # the file the desktop's history is written to, and the name of the one in an
@@ -774,8 +1063,7 @@ task report-event
 
   like void
 
-  save callback, event-callback-of(session.on-event)
-  callback(event)
+  emit-event(session.on-event, event)
 
 task report-failed
   take session, like work-session
@@ -788,46 +1076,24 @@ task report-failed
   report-event session
     make(failed-event, bind(kind, 'failed'), bind(generation, generation), bind(stage, stage), bind reason, reason)
 
-# one build at a time; a change during it is built right after, once, however many
-# changes came
-task rebuild
-  take session, like work-session
-
-  like void
-
-  sift session.building
-    case some
-      link active
-      save session.dirty, true
-      back
-    case none
-      save job, tick rebuild-loop(session)
-      save session.building, make some, job
-
-# the build in flight: built and launched, again while a change came during it
-task rebuild-loop
+# one guarded build-and-launch turn inside the session actor
+task run-one-build
   take session, like work-session
 
   like void
 
   mark async
-  save again, true
+  mark private
 
-  walk test
-    hook test, again
-    hook hold
-      save session.dirty, false
-      fork
-        mark unsafe
-        build-and-launch(session)
-      halt take
-        take problem
-        # a launch that could not happen (no device online, a JVM that would not
-        # start) is reported and the loop goes
-        # on: the next edit tries again
-        report-failed session, session.generation, 'launch', raised-message(problem)
-      save again, and(session.dirty, not(session.stopped))
-  save session.building, make none
+  fork
+    mark unsafe
+    build-and-launch(session)
+  halt take
+    take problem
+    # a launch that could not happen (no device online, a JVM that would not
+    # start) is reported and the loop goes
+    # on: the next edit tries again
+    report-failed session, session.generation, 'launch', raised-message(problem)
 
 # one build, and the app relaunched when it built
 task build-and-launch
@@ -859,8 +1125,9 @@ task build-and-launch
 
   fork test, is-equal(session.target, 'compose')
     hold
+      save build-desktop-task, session.runner.build-desktop
       save desktop
-        build-compose
+        build-desktop-task
           make compose-ask
             bind root, session.root
             bind dir, dir
@@ -890,7 +1157,7 @@ task build-and-launch
           link built-stages
           report-event session
             make(built-event, bind(kind, 'built'), bind(generation, current), bind(duration, duration), bind stages, built-stages)
-          fork test, not(session.stopped)
+          fork test, is-equal(session.stopped-flag.load(), 0)
             hold
               stop-running(session)
               save app
@@ -903,8 +1170,9 @@ task build-and-launch
               report-event session
                 make(launch-event, bind(kind, 'launch'), bind(generation, current), bind child, app.child)
     miss
+      save build-android-task, session.runner.build-android
       save android
-        build-compose-android
+        build-android-task
           make compose-android-ask
             bind root, session.root
             bind dir, dir
@@ -930,7 +1198,7 @@ task build-and-launch
           link built-stages
           report-event session
             make(built-event, bind(kind, 'built'), bind(generation, current), bind(duration, duration), bind stages, built-stages)
-          fork test, not(session.stopped)
+          fork test, is-equal(session.stopped-flag.load(), 0)
             hold
               stop-running(session)
               save app, launch-android(session, built-apk, current)
@@ -985,24 +1253,6 @@ task forget-address
         take problem
         save dropped, problem
 
-# monitor a desktop child until its streams and process finish, then report the exit
-# event
-task monitor-desktop
-  take session, like work-session
-  take child, like base-child
-  take state, like bridge-child-state
-  take generation, like number
-
-  like void
-
-  mark async
-  mark private
-
-  pump-bridge-child(child, state)
-
-  report-event session
-    make(exit-event, bind(kind, 'exit'), bind generation, generation)
-
 # the app on this machine's JVM, its history at the session's address, started IN
 # the app's folder (`root`, named by
 # path): a JVM cannot start in a folder that no longer exists, and inheriting the
@@ -1031,9 +1281,15 @@ task launch-desktop
       bind(directory, session.root)
       bind(environment, desktop-env-map(session.env, session.address))
   close-child-input(child)
-  save bridge-state, make-bridge-state()
-  save bridge, make-bridge-child(bridge-state)
-  save ended, tick monitor-desktop(session, child, bridge-state, generation)
+  save on-event, session.on-event
+  save inbox, like channel, like bridge-message
+    make-channel()
+  save finished, like channel, like boolean
+    make-channel()
+  save bridge, make-bridge-child(inbox)
+  tick drive-bridge-actor(inbox, finished, on-event, generation, true)
+  tick pump-child-lines(child, inbox)
+  save ended, tick wait-finished(finished)
 
   save stop
     task
@@ -1042,7 +1298,7 @@ task launch-desktop
 
       fork
         mark unsafe
-        stop-desktop(child, ended)
+        stop-desktop(child, ended, inbox)
       halt take
         take problem
         save dropped, problem
@@ -1055,6 +1311,7 @@ task launch-desktop
 task stop-desktop
   take child, like base-child
   take ended, like handle, like void
+  take inbox, like channel, like bridge-message
 
   like void
 
@@ -1063,6 +1320,12 @@ task stop-desktop
   fork test, read-child-state(child).ended
     hold
       ended.wait()
+      fork
+        mark unsafe
+        inbox.send(make close-bridge)
+      halt take
+        take problem
+        save dropped, problem
       back
   stop-child(child, 'gentle')
 
@@ -1079,6 +1342,12 @@ task stop-desktop
   save late, set-timer(3000, kill)
   ended.wait()
   cancel-timer(late)
+  fork
+    mark unsafe
+    inbox.send(make close-bridge)
+  halt take
+    take problem
+    save dropped, problem
 
 # the process id an Android app runs as, or the empty text
 task android-pid
@@ -1148,9 +1417,14 @@ task launch-android
   args.push('native-dom:I')
   save child, start-child(adb, args)
   close-child-input(child)
-  save bridge-state, make-bridge-state()
-  save bridge, make-bridge-child(bridge-state)
-  tick pump-bridge-child(child, bridge-state)
+  save on-event, session.on-event
+  save inbox, like channel, like bridge-message
+    make-channel()
+  save finished, like channel, like boolean
+    make-channel()
+  save bridge, make-bridge-child(inbox)
+  tick drive-bridge-actor(inbox, finished, on-event, generation, false)
+  tick pump-child-lines(child, inbox)
 
   save run
     make android-run
@@ -1160,7 +1434,7 @@ task launch-android
     task
       like void
 
-      report-event session
+      emit-event on-event
         make(exit-event, bind(kind, 'exit'), bind generation, generation)
   save check
     task
@@ -1191,7 +1465,18 @@ task launch-android
       halt take
         take problem
         save dropped, problem
-      stop-child(child, 'gentle')
+      fork
+        mark unsafe
+        stop-child(child, 'gentle')
+      halt take
+        take problem
+        save dropped, problem
+      fork
+        mark unsafe
+        inbox.send(make close-bridge)
+      halt take
+        take problem
+        save dropped, problem
 
       fork test, not(run.ended)
         hold
@@ -1215,53 +1500,32 @@ task launch-android
       bind running, make running-face, bind stop, stop
       bind child, bridge
 
-# whether a build is running or a change waits out its settle, waited out
-task idle-session
+# the loop stopped inside the session actor: cancel any pending settle, stop the
+# running app, close the warm compiler, and release any idle waiters
+task finish-session
   take session, like work-session
 
   like void
 
   mark async
+  mark private
 
-  walk test
-    hook test, or(session.scheduled, has-building(session))
-    hook hold
-      sift session.building
-        case some
-          link active
-          wait active
-        case none
-          sleep(settle-ms())
-
-# the loop stopped: no change taken up after this, the build in flight waited for,
-# the running app stopped, the warm
-# compiler closed
-task stop-session
-  take session, like work-session
-
-  like void
-
-  mark async
-  save session.stopped, true
-  clear-session-timer(session)
-  save session.scheduled, false
-
-  sift session.watcher
-    case some
-      link eye
-      close-watch(eye)
-      save session.watcher, make none
-    case none
-      save dropped, 0
-  sift session.building
-    case some
-      link active
-      active.wait()
-    case none
-      save dropped, 0
-  stop-running(session)
+  fork
+    mark unsafe
+    clear-session-timer(session)
+    save session.scheduled, false
+    stop-running(session)
+  halt take
+    take problem
+    save dropped, problem
   save close-kotlin, session.kotlin.close
-  close-kotlin()
+  fork
+    mark unsafe
+    close-kotlin()
+  halt take
+    take problem
+    save dropped, problem
+  notify-idle-waiters(session)
 
 # one change the watcher saw: a `.tree` file under the root, never the build's own
 # output, built once the burst of
@@ -1291,19 +1555,16 @@ task on-change
     hold
       back
   clear-session-timer(session)
+  save session.settle-token, add(session.settle-token, 1)
+  save token, session.settle-token
+  save commands, session.commands
   save session.scheduled, true
 
   save settled
     task
       like void
 
-      fork
-        mark unsafe
-        save session.scheduled, false
-        rebuild(session)
-      halt take
-        take problem
-        save dropped, problem
+      tick send-session-command(commands, make(settle-fired, bind(token, token)))
   save pending, set-timer(settle-ms(), settled)
   save session.timer, make some, pending
 
@@ -1328,7 +1589,10 @@ task read-by-last-build
     back false
 
 task watch-compose-files
-  take session, like work-session
+  take root, like text
+  take stop-watch, like channel, like boolean
+  take commands, like channel, like session-command
+  take stopped-flag, like atomic
 
   like void
 
@@ -1337,13 +1601,12 @@ task watch-compose-files
 
   fork
     mark unsafe
-    save eye, watch-path(session.root, true)
-    save session.watcher, make some, eye
-    fork test, session.stopped
+    save eye, watch-path(root, true)
+    fork test, is-equal(stopped-flag.load(), 1)
       hold
         close-watch(eye)
-        save session.watcher, make none
         back
+    tick close-compose-watch-on-stop(stop-watch, eye)
     save going, true
     walk test
       hook test, going
@@ -1353,7 +1616,98 @@ task watch-compose-files
           hold
             save going, false
           miss
-            on-change(session, relative-path(session.root, event.path))
+            save file, relative-path(root, event.path)
+            commands.send(make(file-changed, bind(file, file)))
+  halt take
+    take problem
+    save dropped, problem
+
+# single owner of work-session: executes the initial build, then processes file
+# edits, settle ticks, idle queries, and shutdown sequentially from `commands`
+task run-session-actor
+  take configuration, like work-configuration
+  take commands, like channel, like session-command
+  take stopped-flag, like atomic
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save session
+      make work-session
+        bind root, configuration.root
+        bind target, configuration.target
+        bind entry, configuration.entry
+        bind out, configuration.out
+        bind identifier, configuration.identifier
+        bind address, configuration.address
+        bind env, configuration.env
+        bind on-event, configuration.on-event
+        bind kotlin, configuration.kotlin
+        bind graph, configuration.graph
+        bind store, configuration.store
+        bind runner, configuration.runner
+        bind commands, commands
+        bind stopped-flag, stopped-flag
+        bind generation, 0
+        bind read-at, 0
+        bind running, make none
+        bind timer, make none
+        bind settle-token, 0
+        bind scheduled, false
+        bind idle-waiters, make list
+
+    fork test, is-equal(stopped-flag.load(), 0)
+      hold
+        run-one-build(session)
+
+    save going, true
+    walk test
+      hook test, going
+      hook hold
+        fork
+          mark unsafe
+          save command, commands.receive()
+          sift command
+            case file-changed
+              link file
+              fork test, is-equal(stopped-flag.load(), 0)
+                hold
+                  on-change(session, file)
+            case settle-fired
+              link token
+              fork test
+                and
+                  is-equal(stopped-flag.load(), 0)
+                  and(session.scheduled, is-equal(token, session.settle-token))
+                hold
+                  clear-session-timer(session)
+                  save session.scheduled, false
+                  run-one-build(session)
+                  fork test, is-above(session.idle-waiters.length, 0)
+                    hold
+                      commands.send(make check-idle)
+            case ask-idle
+              link reply
+              fork test, or(is-equal(stopped-flag.load(), 1), not(session.scheduled))
+                hold
+                  reply.send(true)
+                miss
+                  session.idle-waiters.push(reply)
+            case check-idle
+              fork test, or(is-equal(stopped-flag.load(), 1), not(session.scheduled))
+                hold
+                  notify-idle-waiters(session)
+            case stop-session-command
+              finish-session(session)
+              save going, false
+        halt take
+          take problem
+          finish-session(session)
+          save going, false
   halt take
     take problem
     save dropped, problem
@@ -1402,8 +1756,9 @@ task start-compose-work
   # a session starts at the app's first screen: the history of an earlier session is
   # not this one's
   forget-address(ask.target, address, identifier)
-  save session
-    make work-session
+  save runner, make-compose-runner()
+  save configuration
+    make work-configuration
       bind root, root
       bind target, ask.target
       bind entry, entry
@@ -1415,18 +1770,15 @@ task start-compose-work
       bind kotlin, kotlin
       bind graph, graph
       bind store, store
-      bind generation, 0
-      bind read-at, 0
-      bind running, make none
-      bind building, make none
-      bind dirty, false
-      bind timer, make none
-      bind scheduled, false
-      bind stopped, false
-      bind watcher, make none
+      bind runner, runner
+  save commands, like channel, like session-command
+    make-channel()
+  save stop-watch, like channel, like boolean
+    make-channel()
+  save stopped-flag, make-atomic(0)
   # the source files: every `.tree` under the root, never the build's own output
-  tick watch-compose-files(session)
-  rebuild(session)
+  tick watch-compose-files(root, stop-watch, commands, stopped-flag)
+  save actor-handle, tick run-session-actor(configuration, commands, stopped-flag)
 
   save idle
     task
@@ -1435,7 +1787,14 @@ task start-compose-work
 
       fork
         mark unsafe
-        idle-session(session)
+        fork test, is-equal(stopped-flag.load(), 1)
+          hold
+            actor-handle.wait()
+            back
+        save reply, like channel, like boolean
+          make-channel()
+        commands.send(make(ask-idle, bind(reply, reply)))
+        save done, reply.receive()
       halt take
         take problem
         save dropped, problem
@@ -1446,7 +1805,13 @@ task start-compose-work
 
       fork
         mark unsafe
-        stop-session(session)
+        save prior, stopped-flag.load()
+        stopped-flag.store(1)
+        send-watch-stop(stop-watch)
+        fork test, is-equal(prior, 0)
+          hold
+            commands.send(make stop-session-command)
+        actor-handle.wait()
       halt take
         take problem
         save dropped, problem
