@@ -103,6 +103,10 @@ load @term/base/channel
   find channel
   find make-channel
 
+load @term/base/atomic
+  find atomic
+  find make-atomic
+
 load ./framing
   find message-reader
   find make-reader
@@ -118,19 +122,17 @@ load ./language-server
 load ./request-loop
   find dispatch
 
-# what the pump holds: the server, the reader of the bytes not yet a whole message,
-# and the messages waiting their turn
-form pump-state
-  mark shared
-  link server, like language-server
-  link reader, like message-reader
-  link inbox, like channel, like waiting-message
-
 # a message down the channel, held in a form: rust boxed a received `dynamic` into a
 # second one, so every field of it
 # read as null
 form waiting-message
   link message, like dynamic
+
+# what the stdin reader sends to the single dispatcher job
+form pump-event
+  case incoming
+    link message, like dynamic
+  case closed
 
 # diagnostics wait `debounce` milliseconds after the last keystroke, so a burst of
 # typing is analyzed once, and go out
@@ -186,7 +188,7 @@ task fault-reply
 
   # written into a text, not handed back bare: rust moves the field out of the
   # exception (E0507, item 1887)
-  save error, set-field(error, 'message', from-text('{problem/note}'))
+  save error, set-field(error, 'message', from-text('{problem.note}'))
   save reply, set-field(make-object(), 'jsonrpc', from-text('2.0'))
   save reply, set-field(reply, 'id', get-field(message, 'id'))
   back set-field(reply, 'error', error)
@@ -215,15 +217,15 @@ task write-message
     write-out(encode(message))
   halt take
     take problem
-    say-problem('term language-server: could not write a message: {problem/note}')
+    say-problem('term language-server: could not write a message: {problem.note}')
 
 # 0 after a shutdown request, 1 without one (the protocol's rule)
 task exit-code
-  take state, like pump-state
+  take server, like language-server
 
   like number
 
-  fork test, is-shut-down(state/server)
+  fork test, is-shut-down(server)
     hold
       back 0
   back 1
@@ -233,14 +235,14 @@ task exit-code
 # ended after `exit`
 task answer
   mark async
-  take state, like pump-state
+  take server, like language-server
   take message, like dynamic
 
   like void
 
   fork
     mark unsafe
-    save replies, dispatch(state/server, message)
+    save replies, dispatch(server, message)
     walk replies
       take outgoing
       write-message(outgoing)
@@ -248,34 +250,74 @@ task answer
     take problem
     # dispatch catches its own handlers; this is the last line, for a fault in the
     # dispatcher itself
-    say-problem('term language-server: {problem/note}')
+    say-problem('term language-server: {problem.note}')
     fork test, is-request(message)
       hold
         write-message(fault-reply(message, problem))
   fork test, is-method(message, 'exit')
     hold
-      exit-process(exit-code(state))
+      exit-process(exit-code(server))
 
-# the job that answers the messages, one at a time, in the order they were sent down
-# the channel
+# drain every cancel that arrived on stdin before dispatching the next message
+task drain-cancels
+  mark async
+  take server, like language-server
+  take cancel-inbox, like channel, like waiting-message
+  take cancel-sent, like atomic
+  take cancel-seen, like number
+
+  like number
+
+  save seen, cancel-seen
+
+  walk test
+    hook test, is-below(seen, cancel-sent.load())
+    hook hold
+      save cancelled, cancel-inbox.receive()
+      save seen, add(seen, 1)
+      cancel(server, cancelled.message)
+  back seen
+
+# the job that owns the server and answers the messages, one at a time, in the order
+# they were sent down the channel
 task drain
   mark async
-  take state, like pump-state
+  take inbox, like channel, like pump-event
+  take cancel-inbox, like channel, like waiting-message
+  take cancel-sent, like atomic
 
   like boolean
 
+  save options
+    make stdio-options
+      bind debounce, 150
+      bind send, write-message
+  save server, make-language-server(options)
+  save cancel-seen, 0
+  save going, true
+
   walk test
-    hook test, true
+    hook test, going
     hook hold
-      save waiting, state/inbox/receive()
-      answer(state, waiting/message)
+      save event, inbox.receive()
+      save cancel-seen
+        drain-cancels(server, cancel-inbox, cancel-sent, cancel-seen)
+      sift event
+        case incoming
+          answer(server, message)
+        case closed
+          save going, false
+          exit-process(exit-code(server))
   back true
 
 # one chunk off stdin: a cancel is read on arrival, every other message waits its
 # turn
 task take-chunk
   mark async
-  take state, like pump-state
+  take reader, like message-reader
+  take inbox, like channel, like pump-event
+  take cancel-inbox, like channel, like waiting-message
+  take cancel-sent, like atomic
   take chunk, like bytes
 
   like void
@@ -283,42 +325,33 @@ task take-chunk
   # every cancel of the chunk first, then the rest down the channel, so a request
   # and its cancel in one chunk are
   # never answered
-  save messages, append-bytes(state/reader, chunk)
+  save messages, append-bytes(reader, chunk)
   walk messages
     take message
     fork test, is-method(message, '$/cancelRequest')
       hold
-        cancel(state/server, cancel-id(message))
-  # the channel read into a name first: rust emitted `state/inbox/send(message)` as
-  # a statement block awaited as `()`
-  save inbox, state/inbox
+        save cancelled, make waiting-message, bind message, cancel-id(message)
+        cancel-inbox.send(cancelled)
+        cancel-sent.increase(1)
   walk messages
     take message
     fork test, is-method(message, '$/cancelRequest')
       miss
-        save held, make waiting-message, bind message, message
-        inbox/send(held)
+        save held, like pump-event
+          make incoming, bind message, message
+        inbox.send(held)
 
-task serve-stdio
+# the background reader that pulls framed messages off stdin, forwarding cancels
+# immediately and queuing every other message in arrival order
+task read-stdin
   mark async
-  like void
+  take inbox, like channel, like pump-event
+  take cancel-inbox, like channel, like waiting-message
+  take cancel-sent, like atomic
 
-  save options
-    make stdio-options
-      bind debounce, 150
-      bind send, write-message
-  save state
-    make pump-state
-      bind server, make-language-server(options)
-      bind reader, make-reader()
-      bind inbox, make-channel()
-  save answering
-    spawn
-      task
-        mark async
-        like boolean
+  like boolean
 
-        back drain(state)
+  save reader, make-reader()
   save going, true
 
   walk test
@@ -329,6 +362,27 @@ task serve-stdio
         hold
           save going, false
         miss
-          take-chunk(state, chunk)
-  # the editor closing the pipe is the end of the session
-  exit-process(exit-code(state))
+          take-chunk(reader, inbox, cancel-inbox, cancel-sent, chunk)
+  save done-event, like pump-event
+    make closed
+  inbox.send(done-event)
+  back true
+
+task serve-stdio
+  mark async
+  like void
+
+  save inbox, like channel, like pump-event
+    make-channel()
+  save cancel-inbox, like channel, like waiting-message
+    make-channel()
+  save cancel-sent, make-atomic(0)
+  save reading
+    spawn
+      task
+        mark async
+        like boolean
+
+        back read-stdin(inbox, cancel-inbox, cancel-sent)
+  save finished, drain(inbox, cancel-inbox, cancel-sent)
+  save closed-reader, reading.wait()

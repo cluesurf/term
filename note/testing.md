@@ -48,7 +48,7 @@ test <every fixture checks cleanly>
   take file, like text
     walk tree-files(<test/fixture>)
   save ran, run-self(make list, <check>, file)
-  want hold, is-equal(ran/code, 0)
+  want hold, is-equal(ran.code, 0)
 ```
 
 Use `run-self(args, dir?, limit_ms?, env?)`, `run-self-with-input(args, stdin, dir?, limit_ms?, env?)`, and `self-command()` inside test runs (`self-command` raises `absence` outside `term test`).

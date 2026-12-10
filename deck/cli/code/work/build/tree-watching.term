@@ -34,6 +34,14 @@ load @term/base/text
 load @term/base/task
   find handle
 
+load @term/base/channel
+  find channel
+  find make-channel
+
+load @term/base/atomic
+  find atomic
+  find make-atomic
+
 load @term/base/clock
   find sleep
 
@@ -111,18 +119,41 @@ load @term/cli/work/item/event
   find tally
   find status
 
-# a watch's one pump and how it is stopped
-form watch-state
-  mark shared
-  # `close` was called: the pump stops at once, or closes the watch the moment it
-  # opens
-  link closed, like boolean
-  # the open watcher, once the pump has opened it
-  link eye, like maybe, like watcher
-
 # what `watch-tree-files` hands back: `close()` stops the watch
 form watch-stop
   link close, like task, like void
+
+task send-watch-stop
+  take stop-channel, like channel, like boolean
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    stop-channel.send(true)
+  halt take
+    take problem
+    save ignored, problem
+
+task close-watch-on-stop
+  take stop-channel, like channel, like boolean
+  take eye, like watcher
+
+  like void
+
+  mark async
+  mark private
+
+  fork
+    mark unsafe
+    save signal, stop-channel.receive()
+    close-watch(eye)
+  halt take
+    take problem
+    save ignored, problem
 
 # Watch every `.tree` file under `root`, recursively, and call `on-change` with the
 # changed file's name, debounced, so
@@ -148,25 +179,19 @@ task watch-tree-files
   like watch-stop
 
   save ignore, ignore-of(ignore-given)
-
-  save state
-    make watch-state
-      bind closed, false
-      bind eye, make none
-  tick pump(state, root, on-change, ignore)
+  save stop-channel, like channel, like boolean
+    make-channel()
+  save closed-flag, make-atomic(0)
+  tick pump(stop-channel, closed-flag, root, on-change, report-raised, ignore)
 
   save close
     task
       like void
 
-      save state/closed, true
-
-      sift state/eye
-        case some
-          link open-eye
-          tick close-watch(open-eye)
-        case none
-          save dropped, 0
+      fork test, is-equal(closed-flag.load(), 0)
+        hold
+          closed-flag.store(1)
+          tick send-watch-stop(stop-channel)
   back make watch-stop, bind close, close
 
 # The pump of decision 150. `ask` is the one outstanding `next`, never cancelled: on
@@ -228,12 +253,18 @@ task open-watch-safe
   back opened
 
 task pump
-  take state, like watch-state
+  take stop-channel, like channel, like boolean
+  take closed-flag, like atomic
   take root, like text
   take on-change
     like task
       mark async
       take name, like text
+      like void
+  take on-raised
+    like task
+      take changed, like text
+      take note, like text
       like void
   take ignore, like list, like text
 
@@ -245,15 +276,21 @@ task pump
       back
     case some
       link eye
-      pump-open(state, root, on-change, ignore, eye)
+      pump-open(stop-channel, closed-flag, root, on-change, on-raised, ignore, eye)
 
 task pump-open
-  take state, like watch-state
+  take stop-channel, like channel, like boolean
+  take closed-flag, like atomic
   take root, like text
   take on-change
     like task
       mark async
       take name, like text
+      like void
+  take on-raised
+    like task
+      take changed, like text
+      take note, like text
       like void
   take ignore, like list, like text
   take eye, like watcher
@@ -261,11 +298,11 @@ task pump-open
   mark async
   mark private
 
-  fork test, state/closed
+  fork test, is-equal(closed-flag.load(), 1)
     hold
       close-watch(eye)
       back
-  save state/eye, make some, eye
+  tick close-watch-on-stop(stop-channel, eye)
   save ask, tick next-change(eye)
   save name, ''
   save again, false
@@ -275,12 +312,12 @@ task pump-open
     hook hold
       fork test, not(again)
         hold
-          save change, wait ask
-          fork test, is-equal(change/kind, '')
+          save change, ask.wait()
+          fork test, is-equal(change.kind, '')
             hold
               back
           save ask, tick next-change(eye)
-          save seen, watched-name(root, change/path, ignore)
+          save seen, watched-name(root, change.path, ignore)
           fork test, is-equal(seen, '')
             hold
               turn next
@@ -291,7 +328,7 @@ task pump-open
         hook test, not(quiet)
         hook hold
           sleep(30)
-          fork test, alive(ask)
+          fork test, ask.alive()
             hold
               save quiet, true
             miss
@@ -299,37 +336,37 @@ task pump-open
               walk test
                 hook test, more
                 hook hold
-                  save change, wait ask
-                  fork test, is-equal(change/kind, '')
+                  save change, ask.wait()
+                  fork test, is-equal(change.kind, '')
                     hold
                       back
-                  save seen, watched-name(root, change/path, ignore)
+                  save seen, watched-name(root, change.path, ignore)
                   fork test, is-unequal(seen, '')
                     hold
                       save name, seen
                   save ask, tick next-change(eye)
                   sleep(1)
-                  save more, not(alive(ask))
+                  save more, not(ask.alive())
       fork
         mark unsafe
         on-change(name)
       halt take
         take problem
-        report-raised(name, problem/note)
-      save after, not(alive(ask))
+        on-raised(name, problem.note)
+      save after, not(ask.alive())
       walk test
         hook test, after
         hook hold
-          save change, wait ask
-          fork test, is-equal(change/kind, '')
+          save change, ask.wait()
+          fork test, is-equal(change.kind, '')
             hold
               back
-          fork test, is-unequal(watched-name(root, change/path, ignore), '')
+          fork test, is-unequal(watched-name(root, change.path, ignore), '')
             hold
               save again, true
           save ask, tick next-change(eye)
           sleep(1)
-          save after, not(alive(ask))
+          save after, not(ask.alive())
 
 # a change whose build or script run raised, said as a failed item with the raise's
 # note (decision 096 rule 3)
@@ -340,7 +377,7 @@ task report-raised
   mark private
 
   save message, make list
-  message/push(note)
+  message.push(note)
 
   report-typed
     make-typed-item(make(item-input, bind(glyph, 'failed'), bind(verb, 'watch'), bind(subject, changed), bind(message, message), bind fields, no-item-fields()))
@@ -362,7 +399,7 @@ task ignore-of
       back given
     miss
       save folders, make list
-      folders/push('host/')
+      folders.push('host/')
       back folders
 
 # the changed file's name from the root when it is a watched `.tree` file, else the
@@ -437,11 +474,11 @@ task watch-project
   save cache, project-cache(root)
   save graph, make-build-graph(root)
   save facts, make list
-  facts/push('watching')
+  facts.push('watching')
 
   fork test, merged
     hold
-      facts/push('merged')
+      facts.push('merged')
   open-typed-run
     make(run-opening, bind(verb, 'make'), bind(root, root), bind(facts, facts), bind counts, no-tallies())
   stop-on-interrupt()
@@ -476,26 +513,26 @@ task build-changed
   fork test, merged
     hold
       save result, compile-project(root, cache)
-      save compiled, result/compiled
-      save failed, result/failed
-      save written, result/written
-      save problems, result/problems
-      save faults, result/faults
+      save compiled, result.compiled
+      save failed, result.failed
+      save written, result.written
+      save problems, result.problems
+      save faults, result.faults
     miss
       save result
         project-built-of(build-request(graph, project-ask('node'), cache))
-      save compiled, result/compiled
-      save failed, result/failed
-      save written, result/written
-      save problems, result/problems
-      save faults, result/faults
+      save compiled, result.compiled
+      save failed, result.failed
+      save written, result.written
+      save problems, result.problems
+      save faults, result.faults
       # the roll beside the output, as term make writes it after a build that did
       # not fail (build-command.tree
       # `write-roll`), so a watched project's host/ is what a clean build leaves
       # (item term-self-host-001-0425)
       fork test, and(is-equal(failed, 0), is-above(compiled, 0))
         hold
-          write-watch-roll(root, result/rolls)
+          write-watch-roll(root, result.rolls)
         miss
           # a failed build writes no roll, so the last good build's goes (item
           # term-self-host-001-0429)
@@ -507,13 +544,13 @@ task build-changed
     hold
       save glyph, 'failed'
   save counts, make list
-  counts/push(count(compiled, 'files', 'file', add(compiled, failed)))
-  counts/push(count(written, 'written'))
+  counts.push(count(compiled, 'files', 'file', add(compiled, failed)))
+  counts.push(count(written, 'written'))
 
   save built-item
     make-typed-item
       make(item-input, bind(glyph, glyph), bind(verb, 'build'), bind(subject, changed), bind(duration, subtract(now-ms(), started)), bind fields, no-item-fields())
-  save built-item/tallies, counts
+  save built-item.tallies, counts
   report-typed(built-item)
 
 # host/.cache/roll.json from the separate build's rolls, written only when its text
@@ -531,7 +568,7 @@ task write-watch-roll
     save rolled, project-roll(root, rolls)
     save roll-path
       path-join(path-join(path-join(root, 'host'), '.cache'), 'roll.json')
-    save text, '{stringify-indented(rolled/roll, 2)}\n'
+    save text, '{stringify-indented(rolled.roll, 2)}\n'
     fork test, is-unequal(held-text(roll-path), text)
       hold
         make-directory(path-directory(roll-path))
@@ -543,7 +580,7 @@ task write-watch-roll
   halt take
     take problem
     save message, make list
-    message/push(problem/note)
+    message.push(problem.note)
     report-typed
       make-typed-item(make(item-input, bind(glyph, 'warning'), bind(verb, 'write'), bind(subject, 'host/.cache/roll.json was not written'), bind(message, message), bind fields, no-item-fields()))
 
@@ -571,14 +608,16 @@ task drop-watch-roll
 task watch-script
   take root, like text
 
+  mark async
+
   save facts, make list
-  facts/push('package.json make')
-  facts/push('watching')
+  facts.push('package.json make')
+  facts.push('watching')
 
   open-typed-run
     make(run-opening, bind(verb, 'make'), bind(root, root), bind(facts, facts), bind counts, no-tallies())
   stop-on-interrupt()
-  tick run-script(root, 'pnpm run make')
+  run-script(root, 'pnpm run make')
 
   watch-tree-files root
     task
@@ -600,32 +639,32 @@ task run-script
 
   save started, now-ms()
   save args, make list
-  args/push('run')
-  args/push('make')
+  args.push('run')
+  args.push('make')
 
   save done
     run-captured
-      make(script-ask, bind(cmd, 'pnpm'), bind(args, args), bind(cwd, root), bind raw, output-options()/raw)
+      make(script-ask, bind(cmd, 'pnpm'), bind(args, args), bind(cwd, root), bind raw, output-options().raw)
   save glyph, 'failed'
 
-  fork test, is-equal(done/code, 0)
+  fork test, is-equal(done.code, 0)
     hold
       save glyph, 'done'
-  save quote, done/lines
+  save quote, done.lines
 
-  fork test, and(is-equal(done/code, 0), not(output-options()/verbose))
+  fork test, and(is-equal(done.code, 0), not(output-options().verbose))
     hold
       save quote, make list
   save facts, make list
-  facts/push('pnpm run make')
+  facts.push('pnpm run make')
 
   save script-item
     make-typed-item
       make(item-input, bind(glyph, glyph), bind(verb, 'run'), bind(subject, changed), bind(duration, subtract(now-ms(), started)), bind(facts, facts), bind fields, no-item-fields())
-  save script-item/status
+  save script-item.status
     make status
       bind kind, 'exit'
-      bind value, done/code
+      bind value, done.code
       bind name, ''
-  save script-item/quote, quote
+  save script-item.quote, quote
   report-typed(script-item)

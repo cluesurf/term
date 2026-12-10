@@ -1,4 +1,4 @@
-; Term (.tree) scopes, definitions, and references
+; Term (.term and .tree) scopes, definitions, and references
 
 ; ---- Scopes ----
 
@@ -10,16 +10,22 @@
   (look_declaration)
   (face_declaration)
   (rule_declaration)
+  (fact_declaration)
   (test_declaration)
   (hook_declaration)
   (dock_declaration)
   (mask_declaration)
+  (suit_declaration)
+  (band_declaration)
   (wear_declaration)
   (tree_declaration)
   (mine_declaration)
   (mint_declaration)
+  (sandbox_declaration)
   (case_clause)
   (fork_statement)
+  (hold_statement)
+  (miss_statement)
   (walk_statement)
   (sift_statement)
   (block)
@@ -31,6 +37,9 @@
   name: (identifier) @local.definition.type)
 
 (mask_declaration
+  name: (identifier) @local.definition.type)
+
+(band_declaration
   name: (identifier) @local.definition.type)
 
 (face_declaration
@@ -46,6 +55,9 @@
   name: (identifier) @local.definition.macro)
 
 (rule_declaration
+  name: (identifier) @local.definition.function)
+
+(fact_declaration
   name: (identifier) @local.definition.function)
 
 (mine_declaration

@@ -92,10 +92,10 @@ form user-error
     link user-id, like text
 ```
 
-- **Records (`link`/`slot`) and sum types (`case`)**: compile to TS interfaces/discriminated unions, Rust structs/enums, Swift structs/enums, and Kotlin data/sealed classes. Native backends omit stored tag strings unless code reads `x/form` (or `x/<custom-tag>` via `mark tag`).
+- **Records (`link`/`slot`) and sum types (`case`)**: compile to TS interfaces/discriminated unions, Rust structs/enums, Swift structs/enums, and Kotlin data/sealed classes. Native backends omit stored tag strings unless code reads `x.form` (or `x.<custom-tag>` via `mark tag`).
 - **Extension (`like <parent>`)**: inherits parent fields, pins defaults via `bind`, and appends fields via `link` (used heavily for custom exceptions). Note that exception checking and `sift` match strictly by exact form identity (`kind`), with no `like`-chain subtyping.
 - **Structural equality by default**: `is-equal` compares records, lists, maps, and bytes deeply across all backends (`__termEqual` on TS, `PartialEq` on Rust, `Equatable` on Swift, `data class` + `termEqual` on Kotlin). Records work directly as `hash` and `set` keys with uniform float rules (`NaN` matches `NaN` as map keys, `-0.0` equals `0.0`, while `is-equal(NaN, NaN)` stays `false`).
-- **Identity equality (`mark shared`)**: opts a `form` out of structural equality so two references compare by object identity and field writes via `save obj/field, val` are observable through aliases.
+- **Identity equality (`mark shared`)**: opts a `form` out of structural equality so two references compare by object identity and field writes via `save obj.field, val` are observable through aliases.
 
 ## Interfaces (`mask`, `wear`, `suit`, `need`)
 
@@ -117,14 +117,14 @@ form player
     task score
       take self
       like number
-      back self/points
+      back self.points
 
 suit coach
   wear scorer
     task score
       take self
       like number
-      back self/years
+      back self.years
 
 task double-score
   head t, need scorer
@@ -177,7 +177,7 @@ form permit
   link note, like text
 ```
 
-- **`mark sole` (affine single-use ownership)**: checked across all backends after type checking (and omits `Clone` on Rust). A sole value is consumed when passed to a task, stored in `make`, returned via `back`, assigned via `save`, read out of a sole-typed field, or bound by fields in `sift`. Reading a non-sole field (`permit/note`) or inspecting only a variant tag in `sift` does not consume it.
+- **`mark sole` (affine single-use ownership)**: checked across all backends after type checking (and omits `Clone` on Rust). A sole value is consumed when passed to a task, stored in `make`, returned via `back`, assigned via `save`, read out of a sole-typed field, or bound by fields in `sift`. Reading a non-sole field (`permit.note`) or inspecting only a variant tag in `sift` does not consume it.
 - **Fork and loop rules**: `fork` takes the max usage across arms (spending once in `hold` and once in `miss` is allowed). Spending an outer sole binding inside a `walk` loop is refused (creating and spending inside each iteration is allowed).
 - **Current `mark sole` limits**: cannot be captured by a closure (`sole-captured`), stored inside generics or `list`/`hash` (`sole-generic`), passed to `unknown`/`dynamic` (`sole-unknown`), stored in a non-`sole` form (`sole-unearned`), combined with `mark shared`, or copied (`sole-copied` / `sole-cloned`).
 - **`mark hide` (construction encapsulation)**: restricts `make`, `fill`, bodiless tasks, and `bind` host returns constructing the form to its declaring file (plus package `test/` files), failing elsewhere with `hidden-make`. The type name, field reads, and `sift` pattern matching stay public. Known limitation: casting `unknown`/`dynamic` into a hidden form is not yet statically refused.
@@ -192,7 +192,7 @@ After surface checking passes, the dependent elaborator and normalization-by-eva
 - **Three kernel outcomes per task** (pass `TERM_KERNEL_TRACE=1` to trace):
   1. **Checked as one term**: pure, terminating control flow (including `save`, `fork`, `walk` lists with `halt`/`turn next`, measured `walk test`, guarded `fork`/`halt take`) lowers to one term and registers transparently so proofs can unfold it.
   2. **Checked statement by statement**: mutating `mark shared` fields, `sift` with `miss`, unguarded raises, closure writes, or impure calls check line by line without unfolding in proofs.
-  3. **Declined**: `unknown`/`dynamic`, unsupported expressions, or member reads like `items/length` fall back to the surface checker verdict.
+  3. **Declined**: `unknown`/`dynamic`, unsupported expressions, or member reads like `items.length` fall back to the surface checker verdict.
 
 ### Indexed families and type erasure example
 

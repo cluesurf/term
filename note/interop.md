@@ -4,7 +4,7 @@ Term connects to host languages and existing projects through three compile-time
 
 ## Host Module Imports (`dock load`)
 
-Declare host modules or runtime shims with `dock load` / `load <specifier>, name <alias>`. Inside Term code, call module exports in `kebab-case` (`fs-promise/read-file` lowers to `fsPromise.readFile` on JS) when hyphenated, whereas unhyphenated member names pass through verbatim to preserve host `SCREAMING_CASE` or `snake_case` constants. Calling any native `dock` function adds `failure` to the enclosing task's raise set automatically.
+Declare host modules or runtime shims with `dock load` / `load <specifier>, name <alias>`. Inside Term code, call module exports in `kebab-case` (`fs-promise.read-file` lowers to `fsPromise.readFile` on JS) when hyphenated, whereas unhyphenated member names pass through verbatim to preserve host `SCREAMING_CASE` or `snake_case` constants. Calling any native `dock` function adds `failure` to the enclosing task's raise set automatically.
 
 ```tree
 dock load
@@ -17,8 +17,8 @@ task read-joined
   take file, like text
   like text
 
-  save target, path/join(dir, file)
-  back fs-promise/read-file(target, <utf8>)
+  save target, path.join(dir, file)
+  back fs-promise.read-file(target, <utf8>)
 ```
 
 Backend lowering of `dock load` specifiers across the four stable targets:
@@ -51,7 +51,7 @@ const path = {
 ### Async Host Calls (`mark async`, `wait`, `tick`)
 
 Unannotated host calls return synchronously unless the host module path ends in `promises` (where unawaited calls fail compilation with `missing-wait`). Mark async host boundaries using these four rules:
-- Module-wide `mark async` directly under `load <spec>, name <alias>` auto-awaits every call through `<alias>` and propagates async status to callers (`tick alias/fn(...)` still launches concurrently without waiting).
+- Module-wide `mark async` directly under `load <spec>, name <alias>` auto-awaits every call through `<alias>` and propagates async status to callers (`tick alias.fn(...)` still launches concurrently without waiting).
 - Per-function `find <fn>` with a nested `mark async` under `load <spec>` awaits only listed functions in mixed sync/async modules.
 - Explicit `wait <expr>` awaits an unmarked promise call (using `wait` when `mark async` already covers the import triggers lint rule `L054`).
 - `mark async` is the only mark permitted under `dock load` and is forbidden under `dock type`.
@@ -68,7 +68,7 @@ task fail-on-wrong-type
   like text
   save count
     like number
-    path/join(<a>, <b>)
+    path.join(<a>, <b>)
   back <{count}>
 ```
 
@@ -83,7 +83,7 @@ dock type
   load <any>, name clock-handle
 ```
 
-`<any>` maps to `any` (TypeScript), `std::rc::Rc<dyn std::any::Any>` (Rust), `Any` (Swift), and `Any` (Kotlin). Concrete native types (`load <std::sync::Arc<...>>`, `load <SwiftUI.AnyView>`) pass directly to the host type system (importing the leading Swift module unless it names a shim). Outside `native/<target>/` directories, reading fields directly on an opaque `<any>` handle (`clock/elapsed`) is rejected at compile time because backends cannot inspect boxed dynamic handles generically.
+`<any>` maps to `any` (TypeScript), `std::rc::Rc<dyn std::any::Any>` (Rust), `Any` (Swift), and `Any` (Kotlin). Concrete native types (`load <std::sync::Arc<...>>`, `load <SwiftUI.AnyView>`) pass directly to the host type system (importing the leading Swift module unless it names a shim). Outside `native/<target>/` directories, reading fields directly on an opaque `<any>` handle (`clock.elapsed`) is rejected at compile time because backends cannot inspect boxed dynamic handles generically.
 
 ## Inline Multi-Backend Expressions (`bind`) and `{platform}` Slots
 
@@ -129,7 +129,7 @@ For multi-statement platform implementations, import `load @pkg/native/{platform
 
 Every `.tree` raise and cross-task call site is stamped at compile time with `<task> <file>:<line>` (1-based line, `<deck>/<path>` inside a deck, up to 64 frames, joining inlined callee and caller frames across newlines). Native host call stacks are captured separately with `capture-trace()` and `format-trace(frames)` from `@term/base/error/trace`, and no Term-to-TypeScript `.js.map` files are emitted.
 
-Guard fallible calls with `mark unsafe` and `halt take`, then destructure caught exceptions by exact form identity (`problem/form` plus non-enumerable `problem/kind`) inside `sift`:
+Guard fallible calls with `mark unsafe` and `halt take`, then destructure caught exceptions by exact form identity (`problem.form` plus non-enumerable `problem.kind`) inside `sift`:
 
 ```tree
 load @term/base/exception
@@ -150,7 +150,7 @@ task handle-store
     take problem
     sift problem
       case excess
-        back <over {problem/link/actual} at {problem/flow/0}>
+        back <over {problem.link.actual} at {problem.flow.0}>
       case absence
         back <missing {format-trace(capture-trace())}>
 ```

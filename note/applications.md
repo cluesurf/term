@@ -62,7 +62,7 @@ task handle
   take req, like request
   like response
 
-  fork test, is-equal req/path, </health>
+  fork test, is-equal req.path, </health>
     hold
       back with-content-type(make-ok(<{"ok":true}>), <application/json>)
   back make-status(404)
