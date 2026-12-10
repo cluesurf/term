@@ -92,6 +92,13 @@ load ../compile/expr-equal
   find statement-lists-equal
   find is-stable
 
+load ../fixing
+  find units-of
+  find js-slice
+
+load ../compile/main-entry
+  find whitespace-code
+
 # ---- what a rule answers ----
 # a source replacement: the text in `span` becomes `text`, or becomes the source
 # text at `from`
@@ -217,6 +224,79 @@ task none-reported
   mark private
 
   back make list
+
+# slice a line using UTF-16 code-unit column offsets matching parser/token spans
+task slice-utf16
+  take line, like text
+  take start, like number
+  take end, like number
+
+  like text
+
+  mark private
+
+  back js-slice(units-of(line), start, end)
+
+task slice-utf16-from
+  take line, like text
+  take start, like number
+
+  like text
+
+  mark private
+
+  save units, units-of(line)
+  back js-slice(units, start, units/length)
+
+# whether a statement span owns its entire start-to-end line range: only
+# whitespace before `start/column` on its start line, and only whitespace after
+# `end/column` on its end line. Prevents `whole-lines(span)` deletion from wiping
+# enclosing single-line headers (`miss`, `hold`, `task`, `walk`) or trailing siblings.
+task span-owns-whole-lines
+  take lines, like list, like text
+  take of, like span
+
+  like boolean
+
+  mark private
+
+  save start-line, of/start/line
+  save end-line, of/end/line
+
+  fork test
+    or is-below(start-line, 0)
+      or(is-below(end-line, start-line), is-minimum(end-line, lines/length))
+    hold
+      back false
+  save first-units, units-of(get(lines, start-line))
+  save start-column, of/start/column
+
+  fork test, or(is-below(start-column, 0), is-above(start-column, first-units/length))
+    hold
+      back false
+  save index, 0
+  walk test
+    hook test, is-below(index, start-column)
+    hook hold
+      fork test, not(whitespace-code(get(first-units, index)))
+        hold
+          back false
+      save index, add(index, 1)
+  save last-units, units-of(get(lines, end-line))
+  save end-column, of/end/column
+
+  fork test, or(is-below(end-column, 0), is-above(end-column, last-units/length))
+    hold
+      back false
+  save trailing, end-column
+  walk test
+    hook test, is-below(trailing, last-units/length)
+    hook hold
+      fork test, not(whitespace-code(get(last-units, trailing)))
+        hold
+          back false
+      save trailing, add(trailing, 1)
+  back true
 
 # the whole lines a span covers, through the start of the next: a fix that deletes a
 # statement deletes its line
@@ -498,13 +578,30 @@ task no-duplicate-case
     miss back out
   back out
 
+task delete-line-report
+  take message, like text
+  take at, like span
+  take lines, like list, like text
+
+  like rule-report
+
+  mark private
+
+  fork test, span-owns-whole-lines(lines, at)
+    hold
+      back fixed-report(message, at, put-text(whole-lines(at), ''))
+  back report(message, at)
+
 # L028: a value-less `send back` as the very last statement of a function does
 # nothing -- the function returns at the
 # end anyway. Remove it.
-task no-useless-return
+task no-useless-return-with-lines
   take node, like statement
+  take lines, like list, like text
 
   like list, like rule-report
+
+  mark private
 
   sift node
     case function
@@ -519,11 +616,18 @@ task no-useless-return
             case none
               back
                 one
-                  fixed-report('this `send back` has no value and is the last statement, so it does nothing', at, put-text(whole-lines(at), ''))
+                  delete-line-report('this `send back` has no value and is the last statement, so it does nothing', at, lines)
             miss back none-reported()
         miss back none-reported()
     miss back none-reported()
   back none-reported()
+
+task no-useless-return
+  take node, like statement
+
+  like list, like rule-report
+
+  back no-useless-return-with-lines(node, make list)
 
 task put-text
   take at, like span
@@ -556,6 +660,7 @@ task copy-span
 task ends-in-continue
   take body, like list, like statement
   take loop-span, like span
+  take lines, like list, like text
 
   like list, like rule-report
 
@@ -568,23 +673,33 @@ task ends-in-continue
     case continue
       back
         one
-          fixed-report('this `turn next` is the last statement in the loop, so it does nothing', span, put-text(whole-lines(span), ''))
+          delete-line-report('this `turn next` is the last statement in the loop, so it does nothing', span, lines)
     miss back none-reported()
 
 # L022: a `turn next` (continue) as the last statement of a loop body does nothing
 # -- the loop would advance anyway.
 # Remove it.
+task no-redundant-continue-with-lines
+  take node, like statement
+  take lines, like list, like text
+
+  like list, like rule-report
+
+  mark private
+
+  sift node
+    case while
+      back ends-in-continue(body, span, lines)
+    case for-each
+      back ends-in-continue(body, span, lines)
+    miss back none-reported()
+
 task no-redundant-continue
   take node, like statement
 
   like list, like rule-report
 
-  sift node
-    case while
-      back ends-in-continue(body, span)
-    case for-each
-      back ends-in-continue(body, span)
-    miss back none-reported()
+  back no-redundant-continue-with-lines(node, make list)
 
 # L025: a `fork test` whose condition is a negation (`fork lack ...`) and which also
 # has a `hook miss` (else) reads
@@ -730,10 +845,13 @@ task no-duplicate-branch-condition
 # forgotten). Restricted to the plain `=`
 # form and stable places, so a compound `x += x` (which doubles x) and an effectful
 # target are never misreported.
-task no-self-assignment
+task no-self-assignment-with-lines
   take node, like statement
+  take lines, like list, like text
 
   like list, like rule-report
+
+  mark private
 
   sift node
     case assign
@@ -745,10 +863,17 @@ task no-self-assignment
             hold
               back
                 one
-                  fixed-report('this assigns a value to itself; the statement has no effect', span, put-text(whole-lines(span), ''))
+                  delete-line-report('this assigns a value to itself; the statement has no effect', span, lines)
         miss back none-reported()
     miss back none-reported()
   back none-reported()
+
+task no-self-assignment
+  take node, like statement
+
+  like list, like rule-report
+
+  back no-self-assignment-with-lines(node, make list)
 
 # L026: a `hook miss` (else) whose only statement is another `fork test` should be
 # an else-if (`hook test`) arm of the
@@ -1418,6 +1543,7 @@ task no-boolean-literal-comparison
 # so it is reported without a fix.
 task no-redundant-conditional
   take node, like expression
+  take facts, like lint-facts
 
   like list, like rule-report
 
@@ -1444,7 +1570,7 @@ task no-redundant-conditional
                       back none-reported()
                   save message
                     'each arm of this conditional is a boolean literal; use the condition directly'
-                  fork test, arm
+                  fork test, and(arm, is-proven-boolean(branch/cond, facts))
                     hold
                       back
                         one
@@ -2528,7 +2654,7 @@ task check-statement
     case no-duplicate-branch-condition
       back no-duplicate-branch-condition(node)
     case no-self-assignment
-      back no-self-assignment(node)
+      back none-reported()
     case no-unreachable-code
       back no-unreachable-code(node)
     case no-identical-branches
@@ -2538,7 +2664,7 @@ task check-statement
     case prefer-direct-return
       back prefer-direct-return(node)
     case no-redundant-continue
-      back no-redundant-continue(node)
+      back none-reported()
     case no-else-return
       back no-else-return(node)
     case no-duplicate-load
@@ -2550,7 +2676,7 @@ task check-statement
     case consistent-return
       back consistent-return(node)
     case no-useless-return
-      back no-useless-return(node)
+      back none-reported()
     case no-redundant-boolean
       back no-redundant-boolean(node)
     case no-empty-fork-case
@@ -2590,7 +2716,7 @@ task check-expression
     case no-useless-concat
       back no-useless-concat(node)
     case no-redundant-conditional
-      back no-redundant-conditional(node)
+      back no-redundant-conditional(node, facts)
     case no-negated-equality
       back no-negated-equality(node)
     case prefer-is-empty
@@ -2658,6 +2784,34 @@ task spaces
       save at, add(at, 1)
   back out
 
+task check-line-delete-rule-in-source
+  take rule, like ported-rule
+  take source, like text
+  take program, like list, like statement
+
+  like list, like rule-report
+
+  mark private
+
+  save lines, split(source, '\n')
+  save out, make list
+
+  walk statements-in(program)
+    take statement-node
+    save found, make list
+    sift rule
+      case no-self-assignment
+        save found, no-self-assignment-with-lines(statement-node, lines)
+      case no-redundant-continue
+        save found, no-redundant-continue-with-lines(statement-node, lines)
+      case no-useless-return
+        save found, no-useless-return-with-lines(statement-node, lines)
+      miss save found, none-reported()
+    walk found
+      take item
+      push(out, item)
+  back out
+
 # what a rule finds in the concrete tree and the source, for the rules that read
 # those rather than the program: the
 # two spellings of one program mill to the same AST, so the program cannot tell
@@ -2675,6 +2829,12 @@ task check-source
   like list, like rule-report
 
   sift rule
+    case no-self-assignment
+      back check-line-delete-rule-in-source(rule, source, program)
+    case no-redundant-continue
+      back check-line-delete-rule-in-source(rule, source, program)
+    case no-useless-return
+      back check-line-delete-rule-in-source(rule, source, program)
     case note-metadata
       back note-metadata(tree, source)
     case prefer-sift
@@ -2693,6 +2853,12 @@ task reads-source
   like boolean
 
   sift rule
+    case no-self-assignment
+      back true
+    case no-redundant-continue
+      back true
+    case no-useless-return
+      back true
     case note-metadata
       back true
     case prefer-sift
@@ -2905,12 +3071,19 @@ task sift-at
                 hold
                   save line, get(lines, row)
               # `/^,\s*/` after `case`: a comma and the whitespace after it
-              save rest, substring(line, case-word/span/end/column)
+              save rest, slice-utf16-from(line, case-word/span/end/column)
               save after, 0
               fork test, starts-with(rest, ',')
                 hold
-                  save tail, substring(rest, 1)
-                  save after, add(1, subtract(tail/length, trim-start(tail)/length))
+                  save tail-units, units-of(slice-utf16-from(rest, 1))
+                  save ws-count, 0
+                  walk test
+                    hook test
+                      and is-below(ws-count, tail-units/length)
+                        whitespace-code(get(tail-units, ws-count))
+                    hook hold
+                      save ws-count, add(ws-count, 1)
+                  save after, add(1, ws-count)
               save end
                 make position
                   bind line, row
@@ -3041,7 +3214,7 @@ task prefer-single-brace
         fork test, is-below(start/span/start/line, lines/length)
           hold
             save line, get(lines, start/span/start/line)
-        save inner, substring(line, start/span/end/column, token/span/start/column)
+        save inner, slice-utf16(line, start/span/end/column, token/span/start/column)
         save at
           make span
             bind start, start/span/start

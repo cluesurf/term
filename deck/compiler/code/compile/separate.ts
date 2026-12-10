@@ -669,6 +669,8 @@ export function compileSeparate(
     // clean when the disk holds the text compiled. A unit, its name key and its surface pointer are written only when
     // every own file is clean, a mill or scan entry only for a clean file; the rest stay in memory. Absent: every write
     isClean?: (file: string) => boolean
+    // when true, source maps are requested so canonical trivia-free cutoff is disabled
+    sourceMap?: boolean
   },
 ): SeparateResult {
   const parsed = options.parsed ?? makeParseMemo()
@@ -1005,6 +1007,7 @@ export function compileSeparate(
     // the proof pass of the unit just compiled ran before this is read (separate-units.tree `known-of`), so the hold
     // record's proven rules are that unit's
     provenRules: () => new Map(provenRules()),
+    sourceMap: options.sourceMap === true,
   } as never)
 
   const answer = answerOf(false)

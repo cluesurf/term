@@ -298,6 +298,16 @@ form kotlin-facts
     like hash
       like text
       like list, like generic-param
+  link mask-ancestors
+    like hash
+      like text
+      like list, like text
+  link bounded-params
+    like hash
+      like text
+      like hash
+        like number
+        like text
   link self-results
     like hash
       like text
@@ -2353,6 +2363,25 @@ task mask-param-is-self
       back false
   back and(is-equal(named-of(param-type), target), is-equal(kotlin-primitive(target), ''))
 
+# whether the return type of a mask's declared signature is self-typed
+task mask-result-is-self
+  take mask, like text
+  take method-name, like text
+  take result-type, like maybe, like type
+  take target, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  save key, '{mask}:{method-name}'
+  fork test, facts/mask-tasks/has(key)
+    hold
+      save declared, facts/mask-tasks/get(key)
+      back is-equal(named-of(declared/signature/result), 'self')
+  back and(is-equal(named-of(result-type), target), is-equal(kotlin-primitive(target), ''))
+
 # an override that delegates to the free implementation, safely guarding any
 # self-typed parameter downcast so mixed implementors raise a clear type mismatch
 # instead of an unchecked ClassCastException
@@ -2628,23 +2657,6 @@ task adapter-override-method
           link fn-params
           link fn-body
           link fn-result
-          save rest, make list
-          save call-args, make list
-          push(call-args, 'this.value')
-          save at, 0
-          walk fn-params
-            take param
-            fork test, is-above(at, 0)
-              hold
-                push rest
-                  '{kotlin-camel(param/name)}: {widened-type(param/type, target, mask, st, facts)}'
-                fork test, is-equal(named-of(param/type), target)
-                  hold
-                    push call-args
-                      '({kotlin-camel(param/name)} as {adapter}).value'
-                  miss
-                    push(call-args, kotlin-camel(param/name))
-            save at, add(at, 1)
           save method-name, ''
           sift
             read method
@@ -2656,9 +2668,46 @@ task adapter-override-method
           fork test, is-equal(method-name, '')
             hold
               back ''
-          save ret, widened-type(fn-result, target, mask, st, facts)
+          save task-key, '{mask}:{method-name}'
+          save has-declared, facts/mask-tasks/has(task-key)
+          save rest, make list
+          save call-args, make list
+          push(call-args, 'this.value')
+          save at, 0
+          walk fn-params
+            take param
+            fork test, is-above(at, 0)
+              hold
+                save param-spelled, kotlin-camel(param/name)
+                save param-type-text, ''
+                fork test, has-declared
+                  hold
+                    save declared-task, facts/mask-tasks/get(task-key)
+                    fork test, is-below(at, declared-task/signature/params/length)
+                      hold
+                        save declared-p-type, get(declared-task/signature/params, at)/type
+                        save param-type-text, mask-declared-type(declared-p-type, mask, st, facts)
+                fork test, is-equal(param-type-text, '')
+                  hold
+                    save param-type-text, widened-type(param/type, target, mask, st, facts)
+                push(rest, '{param-spelled}: {param-type-text}')
+                fork test, mask-param-is-self(mask, method-name, at, param/type, target, facts)
+                  hold
+                    push call-args
+                      '(({param-spelled} as? {adapter}) ?: throw IllegalArgumentException("type mismatch in {kotlin-pascal(mask)}.{kotlin-camel(method-name)}: expected {adapter}")).value'
+                  miss
+                    push(call-args, param-spelled)
+            save at, add(at, 1)
+          save ret, ''
+          fork test, has-declared
+            hold
+              save declared-task, facts/mask-tasks/get(task-key)
+              save ret, mask-declared-type(declared-task/signature/result, mask, st, facts)
+          fork test, is-equal(ret, '')
+            hold
+              save ret, widened-type(fn-result, target, mask, st, facts)
           save call-text, '{kotlin-camel(fn-name)}({join-texts(call-args, ', ')})'
-          fork test, is-equal(named-of(fn-result), target)
+          fork test, mask-result-is-self(mask, method-name, fn-result, target, facts)
             hold
               back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {ret} \{ return {adapter}({call-text}) \}'
           back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {ret} \{ return {call-text} \}'
@@ -2718,26 +2767,35 @@ task kt-instance
           save st/emitted-adapters/{adapter-key}, true
           save override-lines, make list
           save seen-methods, text-flags()
-          # Emit overrides for the mask and any worn ancestor masks on this target
+          # Emit overrides ONLY for `instance-mask` and its transitive worn ancestor supermasks
+          save allowed-masks, text-flags()
+          save allowed-masks/{instance-mask}, true
+          fork test, facts/mask-ancestors/has(instance-mask)
+            hold
+              walk facts/mask-ancestors/get(instance-mask)
+                take ancestor-mask
+                save allowed-masks/{ancestor-mask}, true
           fork test, facts/conformances/has(instance-target)
             hold
               walk facts/conformances/get(instance-target)
                 take conf
-                walk conf/methods
-                  take method
-                  fork test, not(seen-methods/has(method))
-                    hold
-                      save line
-                        adapter-override-method impl-fn('{instance-target}:{method}', facts)
-                          instance-target
-                          conf/mask
-                          adapter
-                          st
-                          facts
-                      fork test, is-unequal(line, '')
+                fork test, allowed-masks/has(conf/mask)
+                  hold
+                    walk conf/methods
+                      take method
+                      fork test, not(seen-methods/has(method))
                         hold
-                          save seen-methods/{method}, true
-                          push(override-lines, '{pad(add(depth, 1))}{line}')
+                          save line
+                            adapter-override-method impl-fn('{instance-target}:{method}', facts)
+                              instance-target
+                              conf/mask
+                              adapter
+                              st
+                              facts
+                          fork test, is-unequal(line, '')
+                            hold
+                              save seen-methods/{method}, true
+                              push(override-lines, '{pad(add(depth, 1))}{line}')
           walk instance-methods
             take method
             fork test, not(seen-methods/has(method))
@@ -3208,15 +3266,16 @@ task kt-binary-is-infix
       save numbers
         and is-equal(expression-kind(left), 'number')
           is-equal(expression-kind(right), 'number')
+      save elided-arith, is-arith-elided(elision-of(st, facts), expression-span(node))
       fork test
         and
           or(or(is-equal(op-text, '+'), is-equal(op-text, '-')), is-equal(op-text, '*'))
-          and(numbers, and(not(facts/is-proven(node)), not(st/unchecked-ints)))
+          and(numbers, and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith)))
         hold
           back false
       fork test
         and or(is-equal(op-text, '/'), is-equal(op-text, '%'))
-          and(numbers, and(not(st/unchecked-ints), not(facts/is-proven(node))))
+          and(numbers, and(and(not(st/unchecked-ints), not(facts/is-proven(node))), not(elided-arith)))
         hold
           back false
       fork test
@@ -3230,6 +3289,12 @@ task kt-binary-is-infix
           fork test, kt-needs-structural-equal(left, right, st, facts)
             hold
               back false
+      fork test
+        and
+          or(or(is-equal(op-text, '=='), is-equal(op-text, '!=')), or(or(is-equal(op-text, '\<'), is-equal(op-text, '\>')), or(is-equal(op-text, '\<='), is-equal(op-text, '\>='))))
+          or(and(is-equal(expression-kind(left), 'float'), is-whole(right)), and(is-equal(expression-kind(right), 'float'), is-whole(left)))
+        hold
+          back false
       back true
     miss back false
 
@@ -3642,10 +3707,24 @@ task kt-binary
             need 'key'
               '{negate}termEqual({kt-expr(left, st, facts)}, {kt-expr(right, st, facts)})'
               st
-      # a whole number beside a float is made the Double: kotlinc has no `==` or
-      # `!=` on Double and Long
-      # (`fieldNumber(got, "id") == 1L`, term-self-host-001-1867), and every backend
-      # compares the two as floats
+      # exact numerical comparison between Long and Double (no precision loss past 2^53)
+      save is-cmp-op
+        or or(is-equal(op-text, '=='), is-equal(op-text, '!='))
+          or(or(is-equal(op-text, '\<'), is-equal(op-text, '\>')), or(is-equal(op-text, '\<='), is-equal(op-text, '\>=')))
+      fork test
+        and is-cmp-op
+          or(and(is-equal(expression-kind(left), 'float'), is-whole(right)), and(is-equal(expression-kind(right), 'float'), is-whole(left)))
+        hold
+          save float-first, is-equal(expression-kind(left), 'float')
+          save left-expr, kt-expr(left, st, facts)
+          save right-expr, kt-expr(right, st, facts)
+          fork test, float-first
+            hold
+              save right-expr, long-of(right, st, facts)
+            miss
+              save left-expr, long-of(left, st, facts)
+          back need('int-float', kt-int-float-compare(op-text, left-expr, right-expr, float-first), st)
+      # a whole number beside a float in arithmetic is widened to Double
       save left-text, kt-binary-child(left, op-text, false, st, facts)
       save right-text, kt-binary-child(right, op-text, true, st, facts)
       fork test, and(is-equal(expression-kind(left), 'float'), is-whole(right))
@@ -3656,6 +3735,38 @@ task kt-binary
           save left-text, '({kt-expr(left, st, facts)}).toDouble()'
       back '{left-text} {op-text} {right-text}'
     miss back ''
+
+# exact mixed Long/Double comparison call preserving left-to-right operand evaluation
+task kt-int-float-compare
+  take operator, like text
+  take left, like text
+  take right, like text
+  take float-first, like boolean
+
+  like text
+
+  mark private
+
+  save suffix, 'IntFloat'
+  fork test, float-first
+    hold
+      save suffix, 'FloatInt'
+  fork test, is-equal(operator, '==')
+    hold
+      back 'termEq{suffix}({left}, {right})'
+  fork test, is-equal(operator, '!=')
+    hold
+      back 'termNe{suffix}({left}, {right})'
+  fork test, is-equal(operator, '\<')
+    hold
+      back 'termLt{suffix}({left}, {right})'
+  fork test, is-equal(operator, '\<=')
+    hold
+      back 'termLe{suffix}({left}, {right})'
+  fork test, is-equal(operator, '\>')
+    hold
+      back 'termGt{suffix}({left}, {right})'
+  back 'termGe{suffix}({left}, {right})'
 
 # ---- calls ----
 task kt-call
@@ -3965,9 +4076,9 @@ task kt-call
                 push(rendered, filled-or-array(arg, kind, st, facts))
               miss
                 save rendered-arg, kt-expr(arg, st, facts)
-                fork test, and(task-callee, st/bounded-params/has(callee-name))
+                fork test, and(task-callee, facts/bounded-params/has(callee-name))
                   hold
-                    save bound-map, st/bounded-params/get(callee-name)
+                    save bound-map, facts/bounded-params/get(callee-name)
                     fork test, bound-map/has(at)
                       hold
                         save req-mask, bound-map/get(at)
@@ -4286,8 +4397,8 @@ task kt-collection
             hold
               save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
               save idx-proven
-                or is-proven-int(get(args, 0), st, facts)
-                  and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(op/target)))
+                and is-above(st/int-lists/length, 0)
+                  has-text(st/int-lists, key-or-empty(op/target))
       fork test, target-unboxed
         hold
           fork test, elided-index
@@ -7468,22 +7579,26 @@ task kt-for-each
           push(lines, '{pad(add(depth, 2))}{err-var}.updateAndGet \{ prev -> if (prev == null || {at-var} \< prev.first) Pair({at-var}, __parCaught{n}) else prev \}')
           push(lines, '{pad(add(depth, 1))}\}')
           push(lines, '{pad(depth)}\}')
+          fork test, is-above(slots/length, 0)
+            hold
+              needs-add('exception', st)
+              push(lines, '{pad(depth)}val __parLimit{n} = {err-var}.get()?.first ?: {count-var}')
+              save k, 0
+              walk slots
+                take slot
+                save slot-var, kotlin-camel(slot/name)
+                push(lines, '{pad(depth)}for (__parK{n} in 0 until __parLimit{n}) \{')
+                push(lines, '{pad(add(depth, 1))}if (__parSlot{n}_{k}.containsKey(__parK{n})) \{')
+                push(lines, '{pad(add(depth, 2))}val __parV{n} = __parSlot{n}_{k}.getValue(__parK{n})')
+                fork test, st/unboxed-longs/has(slot/name)
+                  hold
+                    push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.count) {slot-var}.setLong(__parK{n}, __parV{n}) else throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list write at $__parK{n} of $\{{slot-var}.count\}"), null)')
+                  miss
+                    push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.size) {slot-var}[__parK{n}] = __parV{n} else throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list write at $__parK{n} of $\{{slot-var}.size\}"), null)')
+                push(lines, '{pad(add(depth, 1))}\}')
+                push(lines, '{pad(depth)}\}')
+                save k, add(k, 1)
           push(lines, '{pad(depth)}{err-var}.get()?.let \{ throw it.second \}')
-          save k, 0
-          walk slots
-            take slot
-            save slot-var, kotlin-camel(slot/name)
-            push(lines, '{pad(depth)}for (__parK{n} in 0 until {count-var}) \{')
-            push(lines, '{pad(add(depth, 1))}if (__parSlot{n}_{k}.containsKey(__parK{n})) \{')
-            push(lines, '{pad(add(depth, 2))}val __parV{n} = __parSlot{n}_{k}.getValue(__parK{n})')
-            fork test, st/unboxed-longs/has(slot/name)
-              hold
-                push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.count) {slot-var}.setLong(__parK{n}, __parV{n}) else {slot-var}.addLong(__parV{n})')
-              miss
-                push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.size) {slot-var}[__parK{n}] = __parV{n} else {slot-var}.add(__parV{n})')
-            push(lines, '{pad(add(depth, 1))}\}')
-            push(lines, '{pad(depth)}\}')
-            save k, add(k, 1)
           back join-texts(lines, '\n')
       # an unboxed local TermLongs walks its backing `LongArray` directly with zero
       # cast and zero boxing
@@ -8273,29 +8388,6 @@ task kt-function
         hold
           back ''
       save fn-gens, read generics
-      # Record trait-bounded generic parameter positions so calls passing a
-      # retroactive `wear` target (e.g. `Long`, `String`) wrap via `<Mask>For<Target>.wrap(...)`.
-      save gen-bounds, text-texts()
-      walk fn-gens
-        take generic
-        save g-needs, generic-needs(generic)
-        fork test, is-equal(g-needs/length, 1)
-          hold
-            save gen-bounds/{generic/name}, get(g-needs, 0)
-      fork test, is-above(gen-bounds/keys()/length, 0)
-        hold
-          save bound-at, make hash
-          save p-idx, 0
-          walk fn-params
-            take param
-            save p-named, named-of(param/type)
-            fork test, and(is-unequal(p-named, ''), gen-bounds/has(p-named))
-              hold
-                save bound-at/{p-idx}, gen-bounds/get(p-named)
-            save p-idx, add(p-idx, 1)
-          fork test, is-above(bound-at/keys()/length, 0)
-            hold
-              save st/bounded-params/{fn-name}, bound-at
       save fn-erased-vars, kt-erased-vars-of-fn(fn-gens, fn-params, facts/inspect-forms)
       save erased-param-indices, make hash
       walk fn-params
