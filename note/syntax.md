@@ -38,13 +38,13 @@ Term has one AST with two spellings:
 | --- | --- | --- |
 | `'hello'` | `text 'hello'` | Single-quoted text literal |
 | `42` | `code 42` | Number literal |
-| `x`, `p/x` | `read x`, `read p/x` | Variable or field read |
+| `x`, `p.x` | `read x`, `read p.x` | Variable or field read |
 | `add(a, b)` | `call add, read(a), read b` | Task call |
 | `answer()` | `call answer` | Zero-arg call (`answer` bare is task value) |
-| `greet(who)/text` | `save g, call greet, read who` then `read g/text` | Field read off call result |
+| `greet(who).text` | `save g, call greet, read who` then `read g.text` | Field read off call result |
 | `back x` | `send back, read x` | Return from task |
 | `and(a, b)`, `or(a, b)` | `meet and` / `meet or` with children | Short-circuiting boolean calls |
-| `wait fs/read-file(p)` | `call fs/read-file, read p` + indented `wait true` | Await unmarked host promise |
+| `wait fs.read-file(p)` | `call fs.read-file, read p` + indented `wait true` | Await unmarked host promise |
 | `fork test, is-above x, 0` | `fork test` + indented `hook test` | Branch condition |
 | `hold`, `miss` | `hook hold`, `hook miss` | Arm heads (`hook test` stays explicit) |
 | `walk xs` + `take x` | `walk list, read xs` + `hook next` + `take site, name x` | List iteration |
@@ -94,7 +94,7 @@ Built-in value head words (`term`, `text`, `code`, `read`, `make`, `bind`, `link
 | `text(Hello Wo(r)ld)` | Balanced-paren text scope (inner parens stay verbatim, escapes and interpolation) | `text` |
 | `text` / `role text` + indented block | Multi-line dedented text block preserving blank lines and interpolation | `text` |
 | `role typescript` / `role rust` / `role code` | Verbatim embedded-language block or `role code(...)` (zero escapes, zero interpolation) | `text` |
-| `{name}`, `{p/x}`, `{add(a, 1)}` | Interpolation inside text (`{` before letter or whole int + `}`) | interpolated |
+| `{name}`, `{p.x}`, `{add(a, 1)}` | Interpolation inside text (`{` before letter or whole int + `}`) | interpolated |
 | `42`, `-7`, `0x1f`, `0b1010`, `0o17`, `0u03bb` | Whole integers (decimal, hex, binary, octal, Unicode scalar codepoint) | `number` |
 | `1.5`, `-3.5` | IEEE-754 64-bit float | `float` |
 | `true`, `false` | Booleans | `boolean` |
@@ -168,14 +168,14 @@ form user
   task greet
     take self
     like text
-    back 'hi, {self/name}'
+    back 'hi, {self.name}'
 ```
 
 - `link` declares named fields (constructed via `make <form>` + `bind <field>, <val>`). `slot` declares positional fields (`make point, 3, 4`).
 - `case` defines sum-type variants. Construct by variant name (`make open`, `make circle, bind radius, 2`), never `make status`. A single-type `case full` / `like text` uses field name `value` (accepts positional `make full, 'hi'` or `bind value, 'hi'`).
-- Variant tag field defaults to `form` (`u/form`), overridable via `mark tag, name kind`.
+- Variant tag field defaults to `form` (`u.form`), overridable via `mark tag, name kind`.
 - `like <parent>` extends a form (`bind` pins inherited fields, `link` adds new ones).
-- Methods are `task` blocks indented inside `form` with `take self` as the first input. Call via `greet(u)` or `call u/greet`.
+- Methods are `task` blocks indented inside `form` with `take self` as the first input. Call via `greet(u)` or `call u.greet`.
 - `mark` options on `form`: `text`, `prop`, `hold`, `shared`, `tag`, `deprecated`, `sole`, `hide`, `ext`, `simp`, `twin`, `flow`.
 
 ### Tasks, calls, and pipelines
@@ -209,17 +209,17 @@ task pipeline
 
 - `save total, 0` declares `total` on first write and reassigns `total` on any later `save total` in the task (even from inside `hold`/`miss` branches, no shadowing). A never-read `save` within 1 edit distance of a read local fails as `stray-save`.
 - `host tax, 2` declares an immutable binding (top-level module constant or local constant). Top-level `host` constants made from constants fold at compile time.
-- `/` traverses fields and indices: `user/email`, `config/host/port`, `items/0`, `items/{idx}`. Literal indices never use braces (`items/0`, not `items/{0}`).
+- `.` traverses fields, methods, and indices: `user.email`, `config.host.port`, `items.0`, `items.{idx}` (while `/` stays for import paths, file paths, globs, URL routes, and math division). Literal indices never use braces (`items.0`, not `items.{0}`).
 - `make hash` initializes map entries with `save <key>, <value>` lines (these write map keys, never local variables).
 
 ### Pattern matching (`sift`)
 
 ```term
-sift item/state
+sift item.state
   case open
-    back '[ ] {item/title}'
+    back '[ ] {item.title}'
   case done
-    back '[x] {item/title}'
+    back '[x] {item.title}'
 ```
 
 - Exhaustive on variant forms, `unknown`/`dynamic` (must include `miss`), and caught exceptions. `text` (`case foo`) and `boolean` (`case true`) do not enforce exhaustiveness checks.
@@ -294,20 +294,20 @@ task safe-port
     take problem
     sift problem
       case port-excess
-        back problem/link/limit
+        back problem.link.limit
 ```
 
 - `halt <form>` raises a checked exception (`halt <text>` raises `failure`).
 - Top-level `halt <form>` on a task signature enforces a raise bound over the call graph. Omitting `halt` lets the compiler infer the exact raise set.
-- Guard block: `fork` with `mark unsafe` as its first line, followed immediately by `halt take` and `take <var>`. `sift` matches caught exceptions exhaustively by exact form identity (`kind`). Inside a `sift` arm, access exception-specific fields via `problem/link/<field>` and envelope fields via `problem/note`, `problem/form`, `problem/code`, `problem/host`, `problem/time`.
+- Guard block: `fork` with `mark unsafe` as its first line, followed immediately by `halt take` and `take <var>`. `sift` matches caught exceptions exhaustively by exact form identity (`kind`). Inside a `sift` arm, access exception-specific fields via `problem.link.<field>` and envelope fields via `problem.note`, `problem.form`, `problem.code`, `problem.host`, `problem.time`.
 - `halt kink` (or `halt kink, problem`) rethrows caught exceptions unchanged. Uncatchable stops (`__TermStop`/panics on integer overflow or OOB when unguarded) always bypass `halt take`.
 
 ### Async (`mark async`, `wait`, `tick`)
 
 - Mark async tasks with `mark async` (spreads up call graphs automatically). Calls to Term `mark async` tasks await automatically with nothing written.
-- Unmarked host module calls returning promises require `wait fs/read-file(p)` (or `mark async` under `dock load` / `load <mod>` / `find <fn>`).
+- Unmarked host module calls returning promises require `wait fs.read-file(p)` (or `mark async` under `dock load` / `load <mod>` / `find <fn>`).
 - `tick f(x)` in statement position fires and forgets without making the caller async or propagating exceptions.
-- `tick f(x)` in value position requires `load @term/base/task` (`find spawn`) and returns a job handle (`h/wait()` awaits result and surfaces exceptions). `gather` runs a list of async closures concurrently with sibling cancellation on error.
+- `tick f(x)` in value position requires `load @term/base/task` (`find spawn`) and returns a job handle (`h.wait()` awaits result and surfaces exceptions). `gather` runs a list of async closures concurrently with sibling cancellation on error.
 
 ### Modules (`load`, `find`, `bear`)
 
@@ -361,6 +361,6 @@ All Term identifiers, files, and directories use `kebab-case` (`term lint` check
 10. **`bind` vs `slot` construction**: `form` fields declared with `link` reject positional `make`, and `slot` fields reject named `bind`.
 11. **`walk size` upper bound and step**: `bind head` is exclusive, and `bind step, 0` is refused.
 12. **Construct variants by case name**: write `make circle, bind radius, 2`, never `make shape`.
-13. **Value-position `tick`**: `save h, tick f()` requires `load @term/base/task` with `find spawn`, awaited via `h/wait()`.
-14. **Numeric literals cannot receive methods**: write `subtract(24, x)` or `add(n, 1)`, never `24/subtract(x)`.
+13. **Value-position `tick`**: `save h, tick f()` requires `load @term/base/task` with `find spawn`, awaited via `h.wait()`.
+14. **Numeric literals cannot receive methods**: write `subtract(24, x)` or `add(n, 1)`, never `24.subtract(x)`.
 15. **Multi-branch chains keep `hook test`**: `hold` and `miss` drop `hook`, while `else if` arms write `hook test`.

@@ -4,7 +4,7 @@
 
 ## Collections and Algebraic Types
 
-`hash` and `set` preserve first-insertion order on every backend. List reads (`get`, `xs/i`) trap out of bounds unless guarded by `term prove`.
+`hash` and `set` preserve first-insertion order on every backend. List reads (`get`, `xs.i`) trap out of bounds unless guarded by `term prove`.
 
 | module | forms and exports |
 | --- | --- |
@@ -166,7 +166,7 @@ task boot
     log field-text(doc, <name>)
   halt take
     take problem
-    log <{problem/form}: {problem/note}>
+    log <{problem.form}: {problem.note}>
 ```
 
 ### Exact Decimals and Cooperative Concurrent Fetch
@@ -205,5 +205,5 @@ task get-body
   mark async
   like text
   save res, fetch(url)
-  back res/body
+  back res.body
 ```

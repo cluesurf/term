@@ -59,7 +59,7 @@ A file whose role carries `mark lean` (`deck/cli/code/work/**`) uses lean spelli
 - Loads: `load @term/base/list` then `find get`. Alias: `find get, name list-get`, never `find get as list-get`.
 - Return: `send back, read x`. A value with children goes on the next indented line under `send back`.
 - Literals: `text <hello>`, bare `true` / `false`, `code 42`. `<<...>>` is raw text. An ordinary literal unescapes `\< \> \{ \} \n \r \t \e \\` only. Never `wave true` or `mark 42`.
-- Variables: `read x`, `read x/foo`, `read x/{key}`, `read x/0`. Assign `save y, code 20`. Constant `host x, code 10`.
+- Variables: `read x`, `read x.foo`, `read x.{key}`, `read x.0` (`.` for member, method, and index access, while `/` stays for import paths, file paths, globs, URL routes, and math division). Assign `save y, code 20`. Constant `host x, code 10`.
 - Construction: `make user` with `bind field, value`. `make hash` with `save <key>, <value>` lines. `make list`.
 - Arguments: one per indented line. `bind <name>, <value>` under a `call` is named. `take p, like T, fall v` defaults.
 - A comma pops one level, a space nests. A multi-word part cannot be followed by a comma: write `call add, read(a), read(b)` or put arguments on their own lines.
@@ -71,7 +71,7 @@ A file whose role carries `mark lean` (`deck/cli/code/work/**`) uses lean spelli
 - Async: `mark async` on a definition. Calls to it are awaited with nothing written. `tick f(x)` starts without waiting. Never `wait true` on a call to an async task. Outside a task, call an async task only with `tick`.
 - Metadata is `mark`: `mark async`, `mark private`, `mark unsafe`, `mark draft` (a file), `mark open`. Never `note` as metadata, never `mark native` under a `dock load`. `mark x` is never a variable.
 - Theorem variables are `seat <name>, like <type>` inside a `rule`. A proof is a `task`, never `test <name>`.
-- Native calls: `dock load` / `load <node:fs/promises>, name fs-promise`, then `call fs-promise/read-file`. A public stdlib module writes `load .../native/{platform}/<name>`.
+- Native calls: `dock load` / `load <node:fs/promises>, name fs-promise`, then `call fs-promise.read-file`. A public stdlib module writes `load .../native/{platform}/<name>`.
 - Types: `like unknown` is gradual, `like dynamic` is the host's `any`. A list that mixes elements writes `like list, like unknown`. A generic form applies its own argument: `like linked-list t`.
 - Task parameters: `take body` / `like task` / `take dir, like text`.
 - Templates: `fuse` / `tree`, parameters by `{param}`. One brace syntax for interpolation: `{x}`, `{add(a, b)}`.

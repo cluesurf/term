@@ -15,7 +15,7 @@ Term verifies safety and mathematical invariants at build time across four tiers
 
 `term prove` verifies three obligations automatically with zero annotations (plus `width` when `TERM_WIDTH_RANGES=1` is set):
 
-1. **`index`**: every list read (`xs/i`, `get(xs, i)`) or write stays within `0 <= i < xs/length`. Runtime bounds checks still remain in emitted code (`__termReadPast` on TS, native panic/exception on native targets).
+1. **`index`**: every list read (`xs.i`, `get(xs, i)`) or write stays within `0 <= i < xs.length`. Runtime bounds checks still remain in emitted code (`__termReadPast` on TS, native panic/exception on native targets).
 2. **`zero`**: every integer `divide` or `modulo` has a non-zero divisor (does not apply to `float`). Unproved runtime div/mod by zero raises a catchable `defect` on TS/Kotlin and traps on Rust/Swift.
 3. **`ends`**: every `walk test` loop terminates on a non-negative decreasing measure (auto-derived from conditions like `i < n` into `n - i`, or given via explicit `down`). `walk <list>` and `walk size` terminate structurally.
 4. **`width` (opt-in `TERM_WIDTH_RANGES=1`)**: checks computed values against `u8`-`u32`, `i8`-`i32`, and `u64 >= 0` (`i64`/`u64` upper limits sit outside the `±(2^53 - 1)` linear solver bound). Integer overflow on `number` is NOT a tier-0 obligation: arithmetic halts uncatchably at `±(2^53 - 1)` (TS) or signed `i64` (native).
@@ -33,15 +33,15 @@ An **unannotated single-expression accessor** does not fail inside its own body.
 task first
   take xs, like list, like number
   like number
-  back xs/0
+  back xs.0
 
 # Explicit contract: lifting off, verified against `have` at boundary
 task safe-last
   take xs, like list, like number
-  have is-above xs/length, 0
+  have is-above xs.length, 0
   like number
-  save at, subtract(xs/length, 1)
-  back xs/{at}
+  save at, subtract(xs.length, 1)
+  back xs.{at}
 ```
 
 ### Contracts (`have`, `must`, `down`)
@@ -192,7 +192,7 @@ task symmetry-claim
   sift proof
     case refl
       link c
-      back make equal/refl, bind c, c
+      back make equal.refl, bind c, c
 
 rule open-placeholder
   mark open

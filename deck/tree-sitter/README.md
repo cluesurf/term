@@ -2,7 +2,7 @@
 
 Tree-sitter grammar for the [Term](https://term.surf) (`.term` and `.tree`) programming language.
 
-Supports indentation-scoped blocks via a zero-UB C99 external scanner (`src/scanner.c`), `<...>` text literals with `{expr}` interpolation and escapes, raw/multiline `<<...>>` literals, slash paths (`/`, `@scope/pkg/path`, `./rel`, `grid/cells`, `/api/todos/:id`), inline calls, proofs (`have`, `must`, `rule`, `want`), declarative views (`view`), stylesheets (`look`, `face`), and package manifests (`deck`, `dock`, `hook`).
+Supports indentation-scoped blocks via a zero-UB C99 external scanner (`src/scanner.c`), `<...>` text literals with `{expr}` interpolation and escapes, raw/multiline `<<...>>` literals, dot member access (`grid.cells`), slash paths (`/`, `@scope/pkg/path`, `./rel`, `/api/todos/:id`), inline calls, proofs (`have`, `must`, `rule`, `want`), declarative views (`view`), stylesheets (`look`, `face`), and package manifests (`deck`, `dock`, `hook`).
 
 ## Development
 
