@@ -59,10 +59,59 @@ form request
       like text
     fall make hash
 
+# Live chunked writer handed to a streaming response producer. Transports wire
+# `write`, `flush`, `close`, and `on-close` directly onto Node `ServerResponse`,
+# Cloudflare `ReadableStream`, or Rust `hyper` streaming bodies.
+form stream-writer
+  mark shared
+  link write
+    like task
+      take chunk, like text
+      like void
+  link flush
+    like task
+      like void
+  link close
+    like task
+      like void
+  link on-close
+    like task
+      take handler
+        like task
+          like void
+      like void
+  link closed, like boolean
+    fall false
+
+# Async producer for a streaming HTTP response body: receives a live
+# `stream-writer` after headers flush on the wire, pushes chunks incrementally,
+# and ends the response via `stream-close` (or releases resources on client
+# disconnect).
+form stream-producer
+  link start
+    like task
+      mark async
+      take writer, like stream-writer
+      like void
+      halt exception
+
+# In-memory chunk collector for driving and verifying streaming responses and
+# client-disconnect cleanup deterministically across every backend.
+form buffer-stream
+  mark shared
+  link chunks, like list, like text
+  link flush-count, like number
+  link closed, like boolean
+  link close-handlers
+    like list
+      like task
+        like void
+  link writer, like stream-writer
+
 # `headers` are written onto the wire as given, none when left out. `extra-headers`
-# holds additional header pairs
-# appended after `headers`, preserving repeated header names such as multiple
-# `Set-Cookie` headers.
+# holds additional header pairs appended after `headers`, preserving repeated
+# header names such as multiple `Set-Cookie` headers. `stream`, when `some`,
+# streams response chunks live instead of buffering `body`.
 form response
   link status, like u16
   link body, like text
@@ -73,6 +122,8 @@ form response
     fall make hash
   link extra-headers, like list, like header-pair
     fall make list
+  link stream, like maybe, like stream-producer
+    fall make none
 
 # a registered route: a method, a path pattern (`/users/:id`, `/files/**`), and its
 # handler. A handler may raise any
@@ -575,6 +626,7 @@ task set-header
       bind body, read res/body
       bind headers, read next-headers
       bind extra-headers, read next-extra
+      bind stream, read res/stream
 
 # return a new response with an additional header pair appended to `extra-headers`,
 # preserving repeated header names
@@ -601,6 +653,7 @@ task append-header
       bind body, read res/body
       bind headers, read next-headers
       bind extra-headers, read next-extra
+      bind stream, read res/stream
 
 # look up a request header case-insensitively, returning `some(value)` or `none`
 task get-header
@@ -655,3 +708,208 @@ task all-response-headers
         bind list, read out
         bind item, read pair
   send back, read out
+
+# Write one UTF-8 chunk to a live `stream-writer` if it is still open.
+task stream-write
+  take writer, like stream-writer
+  take chunk, like text
+
+  like void
+
+  fork test
+    hook test, call not, read writer/closed
+    hook hold
+      call writer/write, read chunk
+
+# Flush buffered chunks on a live `stream-writer` if it is still open.
+task stream-flush
+  take writer, like stream-writer
+
+  like void
+
+  fork test
+    hook test, call not, read writer/closed
+    hook hold
+      call writer/flush
+
+# Close a live `stream-writer` cleanly and idempotently.
+task stream-close
+  take writer, like stream-writer
+
+  like void
+
+  fork test
+    hook test, call not, read writer/closed
+    hook hold
+      save writer/closed, true
+      call writer/close
+
+# Register a disconnect / close callback on a live `stream-writer`.
+task stream-on-close
+  take writer, like stream-writer
+  take handler
+    like task
+      like void
+
+  like void
+
+  call writer/on-close, read handler
+
+# Build a streaming HTTP `response` whose body is produced incrementally by
+# `on-stream`.
+task make-stream-response
+  take status, like u16
+  take headers
+    like hash
+      like text
+      like text
+  take on-stream
+    like task
+      mark async
+      take writer, like stream-writer
+      like void
+      halt exception
+
+  like response
+
+  send back
+    make response
+      bind status, read status
+      bind body, text ''
+      bind headers, read headers
+      bind stream
+        make some
+          bind value
+            make stream-producer
+              bind start, read on-stream
+
+# Return whether `res` carries a live streaming body producer.
+task is-streaming-response
+  take res, like response
+
+  like boolean
+
+  fork case, read res/stream
+    case some
+      send back, true
+    case none
+      send back, false
+
+# Fire every registered close handler on a `buffer-stream` once.
+task notify-buffer-close
+  mark private
+
+  take state, like buffer-stream
+
+  like void
+
+  save handlers, read state/close-handlers
+  save empty
+    like list
+      like task
+        like void
+    make list
+  save state/close-handlers, read empty
+
+  walk list, read handlers
+    hook next
+      take site, name handler
+      call handler
+
+# Create an in-memory `buffer-stream` capturing written chunks, flushes, and
+# disconnect notifications for deterministic tests and offline drivers.
+task make-buffer-stream
+  like buffer-stream
+
+  save noop-write
+    task noop-w
+      take chunk, like text
+      like void
+      read chunk
+  save noop-flush
+    task noop-f
+      like void
+      save skip, code 0
+  save noop-close
+    task noop-c
+      like void
+      save skip, code 0
+  save noop-on-close
+    task noop-oc
+      take handler
+        like task
+          like void
+      like void
+      read handler
+  save placeholder
+    make stream-writer
+      bind write, read noop-write
+      bind flush, read noop-flush
+      bind close, read noop-close
+      bind on-close, read noop-on-close
+      bind closed, false
+  save state
+    make buffer-stream
+      bind chunks, make list
+      bind flush-count, code 0
+      bind closed, false
+      bind close-handlers, make list
+      bind writer, read placeholder
+  save state/writer
+    make stream-writer
+      bind write
+        task record-chunk
+          take chunk, like text
+          like void
+          fork test
+            hook test, call not, read state/closed
+            hook hold
+              call push
+                bind list, read state/chunks
+                bind item, read chunk
+      bind flush
+        task record-flush
+          like void
+          fork test
+            hook test, call not, read state/closed
+            hook hold
+              save state/flush-count, call add, read(state/flush-count), code 1
+      bind close
+        task record-close
+          like void
+          fork test
+            hook test, call not, read state/closed
+            hook hold
+              save state/closed, true
+              save state/writer/closed, true
+              call notify-buffer-close, read state
+      bind on-close
+        task record-on-close
+          take handler
+            like task
+              like void
+          like void
+          fork test
+            hook test, read state/closed
+            hook hold
+              call handler
+            hook miss
+              call push
+                bind list, read state/close-handlers
+                bind item, read handler
+      bind closed, false
+  send back, read state
+
+# Simulate a client disconnect on an in-memory `buffer-stream`, marking it closed
+# and invoking every registered `on-close` callback once.
+task disconnect-buffer-stream
+  take state, like buffer-stream
+
+  like void
+
+  fork test
+    hook test, call not, read state/closed
+    hook hold
+      save state/closed, true
+      save state/writer/closed, true
+      call notify-buffer-close, read state

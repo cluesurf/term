@@ -115,6 +115,10 @@ load @term/compiler/compile/cache-store
 load @term/compiler/compile/rolling
   find roll-deck
 
+load @term/compiler/compile/route-lower
+  find split-client-entry
+  find split-client-result
+
 load @term/compiler/compile/loading
   find source, name module-source
   find load-how, name module-load-how
@@ -223,10 +227,12 @@ load ../bundle/bundling/pin
 # 13: the bare specifiers made external by options, not a plugin, and each bare dock
 # in a side-effect-free module of
 # its own beside boot.ts (decision 152, item 1283)
+# 14: route entry split for browser bundling strips server-only loads/actions and
+# wires initial-data hydration + RPC stubs
 task boot-cache-epoch
   like text
 
-  back '13'
+  back '14'
 
 # what `build-client-bundle` is handed, as the original's one input record
 form client-ask
@@ -911,25 +917,48 @@ task build-client-bundle
     report-typed
       make-typed-item(make(item-input, bind(glyph, 'warning'), bind(verb, 'build'), bind(subject, 'client bundle'), bind(duration, subtract(clock-now(), started)), bind(message, message), bind fields, no-item-fields()))
 
-# true when every browser-compile diagnostic is simply a server-only native module
-# (e.g. file/blocking, file/create),
-# meaning the entry is a server-rendered app rather than a broken browser bundle
-task is-server-only-failure
+# true when any browser-compile diagnostic flags a server-only native module
+# (`has no browser native`) that survived the server/client route split, meaning
+# a client view or browser-reachable module directly imports server-only code.
+task has-server-only-client-import
   take diagnostics, like list, like diagnostic
 
   like boolean
 
-  mark private
-
-  fork test, is-equal(diagnostics/length, 0)
-    hold
-      back false
   walk diagnostics
     take one
-    fork test, not(text-contains(one/message, 'has no browser native'))
+    fork test, text-contains(one/message, 'has no browser native')
       hold
-        back false
-  back true
+        back true
+  back false
+
+# Build explicit, actionable diagnostic lines when browser client bundling fails.
+# Never silently swallow failures: tell the developer whether a client view
+# directly imported a server-only native module or hit another compile error.
+task client-bundle-failure-message
+  take diagnostics, like list, like diagnostic
+
+  like list, like text
+
+  save lines, make list
+
+  fork test, has-server-only-client-import(diagnostics)
+    hold
+      lines/push 'A client view or browser-reachable module directly imports a server-only native API.'
+      lines/push 'Move database, filesystem, and server-only calls into route seed load or task post/patch/delete handlers so they stay out of the browser bundle.'
+  lines/push 'Client bundle build failed: the server still renders HTML, but browser interactivity is disabled until these diagnostics are resolved.'
+  back lines
+
+# Prepare the client-only browser entry source by stripping server-only route
+# loaders, `task post`/`patch`/`delete` bodies, `seed api` routes, and server-
+# only imports before compiling for the browser target.
+task prepare-client-entry
+  take source, like text
+  take file, like text
+
+  like split-client-result
+
+  back split-client-entry(source, file)
 
 task bundle-client
   take opts, like client-ask
@@ -941,6 +970,7 @@ task bundle-client
   mark private
 
   save resolver, make-project-resolver(opts/app-dir, 'browser', opts/install-root)
+  save split, prepare-client-entry(read-whole(opts/entry), opts/entry)
 
   # the process's one cache and parse memo for this project, kept across rebuilds
   # (compile-store). The role and the
@@ -949,7 +979,7 @@ task bundle-client
   # as longhand, every property head an unknown name (self-hosting-0015)
   save result
     compile-boot-file opts/entry
-      read-whole(opts/entry)
+      split/source
       resolver
       process-cache(opts/project-root)
       process-parse()
@@ -959,20 +989,10 @@ task bundle-client
     hold
       bundle-compiled(opts, result, started)
     miss
-      fork test, is-server-only-failure(result/diagnostics)
-        hold
-          save facts, make list
-          facts/push('server-rendered only')
-          report-typed
-            make-typed-item(make(item-input, bind(glyph, 'skipped'), bind(verb, 'build'), bind(subject, 'client bundle'), bind(duration, subtract(clock-now(), started)), bind(facts, facts), bind(fields, no-item-fields()), bind level, 'debug'))
-          back
       report-problems(problem-entries(result/diagnostics), opts/project-root)
-      # a warning, not a failure: the server still renders every page, only without
-      # the client taking over
       save counts, make list
       counts/push(count(result/diagnostics/length, 'errors', 'error'))
-      save message, make list
-      message/push 'The server still renders every page, without the client taking over.'
+      save message, client-bundle-failure-message(result/diagnostics)
       save refused
         make-typed-item
           make(item-input, bind(glyph, 'warning'), bind(verb, 'build'), bind(subject, 'client bundle'), bind(duration, subtract(clock-now(), started)), bind(message, message), bind fields, no-item-fields())

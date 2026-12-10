@@ -6,6 +6,7 @@
 load @term/base/list
   find list
   find get
+  find pop
   find is-empty
 
 load @term/base/hash
@@ -25,30 +26,65 @@ load @term/base/task
 load ../report
   find report-raise
 
+# Doubly-linked intrusive subscription edge connecting one signal's `observer-list`
+# (`prev-sub` / `next-sub`) with one subscriber effect's dependency list
+# (`prev-dep` / `next-dep`). Steady-state re-runs reuse existing edges in O(1)
+# with zero allocations; stale branches and disposed scopes unlink in O(1).
+form sub-link
+  mark shared
+  link source, like observer-list
+  link subscriber, like effect
+  link version, like number
+  link linked, like boolean
+  link prev-sub, like maybe, like sub-link
+  link next-sub, like maybe, like sub-link
+  link prev-dep, like maybe, like sub-link
+  link next-dep, like maybe, like sub-link
+
+# Intrusive O(1) subscriber list held by every `signal t`. Exposes `length` for
+# O(1) live subscriber counts and walks `head` -> `next-sub` on write with zero
+# array allocation.
+form observer-list
+  mark shared
+  link id, like number
+  link length, like number
+  link head, like maybe, like sub-link
+  link tail, like maybe, like sub-link
+  link last-sub-id, like number
+  link last-sub-edge, like maybe, like sub-link
+
 # A signal, an effect and an owner are each ONE object that every reader holds: a
 # write to a signal must reach the
-# effects that subscribed to that very signal. `note shared` says so, so a backend
+# effects that subscribed to that very signal. `mark shared` says so, so a backend
 # whose forms are values (Swift's
 # `struct`) emits a reference type instead of copying the signal at every binding.
 form signal
   mark shared
   head t
   link value, like t
-  link observers, like list, like effect
+  link observers, like observer-list
 
 # `queued` says the effect waits in a batch's queue and has not run since, so a
 # second write in the batch does not
 # queue it again. A flag rather than a search of the queue, which would compare
 # effects, and a native generic has no
 # equality to compare them with. `id` is the effect's own number, unique in the
-# program, so `track` can tell an effect
-# already among a signal's observers by comparing numbers, for the same reason
+# program. `dep-head` / `dep-tail` / `dep-cursor` / `dep-map` track its active
+# intrusive signal edges in O(1).
 form effect
   mark shared
   link run, like task, halt exception
   link live, like boolean
   link queued, like boolean
   link id, like number
+  link run-version, like number
+  link dep-head, like maybe, like sub-link
+  link dep-tail, like maybe, like sub-link
+  link dep-cursor, like maybe, like sub-link
+  link dep-map
+    like hash
+      like number
+      like sub-link
 
 # an ownership scope (Solid's owner): the effects created while it is open, plus
 # cleanup tasks to run when it is
@@ -103,8 +139,14 @@ form computed-node
       like boolean
       halt exception
   link dep-computeds, like list, like dep-record
-  link downstream-computeds, like list, like computed-node
-  link downstream-effects, like list, like effect
+  link downstream-computeds
+    like hash
+      like number
+      like computed-node
+  link downstream-effects
+    like hash
+      like number
+      like effect
 
 # a lazy memoized derived signal with push-pull dirty marking and equality cutoff
 form computed
@@ -152,6 +194,7 @@ form react-flags
   link paused, like boolean
   link queue, like list, like effect
   link next-id, like number
+  link next-source-id, like number
   link computeds
     like hash
       like number
@@ -172,9 +215,256 @@ host flags
     bind paused, false
     bind queue, make list
     bind next-id, 0
+    bind next-source-id, 1
     bind computeds, make hash
     bind effect-deps, make hash
     bind direct-dirty, make hash
+
+# ---- O(1) intrusive doubly-linked edge helpers ----
+
+task is-some-link
+  take link-box, like maybe, like sub-link
+
+  like boolean
+
+  mark private
+
+  sift link-box
+    case some
+      send back, true
+    case none
+      send back, false
+
+task is-same-source-link
+  take link-box, like maybe, like sub-link
+  take source-id, like number
+
+  like boolean
+
+  mark private
+
+  sift link-box
+    case some
+      link edge
+      send back, call is-equal, read(edge/source/id), read source-id
+    case none
+      send back, false
+
+task make-observer-list
+  like observer-list
+
+  mark private
+
+  save source-id, read flags/next-source-id
+  save flags/next-source-id, call add, read(flags/next-source-id), code 1
+  send back
+    make observer-list
+      bind id, read source-id
+      bind length, code 0
+      bind head, make none
+      bind tail, make none
+      bind last-sub-id, call subtract, code(0), code 1
+      bind last-sub-edge, make none
+
+# append `edge` to the tail of `obs` (signal subscriber side) in O(1)
+task append-sub-edge
+  take obs, like observer-list
+  take edge, like sub-link
+
+  mark private
+
+  save prev, read obs/tail
+  save edge/prev-sub, read prev
+  save edge/next-sub, make none
+
+  sift prev
+    case some
+      link tail-edge
+      save tail-edge/next-sub, make some, bind value, read edge
+    case none
+      save obs/head, make some, bind value, read edge
+  save obs/tail, make some, bind value, read edge
+  save obs/length, call add, read(obs/length), code 1
+  save edge/linked, true
+
+# unlink `edge` from its signal's `observer-list` in O(1) (idempotent)
+task unlink-sub-edge
+  take edge, like sub-link
+
+  mark private
+
+  fork test
+    hook test, read edge/linked
+    hook hold
+      save obs, read edge/source
+      save prev, read edge/prev-sub
+      save next, read edge/next-sub
+      sift prev
+        case some
+          link p
+          save p/next-sub, read next
+        case none
+          save obs/head, read next
+      sift next
+        case some
+          link n
+          save n/prev-sub, read prev
+        case none
+          save obs/tail, read prev
+      save edge/prev-sub, make none
+      save edge/next-sub, make none
+      save edge/linked, false
+      save obs/length, call subtract, read(obs/length), code 1
+      fork test
+        hook test, call is-equal, read(obs/last-sub-id), read edge/subscriber/id
+        hook hold
+          save obs/last-sub-id, call subtract, code(0), code 1
+          save obs/last-sub-edge, make none
+
+# unlink `edge` from `eff`'s dependency list in O(1)
+task unlink-dep-edge
+  take eff, like effect
+  take edge, like sub-link
+
+  mark private
+
+  save prev, read edge/prev-dep
+  save next, read edge/next-dep
+
+  fork test
+    hook test, call is-same-source-link, read(eff/dep-cursor), read edge/source/id
+    hook hold
+      save eff/dep-cursor, read next
+  sift prev
+    case some
+      link p
+      save p/next-dep, read next
+    case none
+      save eff/dep-head, read next
+  sift next
+    case some
+      link n
+      save n/prev-dep, read prev
+    case none
+      save eff/dep-tail, read prev
+  save edge/prev-dep, make none
+  save edge/next-dep, make none
+
+# insert detached `edge` immediately before `eff/dep-cursor` (or at `dep-tail`) in O(1)
+task insert-dep-before-cursor
+  take eff, like effect
+  take edge, like sub-link
+
+  mark private
+
+  sift eff/dep-cursor
+    case some
+      link cur
+      save prev, read cur/prev-dep
+      save edge/prev-dep, read prev
+      save edge/next-dep, make some, bind value, read cur
+      save cur/prev-dep, make some, bind value, read edge
+      sift prev
+        case some
+          link p
+          save p/next-dep, make some, bind value, read edge
+        case none
+          save eff/dep-head, make some, bind value, read edge
+    case none
+      save tail, read eff/dep-tail
+      save edge/prev-dep, read tail
+      save edge/next-dep, make none
+      sift tail
+        case some
+          link t
+          save t/next-dep, make some, bind value, read edge
+        case none
+          save eff/dep-head, make some, bind value, read edge
+      save eff/dep-tail, make some, bind value, read edge
+
+# start a fresh tracking pass for `eff`: bump run-version and rewind dep-cursor to head
+task begin-tracking
+  take eff, like effect
+
+  mark private
+
+  save eff/run-version, call add, read(eff/run-version), code 1
+  save eff/dep-cursor, read eff/dep-head
+
+# finish a tracking pass for `eff`: unlink only trailing stale edges not seen in this run
+task end-tracking
+  take eff, like effect
+
+  mark private
+
+  save cursor, read eff/dep-cursor
+
+  walk test
+    hook test, call is-some-link, read cursor
+    hook hold
+      sift cursor
+        case some
+          link edge
+          save next-edge, read edge/next-dep
+          fork test
+            hook test, call is-unequal, read(edge/version), read eff/run-version
+            hook hold
+              call unlink-dep-edge
+                bind eff, read eff
+                bind edge, read edge
+              call unlink-sub-edge, bind edge, read edge
+              call eff/dep-map/delete, read edge/source/id
+          save cursor, read next-edge
+        case none
+          save cursor, make none
+  save eff/dep-cursor, make none
+
+# unlink every signal subscription owned by `eff` in O(deps) (called on dispose)
+task unlink-all-deps
+  take eff, like effect
+
+  mark private
+
+  save cursor, read eff/dep-head
+
+  walk test
+    hook test, call is-some-link, read cursor
+    hook hold
+      sift cursor
+        case some
+          link edge
+          save next-edge, read edge/next-dep
+          call unlink-sub-edge, bind edge, read edge
+          call eff/dep-map/delete, read edge/source/id
+          save edge/prev-dep, make none
+          save edge/next-dep, make none
+          save cursor, read next-edge
+        case none
+          save cursor, make none
+  save eff/dep-head, make none
+  save eff/dep-tail, make none
+  save eff/dep-cursor, make none
+
+# reuse an existing `sub-link` in the current run with zero allocation
+task reuse-edge
+  take eff, like effect
+  take edge, like sub-link
+
+  mark private
+
+  save edge/version, read eff/run-version
+
+  fork test
+    hook test, call is-same-source-link, read(eff/dep-cursor), read edge/source/id
+    hook hold
+      save eff/dep-cursor, read edge/next-dep
+    hook miss
+      call unlink-dep-edge
+        bind eff, read eff
+        bind edge, read edge
+      call insert-dep-before-cursor
+        bind eff, read eff
+        bind edge, read edge
 
 # `like signal t`, never a bare `like signal`: a bare generic form in a signature is
 # seeded ONE fresh variable that is
@@ -191,7 +481,7 @@ task make-signal
   send back
     make signal
       bind value, read value
-      bind observers, make list
+      bind observers, call make-observer-list
 
 # Generic over the signal's element. These were `like any` until 2026-10-02, on the
 # note that the checker did not
@@ -217,26 +507,18 @@ task write-signal
 
   save self/value, read value
 
-  # snapshot the observers and clear them, so effects re-subscribe fresh when they
-  # re-run (no growth mid-iteration)
-  save subscribers, read self/observers
-  save self/observers, make list
-
-  # a write is always one update pass. In a batch its effects join the batch's
-  # queue. Outside one it is a batch of its
-  # own: its effects are queued and flushed before the write returns, so an effect a
-  # flushed memo writes to joins the
-  # queue and runs once, after every memo of the pass. Computed observers are marked
-  # dirty in the push phase and
-  # lazily pulled when read or when verifying queued downstream effects.
+  # a write is always one update pass. Walk the intrusive doubly-linked subscriber
+  # list directly with zero array allocation: notification only marks computeds
+  # dirty and queues user effects (never running them mid-walk), so edges stay
+  # stable until flush re-runs and reuses them in place.
   fork test
     hook test, read flags/batching
     hook hold
-      call notify-subscribers, bind subscribers, read subscribers
+      call notify-observer-list, bind obs, read self/observers
     hook miss
       save flags/batching, true
       save flags/batch-depth, call add, read(flags/batch-depth), code 1
-      call notify-subscribers, bind subscribers, read subscribers
+      call notify-observer-list, bind obs, read self/observers
       call flush-effects
       save flags/batch-depth, call subtract, read(flags/batch-depth), code 1
       fork test
@@ -267,8 +549,39 @@ task queue-effects
       call flags/direct-dirty/set, read(observer/id), true
       call queue-effect, bind observer, read observer
 
-# push phase for a signal write: mark computed subscribers dirty (without
-# recomputing yet) and queue user effects
+# push phase for a signal write: walk the intrusive doubly-linked observer list
+# directly with zero array allocation, marking computeds dirty and queueing effects
+task notify-observer-list
+  take obs, like observer-list
+
+  mark private
+
+  save cursor, read obs/head
+
+  walk test
+    hook test, call is-some-link, read cursor
+    hook hold
+      sift cursor
+        case some
+          link edge
+          save next-edge, read edge/next-sub
+          save observer, read edge/subscriber
+          fork test
+            hook test, read observer/live
+            hook hold
+              fork test
+                hook test, call flags/computeds/has, read observer/id
+                hook hold
+                  save node, call flags/computeds/get, read observer/id
+                  call mark-computed-dirty, bind node, read node
+                hook miss
+                  call flags/direct-dirty/set, read(observer/id), true
+                  call queue-effect, bind observer, read observer
+          save cursor, read next-edge
+        case none
+          save cursor, make none
+
+# push phase for a list of subscribers (preserved for internal/API callers)
 task notify-subscribers
   take subscribers, like list, like effect
 
@@ -302,7 +615,7 @@ task mark-computed-dirty
 task propagate-computed-check
   take node, like computed-node
 
-  walk list, read node/downstream-computeds
+  walk list, call node/downstream-computeds/values
     hook next
       take site, name child
       fork test
@@ -313,13 +626,13 @@ task propagate-computed-check
         hook hold
           save child/check, true
           call propagate-computed-check, bind node, read child
-  walk list, read node/downstream-effects
+  walk list, call node/downstream-effects/values
     hook next
       take site, name observer
       call queue-effect, bind observer, read observer
 
-# remove `effect` from the `downstream-effects` lists of its previously tracked
-# computeds
+# remove `effect` from the `downstream-effects` maps of its previously tracked
+# computeds in O(deps)
 task detach-effect-computeds
   take target, like effect
 
@@ -330,38 +643,18 @@ task detach-effect-computeds
       walk list, read old-deps
         hook next
           take site, name dep
-          save kept, make list
-          walk list, read dep/node/downstream-effects
-            hook next
-              take site, name sub
-              fork test
-                hook test, call is-unequal, read(sub/id), read target/id
-                hook hold
-                  call push
-                    bind list, read kept
-                    bind item, read sub
-          save dep/node/downstream-effects, read kept
+          call dep/node/downstream-effects/delete, read target/id
       call flags/effect-deps/delete, read target/id
 
-# remove `node` from the `downstream-computeds` lists of its previously tracked
-# upstream computeds
+# remove `node` from the `downstream-computeds` maps of its previously tracked
+# upstream computeds in O(deps)
 task detach-computed-deps
   take node, like computed-node
 
   walk list, read node/dep-computeds
     hook next
       take site, name dep
-      save kept, make list
-      walk list, read dep/node/downstream-computeds
-        hook next
-          take site, name sub
-          fork test
-            hook test, call is-unequal, read(sub/id), read node/id
-            hook hold
-              call push
-                bind list, read kept
-                bind item, read sub
-      save dep/node/downstream-computeds, read kept
+      call dep/node/downstream-computeds/delete, read node/id
   save node/dep-computeds, make list
 
 # check whether a queued effect actually needs to re-run: true if any directly-read
@@ -459,6 +752,7 @@ task ensure-computed
   save was-paused, read flags/paused
   save flags/paused, false
 
+  call begin-tracking, bind eff, read node/invalidator
   call push
     bind list, read running
     bind item, read node/invalidator
@@ -478,6 +772,7 @@ task ensure-computed
     save fail-note, call exception-message, bind problem, read problem
     save node/dirty, true
   call pop, bind list, read running
+  call end-tracking, bind eff, read node/invalidator
   save flags/paused, read was-paused
   save node/computing, false
 
@@ -487,7 +782,7 @@ task ensure-computed
       halt failure, bind thing, read fail-note
 
 # subscribe the currently running consumer (effect or outer computed) to `node` at
-# its current version
+# its current version in O(1)
 task track-computed
   take node, like computed-node
 
@@ -503,23 +798,14 @@ task track-computed
   save current, call get, read(running), read index
 
   fork test
+    hook test, call is-equal, read(current/live), false
+    hook hold
+      send back
+  fork test
     hook test, call flags/computeds/has, read current/id
     hook hold
       save outer, call flags/computeds/get, read current/id
-      save has-down, false
-      walk list, read node/downstream-computeds
-        hook next
-          take site, name sub
-          fork test
-            hook test, call is-equal, read(sub/id), read outer/id
-            hook hold
-              save has-down, true
-      fork test
-        hook test, call is-equal, read(has-down), false
-        hook hold
-          call push
-            bind list, read node/downstream-computeds
-            bind item, read outer
+      call node/downstream-computeds/set, read(outer/id), read outer
       save has-dep, false
       walk list, read outer/dep-computeds
         hook next
@@ -539,20 +825,7 @@ task track-computed
                 bind node, read node
                 bind version, read node/version
     hook miss
-      save has-eff, false
-      walk list, read node/downstream-effects
-        hook next
-          take site, name sub
-          fork test
-            hook test, call is-equal, read(sub/id), read current/id
-            hook hold
-              save has-eff, true
-      fork test
-        hook test, call is-equal, read(has-eff), false
-        hook hold
-          call push
-            bind list, read node/downstream-effects
-            bind item, read current
+      call node/downstream-effects/set, read(current/id), read current
       fork test
         hook test
           call is-equal
@@ -584,7 +857,7 @@ task track-computed
 
 # run the queued effects in order, walking the queue as it grows (batching stays on,
 # so an effect a flushed effect
-# writes to joins it), then empty it
+# writes to joins it), then empty the existing queue in place (zero allocation)
 task flush-effects
   save at, code 0
 
@@ -602,7 +875,10 @@ task flush-effects
               call detach-effect-computeds, bind target, read effect
               call run-effect, bind effect, read effect
       save at, call add, read(at), code 1
-  save flags/queue, make list
+  walk test
+    hook test, call is-above, read(flags/queue/length), code 0
+    hook hold
+      call pop, bind list, read flags/queue
 
 task make-effect
   take run, like task, halt exception
@@ -615,6 +891,11 @@ task make-effect
       bind live, true
       bind queued, false
       bind id, read flags/next-id
+      bind run-version, code 0
+      bind dep-head, make none
+      bind dep-tail, make none
+      bind dep-cursor, make none
+      bind dep-map, make hash
   save flags/next-id, call add, read(flags/next-id), code 1
 
   # register the effect to the innermost open scope, if any, so it can be disposed
@@ -654,9 +935,8 @@ task on-cleanup
         bind item, read run
 
 # push the effect, run it (so its reads subscribe), then pop. A disposed effect
-# (live false) is skipped, so a
-# torn-down scope's effects never run again even though a written signal still holds
-# them as observers briefly.
+# (live false) is skipped. Re-runs reuse existing intrusive edges in place via
+# `begin-tracking` / `end-tracking` and unlink any stale branch dependencies in O(1).
 # An effect tracks its OWN reads even when it is made or re-run inside `untrack`
 # (Solid: a computation sets its own
 # listener), so the pause is lifted while it runs and put back after. Until
@@ -672,6 +952,7 @@ task run-effect
     hook hold
       save was-paused, read flags/paused
       save flags/paused, false
+      call begin-tracking, bind eff, read effect
       call push
         bind list, read running
         bind item, read effect
@@ -687,6 +968,7 @@ task run-effect
           text 'effect'
           read problem
       call pop, bind list, read running
+      call end-tracking, bind eff, read effect
       save flags/paused, read was-paused
 
 # open a new ownership scope and return its handle; effects and cleanups created
@@ -707,10 +989,9 @@ task open-scope
 task close-scope
   call pop, bind list, read owners
 
-# dispose a scope: stop every effect in it (so its DOM updates cease before the view
-# is replaced), then run every
-# cleanup it registered (releasing listeners, observers, timers). Run after the
-# region is no longer needed.
+# dispose a scope: stop every effect in it and unlink all of its signal and
+# computed subscriptions immediately in O(deps) (zero lingering observer leaks),
+# then run every cleanup it registered (releasing listeners, observers, timers).
 task dispose-scope
   take scope, like owner
 
@@ -718,6 +999,7 @@ task dispose-scope
     hook next
       take site, name member
       save member/live, false
+      call unlink-all-deps, bind eff, read member
       call detach-effect-computeds, bind target, read member
       call flags/direct-dirty/delete, read member/id
   # a cleanup that raises is reported, and the cleanups after it still run
@@ -791,42 +1073,106 @@ task make-root
   call close-scope
   send back, read own
 
-# subscribe the currently-running effect to a signal, if any effect is running (the
-# top of the stack) and tracking is
-# not paused (untrack / on-mount suppress it). An effect already among the signal's
-# observers is not pushed again: a
-# signal keeps its observers until it is written, so an effect re-run by another
-# signal read this one again and, until
-# 2026-12-02, joined its observers once per run (item term-self-host-001-2139)
+# subscribe the currently-running effect to a signal in O(1) with zero steady-state
+# allocation:
+# 1. Fast path 1 (single-compare hit on `obs/last-sub-id` for repeated reads in the
+#    same run or repeated single-subscriber updates).
+# 2. Fast path 2 (Alien-Signals `dep-cursor` hit when a re-running effect reads its
+#    dependencies in the same order: zero hash lookup, zero allocation).
+# 3. Fast path 3 (O(1) `dep-map` lookup for out-of-order reads, reusing existing
+#    `sub-link` edge in place).
+# 4. Cold path (brand-new dependency: allocate one `sub-link` and splice into both
+#    doubly-linked lists in O(1)).
 task track
   head t
   take signal, like signal t
 
   fork test
-    hook test, call is-equal, read(flags/paused), false
+    hook test, read flags/paused
     hook hold
-      fork test
-        hook test
-          call is-equal
-            call is-empty, read running
-            false
-        hook hold
-          save index, call subtract, read(running/length), code 1
-          save current, call get, read(running), read index
-          save known, false
-          walk list, read signal/observers
-            hook next
-              take site, name observer
-              fork test
-                hook test, call is-equal, read(observer/id), read current/id
-                hook hold
-                  save known, true
+      send back
+  fork test
+    hook test, call is-empty, read running
+    hook hold
+      send back
+  save index, call subtract, read(running/length), code 1
+  save current, call get, read(running), read index
+
+  fork test
+    hook test, call is-equal, read(current/live), false
+    hook hold
+      send back
+  save obs, read signal/observers
+
+  # fast path 1: signal's cached last subscriber is this effect
+  fork test
+    hook test, call is-equal, read(obs/last-sub-id), read current/id
+    hook hold
+      sift obs/last-sub-edge
+        case some
+          link cached-edge
           fork test
-            hook test, call is-equal, read(known), false
+            hook test, read cached-edge/linked
             hook hold
-              call push
-                bind list, read signal/observers
-                bind item, read current
+              fork test
+                hook test, call is-equal, read(cached-edge/version), read current/run-version
+                hook hold
+                  send back
+              call reuse-edge
+                bind eff, read current
+                bind edge, read cached-edge
+              send back
+        case none
+          read obs/id
+  # fast path 2: Alien-Signals cursor match (same dependency order as previous run)
+  sift current/dep-cursor
+    case some
+      link cur-edge
+      fork test
+        hook test, call is-equal, read(cur-edge/source/id), read obs/id
+        hook hold
+          save cur-edge/version, read current/run-version
+          save current/dep-cursor, read cur-edge/next-dep
+          save obs/last-sub-id, read current/id
+          save obs/last-sub-edge, make some, bind value, read cur-edge
+          send back
+    case none
+      read obs/id
+  # fast path 3: O(1) lookup in effect's edge map (handles reordered or repeated reads)
+  fork test
+    hook test, call current/dep-map/has, read obs/id
+    hook hold
+      save existing, call current/dep-map/get, read obs/id
+      save obs/last-sub-id, read current/id
+      save obs/last-sub-edge, make some, bind value, read existing
+      fork test
+        hook test, call is-equal, read(existing/version), read current/run-version
+        hook hold
+          send back
+      call reuse-edge
+        bind eff, read current
+        bind edge, read existing
+      send back
+  # cold path: first time `current` subscribes to `signal`
+  save fresh
+    make sub-link
+      bind source, read obs
+      bind subscriber, read current
+      bind version, read current/run-version
+      bind linked, false
+      bind prev-sub, make none
+      bind next-sub, make none
+      bind prev-dep, make none
+      bind next-dep, make none
+  call append-sub-edge
+    bind obs, read obs
+    bind edge, read fresh
+  call insert-dep-before-cursor
+    bind eff, read current
+    bind edge, read fresh
+  call current/dep-map/set, read(obs/id), read fresh
+  save obs/last-sub-id, read current/id
+  save obs/last-sub-edge, make some, bind value, read fresh
 
 # run all signal writes in `body` as one update pass: queued effects fire once after
 # body completes, not per write.
@@ -918,6 +1264,11 @@ task make-computed
       bind live, true
       bind queued, false
       bind id, read id
+      bind run-version, code 0
+      bind dep-head, make none
+      bind dep-tail, make none
+      bind dep-cursor, make none
+      bind dep-map, make hash
   save node
     make computed-node
       bind id, read id
@@ -932,8 +1283,8 @@ task make-computed
 
           send back, false
       bind dep-computeds, make list
-      bind downstream-computeds, make list
-      bind downstream-effects, make list
+      bind downstream-computeds, make hash
+      bind downstream-effects, make hash
   save comp
     make computed
       bind node, read node

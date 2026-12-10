@@ -4,16 +4,40 @@ load ../../deck/application/code/view/reactive
   find make-signal
   find read-signal
   find write-signal
+  find make-effect
+  find make-computed
+  find read-computed
+  find batch
+  find make-root
+  find dispose-scope
   find on-cleanup
 
 load ../../deck/application/code/view/render
   find make-element
   find make-text
+  find make-dynamic-text
   find make-static-html
-  find compute-lis-mask
+  find write-attribute
+  find bind-attribute
+  find attach-event
+  find append, name render-append
+  find show
+  find render-each
   find render-each-keyed
+  find render-gate
+  find hydrate-root
+  find mount-view
+  find is-hydrating
+  find hydration-mismatches
+  find compute-lis-mask
 
 load ../../deck/application/code/dom/native/node/dom
+  find create-element
+  find create-text
+  find set-attribute
+  find get-attribute
+  find get-value
+  find set-value
   find append
   find serialize
 
@@ -588,10 +612,859 @@ test 'make-element dispatches static HTML markup to make-static-html cleanly'
     is-equal test-make-element-dispatch()
       '\<section class="hero"><h1>Welcome</h1></section>'
 
-test 'escape-script-json blocks </script>, <!--, and & injection while staying valid JSON>\n  want hold, not(text-contains(escaped-script, <<>))\n  want hold, not(text-contains(escaped-script, <>>))\n  want hold, not(text-contains(escaped-script, <&>))\n  want hold, text-contains(escaped-script, <\\u003c/script\\u003e>)\n  want hold, text-contains(escaped-script, <\\u003c!-->)\n  want hold, text-contains(escaped-script, <a\\u0026b>)\n\ntest <escape-script-json escapes U+2028 and U+2029 line separators and round-trips through JSON.parse>\n  want hold, text-contains(escaped-seps, <\\u2028>)\n  want hold, text-contains(escaped-seps, <\\u2029>)\n  want hold, test-escaped-json-roundtrip()\n\ntest <document-shell emits escaped __term_data__ script before boot.js and marks body with data-term-ssr="1">\n  want hold, text-contains(shell-with-data, <<script id="__term_data__" type="application/json">> )\n  want hold, text-contains(shell-with-data, <\\u003c/script\\u003e>)\n  want hold, not(text-contains(shell-with-data, <"tag":"</script>">))\n  want hold, text-contains(shell-with-data, <<body data-term-ssr="1">>)\n  want hold, is-below(index-of(shell-with-data, <id="__term_data__">), index-of(shell-with-data, <type="module" src=>))\n\ntest <document-shell drains stashed initial data so subsequent requests do not leak it>\n  want hold, not(text-contains(shell-after-drain, <id="__term_data__">))\n\ntest <view-lower lowers static >=2-node subtree to single template call, keeps single-node elements plain, and dispatches keyed vs unkeyed walks'
+test 'escape-script-json blocks </script>, <!--, and & injection while staying valid JSON'
+  want hold, not(text-contains(escaped-script, '\<'))
+  want hold, not(text-contains(escaped-script, '\>'))
+  want hold, not(text-contains(escaped-script, '&'))
+  want hold, text-contains(escaped-script, '\\u003c/script\\u003e')
+  want hold, text-contains(escaped-script, '\\u003c!--')
+  want hold, text-contains(escaped-script, 'a\\u0026b')
+
+test 'escape-script-json escapes U+2028 and U+2029 line separators and round-trips through JSON.parse'
+  want hold, text-contains(escaped-seps, '\\u2028')
+  want hold, text-contains(escaped-seps, '\\u2029')
+  want hold, test-escaped-json-roundtrip()
+
+test 'document-shell emits escaped __term_data__ script before boot.js and marks body with data-term-ssr="1"'
+  want hold, text-contains(shell-with-data, '\<script id="__term_data__" type="application/json">')
+  want hold, text-contains(shell-with-data, '\\u003c/script\\u003e')
+  want hold, not(text-contains(shell-with-data, '"tag":"</script>"'))
+  want hold, text-contains(shell-with-data, '\<body data-term-ssr="1">')
+  want hold, is-below(index-of(shell-with-data, 'id="__term_data__"'), index-of(shell-with-data, 'type="module" src='))
+
+test 'document-shell drains stashed initial data so subsequent requests do not leak it'
+  want hold, not(text-contains(shell-after-drain, 'id="__term_data__"'))
+
+test 'view-lower lowers static >=2-node subtree to single template call, keeps single-node elements plain, and dispatches keyed vs unkeyed walks'
   want hold
     text-contains lowered-summary
       'make-element|<div class="box"><span>Hello</span></div>'
   want hold, text-contains(lowered-summary, 'make-element|hr')
   want hold, text-contains(lowered-summary, 'render-each-keyed')
   want hold, text-contains(lowered-summary, 'render-each')
+
+# ---- 6. True in-place cursor SSR hydration & mismatch fallback ----
+task fire-node-event
+  take node, like view
+  take event-name, like text
+
+  walk node/handle/listeners
+    take entry
+    fork test, is-equal(entry/event, event-name)
+      hold
+        call entry/handle
+
+form hydration-report
+  link ended-hydrating, like boolean
+  link mismatch-delta, like number
+  link ssr-attr-cleared, like boolean
+  link same-app, like boolean
+  link same-header, like boolean
+  link same-h1, like boolean
+  link same-input, like boolean
+  link same-p, like boolean
+  link same-prefix-text, like boolean
+  link same-btn, like boolean
+  link same-show-span, like boolean
+  link same-ul, like boolean
+  link same-li-a, like boolean
+  link same-li-b, like boolean
+  link same-end, like boolean
+  link same-gate-b, like boolean
+  link preserved-input-value, like text
+  link input-handler-seen, like text
+  link text-after-click, like text
+  link attr-after-click, like text
+  link html-after-show-flip, like text
+  link html-after-list-reorder, like text
+  link same-li-a-after-reorder, like boolean
+  link same-li-b-after-reorder, like boolean
+  link html-after-gate-flip, like text
+
+task run-in-place-hydration
+  like hydration-report
+
+  # Build SSR tree simulating browser-parsed SSR HTML (merged text node,
+  # pretty-print whitespace, comment markers, and live user input typed prior
+  # to hydration).
+  save target, create-element('body')
+  set-attribute(target, 'data-term-ssr', '1')
+
+  save ssr-app, create-element('div')
+  set-attribute(ssr-app, 'class', 'app')
+  save ws0, create-text('\n  ')
+  append(target, ws0)
+  append(target, ssr-app)
+
+  save ssr-header, create-element('header')
+  save ssr-h1, create-element('h1')
+  append(ssr-h1, create-text('Title'))
+  append(ssr-header, ssr-h1)
+  append(ssr-app, ssr-header)
+
+  save ssr-input, create-element('input')
+  set-attribute(ssr-input, 'class', 'field')
+  set-attribute(ssr-input, 'value', 'initial')
+  set-value(ssr-input, 'typed before hydrate')
+  append(ssr-app, ssr-input)
+
+  # Merged text node as produced by browser HTML parser for <p>Count: 0</p>
+  save ssr-p, create-element('p')
+  save ssr-merged-text, create-text('Count: 0')
+  append(ssr-p, ssr-merged-text)
+  append(ssr-app, ssr-p)
+
+  save ssr-btn, create-element('button')
+  set-attribute(ssr-btn, 'data-state', 'idle')
+  append(ssr-btn, create-text('Inc'))
+  append(ssr-app, ssr-btn)
+
+  # Comment markers around `show`
+  save show-box, create-element('div')
+  set-attribute(show-box, 'class', 'show-box')
+  append(show-box, create-element('!--'))
+  save ssr-show-span, create-element('span')
+  append(ssr-show-span, create-text('shown'))
+  append(show-box, ssr-show-span)
+  append(show-box, create-element('!--'))
+  append(ssr-app, show-box)
+
+  # Comment markers + trailing sibling around `render-each-keyed`
+  save ssr-ul, create-element('ul')
+  append(ssr-ul, create-element('!--'))
+  save ssr-li-a, create-element('li')
+  append(ssr-li-a, create-text('a'))
+  append(ssr-ul, ssr-li-a)
+  save ssr-li-b, create-element('li')
+  append(ssr-li-b, create-text('b'))
+  append(ssr-ul, ssr-li-b)
+  append(ssr-ul, create-element('!--'))
+  save ssr-end, create-element('end')
+  append(ssr-ul, ssr-end)
+  append(ssr-app, ssr-ul)
+
+  # `render-gate` container
+  save gate-box, create-element('div')
+  set-attribute(gate-box, 'class', 'gate')
+  save ssr-gate-b, create-element('b')
+  append(ssr-gate-b, create-text('ready'))
+  append(gate-box, ssr-gate-b)
+  append(ssr-app, gate-box)
+
+  save count-sig, make-signal(0)
+  save state-sig, make-signal('idle')
+  save seen-input-sig, make-signal('')
+  save show-sig, make-signal(true)
+  save items-sig, make-signal(make list('a', 'b'))
+  save gate-sig, make-signal('ready')
+
+  save h-app, create-element('dummy')
+  save h-header, create-element('dummy')
+  save h-input, create-element('dummy')
+  save h-p, create-element('dummy')
+  save h-prefix, create-element('dummy')
+  save h-btn, create-element('dummy')
+  save h-show-span, create-element('dummy')
+  save h-ul, create-element('dummy')
+  save h-li-a, create-element('dummy')
+  save h-li-b, create-element('dummy')
+  save h-end, create-element('dummy')
+  save h-gate-b, create-element('dummy')
+
+  save before-mm, hydration-mismatches()
+
+  hydrate-root
+    bind target, target
+    bind build
+      task mount-app
+        take host, like view
+
+        save app, make-element('div')
+        write-attribute(app, 'class', 'app')
+        save h-app, app
+
+        save hdr, make-element('\<header><h1>Title</h1></header>')
+        save h-header, hdr
+        render-append(app, hdr)
+
+        save inp, make-element('input')
+        write-attribute(inp, 'class', 'field')
+        write-attribute(inp, 'value', 'initial')
+        attach-event
+          bind node, inp
+          bind name, 'input'
+          bind handler
+            task on-input
+              write-signal(seen-input-sig, get-value(inp))
+        save h-input, inp
+        render-append(app, inp)
+
+        save p, make-element('p')
+        save pref, make-text('Count: ')
+        save h-prefix, pref
+        render-append(p, pref)
+        save dyn
+          make-dynamic-text
+            task read-count
+              like text
+
+              back '{read-signal(count-sig)}'
+        render-append(p, dyn)
+        save h-p, p
+        render-append(app, p)
+
+        save btn, make-element('button')
+        bind-attribute
+          bind node, btn
+          bind name, 'data-state'
+          bind source
+            task read-state
+              like text
+
+              back read-signal(state-sig)
+        attach-event
+          bind node, btn
+          bind name, 'click'
+          bind handler
+            task on-click
+              write-signal(count-sig, add(read-signal(count-sig), 1))
+              write-signal(state-sig, 'active')
+        save btn-lbl, make-text('Inc')
+        render-append(btn, btn-lbl)
+        save h-btn, btn
+        render-append(app, btn)
+
+        save sb, make-element('div')
+        write-attribute(sb, 'class', 'show-box')
+        show
+          bind host, sb
+          bind when
+            task check-show
+              like boolean
+
+              back read-signal(show-sig)
+          bind then
+            task build-then
+              like view
+
+              save sp, make-element('span')
+              save st, make-text('shown')
+              render-append(sp, st)
+              save h-show-span, sp
+              back sp
+          bind other
+            task build-other
+              like view
+
+              save em, make-element('em')
+              save et, make-text('hidden')
+              render-append(em, et)
+              back em
+        render-append(app, sb)
+
+        save ul, make-element('ul')
+        save h-ul, ul
+        render-each-keyed
+          bind host, ul
+          bind items
+            task get-list
+              like list, like text
+
+              back read-signal(items-sig)
+          bind key
+            task item-key
+              take item, like text
+
+              like text
+
+              back item
+          bind build
+            task build-li
+              take item, like text
+
+              like view
+
+              save li, make-element('li')
+              save lt, make-text(item)
+              render-append(li, lt)
+              fork test, is-equal(item, 'a')
+                hold
+                  save h-li-a, li
+              fork test, is-equal(item, 'b')
+                hold
+                  save h-li-b, li
+              back li
+        save end-el, make-element('end')
+        save h-end, end-el
+        render-append(ul, end-el)
+        render-append(app, ul)
+
+        save gb, make-element('div')
+        write-attribute(gb, 'class', 'gate')
+        render-gate
+          bind host, gb
+          bind status
+            task read-gate
+              like text
+
+              back read-signal(gate-sig)
+          bind pending
+            task build-pending
+              like view
+
+              save pn, make-element('i')
+              render-append(pn, make-text('loading'))
+              back pn
+          bind failed
+            task build-failed
+              like view
+
+              save er, make-element('u')
+              render-append(er, make-text('err'))
+              back er
+          bind ready
+            task build-ready
+              like view
+
+              save rd, make-element('b')
+              render-append(rd, make-text('ready'))
+              save h-gate-b, rd
+              back rd
+        render-append(app, gb)
+
+        render-append(host, app)
+
+  save mismatch-delta, subtract(hydration-mismatches(), before-mm)
+  save ended-hydrating, is-hydrating()
+  save ssr-attr-cleared, is-equal(get-attribute(target, 'data-term-ssr'), '')
+  save preserved-val, get-value(ssr-input)
+
+  # Fire hydrated handlers directly on the ORIGINAL SSR elements!
+  fire-node-event(ssr-input, 'input')
+  fire-node-event(ssr-btn, 'click')
+  save text-after-click, compact-node(ssr-p/handle)
+  save attr-after-click, get-attribute(ssr-btn, 'data-state')
+  save input-seen, read-signal(seen-input-sig)
+
+  # Verify live reactivity of hydrated show, render-each-keyed, and render-gate
+  write-signal(show-sig, false)
+  save html-show-flip, compact-node(show-box/handle)
+
+  write-signal(items-sig, make list('b', 'a', 'c'))
+  save html-list-reorder, compact-node(ssr-ul/handle)
+  save same-a-after, is-equal(ssr-li-a/handle, h-li-a/handle)
+  save same-b-after, is-equal(ssr-li-b/handle, h-li-b/handle)
+
+  write-signal(gate-sig, 'pending')
+  save html-gate-flip, compact-node(gate-box/handle)
+
+  back
+    make hydration-report
+      bind ended-hydrating, ended-hydrating
+      bind mismatch-delta, mismatch-delta
+      bind ssr-attr-cleared, ssr-attr-cleared
+      bind same-app, is-equal(ssr-app/handle, h-app/handle)
+      bind same-header, is-equal(ssr-header/handle, h-header/handle)
+      bind same-h1, is-equal(ssr-h1/handle, h-header/handle/children/0/handle)
+      bind same-input, is-equal(ssr-input/handle, h-input/handle)
+      bind same-p, is-equal(ssr-p/handle, h-p/handle)
+      bind same-prefix-text, is-equal(ssr-merged-text/handle, h-prefix/handle)
+      bind same-btn, is-equal(ssr-btn/handle, h-btn/handle)
+      bind same-show-span, is-equal(ssr-show-span/handle, h-show-span/handle)
+      bind same-ul, is-equal(ssr-ul/handle, h-ul/handle)
+      bind same-li-a, is-equal(ssr-li-a/handle, h-li-a/handle)
+      bind same-li-b, is-equal(ssr-li-b/handle, h-li-b/handle)
+      bind same-end, is-equal(ssr-end/handle, h-end/handle)
+      bind same-gate-b, is-equal(ssr-gate-b/handle, h-gate-b/handle)
+      bind preserved-input-value, preserved-val
+      bind input-handler-seen, input-seen
+      bind text-after-click, text-after-click
+      bind attr-after-click, attr-after-click
+      bind html-after-show-flip, html-show-flip
+      bind html-after-list-reorder, html-list-reorder
+      bind same-li-a-after-reorder, same-a-after
+      bind same-li-b-after-reorder, same-b-after
+      bind html-after-gate-flip, html-gate-flip
+
+host hydrated, run-in-place-hydration()
+
+test 'hydrate-root adopts existing SSR DOM nodes in place without replacing them'
+  want hold, not(hydrated/ended-hydrating)
+  want hold, is-equal(hydrated/mismatch-delta, 0)
+  want hold, hydrated/ssr-attr-cleared
+  want hold, hydrated/same-app
+  want hold, hydrated/same-header
+  want hold, hydrated/same-h1
+  want hold, hydrated/same-input
+  want hold, hydrated/same-p
+  want hold, hydrated/same-prefix-text
+  want hold, hydrated/same-btn
+  want hold, hydrated/same-show-span
+  want hold, hydrated/same-ul
+  want hold, hydrated/same-li-a
+  want hold, hydrated/same-li-b
+  want hold, hydrated/same-end
+  want hold, hydrated/same-gate-b
+
+test 'hydrate-root preserves live input.value, attaches click/input handlers in place, and updates reactive DOM on signal writes'
+  want hold, is-equal(hydrated/preserved-input-value, 'typed before hydrate')
+  want hold, is-equal(hydrated/input-handler-seen, 'typed before hydrate')
+  want hold, is-equal(hydrated/text-after-click, '\<p>Count: 1</p>')
+  want hold, is-equal(hydrated/attr-after-click, 'active')
+  want hold, text-contains(hydrated/html-after-show-flip, '\<em>hidden</em>')
+  want hold, text-contains(hydrated/html-after-list-reorder, '\<li>b</li><li>a</li><li>c</li>')
+  want hold, text-contains(hydrated/html-after-list-reorder, '\<end></end></ul>')
+  want hold, hydrated/same-li-a-after-reorder
+  want hold, hydrated/same-li-b-after-reorder
+  want hold, is-equal(hydrated/html-after-gate-flip, '\<div class="gate"><i>loading</i></div>')
+
+test 'mount-view uses fast CSR creation path on empty target with zero hydration overhead'
+  save target, create-element('div')
+  save saw-hydrating, true
+  save label-sig, make-signal('hello')
+  mount-view
+    bind target, target
+    bind build
+      task csr-build
+        take host, like view
+
+        save saw-hydrating, is-hydrating()
+        save card, make-element('\<div class="csr"><span>Fast</span></div>')
+        render-append(host, card)
+        save p, make-element('p')
+        save t
+          make-dynamic-text
+            task get-lbl
+              like text
+
+              back read-signal(label-sig)
+        render-append(p, t)
+        render-append(host, p)
+  want hold, not(saw-hydrating)
+  want hold, is-equal(compact-node(target/handle), '\<div><div class="csr"><span>Fast</span></div><p>hello</p></div>')
+  write-signal(label-sig, 'world')
+  want hold, is-equal(compact-node(target/handle), '\<div><div class="csr"><span>Fast</span></div><p>world</p></div>')
+
+form mismatch-report
+  link mismatch-delta, like number
+  link ended-hydrating, like boolean
+  link same-before, like boolean
+  link same-after, like boolean
+  link repaired-html, like text
+  link missing-same-h1, like boolean
+  link missing-html, like text
+
+task run-mismatch-fallback
+  like mismatch-report
+
+  save target, create-element('div')
+  save ssr-app, create-element('div')
+  set-attribute(ssr-app, 'class', 'app')
+  append(target, ssr-app)
+
+  save ssr-before, create-element('p')
+  set-attribute(ssr-before, 'class', 'keep-before')
+  append(ssr-before, create-text('Before'))
+  append(ssr-app, ssr-before)
+
+  save ssr-wrong, create-element('span')
+  set-attribute(ssr-wrong, 'class', 'wrong')
+  append(ssr-wrong, create-text('Stale'))
+  append(ssr-app, ssr-wrong)
+
+  save ssr-static-bad, create-element('div')
+  set-attribute(ssr-static-bad, 'class', 'static-bad')
+  save bad-p, create-element('p')
+  append(bad-p, create-text('Wrong'))
+  append(ssr-static-bad, bad-p)
+  append(ssr-app, ssr-static-bad)
+
+  save ssr-after, create-element('button')
+  set-attribute(ssr-after, 'class', 'keep-after')
+  append(ssr-after, create-text('After'))
+  append(ssr-app, ssr-after)
+
+  # Extra trailing SSR element that client no longer renders
+  save ssr-extra, create-element('aside')
+  append(ssr-extra, create-text('Extra'))
+  append(ssr-app, ssr-extra)
+
+  save h-before, create-element('dummy')
+  save h-after, create-element('dummy')
+  save before-mm, hydration-mismatches()
+
+  hydrate-root
+    bind target, target
+    bind build
+      task build-repaired
+        take host, like view
+
+        save app, make-element('div')
+        write-attribute(app, 'class', 'app')
+
+        save keep1, make-element('p')
+        write-attribute(keep1, 'class', 'keep-before')
+        render-append(keep1, make-text('Before'))
+        save h-before, keep1
+        render-append(app, keep1)
+
+        # Diverged tag: client expects <section> instead of <span>
+        save sec, make-element('section')
+        write-attribute(sec, 'class', 'fixed')
+        save em, make-element('em')
+        render-append(em, make-text('Repaired'))
+        render-append(sec, em)
+        render-append(app, sec)
+
+        # Diverged static subtree: client expects <div><span>Right</span></div> instead of <div><p>Wrong</p></div>
+        save st, make-element('\<div class="static-ok"><span>Right</span></div>')
+        render-append(app, st)
+
+        save keep2, make-element('button')
+        write-attribute(keep2, 'class', 'keep-after')
+        render-append(keep2, make-text('After'))
+        save h-after, keep2
+        render-append(app, keep2)
+
+        render-append(host, app)
+
+  save mm-delta, subtract(hydration-mismatches(), before-mm)
+
+  # Also test missing SSR node fallback (SSR shorter than client view)
+  save short-target, create-element('div')
+  save short-h1, create-element('h1')
+  append(short-h1, create-text('Hi'))
+  append(short-target, short-h1)
+  save h-short-h1, create-element('dummy')
+
+  hydrate-root
+    bind target, short-target
+    bind build
+      task build-longer
+        take host, like view
+
+        save h1, make-element('h1')
+        render-append(h1, make-text('Hi'))
+        save h-short-h1, h1
+        render-append(host, h1)
+
+        save p, make-element('p')
+        render-append(p, make-text('Added'))
+        render-append(host, p)
+
+  back
+    make mismatch-report
+      bind mismatch-delta, mm-delta
+      bind ended-hydrating, is-hydrating()
+      bind same-before, is-equal(ssr-before/handle, h-before/handle)
+      bind same-after, is-equal(ssr-after/handle, h-after/handle)
+      bind repaired-html, compact-node(ssr-app/handle)
+      bind missing-same-h1, is-equal(short-h1/handle, h-short-h1/handle)
+      bind missing-html, compact-node(short-target/handle)
+
+host mismatched, run-mismatch-fallback()
+
+test 'mismatched SSR fallback repairs only diverged subtrees without throwing while preserving intact siblings'
+  want hold, not(mismatched/ended-hydrating)
+  want hold, is-above(mismatched/mismatch-delta, 0)
+  want hold, mismatched/same-before
+  want hold, mismatched/same-after
+  want hold
+    is-equal mismatched/repaired-html
+      '\<div class="app"><p class="keep-before">Before</p><section class="fixed"><em>Repaired</em></section><div class="static-ok"><span>Right</span></div><button class="keep-after">After</button></div>'
+  want hold, mismatched/missing-same-h1
+  want hold, is-equal(mismatched/missing-html, '\<div><h1>Hi</h1><p>Added</p></div>')
+
+# ---- 7. O(1) intrusive reactive tracking: diamond glitch-freedom, batch, and dispose-scope ----
+test 'O(1) reactive diamond propagates glitch-free under batch with lazy equality cutoff'
+  save src, make-signal(1)
+  save left-evals, 0
+  save right-evals, 0
+  save glitches, 0
+  save effect-runs, 0
+  save last-sum, 0
+  save pos-runs, 0
+
+  save left
+    make-computed
+      task calc-left
+        like number
+
+        save left-evals, add(left-evals, 1)
+        back add(read-signal(src), 1)
+  save right
+    make-computed
+      task calc-right
+        like number
+
+        save right-evals, add(right-evals, 1)
+        back multiply(read-signal(src), 2)
+  save calc-combined
+    task
+      like number
+
+      save l, read-computed(left)
+      save r, read-computed(right)
+      fork test, is-unequal(r, multiply(subtract(l, 1), 2))
+        hold
+          save glitches, add(glitches, 1)
+      back add(l, r)
+  save combined, make-computed(calc-combined)
+  save is-pos
+    make-computed
+      task calc-pos
+        like boolean
+
+        back is-above(read-signal(src), 0)
+
+  want hold, is-equal(left-evals, 0)
+  want hold, is-equal(right-evals, 0)
+
+  save scope
+    make-root
+      task mount-diamond
+        make-effect
+          bind run
+            task watch-combined
+              save last-sum, read-computed(combined)
+              save effect-runs, add(effect-runs, 1)
+        make-effect
+          bind run
+            task watch-pos
+              read-computed(is-pos)
+              save pos-runs, add(pos-runs, 1)
+
+  want hold, is-equal(last-sum, 4)
+  want hold, is-equal(effect-runs, 1)
+  want hold, is-equal(pos-runs, 1)
+  want hold, is-equal(glitches, 0)
+
+  batch
+    bind body
+      task multi-write
+        write-signal(src, 2)
+        write-signal(src, 5)
+        write-signal(src, 10)
+
+  want hold, is-equal(last-sum, 31)
+  want hold, is-equal(effect-runs, 2)
+  want hold, is-equal(pos-runs, 1)
+  want hold, is-equal(glitches, 0)
+
+  dispose-scope(scope)
+  write-signal(src, -3)
+  want hold, is-equal(effect-runs, 2)
+  want hold, is-equal(pos-runs, 1)
+
+test 'O(1) intrusive observer-list unlinks dynamic branches and disposed scopes immediately with zero subscriber leaks'
+  save cond, make-signal(true)
+  save a, make-signal(1)
+  save b, make-signal(10)
+  save runs, 0
+  save last, 0
+
+  save branch-scope
+    make-root
+      task mount-branch
+        make-effect
+          bind run
+            task watch-branch
+              save runs, add(runs, 1)
+              fork test, read-signal(cond)
+                hold
+                  save last, read-signal(a)
+                miss
+                  save last, read-signal(b)
+
+  want hold, is-equal(a/observers/length, 1)
+  want hold, is-equal(b/observers/length, 0)
+  want hold, is-equal(last, 1)
+
+  write-signal(cond, false)
+  want hold, is-equal(a/observers/length, 0)
+  want hold, is-equal(b/observers/length, 1)
+  want hold, is-equal(last, 10)
+  want hold, is-equal(runs, 2)
+
+  # Writing unlinked `a` must not trigger the effect
+  write-signal(a, 99)
+  want hold, is-equal(runs, 2)
+
+  dispose-scope(branch-scope)
+  want hold, is-equal(cond/observers/length, 0)
+  want hold, is-equal(b/observers/length, 0)
+
+  # Fan-out + batch + dispose-scope stress check
+  save hub, make-signal(0)
+  save total-hits, 0
+  save fan-scope
+    make-root
+      task mount-fanout
+        save k, 0
+        walk test
+          hook test, is-below(k, 40)
+          hook hold
+            make-effect
+              bind run
+                task watch-hub
+                  read-signal(hub)
+                  save total-hits, add(total-hits, 1)
+            save k, add(k, 1)
+
+  want hold, is-equal(hub/observers/length, 40)
+  want hold, is-equal(total-hits, 40)
+
+  save w, 1
+  walk test
+    hook test, is-maximum(w, 25)
+    hook hold
+      batch
+        bind body
+          task batch-hub
+            write-signal(hub, w)
+            write-signal(hub, add(w, 100))
+      save w, add(w, 1)
+
+  want hold, is-equal(hub/observers/length, 40)
+  want hold, is-equal(total-hits, 1040)
+
+  dispose-scope(fan-scope)
+  want hold, is-equal(hub/observers/length, 0)
+  write-signal(hub, 999)
+  want hold, is-equal(total-hits, 1040)
+
+test 'O(1) intrusive tracking handles out-of-order re-reads and repeated reads without duplicate edges'
+  save flip, make-signal(false)
+  save a, make-signal(1)
+  save b, make-signal(2)
+  save runs, 0
+  save total, 0
+
+  save scope
+    make-root
+      task mount-reorder
+        make-effect
+          bind run
+            task watch-order
+              save runs, add(runs, 1)
+              fork test, read-signal(flip)
+                hold
+                  save v1, read-signal(b)
+                  save v2, read-signal(a)
+                  save v3, read-signal(b)
+                  save total, add(add(v1, v2), v3)
+                miss
+                  save v1, read-signal(a)
+                  save v2, read-signal(b)
+                  save v3, read-signal(a)
+                  save total, add(add(v1, v2), v3)
+
+  want hold, is-equal(a/observers/length, 1)
+  want hold, is-equal(b/observers/length, 1)
+  want hold, is-equal(total, 4)
+
+  # Flip read order from (a, b, a) -> (b, a, b)
+  write-signal(flip, true)
+  want hold, is-equal(a/observers/length, 1)
+  want hold, is-equal(b/observers/length, 1)
+  want hold, is-equal(total, 5)
+  want hold, is-equal(runs, 2)
+
+  # Both signals remain subscribed once after reorder
+  write-signal(a, 10)
+  want hold, is-equal(total, 14)
+  want hold, is-equal(runs, 3)
+  write-signal(b, 20)
+  want hold, is-equal(total, 50)
+  want hold, is-equal(runs, 4)
+
+  dispose-scope(scope)
+  want hold, is-equal(a/observers/length, 0)
+  want hold, is-equal(b/observers/length, 0)
+
+test 'hydrate-root preserves static text after empty dynamic text and adopts unkeyed render-each items in place'
+  save target, create-element('div')
+  save ssr-p, create-element('p')
+  save ssr-world, create-text('world')
+  append(ssr-p, ssr-world)
+  append(target, ssr-p)
+
+  save ssr-list, create-element('ol')
+  append(ssr-list, create-element('!--'))
+  save ssr-o1, create-element('li')
+  append(ssr-o1, create-text('one'))
+  append(ssr-list, ssr-o1)
+  save ssr-o2, create-element('li')
+  append(ssr-o2, create-text('two'))
+  append(ssr-list, ssr-o2)
+  append(ssr-list, create-element('!--'))
+  save ssr-tail, create-element('end')
+  append(ssr-list, ssr-tail)
+  append(target, ssr-list)
+
+  save prefix-sig, make-signal('')
+  save rows-sig, make-signal(make list('one', 'two'))
+  save h-world, create-element('dummy')
+  save h-o1, create-element('dummy')
+  save h-o2, create-element('dummy')
+  save h-tail, create-element('dummy')
+  save before-mm, hydration-mismatches()
+
+  hydrate-root
+    bind target, target
+    bind build
+      task mount-edge
+        take host, like view
+
+        save p, make-element('p')
+        save pre
+          make-dynamic-text
+            task read-pre
+              like text
+
+              back read-signal(prefix-sig)
+        render-append(p, pre)
+        save w, make-text('world')
+        save h-world, w
+        render-append(p, w)
+        render-append(host, p)
+
+        save ol, make-element('ol')
+        render-each
+          bind host, ol
+          bind items
+            task get-rows
+              like list, like text
+
+              back read-signal(rows-sig)
+          bind build
+            task build-row
+              take item, like text
+
+              like view
+
+              save li, make-element('li')
+              render-append(li, make-text(item))
+              fork test, is-equal(item, 'one')
+                hold
+                  save h-o1, li
+              fork test, is-equal(item, 'two')
+                hold
+                  save h-o2, li
+              back li
+        save tl, make-element('end')
+        save h-tail, tl
+        render-append(ol, tl)
+        render-append(host, ol)
+
+  want hold, is-equal(subtract(hydration-mismatches(), before-mm), 0)
+  want hold, is-equal(ssr-world/handle, h-world/handle)
+  want hold, is-equal(ssr-o1/handle, h-o1/handle)
+  want hold, is-equal(ssr-o2/handle, h-o2/handle)
+  want hold, is-equal(ssr-tail/handle, h-tail/handle)
+
+  write-signal(prefix-sig, 'hello ')
+  want hold, is-equal(compact-node(ssr-p/handle), '\<p>hello world</p>')
+  write-signal(rows-sig, make list('x', 'y', 'z'))
+  want hold, text-contains(compact-node(ssr-list/handle), '\<li>x</li><li>y</li><li>z</li>')
+  want hold, text-contains(compact-node(ssr-list/handle), '\<end></end></ol>')

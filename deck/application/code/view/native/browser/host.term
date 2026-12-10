@@ -25,6 +25,10 @@ load @term/application/view/reactive
 load @term/application/view/render
   find make-branch-slot
   find rebuild
+  find begin-hydration
+  find end-hydration
+  find hydrate-root
+  find mount-view
 
 load @term/application/view/navigation
   find start-navigation
@@ -48,10 +52,31 @@ bind host-read-initial-data, like text
   case browser
     text '(typeof document !== "undefined" ? (document.getElementById("__term_data__")?.textContent ?? "") : "")'
 
-# atomically replace `target`'s children with `stage`'s child nodes in one DOM
-# commit (zero blank white flash during
-# SSR hydration or async route transitions) and clear the SSR hydration marker once
-# the live tree takes over
+# check whether `target` already holds SSR children that should be hydrated in
+# place (either marked `data-term-ssr` or containing non-script/style element
+# children on initial boot)
+bind host-has-ssr-children, take target, like dynamic
+  like boolean
+  case browser
+    text '((t: any): boolean => \{ if (!t) return false; if (typeof t.hasAttribute === "function" && t.hasAttribute("data-term-ssr")) return Boolean(t.firstChild); const kids = t.childNodes; if (!kids) return false; for (let i = 0; i < kids.length; i++) \{ const c = kids[i]; if (c.nodeType === 1) \{ const tag = (c.nodeName || "").toLowerCase(); if (tag !== "script" && tag !== "style" && tag !== "link" && tag !== "noscript") return true \} \} return false \})($target)'
+
+# resolve the DOM container to hydrate against: SSR hosts (`node/host.term`,
+# `cloudflare/host.term`) serialize a route's children inside one wrapper `<div>`
+# under `<body data-term-ssr="1">`, so when `body` holds that single plain
+# wrapper `<div>`, hydrate directly against it in place; otherwise hydrate `body`
+# directly.
+bind host-ssr-hydrate-target, take body, like dynamic
+  like dynamic
+  case browser
+    text '((b: any) => \{ if (!b || !b.childNodes) return b; let sole: any = null; for (let i = 0; i < b.childNodes.length; i++) \{ const c = b.childNodes[i]; if (c.nodeType === 1) \{ const tag = (c.nodeName || "").toLowerCase(); if (tag === "script" || tag === "style" || tag === "link" || tag === "noscript") continue; if (sole !== null) return b; sole = c \} else if (c.nodeType === 3 && (c.textContent || "").trim() !== "") \{ return b \} \} if (sole && (sole.nodeName || "").toLowerCase() === "div" && (!sole.attributes || sole.attributes.length === 0)) return sole; return b \})($body)'
+
+bind host-clear-ssr-marker, take target, like dynamic
+  like dynamic
+  case browser
+    text '((t: any) => \{ if (t && typeof t.removeAttribute === "function") t.removeAttribute("data-term-ssr") \})($target)'
+
+# atomically commit an offscreen CSR `stage` into `target` for client-side route
+# transitions or pure-CSR initial mounts (never used during in-place SSR hydration)
 bind host-commit-stage, take target, like dynamic
   take stage, like dynamic
   like dynamic
@@ -98,11 +123,11 @@ form render-ticket
   mark shared
   link current, like number
 
-# draw one place into a detached offscreen stage, then atomically swap it into
-# `body` once ready so SSR markup stays
-# painted with zero blank-body flash while an async route loads. A route that raises
-# is reported by `answer-failure` and
-# clears `body` when it is still the active navigation (host-loop raise guard)
+# draw one place: on initial SSR boot (`hydrate` true), adopt existing DOM nodes
+# in place via the render cursor without calling `replaceChildren` (preserving
+# live input values, focus, scroll position, and media playback). On empty CSR
+# mounts or subsequent client-side navigations (`hydrate` false), render into an
+# offscreen stage and commit once ready with zero blank-body flash.
 task draw-route
   mark private
 
@@ -120,25 +145,53 @@ task draw-route
   take request, like request
   take ticket, like render-ticket
   take mine, like number
+  take hydrate, like boolean
 
   save ok, false
 
-  fork
-    mark unsafe
-    call route, read(stage), read(request), wait true
-    save ok, true
-  halt take
-    take problem
-    call answer-failure, read problem
   fork test
-    hook test, call is-equal, read(ticket/current), read mine
+    hook test, read hydrate
     hook hold
+      save target-handle, call host-ssr-hydrate-target, read body/handle
+      save target-view, make view, bind handle, read target-handle
+      save started, call begin-hydration, bind target, read target-view
+      fork
+        mark unsafe
+        call route, read(target-view), read(request), wait true
+        save ok, true
+      halt take
+        take problem
+        call answer-failure, read problem
       fork test
-        hook test, read ok
+        hook test, read started
         hook hold
-          call host-commit-stage, read(body/handle), read stage/handle
-        hook miss
-          call clear, read body
+          call end-hydration
+      fork test
+        hook test, call is-equal, read(ticket/current), read mine
+        hook hold
+          fork test
+            hook test, read ok
+            hook hold
+              call host-clear-ssr-marker, read body/handle
+            hook miss
+              call clear, read body
+    hook miss
+      fork
+        mark unsafe
+        call route, read(stage), read(request), wait true
+        save ok, true
+      halt take
+        take problem
+        call answer-failure, read problem
+      fork test
+        hook test, call is-equal, read(ticket/current), read mine
+        hook hold
+          fork test
+            hook test, read ok
+            hook hold
+              call host-commit-stage, read(body/handle), read stage/handle
+            hook miss
+              call clear, read body
 
 task host
   # async, as on node: a `route` that loads its data first may be async
@@ -155,14 +208,12 @@ task host
   save body, call page-body
   call start-navigation
 
-  # one draw per place. The effect reads the current path and nothing else; the
-  # route is drawn untracked into a detached
-  # offscreen container and atomically swapped into `body` once ready, so first load
-  # takes over SSR markup with zero
-  # blank flash and navigation swaps cleanly in place. Each place is drawn in an
-  # owner of its own, disposed when the app
-  # moves, so the page left behind stops updating and its cleanups run (beat-term
-  # item 0067)
+  # one draw per place. On first load with existing SSR DOM, hydrates in place via
+  # cursor adoption (preserving existing DOM nodes, input values, focus, scroll,
+  # and media). On empty CSR mount or subsequent navigations, renders into an
+  # offscreen stage and commits atomically. Each place is drawn in an owner of its
+  # own, disposed when the app moves, so the page left behind stops updating and
+  # its cleanups run (beat-term item 0067)
   save place, call make-branch-slot
   save ticket, make render-ticket, bind current, code 0
 
@@ -184,6 +235,10 @@ task host
 
                     save mine, call add, read(ticket/current), code 1
                     save ticket/current, read mine
+                    save should-hydrate
+                      call and
+                        call is-equal, read(mine), code 1
+                        call host-has-ssr-children, read body/handle
                     save stage, call create-element, bind tag, text 'div'
 
                     # the path read again, untracked, and not the `path` of the
@@ -192,7 +247,7 @@ task host
                     # a GET: the browser draws the page, and a form posts to the
                     # server, never to this dispatcher.
                     # Started and not waited for: the build is not async, and a
-                    # route that waits swaps in atomically
+                    # route that waits hydrates in place or swaps cleanly
                     tick draw-route
                       read route
                       read body
@@ -200,6 +255,7 @@ task host
                       call make-page-request, call current-path
                       read ticket
                       read mine
+                      read should-hydrate
                     send back, read body
   # the person moved the address themselves (back, forward, a same-origin link): the
   # contract follows, and the effect

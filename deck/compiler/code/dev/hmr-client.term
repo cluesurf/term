@@ -46,6 +46,13 @@ form hmr-message
   # code (no reload, state preserved)
   case error
     link errors, like list, like text
+  # clear any open compile error overlay without reloading
+  case clear-error
+  # live CSS hot-swap: replace matching stylesheet links in place with zero state
+  # loss
+  case css-update
+    link sheets, like list, like text
+    link timestamp, like number
 
 # what the client needs from its environment (the browser provides these, a test
 # provides fakes). `reimport` answers a
@@ -58,6 +65,7 @@ form hmr-environment
   link dispose-of, like dynamic, need false
   link show-error, like dynamic, need false
   link clear-error, like dynamic, need false
+  link swap-css, like dynamic, need false
   link log, like dynamic
 
 # ---- the host calls on the environment ----
@@ -122,6 +130,23 @@ bind hmr-client-clear-error, take hmr-client-env, like dynamic
   case kotlin
     role kotlin
       kotlin.run { val _e = $hmr-client-env }
+
+bind hmr-client-swap-css, take hmr-client-env, like dynamic
+  take hmr-client-sheets, like list, like text
+  take hmr-client-stamp, like number
+  case node
+    text '($hmr-client-env.swapCSS ?? $hmr-client-env.swapCss)?.($hmr-client-sheets, $hmr-client-stamp)'
+  case browser
+    text '($hmr-client-env.swapCSS ?? $hmr-client-env.swapCss)?.($hmr-client-sheets, $hmr-client-stamp)'
+  case rust
+    role rust
+      { let _ = (&$hmr-client-env, &$hmr-client-sheets, &$hmr-client-stamp); }
+  case swift
+    role swift
+      { () -> Void in _ = $hmr-client-env; _ = $hmr-client-sheets; _ = $hmr-client-stamp }()
+  case kotlin
+    role kotlin
+      kotlin.run { val _e = $hmr-client-env; val _s = $hmr-client-sheets; val _t = $hmr-client-stamp }
 
 bind hmr-client-dispose-of, take hmr-client-env, like dynamic
   take hmr-client-boundary, like text
@@ -223,7 +248,15 @@ task apply-hmr
     case error
       link errors
       hmr-client-show-error(environment, errors)
+    case clear-error
+      hmr-client-clear-error(environment)
+    case css-update
+      link sheets
+      link timestamp
+      hmr-client-clear-error(environment)
+      hmr-client-swap-css(environment, sheets, timestamp)
     case full-reload
+      hmr-client-clear-error(environment)
       hmr-client-reload(environment)
     case update
       link updates
@@ -262,33 +295,306 @@ task dev-client
   save lines, make list
   push(lines, '// term dev client (generated)')
   push(lines, 'const registry = new Map()')
-  push(lines, 'window.__seedHot = (url) => \{')
-  push(lines, '  let entry = registry.get(url)')
+  push(lines, 'if (typeof window !== \'undefined\') \{')
+  push(lines, '  window.__seedHot = (url) => \{')
+  push(lines, '    let entry = registry.get(url)')
 
   push lines
-    '  if (!entry) \{ entry = \{ accept: undefined, data: \{\} \}; registry.set(url, entry) \}'
+    '    if (!entry) \{ entry = \{ accept: undefined, data: \{\} \}; registry.set(url, entry) \}'
+  push(lines, '    return \{')
+  push(lines, '      get data() \{ return entry.data \},')
+  push(lines, '      accept(callback) \{ entry.accept = callback \},')
+  push(lines, '      dispose(callback) \{ entry.dispose = callback \},')
+  push(lines, '      invalidate() \{ location.reload() \},')
+  push(lines, '    \}')
+  push(lines, '  \}')
+  push(lines, '\}')
+  push(lines, 'const OVERLAY_TAG = \'term-error-overlay\'')
+  push(lines, 'let overlayKeyHandler = null')
+  push(lines, 'function escapeHtml(raw) \{')
+
+  push lines
+    '  return String(raw ?? \'\').replace(/&/g, \'&amp;\').replace(/</g, \'&lt;\').replace(/>/g, \'&gt;\').replace(/"/g, \'&quot;\').replace(/\'/g, \'&#39;\')'
+  push(lines, '\}')
+  push(lines, 'function highlightCodeLine(raw) \{')
+  push(lines, '  const safe = escapeHtml(raw)')
+  push(lines, '  const trimmed = safe.trimStart()')
+  push(lines, '  if (trimmed.startsWith(\'#\')) \{')
+  push(lines, '    return \'<span class="tok-comment">\' + safe + \'</span>\'')
+  push(lines, '  \}')
+
+  push lines
+    '  return safe.replace(/(&#39;(?:[^&]|&(?!#39;))*&#39;)|\\b(task|form|take|like|save|back|fork|test|hold|miss|walk|sift|case|bind|load|find|view|face|have|host|base|mark|link|make|send|call|read|slot)\\b|\\b(\\d+(?:\\.\\d+)?)\\b/g, (m, str, kw, num) => \{'
+
+  push lines
+    '    if (str) return \'<span class="tok-str">\' + str + \'</span>\''
+
+  push lines
+    '    if (kw) return \'<span class="tok-kw">\' + kw + \'</span>\''
+
+  push lines
+    '    if (num) return \'<span class="tok-num">\' + num + \'</span>\''
+  push(lines, '    return m')
+  push(lines, '  \})')
+  push(lines, '\}')
+  push(lines, 'function parseErrorItem(item, fallback) \{')
+  push(lines, '  const base = fallback && typeof fallback === \'object\' ? fallback : \{\}')
+  push(lines, '  if (item && typeof item === \'object\') \{')
+  push(lines, '    return \{')
+  push(lines, '      title: String(item.title || base.title || \'Compile Error\'),')
+  push(lines, '      file: String(item.file || base.file || \'\'),')
+  push(lines, '      line: Number(item.line || base.line || 0),')
+  push(lines, '      column: Number(item.column || base.column || 0),')
+  push(lines, '      message: String(item.message || base.message || \'Build failed\'),')
+  push(lines, '      snippet: String(item.snippet || base.snippet || \'\'),')
+  push(lines, '    \}')
+  push(lines, '  \}')
+  push(lines, '  const text = String(item ?? \'\')')
+  push(lines, '  const match = text.match(/^([^:\\n]+):(\\d+):(\\d+):\\s*(.+)$/)')
+  push(lines, '  if (match) \{')
+  push(lines, '    return \{')
+  push(lines, '      title: String(base.title || \'Compile Error\'),')
+  push(lines, '      file: match[1],')
+  push(lines, '      line: Number(match[2]),')
+  push(lines, '      column: Number(match[3]),')
+  push(lines, '      message: match[4],')
+  push(lines, '      snippet: String(base.snippet || \'\'),')
+  push(lines, '    \}')
+  push(lines, '  \}')
   push(lines, '  return \{')
-  push(lines, '    get data() \{ return entry.data \},')
-  push(lines, '    accept(callback) \{ entry.accept = callback \},')
-  push(lines, '    dispose(callback) \{ entry.dispose = callback \},')
-  push(lines, '    invalidate() \{ location.reload() \},')
+  push(lines, '    title: String(base.title || \'Compile Error\'),')
+  push(lines, '    file: String(base.file || \'\'),')
+  push(lines, '    line: Number(base.line || 0),')
+  push(lines, '    column: Number(base.column || 0),')
+  push(lines, '    message: text || String(base.message || \'Build failed\'),')
+  push(lines, '    snippet: String(base.snippet || \'\'),')
+  push(lines, '  \}')
+  push(lines, '\}')
+  push(lines, 'function normalizeErrorPayload(payload) \{')
+  push(lines, '  if (Array.isArray(payload)) \{')
+  push(lines, '    return payload.map((item) => parseErrorItem(item, null))')
+  push(lines, '  \}')
+  push(lines, '  if (payload && typeof payload === \'object\') \{')
+  push(lines, '    if (Array.isArray(payload.errors) && payload.errors.length > 0) \{')
+  push(lines, '      return payload.errors.map((item) => parseErrorItem(item, payload))')
+  push(lines, '    \}')
+  push(lines, '    return [parseErrorItem(payload, null)]')
+  push(lines, '  \}')
+  push(lines, '  return [parseErrorItem(payload, null)]')
+  push(lines, '\}')
+  push(lines, 'function renderCodeFrame(snippet, errorLine, errorCol) \{')
+  push(lines, '  if (!snippet) return \'\'')
+  push(lines, '  const rawLines = snippet.split(\'\\n\')')
+  push(lines, '  const rows = []')
+  push(lines, '  for (let i = 0; i < rawLines.length; i += 1) \{')
+  push(lines, '    const raw = rawLines[i]')
+  push(lines, '    const numbered = raw.match(/^\\s*(>)?\\s*(\\d+)\\s*\\|\\s?(.*)$/)')
+  push(lines, '    let lineNo = i + 1')
+  push(lines, '    let codeText = raw')
+  push(lines, '    let active = false')
+  push(lines, '    if (numbered) \{')
+  push(lines, '      lineNo = Number(numbered[2])')
+  push(lines, '      codeText = numbered[3]')
+  push(lines, '      active = Boolean(numbered[1]) || (errorLine > 0 && lineNo === errorLine)')
+  push(lines, '    \} else if (errorLine > 0) \{')
+  push(lines, '      active = lineNo === errorLine')
+  push(lines, '    \}')
+  push(lines, '    const cls = active ? \'frame-row is-active\' : \'frame-row\'')
+
+  push lines
+    '    rows.push(\'<div class="\' + cls + \'" data-line="\' + lineNo + \'"><span class="frame-no">\' + lineNo + \'</span><span class="frame-code">\' + highlightCodeLine(codeText) + \'</span></div>\')'
+  push(lines, '    if (active && errorCol > 0) \{')
+  push(lines, '      const pad = \' \'.repeat(Math.min(Math.max(errorCol - 1, 0), 120))')
+
+  push lines
+    '      rows.push(\'<div class="frame-row frame-caret"><span class="frame-no"></span><span class="frame-code">\' + pad + \'<span class="caret-mark">^</span></span></div>\')'
+  push(lines, '    \}')
+  push(lines, '  \}')
+  push(lines, '  return \'<pre class="code-frame">\' + rows.join(\'\') + \'</pre>\'')
+  push(lines, '\}')
+  push(lines, 'function clearError() \{')
+  push(lines, '  if (typeof document !== \'undefined\') \{')
+  push(lines, '    const existing = document.querySelector(OVERLAY_TAG)')
+  push(lines, '    if (existing) existing.remove()')
+  push(lines, '  \}')
+  push(lines, '  if (overlayKeyHandler && typeof window !== \'undefined\') \{')
+  push(lines, '    window.removeEventListener(\'keydown\', overlayKeyHandler)')
+  push(lines, '    overlayKeyHandler = null')
+  push(lines, '  \}')
+  push(lines, '\}')
+  push(lines, 'function showError(payload) \{')
+  push(lines, '  if (typeof document === \'undefined\') return')
+  push(lines, '  const items = normalizeErrorPayload(payload)')
+  push(lines, '  if (items.length === 0) return')
+  push(lines, '  let host = document.querySelector(OVERLAY_TAG)')
+  push(lines, '  if (!host) \{')
+  push(lines, '    host = document.createElement(OVERLAY_TAG)')
+  push(lines, '    ;(document.body || document.documentElement).appendChild(host)')
+  push(lines, '  \}')
+  push(lines, '  const shadow = host.shadowRoot || host.attachShadow(\{ mode: \'open\' \})')
+  push(lines, '  const title = items[0].title || \'Compile Error\'')
+  push(lines, '  const countBadge = items.length > 1 ? \' (\' + items.length + \')\' : \'\'')
+  push(lines, '  const cards = items.map((err) => \{')
+
+  push lines
+    '    const loc = err.file ? err.file + (err.line > 0 ? \':\' + err.line + (err.column > 0 ? \':\' + err.column : \'\') : \'\') : \'\''
+
+  push lines
+    '    const locBtn = loc ? \'<button type="button" class="loc-btn" data-copy-location="\' + escapeHtml(loc) + \'" data-file="\' + escapeHtml(err.file) + \'" data-line="\' + err.line + \'" data-column="\' + err.column + \'" title="Copy file location">\' + escapeHtml(loc) + \'</button>\' : \'\''
+
+  push lines
+    '    const frame = renderCodeFrame(err.snippet, err.line, err.column)'
+
+  push lines
+    '    return \'<section class="err-block">\' + locBtn + \'<div class="err-msg">\' + escapeHtml(err.message) + \'</div>\' + frame + \'</section>\''
+  push(lines, '  \}).join(\'\')')
+  push(lines, '  shadow.innerHTML = [')
+  push(lines, '    \'<style>\',')
+
+  push lines
+    '    \':host \{ all: initial; position: fixed; inset: 0; z-index: 2147483647; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; \}\','
+
+  push lines
+    '    \'.backdrop \{ position: fixed; inset: 0; background: rgba(9, 9, 11, 0.84); backdrop-filter: blur(4px); display: flex; align-items: flex-start; justify-content: center; padding: 40px 20px; overflow: auto; box-sizing: border-box; \}\','
+
+  push lines
+    '    \'.panel \{ width: 100%; max-width: 780px; background: #18181b; color: #f4f4f5; border: 1px solid #27272a; border-radius: 6px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55); overflow: hidden; \}\','
+
+  push lines
+    '    \'.head \{ display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; background: #09090b; border-bottom: 1px solid #27272a; \}\','
+
+  push lines
+    '    \'.title \{ font-size: 14px; font-weight: 600; color: #fb7185; letter-spacing: 0.01em; \}\','
+
+  push lines
+    '    \'.dismiss \{ appearance: none; border: 1px solid #3f3f46; background: #27272a; color: #e4e4e7; border-radius: 4px; padding: 5px 10px; font-size: 12px; cursor: pointer; \}\','
+  push(lines, '    \'.dismiss:hover \{ background: #3f3f46; \}\',')
+  push(lines, '    \'.body \{ padding: 18px; display: flex; flex-direction: column; gap: 16px; \}\',')
+  push(lines, '    \'.err-block \{ display: flex; flex-direction: column; gap: 10px; \}\',')
+
+  push lines
+    '    \'.loc-btn \{ align-self: flex-start; appearance: none; border: 1px solid #3f3f46; background: #27272a; color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 4px 8px; border-radius: 4px; cursor: pointer; \}\','
+  push(lines, '    \'.loc-btn:hover \{ background: #3f3f46; \}\',')
+
+  push lines
+    '    \'.err-msg \{ font-size: 15px; line-height: 1.5; color: #fafafa; white-space: pre-wrap; word-break: break-word; \}\','
+
+  push lines
+    '    \'.code-frame \{ margin: 0; padding: 12px 0; background: #09090b; border: 1px solid #27272a; border-radius: 4px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; line-height: 1.55; \}\','
+
+  push lines
+    '    \'.frame-row \{ display: flex; padding: 0 14px; white-space: pre; \}\','
+
+  push lines
+    '    \'.frame-row.is-active \{ background: rgba(244, 63, 94, 0.16); border-left: 3px solid #f43f5e; padding-left: 11px; \}\','
+
+  push lines
+    '    \'.frame-no \{ width: 42px; flex: 0 0 42px; text-align: right; padding-right: 12px; color: #71717a; user-select: none; \}\','
+  push(lines, '    \'.frame-row.is-active .frame-no \{ color: #fda4af; \}\',')
+  push(lines, '    \'.frame-code \{ color: #e4e4e7; \}\',')
+  push(lines, '    \'.caret-mark \{ color: #fb7185; font-weight: 700; \}\',')
+  push(lines, '    \'.tok-kw \{ color: #c4b5fd; \}\',')
+  push(lines, '    \'.tok-str \{ color: #6ee7b7; \}\',')
+  push(lines, '    \'.tok-num \{ color: #93c5fd; \}\',')
+  push(lines, '    \'.tok-comment \{ color: #71717a; \}\',')
+  push(lines, '    \'</style>\',')
+
+  push lines
+    '    \'<div class="backdrop" role="dialog" aria-modal="true" aria-label="Compile Error">\','
+  push(lines, '    \'  <div class="panel">\',')
+  push(lines, '    \'    <div class="head">\',')
+
+  push lines
+    '    \'      <span class="title">\' + escapeHtml(title + countBadge) + \'</span>\','
+
+  push lines
+    '    \'      <button type="button" class="dismiss" data-dismiss="1">Dismiss (Esc)</button>\','
+  push(lines, '    \'    </div>\',')
+  push(lines, '    \'    <div class="body">\' + cards + \'</div>\',')
+  push(lines, '    \'  </div>\',')
+  push(lines, '    \'</div>\',')
+  push(lines, '  ].join(\'\\n\')')
+  push(lines, '  const dismissBtn = shadow.querySelector(\'[data-dismiss]\')')
+  push(lines, '  if (dismissBtn) dismissBtn.addEventListener(\'click\', () => clearError())')
+  push(lines, '  shadow.querySelectorAll(\'[data-copy-location]\').forEach((btn) => \{')
+  push(lines, '    btn.addEventListener(\'click\', () => \{')
+  push(lines, '      const loc = btn.getAttribute(\'data-copy-location\') || \'\'')
+  push(lines, '      if (loc && navigator.clipboard && navigator.clipboard.writeText) \{')
+  push(lines, '        navigator.clipboard.writeText(loc).catch(() => \{\})')
+  push(lines, '      \}')
+  push(lines, '      btn.dataset.copied = \'1\'')
+  push(lines, '      const prev = btn.textContent')
+  push(lines, '      btn.textContent = \'Copied \' + loc')
+  push(lines, '      setTimeout(() => \{ btn.textContent = prev \}, 1200)')
+  push(lines, '    \})')
+  push(lines, '  \})')
+  push(lines, '  if (typeof window !== \'undefined\') \{')
+  push(lines, '    if (overlayKeyHandler) window.removeEventListener(\'keydown\', overlayKeyHandler)')
+  push(lines, '    overlayKeyHandler = (e) => \{ if (e.key === \'Escape\') clearError() \}')
+  push(lines, '    window.addEventListener(\'keydown\', overlayKeyHandler)')
+  push(lines, '  \}')
+  push(lines, '\}')
+  push(lines, 'function matchSheetLink(link, sheets) \{')
+  push(lines, '  if (!Array.isArray(sheets) || sheets.length === 0) return true')
+  push(lines, '  const rawHref = link.getAttribute(\'href\') || link.href || \'\'')
+  push(lines, '  const cleanPath = rawHref.split(\'?\')[0].split(\'#\')[0]')
+  push(lines, '  return sheets.some((sheet) => \{')
+  push(lines, '    const norm = String(sheet || \'\').replace(/^\\/+/, \'\')')
+  push(lines, '    return norm && (cleanPath.endsWith(\'/\' + norm) || cleanPath === norm || cleanPath.endsWith(norm))')
+  push(lines, '  \})')
+  push(lines, '\}')
+  push(lines, 'function bustHref(rawHref, stamp) \{')
+  push(lines, '  const base = rawHref.split(\'?\')[0]')
+  push(lines, '  return base + \'?t=\' + encodeURIComponent(String(stamp))')
+  push(lines, '\}')
+  push(lines, 'function swapCss(sheets, timestamp) \{')
+  push(lines, '  if (typeof document === \'undefined\') return')
+  push(lines, '  const stamp = timestamp || Date.now()')
+  push(lines, '  const allLinks = Array.from(document.querySelectorAll(\'link[rel="stylesheet"]\'))')
+  push(lines, '  const matched = allLinks.filter((link) => matchSheetLink(link, sheets))')
+  push(lines, '  const targets = matched.length > 0 ? matched : allLinks')
+  push(lines, '  for (const oldLink of targets) \{')
+  push(lines, '    if (!oldLink.parentNode || oldLink.dataset.termHmrPending === \'1\') continue')
+  push(lines, '    const nextLink = oldLink.cloneNode(false)')
+  push(lines, '    nextLink.dataset.termHmrPending = \'1\'')
+  push(lines, '    nextLink.href = bustHref(oldLink.getAttribute(\'href\') || oldLink.href, stamp)')
+  push(lines, '    nextLink.addEventListener(\'load\', () => \{')
+  push(lines, '      delete nextLink.dataset.termHmrPending')
+  push(lines, '      if (oldLink.parentNode) oldLink.remove()')
+  push(lines, '    \}, \{ once: true \})')
+  push(lines, '    nextLink.addEventListener(\'error\', () => \{')
+  push(lines, '      if (nextLink.parentNode) nextLink.remove()')
+  push(lines, '    \}, \{ once: true \})')
+  push(lines, '    oldLink.parentNode.insertBefore(nextLink, oldLink.nextSibling)')
   push(lines, '  \}')
   push(lines, '\}')
   push(lines, 'async function applyHmr(message, environment) \{')
+  push(lines, '  if (!message || typeof message !== \'object\') return')
   push(lines, '  if (message.type === \'connected\') \{')
   push(lines, '    environment.log(\'term hmr connected\')')
   push(lines, '    return')
   push(lines, '  \}')
   push(lines, '  if (message.type === \'error\') \{')
-  push(lines, '    environment.showError?.(message.errors)')
+  push(lines, '    environment.showError?.(message.errors ?? message)')
   push(lines, '    return')
   push(lines, '  \}')
-  push(lines, '  if (message.type === \'full-reload\') \{')
+  push(lines, '  if (message.type === \'clear-error\') \{')
+  push(lines, '    environment.clearError?.()')
+  push(lines, '    return')
+  push(lines, '  \}')
+  push(lines, '  if (message.type === \'css-update\') \{')
+  push(lines, '    environment.clearError?.()')
+  push(lines, '    environment.swapCss?.(message.sheets || [], message.timestamp || Date.now())')
+  push(lines, '    return')
+  push(lines, '  \}')
+  push(lines, '  if (message.type === \'full-reload\' || message.type === \'reload\') \{')
+  push(lines, '    environment.clearError?.()')
   push(lines, '    environment.reload()')
   push(lines, '    return')
   push(lines, '  \}')
   push(lines, '  environment.clearError?.()')
-  push(lines, '  for (const update of message.updates) \{')
+  push(lines, '  const updates = Array.isArray(message.updates) ? message.updates : []')
+  push(lines, '  for (const update of updates) \{')
   push(lines, '    const dispose = environment.disposeOf?.(update.boundary)')
   push(lines, '    if (dispose) \{')
   push(lines, '      dispose()')
@@ -314,12 +620,39 @@ task dev-client
   push lines
     '    return entry && entry.dispose ? () => entry.dispose(entry.data) : undefined'
   push(lines, '  \},')
+  push(lines, '  showError,')
+  push(lines, '  clearError,')
+  push(lines, '  swapCss,')
   push(lines, '  log: (message) => console.log(\'[term]\', message),')
   push(lines, '\}')
+  push(lines, 'if (typeof window !== \'undefined\') \{')
 
   push lines
-    'const source = new EventSource({json-stringify(json-from-text(hmr-url))})'
+    '  window.__termHmr = \{ applyHmr, environment, showError, clearError, swapCss \}'
+  push(lines, '\}')
+  push(lines, 'function dispatchEventData(fallbackType, raw) \{')
+  push(lines, '  if (typeof raw !== \'string\' || !raw) return')
+  push(lines, '  let parsed')
+  push(lines, '  try \{ parsed = JSON.parse(raw) \} catch \{ return \}')
+
   push lines
-    'source.onmessage = (event) => applyHmr(JSON.parse(event.data), environment)'
+    '  if (parsed && typeof parsed === \'object\' && !parsed.type && fallbackType) parsed.type = fallbackType'
+  push(lines, '  applyHmr(parsed, environment)')
+  push(lines, '\}')
+  push(lines, 'if (typeof EventSource !== \'undefined\') \{')
+
+  push lines
+    '  const source = new EventSource({json-stringify(json-from-text(hmr-url))})'
+
+  push lines
+    '  source.onmessage = (event) => dispatchEventData(\'\', event.data)'
+
+  push lines
+    '  for (const kind of [\'connected\', \'css-update\', \'error\', \'clear-error\', \'reload\', \'full-reload\', \'hmr-update\', \'update\']) \{'
+
+  push lines
+    '    source.addEventListener(kind, (event) => dispatchEventData(kind, event && event.data))'
+  push(lines, '  \}')
+  push(lines, '\}')
   push(lines, '')
   back join(lines, '\n')

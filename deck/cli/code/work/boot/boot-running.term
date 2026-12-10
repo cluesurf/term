@@ -167,11 +167,33 @@ load @term/base/text
   find substring
   find char-count
   find ends-with
+  find starts-with
   find contains, name text-contains
 
 load @term/base/list
   find get, name list-get
   find join, name list-join
+
+load @term/base/network/server
+  find server, name http-server
+  find start, name start-http-server
+  find stop, name stop-http-server
+  find open-stream
+  find send-event
+  find end-stream
+
+load @term/base/network/server/request
+  find request, name http-request
+
+load @term/base/network/server/response
+  find response, name http-response
+  find event-stream
+  find make, name make-http-response
+  find make-stream
+  find with-header
+
+load @term/compiler/dev/hmr-client
+  find dev-client
 
 # the command routes of a compiled program, the Term dispatcher's
 # (work/hook/parsing.tree), where hook-dispatch.ts was
@@ -205,9 +227,14 @@ load ./client-bundle
 
 load ./asset-building
   find build-styles
+  find build-styles-detailed
   find hash-assets
   find write-build-id
   find watch-styles
+  find watch-styles-with
+  find is-look-sheet-path
+  find style-build-result
+  find style-build-error
 
 load ../build/project-resolving
   find make-project-resolver
@@ -404,6 +431,19 @@ form boot-ask
     fall make list
   link allow-net, like boolean, fall false
 
+# live dev SSE HMR hub: holds connected browsers on `/__hmr`, serves the HMR
+# client at `/__hmr/client.mjs`, answers `/base/__id` for backward compatibility,
+# and broadcasts structured `css-update`, `error`, `clear-error`, `reload`, and
+# `hmr-update` events without dropping across app-server restarts.
+form boot-hmr-hub
+  mark shared
+  link server, like http-server
+  link port, like number
+  link app-dir, like text
+  link clients, like list, like event-stream
+  link last-error, like text
+  link build-id, like text
+
 # one boot: what it was asked, and what it learned on the way
 form boot-run
   mark shared
@@ -427,6 +467,7 @@ form boot-run
   link dev, like boolean
   link child, like dynamic
   link process, like maybe, like server-process
+  link hmr, like maybe, like boot-hmr-hub
   # what stops the watchers, each a task that raises what stopping a watcher raises
   # (decision 086 rule 1):
   # asset-building's watch-styles answers one (item 1542)
@@ -472,6 +513,484 @@ form boot-latest
   link cli, like boolean
   link server, like boolean
   link bin-name, like text
+
+# ---- dev SSE /__hmr event formatting and hub ----
+# Format one Server-Sent Events frame (`event: <name>\ndata: <line>\n\n`),
+# prefixing each line of multi-line data cleanly per the SSE specification.
+task format-sse-event
+  take event-name, like text
+  take payload, like text
+
+  like text
+
+  save out, ''
+
+  fork test, is-unequal(event-name, '')
+    hold
+      save out, 'event: {event-name}\n'
+  walk split(payload, '\n')
+    take line, like text
+    save out, '{out}data: {line}\n'
+  back '{out}\n'
+
+# Structured JSON payload for live CSS hot-swap (`css-update`).
+task hmr-css-update-payload
+  take sheets, like list, like text
+  take timestamp, like number
+
+  like text
+
+  save arr, json-array()
+
+  walk sheets
+    take sheet, like text
+    json-push(arr, json-text(sheet))
+  save doc, json-object()
+  json-set(doc, 'type', json-text('css-update'))
+  json-set(doc, 'sheets', arr)
+  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+# Structured JSON payload for a compile or style error overlay (`error`).
+task hmr-error-payload
+  take file, like text
+  take line, like number
+  take column, like number
+  take message, like text
+  take snippet, like text
+
+  like text
+
+  save item, json-object()
+  json-set(item, 'file', json-text(file))
+  json-set(item, 'line', json-from-number(to-decimal(line)))
+  json-set(item, 'column', json-from-number(to-decimal(column)))
+  json-set(item, 'message', json-text(message))
+  json-set(item, 'snippet', json-text(snippet))
+  save list-arr, json-array()
+  json-push(list-arr, item)
+  save doc, json-object()
+  json-set(doc, 'type', json-text('error'))
+  json-set(doc, 'file', json-text(file))
+  json-set(doc, 'line', json-from-number(to-decimal(line)))
+  json-set(doc, 'column', json-from-number(to-decimal(column)))
+  json-set(doc, 'message', json-text(message))
+  json-set(doc, 'snippet', json-text(snippet))
+  json-set(doc, 'errors', list-arr)
+  back json-stringify(doc)
+
+# Structured JSON payload for clearing an active error overlay (`clear-error`).
+task hmr-clear-error-payload
+  like text
+
+  save doc, json-object()
+  json-set(doc, 'type', json-text('clear-error'))
+  back json-stringify(doc)
+
+# Structured JSON payload for an immediate full reload (`reload`).
+task hmr-reload-payload
+  take reason, like text
+  take timestamp, like number
+
+  like text
+
+  save doc, json-object()
+  json-set(doc, 'type', json-text('reload'))
+  json-set(doc, 'reason', json-text(reason))
+  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+# Structured JSON payload for client-only module hot-replacement (`hmr-update`).
+task hmr-module-update-payload
+  take updates, like list, like text
+  take timestamp, like number
+
+  like text
+
+  save arr, json-array()
+
+  walk updates
+    take url, like text
+    save entry, json-object()
+    json-set(entry, 'boundary', json-text(url))
+    json-set(entry, 'accepted', json-text(url))
+    json-set(entry, 'timestamp', json-from-number(to-decimal(timestamp)))
+    json-push(arr, entry)
+  save doc, json-object()
+  json-set(doc, 'type', json-text('hmr-update'))
+  json-set(doc, 'updates', arr)
+  json-set(doc, 'timestamp', json-from-number(to-decimal(timestamp)))
+  back json-stringify(doc)
+
+task format-hmr-css-update
+  take sheets, like list, like text
+  take timestamp, like number
+
+  like text
+
+  back format-sse-event('css-update', hmr-css-update-payload(sheets, timestamp))
+
+task format-hmr-error
+  take file, like text
+  take line, like number
+  take column, like number
+  take message, like text
+  take snippet, like text
+
+  like text
+
+  back
+    format-sse-event 'error'
+      hmr-error-payload(file, line, column, message, snippet)
+
+task format-hmr-clear-error
+  like text
+
+  back format-sse-event('clear-error', hmr-clear-error-payload())
+
+task format-hmr-reload
+  take reason, like text
+  take timestamp, like number
+
+  like text
+
+  back format-sse-event('reload', hmr-reload-payload(reason, timestamp))
+
+# Extract a numbered source code frame around 1-based `line` (`radius` lines of
+# context above and below), marking the failing line with `>`.
+task source-snippet-around
+  take source, like text
+  take line, like number
+  take radius, like number, fall 2
+
+  like text
+
+  fork test, or(is-equal(source, ''), not(is-above(line, 0)))
+    hold
+      back ''
+  save all-lines, split(source, '\n')
+  save total, all-lines/length
+
+  fork test, is-equal(total, 0)
+    hold
+      back ''
+  save start-line, subtract(line, radius)
+
+  fork test, is-below(start-line, 1)
+    hold
+      save start-line, 1
+  save end-line, add(line, radius)
+
+  fork test, is-above(end-line, total)
+    hold
+      save end-line, total
+  save rows, like list, like text
+    make list
+  save cur, start-line
+
+  walk test
+    hook test, not(is-above(cur, end-line))
+    hook hold
+      save raw, list-get(all-lines, subtract(cur, 1))
+      save marker, ' '
+      fork test, is-equal(cur, line)
+        hold
+          save marker, '>'
+      rows/push('{marker} {cur} | {raw}')
+      save cur, add(cur, 1)
+  back list-join(rows, '\n')
+
+task diagnostic-file-of
+  take diag, like diagnostic
+
+  like text
+
+  mark private
+
+  sift diag/span/file
+    case some
+      link span-file
+      fork test, is-unequal(span-file, '')
+        hold
+          back span-file
+    case none
+      save nothing, 0
+  back diag/file
+
+# Turn a compiler or look diagnostic into an `hmr-error-payload` JSON string,
+# reading surrounding source lines from `source-text` or disk when available.
+task diagnostic-error-payload
+  take diag, like diagnostic
+  take source-text, like text, fall ''
+
+  like text
+
+  save file, diagnostic-file-of(diag)
+  save line, add(diag/span/start/line, 1)
+  save column, add(diag/span/start/column, 1)
+  save text-body, source-text
+
+  fork test, and(is-equal(text-body, ''), and(is-unequal(file, ''), path-exists(file)))
+    hold
+      fork
+        mark unsafe
+        save text-body, read-whole(file)
+      halt take
+        take problem
+        save text-body, ''
+  save snippet, source-snippet-around(text-body, line, 2)
+  back hmr-error-payload(file, line, column, diag/message, snippet)
+
+task hmr-hub-read-id
+  take hub, like boot-hmr-hub
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(hub/app-dir, '')
+    hold
+      save id-file, path-join(path-join(hub/app-dir, 'build'), '__id')
+      fork test, path-exists(id-file)
+        hold
+          fork
+            mark unsafe
+            back trimmed(read-whole(id-file))
+          halt take
+            take problem
+            back hub/build-id
+  back hub/build-id
+
+task hmr-hub-answer
+  take status, like number
+  take content-type, like text
+  take body, like text
+
+  like http-response
+
+  mark private
+
+  save resp, make-http-response(status, body)
+  save resp, with-header(resp, 'content-type', content-type)
+  save resp, with-header(resp, 'cache-control', 'no-store')
+  back with-header(resp, 'access-control-allow-origin', '*')
+
+task hmr-hub-handle
+  take asked, like http-request
+  take hub, like boot-hmr-hub
+
+  like http-response
+
+  mark private
+
+  fork test, is-unequal(asked/method, 'GET')
+    hold
+      back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+  save path, asked/path
+
+  fork test, is-equal(path, '/__hmr')
+    hold
+      save stream, open-stream(asked)
+      fork
+        mark unsafe
+        save connected, json-object()
+        json-set(connected, 'type', json-text('connected'))
+        send-event(stream, 'connected', json-stringify(connected))
+        fork test, is-unequal(hub/last-error, '')
+          hold
+            send-event(stream, 'error', hub/last-error)
+        hub/clients/push(stream)
+      halt take
+        take problem
+        save dropped, problem
+      save resp, make-stream(stream)
+      back with-header(resp, 'access-control-allow-origin', '*')
+  fork test, is-equal(path, '/__hmr/client.mjs')
+    hold
+      back
+        hmr-hub-answer 200
+          'text/javascript; charset=UTF-8'
+          dev-client('/__hmr')
+  fork test, is-equal(path, '/base/__id')
+    hold
+      back hmr-hub-answer(200, 'text/plain; charset=UTF-8', hmr-hub-read-id(hub))
+  fork test
+    and starts-with(path, '/base/style/')
+      and(ends-with(path, '.css'), not(text-contains(path, '..')))
+    hold
+      fork test, is-unequal(hub/app-dir, '')
+        hold
+          save rel, substring(path, 6, char-count(path))
+          save css-file, path-join(path-join(hub/app-dir, 'build'), rel)
+          fork test, path-exists(css-file)
+            hold
+              fork
+                mark unsafe
+                back
+                  hmr-hub-answer 200
+                    'text/css; charset=UTF-8'
+                    read-whole(css-file)
+              halt take
+                take problem
+                back hmr-hub-answer(500, 'text/plain; charset=UTF-8', 'style read failed')
+      back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+  back hmr-hub-answer(404, 'text/plain; charset=UTF-8', '404 Not Found')
+
+# Push one named SSE event to every open client on `hub`, dropping closed streams.
+task hmr-hub-send
+  take hub, like boot-hmr-hub
+  take event-name, like text
+  take payload, like text
+
+  like void
+
+  save kept, like list, like event-stream
+    make list
+  walk hub/clients
+    take client, like event-stream
+    save alive, true
+    fork
+      mark unsafe
+      send-event(client, event-name, payload)
+    halt take
+      take problem
+      save alive, false
+    fork test, alive
+      hold
+        kept/push(client)
+  save hub/clients, kept
+
+task hmr-hub-broadcast-css
+  take hub, like boot-hmr-hub
+  take sheets, like list, like text
+  take timestamp, like number
+
+  like void
+
+  save hub/last-error, ''
+  save hub/build-id, '{timestamp}'
+  hmr-hub-send(hub, 'css-update', hmr-css-update-payload(sheets, timestamp))
+
+task hmr-hub-broadcast-error
+  take hub, like boot-hmr-hub
+  take file, like text
+  take line, like number
+  take column, like number
+  take message, like text
+  take snippet, like text
+
+  like void
+
+  save payload, hmr-error-payload(file, line, column, message, snippet)
+  save hub/last-error, payload
+  hmr-hub-send(hub, 'error', payload)
+
+task hmr-hub-broadcast-diagnostic
+  take hub, like boot-hmr-hub
+  take diag, like diagnostic
+  take source-text, like text, fall ''
+
+  like void
+
+  save payload, diagnostic-error-payload(diag, source-text)
+  save hub/last-error, payload
+  hmr-hub-send(hub, 'error', payload)
+
+task hmr-hub-broadcast-clear-error
+  take hub, like boot-hmr-hub
+
+  like void
+
+  save hub/last-error, ''
+  hmr-hub-send(hub, 'clear-error', hmr-clear-error-payload())
+
+task hmr-hub-broadcast-reload
+  take hub, like boot-hmr-hub
+  take reason, like text
+  take timestamp, like number
+
+  like void
+
+  save hub/last-error, ''
+  save hub/build-id, '{timestamp}'
+  hmr-hub-send(hub, 'clear-error', hmr-clear-error-payload())
+  hmr-hub-send(hub, 'reload', hmr-reload-payload(reason, timestamp))
+
+task hmr-hub-broadcast-module-update
+  take hub, like boot-hmr-hub
+  take updates, like list, like text
+  take timestamp, like number
+
+  like void
+
+  save hub/last-error, ''
+  save hub/build-id, '{timestamp}'
+  hmr-hub-send(hub, 'clear-error', hmr-clear-error-payload())
+  hmr-hub-send(hub, 'hmr-update', hmr-module-update-payload(updates, timestamp))
+
+form hmr-hub-slot
+  mark shared
+  link held, like maybe, like boot-hmr-hub
+
+# Start a loopback SSE dev hub on `port` (`0` picks a free port), exposing
+# `/__hmr`, `/__hmr/client.mjs`, `/base/__id`, and `/base/style/*.css`.
+task start-boot-hmr-hub
+  take port, like number
+  take app-dir, like text
+
+  like boot-hmr-hub
+
+  mark async
+  save clients, like list, like event-stream
+    make list
+  save slot, make hmr-hub-slot, bind held, make none
+  save srv
+    start-http-server port, '127.0.0.1'
+      task
+        take asked, like http-request
+
+        like http-response
+
+        sift slot/held
+          case some
+            link active-hub
+            fork
+              mark unsafe
+              back hmr-hub-handle(asked, active-hub)
+            halt take
+              take problem
+              back hmr-hub-answer(500, 'text/plain; charset=UTF-8', problem/note)
+          case none
+            back hmr-hub-answer(503, 'text/plain; charset=UTF-8', 'hmr hub starting')
+  save hub
+    make boot-hmr-hub
+      bind server, srv
+      bind port, srv/port
+      bind app-dir, app-dir
+      bind clients, clients
+      bind last-error, ''
+      bind build-id, '{clock-now()}'
+  save slot/held, make some, hub
+  back hub
+
+task stop-boot-hmr-hub
+  take hub, like boot-hmr-hub
+
+  like void
+
+  mark async
+  walk hub/clients
+    take client, like event-stream
+    fork
+      mark unsafe
+      end-stream(client)
+    halt take
+      take problem
+      save ignored, problem
+  save empty, like list, like event-stream
+    make list
+  save hub/clients, empty
+  stop-http-server(hub/server)
 
 # ---- over @term/base ----
 # `value ?? fallback`'s test: neither undefined nor null. A word the line did not
@@ -2450,6 +2969,7 @@ task boot-found
       bind dev, not(boot-production())
       bind child, boot-no-value()
       bind process, make none
+      bind hmr, make none
       bind stops, make list
       bind address, address
   boot-built(run)
@@ -2654,6 +3174,24 @@ task run-server
       halt take
         take problem
         save ignored, problem
+  # Start the dev SSE HMR hub before spawning the server child so `TERM_HMR_URL`
+  # is available to the app process and SSE clients survive server restarts.
+  fork test, and(run/dev, is-truthy(run/app-dir))
+    hold
+      fork
+        mark unsafe
+        save hub, start-boot-hmr-hub(0, text-of(run/app-dir))
+        save run/hmr, make some, hub
+        set-env-variable('TERM_HMR_URL', 'http://127.0.0.1:{hub/port}/__hmr')
+        set-env-variable('TERM_HMR_PORT', '{hub/port}')
+        run/stops/push
+          task
+            like void
+
+            tick stop-boot-hmr-hub(hub)
+      halt take
+        take problem
+        save hmr-skipped, problem
   # the server child, spawned from the APP dir; its lines tagged with the deck's
   # name and ADAPTED (section 15)
   show-build-progress('starting {run/bin-name}', 0, -1)
@@ -2716,8 +3254,10 @@ task restart
       boot-stop-child(run)
   boot-spawn-server(run, next)
 
-# one rebuild of the dev loop: a failed rebuild prints its problems and leaves the
-# running server up
+# one rebuild of the dev loop: a failed rebuild prints its problems and pushes a
+# Shadow-DOM error overlay event over `/__hmr` while leaving the running server up;
+# a clean rebuild restarts the server, waits for it to listen, and pushes
+# `clear-error` + `reload` immediately with zero polling delay.
 task rebuild
   take run, like boot-run
   take name, like text
@@ -2733,6 +3273,17 @@ task rebuild
     case some
       link next
       restart(run, next/run)
+      save ready, listening(run/port, run/child)
+      fork test, is-truthy(run/app-dir)
+        hold
+          write-build-id(text-of(run/app-dir))
+      sift run/hmr
+        case some
+          link hub
+          hmr-hub-broadcast-reload(hub, name, clock-now())
+        case none
+          save no-hub, 0
+      save ignored-ready, ready
       report-typed
         make-typed-item(make(item-input, bind(glyph, 'info'), bind(kind, 'lifecycle'), bind(verb, 'reload'), bind(subject, '{name} changed'), bind(duration, subtract(clock-now(), started)), bind fields, no-item-fields()))
     case none
@@ -2806,14 +3357,37 @@ task serve
   fork test, and(run/dev, is-truthy(run/app-dir))
     hold
       save app-dir, text-of(run/app-dir)
-      # styles hot-reload (look.css, then the reload id)
-      run/stops/push(watch-styles(app-dir))
-      # APP-CODE hot reload: on a `.tree` edit anywhere in the app, recompile,
-      # rebundle and restart the server, through
-      # the same debounced, no-overlap watcher `term make --watch` uses. Generated
-      # and dependency folders are ignored;
-      # both names of the toolchain's folder (the old one is a link to the new since
-      # 2026-10-05, home.ts)
+      # styles hot-reload: rebuild CSS in place WITHOUT restarting the app server
+      # and push `css-update` (or `error`) directly over `/__hmr` SSE
+      run/stops/push
+        watch-styles-with app-dir
+          task
+            take result, like style-build-result
+
+            like void
+
+            fork
+              mark unsafe
+              sift run/hmr
+                case some
+                  link hub
+                  fork test, result/ok
+                    hold
+                      hmr-hub-broadcast-css(hub, result/sheets, clock-now())
+                    miss
+                      fork test, is-above(result/errors/length, 0)
+                        hold
+                          save first-err, list-get(result/errors, 0)
+                          hmr-hub-broadcast-diagnostic(hub, first-err/diagnostic, first-err/source)
+                case none
+                  save no-hub, 0
+            halt take
+              take problem
+              save ignored-hmr, problem
+      # APP-CODE hot reload: on a `.term`/`.tree` edit anywhere in the app (except
+      # look stylesheets, which hot-swap CSS without restarting the server),
+      # recompile, rebundle and restart the server, then broadcast `clear-error` +
+      # `reload` immediately on `/__hmr`.
       save ignore, make list
       ignore/push('build/')
       ignore/push('.base/@term/code/')
@@ -2828,6 +3402,9 @@ task serve
             like void
 
             mark async
+            fork test, is-look-sheet-path(name)
+              hold
+                back
             rebuild(run, name)
           ignore
       run/stops/push
@@ -2932,6 +3509,14 @@ task report-failed
       make(item-input, bind(glyph, 'failed'), bind(verb, 'build'), bind(subject, shown-entry(run)), bind(duration, subtract(clock-now(), started)), bind fields, no-item-fields())
   save failed-item/tallies, counts
   report-typed(failed-item)
+  sift run/hmr
+    case some
+      link hub
+      fork test, is-above(diagnostics/length, 0)
+        hold
+          hmr-hub-broadcast-diagnostic(hub, list-get(diagnostics, 0), '')
+    case none
+      save no-hub, 0
 
 # a plan that is not bundled here (`failed`, or `whole` from the units plan): no
 # routes, and a writer never called,

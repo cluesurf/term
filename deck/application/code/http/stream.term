@@ -20,8 +20,22 @@ load @term/base/text
   find replace-all
   find char-count
 
+load @term/base/clock
+  find sleep
+
+load @term/base/task
+  find handle
+  find spawn
+
 load ./http
   find response
+  find stream-writer
+  find stream-producer
+  find stream-write
+  find stream-flush
+  find stream-close
+  find stream-on-close
+  find make-stream-response
 
 # One Server-Sent Event frame.
 form sse-event
@@ -230,3 +244,283 @@ task sse-chunk-response
       bind status, read status
       bind body, read body
       bind headers, call sse-headers
+
+# Live Server-Sent Events channel backed by a streaming HTTP `stream-writer`.
+# Tracks open state and an optional keepalive heartbeat task, releasing resources
+# cleanly when closed or when the client disconnects.
+form sse-channel
+  mark shared
+  link writer, like stream-writer
+  link open, like boolean
+  link heartbeat, like maybe, like handle boolean
+    fall make none
+
+# Cancel any running heartbeat task attached to `channel`.
+task stop-sse-heartbeat
+  mark private
+
+  take channel, like sse-channel
+
+  like void
+
+  save running, read channel/heartbeat
+  save channel/heartbeat, make none
+
+  sift running
+    case some
+      link job
+      fork
+        mark unsafe
+        call job/cancel
+      halt take
+        take problem
+        read problem
+    case none
+      read channel
+
+# Wrap a live `stream-writer` in an `sse-channel`, wiring client-disconnect cleanup
+# so heartbeat loops and producers observe disconnect immediately.
+task make-sse-channel
+  take writer, like stream-writer
+
+  like sse-channel
+
+  save channel
+    make sse-channel
+      bind writer, read writer
+      bind open, call not, read writer/closed
+      bind heartbeat, make none
+
+  call stream-on-close
+    bind writer, read writer
+    bind handler
+      task on-disconnect
+        like void
+
+        save channel/open, false
+        call stop-sse-heartbeat, read channel
+  send back, read channel
+
+# Return whether `channel` is still open and writable.
+task sse-is-open
+  take channel, like sse-channel
+
+  like boolean
+
+  send back
+    call and
+      read channel/open
+      call not, read channel/writer/closed
+
+# Send one formatted `sse-event` frame over a live `sse-channel` and flush it
+# immediately. Returns `false` if the stream is already closed.
+task sse-send
+  take channel, like sse-channel
+  take item, like sse-event
+
+  like boolean
+
+  fork test
+    hook test, call not, call sse-is-open, read channel
+    hook hold
+      send back, false
+  save frame, call format-sse, read item
+  call stream-write, read(channel/writer), read frame
+  call stream-flush, read channel/writer
+  send back, true
+
+# Convenience helper to send one live SSE event from raw fields.
+task sse-send-data
+  take channel, like sse-channel
+  take data, like text
+  take event, like maybe, like text
+    fall make none
+  take id, like maybe, like text
+    fall make none
+  take retry, like maybe, like number
+    fall make none
+
+  like boolean
+
+  save item
+    call make-sse-event
+      bind data, read data
+      bind event, read event
+      bind id, read id
+      bind retry, read retry
+  send back, call sse-send, read(channel), read item
+
+# Send an SSE comment line (or multi-line comment) and flush immediately.
+task sse-send-comment
+  take channel, like sse-channel
+  take comment, like text
+
+  like boolean
+
+  fork test
+    hook test, call not, call sse-is-open, read channel
+    hook hold
+      send back, false
+  save frame, call format-sse-comment, read comment
+  call stream-write, read(channel/writer), read frame
+  call stream-flush, read channel/writer
+  send back, true
+
+# Send an SSE keepalive heartbeat comment (`: <label>\n\n`) and flush immediately.
+task sse-send-heartbeat
+  take channel, like sse-channel
+  take label, like text
+    fall text 'keepalive'
+
+  like boolean
+
+  send back, call sse-send-comment, read(channel), read label
+
+# Send an SSE client reconnection interval frame (`retry: <ms>\n\n`).
+task sse-send-retry
+  take channel, like sse-channel
+  take retry-ms, like number
+
+  like boolean
+
+  fork test
+    hook test
+      call or
+        call not, call sse-is-open, read channel
+        call is-below, read(retry-ms), code 0
+    hook hold
+      send back, false
+  call stream-write, read(channel/writer), text 'retry: {retry-ms}\n\n'
+  call stream-flush, read channel/writer
+  send back, true
+
+# Register a cleanup handler invoked when the SSE stream closes or the client
+# disconnects.
+task sse-on-close
+  take channel, like sse-channel
+  take handler
+    like task
+      like void
+
+  like void
+
+  call stream-on-close, read(channel/writer), read handler
+
+# Close a live `sse-channel`, stopping any active keepalive heartbeat and ending
+# the HTTP chunked stream cleanly.
+task sse-close
+  take channel, like sse-channel
+
+  like void
+
+  save channel/open, false
+  call stop-sse-heartbeat, read channel
+  call stream-close, read channel/writer
+
+# Start a periodic SSE keepalive heartbeat comment every `interval-ms` milliseconds
+# until the channel closes or the client disconnects.
+task start-sse-heartbeat
+  mark roam
+  take channel, like sse-channel
+  take interval-ms, like number
+  take label, like text
+    fall text 'keepalive'
+
+  like void
+
+  fork test
+    hook test, call is-maximum, read(interval-ms), code 0
+    hook hold
+      send back
+  call stop-sse-heartbeat, read channel
+
+  save job
+    call spawn
+      task heartbeat-loop
+        mark async
+        like boolean
+
+        walk test
+          hook test, call sse-is-open, read channel
+          hook hold
+            call sleep, read(interval-ms), wait true
+            fork test
+              hook test, call sse-is-open, read channel
+              hook hold
+                save sent, call sse-send-heartbeat, read(channel), read label
+                read sent
+        send back, true
+  save channel/heartbeat, make some, bind value, read job
+
+# Build a live streaming SSE HTTP `response` that stays open across events.
+# Invokes `on-open(channel)` once headers are flushed on the wire; when
+# `heartbeat-ms > 0`, emits periodic keepalive comments automatically and cancels
+# them on `sse-close` or client disconnect.
+task sse-stream
+  take on-open
+    like task
+      mark async
+      take channel, like sse-channel
+      like void
+      halt exception
+  take status, like u16
+    fall 200
+  take heartbeat-ms, like number
+    fall 0
+
+  like response
+
+  send back
+    call make-stream-response
+      bind status, read status
+      bind headers, call sse-headers
+      bind on-stream
+        task run-sse-stream
+          mark async
+          take writer, like stream-writer
+          like void
+
+          save channel, call make-sse-channel, read writer
+          fork test
+            hook test, call is-above, read(heartbeat-ms), code 0
+            hook hold
+              call start-sse-heartbeat
+                bind channel, read channel
+                bind interval-ms, read heartbeat-ms
+                bind label, text 'keepalive'
+          fork
+            mark unsafe
+            call on-open, read(channel), wait true
+          halt take
+            take problem
+            read problem
+            call sse-close, read channel
+
+# Stream a finite list of `sse-event`s incrementally as live chunks, flushing each
+# frame immediately before closing the stream cleanly.
+task sse-stream-events
+  take events, like list, like sse-event
+  take status, like u16
+    fall 200
+
+  like response
+
+  send back
+    call sse-stream
+      bind on-open
+        task write-all-events
+          mark async
+          take channel, like sse-channel
+          like void
+
+          walk list, read events
+            hook next
+              take site, name item
+              fork test
+                hook test, call sse-is-open, read channel
+                hook hold
+                  save sent, call sse-send, read(channel), read item
+                  read sent
+          call sse-close, read channel
+      bind status, read status
+      bind heartbeat-ms, code 0

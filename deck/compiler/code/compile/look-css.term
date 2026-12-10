@@ -69,6 +69,10 @@ load @term/base/list
   find get
   find join
 
+load @term/base/hash
+  find hash
+  find set, name hash-set
+
 load @term/base/text
   find char-at
   find char-count
@@ -79,6 +83,9 @@ load @term/base/text
   find substring
   find to-lower-case
   find trim
+
+load ../term/hash
+  find hash-key
 
 load ../parser/diagnostic
   find diagnose
@@ -776,9 +783,11 @@ task element-selector
   back '{tag-text}{quals}{links}'
 
 # the full selector of a `base style`: each top-level `find` is one selector-list
-# entry
+# entry. When `scope` is non-empty, each selector is anchored under
+# `[data-term-scope="<scope>"]`.
 task selector-of
   take group, like node
+  take scope, like text, fall ''
 
   like text
 
@@ -788,7 +797,12 @@ task selector-of
 
   walk children-named(group, 'find')
     take one
-    push(out, element-selector(one))
+    save entry, element-selector(one)
+    fork test, is-unequal(scope, '')
+      hold
+        push(out, '[data-term-scope="{scope}"] {entry}')
+      miss
+        push(out, entry)
   back join(out, ',\n')
 
 # ── at-rule + block emitters ──
@@ -969,6 +983,81 @@ task escape-class
       save at, add(at, 1)
   back out
 
+# Deterministic 9-character module scope identifier (`s` + 8 SHA-256 hex chars)
+# derived from a module key or relative path; empty when no key is given.
+task scope-id-for
+  take key, like text
+
+  like text
+
+  fork test, is-equal(key, '')
+    hold
+      back ''
+  back 's{substring(hash-key(key), 0, 8)}'
+
+# The module-scoped class name for a logical `face` name (`card-s1a2b3c4d`), or
+# the bare name when unscoped.
+task scoped-class-name
+  take name, like text
+  take scope, like text
+
+  like text
+
+  fork test, is-equal(scope, '')
+    hold
+      back name
+  back '{name}-{scope}'
+
+# Whether a `face` or `base style` block carries a `mark <flag>` directive
+# (`mark global`, `mark keep`, or `mark safe`).
+task face-has-mark
+  take group, like node
+  take flag, like text
+
+  like boolean
+
+  mark private
+
+  walk children-named(group, 'mark')
+    take marked
+    fork test, is-equal(arg-name(marked, 0), flag)
+      hold
+        back true
+  back false
+
+# Whether a `face` is explicitly safelisted from JIT purging (`mark global`,
+# `mark keep`, or `mark safe`).
+task is-safelisted-face
+  take group, like node
+
+  like boolean
+
+  mark private
+
+  back
+    or face-has-mark(group, 'global')
+      or(face-has-mark(group, 'keep'), face-has-mark(group, 'safe'))
+
+# Build a CSS selector for a `face` rule, optionally scoped with both
+# `[data-term-scope="<scope>"]` and the deterministic scoped class name.
+task face-selector
+  take escaped, like text
+  take scoped-escaped, like text
+  take scope, like text
+  take outer-prefix, like text
+  take inner-prefix, like text
+  take suffix, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(scope, '')
+    hold
+      back '{outer-prefix}{inner-prefix}.{escaped}{suffix}'
+  back
+    '{outer-prefix}[data-term-scope="{scope}"] {inner-prefix}.{escaped}{suffix}, {outer-prefix}{inner-prefix}.{scoped-escaped}{suffix}'
+
 # one utility class (`face <name>`) and a rule per `case <variant>` child.
 # Breakpoint `@media (min-width: ...)` rules always emit in ascending mobile-first
 # cascade order
@@ -980,6 +1069,7 @@ task emit-face
   take group, like node
   take tokens, like list, like text
     fall make list
+  take scope, like text, fall ''
 
   like text
 
@@ -990,7 +1080,14 @@ task emit-face
   fork test, is-equal(name, '')
     hold
       back ''
-  save css, '.{escape-class(name)}'
+  save effective-scope, scope
+
+  fork test, face-has-mark(group, 'global')
+    hold
+      save effective-scope, ''
+  save escaped, escape-class(name)
+  save scoped-escaped, escape-class(scoped-class-name(name, effective-scope))
+  save css, face-selector(escaped, scoped-escaped, effective-scope, '', '', '')
   save rules, make list
   save bp-small, make list
   save bp-medium, make list
@@ -1038,34 +1135,60 @@ task emit-face
         turn next
     fork test, is-equal(variant, 'dark')
       hold
-        push(rules, '.dark {css} \{\n{body}\n\}')
+        save dark-sel
+          face-selector(escaped, scoped-escaped, effective-scope, '.dark ', '', '')
+        push(rules, '{dark-sel} \{\n{body}\n\}')
         turn next
     fork test, or(is-equal(variant, 'active'), is-equal(variant, 'checked'))
       hold
         save attribute, state-attribute-of(variant)
-        push(rules, '{css}:{variant}, {css}{attribute} \{\n{body}\n\}')
+        save pseudo-sel
+          face-selector(escaped, scoped-escaped, effective-scope, '', '', ':{variant}')
+        save attr-sel
+          face-selector(escaped, scoped-escaped, effective-scope, '', '', attribute)
+        push(rules, '{pseudo-sel}, {attr-sel} \{\n{body}\n\}')
         turn next
     save attribute, state-attribute-of(variant)
     fork test, is-unequal(attribute, '')
       hold
-        push(rules, '{css}{attribute} \{\n{body}\n\}')
+        save attr-sel
+          face-selector(escaped, scoped-escaped, effective-scope, '', '', attribute)
+        push(rules, '{attr-sel} \{\n{body}\n\}')
         turn next
     save pseudo, pseudo-suffix-of(variant)
     fork test, is-unequal(pseudo, '')
       hold
-        push(rules, '{css}{pseudo} \{\n{body}\n\}')
+        save pseudo-sel
+          face-selector(escaped, scoped-escaped, effective-scope, '', '', pseudo)
+        push(rules, '{pseudo-sel} \{\n{body}\n\}')
         turn next
     fork test, starts-with(variant, 'group-')
       hold
-        push rules
-          '.group:{substring(variant, 6, char-count(variant))} {css} \{\n{body}\n\}'
+        save group-sel
+          face-selector
+            bind escaped, escaped
+            bind scoped-escaped, scoped-escaped
+            bind scope, effective-scope
+            bind outer-prefix, ''
+            bind inner-prefix, '.group:{substring(variant, 6, char-count(variant))} '
+            bind suffix, ''
+        push(rules, '{group-sel} \{\n{body}\n\}')
         turn next
     fork test, starts-with(variant, 'peer-')
       hold
-        push rules
-          '.peer:{substring(variant, 5, char-count(variant))} ~ {css} \{\n{body}\n\}'
+        save peer-sel
+          face-selector
+            bind escaped, escaped
+            bind scoped-escaped, scoped-escaped
+            bind scope, effective-scope
+            bind outer-prefix, ''
+            bind inner-prefix, '.peer:{substring(variant, 5, char-count(variant))} ~ '
+            bind suffix, ''
+        push(rules, '{peer-sel} \{\n{body}\n\}')
         turn next
-    push(rules, '{css}:{variant} \{\n{body}\n\}')
+    save state-sel
+      face-selector(escaped, scoped-escaped, effective-scope, '', '', ':{variant}')
+    push(rules, '{state-sel} \{\n{body}\n\}')
   save rules, append-rules(rules, bp-small)
   save rules, append-rules(rules, bp-medium)
   save rules, append-rules(rules, bp-large)
@@ -1307,12 +1430,18 @@ task emit-style
   take group, like node
   take tokens, like list, like text
     fall make list
+  take scope, like text, fall ''
 
   like text
 
   mark private
 
-  save sel, selector-of(group)
+  save effective-scope, scope
+
+  fork test, face-has-mark(group, 'global')
+    hold
+      save effective-scope, ''
+  save sel, selector-of(group, effective-scope)
   save body, declarations(group, tokens)
 
   fork test, or(is-equal(sel, ''), is-equal(body, ''))
@@ -1441,13 +1570,23 @@ task emit-query
   take is-container, like boolean
   take tokens, like list, like text
     fall make list
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take scope, like text, fall ''
 
   like text
 
   mark private
 
   save query, conditions(group, is-container)
-  save inner, nested-rules(group, tokens)
+  save inner
+    nested-rules
+      bind group, group
+      bind tokens, tokens
+      bind only, only
+      bind restricted, restricted
+      bind scope, scope
 
   fork test, is-equal(inner, '')
     hold
@@ -1506,13 +1645,23 @@ task emit-layer
   take group, like node
   take tokens, like list, like text
     fall make list
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take scope, like text, fall ''
 
   like text
 
   mark private
 
   save name, first-name-child(group)
-  save inner, nested-rules(group, tokens)
+  save inner
+    nested-rules
+      bind group, group
+      bind tokens, tokens
+      bind only, only
+      bind restricted, restricted
+      bind scope, scope
 
   fork test, or(is-equal(name, ''), is-equal(inner, ''))
     hold
@@ -1580,6 +1729,10 @@ task nested-rules
   take group, like node
   take tokens, like list, like text
     fall make list
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take scope, like text, fall ''
 
   like text
 
@@ -1592,7 +1745,13 @@ task nested-rules
     fork test, not(is-group(one))
       hold
         turn next
-    save rendered, emit-base(one, tokens)
+    save rendered
+      emit-base
+        bind group, one
+        bind tokens, tokens
+        bind only, only
+        bind restricted, restricted
+        bind scope, scope
     fork test, is-unequal(rendered, '')
       hold
         push(out, rendered)
@@ -1607,6 +1766,10 @@ task emit-base
   take group, like node
   take tokens, like list, like text
     fall make list
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+  take scope, like text, fall ''
 
   like text
 
@@ -1616,7 +1779,13 @@ task emit-base
 
   fork test, is-equal(head, 'face')
     hold
-      back emit-face(group, tokens)
+      save face-name, arg-name(group, 0)
+      fork test
+        and restricted
+          and(not(is-safelisted-face(group)), not(has-text(only, face-name)))
+        hold
+          back ''
+      back emit-face(group, tokens, scope)
   fork test, is-equal(head, 'tone')
     hold
       back emit-tone(group, tokens)
@@ -1630,19 +1799,39 @@ task emit-base
       back emit-font-face(group, tokens)
   fork test, is-equal(which, 'style')
     hold
-      back emit-style(group, tokens)
+      back emit-style(group, tokens, scope)
   fork test, is-equal(which, 'media')
     hold
-      back emit-query(group, false, tokens)
+      back
+        emit-query
+          bind group, group
+          bind is-container, false
+          bind tokens, tokens
+          bind only, only
+          bind restricted, restricted
+          bind scope, scope
   fork test, is-equal(which, 'container')
     hold
-      back emit-query(group, true, tokens)
+      back
+        emit-query
+          bind group, group
+          bind is-container, true
+          bind tokens, tokens
+          bind only, only
+          bind restricted, restricted
+          bind scope, scope
   fork test, is-equal(which, 'layers')
     hold
       back emit-layers(group)
   fork test, is-equal(which, 'layer')
     hold
-      back emit-layer(group, tokens)
+      back
+        emit-layer
+          bind group, group
+          bind tokens, tokens
+          bind only, only
+          bind restricted, restricted
+          bind scope, scope
   fork test, is-equal(which, 'keyframes')
     hold
       back emit-keyframes(group, tokens)
@@ -1704,17 +1893,84 @@ task root-groups
             push(out, one)
   back out
 
-# compile a `.tree` look sheet into a CSS stylesheet. With `restricted`, this is the
-# Tailwind JIT: emit only the `face`
-# rules whose class name is in `only` (matched by FULL name). Every non-`face` block
-# (`host`, `base ...`, `tone`) is
-# always emitted (the design tokens, resets, fonts, and at-rules the utilities rely
-# on).
+# Result of compiling a look stylesheet with optional module scoping: the
+# deterministic scope identifier, the emitted CSS, and a map from each logical
+# `face` class name to its emitted class name.
+form scoped-look
+  link scope, like text
+  link css, like text
+  link class-map
+    like hash
+      like text
+      like text
+
+form class-map-state
+  mark shared
+  link entries
+    like hash
+      like text
+      like text
+
+task record-face-classes
+  take groups, like list, like node
+  take only, like list, like text
+  take restricted, like boolean
+  take scope, like text
+  take state, like class-map-state
+
+  mark private
+  mark roam
+
+  walk groups
+    take group
+    fork test, not(is-group(group))
+      hold
+        turn next
+    save head, head-name(group)
+    fork test, is-equal(head, 'face')
+      hold
+        save face-name, arg-name(group, 0)
+        fork test, is-equal(face-name, '')
+          hold
+            turn next
+        fork test
+          and restricted
+            and(not(is-safelisted-face(group)), not(has-text(only, face-name)))
+          hold
+            turn next
+        save effective-scope, scope
+        fork test, face-has-mark(group, 'global')
+          hold
+            save effective-scope, ''
+        hash-set(state/entries, face-name, scoped-class-name(face-name, effective-scope))
+        turn next
+    fork test, is-equal(head, 'base')
+      hold
+        save which, arg-name(group, 0)
+        fork test
+          or is-equal(which, 'media')
+            or(is-equal(which, 'container'), is-equal(which, 'layer'))
+          hold
+            record-face-classes
+              bind groups, rest-of(group)
+              bind only, only
+              bind restricted, restricted
+              bind scope, scope
+              bind state, state
+
+# compile a `.term` look sheet into a CSS stylesheet. With `restricted`, this is
+# the JIT purge: emit only the `face` rules whose class name is in `only` (matched
+# by FULL name) or marked `global`/`keep`/`safe`. Every non-`face` block (`host`,
+# `base ...`, `tone`) is always emitted (design tokens, resets, fonts, keyframes,
+# and at-rules). When `scope` is non-empty, `face` and `base style` selectors are
+# deterministically scoped under `[data-term-scope="<scope>"]` and `.name-<scope>`
+# while `:root` / `.dark` design tokens and `mark global` rules stay unscoped.
 task compile-look-css
   take source, like token-source
   take only, like list, like text
     fall make list
   take restricted, like boolean, fall false
+  take scope, like text, fall ''
 
   like text
 
@@ -1732,10 +1988,13 @@ task compile-look-css
     save name, head-name(group)
     fork test, is-equal(name, 'face')
       hold
-        fork test, and(restricted, not(has-text(only, arg-name(group, 0))))
+        save face-name, arg-name(group, 0)
+        fork test
+          and restricted
+            and(not(is-safelisted-face(group)), not(has-text(only, face-name)))
           hold
             turn next
-        save written, emit-face(group, host-tokens)
+        save written, emit-face(group, host-tokens, scope)
         fork test, is-unequal(written, '')
           hold
             push(blocks, written)
@@ -1749,11 +2008,63 @@ task compile-look-css
         turn next
     fork test, is-equal(name, 'base')
       hold
-        save written, emit-base(group, host-tokens)
+        save written
+          emit-base
+            bind group, group
+            bind tokens, host-tokens
+            bind only, only
+            bind restricted, restricted
+            bind scope, scope
         fork test, is-unequal(written, '')
           hold
             push(blocks, written)
   back '{join(blocks, '\n\n')}\n'
+
+# Compile a `.term` look sheet for a component module, returning its deterministic
+# scope identifier, scoped CSS, and logical-to-scoped class name map.
+task compile-look-css-scoped
+  take source, like token-source
+  take scope-key, like text, fall ''
+  take only, like list, like text
+    fall make list
+  take restricted, like boolean, fall false
+
+  like scoped-look
+
+  save scope, scope-id-for(scope-key)
+  save class-map
+    like hash
+      like text
+      like text
+    make hash
+  save parsed, parse(source)
+
+  fork test, not(parsed/ok)
+    hold
+      back
+        make scoped-look
+          bind scope, scope
+          bind css, ''
+          bind class-map, class-map
+  save groups, root-groups(parsed/tree)
+  save map-state, make class-map-state, bind entries, class-map
+  record-face-classes
+    bind groups, groups
+    bind only, only
+    bind restricted, restricted
+    bind scope, scope
+    bind state, map-state
+  save css
+    compile-look-css
+      bind source, source
+      bind only, only
+      bind restricted, restricted
+      bind scope, scope
+  back
+    make scoped-look
+      bind scope, scope
+      bind css, css
+      bind class-map, map-state/entries
 
 # ── refusals ──
 # the color spaces a `tint` may name, and how many components each takes, `none`
