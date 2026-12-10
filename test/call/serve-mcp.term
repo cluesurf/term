@@ -1,0 +1,453 @@
+note 'native zero-dep MCP server: dual framing, lifecycle, all 6 in-process tools, and JSON-RPC 2.0 error codes'
+
+load @term/cli/work/serve/mcp
+  find mcp-frame-mode
+  find line-frame-mode
+  find content-length-frame-mode
+  find mcp-frame
+  find decode-mcp-frames
+  find encode-mcp-message
+  find make-mcp-reader
+  find feed-mcp-bytes
+  find flush-mcp-reader
+  find handle-mcp-request
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find slice, name cut-bytes
+  find length, name byte-count
+
+load @term/base/json
+  find parse, name json-parse
+  find stringify, name json-stringify
+  find make-object, name json-object
+  find set-field, name json-set
+  find from-text, name json-text
+  find from-number, name json-number
+  find from-boolean, name json-boolean
+  find get-field, name json-field
+  find is-object, name json-is-object
+  find is-array, name json-is-array
+  find is-text, name json-is-text
+  find is-boolean, name json-is-boolean
+  find as-text, name json-as-text
+  find as-number, name json-as-number
+  find as-boolean, name json-as-boolean
+  find array-size, name json-array-size
+  find array-item, name json-array-item
+  find object-keys, name json-keys
+
+load @term/base/float
+  find to-number
+
+load @term/base/list
+  find contains
+
+load @term/base/text
+  find contains, name text-contains
+  find starts-with
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find write-path
+  find read, name read-file-text
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/test/temp
+  find temp-folder
+
+task build-request
+  take request-id, like number
+  take method, like text
+  take parameters, like dynamic
+
+  like text
+
+  save request, json-object()
+  save request, json-set(request, 'jsonrpc', json-text('2.0'))
+  save request, json-set(request, 'id', json-number(request-id))
+  save request, json-set(request, 'method', json-text(method))
+  save request, json-set(request, 'params', parameters)
+  back json-stringify(request)
+
+task build-tool-call
+  take request-id, like number
+  take tool-name, like text
+  take arguments, like dynamic
+
+  like text
+
+  save parameters, json-object()
+  save parameters, json-set(parameters, 'name', json-text(tool-name))
+  save parameters, json-set(parameters, 'arguments', arguments)
+  back build-request(request-id, 'tools/call', parameters)
+
+task unwrap-some
+  take value, like maybe, like text
+
+  like text
+
+  sift value
+    case some
+      link inner
+      back inner
+    case none
+      back ''
+
+task make-fixture-workspace
+  like text
+
+  save workspace, temp-folder('term-mcp-')
+  make-directory(path-join(workspace, 'code'))
+  make-directory(path-join(workspace, 'test'))
+  save manifest
+    text
+      deck @local/mcp-fixture
+        mark '0.1.0'
+  write-path(path-join(workspace, 'deck.term'), manifest)
+
+  save math-module
+    text
+      # Double a number safely.
+      task double-value
+        take value, like number
+
+        like number
+
+        back add(value, value)
+
+      form counter
+        link total, like number
+
+      rule double-at-least-self
+        seat value, like natural-number
+        show hold, is-minimum(add(value, value), value)
+  write-path(path-join(workspace, 'code/math.term'), math-module)
+
+  save passing-test
+    text
+      load ../code/math
+        find double-value
+
+      test 'double-value doubles positive numbers'
+        want hold, is-equal(double-value(4), 8)
+  write-path(path-join(workspace, 'test/math.term'), passing-test)
+
+  back workspace
+
+# ---- 1. Framing tests ----
+
+test 'newline-delimited framing encodes and decodes multiple messages cleanly'
+  save first, '{"jsonrpc":"2.0","id":1,"method":"ping"}'
+  save second, '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  save wire-one, encode-mcp-message(first, line-frame-mode())
+  save wire-two, encode-mcp-message(second, line-frame-mode())
+  save reader, make-mcp-reader()
+  save frames, feed-mcp-bytes(reader, bytes-from-text('{wire-one}{wire-two}'))
+  want hold
+    and is-equal(frames/length, 2)
+      and is-equal(frames/0/body, first)
+        is-equal(frames/1/body, second)
+
+test 'Content-Length framing reassembles split chunks cleanly'
+  save payload, '{"jsonrpc":"2.0","id":9,"method":"ping"}'
+  save framed, encode-mcp-message(payload, content-length-frame-mode())
+  save all-bytes, bytes-from-text(framed)
+  save split-at, 14
+  save head-chunk
+    cut-bytes
+      bind value, all-bytes
+      bind start, 0
+      bind end, split-at
+  save tail-chunk
+    cut-bytes
+      bind value, all-bytes
+      bind start, split-at
+      bind end, byte-count(all-bytes)
+  save reader, make-mcp-reader()
+  save first-pass, feed-mcp-bytes(reader, head-chunk)
+  save second-pass, feed-mcp-bytes(reader, tail-chunk)
+  want hold
+    and is-equal(first-pass/length, 0)
+      and is-equal(second-pass/length, 1)
+        and is-equal(second-pass/0/body, payload)
+          starts-with(framed, 'Content-Length: ')
+
+# ---- 2. Lifecycle tests ----
+
+test 'initialize returns protocolVersion, capabilities.tools, and serverInfo'
+  save workspace, make-fixture-workspace()
+  save parameters, json-object()
+  save parameters, json-set(parameters, 'protocolVersion', json-text('2024-11-05'))
+  save raw-reply, handle-mcp-request(build-request(1, 'initialize', parameters), workspace)
+  save reply-text, unwrap-some(raw-reply)
+  save parsed, json-parse(reply-text)
+  save result, json-field(parsed, 'result')
+  save server-notice, json-field(result, 'serverInfo')
+  save capabilities, json-field(result, 'capabilities')
+  want hold
+    and is-equal(json-as-text(json-field(parsed, 'jsonrpc')), '2.0')
+      and is-equal(to-number(json-as-number(json-field(parsed, 'id'))), 1)
+        and is-equal(json-as-text(json-field(result, 'protocolVersion')), '2024-11-05')
+          and is-equal(json-as-text(json-field(server-notice, 'name')), 'term')
+            and is-unequal(json-as-text(json-field(server-notice, 'version')), '')
+              json-is-object(json-field(capabilities, 'tools'))
+
+test 'notifications/initialized returns none response'
+  save workspace, make-fixture-workspace()
+  save notification, '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  save reply, handle-mcp-request(notification, workspace)
+  save is-none, false
+  sift reply
+    case none
+      save is-none, true
+    case some
+      save is-none, false
+  want hold, is-none
+
+test 'ping returns empty result object'
+  save workspace, make-fixture-workspace()
+  save raw-reply, handle-mcp-request(build-request(2, 'ping', json-object()), workspace)
+  save parsed, json-parse(unwrap-some(raw-reply))
+  save result, json-field(parsed, 'result')
+  want hold
+    and json-is-object(result)
+      is-equal(json-keys(result)/length, 0)
+
+test 'tools/list exposes all 6 tools with strict JSON Schemas'
+  save workspace, make-fixture-workspace()
+  save raw-reply, handle-mcp-request(build-request(3, 'tools/list', json-object()), workspace)
+  save parsed, json-parse(unwrap-some(raw-reply))
+  save tools, json-field(json-field(parsed, 'result'), 'tools')
+  save names, make list
+  save schemas-valid, true
+  save index, 0
+  save count, json-array-size(tools)
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save item, json-array-item(tools, index)
+      names/push(json-as-text(json-field(item, 'name')))
+      save schema, json-field(item, 'inputSchema')
+      fork test
+        or not(json-is-object(schema))
+          is-unequal(json-as-text(json-field(schema, 'type')), 'object')
+        hold
+          save schemas-valid, false
+      save index, add(index, 1)
+  want hold
+    and is-equal(count, 6)
+      and schemas-valid
+        and contains(names, 'term_check')
+          and contains(names, 'term_test')
+            and contains(names, 'term_prove')
+              and contains(names, 'term_inspect')
+                and contains(names, 'term_diff')
+                  contains(names, 'term_format')
+
+# ---- 3. Tool call tests ----
+
+test 'term_check passes valid .term source and catches type-failing .term source'
+  save workspace, make-fixture-workspace()
+  save good-source
+    text
+      task add-one
+        take value, like number
+
+        like number
+
+        back add(value, 1)
+  save good-arguments, json-object()
+  save good-arguments, json-set(good-arguments, 'source', json-text(good-source))
+  save good-reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(10, 'term_check', good-arguments), workspace)))
+  save good-payload, json-field(json-field(good-reply, 'result'), 'structuredContent')
+
+  save bad-source
+    text
+      task broken-return
+        take value, like number
+
+        like text
+
+        back value
+  save bad-arguments, json-object()
+  save bad-arguments, json-set(bad-arguments, 'source', json-text(bad-source))
+  save bad-reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(11, 'term_check', bad-arguments), workspace)))
+  save bad-payload, json-field(json-field(bad-reply, 'result'), 'structuredContent')
+  save bad-diagnostics, json-field(bad-payload, 'diagnostics')
+  save first-diagnostic, json-array-item(bad-diagnostics, 0)
+
+  want hold
+    and json-as-boolean(json-field(good-payload, 'ok'))
+      and is-equal(json-as-boolean(json-field(bad-payload, 'ok')), false)
+        and is-above(json-array-size(bad-diagnostics), 0)
+          and is-equal(json-as-text(json-field(first-diagnostic, 'name')), 'type-mismatch')
+            is-above(to-number(json-as-number(json-field(first-diagnostic, 'code'))), 0)
+
+test 'term_inspect extracts symbols and signatures with zero codegen'
+  save workspace, make-fixture-workspace()
+  save arguments, json-object()
+  save arguments, json-set(arguments, 'path', json-text('code/math.term'))
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(12, 'term_inspect', arguments), workspace)))
+  save payload, json-field(json-field(reply, 'result'), 'structuredContent')
+  save symbols, json-field(payload, 'symbols')
+  save names, make list
+  save index, 0
+  save count, json-array-size(symbols)
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save item, json-array-item(symbols, index)
+      names/push(json-as-text(json-field(item, 'name')))
+      save index, add(index, 1)
+
+  save filtered-arguments, json-object()
+  save filtered-arguments, json-set(filtered-arguments, 'path', json-text('code/math.term'))
+  save filtered-arguments, json-set(filtered-arguments, 'symbol', json-text('double-value'))
+  save filtered-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(13, 'term_inspect', filtered-arguments), workspace)))
+  save filtered-payload, json-field(json-field(filtered-reply, 'result'), 'structuredContent')
+
+  want hold
+    and json-as-boolean(json-field(payload, 'ok'))
+      and contains(names, 'double-value')
+        and contains(names, 'counter')
+          is-equal(to-number(json-as-number(json-field(filtered-payload, 'count'))), 1)
+
+test 'term_format formats messy .term source and preserves canonical output'
+  save workspace, make-fixture-workspace()
+  save messy-source
+    text
+      task   bump
+        take value, like number
+        like number
+        send back, add(value, 1)
+  save arguments, json-object()
+  save arguments, json-set(arguments, 'source', json-text(messy-source))
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(14, 'term_format', arguments), workspace)))
+  save payload, json-field(json-field(reply, 'result'), 'structuredContent')
+  save formatted, json-as-text(json-field(payload, 'formatted'))
+  want hold
+    and json-as-boolean(json-field(payload, 'ok'))
+      and json-as-boolean(json-field(payload, 'changed'))
+        and is-equal(json-as-boolean(json-field(payload, 'written')), false)
+          text-contains(formatted, 'task bump')
+
+test 'term_prove verifies a valid .term module with a proven rule'
+  save workspace, make-fixture-workspace()
+  save arguments, json-object()
+  save arguments, json-set(arguments, 'path', json-text('code/math.term'))
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(15, 'term_prove', arguments), workspace)))
+  save payload, json-field(json-field(reply, 'result'), 'structuredContent')
+  save summary, json-field(payload, 'summary')
+  want hold
+    and json-as-boolean(json-field(payload, 'ok'))
+      and is-equal(to-number(json-as-number(json-field(summary, 'files'))), 1)
+        and is-equal(json-array-size(json-field(payload, 'obligations')), 0)
+          is-equal(json-array-size(json-field(payload, 'claims')), 0)
+
+test 'term_diff detects added tasks, capabilities, raises, and routes'
+  save workspace, make-fixture-workspace()
+  save before-source
+    role code
+      task greet
+        take name, like text
+
+        like text
+
+        back 'hi {name}'
+  save after-source
+    role code
+      load @term/base/file
+        find read
+
+      hook /status
+        task get
+          like text
+          back 'ok'
+
+      task greet
+        take name, like text
+
+        like text
+
+        halt 'empty-name'
+        back 'hi {name}'
+
+      task farewell
+        take name, like text
+
+        like text
+
+        back 'bye {name}'
+  save arguments, json-object()
+  save arguments, json-set(arguments, 'before', json-text(before-source))
+  save arguments, json-set(arguments, 'after', json-text(after-source))
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(16, 'term_diff', arguments), workspace)))
+  save payload, json-field(json-field(reply, 'result'), 'structuredContent')
+  save tasks-diff, json-field(payload, 'tasks')
+  save capabilities-diff, json-field(payload, 'capabilities')
+  save routes-diff, json-field(payload, 'routes')
+  save summary
+    '{json-as-boolean(json-field(payload, 'ok'))}:{json-array-size(json-field(tasks-diff, 'added'))}:{json-array-size(json-field(tasks-diff, 'changed'))}:{json-array-size(json-field(capabilities-diff, 'added'))}:{json-array-size(json-field(routes-diff, 'added'))}'
+  want hold
+    and is-equal(summary, 'true:2:1:1:1')
+      and text-contains(json-stringify(tasks-diff), 'farewell')
+        and text-contains(json-stringify(tasks-diff), 'answer-get-status')
+          text-contains(json-stringify(tasks-diff), 'empty-name')
+
+test 'term_test runs a .term test file in-process and reports pass counts'
+  save workspace, make-fixture-workspace()
+  save arguments, json-object()
+  save arguments, json-set(arguments, 'path', json-text('test/math.term'))
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-tool-call(17, 'term_test', arguments), workspace)))
+  save payload, json-field(json-field(reply, 'result'), 'structuredContent')
+  want hold
+    and json-as-boolean(json-field(payload, 'ok'))
+      and is-equal(to-number(json-as-number(json-field(payload, 'passed'))), 1)
+        and is-equal(to-number(json-as-number(json-field(payload, 'failed'))), 0)
+          is-equal(json-array-size(json-field(payload, 'failures')), 0)
+
+# ---- 4. JSON-RPC 2.0 Error Code Tests ----
+
+test 'malformed JSON returns -32700 Parse error'
+  save workspace, make-fixture-workspace()
+  save reply, json-parse(unwrap-some(handle-mcp-request('\{not valid json', workspace)))
+  save error-object, json-field(reply, 'error')
+  want hold, is-equal(to-number(json-as-number(json-field(error-object, 'code'))), -32700)
+
+test 'invalid JSON-RPC request returns -32600 Invalid Request'
+  save workspace, make-fixture-workspace()
+  save reply, json-parse(unwrap-some(handle-mcp-request('{"id":4,"method":"ping"}', workspace)))
+  save error-object, json-field(reply, 'error')
+  want hold, is-equal(to-number(json-as-number(json-field(error-object, 'code'))), -32600)
+
+test 'unknown method returns -32601 Method not found'
+  save workspace, make-fixture-workspace()
+  save reply, json-parse(unwrap-some(handle-mcp-request(build-request(20, 'nonexistent/method', json-object()), workspace)))
+  save error-object, json-field(reply, 'error')
+  want hold, is-equal(to-number(json-as-number(json-field(error-object, 'code'))), -32601)
+
+test 'unknown tool and missing required params return -32602 Invalid params'
+  save workspace, make-fixture-workspace()
+  save unknown-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(21, 'term_unknown', json-object()), workspace)))
+  save unknown-code, to-number(json-as-number(json-field(json-field(unknown-reply, 'error'), 'code')))
+
+  save missing-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(22, 'term_check', json-object()), workspace)))
+  save missing-code, to-number(json-as-number(json-field(json-field(missing-reply, 'error'), 'code')))
+
+  save missing-diff-reply
+    json-parse(unwrap-some(handle-mcp-request(build-tool-call(23, 'term_diff', json-object()), workspace)))
+  save missing-diff-code
+    to-number(json-as-number(json-field(json-field(missing-diff-reply, 'error'), 'code')))
+
+  want hold
+    and is-equal(unknown-code, -32602)
+      and is-equal(missing-code, -32602)
+        is-equal(missing-diff-code, -32602)

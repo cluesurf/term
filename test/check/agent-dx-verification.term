@@ -1,0 +1,728 @@
+note 'End-to-end Agent DX verification: RepairSafety re-check, parse-verified formatter guard, proof cache --min-ms floor, read-trace cutoff, and 3-file verified-eval workflow'
+
+load @term/base/list
+  find list
+  find get
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/file
+  find read, name read-file
+  find write, name write-file
+
+load @term/base/file/directory
+  find make, name make-folder
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/environment
+  find directory
+
+load ../support/temp
+  find temp-folder
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find edit
+  find fix
+  find diagnostic
+
+load @term/compiler/fixing
+  find safety-of-fix
+  find verified-fixes-of
+  find verified-fix-list
+
+load @term/compiler/check/repair-verify
+  find repair-safety
+  find repair-verification
+  find repair-safety-rank
+  find repair-safety-allows-automatic
+  find classify-repair-safety
+  find check-source-in-memory
+  find verify-repair-by-recheck
+  find verify-repair-for-diagnostic
+
+load @term/compiler/format/layout
+  find layout-options
+  find format-ast-verification
+  find verify-format-preserves-ast
+  find guard-formatted-output
+
+load @term/compiler/format/milled-meaning
+  find format-checked
+
+load @term/cli/work/hold/project-hold
+  find default-minimum-cache-milliseconds
+  find should-cache-proof-duration
+  find should-cache-proof-nanoseconds
+  find declaration-read-trace
+  find trace-declaration-reads
+  find read-trace-changed
+  find new-found
+  find hold-project
+  find read-last-hold-stats
+
+# ---- Helpers for constructing candidate fixes cleanly ----
+task single-edit-fix
+  take title, like text
+  take start-line, like number
+  take start-column, like number
+  take end-line, like number
+  take end-column, like number
+  take was, like text
+  take replacement, like text
+
+  like fix
+
+  save edits, make list
+  push edits
+    make edit
+      bind span
+        make span
+          bind start
+            make position
+              bind line, start-line
+              bind column, start-column
+          bind end
+            make position
+              bind line, end-line
+              bind column, end-column
+      bind text, replacement
+      bind was, was
+  back
+    make fix
+      bind title, title
+      bind sure, false
+      bind edits, edits
+
+task no-exports
+  take name, like text
+
+  like list, like text
+
+  back make list
+
+task has-diagnostic-name
+  take source-text, like text
+  take expected-name, like text
+
+  like boolean
+
+  save baseline, check-source-in-memory('probe.term', source-text)
+
+  walk baseline/diagnostics
+    take item
+    fork test, is-equal(item/name, expected-name)
+      hold
+        back true
+  walk baseline/warnings
+    take warning
+    fork test, is-equal(warning/name, expected-name)
+      hold
+        back true
+  back false
+
+task verify-fix-turns-clean
+  take source-text, like text
+  take expected-diagnostic, like text
+  take candidate, like fix
+
+  like boolean
+
+  fork test, not(has-diagnostic-name(source-text, expected-diagnostic))
+    hold
+      back false
+  save outcome, verify-repair-by-recheck(source-text, candidate)
+
+  fork test, not(and(outcome/verified, and(outcome/sure, outcome/candidate-fix/sure)))
+    hold
+      back false
+  fork test, or(not(outcome/eliminated-target), is-above(outcome/introduced-count, 0))
+    hold
+      back false
+  save final-check, check-source-in-memory('probe.term', outcome/candidate-text)
+  back
+    and final-check/ok
+      and(is-equal(final-check/diagnostics/length, 0), is-equal(final-check/warnings/length, 0))
+
+task default-layout-options
+  like layout-options
+
+  save empty-stack, make list
+
+  back
+    make layout-options
+      bind wrap, make none
+      bind stack, empty-stack
+      bind calls, make none
+      bind lean, make none
+      bind role, make none
+      bind dialect, make none
+
+task find-trace-named
+  take traces, like list, like declaration-read-trace
+  take target-name, like text
+
+  like maybe, like declaration-read-trace
+
+  walk traces
+    take entry
+    fork test, is-equal(entry/declaration-name, target-name)
+      hold
+        back make some, entry
+  back make none
+
+# ---- 1. Seven-tier RepairSafety lattice ----
+test 'seven-tier repair-safety ranks strictly and blocks behavioral-rewrite and proof-waiver'
+  want hold, is-equal(repair-safety-rank(make format-only), 0)
+  want hold, is-equal(repair-safety-rank(make syntax-spelling), 1)
+  want hold, is-equal(repair-safety-rank(make type-annotation), 2)
+  want hold, is-equal(repair-safety-rank(make import-binding), 3)
+  want hold, is-equal(repair-safety-rank(make semantic-local), 4)
+  want hold, is-equal(repair-safety-rank(make behavioral-rewrite), 5)
+  want hold, is-equal(repair-safety-rank(make proof-waiver), 6)
+  want hold, repair-safety-allows-automatic(make format-only)
+  want hold, repair-safety-allows-automatic(make syntax-spelling)
+  want hold, repair-safety-allows-automatic(make type-annotation)
+  want hold, repair-safety-allows-automatic(make import-binding)
+  want hold, repair-safety-allows-automatic(make semantic-local)
+  want hold, not(repair-safety-allows-automatic(make behavioral-rewrite))
+  want hold, not(repair-safety-allows-automatic(make proof-waiver))
+
+# ---- 2. Executable RepairSafety harness across 9 distinct real error classes ----
+test 'repair-safety class 1 (note-private): fixing.term verified-fixes-of proves mark private sure'
+  save source-text
+    text
+      task hidden-helper
+        take value, like number
+        like number
+        note private
+        back value
+
+      task use-helper
+        take value, like number
+        like number
+        back hidden-helper(value)
+  save baseline, check-source-in-memory('c1.term', source-text)
+  want hold, is-above(baseline/warnings/length, 0)
+  save first-diagnostic, get(baseline/warnings, 0)
+  want hold, is-equal(first-diagnostic/name, 'note-private')
+  save verified, verified-fixes-of('c1.term', first-diagnostic, source-text, false, no-exports)
+  want hold, is-above(verified/length, 0)
+  save outcome, get(verified, 0)
+  want hold, outcome/verified
+  want hold, outcome/sure
+  want hold, is-equal(to-text(outcome/safety), 'syntax-spelling')
+  save after-check, check-source-in-memory('c1.term', outcome/candidate-text)
+  want hold, after-check/ok
+  want hold, is-equal(after-check/diagnostics/length, 0)
+  want hold, is-equal(after-check/warnings/length, 0)
+
+test 'repair-safety class 2 (note-metadata): fixing.term verified-fix-list proves mark async sure'
+  save source-text
+    text
+      task delayed-answer
+        note async
+        like number
+        back 7
+  save baseline, check-source-in-memory('c2.term', source-text)
+  want hold, is-above(baseline/warnings/length, 0)
+  save first-diagnostic, get(baseline/warnings, 0)
+  want hold, is-equal(first-diagnostic/name, 'note-metadata')
+  save fixes, verified-fix-list('c2.term', first-diagnostic, source-text, false, no-exports)
+  want hold, is-above(fixes/length, 0)
+  want hold, get(fixes, 0)/sure
+  save outcome, verify-repair-for-diagnostic('c2.term', source-text, first-diagnostic, get(fixes, 0))
+  want hold, outcome/verified
+  want hold, is-equal(to-text(safety-of-fix(first-diagnostic, get(fixes, 0))), 'syntax-spelling')
+  save after-check, check-source-in-memory('c2.term', outcome/candidate-text)
+  want hold, after-check/ok
+  want hold, is-equal(after-check/warnings/length, 0)
+
+test 'repair-safety class 3 (invalid-indentation): format-only fix passes re-check'
+  save source-text
+    text
+      task double-it
+          take value, like number
+        like number
+        back add(value, value)
+  save candidate
+    single-edit-fix
+      bind title, 'Fix over-indented line from four spaces to two spaces'
+      bind start-line, 1
+      bind start-column, 0
+      bind end-line, 1
+      bind end-column, 4
+      bind was, '    '
+      bind replacement, '  '
+  want hold, verify-fix-turns-clean(source-text, 'invalid-indentation', candidate)
+
+test 'repair-safety class 4 (type-mismatch): type-annotation fix passes re-check'
+  save source-text
+    text
+      task constant-answer
+        like text
+        back 42
+  save candidate
+    single-edit-fix
+      bind title, 'Change return type annotation to number'
+      bind start-line, 1
+      bind start-column, 7
+      bind end-line, 1
+      bind end-column, 11
+      bind was, 'text'
+      bind replacement, 'number'
+  want hold, verify-fix-turns-clean(source-text, 'type-mismatch', candidate)
+
+test 'repair-safety class 5 (syntax-error): closing unclosed parenthesis passes re-check'
+  save source-text
+    text
+      task add-one
+        take value, like number
+        like number
+        back add(value, 1
+  save candidate
+    single-edit-fix
+      bind title, 'Insert missing closing parenthesis'
+      bind start-line, 3
+      bind start-column, 19
+      bind end-line, 3
+      bind end-column, 19
+      bind was, ''
+      bind replacement, ')'
+  want hold, verify-fix-turns-clean(source-text, 'syntax-error', candidate)
+
+test 'repair-safety class 6 (missing-back): inserting explicit return passes re-check'
+  save source-text
+    text
+      task sum-pair
+        take first, like number
+        take second, like number
+        like number
+        save total, add(first, second)
+  save candidate
+    single-edit-fix
+      bind title, 'Return computed total'
+      bind start-line, 4
+      bind start-column, 2
+      bind end-line, 4
+      bind end-column, 32
+      bind was, 'save total, add(first, second)'
+      bind replacement, 'back add(first, second)'
+  want hold, verify-fix-turns-clean(source-text, 'missing-back', candidate)
+
+test 'repair-safety class 7 (unknown-name): spelling binding fix passes re-check'
+  save source-text
+    text
+      task increment-value
+        take value, like number
+        like number
+        back ad(value, 1)
+  save candidate
+    single-edit-fix
+      bind title, 'Replace misspelled ad with add'
+      bind start-line, 3
+      bind start-column, 7
+      bind end-line, 3
+      bind end-column, 9
+      bind was, 'ad'
+      bind replacement, 'add'
+  want hold, verify-fix-turns-clean(source-text, 'unknown-name', candidate)
+
+test 'repair-safety class 8 (non-exhaustive): adding missing match arm passes re-check'
+  save source-text
+    text
+      form lamp
+        case lit
+        case dim
+
+      task lamp-code
+        take state, like lamp
+        like number
+        sift state
+          case lit
+            back 1
+  save replacement-arm
+    text
+      case lit
+            back 1
+          case dim
+            back 0
+  save candidate
+    single-edit-fix
+      bind title, 'Add missing dim case arm'
+      bind start-line, 8
+      bind start-column, 4
+      bind end-line, 9
+      bind end-column, 12
+      bind was
+        text
+          case lit
+                back 1
+      bind replacement, replacement-arm
+  want hold, verify-fix-turns-clean(source-text, 'non-exhaustive', candidate)
+
+test 'repair-safety class 9 (unused-binding): removing unused binding passes re-check'
+  save source-text
+    text
+      task echo-number
+        take value, like number
+        like number
+        save unused-value, 99
+        back value
+  save candidate
+    single-edit-fix
+      bind title, 'Remove unused binding'
+      bind start-line, 3
+      bind start-column, 2
+      bind end-line, 3
+      bind end-column, 23
+      bind was, 'save unused-value, 99'
+      bind replacement, ''
+  want hold, verify-fix-turns-clean(source-text, 'unused-binding', candidate)
+
+# ---- 3. Negative controls for RepairSafety ----
+test 'negative control: destructive fix introducing a new error is downgraded to sure = false'
+  save source-text
+    text
+      task broken-spell
+        take value, like number
+        like number
+        note private
+        back value
+  save destructive-fix
+    single-edit-fix
+      bind title, 'Broken replacement introducing undefined identifier'
+      bind start-line, 3
+      bind start-column, 2
+      bind end-line, 4
+      bind end-column, 12
+      bind was
+        text
+          note private
+            back value
+      bind replacement
+        text
+          mark private
+            back undefined-symbol
+  save outcome, verify-repair-by-recheck(source-text, destructive-fix)
+  want hold, not(outcome/verified)
+  want hold, not(outcome/sure)
+  want hold, not(outcome/candidate-fix/sure)
+  want hold, is-above(outcome/introduced-count, 0)
+  want hold, text-contains(outcome/reason, 'introduced')
+
+test 'negative control: proof-waiver candidate inserting mark open is downgraded to sure = false'
+  save source-text
+    text
+      rule bad-claim
+        seat value, like integer
+        show hold, is-above value, 0
+  save waiver-fix
+    single-edit-fix
+      bind title, 'Silence failure by marking claim open'
+      bind start-line, 2
+      bind start-column, 2
+      bind end-line, 2
+      bind end-column, 30
+      bind was, 'show hold, is-above value, 0'
+      bind replacement, 'mark open'
+  save outcome, verify-repair-by-recheck(source-text, waiver-fix)
+  want hold, not(outcome/verified)
+  want hold, not(outcome/sure)
+  want hold, is-equal(to-text(outcome/safety), 'proof-waiver')
+  want hold, text-contains(outcome/reason, 'proof-waiver')
+
+test 'negative control: behavioral-rewrite tier is blocked from sure = true'
+  save source-text
+    text
+      task collide
+        like number
+        back 1
+
+      task collide
+        like number
+        back 2
+  save rewrite-fix
+    single-edit-fix
+      bind title, 'Rename duplicate task'
+      bind start-line, 4
+      bind start-column, 5
+      bind end-line, 4
+      bind end-column, 12
+      bind was, 'collide'
+      bind replacement, 'collide-second'
+  save outcome, verify-repair-by-recheck(source-text, rewrite-fix)
+  want hold, not(outcome/verified)
+  want hold, not(outcome/sure)
+  want hold, is-equal(to-text(outcome/safety), 'behavioral-rewrite')
+
+test 'negative control: stale edit span is rejected without modifying source'
+  save source-text
+    text
+      task sample
+        like number
+        note private
+        back 1
+  save stale-fix
+    single-edit-fix
+      bind title, 'Stale edit expecting wrong text'
+      bind start-line, 2
+      bind start-column, 2
+      bind end-line, 2
+      bind end-column, 14
+      bind was, 'does not exist'
+      bind replacement, 'mark private'
+  save outcome, verify-repair-by-recheck(source-text, stale-fix)
+  want hold, not(outcome/verified)
+  want hold, not(outcome/sure)
+  want hold, is-equal(outcome/candidate-text, source-text)
+
+# ---- 4. Parse-verified auto-formatter guard ----
+test 'formatter round-trip guard accepts valid canonical formatting'
+  save unformatted
+    text
+      task combine
+        take first, like number
+        take second, like number
+        like number
+        save total
+          add first
+            second
+        back total
+  save report, format-checked('sample.term', unformatted, default-layout-options())
+  save refused-present, false
+  sift report/refused
+    case some
+      save refused-present, true
+    case none
+      save refused-present, false
+  want hold, not(refused-present)
+  save ast-check, verify-format-preserves-ast(unformatted, report/text)
+  want hold, ast-check/equivalent
+
+test 'formatter negative control rejects truncated output and preserves original source'
+  save original
+    text
+      task compute
+        take value, like number
+        like number
+        save doubled, add(value, value)
+        back doubled
+  save truncated
+    text
+      task compute
+        take value, like number
+        like number
+        back value
+  save ast-check, verify-format-preserves-ast(original, truncated)
+  want hold, not(ast-check/equivalent)
+  save guarded, guard-formatted-output(original, truncated)
+  want hold, is-equal(guarded/text, original)
+  save warning-present, false
+  sift guarded/refused
+    case some
+      link message
+      save warning-present, text-contains(message, 'diverged')
+    case none
+      save warning-present, false
+  want hold, warning-present
+
+test 'formatter negative control rejects altered literal value'
+  save original
+    text
+      task answer
+        like number
+        back 42
+  save altered
+    text
+      task answer
+        like number
+        back 43
+  save ast-check, verify-format-preserves-ast(original, altered)
+  want hold, not(ast-check/equivalent)
+  save guarded, guard-formatted-output(original, altered)
+  want hold, is-equal(guarded/text, original)
+
+test 'formatter negative control rejects syntax-corrupted formatted output'
+  save original
+    text
+      task answer
+        like number
+        back 42
+  save corrupted
+    text
+      task answer
+        back add(1, 
+  save ast-check, verify-format-preserves-ast(original, corrupted)
+  want hold, not(ast-check/equivalent)
+  save guarded, guard-formatted-output(original, corrupted)
+  want hold, is-equal(guarded/text, original)
+
+# ---- 5. Proof cache --min-ms cost floor and per-declaration read-trace ----
+test 'proof cache --min-ms threshold skips sub-floor checks and caches above-floor checks'
+  want hold, is-equal(default-minimum-cache-milliseconds(), 2)
+  want hold, not(should-cache-proof-duration(0, 2))
+  want hold, not(should-cache-proof-duration(1, 2))
+  want hold, should-cache-proof-duration(2, 2)
+  want hold, should-cache-proof-duration(10, 2)
+  want hold, should-cache-proof-duration(0, 0)
+  want hold, not(should-cache-proof-nanoseconds(500000, 2))
+  want hold, should-cache-proof-nanoseconds(2500000, 2)
+
+test 'hold-project honors minimum-cache-milliseconds floor on disk cache writes'
+  save folder, temp-folder('agent-dx-cache-floor')
+  save code-folder, path-join(folder, 'code')
+  make-folder(code-folder)
+  save deck-file, path-join(folder, 'deck.term')
+  write-file deck-file
+    text
+      deck floor-probe
+        head 'Cache floor verification deck'
+        mark '0.0.1'
+        lock 'Apache-2.0'
+        boot ./code/main
+        link @term/base, mark '0.0.x'
+  save source-file, path-join(code-folder, 'main.term')
+  write-file source-file
+    text
+      task identity-number
+        take value, like number
+        like number
+        back value
+  save files, make list
+  push(files, source-file)
+  # High floor (60 seconds): trivial proof check must skip disk serialization.
+  save first-summary, hold-project(folder, files, new-found(), true, false, 60000)
+  want hold, is-equal(first-summary/failed/length, 0)
+  save first-stats, read-last-hold-stats()
+  want hold, is-equal(first-stats/checked, 1)
+  want hold, is-equal(first-stats/skipped-below-floor, 1)
+  want hold, is-equal(first-stats/store-size, 0)
+  # Zero floor: proof check persists to cache, and subsequent run hits cache.
+  save second-summary, hold-project(folder, files, new-found(), true, false, 0)
+  want hold, is-equal(second-summary/failed/length, 0)
+  save second-stats, read-last-hold-stats()
+  want hold, is-equal(second-stats/skipped-below-floor, 0)
+  want hold, is-equal(second-stats/store-size, 1)
+  save third-summary, hold-project(folder, files, new-found(), true, false, 0)
+  want hold, is-equal(third-summary/failed/length, 0)
+  save third-stats, read-last-hold-stats()
+  want hold, is-equal(third-stats/cached, 1)
+  want hold, is-equal(third-stats/checked, 0)
+
+test 'declaration read-trace tracks exact symbols read and opaque vs filled dependency state'
+  save opaque-version
+    text
+      task helper-double
+        take value, like number
+        like number
+        back add(value, value)
+
+      task oracle-step
+        take value, like number
+        like number
+        mark roam
+        back value
+
+      task compute-total
+        take value, like number
+        like number
+        back add(helper-double(value), oracle-step(value))
+  save filled-version
+    text
+      task helper-double
+        take value, like number
+        like number
+        back add(value, value)
+
+      task oracle-step
+        take value, like number
+        like number
+        back add(value, 1)
+
+      task compute-total
+        take value, like number
+        like number
+        back add(helper-double(value), oracle-step(value))
+  save opaque-compiled, check-source-in-memory('trace.term', opaque-version)
+  want hold, opaque-compiled/ok
+  save filled-compiled, check-source-in-memory('trace.term', filled-version)
+  want hold, filled-compiled/ok
+  save opaque-traces, trace-declaration-reads(opaque-compiled/program)
+  save filled-traces, trace-declaration-reads(filled-compiled/program)
+  save first-found, false
+  save second-found, false
+  save before-symbols-ok, false
+  save before-deps-ok, false
+  save before-stable-ok, false
+  save after-deps-ok, false
+  save trace-changed-ok, false
+  save before-fingerprint, ''
+  save after-fingerprint, ''
+  sift find-trace-named(opaque-traces, 'compute-total')
+    case some
+      link before-trace
+      save first-found, true
+      save before-fingerprint, before-trace/fingerprint
+      save before-symbols-ok
+        and contains(before-trace/symbols-read, 'helper-double')
+          contains(before-trace/symbols-read, 'oracle-step')
+      save before-deps-ok
+        and contains(before-trace/filled-dependencies, 'helper-double')
+          contains(before-trace/opaque-dependencies, 'oracle-step')
+      save before-stable-ok, not(read-trace-changed(before-trace, before-trace))
+      sift find-trace-named(filled-traces, 'compute-total')
+        case some
+          link after-trace
+          save second-found, true
+          save after-fingerprint, after-trace/fingerprint
+          save after-deps-ok
+            and contains(after-trace/filled-dependencies, 'oracle-step')
+              is-equal(after-trace/opaque-dependencies/length, 0)
+          save trace-changed-ok, read-trace-changed(before-trace, after-trace)
+        case none
+          save second-found, false
+    case none
+      save first-found, false
+  want hold, first-found
+  want hold, second-found
+  want hold, is-equal(before-fingerprint, 'compute-total|read:helper-double,oracle-step|opaque:oracle-step|filled:helper-double')
+  want hold, is-equal(after-fingerprint, 'compute-total|read:helper-double,oracle-step|opaque:|filled:helper-double,oracle-step')
+  want hold, before-symbols-ok
+  want hold, before-deps-ok
+  want hold, before-stable-ok
+  want hold, after-deps-ok
+  want hold, trace-changed-ok
+
+# ---- 6. Three-file case/verified-eval/ workflow showcase ----
+test 'three-file case/verified-eval/ deck parses, checks, documents open boundaries, and proves cleanly'
+  save eval-root, path-join(directory(), 'case/verified-eval')
+  save spec-file, path-join(eval-root, 'code/spec.term')
+  save law-file, path-join(eval-root, 'code/law.term')
+  save proof-file, path-join(eval-root, 'code/proof.term')
+  save law-text, read-file(law-file)
+  want hold, text-contains(law-text, 'What these leave open:')
+  save files, make list
+  push(files, spec-file)
+  push(files, law-file)
+  push(files, proof-file)
+  save summary, hold-project(eval-root, files, new-found(), false, true, 0)
+  want hold, is-equal(summary/files, 3)
+  want hold, is-equal(summary/failed/length, 0)
+  want hold, is-equal(summary/open/length, 0)
+  want hold, is-equal(summary/fresh/length, 0)
+  want hold, is-equal(summary/uncertified, 0)
+  want hold, is-equal(summary/proven, summary/total)
+  want hold, is-minimum(summary/total, 2)
+  want hold, is-equal(summary/ledger/axioms/length, 0)
+  want hold, is-equal(summary/ledger/native/length, 0)
+  want hold, is-equal(summary/ledger/unending/length, 0)
+  want hold, is-equal(summary/ledger/roaming/length, 0)

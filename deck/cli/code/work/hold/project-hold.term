@@ -27,6 +27,18 @@
 load @term/base/maybe
   find maybe
 
+load @term/base/list
+  find join
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/text
+  find starts-with
+  find substring
+  find char-count
+  find char-code-at
+
 load @term/base/environment
   find has-variable
   find variable
@@ -120,6 +132,7 @@ load @term/compiler/parser/diagnostic
 
 load @term/compiler/compile/node
   find statement
+  find expression
 
 load @term/compiler/compile/loading
   find source, name module-source
@@ -367,12 +380,14 @@ form hold-cache-stats
   mark shared
   link checked, like number
   link cached, like number
+  link skipped-below-floor, like number
   link store-size, like number
 
 host last-hold-stats
   make hold-cache-stats
     bind checked, 0
     bind cached, 0
+    bind skipped-below-floor, 0
     bind store-size, 0
 
 task read-last-hold-stats
@@ -444,6 +459,417 @@ task hold-force-fresh
       hold
         back true
   back false
+
+# ---- Proof cache cost floor (`--min-ms`) ----
+# Default minimum proof check duration (in milliseconds) required before paying
+# disk serialization overhead for a cache entry. Trivial sub-threshold proofs
+# are cheaper to re-verify directly than to serialize and write to disk.
+task default-minimum-cache-milliseconds
+  like number
+
+  back 2
+
+task parse-nonnegative-number
+  take raw, like text
+
+  like maybe, like number
+
+  mark private
+
+  save length, char-count(raw)
+
+  fork test, is-equal(length, 0)
+    hold
+      back make none
+  save total, 0
+  save index, 0
+
+  walk test
+    hook test, is-below(index, length)
+    hook hold
+      save code, char-code-at(raw, index)
+      fork test, or(is-below(code, 48), is-above(code, 57))
+        hold
+          back make none
+      save total, add(multiply(total, 10), subtract(code, 48))
+      save index, add(index, 1)
+  back make some, total
+
+# Read the configured `--min-ms` proof cache cost floor from CLI arguments
+# (`--min-ms <n>` or `--min-ms=<n>`), then `TERM_PROVE_MIN_MS`, else the
+# default floor (`2` ms).
+task read-minimum-cache-milliseconds
+  like number
+
+  save arguments, read-current()/arguments
+  save index, 0
+
+  walk test
+    hook test, is-below(index, arguments/length)
+    hook hold
+      save item, arguments/{index}
+      fork test
+        and is-equal(item, '--min-ms')
+          is-below(add(index, 1), arguments/length)
+        hold
+          sift parse-nonnegative-number(arguments/{add(index, 1)})
+            case some
+              link parsed
+              back parsed
+            case none
+              save ignored, 0
+      fork test, starts-with(item, '--min-ms=')
+        hold
+          save suffix, substring(item, 9, char-count(item))
+          sift parse-nonnegative-number(suffix)
+            case some
+              link parsed
+              back parsed
+            case none
+              save ignored, 0
+      save index, add(index, 1)
+  fork test, has-variable('TERM_PROVE_MIN_MS')
+    hold
+      sift parse-nonnegative-number(variable('TERM_PROVE_MIN_MS'))
+        case some
+          link parsed
+          back parsed
+        case none
+          save ignored, 0
+  back default-minimum-cache-milliseconds()
+
+# Whether a proof check taking `elapsed-milliseconds` meets or exceeds the
+# configured `minimum-cache-milliseconds` floor to justify disk caching.
+task should-cache-proof-duration
+  take elapsed-milliseconds, like number
+  take minimum-cache-milliseconds, like number
+
+  like boolean
+
+  fork test, is-maximum(minimum-cache-milliseconds, 0)
+    hold
+      back true
+  back is-minimum(elapsed-milliseconds, minimum-cache-milliseconds)
+
+task should-cache-proof-nanoseconds
+  take elapsed-nanoseconds, like number
+  take minimum-cache-milliseconds, like number
+
+  like boolean
+
+  fork test, is-maximum(minimum-cache-milliseconds, 0)
+    hold
+      back true
+  back is-minimum(elapsed-nanoseconds, multiply(minimum-cache-milliseconds, 1000000))
+
+# ---- Per-declaration read-trace cutoff helper ----
+# Exact symbol read trace for one declaration: records every referenced symbol,
+# distinguishes opaque dependencies (axioms, open claims, stubs, roaming tasks)
+# from filled local definitions, and computes a deterministic fingerprint for
+# fine-grained proof cache invalidation.
+form declaration-read-trace
+  link declaration-name, like text
+  link symbols-read, like list, like text
+  link opaque-dependencies, like list, like text
+  link filled-dependencies, like list, like text
+  link fingerprint, like text
+
+form symbol-collector
+  mark shared
+  link symbols, like list, like text
+  link seen
+    like hash
+      like text
+      like boolean
+  link excluded
+    like hash
+      like text
+      like boolean
+
+task record-symbol
+  take collector, like symbol-collector
+  take symbol-name, like text
+
+  like void
+
+  mark private
+
+  fork test
+    or is-equal(symbol-name, '')
+      or(collector/excluded/has(symbol-name), collector/seen/has(symbol-name))
+    hold
+      back void
+  save collector/seen/{symbol-name}, true
+  collector/symbols/push(symbol-name)
+
+task collect-expression-symbols
+  take current, like expression
+  take collector, like symbol-collector
+
+  like void
+
+  mark private
+
+  sift current
+    case variable
+      record-symbol(collector, name)
+    case binary
+      collect-expression-symbols(left, collector)
+      collect-expression-symbols(right, collector)
+    case unary
+      collect-expression-symbols(operand, collector)
+    case call
+      collect-expression-symbols(callee, collector)
+      walk args
+        take argument
+        collect-expression-symbols(argument, collector)
+    case array
+      walk items
+        take item
+        collect-expression-symbols(item, collector)
+    case map
+      walk entries
+        take entry
+        collect-expression-symbols(entry/key, collector)
+        collect-expression-symbols(entry/value, collector)
+    case record
+      record-symbol(collector, name)
+      walk fields
+        take field
+        collect-expression-symbols(field/value, collector)
+      walk positional
+        take item
+        collect-expression-symbols(item, collector)
+    case member
+      collect-expression-symbols(target, collector)
+      sift index
+        case some
+          link dynamic-index
+          collect-expression-symbols(dynamic-index, collector)
+        case none
+          save ignored, 0
+    case await
+      collect-expression-symbols(expr, collector)
+    case closure
+      walk body
+        take inner
+        collect-statement-symbols(inner, collector)
+    case conditional
+      walk branches
+        take branch
+        collect-expression-symbols(branch/cond, collector)
+        collect-expression-symbols(branch/value, collector)
+      sift otherwise
+        case some
+          link fallback-expression
+          collect-expression-symbols(fallback-expression, collector)
+        case none
+          save ignored, 0
+    case hole
+      record-symbol(collector, name)
+    case template
+      walk parts
+        take part
+        sift part
+          case value
+            collect-expression-symbols(value, collector)
+          miss save ignored, 0
+    miss save ignored, 0
+
+task collect-statement-symbols
+  take current, like statement
+  take collector, like symbol-collector
+
+  like void
+
+  mark private
+
+  sift current
+    case let
+      collect-expression-symbols(init, collector)
+    case assign
+      collect-expression-symbols(target, collector)
+      collect-expression-symbols(value, collector)
+    case expression
+      collect-expression-symbols(expr, collector)
+    case if
+      walk branches
+        take branch
+        collect-expression-symbols(branch/cond, collector)
+        walk branch/body
+          take inner
+          collect-statement-symbols(inner, collector)
+      sift otherwise
+        case some
+          link fallback-body
+          walk fallback-body
+            take inner
+            collect-statement-symbols(inner, collector)
+        case none
+          save ignored, 0
+    case while
+      collect-expression-symbols(cond, collector)
+      walk body
+        take inner
+        collect-statement-symbols(inner, collector)
+      save loop-invariants, read must
+      walk loop-invariants
+        take invariant
+        collect-expression-symbols(invariant, collector)
+      sift down
+        case some
+          link measure
+          collect-expression-symbols(measure, collector)
+        case none
+          save ignored, 0
+    case for-each
+      collect-expression-symbols(iterable, collector)
+      walk body
+        take inner
+        collect-statement-symbols(inner, collector)
+      save loop-invariants, read must
+      walk loop-invariants
+        take invariant
+        collect-expression-symbols(invariant, collector)
+    case match
+      collect-expression-symbols(subject, collector)
+      walk cases
+        take arm
+        walk arm/body
+          take inner
+          collect-statement-symbols(inner, collector)
+      sift otherwise
+        case some
+          link fallback-body
+          walk fallback-body
+            take inner
+            collect-statement-symbols(inner, collector)
+        case none
+          save ignored, 0
+    case return
+      sift value
+        case some
+          link returned
+          collect-expression-symbols(returned, collector)
+        case none
+          save ignored, 0
+    case throw
+      collect-expression-symbols(value, collector)
+    case guard
+      walk body
+        take inner
+        collect-statement-symbols(inner, collector)
+      sift catch
+        case some
+          link handler
+          walk handler/body
+            take inner
+            collect-statement-symbols(inner, collector)
+        case none
+          save ignored, 0
+    case hold
+      collect-expression-symbols(expr, collector)
+    miss save ignored, 0
+
+# Compute per-declaration read traces for every top-level task/rule in a
+# compiled program, recording exact referenced symbols and whether each local
+# dependency is currently opaque (axiom/open/stub/roam) or filled.
+task trace-declaration-reads
+  take program, like list, like statement
+
+  like list, like declaration-read-trace
+
+  save opaque-map
+    like hash
+      like text
+      like boolean
+    make hash
+  save filled-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk program
+    take declaration
+    sift declaration
+      case function
+        fork test, or(axiom, or(open, or(stub, roam)))
+          hold
+            save opaque-map/{name}, true
+          miss
+            save filled-map/{name}, true
+      miss save ignored, 0
+  save traces, make list
+
+  walk program
+    take declaration
+    sift declaration
+      case function
+        save excluded
+          like hash
+            like text
+            like boolean
+          make hash
+        save excluded/{name}, true
+        walk params
+          take parameter
+          save excluded/{parameter/name}, true
+        save collector
+          make symbol-collector
+            bind symbols, make list
+            bind seen, make hash
+            bind excluded, excluded
+        save preconditions, read have
+        walk preconditions
+          take precondition
+          collect-expression-symbols(precondition, collector)
+        save postconditions, read must
+        walk postconditions
+          take postcondition
+          collect-expression-symbols(postcondition, collector)
+        sift down
+          case some
+            link measure
+            collect-expression-symbols(measure, collector)
+          case none
+            save ignored, 0
+        walk body
+          take step
+          collect-statement-symbols(step, collector)
+        save ordered-symbols, sorted(collector/symbols)
+        save opaque-list, make list
+        save filled-list, make list
+        walk ordered-symbols
+          take symbol
+          fork test, opaque-map/has(symbol)
+            hold
+              opaque-list/push(symbol)
+            miss
+              fork test, filled-map/has(symbol)
+                hold
+                  filled-list/push(symbol)
+        save trace-fingerprint
+          '{name}|read:{join(ordered-symbols, ',')}|opaque:{join(opaque-list, ',')}|filled:{join(filled-list, ',')}'
+        traces/push
+          make declaration-read-trace
+            bind declaration-name, name
+            bind symbols-read, ordered-symbols
+            bind opaque-dependencies, opaque-list
+            bind filled-dependencies, filled-list
+            bind fingerprint, trace-fingerprint
+      miss save ignored, 0
+  back traces
+
+# Whether a declaration's read trace changed between two proof runs (triggering
+# cache cutoff invalidation for that declaration).
+task read-trace-changed
+  take previous-trace, like declaration-read-trace
+  take current-trace, like declaration-read-trace
+
+  like boolean
+
+  back is-unequal(previous-trace/fingerprint, current-trace/fingerprint)
 
 task hold-prover-fingerprint
   take rel, like text
@@ -695,6 +1121,7 @@ task hold-project
   take found, like hold-found
   take use-cache, like boolean, fall true
   take force-fresh, like boolean, fall false
+  take minimum-cache-milliseconds, like number, fall -1
 
   like hold-summary
 
@@ -708,6 +1135,10 @@ task hold-project
   save reader, make-role-reader(root)
   save cache-enabled, and(use-cache, not(hold-cache-disabled()))
   save fresh-run, or(force-fresh, hold-force-fresh())
+  save effective-minimum-milliseconds, minimum-cache-milliseconds
+  fork test, is-below(effective-minimum-milliseconds, 0)
+    hold
+      save effective-minimum-milliseconds, read-minimum-cache-milliseconds()
   save hold-parts, make list
   hold-parts/push('hold')
   save hold-dir, project-home(root, hold-parts)
@@ -731,6 +1162,7 @@ task hold-project
     make hash
   save checked-files, 0
   save cached-files, 0
+  save skipped-below-floor, 0
   save failed, make list
   save open, make list
   save failures, make list
@@ -820,7 +1252,9 @@ task hold-project
         cache-state
         cache-clean
         make some, parse-memo
+    save check-start, read-nanoseconds()
     save result, compile-text(request)
+    save elapsed-nanoseconds, subtract(read-nanoseconds(), check-start)
     fork test, not(result/ok)
       hold
         failed/push rel
@@ -958,42 +1392,50 @@ task hold-project
           unending/push(unending-entry)
           file-unending/push(unending-entry)
     # persist verified clean files (zero compile errors, zero failed obligations,
-    # zero open claims) into obligation-store + companion summary table
+    # zero open claims) into obligation-store + companion summary table ONLY
+    # when check cost meets the `--min-ms` floor (sub-threshold checks skip
+    # disk serialization overhead)
     fork test
       and is-equal(file-failed-obligations, 0)
         and(is-equal(file-open-count, 0), is-unequal(key, ''))
       hold
-        save setter, store/set
-        setter key
-          make hold-verdict
-            bind ok, true
-            bind label, rel
-            bind backends, make list
-        save summaries/{key}
-          make cached-file-proof
-            bind total, file-total
-            bind proven, file-proven
-            bind uncertified, file-uncertified
-            bind kernel-proven, file-kernel-proven
-            bind kernel-commands, file-kernel-commands
-            bind kernel-declined, file-kernel-declined
-            bind kinds, file-kinds
-            bind lowering, file-lowering
-            bind native, file-native
-            bind axioms, file-axioms
-            bind unending, file-unending
-            bind roaming, file-roaming
-        save summaries-dirty, true
+        fork test
+          should-cache-proof-nanoseconds(elapsed-nanoseconds, effective-minimum-milliseconds)
+          hold
+            save setter, store/set
+            setter key
+              make hold-verdict
+                bind ok, true
+                bind label, rel
+                bind backends, make list
+            save summaries/{key}
+              make cached-file-proof
+                bind total, file-total
+                bind proven, file-proven
+                bind uncertified, file-uncertified
+                bind kernel-proven, file-kernel-proven
+                bind kernel-commands, file-kernel-commands
+                bind kernel-declined, file-kernel-declined
+                bind kinds, file-kinds
+                bind lowering, file-lowering
+                bind native, file-native
+                bind axioms, file-axioms
+                bind unending, file-unending
+                bind roaming, file-roaming
+            save summaries-dirty, true
+          miss
+            save skipped-below-floor, add(skipped-below-floor, 1)
   fork test, cache-enabled
     hold
-      save saver, store/save
-      saver()
       fork test, summaries-dirty
         hold
+          save saver, store/save
+          saver()
           save-proof-summaries(hold-dir, summaries)
   save sizer, store/size
   save last-hold-stats/checked, checked-files
   save last-hold-stats/cached, cached-files
+  save last-hold-stats/skipped-below-floor, skipped-below-floor
   save last-hold-stats/store-size, sizer()
   save keys, make list
 
