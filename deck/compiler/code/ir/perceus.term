@@ -310,138 +310,80 @@ task with-reuse
     case for-each
       back i
 
-# whether a block holds any structured control flow
-task has-control-flow
-  take body, like list, like inst
-
-  like boolean
-
-  mark private
-
-  walk body
-    take i
-    sift i
-      case if
-        back true
-      case while
-        back true
-      case match
-        back true
-      case for-each
-        back true
-      case let
-        save nothing, 0
-      case return
-        save nothing, 0
-      case dup
-        save nothing, 0
-      case drop
-        save nothing, 0
-  back false
-
-# collect record construction arities across a block and all nested control-flow
-# blocks
-task collect-arities
-  take body, like list, like inst
-  take arity
-    like hash
-      like text
-      like number
-
-  like void
-
-  mark private
-
-  walk body
-    take i
-    host n, make-arity(i)
-    fork test, is-minimum(n, 0)
-      hold
-        set(arity, let-name(i), n)
-    sift i
-      case if
-        collect-arities(then, arity)
-        collect-arities(else, arity)
-      case while
-        collect-arities(body, arity)
-      case for-each
-        collect-arities(body, arity)
-      case match
-        walk arms
-          take arm
-          collect-arities(arm, arity)
-      case let
-        save nothing, 0
-      case return
-        save nothing, 0
-      case dup
-        save nothing, 0
-      case drop
-        save nothing, 0
-
 # run Perceus over a function body (straight-line or structured CFG). `params` are
-# the owned inputs
+# the owned inputs. Always routes through `perceus-control` (`process-straight`) so
+# multi-read last uses like `Pair(x, x)` and shadowed overwrites get exact per-
+# occurrence dup/drop accounting.
 task perceus
   take params, like list, like text
   take body, like list, like inst
 
   like list, like inst
 
-  fork test, has-control-flow(body)
-    hold
-      back perceus-control(params, body)
-  # last-use index of each variable (the point where its owned reference is
-  # consumed)
-  save last-use, make hash
-  save at, 0
+  back perceus-control(params, body)
 
+task copy-arity
+  take source
+    like hash
+      like text
+      like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save out, make hash
+  walk source/keys()
+    take key
+    set(out, key, get-or-default(source, key, -1))
+  back out
+
+# collect every variable name bound by a `let` anywhere in a block, so a loop or
+# branch cannot reuse stale outer arity metadata after a shadowed rebinding
+task collect-bound-names
+  take body, like list, like inst
+  take into, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save out, copy(into)
   walk body
     take i
-    walk reads(i)
-      take v
-      set(last-use, v, at)
-    save at, add(at, 1)
-  # arity of each record binding, for reuse matching
-  save arity, make hash
-  walk body
-    take i
-    host n, make-arity(i)
-    fork test, is-minimum(n, 0)
-      hold
-        set(arity, let-name(i), n)
-  save out, make list
-
-  # a parameter never used must be dropped at entry (it was owned but consumed
-  # nowhere)
-  walk params
-    take p
-    fork test, has(last-use, p)
-      miss
-        push(out, make-drop(p))
-  save at, 0
-
-  walk body
-    take i
-    # a non-last use needs a dup: a reference is taken while the value lives on for
-    # a later use
-    walk reads(i)
-      take v
-      fork test, is-unequal(get-or-default(last-use, v, -1), at)
-        hold
-          push(out, make-dup(v))
-    push(out, i)
-    # a binding that is never read is dead: drop it right after it is created
     host bound, let-name(i)
-    fork test, and(is-unequal(bound, ''), is-equal(has(last-use, bound), false))
+    fork test, is-unequal(bound, '')
       hold
-        push(out, make-drop(bound))
-    save at, add(at, 1)
-  back reuse-cells(out, arity)
+        save out, add-name(out, bound)
+    sift i
+      case if
+        save out, collect-bound-names(then, out)
+        save out, collect-bound-names(else, out)
+      case while
+        save out, collect-bound-names(body, out)
+      case for-each
+        save out, add-name(out, item)
+        save out, collect-bound-names(body, out)
+      case match
+        walk arms
+          take arm
+          save out, collect-bound-names(arm, out)
+      case let
+        save out, out
+      case return
+        save out, out
+      case dup
+        save out, out
+      case drop
+        save out, out
+  back out
 
 # FBIP: a `drop x` of a record (or any `drop x` inside an adjacent run of pure
-# drops) immediately before a
-# `let y = make(...)` of the same arity reuses x's cell, recursing through every
-# structured control-flow block
+# drops) immediately before a `let y = make(...)` of the same arity reuses x's cell,
+# tracking binding arities forward through lexical scopes so shadowed rebindings of
+# different arities never reuse a mismatched cell
 task reuse-cells
   take insts, like list, like inst
   take arity
@@ -451,6 +393,7 @@ task reuse-cells
 
   like list, like inst
 
+  save current-arity, copy-arity(arity)
   save out, make list
   save at, 0
 
@@ -484,8 +427,8 @@ task reuse-cells
                     hook hold
                       save candidate, drop-name(get(insts, scan))
                       fork test
-                        and has(arity, candidate)
-                          is-equal(get-or-default(arity, candidate, -2), target-arity)
+                        and has(current-arity, candidate)
+                          is-equal(get-or-default(current-arity, candidate, -2), target-arity)
                         hold
                           save matched-idx, scan
                       save scan, add(scan, 1)
@@ -500,7 +443,12 @@ task reuse-cells
                       push(out, get(insts, emit-idx))
                   save emit-idx, add(emit-idx, 1)
               save reused-name, drop-name(get(insts, matched-idx))
-              push(out, with-reuse(get(insts, run-end), reused-name))
+              save target-inst, get(insts, run-end)
+              push(out, with-reuse(target-inst, reused-name))
+              save target-bound, let-name(target-inst)
+              fork test, is-unequal(target-bound, '')
+                hold
+                  set(current-arity, target-bound, make-arity(target-inst))
               save at, add(run-end, 1)
             miss
               save emit-idx, at
@@ -511,7 +459,43 @@ task reuse-cells
                   save emit-idx, add(emit-idx, 1)
               save at, run-end
         miss
-          push(out, reuse-nested(here, arity))
+          push(out, reuse-nested(here, current-arity))
+          host bound, let-name(here)
+          fork test, is-unequal(bound, '')
+            hold
+              set(current-arity, bound, make-arity(here))
+          save empty-names, make list
+          sift here
+            case if
+              walk collect-bound-names(then, empty-names)
+                take written
+                set(current-arity, written, -1)
+              walk collect-bound-names(else, empty-names)
+                take written
+                set(current-arity, written, -1)
+            case while
+              walk collect-bound-names(body, empty-names)
+                take written
+                set(current-arity, written, -1)
+            case for-each
+              set(current-arity, item, -1)
+              walk collect-bound-names(body, empty-names)
+                take written
+                set(current-arity, written, -1)
+            case match
+              walk arms
+                take arm
+                walk collect-bound-names(arm, empty-names)
+                  take written
+                  set(current-arity, written, -1)
+            case let
+              save at, at
+            case return
+              save at, at
+            case dup
+              save at, at
+            case drop
+              save at, at
           save at, add(at, 1)
   back out
 
@@ -527,29 +511,39 @@ task reuse-nested
 
   mark private
 
+  save empty-names, make list
   sift i
     case if
       back
         make if
           bind cond, cond
-          bind then, reuse-cells(then, arity)
-          bind else, reuse-cells(else, arity)
+          bind then, reuse-cells(then, copy-arity(arity))
+          bind else, reuse-cells(else, copy-arity(arity))
     case while
+      save loop-arity, copy-arity(arity)
+      walk collect-bound-names(body, empty-names)
+        take written
+        set(loop-arity, written, -1)
       back
         make while
           bind cond, cond
-          bind body, reuse-cells(body, arity)
+          bind body, reuse-cells(body, loop-arity)
     case for-each
+      save loop-arity, copy-arity(arity)
+      set(loop-arity, item, -1)
+      walk collect-bound-names(body, empty-names)
+        take written
+        set(loop-arity, written, -1)
       back
         make for-each
           bind item, item
           bind iterable, iterable
-          bind body, reuse-cells(body, arity)
+          bind body, reuse-cells(body, loop-arity)
     case match
       save reused-arms, make list
       walk arms
         take arm
-        push(reused-arms, reuse-cells(arm, arity))
+        push(reused-arms, reuse-cells(arm, copy-arity(arity)))
       back
         make match
           bind subject, subject
@@ -599,7 +593,6 @@ task control
   like list, like inst
 
   save arity, make hash
-  collect-arities(body, arity)
   save none, make list
   host pass, process-block(body, none, heap, every)
 

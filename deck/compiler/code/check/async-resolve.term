@@ -98,8 +98,7 @@ task async-docks-of
       miss turn next
   back out
 
-# the index of the last task of each name, in the order each name was first met:
-# what a map keyed by name kept
+# every function index in the program in declaration order (preserving earlier overloads)
 task task-indices
   take program, like list, like statement
 
@@ -107,7 +106,6 @@ task task-indices
 
   mark private
 
-  save names, make list
   save at, make list
 
   walk program
@@ -115,19 +113,7 @@ task task-indices
     take index
     sift one
       case function
-        save found, -1
-        walk names
-          take seen
-          take position
-          fork test, is-equal(seen, name)
-            hold
-              save found, position
-        fork test, is-below(found, 0)
-          hold
-            push(names, name)
-            push(at, index)
-          miss
-            save at/{found}, index
+        push(at, index)
       miss turn next
   back at
 
@@ -528,9 +514,8 @@ task lets-of
       miss turn next
   back found
 
-# every `let` a body binds to the bare name of an async task in `scope`, in order,
-# so a local saved from such a local
-# counts too; never inside a closure
+# every `let` a body binds to an async task name or async-typed expression in `scope`,
+# across loops, branches, matches, and guards; never inside a closure
 task aliases-of
   take body, like list, like statement
   take scope, like list, like text
@@ -546,13 +531,17 @@ task aliases-of
     take one
     sift one
       case let
-        sift init
-          case variable
-            link source
-            fork test, or(has-text(scope, source), has-text(found, source))
-              hold
-                save found, add-text(found, name)
-          miss save nothing, 0
+        fork test, is-async-task(expression-type(init))
+          hold
+            save found, add-text(found, name)
+          miss
+            sift init
+              case variable
+                link source
+                fork test, or(has-text(scope, source), has-text(found, source))
+                  hold
+                    save found, add-text(found, name)
+              miss save nothing, 0
       case while
         save found, aliases-of(body, scope, found)
       case for-each
@@ -565,6 +554,24 @@ task aliases-of
           case some
             link other
             save found, aliases-of(other, scope, found)
+          case none
+            save nothing, 0
+      case match
+        walk cases
+          take arm
+          save found, aliases-of(arm/body, scope, found)
+        sift otherwise
+          case some
+            link other
+            save found, aliases-of(other, scope, found)
+          case none
+            save nothing, 0
+      case guard
+        save found, aliases-of(body, scope, found)
+        sift catch
+          case some
+            link clause
+            save found, aliases-of(clause/body, scope, found)
           case none
             save nothing, 0
       miss turn next
@@ -988,15 +995,9 @@ task resolve-async
   save docks, async-docks-of(program)
   save set, async-set-of(program, docks)
   save out, make list
-  save last, task-indices(program)
 
   walk program
     take one
-    take index
-    fork test, not(has-number(last, index))
-      hold
-        push(out, one)
-        turn next
     sift one
       case function
         fork test, has-text(set, name)
@@ -1110,6 +1111,22 @@ task check-statement
         case none
           back
       back
+    case function
+      link nested-name
+      link nested-params
+      link nested-body
+      save inner-visible, task-scope(visible, one)
+      save inner-own, make list
+      walk own
+        take existing
+        push(inner-own, existing)
+      walk nested-params
+        take param
+        save inner-own, add-text(inner-own, param/name)
+      walk nested-body
+        take inner
+        check-statement(inner, program, indices, inner-visible, inner-own, file, out)
+      back
     miss save nothing, 0
   walk statement-expressions(one)
     take value
@@ -1209,25 +1226,175 @@ task check-expression
 
   sift value
     case closure
+      save inner-visible, closure-scope(visible, params, body)
+      save inner-own, make list
+      walk own
+        take existing
+        push(inner-own, existing)
+      walk params
+        take param
+        save inner-own, add-text(inner-own, param/name)
       walk body
         take inner
-        check-statement(inner, program, indices, visible, own, file, out)
+        check-statement(inner, program, indices, inner-visible, inner-own, file, out)
       back
     case call
-      # a parameter of the same name is the value, never the task
+      # check against declared task params when calling a top-level task,
+      # otherwise check against the callee expression's checked function type
+      save checked-named, false
       sift callee
         case variable
           fork test, not(has-text(own, name))
             hold
-              check-arguments(name, args, program, indices, visible, file, out)
+              save checked-named, check-arguments(name, args, program, indices, visible, file, out)
         miss save nothing, 0
+      fork test, not(checked-named)
+        hold
+          check-typed-callee-arguments(callee, args, program, indices, visible, file, out)
     miss save nothing, 0
   walk children-of(value)
     take child
     check-expression(child, program, indices, visible, own, file, out)
 
-task check-arguments
+# whether an async argument returns `unit` (void), either by its expression type or
+# by its top-level task declaration
+task async-argument-returns-unit
+  take arg, like expression
+  take program, like list, like statement
+  take indices, like list, like number
+
+  like boolean
+
+  mark private
+
+  sift expression-type(arg)
+    case some
+      link held
+      sift held
+        case function
+          sift result
+            case unit
+              back true
+            miss back false
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  sift arg
+    case closure
+      sift result
+        case some
+          link res
+          sift res
+            case unit
+              back true
+            miss back false
+        case none
+          back false
+    case variable
+      link called
+      walk indices
+        take at
+        sift get(program, at)
+          case function
+            fork test, is-equal(name, called)
+              hold
+                sift result
+                  case some
+                    link res
+                    sift res
+                      case unit
+                        back true
+                      miss back false
+                  case none
+                    back false
+          miss turn next
+    miss back false
+  back false
+
+task argument-is-async
+  take arg, like expression
+  take visible, like list, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-async-task(expression-type(arg))
+    hold
+      back true
+  sift arg
+    case variable
+      back has-text(visible, name)
+    case closure
+      back async
+    miss back false
+
+task check-one-callback-argument
   take called, like text
+  take param-name, like text
+  take param-type, like maybe, like type
+  take arg, like expression
+  take program, like list, like statement
+  take indices, like list, like number
+  take visible, like list, like text
+  take file, like text
+  take out, like list, like diagnostic
+
+  like void
+
+  mark private
+
+  fork test, not(argument-is-async(arg, visible))
+    hold
+      back
+  save arg-name, ''
+  sift arg
+    case variable
+      save arg-name, name
+    miss save nothing, 0
+  sift param-type
+    case some
+      link written
+      sift written
+        case function
+          save waits, false
+          walk effects
+            take effect
+            fork test, is-equal(effect, 'async')
+              hold
+                save waits, true
+          fork test, waits
+            hold
+              back
+          # allow a fire-and-forget `() -> void` callback ONLY when the passed async
+          # task itself returns `void` (so no pending value is silently dropped or
+          # misread); generic, `unknown`, `dynamic`, and value-returning callbacks
+          # must be marked `mark async`
+          sift result
+            case unit
+              fork test, async-argument-returns-unit(arg, program, indices)
+                hold
+                  back
+            miss save nothing, 0
+          save message
+            'this task is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
+          fork test, is-unequal(arg-name, '')
+            hold
+              save message
+                '`{arg-name}` is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
+          save input
+            make diagnostic-input
+              bind file, file
+              bind span, expression-span(arg)
+              bind message, make some, message
+          save kind, make async-argument
+          push(out, diagnose(kind, input))
+        miss back
+    case none
+      back
+
+task check-typed-callee-arguments
+  take callee, like expression
   take args, like list, like expression
   take program, like list, like statement
   take indices, like list, like number
@@ -1239,8 +1406,64 @@ task check-arguments
 
   mark private
 
+  sift expression-type(callee)
+    case some
+      link callee-type
+      sift callee-type
+        case function
+          link fn-params
+          link fn-result
+          link fn-effects
+          link fn-param-names
+          save label, 'callback'
+          sift callee
+            case variable
+              save label, name
+            case member
+              save label, name
+            miss save nothing, 0
+          walk args
+            take arg
+            take i
+            fork test, is-below(i, fn-params/length)
+              hold
+                save param-name, 'argument {add(i, 1)}'
+                fork test, is-below(i, fn-param-names/length)
+                  hold
+                    save given-name, get(fn-param-names, i)
+                    fork test, is-unequal(given-name, '')
+                      hold
+                        save param-name, given-name
+                save expected-type, get(fn-params, i)
+                check-one-callback-argument label
+                  param-name
+                  make some, expected-type
+                  arg
+                  program
+                  indices
+                  visible
+                  file
+                  out
+        miss save nothing, 0
+    case none
+      save nothing, 0
+
+task check-arguments
+  take called, like text
+  take args, like list, like expression
+  take program, like list, like statement
+  take indices, like list, like number
+  take visible, like list, like text
+  take file, like text
+  take out, like list, like diagnostic
+
+  like boolean
+
+  mark private
+
+  save found-def, false
+  save exact-match, false
   save callee-params, make list
-  save callee-generics, make list
 
   walk indices
     take at
@@ -1248,11 +1471,24 @@ task check-arguments
       case function
         fork test, is-equal(name, called)
           hold
-            save callee-params, params
-            walk generics
-              take generic
-              push(callee-generics, generic/name)
+            save required, 0
+            walk params
+              take p
+              fork test, not(p/optional)
+                hold
+                  save required, add(required, 1)
+            save fits, and(is-minimum(args/length, required), is-maximum(args/length, params/length))
+            fork test, or(fits, not(exact-match))
+              hold
+                save found-def, true
+                save callee-params, params
+                fork test, fits
+                  hold
+                    save exact-match, true
       miss turn next
+  fork test, not(found-def)
+    hold
+      back false
   walk args
     take arg
     take i
@@ -1260,64 +1496,13 @@ task check-arguments
       hold
         turn next
     save param, get(callee-params, i)
-    save passed, false
-    save arg-name, ''
-    sift arg
-      case variable
-        save passed, has-text(visible, name)
-        save arg-name, name
-      case closure
-        save passed, async
-      miss save nothing, 0
-    fork test, not(passed)
-      hold
-        turn next
-    sift param/type
-      case some
-        link written
-        sift written
-          case function
-            save waits, false
-            walk effects
-              take effect
-              fork test, is-equal(effect, 'async')
-                hold
-                  save waits, true
-            fork test, waits
-              hold
-                turn next
-            # a callback whose result is `void` is not refused, nor one whose result
-            # is the callee's own type parameter,
-            # or unknown: the callee then takes whatever the task gives back and
-            # hands it on
-            save open, false
-            sift result
-              case unit
-                turn next
-              case unknown
-                save open, true
-              case dynamic
-                save open, true
-              case named
-                save open, has-text(callee-generics, name)
-              miss save nothing, 0
-            fork test, open
-              hold
-                turn next
-            save param-name, param/name
-            save message
-              'this task is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
-            fork test, is-unequal(arg-name, '')
-              hold
-                save message
-                  '`{arg-name}` is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
-            save input
-              make diagnostic-input
-                bind file, file
-                bind span, expression-span(arg)
-                bind message, make some, message
-            save kind, make async-argument
-            push(out, diagnose(kind, input))
-          miss turn next
-      case none
-        turn next
+    check-one-callback-argument called
+      param/name
+      param/type
+      arg
+      program
+      indices
+      visible
+      file
+      out
+  back true

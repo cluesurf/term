@@ -29,14 +29,704 @@ task contains-text
 task catching-text
   like text
 
-  back '// whether a raise a closure cannot carry unwinds to the job running it (runtime/job.rs) or ends the program\nthread_local! \{ #[allow(dead_code)] static __TERM_CATCHING: std::cell::Cell<bool> = const \{ std::cell::Cell::new(false) \}; \}'
+  save out
+    role rust
+      // whether a raise a closure cannot carry unwinds to the job running it (runtime/job.rs) or ends the program
+      thread_local! { #[allow(dead_code)] static __TERM_CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+  back out
 
 # the executor: every Term future on this thread, interleaved only where each one
 # waits
 task executor-text
   like text
 
-  back '// fire and forget: a future nobody awaits runs NOW to its first wait, as an async function called on node does,\n// and what is still waiting is queued here and polled by `__term_drain` or whatever is waiting, never dropped unrun\nthread_local! \{ static __TERM_SPAWNED: std::cell::RefCell<Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>> = std::cell::RefCell::new(Vec::new()); \}\n// how many waits have ended: a round of the driver that moves it nothing has nothing to run until a timer is due\nthread_local! \{ static __TERM_PROGRESS: std::cell::Cell<u64> = std::cell::Cell::new(0); \}\n// the soonest a timer waited on is due, written by each timer that is not\nthread_local! \{ static __TERM_WAKE: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None); \}\n#[allow(dead_code)]\nfn __term_progressed() \{ __TERM_PROGRESS.with(|p| p.set(p.get() + 1)); \}\n// THE READINESS WAIT (item term-self-host-001-2140): a socket that would block notes its descriptor here, read or\n// write, and a round that moves nothing waits until one is ready, a hand-back comes back or the next timer is due\n// (kqueue on darwin, epoll on linux, poll(2) elsewhere: __term_wait_kernel, item term-self-host-001-2141), so a waiting socket costs no wakeups. Cleared each round, as the wake time is: poll answers the descriptor\'s state\n// now (level-triggered), and a future still waiting notes it again. poll is the C library\'s own, which every program\n// links, so a program names no crate for it\n#[cfg(unix)]\n#[repr(C)]\n#[derive(Clone, Copy)]\nstruct __TermPollFd \{ fd: i32, events: i16, revents: i16 \}\n#[cfg(any(target_os = "linux", target_os = "android"))]\ntype __TermPollCount = std::os::raw::c_ulong;\n#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]\ntype __TermPollCount = std::os::raw::c_uint;\n#[cfg(unix)]\nextern "C" \{\n    #[link_name = "poll"]\n    fn __term_poll(fds: *mut __TermPollFd, count: __TermPollCount, timeout: i32) -> i32;\n\}\n#[cfg(unix)]\nthread_local! \{ static __TERM_READY: std::cell::RefCell<Vec<__TermPollFd>> = const \{ std::cell::RefCell::new(Vec::new()) \}; \}\n// the ring: a socket pair any thread writes a byte to, so a wait in poll ends when a hand-back comes back. Made by the\n// first socket that waits, so a program with no socket makes none; none when the system refuses one\n#[cfg(unix)]\nstatic __TERM_RING: std::sync::OnceLock<Option<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)>> = std::sync::OnceLock::new();\n#[cfg(unix)]\nfn __term_ring_made() -> bool \{\n    __TERM_RING.get_or_init(|| \{\n        let (take, give) = std::os::unix::net::UnixStream::pair().ok()?;\n        take.set_nonblocking(true).ok()?;\n        give.set_nonblocking(true).ok()?;\n        Some((take, give))\n    \}).is_some()\n\}\n// end a wait in poll from any thread, once the ring is made\n#[cfg(unix)]\n#[allow(dead_code)]\nfn __term_ring() \{\n    if let Some(Some((_, give))) = __TERM_RING.get() \{\n        let mut give: &std::os::unix::net::UnixStream = give;\n        let _ = std::io::Write::write(&mut give, &[1u8]);\n    \}\n\}\n#[cfg(not(unix))]\n#[allow(dead_code)]\nfn __term_ring() \{\}\n// a socket future that would block: wait for `fd` to read (POLLIN) or, when `write`, to write (POLLOUT), the same bits\n// on linux and the BSDs. With no ring it waits as a quiet socket did before, noting a wake time 8 ms on\n#[cfg(unix)]\n#[allow(dead_code)]\nfn __term_wait_ready(fd: i32, write: bool) \{\n    if !__term_ring_made() \{\n        let at = std::time::Instant::now() + std::time::Duration::from_millis(8);\n        __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));\n        return;\n    \}\n    let events: i16 = if write \{ 4 \} else \{ 1 \};\n    __TERM_READY.with(|ready| \{\n        let mut ready = ready.borrow_mut();\n        if !ready.iter().any(|noted| noted.fd == fd && noted.events == events) \{\n            ready.push(__TermPollFd \{ fd, events, revents: 0 \});\n        \}\n    \});\n\}\n// a future that waits on another thread (a server\'s requests) and not on a descriptor: that thread rings the ring after\n// each send (`__term_ring`), and the future, having made the ring before it first looked (`__term_ring_made`), waits\n// on the ring alone. Cleared each round, as the ready list is. With no ring it waits as a quiet socket did, 8 ms\n#[cfg(unix)]\nthread_local! \{ static __TERM_RING_WAIT: std::cell::Cell<bool> = const \{ std::cell::Cell::new(false) \}; \}\n#[cfg(unix)]\n#[allow(dead_code)]\nfn __term_wait_ring() \{\n    if !__term_ring_made() \{\n        let at = std::time::Instant::now() + std::time::Duration::from_millis(8);\n        __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));\n        return;\n    \}\n    __TERM_RING_WAIT.with(|wait| wait.set(true));\n\}\n// THE KERNEL\'S WAIT: a round\'s noted descriptors and the ring are waited on in a persistent thread-local kqueue\n// (darwin) or epoll (linux) reactor, closed on thread exit, updating active registrations per round without creating\n// or closing a kernel descriptor each poll, and in poll(2) on any other system. Whether it waited: false when the\n// kernel refused the queue or a descriptor, and the round then waits in poll as before. Never a regular file or\n// /dev/null: kqueue never fires at a file\'s end and refuses /dev/null, epoll refuses both, so standard input of those\n// kinds is read at once and never noted (process/runtime/prompt.rs)\n#[cfg(target_vendor = "apple")]\n#[repr(C)]\n#[derive(Clone, Copy)]\nstruct __TermKevent \{ ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut std::os::raw::c_void \}\n#[cfg(target_vendor = "apple")]\n#[repr(C)]\nstruct __TermTimespec \{ sec: std::os::raw::c_long, nsec: std::os::raw::c_long \}\n#[cfg(target_vendor = "apple")]\nextern "C" \{\n    #[link_name = "kqueue"]\n    fn __term_kqueue() -> i32;\n    #[link_name = "kevent"]\n    fn __term_kevent(queue: i32, changes: *const __TermKevent, count: i32, events: *mut __TermKevent, room: i32, timeout: *const __TermTimespec) -> i32;\n\}\n#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]\nextern "C" \{\n    #[link_name = "close"]\n    fn __term_close(fd: i32) -> i32;\n\}\n#[cfg(target_vendor = "apple")]\nstruct __TermKqueue \{ fd: i32, active: Vec<(usize, i16)> \}\n#[cfg(target_vendor = "apple")]\nimpl Drop for __TermKqueue \{\n    fn drop(&mut self) \{\n        if self.fd >= 0 \{ unsafe \{ __term_close(self.fd); \} \}\n    \}\n\}\n#[cfg(target_vendor = "apple")]\nthread_local! \{ static __TERM_KQUEUE: std::cell::RefCell<Option<__TermKqueue>> = const \{ std::cell::RefCell::new(None) \}; \}\n#[cfg(target_vendor = "apple")]\nfn __term_wait_kernel(waits: &[__TermPollFd], timeout: i32) -> bool \{\n    let mut desired: Vec<(usize, i16)> = Vec::with_capacity(waits.len());\n    for wait in waits \{\n        let pair = (wait.fd as usize, if wait.events == 4 \{ -2 \} else \{ -1 \});\n        if !desired.contains(&pair) \{ desired.push(pair); \}\n    \}\n    __TERM_KQUEUE.with(|slot| \{\n        let mut slot = slot.borrow_mut();\n        if slot.is_none() \{\n            let fd = unsafe \{ __term_kqueue() \};\n            if fd < 0 \{ return false; \}\n            *slot = Some(__TermKqueue \{ fd, active: Vec::new() \});\n        \}\n        let kq = slot.as_mut().unwrap();\n        // EV_DELETE (2) for descriptors no longer waited on this round\n        let removals: Vec<__TermKevent> = kq.active.iter().filter(|pair| !desired.contains(pair)).map(|&(ident, filter)| __TermKevent \{ ident, filter, flags: 2, fflags: 0, data: 0, udata: std::ptr::null_mut() \}).collect();\n        if !removals.is_empty() \{\n            let zero = __TermTimespec \{ sec: 0, nsec: 0 \};\n            let mut drop_events = vec![__TermKevent \{ ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() \}; removals.len()];\n            unsafe \{ __term_kevent(kq.fd, removals.as_ptr(), removals.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero); \}\n        \}\n        // EV_ADD (1) on EVFILT_READ (-1) or EVFILT_WRITE (-2), level-triggered, idempotent and safe across fd reuse\n        let changes: Vec<__TermKevent> = desired.iter().map(|&(ident, filter)| __TermKevent \{ ident, filter, flags: 1, fflags: 0, data: 0, udata: std::ptr::null_mut() \}).collect();\n        let mut fired = vec![__TermKevent \{ ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() \}; changes.len().max(16)];\n        let left = timeout.max(0) as std::os::raw::c_long;\n        let limit = __TermTimespec \{ sec: left / 1000, nsec: (left % 1000) * 1_000_000 \};\n        let until: *const __TermTimespec = if timeout < 0 \{ std::ptr::null() \} else \{ &limit \};\n        let answer = unsafe \{ __term_kevent(kq.fd, changes.as_ptr(), changes.len() as i32, fired.as_mut_ptr(), fired.len() as i32, until) \};\n        let error = std::io::Error::last_os_error();\n        if answer < 0 \{\n            kq.active = desired;\n            return error.kind() == std::io::ErrorKind::Interrupted;\n        \}\n        // EV_ERROR (0x4000) with an errno: a descriptor kqueue refused, so clean up and fall back to poll\n        if fired[..answer as usize].iter().any(|event| event.flags & 0x4000 != 0 && event.data != 0) \{\n            let cleanup: Vec<__TermKevent> = desired.iter().map(|&(ident, filter)| __TermKevent \{ ident, filter, flags: 2, fflags: 0, data: 0, udata: std::ptr::null_mut() \}).collect();\n            if !cleanup.is_empty() \{\n                let zero = __TermTimespec \{ sec: 0, nsec: 0 \};\n                let mut drop_events = vec![__TermKevent \{ ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() \}; cleanup.len()];\n                unsafe \{ __term_kevent(kq.fd, cleanup.as_ptr(), cleanup.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero); \}\n            \}\n            kq.active.clear();\n            return false;\n        \}\n        kq.active = desired;\n        true\n    \})\n\}\n#[cfg(any(target_os = "linux", target_os = "android"))]\n#[cfg_attr(target_arch = "x86_64", repr(C, packed))]\n#[cfg_attr(not(target_arch = "x86_64"), repr(C))]\n#[derive(Clone, Copy)]\nstruct __TermEpollEvent \{ events: u32, data: u64 \}\n#[cfg(any(target_os = "linux", target_os = "android"))]\nextern "C" \{\n    #[link_name = "epoll_create1"]\n    fn __term_epoll_create1(flags: i32) -> i32;\n    #[link_name = "epoll_ctl"]\n    fn __term_epoll_ctl(poller: i32, op: i32, fd: i32, event: *mut __TermEpollEvent) -> i32;\n    #[link_name = "epoll_wait"]\n    fn __term_epoll_wait(poller: i32, events: *mut __TermEpollEvent, room: i32, timeout: i32) -> i32;\n\}\n#[cfg(any(target_os = "linux", target_os = "android"))]\nstruct __TermEpoll \{ fd: i32, active: Vec<(i32, u32)> \}\n#[cfg(any(target_os = "linux", target_os = "android"))]\nimpl Drop for __TermEpoll \{\n    fn drop(&mut self) \{\n        if self.fd >= 0 \{ unsafe \{ __term_close(self.fd); \} \}\n    \}\n\}\n#[cfg(any(target_os = "linux", target_os = "android"))]\nthread_local! \{ static __TERM_EPOLL: std::cell::RefCell<Option<__TermEpoll>> = const \{ std::cell::RefCell::new(None) \}; \}\n#[cfg(any(target_os = "linux", target_os = "android"))]\nfn __term_wait_kernel(waits: &[__TermPollFd], timeout: i32) -> bool \{\n    // one registration per descriptor, its read (EPOLLIN 1) and write (EPOLLOUT 4) together: epoll refuses a second add\n    let mut merged: Vec<(i32, u32)> = Vec::new();\n    for wait in waits \{\n        let bits: u32 = if wait.events == 4 \{ 4 \} else \{ 1 \};\n        match merged.iter_mut().find(|noted| noted.0 == wait.fd) \{\n            Some(noted) => noted.1 |= bits,\n            None => merged.push((wait.fd, bits)),\n        \}\n    \}\n    __TERM_EPOLL.with(|slot| \{\n        let mut slot = slot.borrow_mut();\n        if slot.is_none() \{\n            // EPOLL_CLOEXEC\n            let poller = unsafe \{ __term_epoll_create1(0o2000000) \};\n            if poller < 0 \{ return false; \}\n            *slot = Some(__TermEpoll \{ fd: poller, active: Vec::new() \});\n        \}\n        let ep = slot.as_mut().unwrap();\n        // EPOLL_CTL_DEL (2) for descriptors no longer waited on this round\n        for &(old_fd, _) in &ep.active \{\n            if !merged.iter().any(|&(fd, _)| fd == old_fd) \{\n                unsafe \{ __term_epoll_ctl(ep.fd, 2, old_fd, std::ptr::null_mut()); \}\n            \}\n        \}\n        let mut ok = true;\n        for &(fd, bits) in &merged \{\n            let mut event = __TermEpollEvent \{ events: bits, data: fd as u64 \};\n            let had = ep.active.iter().any(|&(old_fd, _)| old_fd == fd);\n            let res = if had \{\n                // EPOLL_CTL_MOD (3); fall back to EPOLL_CTL_ADD (1) if the fd was closed and reused (ENOENT)\n                let r = unsafe \{ __term_epoll_ctl(ep.fd, 3, fd, &mut event) \};\n                if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound \{\n                    unsafe \{ __term_epoll_ctl(ep.fd, 1, fd, &mut event) \}\n                \} else \{\n                    r\n                \}\n            \} else \{\n                // EPOLL_CTL_ADD (1); fall back to EPOLL_CTL_MOD (3) if already registered (EEXIST)\n                let r = unsafe \{ __term_epoll_ctl(ep.fd, 1, fd, &mut event) \};\n                if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists \{\n                    unsafe \{ __term_epoll_ctl(ep.fd, 3, fd, &mut event) \}\n                \} else \{\n                    r\n                \}\n            \};\n            if res != 0 \{\n                ok = false;\n                break;\n            \}\n        \}\n        if !ok \{\n            for &(fd, _) in &merged \{ unsafe \{ __term_epoll_ctl(ep.fd, 2, fd, std::ptr::null_mut()); \} \}\n            for &(fd, _) in &ep.active \{ unsafe \{ __term_epoll_ctl(ep.fd, 2, fd, std::ptr::null_mut()); \} \}\n            ep.active.clear();\n            return false;\n        \}\n        ep.active = merged;\n        let mut fired = vec![__TermEpollEvent \{ events: 0, data: 0 \}; ep.active.len().max(16)];\n        let answer = unsafe \{ __term_epoll_wait(ep.fd, fired.as_mut_ptr(), fired.len() as i32, timeout) \};\n        let error = std::io::Error::last_os_error();\n        answer >= 0 || error.kind() == std::io::ErrorKind::Interrupted\n    \})\n\}\n#[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))]\nfn __term_wait_kernel(_waits: &[__TermPollFd], _timeout: i32) -> bool \{\n    false\n\}\n// a round that moved nothing, with sockets or the ring waited on: wait on them and the ring until one is ready or `wake`\n// is due (the milliseconds left rounded up, so it never wakes early and spins). Whether it waited: with nothing noted it\n// did not\n#[cfg(unix)]\nfn __term_wait_readiness(wake: Option<std::time::Instant>) -> bool \{\n    let mut waits = __TERM_READY.with(|ready| std::mem::take(&mut *ready.borrow_mut()));\n    if waits.is_empty() && !__TERM_RING_WAIT.with(|wait| wait.replace(false)) \{\n        return false;\n    \}\n    let ring = match __TERM_RING.get() \{\n        Some(Some(ring)) => ring,\n        _ => return false,\n    \};\n    waits.push(__TermPollFd \{ fd: std::os::unix::io::AsRawFd::as_raw_fd(&ring.0), events: 1, revents: 0 \});\n    let timeout = match wake \{\n        Some(at) => \{\n            let left = at.saturating_duration_since(std::time::Instant::now()).as_nanos();\n            left.div_ceil(1_000_000).min(i32::MAX as u128) as i32\n        \}\n        None => -1,\n    \};\n    if !__term_wait_kernel(&waits, timeout) \{\n        loop \{\n            let answer = unsafe \{ __term_poll(waits.as_mut_ptr(), waits.len() as __TermPollCount, timeout) \};\n            if answer >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted \{\n                break;\n            \}\n        \}\n    \}\n    let mut taken = [0u8; 64];\n    let mut take: &std::os::unix::net::UnixStream = &ring.0;\n    while matches!(std::io::Read::read(&mut take, &mut taken), Ok(count) if count > 0) \{\}\n    true\n\}\n// THE HAND-BACK (note/project/term/decision/001-native-work-hands-back-to-the-loop.md): a native call that cannot finish\n// on this thread (a file read, an HTTP request) runs on the runtime\'s elastic worker pool, and its answer is handed back.\n// How many are out, and the channel each one\'s completion comes back on: the count is settled when the driver RECEIVES\n// a completion, never when a task reads the answer, so a hand-back nobody reads still leaves it\nthread_local! \{ static __TERM_HANDED: std::cell::Cell<usize> = const \{ std::cell::Cell::new(0) \}; \}\nthread_local! \{ static __TERM_DONE: (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) = std::sync::mpsc::channel(); \}\n#[allow(dead_code)]\ntype __TermWork = Box<dyn FnOnce() + Send>;\n// the elastic pool: starts with 4 base workers and spawns on demand up to `cap` (scaled from available parallelism,\n// clamped between 8 and 32) so long-lived watchers or child processes never starve async blocking jobs\n#[allow(dead_code)]\nstruct __TermPoolState \{ queue: std::collections::VecDeque<__TermWork>, busy: usize, spawned: usize \}\n#[allow(dead_code)]\nstruct __TermPool \{ state: std::sync::Mutex<__TermPoolState>, wake: std::sync::Condvar, cap: usize \}\n#[allow(dead_code)]\nstruct __TermBusyGuard<\'a>(&\'a __TermPool);\nimpl<\'a> Drop for __TermBusyGuard<\'a> \{\n    fn drop(&mut self) \{\n        if let Ok(mut state) = self.0.state.lock() \{ state.busy = state.busy.saturating_sub(1); \}\n    \}\n\}\n#[allow(dead_code)]\nstatic __TERM_POOL: std::sync::OnceLock<std::sync::Arc<__TermPool>> = std::sync::OnceLock::new();\n#[allow(dead_code)]\nfn __term_pool_spawn(pool: &std::sync::Arc<__TermPool>) \{\n    let pool = pool.clone();\n    std::thread::spawn(move || loop \{\n        let next = \{\n            let mut state = match pool.state.lock() \{ Ok(s) => s, Err(_) => return \};\n            loop \{\n                if let Some(work) = state.queue.pop_front() \{\n                    state.busy += 1;\n                    break work;\n                \}\n                state = match pool.wake.wait(state) \{ Ok(s) => s, Err(_) => return \};\n            \}\n        \};\n        let _guard = __TermBusyGuard(&pool);\n        next();\n    \});\n\}\n#[allow(dead_code)]\nfn __term_pool() -> &\'static std::sync::Arc<__TermPool> \{\n    __TERM_POOL.get_or_init(|| \{\n        let base = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 32);\n        let cap = base.saturating_mul(2).clamp(8, 32);\n        let pool = std::sync::Arc::new(__TermPool \{\n            state: std::sync::Mutex::new(__TermPoolState \{ queue: std::collections::VecDeque::new(), busy: 0, spawned: 4 \}),\n            wake: std::sync::Condvar::new(),\n            cap,\n        \});\n        for _ in 0..4 \{\n            __term_pool_spawn(&pool);\n        \}\n        pool\n    \})\n\}\n#[allow(dead_code)]\nfn __term_pool_submit(job: __TermWork) \{\n    let pool = __term_pool();\n    let spawn = if let Ok(mut state) = pool.state.lock() \{\n        state.queue.push_back(job);\n        let needed = state.busy + state.queue.len();\n        if needed > state.spawned && state.spawned < pool.cap \{\n            state.spawned += 1;\n            true\n        \} else \{\n            false\n        \}\n    \} else \{\n        return;\n    \};\n    if spawn \{\n        __term_pool_spawn(pool);\n    \}\n    pool.wake.notify_one();\n\}\n// the answer of a call handed out, read on this thread once a worker has stored it; a worker panic is stored and\n// re-propagated cleanly on poll instead of leaving the waiter hung forever\n#[allow(dead_code)]\nstruct __TermHandBack<T> \{ slot: std::sync::Arc<std::sync::Mutex<Option<std::thread::Result<T>>>> \}\nimpl<T> std::future::Future for __TermHandBack<T> \{\n    type Output = T;\n    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<\'_>) -> std::task::Poll<T> \{\n        let answer = self.slot.lock().ok().and_then(|mut slot| slot.take());\n        match answer \{\n            Some(Ok(value)) => \{\n                __term_progressed();\n                std::task::Poll::Ready(value)\n            \}\n            Some(Err(payload)) => \{\n                __term_progressed();\n                std::panic::resume_unwind(payload)\n            \}\n            None => \{\n                cx.waker().wake_by_ref();\n                std::task::Poll::Pending\n            \}\n        \}\n    \}\n\}\n// `work`, a blocking call, run on the pool: one more handed out, its answer or panic stored, its completion sent back.\n#[allow(dead_code)]\nfn __term_hand_back<T: Send + \'static>(work: impl FnOnce() -> T + Send + \'static) -> __TermHandBack<T> \{\n    __TERM_HANDED.with(|handed| handed.set(handed.get() + 1));\n    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));\n    let filled = slot.clone();\n    let done = __TERM_DONE.with(|channel| channel.0.clone());\n    let job: __TermWork = Box::new(move || \{\n        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));\n        if let Ok(mut slot) = filled.lock() \{ *slot = Some(outcome); \}\n        let _ = done.send(());\n        // a wait in poll ends now, rather than when a socket is ready\n        __term_ring();\n    \});\n    __term_pool_submit(job);\n    __TermHandBack \{ slot \}\n\}\n// the completions already back, each settling one hand-back: whether there were any\n#[allow(dead_code)]\nfn __term_settled() -> bool \{\n    let mut any = false;\n    __TERM_DONE.with(|channel| while channel.1.try_recv().is_ok() \{\n        __TERM_HANDED.with(|handed| handed.set(handed.get().saturating_sub(1)));\n        any = true;\n    \});\n    any\n\}\n#[allow(dead_code)]\nfn __term_spawn<T: \'static>(work: impl std::future::Future<Output = T> + \'static) \{\n    let mut work: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = Box::pin(async move \{ let _ = work.await; \});\n    let mut context = std::task::Context::from_waker(std::task::Waker::noop());\n    // queued work is no job\'s own: a raise in it ends the program, unless it is a job, which sets this again\n    let held = __TERM_CATCHING.with(|c| c.replace(false));\n    let pending = work.as_mut().poll(&mut context).is_pending();\n    __TERM_CATCHING.with(|c| c.set(held));\n    if pending \{\n        __TERM_SPAWNED.with(|queue| queue.borrow_mut().push(work));\n    \} else \{\n        __term_progressed();\n    \}\n\}\n// one round over the queued work, each polled once: what finishes is dropped, and what the polled work queued in turn\n// goes after what is still waiting\n#[allow(dead_code)]\nfn __term_step() \{\n    let mut context = std::task::Context::from_waker(std::task::Waker::noop());\n    let pending: Vec<_> = __TERM_SPAWNED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));\n    let mut waiting = Vec::new();\n    for mut work in pending \{\n        let held = __TERM_CATCHING.with(|c| c.replace(false));\n        let ready = work.as_mut().poll(&mut context).is_ready();\n        __TERM_CATCHING.with(|c| c.set(held));\n        if ready \{\n            __term_progressed();\n        \} else \{\n            waiting.push(work);\n        \}\n    \}\n    __TERM_SPAWNED.with(|queue| \{\n        let mut queued = queue.borrow_mut();\n        waiting.append(&mut queued);\n        *queued = waiting;\n    \});\n\}\n// run the queued work until none of it can go further without waiting (`run-pending`)\n#[allow(dead_code)]\nfn __term_drain() \{\n    loop \{\n        let before = __TERM_PROGRESS.with(|p| p.get());\n        __term_step();\n        if __TERM_PROGRESS.with(|p| p.get()) == before || __TERM_SPAWNED.with(|queue| queue.borrow().is_empty()) \{\n            break;\n        \}\n    \}\n\}\n// a timer: ready once its time is due. Not due, it notes when it will be, so a driver with nothing else to run sleeps\n// the thread until then rather than spinning\nstruct __TermSleep \{ at: std::time::Instant \}\nimpl std::future::Future for __TermSleep \{\n    type Output = ();\n    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<\'_>) -> std::task::Poll<()> \{\n        if std::time::Instant::now() >= self.at \{\n            __term_progressed();\n            return std::task::Poll::Ready(());\n        \}\n        let at = self.at;\n        __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));\n        cx.waker().wake_by_ref();\n        std::task::Poll::Pending\n    \}\n\}\n#[allow(dead_code)]\nfn __term_sleep(ms: i64) -> __TermSleep \{\n    __TermSleep \{ at: std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64) \}\n\}\n// a wait for `done` to hold, running the queued work meanwhile: a job\'s `wait` is one, so the job it waits on runs\nstruct __TermUntil<F: Fn() -> bool> \{ done: F \}\nimpl<F: Fn() -> bool> std::future::Future for __TermUntil<F> \{\n    type Output = ();\n    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<\'_>) -> std::task::Poll<()> \{\n        if (self.done)() \{\n            __term_progressed();\n            return std::task::Poll::Ready(());\n        \}\n        __term_step();\n        if (self.done)() \{\n            __term_progressed();\n            return std::task::Poll::Ready(());\n        \}\n        cx.waker().wake_by_ref();\n        std::task::Poll::Pending\n    \}\n\}\n#[allow(dead_code)]\nfn __term_until<F: Fn() -> bool>(done: F) -> __TermUntil<F> \{\n    __TermUntil \{ done \}\n\}\n// give the other work a turn once: the preemption budget\'s yield\nstruct __TermYield \{ yielded: bool \}\nimpl std::future::Future for __TermYield \{\n    type Output = ();\n    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<\'_>) -> std::task::Poll<()> \{\n        __term_progressed();\n        if self.yielded \{\n            return std::task::Poll::Ready(());\n        \}\n        self.yielded = true;\n        cx.waker().wake_by_ref();\n        std::task::Poll::Pending\n    \}\n\}\n#[allow(dead_code)]\nfn __term_yield() -> __TermYield \{\n    __TermYield \{ yielded: false \}\n\}\n// run an asynchronous entry to its answer, with the queued work running beside it, sleeping the thread only while\n// every future waits on a timer, a hand-back or a socket. A round that ends no wait, with no timer due and nothing handed out, is\n// a program waiting on something nothing can finish, and it stops rather than hanging\n#[allow(dead_code)]\nfn __term_block_on<T>(entry: impl std::future::Future<Output = T>) -> T \{\n    let mut entry = std::pin::pin!(entry);\n    let mut context = std::task::Context::from_waker(std::task::Waker::noop());\n    loop \{\n        let before = __TERM_PROGRESS.with(|p| p.get());\n        __TERM_WAKE.with(|wake| wake.set(None));\n        #[cfg(unix)]\n        \{\n            __TERM_READY.with(|ready| ready.borrow_mut().clear());\n            __TERM_RING_WAIT.with(|wait| wait.set(false));\n        \}\n        if let std::task::Poll::Ready(value) = entry.as_mut().poll(&mut context) \{\n            return value;\n        \}\n        __term_step();\n        if __TERM_PROGRESS.with(|p| p.get()) == before \{\n            // a completion already back: its waiter reads it next round\n            if __term_settled() \{\n                continue;\n            \}\n            let wake = __TERM_WAKE.with(|wake| wake.get());\n            // a socket waits: poll until one is ready, a hand-back rings or the next timer is due. Its completion is\n            // already on the channel, and the next round settles it\n            #[cfg(unix)]\n            \{\n                if __term_wait_readiness(wake) \{\n                    continue;\n                \}\n            \}\n            // work handed out: sleep until it comes back, or until the next timer is due\n            if __TERM_HANDED.with(|handed| handed.get()) > 0 \{\n                let back = __TERM_DONE.with(|channel| match wake \{\n                    Some(at) => channel.1.recv_timeout(at.saturating_duration_since(std::time::Instant::now())).is_ok(),\n                    None => channel.1.recv().is_ok(),\n                \});\n                if back \{\n                    __TERM_HANDED.with(|handed| handed.set(handed.get().saturating_sub(1)));\n                \}\n                continue;\n            \}\n            match wake \{\n                Some(at) => \{\n                    let now = std::time::Instant::now();\n                    if at > now \{\n                        std::thread::sleep(at - now);\n                    \}\n                \}\n                None => panic!("defect: the program waits on work that nothing can finish"),\n            \}\n        \}\n    \}\n\}'
+  save out
+    role rust
+      // fire and forget: a future nobody awaits runs NOW to its first wait, as an async function called on node does,
+      // and what is still waiting is queued here and polled by `__term_drain` or whatever is waiting, never dropped unrun
+      thread_local! { static __TERM_SPAWNED: std::cell::RefCell<Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>> = std::cell::RefCell::new(Vec::new()); }
+      // how many waits have ended: a round of the driver that moves it nothing has nothing to run until a timer is due
+      thread_local! { static __TERM_PROGRESS: std::cell::Cell<u64> = std::cell::Cell::new(0); }
+      // the soonest a timer waited on is due, written by each timer that is not
+      thread_local! { static __TERM_WAKE: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None); }
+      #[allow(dead_code)]
+      fn __term_progressed() { __TERM_PROGRESS.with(|p| p.set(p.get() + 1)); }
+      // THE READINESS WAIT: a socket that would block notes its descriptor here, read or
+      // write, and a round that moves nothing waits until one is ready, a hand-back comes back or the next timer is due
+      // (kqueue on darwin, epoll on linux, poll(2) elsewhere: __term_wait_kernel), so a waiting socket costs no wakeups.
+      #[cfg(unix)]
+      #[repr(C)]
+      #[derive(Clone, Copy)]
+      struct __TermPollFd { fd: i32, events: i16, revents: i16 }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      type __TermPollCount = std::os::raw::c_ulong;
+      #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+      type __TermPollCount = std::os::raw::c_uint;
+      #[cfg(unix)]
+      extern "C" {
+          #[link_name = "poll"]
+          fn __term_poll(fds: *mut __TermPollFd, count: __TermPollCount, timeout: i32) -> i32;
+      }
+      #[cfg(unix)]
+      thread_local! { static __TERM_READY: std::cell::RefCell<Vec<__TermPollFd>> = const { std::cell::RefCell::new(Vec::new()) }; }
+      // Per-executor wake ring: each executor thread owns its own non-blocking UnixStream pair so
+      // multiple concurrent executors NEVER steal one another's wakeups. Weak sender handles are
+      // registered for external background threads calling `__term_ring()`; hand-backs hold a direct
+      // Arc clone of the submitting thread's own sender.
+      #[cfg(unix)]
+      struct __TermLocalRing {
+          take: std::os::unix::net::UnixStream,
+          give: std::sync::Arc<std::os::unix::net::UnixStream>,
+      }
+      #[cfg(unix)]
+      static __TERM_RINGS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<std::os::unix::net::UnixStream>>>> = std::sync::OnceLock::new();
+      #[cfg(unix)]
+      thread_local! { static __TERM_LOCAL_RING: std::cell::RefCell<Option<Option<__TermLocalRing>>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(unix)]
+      fn __term_ensure_local_ring() -> Option<std::sync::Arc<std::os::unix::net::UnixStream>> {
+          __TERM_LOCAL_RING.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  let made = (|| {
+                      let (take, give) = std::os::unix::net::UnixStream::pair().ok()?;
+                      take.set_nonblocking(true).ok()?;
+                      give.set_nonblocking(true).ok()?;
+                      let give = std::sync::Arc::new(give);
+                      let registry = __TERM_RINGS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                      let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                      list.retain(|weak| weak.strong_count() > 0);
+                      list.push(std::sync::Arc::downgrade(&give));
+                      Some(__TermLocalRing { take, give })
+                  })();
+                  *slot = Some(made);
+              }
+              slot.as_ref().and_then(|opt| opt.as_ref().map(|ring| ring.give.clone()))
+          })
+      }
+      #[cfg(unix)]
+      fn __term_ring_made() -> bool {
+          __term_ensure_local_ring().is_some()
+      }
+      #[cfg(unix)]
+      fn __term_ring_one(give: &std::os::unix::net::UnixStream) {
+          let mut writer: &std::os::unix::net::UnixStream = give;
+          let _ = std::io::Write::write(&mut writer, &[1u8]);
+      }
+      // end a wait in poll/kqueue/epoll from any thread, waking every active executor thread
+      #[cfg(unix)]
+      #[allow(dead_code)]
+      fn __term_ring() {
+          if let Some(registry) = __TERM_RINGS.get() {
+              let targets: Vec<std::sync::Arc<std::os::unix::net::UnixStream>> = {
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  let mut live = Vec::with_capacity(list.len());
+                  list.retain(|weak| match weak.upgrade() {
+                      Some(arc) => {
+                          live.push(arc);
+                          true
+                      }
+                      None => false,
+                  });
+                  live
+              };
+              for give in targets {
+                  __term_ring_one(&give);
+              }
+          }
+      }
+      // Non-unix (Windows) per-executor Condvar wake signal so waiting futures wake cleanly without panicking
+      #[cfg(not(unix))]
+      type __TermSignal = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+      #[cfg(not(unix))]
+      static __TERM_SIGNALS: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Weak<(std::sync::Mutex<bool>, std::sync::Condvar)>>>> = std::sync::OnceLock::new();
+      #[cfg(not(unix))]
+      thread_local! { static __TERM_LOCAL_SIGNAL: std::cell::RefCell<Option<__TermSignal>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(not(unix))]
+      fn __term_ensure_local_signal() -> __TermSignal {
+          __TERM_LOCAL_SIGNAL.with(|cell| {
+              let mut slot = cell.borrow_mut();
+              if slot.is_none() {
+                  let signal = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                  let registry = __TERM_SIGNALS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  list.retain(|weak| weak.strong_count() > 0);
+                  list.push(std::sync::Arc::downgrade(&signal));
+                  *slot = Some(signal);
+              }
+              slot.as_ref().unwrap().clone()
+          })
+      }
+      #[cfg(not(unix))]
+      #[allow(dead_code)]
+      fn __term_ring_made() -> bool {
+          let _ = __term_ensure_local_signal();
+          true
+      }
+      #[cfg(not(unix))]
+      fn __term_signal_one(signal: &__TermSignal) {
+          let mut flag = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+          *flag = true;
+          signal.1.notify_one();
+      }
+      #[cfg(not(unix))]
+      #[allow(dead_code)]
+      fn __term_ring() {
+          if let Some(registry) = __TERM_SIGNALS.get() {
+              let targets: Vec<__TermSignal> = {
+                  let mut list = registry.lock().unwrap_or_else(|e| e.into_inner());
+                  let mut live = Vec::with_capacity(list.len());
+                  list.retain(|weak| match weak.upgrade() {
+                      Some(arc) => {
+                          live.push(arc);
+                          true
+                      }
+                      None => false,
+                  });
+                  live
+              };
+              for signal in targets {
+                  __term_signal_one(&signal);
+              }
+          }
+      }
+      // a socket future that would block: wait for `fd` to read (POLLIN) or, when `write`, to write (POLLOUT)
+      #[cfg(unix)]
+      #[allow(dead_code)]
+      fn __term_wait_ready(fd: i32, write: bool) {
+          if !__term_ring_made() {
+              let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+              __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+              return;
+          }
+          let events: i16 = if write { 4 } else { 1 };
+          __TERM_READY.with(|ready| {
+              let mut ready = ready.borrow_mut();
+              if !ready.iter().any(|noted| noted.fd == fd && noted.events == events) {
+                  ready.push(__TermPollFd { fd, events, revents: 0 });
+              }
+          });
+      }
+      #[cfg(not(unix))]
+      #[allow(dead_code)]
+      fn __term_wait_ready(_fd: i32, _write: bool) {
+          let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+          __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+      }
+      thread_local! { static __TERM_RING_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+      #[allow(dead_code)]
+      fn __term_wait_ring() {
+          if !__term_ring_made() {
+              let at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+              __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+              return;
+          }
+          __TERM_RING_WAIT.with(|wait| wait.set(true));
+      }
+      #[cfg(target_vendor = "apple")]
+      #[repr(C)]
+      #[derive(Clone, Copy)]
+      struct __TermKevent { ident: usize, filter: i16, flags: u16, fflags: u32, data: isize, udata: *mut std::os::raw::c_void }
+      #[cfg(target_vendor = "apple")]
+      #[repr(C)]
+      struct __TermTimespec { sec: std::os::raw::c_long, nsec: std::os::raw::c_long }
+      #[cfg(target_vendor = "apple")]
+      extern "C" {
+          #[link_name = "kqueue"]
+          fn __term_kqueue() -> i32;
+          #[link_name = "kevent"]
+          fn __term_kevent(queue: i32, changes: *const __TermKevent, count: i32, events: *mut __TermKevent, room: i32, timeout: *const __TermTimespec) -> i32;
+      }
+      #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+      extern "C" {
+          #[link_name = "close"]
+          fn __term_close(fd: i32) -> i32;
+      }
+      #[cfg(target_vendor = "apple")]
+      struct __TermKqueue { fd: i32, active: Vec<(usize, i16)> }
+      #[cfg(target_vendor = "apple")]
+      impl Drop for __TermKqueue {
+          fn drop(&mut self) {
+              if self.fd >= 0 { unsafe { __term_close(self.fd); } }
+          }
+      }
+      #[cfg(target_vendor = "apple")]
+      thread_local! { static __TERM_KQUEUE: std::cell::RefCell<Option<__TermKqueue>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(target_vendor = "apple")]
+      fn __term_wait_kernel(waits: &[__TermPollFd], timeout: i32) -> bool {
+          let mut desired: Vec<(usize, i16)> = Vec::with_capacity(waits.len());
+          for wait in waits {
+              let pair = (wait.fd as usize, if wait.events == 4 { -2 } else { -1 });
+              if !desired.contains(&pair) { desired.push(pair); }
+          }
+          __TERM_KQUEUE.with(|slot| {
+              let mut slot = slot.borrow_mut();
+              if slot.is_none() {
+                  let fd = unsafe { __term_kqueue() };
+                  if fd < 0 { return false; }
+                  *slot = Some(__TermKqueue { fd, active: Vec::new() });
+              }
+              let kq = slot.as_mut().unwrap();
+              // EV_DELETE (2) for descriptors no longer waited on this round
+              let removals: Vec<__TermKevent> = kq.active.iter().filter(|pair| !desired.contains(pair)).map(|&(ident, filter)| __TermKevent { ident, filter, flags: 2, fflags: 0, data: 0, udata: std::ptr::null_mut() }).collect();
+              if !removals.is_empty() {
+                  let zero = __TermTimespec { sec: 0, nsec: 0 };
+                  let mut drop_events = vec![__TermKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; removals.len()];
+                  let removed = unsafe { __term_kevent(kq.fd, removals.as_ptr(), removals.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero) };
+                  if removed >= 0 {
+                      kq.active.retain(|pair| desired.contains(pair));
+                  }
+              }
+              // EV_ADD (1) on EVFILT_READ (-1) or EVFILT_WRITE (-2), level-triggered, idempotent and safe across fd reuse
+              let changes: Vec<__TermKevent> = desired.iter().map(|&(ident, filter)| __TermKevent { ident, filter, flags: 1, fflags: 0, data: 0, udata: std::ptr::null_mut() }).collect();
+              let mut fired = vec![__TermKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; changes.len().max(16)];
+              let left = timeout.max(0) as std::os::raw::c_long;
+              let limit = __TermTimespec { sec: left / 1000, nsec: (left % 1000) * 1_000_000 };
+              let until: *const __TermTimespec = if timeout < 0 { std::ptr::null() } else { &limit };
+              let answer = unsafe { __term_kevent(kq.fd, changes.as_ptr(), changes.len() as i32, fired.as_mut_ptr(), fired.len() as i32, until) };
+              let error = std::io::Error::last_os_error();
+              if answer < 0 {
+                  // Never mark `desired` active when kevent failed or was interrupted before applying changes
+                  return error.kind() == std::io::ErrorKind::Interrupted;
+              }
+              // EV_ERROR (0x4000) with an errno: a descriptor kqueue refused, so clean up and fall back to poll
+              if fired[..answer as usize].iter().any(|event| event.flags & 0x4000 != 0 && event.data != 0) {
+                  let cleanup: Vec<__TermKevent> = desired.iter().map(|&(ident, filter)| __TermKevent { ident, filter, flags: 2, fflags: 0, data: 0, udata: std::ptr::null_mut() }).collect();
+                  if !cleanup.is_empty() {
+                      let zero = __TermTimespec { sec: 0, nsec: 0 };
+                      let mut drop_events = vec![__TermKevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: std::ptr::null_mut() }; cleanup.len()];
+                      unsafe { __term_kevent(kq.fd, cleanup.as_ptr(), cleanup.len() as i32, drop_events.as_mut_ptr(), drop_events.len() as i32, &zero); }
+                  }
+                  kq.active.clear();
+                  return false;
+              }
+              kq.active = desired;
+              true
+          })
+      }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      #[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+      #[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+      #[derive(Clone, Copy)]
+      struct __TermEpollEvent { events: u32, data: u64 }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      extern "C" {
+          #[link_name = "epoll_create1"]
+          fn __term_epoll_create1(flags: i32) -> i32;
+          #[link_name = "epoll_ctl"]
+          fn __term_epoll_ctl(poller: i32, op: i32, fd: i32, event: *mut __TermEpollEvent) -> i32;
+          #[link_name = "epoll_wait"]
+          fn __term_epoll_wait(poller: i32, events: *mut __TermEpollEvent, room: i32, timeout: i32) -> i32;
+      }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      struct __TermEpoll { fd: i32, active: Vec<(i32, u32)> }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      impl Drop for __TermEpoll {
+          fn drop(&mut self) {
+              if self.fd >= 0 { unsafe { __term_close(self.fd); } }
+          }
+      }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      thread_local! { static __TERM_EPOLL: std::cell::RefCell<Option<__TermEpoll>> = const { std::cell::RefCell::new(None) }; }
+      #[cfg(any(target_os = "linux", target_os = "android"))]
+      fn __term_wait_kernel(waits: &[__TermPollFd], timeout: i32) -> bool {
+          let mut merged: Vec<(i32, u32)> = Vec::new();
+          for wait in waits {
+              let bits: u32 = if wait.events == 4 { 4 } else { 1 };
+              match merged.iter_mut().find(|noted| noted.0 == wait.fd) {
+                  Some(noted) => noted.1 |= bits,
+                  None => merged.push((wait.fd, bits)),
+              }
+          }
+          __TERM_EPOLL.with(|slot| {
+              let mut slot = slot.borrow_mut();
+              if slot.is_none() {
+                  let poller = unsafe { __term_epoll_create1(0o2000000) };
+                  if poller < 0 { return false; }
+                  *slot = Some(__TermEpoll { fd: poller, active: Vec::new() });
+              }
+              let ep = slot.as_mut().unwrap();
+              for &(old_fd, _) in &ep.active {
+                  if !merged.iter().any(|&(fd, _)| fd == old_fd) {
+                      unsafe { __term_epoll_ctl(ep.fd, 2, old_fd, std::ptr::null_mut()); }
+                  }
+              }
+              let mut ok = true;
+              for &(fd, bits) in &merged {
+                  let mut event = __TermEpollEvent { events: bits, data: fd as u64 };
+                  let had = ep.active.iter().any(|&(old_fd, _)| old_fd == fd);
+                  let res = if had {
+                      let r = unsafe { __term_epoll_ctl(ep.fd, 3, fd, &mut event) };
+                      if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+                          unsafe { __term_epoll_ctl(ep.fd, 1, fd, &mut event) }
+                      } else {
+                          r
+                      }
+                  } else {
+                      let r = unsafe { __term_epoll_ctl(ep.fd, 1, fd, &mut event) };
+                      if r != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
+                          unsafe { __term_epoll_ctl(ep.fd, 3, fd, &mut event) }
+                      } else {
+                          r
+                      }
+                  };
+                  if res != 0 {
+                      ok = false;
+                      break;
+                  }
+              }
+              if !ok {
+                  for &(fd, _) in &merged { unsafe { __term_epoll_ctl(ep.fd, 2, fd, std::ptr::null_mut()); } }
+                  for &(fd, _) in &ep.active { unsafe { __term_epoll_ctl(ep.fd, 2, fd, std::ptr::null_mut()); } }
+                  ep.active.clear();
+                  return false;
+              }
+              ep.active = merged;
+              let mut fired = vec![__TermEpollEvent { events: 0, data: 0 }; ep.active.len().max(16)];
+              let answer = unsafe { __term_epoll_wait(ep.fd, fired.as_mut_ptr(), fired.len() as i32, timeout) };
+              let error = std::io::Error::last_os_error();
+              answer >= 0 || error.kind() == std::io::ErrorKind::Interrupted
+          })
+      }
+      #[cfg(all(unix, not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))]
+      fn __term_wait_kernel(_waits: &[__TermPollFd], _timeout: i32) -> bool {
+          false
+      }
+      #[cfg(unix)]
+      fn __term_wait_readiness(wake: Option<std::time::Instant>) -> bool {
+          let mut waits = __TERM_READY.with(|ready| std::mem::take(&mut *ready.borrow_mut()));
+          if waits.is_empty() && !__TERM_RING_WAIT.with(|wait| wait.replace(false)) {
+              return false;
+          }
+          if !__term_ring_made() {
+              return false;
+          }
+          let ring_fd = __TERM_LOCAL_RING.with(|cell| {
+              cell.borrow().as_ref().and_then(|opt| opt.as_ref().map(|ring| std::os::unix::io::AsRawFd::as_raw_fd(&ring.take)))
+          });
+          let Some(ring_fd) = ring_fd else { return false; };
+          waits.push(__TermPollFd { fd: ring_fd, events: 1, revents: 0 });
+          let timeout = match wake {
+              Some(at) => {
+                  let left = at.saturating_duration_since(std::time::Instant::now()).as_nanos();
+                  left.div_ceil(1_000_000).min(i32::MAX as u128) as i32
+              }
+              None => -1,
+          };
+          if !__term_wait_kernel(&waits, timeout) {
+              loop {
+                  let answer = unsafe { __term_poll(waits.as_mut_ptr(), waits.len() as __TermPollCount, timeout) };
+                  if answer >= 0 || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                      break;
+                  }
+              }
+          }
+          __TERM_LOCAL_RING.with(|cell| {
+              if let Some(Some(ring)) = cell.borrow().as_ref() {
+                  let mut taken = [0u8; 64];
+                  let mut take: &std::os::unix::net::UnixStream = &ring.take;
+                  while matches!(std::io::Read::read(&mut take, &mut taken), Ok(count) if count > 0) {}
+              }
+          });
+          true
+      }
+      #[cfg(not(unix))]
+      fn __term_wait_readiness(wake: Option<std::time::Instant>) -> bool {
+          if !__TERM_RING_WAIT.with(|wait| wait.replace(false)) {
+              return false;
+          }
+          let signal = __term_ensure_local_signal();
+          let mut flag = signal.0.lock().unwrap_or_else(|e| e.into_inner());
+          if *flag {
+              *flag = false;
+              return true;
+          }
+          match wake {
+              Some(at) => {
+                  let left = at.saturating_duration_since(std::time::Instant::now());
+                  if !left.is_zero() {
+                      let (mut guard, _) = signal.1.wait_timeout(flag, left).unwrap_or_else(|e| e.into_inner());
+                      *guard = false;
+                  }
+              }
+              None => {
+                  let mut guard = signal.1.wait(flag).unwrap_or_else(|e| e.into_inner());
+                  *guard = false;
+              }
+          }
+          true
+      }
+      // THE HAND-BACK: a native call that cannot finish on this thread runs on the elastic worker pool
+      thread_local! { static __TERM_HANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+      thread_local! { static __TERM_DONE: (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) = std::sync::mpsc::channel(); }
+      #[allow(dead_code)]
+      type __TermWork = Box<dyn FnOnce() + Send>;
+      #[allow(dead_code)]
+      struct __TermPoolState { queue: std::collections::VecDeque<__TermWork>, busy: usize, spawned: usize }
+      #[allow(dead_code)]
+      struct __TermPool { state: std::sync::Mutex<__TermPoolState>, wake: std::sync::Condvar, cap: usize }
+      #[allow(dead_code)]
+      struct __TermBusyGuard<'a>(&'a __TermPool);
+      impl<'a> Drop for __TermBusyGuard<'a> {
+          fn drop(&mut self) {
+              let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+              state.busy = state.busy.saturating_sub(1);
+          }
+      }
+      #[allow(dead_code)]
+      static __TERM_POOL: std::sync::OnceLock<std::sync::Arc<__TermPool>> = std::sync::OnceLock::new();
+      #[allow(dead_code)]
+      fn __term_pool_spawn(pool: &std::sync::Arc<__TermPool>) {
+          let pool = pool.clone();
+          std::thread::spawn(move || loop {
+              let next = {
+                  let mut state = pool.state.lock().expect("term worker pool mutex poisoned");
+                  loop {
+                      if let Some(work) = state.queue.pop_front() {
+                          state.busy += 1;
+                          break work;
+                      }
+                      state = pool.wake.wait(state).expect("term worker pool mutex poisoned");
+                  }
+              };
+              let _guard = __TermBusyGuard(&pool);
+              next();
+          });
+      }
+      #[allow(dead_code)]
+      fn __term_pool() -> &'static std::sync::Arc<__TermPool> {
+          __TERM_POOL.get_or_init(|| {
+              let base = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 32);
+              let cap = base.saturating_mul(2).clamp(8, 32);
+              let pool = std::sync::Arc::new(__TermPool {
+                  state: std::sync::Mutex::new(__TermPoolState { queue: std::collections::VecDeque::new(), busy: 0, spawned: 4 }),
+                  wake: std::sync::Condvar::new(),
+                  cap,
+              });
+              for _ in 0..4 {
+                  __term_pool_spawn(&pool);
+              }
+              pool
+          })
+      }
+      #[allow(dead_code)]
+      fn __term_pool_submit(job: __TermWork) {
+          let pool = __term_pool();
+          let spawn = {
+              let mut state = pool.state.lock().expect("term worker pool mutex poisoned");
+              state.queue.push_back(job);
+              let needed = state.busy + state.queue.len();
+              if needed > state.spawned && state.spawned < pool.cap {
+                  state.spawned += 1;
+                  true
+              } else {
+                  false
+              }
+          };
+          if spawn {
+              __term_pool_spawn(pool);
+          }
+          pool.wake.notify_one();
+      }
+      #[allow(dead_code)]
+      struct __TermHandBack<T> { slot: std::sync::Arc<std::sync::Mutex<Option<std::thread::Result<T>>>> }
+      impl<T> std::future::Future for __TermHandBack<T> {
+          type Output = T;
+          fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<T> {
+              let answer = self.slot.lock().expect("term hand-back slot mutex poisoned").take();
+              match answer {
+                  Some(Ok(value)) => {
+                      __term_progressed();
+                      std::task::Poll::Ready(value)
+                  }
+                  Some(Err(payload)) => {
+                      __term_progressed();
+                      std::panic::resume_unwind(payload)
+                  }
+                  None => {
+                      cx.waker().wake_by_ref();
+                      std::task::Poll::Pending
+                  }
+              }
+          }
+      }
+      #[allow(dead_code)]
+      fn __term_hand_back<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> __TermHandBack<T> {
+          __TERM_HANDED.with(|handed| handed.set(handed.get() + 1));
+          let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+          let filled = slot.clone();
+          let done = __TERM_DONE.with(|channel| channel.0.clone());
+          #[cfg(unix)]
+          let wake_target = __term_ensure_local_ring();
+          #[cfg(not(unix))]
+          let wake_target = __term_ensure_local_signal();
+          let job: __TermWork = Box::new(move || {
+              let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+              if let Ok(mut slot) = filled.lock() { *slot = Some(outcome); }
+              let _ = done.send(());
+              #[cfg(unix)]
+              if let Some(give) = wake_target {
+                  __term_ring_one(&give);
+              }
+              #[cfg(not(unix))]
+              __term_signal_one(&wake_target);
+          });
+          __term_pool_submit(job);
+          __TermHandBack { slot }
+      }
+      #[allow(dead_code)]
+      fn __term_settled() -> bool {
+          let mut any = false;
+          __TERM_DONE.with(|channel| while channel.1.try_recv().is_ok() {
+              __TERM_HANDED.with(|handed| handed.set(handed.get().saturating_sub(1)));
+              any = true;
+          });
+          any
+      }
+      #[allow(dead_code)]
+      fn __term_spawn<T: 'static>(work: impl std::future::Future<Output = T> + 'static) {
+          let mut work: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> = Box::pin(async move { let _ = work.await; });
+          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          let held = __TERM_CATCHING.with(|c| c.replace(false));
+          let pending = work.as_mut().poll(&mut context).is_pending();
+          __TERM_CATCHING.with(|c| c.set(held));
+          if pending {
+              __TERM_SPAWNED.with(|queue| queue.borrow_mut().push(work));
+          } else {
+              __term_progressed();
+          }
+      }
+      #[allow(dead_code)]
+      fn __term_step() {
+          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          let pending: Vec<_> = __TERM_SPAWNED.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+          let mut waiting = Vec::new();
+          for mut work in pending {
+              let held = __TERM_CATCHING.with(|c| c.replace(false));
+              let ready = work.as_mut().poll(&mut context).is_ready();
+              __TERM_CATCHING.with(|c| c.set(held));
+              if ready {
+                  __term_progressed();
+              } else {
+                  waiting.push(work);
+              }
+          }
+          __TERM_SPAWNED.with(|queue| {
+              let mut queued = queue.borrow_mut();
+              waiting.append(&mut queued);
+              *queued = waiting;
+          });
+      }
+      #[allow(dead_code)]
+      fn __term_drain() {
+          loop {
+              let before = __TERM_PROGRESS.with(|p| p.get());
+              __term_step();
+              if __TERM_PROGRESS.with(|p| p.get()) == before || __TERM_SPAWNED.with(|queue| queue.borrow().is_empty()) {
+                  break;
+              }
+          }
+      }
+      struct __TermSleep { at: std::time::Instant }
+      impl std::future::Future for __TermSleep {
+          type Output = ();
+          fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+              if std::time::Instant::now() >= self.at {
+                  __term_progressed();
+                  return std::task::Poll::Ready(());
+              }
+              let at = self.at;
+              __TERM_WAKE.with(|wake| wake.set(Some(wake.get().map_or(at, |soonest| soonest.min(at)))));
+              cx.waker().wake_by_ref();
+              std::task::Poll::Pending
+          }
+      }
+      #[allow(dead_code)]
+      fn __term_sleep(ms: i64) -> __TermSleep {
+          __TermSleep { at: std::time::Instant::now() + std::time::Duration::from_millis(ms.max(0) as u64) }
+      }
+      struct __TermUntil<F: Fn() -> bool> { done: F }
+      impl<F: Fn() -> bool> std::future::Future for __TermUntil<F> {
+          type Output = ();
+          fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+              if (self.done)() {
+                  __term_progressed();
+                  return std::task::Poll::Ready(());
+              }
+              __term_step();
+              if (self.done)() {
+                  __term_progressed();
+                  return std::task::Poll::Ready(());
+              }
+              cx.waker().wake_by_ref();
+              std::task::Poll::Pending
+          }
+      }
+      #[allow(dead_code)]
+      fn __term_until<F: Fn() -> bool>(done: F) -> __TermUntil<F> {
+          __TermUntil { done }
+      }
+      struct __TermYield { yielded: bool }
+      impl std::future::Future for __TermYield {
+          type Output = ();
+          fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+              __term_progressed();
+              if self.yielded {
+                  return std::task::Poll::Ready(());
+              }
+              self.yielded = true;
+              cx.waker().wake_by_ref();
+              std::task::Poll::Pending
+          }
+      }
+      #[allow(dead_code)]
+      fn __term_yield() -> __TermYield {
+          __TermYield { yielded: false }
+      }
+      #[allow(dead_code)]
+      fn __term_block_on<T>(entry: impl std::future::Future<Output = T>) -> T {
+          let mut entry = std::pin::pin!(entry);
+          let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+          loop {
+              let before = __TERM_PROGRESS.with(|p| p.get());
+              __TERM_WAKE.with(|wake| wake.set(None));
+              #[cfg(unix)]
+              __TERM_READY.with(|ready| ready.borrow_mut().clear());
+              __TERM_RING_WAIT.with(|wait| wait.set(false));
+              if let std::task::Poll::Ready(value) = entry.as_mut().poll(&mut context) {
+                  return value;
+              }
+              __term_step();
+              if __TERM_PROGRESS.with(|p| p.get()) == before {
+                  if __term_settled() {
+                      continue;
+                  }
+                  let wake = __TERM_WAKE.with(|wake| wake.get());
+                  if __term_wait_readiness(wake) {
+                      continue;
+                  }
+                  if __TERM_HANDED.with(|handed| handed.get()) > 0 {
+                      let back = __TERM_DONE.with(|channel| match wake {
+                          Some(at) => channel.1.recv_timeout(at.saturating_duration_since(std::time::Instant::now())).is_ok(),
+                          None => channel.1.recv().is_ok(),
+                      });
+                      if back {
+                          __TERM_HANDED.with(|handed| handed.set(handed.get().saturating_sub(1)));
+                      }
+                      continue;
+                  }
+                  match wake {
+                      Some(at) => {
+                          let now = std::time::Instant::now();
+                          if at > now {
+                              std::thread::sleep(at - now);
+                          }
+                      }
+                      None => panic!("defect: the program waits on work that nothing can finish"),
+                  }
+              }
+          }
+      }
+  back out
 
 # THE EXECUTOR A SHIM NAMES (item term-self-host-001-1644). A runtime shim the
 # prelude takes can name the executor

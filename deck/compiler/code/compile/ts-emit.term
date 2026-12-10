@@ -3333,8 +3333,13 @@ task emit-record
             push fields
               '{to-member(field/name)}: __termSome({emit-expression(field/value, 0, st, facts)})'
           miss
-            push fields
-              '{to-member(field/name)}: {emit-expression(field/value, 0, st, facts)}'
+            save member-name, to-member(field/name)
+            save field-text, emit-expression(field/value, 0, st, facts)
+            fork test, and(is-identifier(member-name), is-equal(member-name, field-text))
+              hold
+                push(fields, member-name)
+              miss
+                push(fields, '{member-name}: {field-text}')
       fork test, and(is-equal(record-name, 'hash'), is-equal(fields/length, 0))
         hold
           back 'new Map()'
@@ -3704,18 +3709,35 @@ task emit-binary
             hold
               save written-op, '!=='
       save text, '{left-text} {written-op} {right-text}'
-      # an integer quotient truncates toward zero
+      # an integer quotient truncates toward zero, separates zero-divisor defects from
+      # overflow stops, and normalizes `-0` to `0`
       fork test, and(is-equal(op, '/'), integer-division(node))
         hold
           fork test, or(st/unchecked-ints, facts/is-proven(node))
             hold
-              back 'Math.trunc({text})'
+              save quotient, 'Math.trunc({text}) || 0'
+              fork test, is-above(parent, 0)
+                hold
+                  back '({quotient})'
+              back quotient
           save st/int-used, true
-          back '__termInt(Math.trunc({text}))'
-      # its sum, difference, product and remainder are the integer one or nothing
+          back '__termDiv({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
+      # integer remainder separates zero-divisor defects from overflow and normalizes `-0` to `0`
+      fork test, and(is-equal(op, '%'), integer-division(node))
+        hold
+          fork test, or(st/unchecked-ints, facts/is-proven(node))
+            hold
+              save remainder, '({text}) || 0'
+              fork test, is-above(parent, 0)
+                hold
+                  back '({remainder})'
+              back remainder
+          save st/int-used, true
+          back '__termMod({emit-expression(left, 0, st, facts)}, {emit-expression(right, 0, st, facts)})'
+      # integer sum, difference, and product are checked via `__termInt`
       fork test
         and
-          and(or(or(is-equal(op, '+'), is-equal(op, '-')), or(is-equal(op, '*'), is-equal(op, '%'))), integer-division(node))
+          and(or(or(is-equal(op, '+'), is-equal(op, '-')), is-equal(op, '*')), integer-division(node))
           and(not(facts/is-proven(node)), not(st/unchecked-ints))
         hold
           save st/int-used, true
@@ -3814,9 +3836,13 @@ task tested-in-place
                         hold
                           back make none
       save i, add(i, 1)
+  save inner, substring(text, char-count(head), subtract(size, 1))
+  # Keep integer multiplication routed through `__termInt` so `-5 * 0` normalizes `-0` to `0`
+  fork test, is-minimum(index-of(inner, '*'), 0)
+    hold
+      back make none
   save name, '__n{st/tested-count}'
   save st/tested-count, add(st/tested-count, 1)
-  save inner, substring(text, char-count(head), subtract(size, 1))
 
   save found
     make tested
@@ -4137,19 +4163,7 @@ task emit-statement
             push(methods, line)
       back 'interface {to-pascal(mask-name)}\<Self = unknown> \{\n{join-texts(methods, '\n')}\n\}'
     case instance
-      link instance-mask
-      link instance-target
-      link instance-methods
-      fork test
-        or st/erased-masks/has(instance-mask)
-          and(facts/inspect-forms/has(instance-target), ts-is-erased-record-type(facts/inspect-forms/get(instance-target)))
-        hold
-          back ''
-      save methods, make list
-      walk instance-methods
-        take method
-        push(methods, to-camel(method))
-      back '// {to-pascal(instance-target)} implements {to-pascal(instance-mask)} \{ {join-texts(methods, ', ')} \}'
+      back ''
     case view
       back emit-zone(node, st, facts)
     miss back ''
@@ -4232,9 +4246,12 @@ task emit-let
       fork test, is-equal(kind, 'string')
         hold
           save primitive, 'string'
-      fork test, or(is-equal(kind, 'number'), is-equal(kind, 'float'))
+      fork test, is-equal(kind, 'number')
         hold
           save primitive, 'number'
+      fork test, is-equal(kind, 'float')
+        hold
+          save primitive, 'float'
       fork test, is-equal(kind, 'boolean')
         hold
           save primitive, 'boolean'
@@ -4518,6 +4535,36 @@ task emit-assign
       save st/writing-target, false
       fork test, is-equal(op, '=')
         hold
+          # Emit idiomatic `i += step` / `i -= step` when `i = i + step` is proven safe
+          sift assign-target
+            case variable
+              link target-variable
+              sift assign-value
+                case binary
+                  link binary-op
+                  link binary-left
+                  link binary-right
+                  save op-symbol, to-text(binary-op)
+                  fork test
+                    and
+                      or(is-equal(op-symbol, '+'), is-equal(op-symbol, '-'))
+                      or(not(integer-division(assign-value)), or(st/unchecked-ints, facts/is-proven(assign-value)))
+                    hold
+                      sift binary-left
+                        case variable
+                          link left-variable
+                          fork test, is-equal(left-variable, target-variable)
+                            hold
+                              sift binary-right
+                                case integer
+                                  link step-value
+                                  fork test, is-minimum(step-value, 0)
+                                    hold
+                                      back '{target} {op-symbol}= {emit-expression(binary-right, 0, st, facts)}'
+                                miss save nothing, 0
+                        miss save nothing, 0
+                miss save nothing, 0
+            miss save nothing, 0
           save value, written-value(assign-target, assign-value, st, facts)
           sift assign-target
             case variable
@@ -5330,10 +5377,42 @@ task emit-match
         push(caught-arms, one)
       fork test, is-above(caught-arms/length, 0)
         hold
+          # Always evaluate non-identifier (or shadowed) exception match subjects once
+          # into a fresh temporary so side-effecting expressions never run per arm.
+          save exception-shadowed, false
+          walk match-cases
+            take arm
+            save matched-arm, get(caught-arms, 0)
+            walk caught-arms
+              take one
+              fork test, is-equal(one/label, arm/label)
+                hold
+                  save matched-arm, one
+                  halt
+            save check-fields, make list
+            walk matched-arm/shared
+              take field
+              push(check-fields, field)
+            walk matched-arm/link
+              take field
+              push(check-fields, field)
+            walk arm-locals(check-fields, arm-binds(arm))
+              take pair
+              fork test, is-equal(to-camel(pair/local), raw)
+                hold
+                  save exception-shadowed, true
+          save bind-caught, or(not(is-identifier(raw)), exception-shadowed)
+          save caught-depth, depth
+          save caught-pad, inner-pad
           save subject, raw
-          fork test, not(is-identifier(raw))
+          save caught-temp, ''
+          fork test, bind-caught
             hold
-              save subject, '({raw})'
+              save caught-temp, '__caught{st/tested-count}'
+              save st/tested-count, add(st/tested-count, 1)
+              save subject, caught-temp
+              save caught-depth, add(depth, 1)
+              save caught-pad, pad(add(caught-depth, 1))
           save out, ''
           save at, 0
           walk match-cases
@@ -5363,8 +5442,8 @@ task emit-match
                     hold
                       save reached, 'link.{to-member(pair/field)}'
                   push lines
-                    '{inner-pad}const {to-camel(pair/local)} = {subject}.{reached}'
-            walk statement-lines(arm/body, depth, st, facts)
+                    '{caught-pad}const {to-camel(pair/local)} = {subject}.{reached}'
+            walk statement-lines(arm/body, caught-depth, st, facts)
               take line
               push(lines, line)
             save opener, ''
@@ -5372,14 +5451,17 @@ task emit-match
               hold
                 save opener, ' else '
             save out
-              '{out}{opener}if ({subject}.form === {json-quote(ts-raised-form(arm/label))}{ts-identity-guard(subject, exception-arm/identity)}) \{\n{join-texts(lines, '\n')}\n{pad(depth)}\}'
+              '{out}{opener}if ({subject}.form === {json-quote(ts-raised-form(arm/label))}{ts-identity-guard(subject, exception-arm/identity)}) \{\n{join-texts(lines, '\n')}\n{pad(caught-depth)}\}'
             save at, add(at, 1)
           sift match-otherwise
             case some
               link other
-              save out, '{out} else {emit-block(other, depth, st, facts)}'
+              save out, '{out} else {emit-block(other, caught-depth, st, facts)}'
             case none
-              save out, '{out} else \{\n{inner-pad}throw {subject}\n{pad(depth)}\}'
+              save out, '{out} else \{\n{caught-pad}throw {subject}\n{pad(caught-depth)}\}'
+          fork test, bind-caught
+            hold
+              back ';\{\n{inner-pad}const {caught-temp} = {raw}\n{inner-pad}{out}\n{pad(depth)}\}'
           back out
       # THE SUBJECT IS EVALUATED ONCE, and a subject that is not already a NAME is
       # bound to one first

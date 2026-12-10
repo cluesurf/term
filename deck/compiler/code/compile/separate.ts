@@ -206,7 +206,7 @@ function restored(
       !Array.isArray(v.files) ||
       !Array.isArray(v.stubs) ||
       typeof v.interfaceHash !== 'string' ||
-      typeof v.roll !== 'object'
+      (v.roll !== undefined && (v.roll === null || typeof v.roll !== 'object'))
     ) {
       return none
     }

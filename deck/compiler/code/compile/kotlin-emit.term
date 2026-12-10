@@ -41,6 +41,7 @@ load @term/base/text
   find char-code-at
   find substring
   find index-of
+  find split
   find to-upper-case
   find replace-all
 
@@ -54,6 +55,7 @@ load ./node
   find type-index
   find match-case
   find generic-param
+  find mask-task
   find expression-type
   find binary-op
   find assign-op
@@ -75,6 +77,7 @@ load ./kotlin-names
   find collect-vars
   find type-mentions
   find sub-self
+  find sub-self-only
   find float-literal
   find is-decimal
   find kotlin-inspect-of
@@ -279,6 +282,14 @@ form kotlin-facts
     like hash
       like text
       like boolean
+  link mask-tasks
+    like hash
+      like text
+      like mask-task
+  link mask-heads
+    like hash
+      like text
+      like list, like generic-param
   link self-results
     like hash
       like text
@@ -560,6 +571,9 @@ form kotlin-state
       like hash
         like number
         like boolean
+  # active labeled return target inside a non-tail suspending closure lambda
+  link closure-return-label, like text
+  link closure-count, like number
 
 task new-kotlin-state
   like kotlin-state
@@ -600,6 +614,8 @@ task new-kotlin-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind closure-return-label, ''
+      bind closure-count, 0
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task kt-is-erased-record-type
@@ -1569,7 +1585,8 @@ task kotlin-type-of
       st
       facts
 
-# a generic type parameter (`like t`), as opposed to a form the program declares
+# a generic type parameter (`like t` or `like value`), as opposed to a form the
+# program declares
 task generic-letter
   take given, like maybe, like type
   take facts, like kotlin-facts
@@ -1587,8 +1604,13 @@ task generic-letter
         case named
           link named-name
           back
-            and and(is-one-letter(named-name), is-equal(type-args(given)/length, 0))
-              not(facts/record-fields/has(named-name))
+            and
+              and
+                or(is-one-letter(named-name), facts/type-parameters/has(named-name))
+                is-equal(type-args(given)/length, 0)
+              and
+                and(not(facts/record-fields/has(named-name)), not(facts/union-forms/has(named-name)))
+                is-equal(kotlin-primitive(named-name), '')
         miss back false
     case none
       back false
@@ -1705,16 +1727,32 @@ task named-type
   save made, make type/named, bind name, name
   back make some, made
 
-# a reused variant's class, which names its spares
+# extract the variant label from a `{form}/{variant}` reuse key
+task reuse-key-variant
+  take reuse-key, like text
+
+  like text
+
+  mark private
+
+  save parts, split(reuse-key, '/')
+
+  fork test, is-minimum(parts/length, 2)
+    hold
+      back get(parts, 1)
+  back reuse-key
+
+# a reused variant's class, which names its spares (keyed by `{form}/{variant}`)
 task spare-class
-  take label, like text
+  take reuse-key, like text
   take facts, like kotlin-facts
 
   like text
 
   mark private
 
-  save reused, facts/reuse-variants/get(label)
+  save reused, facts/reuse-variants/get(reuse-key)
+  save label, reuse-key-variant(reuse-key)
   save cls, class-for(label, named-type(reused/form), facts)
 
   fork test, is-equal(cls, '')
@@ -1956,7 +1994,7 @@ task where-clause
       save parts, make list
       walk fn-generics
         take generic
-        save name, to-upper-case(generic/name)
+        save name, kotlin-pascal(generic/name)
         save needs, generic-needs(generic)
         fork test, and(is-above(needs/length, 1), has-text(named, name))
           hold
@@ -1996,7 +2034,7 @@ task generic-clause
       save declared, make list
       walk fn-generics
         take generic
-        push(declared, to-upper-case(generic/name))
+        push(declared, kotlin-pascal(generic/name))
       save pool, make list
       walk split-letters('T U V W X Y Z A B C')
         take letter
@@ -2034,7 +2072,7 @@ task generic-clause
         save needs, generic-needs(generic)
         fork test, is-equal(needs/length, 1)
           hold
-            save traits/{to-upper-case(generic/name)}, kotlin-pascal(get(needs, 0))
+            save traits/{kotlin-pascal(generic/name)}, kotlin-pascal(get(needs, 0))
       save all, make list
       walk declared
         take one
@@ -2075,7 +2113,7 @@ task split-letters
       save at, add(at, 1)
   back out
 
-# every named type a signature mentions, upper-cased
+# every named type a signature mentions, PascalCased to match Kotlin generic declarations
 task scan-named
   take given, like maybe, like type
   take into, like list, like text
@@ -2088,7 +2126,7 @@ task scan-named
       sift known
         case named
           link named-name
-          add-text(into, to-upper-case(named-name))
+          add-text(into, kotlin-pascal(named-name))
           walk type-args(given)
             take one
             scan-named
@@ -2137,6 +2175,62 @@ task widened-type
 
   back kotlin-type(sub-self(given, target, mask), st, facts)
 
+# a mask-task's own declared type with explicit `self` widened to the mask interface
+task mask-declared-type
+  take given, like maybe, like type
+  take mask, like text
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  back kotlin-type(sub-self-only(given, mask), st, facts)
+
+# an interface method derived directly from a mask's AST `mask-task`, optionally
+# borrowing parameter names from an instance implementation when one exists
+task interface-method-from-task
+  take mask-entry, like mask-task
+  take sample, like maybe, like statement
+  take mask, like text
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  save sample-names, make list
+  sift sample
+    case some
+      link fn
+      sift fn
+        case function
+          link fn-name
+          link fn-params
+          walk fn-params
+            take param
+            push(sample-names, param/name)
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  save rest, make list
+  save at, 0
+  walk mask-entry/signature/params
+    take param
+    fork test, is-above(at, 0)
+      hold
+        save param-label, 'p{at}'
+        fork test, is-below(at, sample-names/length)
+          hold
+            save param-label, get(sample-names, at)
+        save type-text, mask-declared-type(param/type, mask, st, facts)
+        push(rest, '{kotlin-camel(param-label)}: {type-text}')
+    save at, add(at, 1)
+  save result-text, mask-declared-type(mask-entry/signature/result, mask, st, facts)
+  back 'fun {kotlin-camel(mask-entry/name)}({join-texts(rest, ', ')}): {result-text}'
+
 # an interface method requirement: the receiver is the implicit `this`, so the first
 # parameter is dropped
 task interface-method
@@ -2181,8 +2275,33 @@ task interface-method
     case none
       back ''
 
-# an override that delegates to the free implementation, downcasting a
-# receiver-typed parameter back to its form
+# whether a parameter position in a mask's declared signature is self-typed
+task mask-param-is-self
+  take mask, like text
+  take method-name, like text
+  take param-index, like number
+  take param-type, like maybe, like type
+  take target, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  save key, '{mask}:{method-name}'
+  fork test, facts/mask-tasks/has(key)
+    hold
+      save declared, facts/mask-tasks/get(key)
+      fork test, is-below(param-index, declared/signature/params/length)
+        hold
+          save declared-param-type, get(declared/signature/params, param-index)/type
+          back is-equal(named-of(declared-param-type), 'self')
+      back false
+  back and(is-equal(named-of(param-type), target), is-equal(kotlin-primitive(target), ''))
+
+# an override that delegates to the free implementation, safely guarding any
+# self-typed parameter downcast so mixed implementors raise a clear type mismatch
+# instead of an unchecked ClassCastException
 task override-method
   take found, like maybe, like statement
   take target, like text
@@ -2203,23 +2322,6 @@ task override-method
           link fn-params
           link fn-body
           link fn-result
-          save rest, make list
-          save call-args, make list
-          push(call-args, 'this')
-          save at, 0
-          walk fn-params
-            take param
-            fork test, is-above(at, 0)
-              hold
-                push rest
-                  '{kotlin-camel(param/name)}: {widened-type(param/type, target, mask, st, facts)}'
-                fork test, is-equal(named-of(param/type), target)
-                  hold
-                    push call-args
-                      '{kotlin-camel(param/name)} as {kotlin-pascal(target)}'
-                  miss
-                    push(call-args, kotlin-camel(param/name))
-            save at, add(at, 1)
           save method-name, ''
           sift
             read method
@@ -2228,16 +2330,54 @@ task override-method
               save method-name, method-of/name
             case none
               save nothing, 0
-          back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {widened-type(fn-result, target, mask, st, facts)} \{ return {kotlin-camel(fn-name)}({join-texts(call-args, ', ')}) \}'
+          save task-key, '{mask}:{method-name}'
+          save has-declared, facts/mask-tasks/has(task-key)
+          save rest, make list
+          save call-args, make list
+          push(call-args, 'this')
+          save at, 0
+          walk fn-params
+            take param
+            fork test, is-above(at, 0)
+              hold
+                save param-spelled, kotlin-camel(param/name)
+                save param-type-text, ''
+                fork test, has-declared
+                  hold
+                    save declared-task, facts/mask-tasks/get(task-key)
+                    fork test, is-below(at, declared-task/signature/params/length)
+                      hold
+                        save declared-p-type, get(declared-task/signature/params, at)/type
+                        save param-type-text, mask-declared-type(declared-p-type, mask, st, facts)
+                fork test, is-equal(param-type-text, '')
+                  hold
+                    save param-type-text, widened-type(param/type, target, mask, st, facts)
+                push(rest, '{param-spelled}: {param-type-text}')
+                fork test, mask-param-is-self(mask, method-name, at, param/type, target, facts)
+                  hold
+                    save target-pascal, kotlin-pascal(target)
+                    push call-args
+                      '(({param-spelled} as? {target-pascal}) ?: throw IllegalArgumentException("type mismatch in {kotlin-pascal(mask)}.{kotlin-camel(method-name)}: expected {target-pascal}"))'
+                  miss
+                    push(call-args, param-spelled)
+            save at, add(at, 1)
+          save result-type-text, ''
+          fork test, has-declared
+            hold
+              save declared-task, facts/mask-tasks/get(task-key)
+              save result-type-text, mask-declared-type(declared-task/signature/result, mask, st, facts)
+          fork test, is-equal(result-type-text, '')
+            hold
+              save result-type-text, widened-type(fn-result, target, mask, st, facts)
+          back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {result-type-text} \{ return {kotlin-camel(fn-name)}({join-texts(call-args, ', ')}) \}'
         miss back ''
     case none
       back ''
 
 # ---- expressions ----
 # an operand of a `Math.*Exact` call as a Long: an integer literal, a number
-# variable or slot, integer arithmetic and a
-# call to a task the program defines with a body are one already; anything else is
-# widened
+# variable or typed Term member/slot, integer arithmetic and a call to a task
+# the program defines with a body are one already; anything else is widened
 task long-of
   take node, like expression
   take st, like kotlin-state
@@ -2258,12 +2398,14 @@ task long-of
     case member
       link member-target
       link member-name
-      sift
-        read index
-        case some
-          save known, number
-        case none
-          save nothing, 0
+      fork test, number
+        hold
+          save root, root-name(member-target)
+          save is-native-root, and(is-unequal(root, ''), facts/native-aliases/has(root))
+          save is-host-target, kotlin-host-kind(expression-kind(member-target))
+          fork test, and(not(is-native-root), not(is-host-target))
+            hold
+              save known, true
     case binary
       save known, number
     case call
@@ -2592,6 +2734,197 @@ task filled-or-array
       back made
   back to-array(kind, kt-expr(node, st, facts), st)
 
+# whether an expression's type is a non-shared, non-union Kotlin `data class` with
+# at least one field (so `.copy()` exists in Kotlin)
+task has-data-copy
+  take node, like expression
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  save form-name, named-of(expression-type(node))
+
+  fork test, is-equal(form-name, '')
+    hold
+      back false
+  fork test, or(facts/shared-forms/has(form-name), facts/union-forms/has(form-name))
+    hold
+      back false
+  fork test, not(facts/record-fields/has(form-name))
+    hold
+      back false
+  back is-above(facts/record-fields/get(form-name)/length, 0)
+
+# operator precedence for Kotlin infix binary expressions (higher binds tighter)
+task kt-op-precedence
+  take op-text, like text
+
+  like number
+
+  mark private
+
+  fork test, is-equal(op-text, '||')
+    hold
+      back 1
+  fork test, is-equal(op-text, '&&')
+    hold
+      back 2
+  fork test, or(is-equal(op-text, '=='), is-equal(op-text, '!='))
+    hold
+      back 3
+  fork test
+    or or(is-equal(op-text, '\<'), is-equal(op-text, '\>'))
+      or(is-equal(op-text, '\<='), is-equal(op-text, '\>='))
+    hold
+      back 4
+  fork test, or(is-equal(op-text, '+'), is-equal(op-text, '-'))
+    hold
+      back 5
+  fork test
+    or(or(is-equal(op-text, '*'), is-equal(op-text, '/')), is-equal(op-text, '%'))
+    hold
+      back 6
+  back 0
+
+# whether a binary node is emitted as a Kotlin infix operator (vs a helper call)
+task kt-binary-is-infix
+  take node, like expression
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  sift node
+    case binary
+      link binary-op
+      link left
+      link right
+      save op-text, to-text(binary-op)
+      save numbers
+        and is-equal(expression-kind(left), 'number')
+          is-equal(expression-kind(right), 'number')
+      fork test
+        and
+          or(or(is-equal(op-text, '+'), is-equal(op-text, '-')), is-equal(op-text, '*'))
+          and(numbers, and(not(facts/is-proven(node)), not(st/unchecked-ints)))
+        hold
+          back false
+      fork test
+        and or(is-equal(op-text, '/'), is-equal(op-text, '%'))
+          and(numbers, and(not(st/unchecked-ints), not(facts/is-proven(node))))
+        hold
+          back false
+      fork test
+        and
+          or(or(is-equal(op-text, '\<'), is-equal(op-text, '\>')), or(is-equal(op-text, '\<='), is-equal(op-text, '\>=')))
+          and(is-text(expression-type(left)), is-text(expression-type(right)))
+        hold
+          back false
+      fork test, or(is-equal(op-text, '=='), is-equal(op-text, '!='))
+        hold
+          fork test, kt-needs-structural-equal(left, right, st, facts)
+            hold
+              back false
+      back true
+    miss back false
+
+# whether `==`/`!=` between `left` and `right` must route through structural `termEqual`
+task kt-needs-structural-equal
+  take left, like expression
+  take right, like expression
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  save left-kind, expression-kind(left)
+  save right-kind, expression-kind(right)
+  fork test, and(is-equal(left-kind, 'float'), is-equal(right-kind, 'float'))
+    hold
+      back false
+  fork test
+    or and(is-equal(left-kind, 'float'), is-whole(right))
+      and(is-equal(right-kind, 'float'), is-whole(left))
+    hold
+      back false
+  save no-params, make list
+  save left-type, expression-type(left)
+  save right-type, expression-type(right)
+  fork test
+    or
+      and(is-unequal(left-kind, 'float'), holds-float(left-type, no-params, facts/float-forms))
+      and(is-unequal(right-kind, 'float'), holds-float(right-type, no-params, facts/float-forms))
+    hold
+      back true
+  fork test
+    or
+      or(kotlin-host-kind(left-kind), kotlin-host-kind(right-kind))
+      or(generic-letter(left-type, facts), generic-letter(right-type, facts))
+    hold
+      back true
+  save left-name, variable-name-of(left)
+  save right-name, variable-name-of(right)
+  fork test
+    or
+      and(is-unequal(left-name, ''), st/array-names/has(left-name))
+      and(is-unequal(right-name, ''), st/array-names/has(right-name))
+    hold
+      back true
+  back false
+
+# render one child of an infix binary operator, wrapping in parentheses only when
+# needed by Kotlin operator precedence or non-associativity
+task kt-binary-child
+  take child, like expression
+  take parent-op, like text
+  take is-right, like boolean
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  save rendered, kt-operand(child, st, facts)
+  sift child
+    case conditional
+      back '({rendered})'
+    case binary
+      link child-op
+      fork test, not(kt-binary-is-infix(child, st, facts))
+        hold
+          back rendered
+      save child-op-text, to-text(child-op)
+      save parent-prec, kt-op-precedence(parent-op)
+      save child-prec, kt-op-precedence(child-op-text)
+      fork test, or(is-equal(parent-prec, 0), is-equal(child-prec, 0))
+        hold
+          back '({rendered})'
+      fork test, is-below(child-prec, parent-prec)
+        hold
+          back '({rendered})'
+      fork test, is-equal(child-prec, parent-prec)
+        hold
+          # non-associative comparison chains (`a == b == c`) and right-hand non-associative ops (`a - (b - c)`)
+          fork test, or(is-equal(parent-prec, 3), is-equal(parent-prec, 4))
+            hold
+              back '({rendered})'
+          fork test, is-right
+            hold
+              fork test
+                or or(is-equal(parent-op, '-'), is-equal(parent-op, '/'))
+                  or(is-equal(parent-op, '%'), is-unequal(parent-op, child-op-text))
+                hold
+                  back '({rendered})'
+      back rendered
+    miss back rendered
+
 # the text of a string, escaped for a Kotlin literal: a `$` would open a template
 task kotlin-string
   take value, like text
@@ -2673,8 +3006,8 @@ task kt-expr
         hold
           back '{kotlin-camel(variable-name)}.toString()'
       # stored into a field or a make, and written after: the store holds its own
-      # copy (decision 115 2c)
-      fork test, facts/is-store-copy(node)
+      # copy (decision 115 2c), skipping fieldless/shared/union classes that have no `.copy()`
+      fork test, and(facts/is-store-copy(node), has-data-copy(node, facts))
         hold
           back '{kotlin-camel(variable-name)}.copy()'
       back kotlin-camel(variable-name)
@@ -2691,7 +3024,18 @@ task kt-expr
         hold
           needs-add('stop', st)
           back 'termNegate({long-of(operand, st, facts)})'
-      back '{to-text(unary-op)}{kt-operand(operand, st, facts)}'
+      save op-rendered, kt-operand(operand, st, facts)
+      save wrap-unary, false
+      sift operand
+        case binary
+          save wrap-unary, kt-binary-is-infix(operand, st, facts)
+        case conditional
+          save wrap-unary, true
+        miss save nothing, 0
+      fork test, wrap-unary
+        hold
+          back '{to-text(unary-op)}({op-rendered})'
+      back '{to-text(unary-op)}{op-rendered}'
     case binary
       back kt-binary(node, st, facts)
     case call
@@ -2882,11 +3226,11 @@ task kt-binary
             need 'text'
               '(TermText.compare({kt-expr(left, st, facts)}, {kt-expr(right, st, facts)}) {op-text} 0L)'
               st
-      # two values that hold a float compare by IEEE (`termEqual`)
-      save no-params, make list
+      # two values that hold a float, loose `Any?`/generic values, or primitive arrays
+      # compare structurally (`termEqual`)
       fork test
         and or(is-equal(op-text, '=='), is-equal(op-text, '!='))
-          and(is-unequal(expression-kind(left), 'float'), holds-float(expression-type(left), no-params, facts/float-forms))
+          kt-needs-structural-equal(left, right, st, facts)
         hold
           save negate, ''
           fork test, is-equal(op-text, '!=')
@@ -2900,15 +3244,15 @@ task kt-binary
       # `!=` on Double and Long
       # (`fieldNumber(got, "id") == 1L`, term-self-host-001-1867), and every backend
       # compares the two as floats
-      save left-text, kt-operand(left, st, facts)
-      save right-text, kt-operand(right, st, facts)
+      save left-text, kt-binary-child(left, op-text, false, st, facts)
+      save right-text, kt-binary-child(right, op-text, true, st, facts)
       fork test, and(is-equal(expression-kind(left), 'float'), is-whole(right))
         hold
-          save right-text, '({right-text}).toDouble()'
+          save right-text, '({kt-expr(right, st, facts)}).toDouble()'
       fork test, and(is-equal(expression-kind(right), 'float'), is-whole(left))
         hold
-          save left-text, '({left-text}).toDouble()'
-      back '({left-text} {op-text} {right-text})'
+          save left-text, '({kt-expr(left, st, facts)}).toDouble()'
+      back '{left-text} {op-text} {right-text}'
     miss back ''
 
 # ---- calls ----
@@ -3111,12 +3455,46 @@ task kt-call
           back kt-string-call(node, text-op, call-args, st, facts)
         case none
           save nothing, 0
-      # a generic trait-method call lowers to an interface method call on the
-      # receiver
+      # a trait-method call lowers to a direct static helper when the receiver's
+      # concrete type has a known implementation (supporting JVM primitives/stdlib
+      # types cleanly with zero boxing/casts), else an interface method call
       fork test
         and and(named-callee, facts/mask-methods/has(callee-name))
           is-above(call-args/length, 0)
         hold
+          save receiver-node, get(call-args, 0)
+          save receiver-type, expression-type(receiver-node)
+          save receiver-form, named-of(receiver-type)
+          fork test, is-equal(receiver-form, '')
+            hold
+              save rk, kind-of(receiver-type)
+              fork test, is-equal(rk, 'number')
+                hold
+                  save receiver-form, 'number'
+              fork test, is-equal(rk, 'string')
+                hold
+                  save receiver-form, 'text'
+              fork test, is-equal(rk, 'boolean')
+                hold
+                  save receiver-form, 'boolean'
+              fork test, is-equal(rk, 'float')
+                hold
+                  save receiver-form, 'float'
+              fork test, is-equal(rk, 'array')
+                hold
+                  save receiver-form, 'list'
+              fork test, is-equal(rk, 'map')
+                hold
+                  save receiver-form, 'hash'
+          save static-key, '{receiver-form}:{callee-name}'
+          fork test, and(is-unequal(receiver-form, ''), facts/impl-fns/has(static-key))
+            hold
+              sift facts/impl-fns/get(static-key)
+                case function
+                  link impl-name
+                  save all-args, kt-all(call-args, st, facts)
+                  back '{kotlin-camel(impl-name)}({join-texts(all-args, ', ')})'
+                miss save nothing, 0
           save rest, make list
           save at, 0
           walk call-args
@@ -3125,7 +3503,7 @@ task kt-call
               hold
                 push(rest, kt-expr(arg, st, facts))
             save at, add(at, 1)
-          save receiver, kt-expr(get(call-args, 0), st, facts)
+          save receiver, kt-target(receiver-node, st, facts)
           save called
             '{receiver}.{kotlin-camel(callee-name)}({join-texts(rest, ', ')})'
           fork test, facts/self-results/has(callee-name)
@@ -3169,9 +3547,9 @@ task kt-call
         fork test, has-number(fixed-at, at)
           hold
             save kind, fixed-kind-of(element-of(expression-type(arg)), facts)
-        fork test, and(copy-at/has(at), not(is-record(arg)))
+        fork test, and(and(copy-at/has(at), not(is-record(arg))), has-data-copy(arg, facts))
           hold
-            push(rendered, '{kt-expr(arg, st, facts)}.copy()')
+            push(rendered, '{kt-target(arg, st, facts)}.copy()')
           miss
             fork test
               and is-unequal(kind, '')
@@ -3473,18 +3851,31 @@ task kt-collection
       back '{target}.also \{ __l -> __l.add({crossed-at(arg, args, 0, element-of(target-type), facts)}) \}.size.toLong()'
   fork test, is-equal(name, 'pop')
     hold
-      back '{target}.run \{ removeAt(lastIndex) \}'
+      needs-add('exception', st)
+      back '{target}.let \{ __l -> if (__l.isEmpty()) throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a pop of an empty list"), null) else __l.removeAt(__l.lastIndex) \}'
   fork test, or(is-equal(name, 'at'), is-equal(name, 'get'))
     hold
       save idx-text, arg-at(arg, 0)
       save idx-narrow, 'Math.toIntExact({idx-text})'
+      save idx-proven, false
       fork test, is-above(args/length, 0)
         hold
           save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+          save idx-proven
+            or is-proven-int(get(args, 0), st, facts)
+              and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(op/target)))
       fork test, target-unboxed
         hold
-          back '{target}.getLong({idx-narrow})'
-      back '{target}[{idx-narrow}]'
+          fork test, idx-proven
+            hold
+              back '{target}.getLong({idx-narrow})'
+          needs-add('exception', st)
+          back '{target}.let \{ __l -> val __i = {idx-narrow}; if (__i < 0 || __i >= __l.count) throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list read at $__i of $\{__l.count\}"), null) else __l.getLong(__i) \}'
+      fork test, idx-proven
+        hold
+          back '{target}[{idx-narrow}]'
+      needs-add('exception', st)
+      back '{target}.let \{ __l -> val __i = {idx-narrow}; if (__i < 0 || __i >= __l.size) throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a list read at $__i of $\{__l.size\}"), null) else __l[__i] \}'
   fork test, is-equal(name, 'set')
     hold
       save idx-text, arg-at(arg, 0)
@@ -3510,23 +3901,31 @@ task kt-collection
       back '{copy-of(target, longs, st)}.also \{ __l -> __l.addAll({arg-at(arg, 0)}) \}'
   fork test, is-equal(name, 'slice')
     hold
-      save end, 'd.size'
+      save start-long, '0L'
+      fork test, is-above(arg/length, 0)
+        hold
+          save start-long, get(arg, 0)
+      save end-long, '__n'
       fork test, is-above(arg/length, 1)
         hold
-          save end, '({get(arg, 1)}).toInt()'
-      back '{target}.let \{ d -> val x = ({arg-at(arg, 0)}).toInt().coerceIn(0, d.size); val y = ({end}).coerceIn(0, d.size); if (x < y) {copy-of('d.subList(x, y)', longs, st)} else {copy-of('d.subList(0, 0)', longs, st)} \}'
+          save end-long, get(arg, 1)
+      back '{target}.let \{ d -> val __n = d.size.toLong(); val x = ({start-long}).coerceIn(0L, __n).toInt(); val y = ({end-long}).coerceIn(0L, __n).toInt(); if (x < y) {copy-of('d.subList(x, y)', longs, st)} else {copy-of('d.subList(0, 0)', longs, st)} \}'
   fork test, is-equal(name, 'toReversed')
     hold
       back copy-of('{target}.asReversed()', longs, st)
   fork test, is-equal(name, 'join')
     hold
+      save sep-text, '","'
+      fork test, is-above(arg/length, 0)
+        hold
+          save sep-text, get(arg, 0)
       fork test, is-equal(kind-of(element-of(target-type)), 'float')
         hold
           back
             need 'number'
-              '{target}.joinToString({arg-at(arg, 0)}) \{ termNumber(it) \}'
+              '{target}.joinToString({sep-text}) \{ termNumber(it) \}'
               st
-      back '{target}.joinToString({arg-at(arg, 0)})'
+      back '{target}.joinToString({sep-text})'
   fork test, is-equal(name, 'map')
     hold
       back '{target}.mapTo(ArrayList(), {arg-at(arg, 0)})'
@@ -3562,9 +3961,18 @@ task kt-collection
       back '{target}.also \{ __l -> __l.add(0, {arg-at(arg, 0)}) \}.size.toLong()'
   fork test, is-equal(name, 'shift')
     hold
-      back '{target}.removeAt(0)'
+      needs-add('exception', st)
+      back '{target}.let \{ __l -> if (__l.isEmpty()) throw TermException("@term/base", "defect", "Invalid", "", 0L, kotlin.collections.mapOf("thing" to "a shift of an empty list"), null) else __l.removeAt(0) \}'
   fork test, is-equal(name, 'splice')
     hold
+      save start-long, '0L'
+      fork test, is-above(arg/length, 0)
+        hold
+          save start-long, get(arg, 0)
+      save drop-long, '(__n - s.toLong())'
+      fork test, is-above(arg/length, 1)
+        hold
+          save drop-long, get(arg, 1)
       save items, make list
       save at, 0
       walk arg
@@ -3573,10 +3981,14 @@ task kt-collection
           hold
             push(items, one)
         save at, add(at, 1)
-      back '{target}.let \{ __l -> val s = ({arg-at(arg, 0)}).toInt().coerceIn(0, __l.size); val c = ({arg-at(arg, 1)}).toInt().coerceIn(0, __l.size - s); __l.subList(s, s + c).clear(); __l.addAll(s, kotlin.collections.listOf({join-texts(items, ', ')})); 0L \}'
+      save add-part, ''
+      fork test, is-above(items/length, 0)
+        hold
+          save add-part, ' __l.addAll(s, kotlin.collections.listOf({join-texts(items, ', ')}));'
+      back '{target}.let \{ __l -> val __n = __l.size.toLong(); val s = ({start-long}).coerceIn(0L, __n).toInt(); val c = ({drop-long}).coerceIn(0L, __n - s.toLong()).toInt(); if (c > 0) __l.subList(s, s + c).clear();{add-part} __l.size.toLong() \}'
   back ''
 
-# an argument's text, `undefined` past the end as the original's template wrote it
+# an argument's text, `Unit` past the end (never uncompilable `undefined`)
 task arg-at
   take args, like list, like text
   take at, like number
@@ -3588,7 +4000,7 @@ task arg-at
   fork test, is-below(at, args/length)
     hold
       back get(args, at)
-  back 'undefined'
+  back 'Unit'
 
 task copy-of
   take of, like text
@@ -3789,7 +4201,7 @@ task kt-field-value
           fork test, long-list(declared, st, facts)
             hold
               back need('longs', 'mutableLongListOf()', st)
-          back 'mutableListOf<{kotlin-type(make(some, element), st, facts)}\>()'
+          back 'kotlin.collections.mutableListOf<{kotlin-type(make(some, element), st, facts)}\>()'
         case none
           save nothing, 0
   fork test, empty-hash(value)
@@ -3801,7 +4213,7 @@ task kt-field-value
             case map
               link key-type
               link value-type
-              back 'mutableMapOf<{kotlin-type(make(some, key-type), st, facts)}, {kotlin-type(make(some, value-type), st, facts)}\>()'
+              back 'kotlin.collections.mutableMapOf<{kotlin-type(make(some, key-type), st, facts)}, {kotlin-type(make(some, value-type), st, facts)}\>()'
             miss save nothing, 0
         case none
           save nothing, 0
@@ -3834,7 +4246,11 @@ task stray-generic
       fork test
         and
           and(is-equal(type-arguments/length, 0), not(facts/generic-arity/has(named-name)))
-          and(is-one-letter(named-name), not(st/scope-generics/has(to-upper-case(named-name))))
+          and
+            and
+              or(is-one-letter(named-name), facts/type-parameters/has(named-name))
+              and(not(facts/record-fields/has(named-name)), not(facts/union-forms/has(named-name)))
+            and(is-equal(kotlin-primitive(named-name), ''), not(st/scope-generics/has(kotlin-pascal(named-name))))
         hold
           back true
       walk type-arguments
@@ -4007,11 +4423,15 @@ task kt-record
           back 'Unit'
       save cls, class-for(record-name, node-type, facts)
       # a node of a reused variant is built in the spare a pop kept, when there is
-      # one
+      # one (keyed by `{form}/{variant}`)
+      save reuse-owner, named-of(node-type)
+      save reuse-key, '{reuse-owner}/{record-name}'
       save reused-count, subtract(0, 1)
-      fork test, and(is-unequal(cls, ''), facts/reuse-variants/has(record-name))
+      fork test
+        and and(is-unequal(cls, ''), is-unequal(reuse-owner, ''))
+          facts/reuse-variants/has(reuse-key)
         hold
-          save reused-count, facts/reuse-variants/get(record-name)/fields/length
+          save reused-count, facts/reuse-variants/get(reuse-key)/fields/length
       save rebuilt, is-equal(record-fields/length, reused-count)
       save builder, cls
       fork test, rebuilt
@@ -4019,7 +4439,7 @@ task kt-record
           save builder, 'termReuse{cls}'
       # in a task that keeps its own spare: every field computed first, then the
       # spare taken and rebuilt, or a new node
-      fork test, and(rebuilt, has-text(st/spares, record-name))
+      fork test, and(rebuilt, has-text(st/spares, reuse-key))
         hold
           save k, st/spare-temps
           save st/spare-temps, add(k, 1)
@@ -4107,6 +4527,9 @@ task kt-record
                     push(given, '{kotlin-camel(declared/name)} = {empty}')
           fork test, is-equal(given/length, 0)
             hold
+              fork test, form-has-invariant-generic(owner-name, facts)
+                hold
+                  back '{cls}()'
               back cls
           back '{builder}({join-texts(given, ', ')})'
       # a struct: a field the construction leaves out takes its type's empty value,
@@ -4386,6 +4809,14 @@ task kt-target
       fork test, not(is-primary(written))
         hold
           back '({written})'
+    case binary
+      fork test, kt-binary-is-infix(target, st, facts)
+        hold
+          back '({written})'
+    case unary
+      back '({written})'
+    case conditional
+      back '({written})'
     miss save nothing, 0
   back written
 
@@ -4696,31 +5127,55 @@ task kt-closure
       fork test, non-tail
         hold
           save typed, make list
+          save param-types-list, make list
           walk closure-params
             take param
             fork test, kt-is-erased-maybe-type(param/type, facts/inspect-forms, st/erased-vars)
               hold
                 turn next
+            save p-type, kotlin-type(param/type, st, facts)
+            push(param-types-list, p-type)
             push typed
-              '{kotlin-camel(param/name)}: {kotlin-type(param/type, st, facts)}'
+              '{kotlin-camel(param/name)}: {p-type}'
           save result-text, ''
+          save result-type-only, 'Unit'
           sift closure-result
             case some
               link known
-              save result-text, ': {kotlin-type(make(some, known), st, facts)}'
+              save result-type-only, kotlin-type(make(some, known), st, facts)
+              save result-text, ': {result-type-only}'
             case none
               save nothing, 0
+          save outer-return-label, st/closure-return-label
+          fork test, is-async-closure
+            hold
+              # Kotlin forbids `suspend` on anonymous functions (`suspend fun(...)`):
+              # emit a typed `suspend` lambda whose body runs in a labeled `kotlin.run`
+              # so non-tail returns compile via `return@label` cleanly
+              save st/closure-count, add(st/closure-count, 1)
+              save label, '__termClosure{st/closure-count}'
+              save st/closure-return-label, label
+              save lines, make list
+              walk closure-body
+                take one
+                push(lines, kt-statement(one, 2, st, facts))
+              save st/closure-return-label, outer-return-label
+              save st/suspend-context, outer-suspend
+              save st/local-names, outer-locals
+              save header-params, ''
+              fork test, is-above(typed/length, 0)
+                hold
+                  save header-params, ' {join-texts(typed, ', ')} ->'
+              back 'kotlin.run<suspend ({join-texts(param-types-list, ', ')}) -> {result-type-only}\> \{ \{{header-params}\n    kotlin.run {label}@\{\n{join-texts(kept-texts(lines), '\n')}\n    \}\n\} \}'
+          save st/closure-return-label, ''
           save lines, make list
           walk closure-body
             take one
             push(lines, kt-statement(one, 1, st, facts))
+          save st/closure-return-label, outer-return-label
           save st/suspend-context, outer-suspend
           save st/local-names, outer-locals
-          save suspend-prefix, ''
-          fork test, is-async-closure
-            hold
-              save suspend-prefix, 'suspend '
-          back '{suspend-prefix}fun({join-texts(typed, ', ')}){result-text} \{\n{join-texts(kept-texts(lines), '\n')}\n\}'
+          back 'fun({join-texts(typed, ', ')}){result-text} \{\n{join-texts(kept-texts(lines), '\n')}\n\}'
       save names, make list
       walk closure-params
         take param
@@ -5381,29 +5836,65 @@ task kt-statement
         hold
           save st/erased-masks/{mask-name}, true
           back ''
+      # the mask's heads are interface type parameters (`interface Box<Item>`)
+      save head-parts, make list
+      walk mask-heads
+        take head
+        save head-name, kotlin-pascal(head/name)
+        save head-needs, generic-needs(head)
+        fork test, is-equal(head-needs/length, 1)
+          hold
+            push(head-parts, '{head-name} : {kotlin-pascal(get(head-needs, 0))}')
+          miss
+            push(head-parts, head-name)
+      save head-clause, ''
+      fork test, is-above(head-parts/length, 0)
+        hold
+          save head-clause, '\<{join-texts(head-parts, ', ')}\>'
       # the mask's parents are the interfaces it extends (`interface FullAlg :
       # LeftAlg, RightAlg`), so a bound by the
       # mask holds each parent's too (item term-self-host-001-1788)
       save supers, make list
       walk mask-parents
         take parent
-        push(supers, kotlin-pascal(parent/mask))
+        add-text(supers, kotlin-pascal(parent/mask))
       save extends, ''
       fork test, is-above(supers/length, 0)
         hold
           save extends, ' : {join-texts(supers, ', ')}'
       save method-lines, make list
+      save sample-target, ''
       fork test, facts/instance-targets/has(mask-name)
         hold
           save targets, facts/instance-targets/get(mask-name)
           fork test, is-above(targets/length, 0)
             hold
-              save target, get(targets, 0)
+              save sample-target, get(targets, 0)
+      fork test, is-above(mask-tasks/length, 0)
+        hold
+          walk mask-tasks
+            take declared-task
+            save sample-fn, make none
+            fork test, is-unequal(sample-target, '')
+              hold
+                save sample-fn, impl-fn('{sample-target}:{declared-task/name}', facts)
+            save line
+              interface-method-from-task declared-task
+                sample-fn
+                mask-name
+                st
+                facts
+            fork test, is-unequal(line, '')
+              hold
+                push(method-lines, '{pad(add(depth, 1))}{line}')
+        miss
+          fork test, is-unequal(sample-target, '')
+            hold
               walk mask-methods
                 take method
                 save line
-                  interface-method impl-fn('{target}:{method}', facts)
-                    target
+                  interface-method impl-fn('{sample-target}:{method}', facts)
+                    sample-target
                     mask-name
                     st
                     facts
@@ -5412,10 +5903,51 @@ task kt-statement
                     push(method-lines, '{pad(add(depth, 1))}{line}')
       fork test, is-above(method-lines/length, 0)
         hold
-          back 'interface {kotlin-pascal(mask-name)}{extends} \{\n{join-texts(method-lines, '\n')}\n{pad(depth)}\}'
-      back 'interface {kotlin-pascal(mask-name)}{extends} \{\}'
+          back 'interface {kotlin-pascal(mask-name)}{head-clause}{extends} \{\n{join-texts(method-lines, '\n')}\n{pad(depth)}\}'
+      back 'interface {kotlin-pascal(mask-name)}{head-clause}{extends} \{\}'
     case instance
-      back ''
+      link instance-mask
+      link instance-target
+      link instance-methods
+      # JVM primitives and stdlib collections cannot retroactively implement interfaces;
+      # emit Kotlin extension functions delegating to the free implementation helpers
+      save receiver-type, kotlin-primitive(instance-target)
+      fork test, is-equal(instance-target, 'bytes')
+        hold
+          save receiver-type, 'ByteArray'
+      fork test, is-equal(receiver-type, '')
+        hold
+          back ''
+      save ext-lines, make list
+      walk instance-methods
+        take method-name
+        sift impl-fn('{instance-target}:{method-name}', facts)
+          case some
+            link fn
+            sift fn
+              case function
+                link fn-name
+                link fn-params
+                link fn-body
+                link fn-result
+                save rest, make list
+                save call-args, make list
+                push(call-args, 'this')
+                save at, 0
+                walk fn-params
+                  take param
+                  fork test, is-above(at, 0)
+                    hold
+                      save param-spelled, kotlin-camel(param/name)
+                      push(rest, '{param-spelled}: {kotlin-type(param/type, st, facts)}')
+                      push(call-args, param-spelled)
+                  save at, add(at, 1)
+                push ext-lines
+                  'fun {receiver-type}.{kotlin-camel(method-name)}({join-texts(rest, ', ')}): {kotlin-type(fn-result, st, facts)} = {kotlin-camel(fn-name)}({join-texts(call-args, ', ')})'
+              miss save nothing, 0
+          case none
+            save nothing, 0
+      back join-texts(ext-lines, '\n')
     case hold
       back ''
     case native
@@ -5750,11 +6282,12 @@ task kt-let
                       save held, 'var'
                   back '{held} {spelled-name} = {kt-expr(let-init, st, facts)} as {kotlin-type(let-type, st, facts)}'
             miss save nothing, 0
-      # a second name for a record one of the two is written through: its own copy
+      # a second name for a record one of the two is written through: its own copy,
+      # skipping fieldless/shared/union classes that have no Kotlin `.copy()`
       save init-text, ''
-      fork test, facts/copy-of-let(node)
+      fork test, and(facts/copy-of-let(node), has-data-copy(let-init, facts))
         hold
-          save init-text, '{kt-expr(let-init, st, facts)}.copy()'
+          save init-text, '{kt-target(let-init, st, facts)}.copy()'
         miss
           save init-text, kt-expr(let-init, st, facts)
       # `var` only for a binding something reassigns; at module level, the declared
@@ -6051,6 +6584,11 @@ task kt-return
 
   mark private
 
+  save ret-word, 'return'
+  fork test, is-unequal(st/closure-return-label, '')
+    hold
+      save ret-word, 'return@{st/closure-return-label}'
+
   sift node
     case return
       link return-value
@@ -6088,12 +6626,14 @@ task kt-return
                 and(and(unknown-value, is-call-value(returned, facts)), is-generic)
                 hold
                   save cast, ' as {kotlin-type(st/current-result, st, facts)}'
-          back 'return {kt-expr(returned, st, facts)}{cast}'
+          back '{ret-word} {kt-expr(returned, st, facts)}{cast}'
         case none
-          fork test, is-equal(kind-of(st/current-result), 'unknown')
+          fork test
+            or is-equal(kind-of(st/current-result), 'unknown')
+              is-unequal(st/closure-return-label, '')
             hold
-              back 'return Unit'
-          back 'return'
+              back '{ret-word} Unit'
+          back ret-word
     miss back ''
 
 # ---- loops ----
@@ -6684,13 +7224,15 @@ task kt-match
             hold
               save opener, 'when'
           back 'kotlin.run \{\n{pad(add(depth, 1))}val {held}: Any? = {subject-text}\n{pad(add(depth, 1))}{opener} \{\n{join-texts(arms, '\n')}\n{pad(add(depth, 1))}\}\n{pad(depth)}\}'
-      # a fork case over a caught TermException: `when` on `form`, the record
-      # recovered from `base` by its form
+      # a fork case over a caught TermException: bind carrier once so expressions
+      # are never re-evaluated, then `when` on `form` with guarded `as?` recovery
       save caught-list, read exception-arms
       fork test, is-above(caught-list/length, 0)
         hold
           save caught-arms, caught-list
-          save carrier, kt-expr(match-subject, st, facts)
+          save carrier-expr, kt-expr(match-subject, st, facts)
+          save st/match-count, add(st/match-count, 1)
+          save carrier, '__carrier{st/match-count}'
           save arms, make list
           walk match-cases
             take arm
@@ -6722,6 +7264,16 @@ task kt-match
             save body-text, kt-block(arm/body, add(depth, 2), st, facts)
             save read-names, names-in(block-handles(arm/body))
             save lines, make list
+            save needs-raised, false
+            walk arm-locals(fields, arm-binds(arm))
+              take bound
+              fork test, and(has-text(read-names, bound/local), has-text(link-names, bound/field))
+                hold
+                  save needs-raised, true
+            fork test, needs-raised
+              hold
+                push lines
+                  '{pad(add(depth, 2))}val __raised = ({carrier}.base as? {kotlin-pascal(arm/label)}) ?: throw {carrier}'
             walk arm-locals(fields, arm-binds(arm))
               take bound
               fork test, has-text(read-names, bound/local)
@@ -6729,7 +7281,7 @@ task kt-match
                   fork test, has-text(link-names, bound/field)
                     hold
                       push lines
-                        '{pad(add(depth, 2))}val {kotlin-camel(bound/local)} = ({carrier}.base as {kotlin-pascal(arm/label)}).link.{kotlin-camel(bound/field)}'
+                        '{pad(add(depth, 2))}val {kotlin-camel(bound/local)} = __raised.link.{kotlin-camel(bound/field)}'
                     miss
                       push lines
                         '{pad(add(depth, 2))}val {kotlin-camel(bound/local)} = {carrier}.{kotlin-camel(bound/field)}'
@@ -6741,7 +7293,7 @@ task kt-match
           # subject, so an arm tests the identity beside `form` (item 1942)
           push arms
             else-arm(match-otherwise, add(depth, 1), ' throw {carrier} ', st, facts)
-          back 'when \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+          back 'val {carrier} = {carrier-expr}\n{pad(depth)}when \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
       save booleans, is-above(match-cases/length, 0)
       walk match-cases
         take arm
@@ -6768,10 +7320,22 @@ task kt-match
           push(arms, else-arm(match-otherwise, add(depth, 1), '', st, facts))
           save subject-text, kt-expr(match-subject, st, facts)
           back 'when ({subject-text}) \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
-      # an exhaustive `when` on the sealed type, the subject bound to a local first
-      # unless it is a name
+      # an exhaustive `when` on the sealed type: bind subject to an immutable local
+      # `val` whenever it is not a proven-immutable local `val` (mutable `var` and
+      # module-level globals break Kotlin smart casts)
       save subject-expr, kt-expr(match-subject, st, facts)
-      save stable, is-variable(match-subject)
+      save subject-var-name, variable-name-of(match-subject)
+      save stable, false
+      fork test, and(is-variable(match-subject), is-local(subject-var-name, st))
+        hold
+          sift st/fn-assigned
+            case some
+              link assigned-list
+              fork test, not(has-text(assigned-list, subject-var-name))
+                hold
+                  save stable, true
+            case none
+              save nothing, 0
       save subject-name, subject-expr
       fork test, not(stable)
         hold
@@ -6782,8 +7346,11 @@ task kt-match
       fork test, is-unequal(subject-form-name, '')
         hold
           save subject-form, form-named(subject-form-name, facts)
+      save subject-invariant-generic, form-has-invariant-generic(subject-form-name, facts)
       save by-identity, false
-      fork test, and(not(booleans), is-unequal(subject-form-name, ''))
+      fork test
+        and and(not(booleans), is-unequal(subject-form-name, ''))
+          not(subject-invariant-generic)
         hold
           walk match-cases
             take arm
@@ -6802,23 +7369,36 @@ task kt-match
         fork test, is-equal(cls, '')
           hold
             save cls, kotlin-pascal(arm/label)
-        # a node taken from its slot, of a reused variant: once the arm's first
-        # statement has written the slot back,
-        # nothing holds the node, so its links are cleared and it is kept as the
-        # variant's spare
+        # a node taken from its slot, of a reused variant: emit the spare reset ONLY
+        # after verifying arm/body[0] does not exit and NO later statement in arm/body
+        # reads `subject` (never clobbering a live subject)
         save spare, make list
+        save reuse-key, '{subject-form-name}/{arm/label}'
         fork test
           and and(stable, is-unequal(subject-form-name, ''))
             is-above(arm/body/length, 0)
           hold
-            fork test, is-taken-here(match-subject, st, facts)
+            save rest-part-check, make list
+            save check-at, 0
+            walk arm/body
+              take one
+              fork test, is-above(check-at, 0)
+                hold
+                  push(rest-part-check, one)
+              save check-at, add(check-at, 1)
+            save first-exits, statement-exits(get(arm/body, 0))
+            save rest-reads-subject
+              has-text(names-in(block-handles(rest-part-check)), subject-var-name)
+            fork test
+              and and(not(first-exits), not(rest-reads-subject))
+                is-taken-here(match-subject, st, facts)
               hold
-                fork test, facts/reuse-variants/has(arm/label)
+                fork test, facts/reuse-variants/has(reuse-key)
                   hold
-                    save reused, facts/reuse-variants/get(arm/label)
+                    save reused, facts/reuse-variants/get(reuse-key)
                     fork test, is-equal(reused/form, subject-form-name)
                       hold
-                        fork test, has-text(st/spares, arm/label)
+                        fork test, has-text(st/spares, reuse-key)
                           hold
                             push spare
                               '{pad(add(depth, 2))}__spare{cls} = {subject-name}'
@@ -6907,8 +7487,15 @@ task kt-match
         walk added
           take local
           st/local-names/delete(local)
-        # a field-less case is one `object`, so it is that object by identity
+        # a field-less case is one `object` (tested by identity) unless its sealed
+        # class has invariant generic parameters, in which case it is a generic class
         save test, 'is {cls}'
+        fork test, and(subject-invariant-generic, fieldless-case(subject-form, arm/label))
+          hold
+            save inv-count, form-invariant-generic-count(subject-form-name, facts)
+            fork test, is-above(inv-count, 0)
+              hold
+                save test, 'is {cls}\<{stars(inv-count)}\>'
         fork test, by-identity
           hold
             fork test, fieldless-case(subject-form, arm/label)
@@ -6968,6 +7555,94 @@ task is-taken-here
     case none
       back false
 
+# whether a statement exits control flow directly (return/throw/exit/break/continue)
+task statement-exits
+  take node, like statement
+
+  like boolean
+
+  mark private
+
+  sift node
+    case return
+      back true
+    case throw
+      back true
+    case exit
+      back true
+    case break
+      back true
+    case continue
+      back true
+    miss back false
+
+# whether every live path through a Kotlin statement block statically terminates
+# (return / throw / exit), so Kotlin does not need a trailing unreachable throw
+task kt-block-terminates
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case return
+        back true
+      case throw
+        back true
+      case exit
+        back true
+      case if
+        link if-branches
+        link if-otherwise
+        sift if-otherwise
+          case some
+            link other
+            save all-end, kt-block-terminates(other)
+            walk if-branches
+              take branch
+              fork test, not(kt-block-terminates(branch/body))
+                hold
+                  save all-end, false
+            fork test, all-end
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link match-subject
+        link match-cases
+        link match-otherwise
+        save is-closed, read closed
+        save has-exc, is-above(read(exception-arms)/length, 0)
+        save has-other, false
+        save other-ends, false
+        sift match-otherwise
+          case some
+            link other
+            save has-other, true
+            save other-ends, kt-block-terminates(other)
+          case none
+            save nothing, 0
+        fork test, or(or(has-other, is-closed), has-exc)
+          hold
+            save all-end, true
+            fork test, and(has-other, not(other-ends))
+              hold
+                save all-end, false
+            walk match-cases
+              take arm
+              fork test, not(kt-block-terminates(arm/body))
+                hold
+                  save all-end, false
+            fork test, all-end
+              hold
+                back true
+      miss save nothing, 0
+  back false
+
 # ---- tasks ----
 task kt-function
   take node, like statement
@@ -7010,8 +7685,10 @@ task kt-function
         take generic
         fork test, not(fn-erased-vars/has(generic/name))
           hold
-            save scope/{to-upper-case(generic/name)}, true
+            save scope/{kotlin-pascal(generic/name)}, true
       save st/scope-generics, scope
+      save outer-return-label, st/closure-return-label
+      save st/closure-return-label, ''
       save st/local-names, text-flags()
       walk fn-params
         take param
@@ -7153,13 +7830,14 @@ task kt-function
             hold
               save result-type, make some, make type/unknown
       save st/current-result, result-type
-      # a valued task whose body ends in branching that returns from every live
-      # path: the fall-through throws
+      # a valued task whose body ends in branching that may fall through throws;
+      # skip emitting dead unreachable throws when every path statically terminates
       save unreachable, ''
       save count, fn-body/length
       fork test
-        and is-above(count, 0)
-          and(is-unequal(result-kind, ''), is-unequal(result-kind, 'unit'))
+        and
+          and(is-above(count, 0), and(is-unequal(result-kind, ''), is-unequal(result-kind, 'unit')))
+          not(kt-block-terminates(fn-body))
         hold
           sift get(fn-body, subtract(count, 1))
             case if
@@ -7201,6 +7879,7 @@ task kt-function
       save st/scope-fn, outer-scope
       save st/carrier-locals, outer-carriers
       save st/erased-vars, previous-erased-vars
+      save st/closure-return-label, outer-return-label
       # a task whose every self call is a tail call is `tailrec`
       save inline, facts/inline-tasks/has(fn-name)
       save prefix, ''
@@ -7559,10 +8238,154 @@ task collect-local-numeric-unboxing
       save at, add(at, 1)
 
 # ---- forms ----
-# a field's type in a variant, as its array where it is held as one; where T stands
-# inside another type, its variance is
-# asserted, since a variant's class is `out T` and a list the variant holds is
-# invariant
+# whether `param` appears ONLY in sound Kotlin covariant positions inside `given`:
+# `MutableList<E>`, `MutableMap<K, V>`, `Array<E>`, contravariant function inputs,
+# and invariant generic forms require `param` to be invariant (never `out T`)
+task kt-type-param-covariant
+  take given, like type
+  take param, like text
+  take owner-form, like text
+  take owner-params, like list, like text
+  take position, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link named-name
+      fork test, is-equal(named-name, param)
+        hold
+          back is-equal(position, 'out')
+      save t-args, type-args(make(some, given))
+      fork test, is-equal(t-args/length, 0)
+        hold
+          back true
+      save at, 0
+      walk t-args
+        take arg
+        save child-pos, 'inv'
+        # direct self-recursion at the same parameter index preserves variance
+        fork test
+          and is-equal(named-name, owner-form)
+            and(is-below(at, owner-params/length), is-equal(get(owner-params, at), param))
+          hold
+            save child-pos, position
+        fork test
+          not(kt-type-param-covariant(arg, param, owner-form, owner-params, child-pos, facts))
+          hold
+            back false
+        save at, add(at, 1)
+      back true
+    case array
+      link element
+      # Kotlin `MutableList<E>` and `Array<E>` are invariant in `E`
+      back not(type-mentions(make(some, element), param))
+    case map
+      link key-type
+      link value-type
+      # Kotlin `MutableMap<K, V>` is invariant in both `K` and `V`
+      back
+        and not(type-mentions(make(some, key-type), param))
+          not(type-mentions(make(some, value-type), param))
+    case function
+      link fn-params
+      link fn-result
+      save flipped, 'inv'
+      fork test, is-equal(position, 'out')
+        hold
+          save flipped, 'in'
+        miss
+          fork test, is-equal(position, 'in')
+            hold
+              save flipped, 'out'
+      walk fn-params
+        take one
+        fork test
+          not(kt-type-param-covariant(one, param, owner-form, owner-params, flipped, facts))
+          hold
+            back false
+      back kt-type-param-covariant(fn-result, param, owner-form, owner-params, position, facts)
+    miss back true
+
+# whether `param` of a union `record-type` is genuinely covariant across all variants
+task kt-param-covariant-in-node
+  take node, like statement
+  take param, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  sift node
+    case record-type
+      link rt-name
+      link rt-params
+      link rt-indices
+      link rt-fields
+      link rt-variants
+      save erased-vars, kt-erased-vars-of-indices(rt-indices, facts/inspect-forms)
+      walk rt-variants
+        take variant
+        walk variant/fields
+          take field
+          fork test, kt-is-erased-type(field/type, facts/inspect-forms, erased-vars)
+            hold
+              turn next
+          fork test
+            not(kt-type-param-covariant(field/type, param, rt-name, rt-params, 'out', facts))
+            hold
+              back false
+      back true
+    miss back false
+
+# count how many generic parameters of a union form are invariant (cannot be `out`)
+task form-invariant-generic-count
+  take form-name, like text
+  take facts, like kotlin-facts
+
+  like number
+
+  mark private
+
+  fork test, or(is-equal(form-name, ''), not(facts/inspect-forms/has(form-name)))
+    hold
+      back 0
+  save node, facts/inspect-forms/get(form-name)
+  sift node
+    case record-type
+      link rt-name
+      link rt-params
+      link rt-indices
+      link rt-fields
+      link rt-variants
+      fork test, or(is-equal(rt-variants/length, 0), is-equal(rt-params/length, 0))
+        hold
+          back 0
+      save count, 0
+      walk rt-params
+        take param
+        fork test, not(kt-param-covariant-in-node(node, param, facts))
+          hold
+            save count, add(count, 1)
+      back count
+    miss back 0
+
+task form-has-invariant-generic
+  take form-name, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  back is-above(form-invariant-generic-count(form-name, facts), 0)
+
+# a field's type in a variant, as its array where it is held as one (no `@UnsafeVariance`
+# injection: variance is checked soundly on the enclosing sealed/variant class)
 task variant-field-type
   take variant-name, like text
   take field-name, like text
@@ -7593,12 +8416,6 @@ task variant-field-type
               link element
               save written, 'Array<{kotlin-type(make(some, element), st, facts)}\>'
             miss save nothing, 0
-  fork test, or(contains-text(written, '\<'), contains-text(written, '->'))
-    hold
-      walk own
-        take param
-        save upper, to-upper-case(param)
-        save written, replace-word(written, upper, '@UnsafeVariance {upper}')
   back written
 
 task stars
@@ -7663,13 +8480,53 @@ task kt-record-type
           save generics, ''
           fork test, is-above(param-count, 0)
             hold
-              save outs, make list
+              save param-decls, make list
               walk rt-params
                 take param
-                push(outs, 'out {to-upper-case(param)}')
-              save generics, '\<{join-texts(outs, ', ')}\>'
+                save param-pascal, kotlin-pascal(param)
+                fork test, kt-param-covariant-in-node(node, param, facts)
+                  hold
+                    push(param-decls, 'out {param-pascal}')
+                  miss
+                    push(param-decls, param-pascal)
+              save generics, '\<{join-texts(param-decls, ', ')}\>'
+          # wire mask conformances into `sealed class` headers (do not skip them!)
+          save sealed-impls, make list
+          fork test, facts/conformances/has(rt-name)
+            hold
+              save sealed-impls, facts/conformances/get(rt-name)
+          save sealed-supers, make list
+          save sealed-methods, make list
+          save seen-methods, text-flags()
+          walk sealed-impls
+            take impl
+            add-text(sealed-supers, kotlin-pascal(impl/mask))
+            walk impl/methods
+              take method
+              fork test, not(seen-methods/has(method))
+                hold
+                  save line
+                    override-method impl-fn('{rt-name}:{method}', facts)
+                      rt-name
+                      impl/mask
+                      st
+                      facts
+                  fork test, is-unequal(line, '')
+                    hold
+                      save seen-methods/{method}, true
+                      push(sealed-methods, '{pad(add(depth, 1))}{line}')
+          save sealed-header, 'sealed class {form-name}{generics}'
+          fork test, is-above(sealed-supers/length, 0)
+            hold
+              fork test, is-above(sealed-methods/length, 0)
+                hold
+                  save sealed-header
+                    'sealed class {form-name}{generics} : {join-texts(sealed-supers, ', ')} \{\n{join-texts(sealed-methods, '\n')}\n{pad(depth)}\}'
+                miss
+                  save sealed-header
+                    'sealed class {form-name}{generics} : {join-texts(sealed-supers, ', ')}'
           save lines, make list
-          push(lines, 'sealed class {form-name}{generics}')
+          push(lines, sealed-header)
           walk rt-variants
             take variant
             save kept-vfields, make list
@@ -7695,7 +8552,7 @@ task kt-record-type
                 save own-count, 0
                 walk rt-params
                   take param
-                  save mentioned, false
+                  save mentioned, not(kt-param-covariant-in-node(node, param, facts))
                   walk variant/fields
                     take field
                     fork test, kt-is-erased-type(field/type, facts/inspect-forms, erased-vars)
@@ -7716,17 +8573,18 @@ task kt-record-type
                     hold
                       save kept-vcount, add(kept-vcount, 1)
                 save own-stars, ''
-                fork test
-                  and(is-above(kept-vcount, 0), is-above(own-count, 0))
+                fork test, is-above(own-count, 0)
                   hold
-                    save own-stars, '\<{stars(own-count)}\>'
+                    fork test, or(is-above(kept-vcount, 0), form-has-invariant-generic(rt-name, facts))
+                      hold
+                        save own-stars, '\<{stars(own-count)}\>'
                 push cases
                   '{pad(2)}is {cls}{own-stars} -> {json-quote(tag-text(variant/name))}'
               push lines
                 'val {form-name}{star}.termTag: String\n{pad(1)}get() = when (this) \{\n{join-texts(cases, '\n')}\n{pad(1)}\}'
           back join-texts(lines, '\n')
-      # a field nothing in the program reassigns is a `val`; a list of integers the
-      # record owns is the `TermLongs` it is
+      # a field nothing in the program reassigns is a `val` (scoped by `{form}/{field}`);
+      # a list of integers the record owns is the `TermLongs` it is
       save field-texts, make list
       save field-names, make list
       walk rt-fields
@@ -7735,7 +8593,9 @@ task kt-record-type
           hold
             turn next
         save held, 'val'
-        fork test, facts/assigned-fields/has(field/name)
+        fork test
+          or facts/assigned-fields/has('{rt-name}/{field/name}')
+            facts/assigned-fields/has(field/name)
           hold
             save held, 'var'
         save spelled, ''
@@ -7750,11 +8610,11 @@ task kt-record-type
       save generics, ''
       fork test, is-above(param-count, 0)
         hold
-          save uppers, make list
+          save param-pascals, make list
           walk rt-params
             take param
-            push(uppers, to-upper-case(param))
-          save generics, '\<{join-texts(uppers, ', ')}\>'
+            push(param-pascals, kotlin-pascal(param))
+          save generics, '\<{join-texts(param-pascals, ', ')}\>'
       save is-shared, read shared
       save has-fields, is-above(field-texts/length, 0)
       save fieldless, and(not(has-fields), not(is-shared))
@@ -7804,10 +8664,10 @@ task kt-record-type
       save supers, make list
       walk impls
         take impl
-        push(supers, kotlin-pascal(impl/mask))
+        add-text(supers, kotlin-pascal(impl/mask))
       fork test, floaty
         hold
-          push(supers, 'TermValued')
+          add-text(supers, 'TermValued')
       save members, make list
       fork test, fieldless
         hold
@@ -7817,19 +8677,23 @@ task kt-record-type
       walk float-equality
         take line
         push(members, line)
+      save seen-record-methods, text-flags()
       walk impls
         take impl
         walk impl/methods
           take method
-          save line
-            override-method impl-fn('{rt-name}:{method}', facts)
-              rt-name
-              impl/mask
-              st
-              facts
-          fork test, is-unequal(line, '')
+          fork test, not(seen-record-methods/has(method))
             hold
-              push(members, '{pad(add(depth, 1))}{line}')
+              save line
+                override-method impl-fn('{rt-name}:{method}', facts)
+                  rt-name
+                  impl/mask
+                  st
+                  facts
+              fork test, is-unequal(line, '')
+                hold
+                  save seen-record-methods/{method}, true
+                  push(members, '{pad(add(depth, 1))}{line}')
       back '{decl} : {join-texts(supers, ', ')} \{\n{join-texts(members, '\n')}\n{pad(depth)}\}'
     miss back ''
 
@@ -7851,9 +8715,10 @@ task variant-class-name
           back by-owner/get(form-name)
   back '{kotlin-pascal(form-name)}{kotlin-pascal(variant-name)}'
 
-# one case of a form with cases: a data class carrying only the generics its own
-# fields mention, the rest `Nothing`, or
-# an `object` for a case with no fields
+# one case of a form with cases: a data class carrying the generics its own fields
+# mention (plus any invariant parent generics), the covariant unused ones `Nothing`,
+# or an `object` for a case with no fields (or generic `class` if parent has
+# invariant generics)
 task kt-variant-class
   take form-node, like statement
   take variant-name, like text
@@ -7873,9 +8738,14 @@ task kt-variant-class
       save form-name, kotlin-pascal(rt-name)
       save own, make list
       save super-parts, make list
+      save invariant-params, make list
       walk rt-params
         take param
-        save mentioned, false
+        save is-cov, kt-param-covariant-in-node(form-node, param, facts)
+        fork test, not(is-cov)
+          hold
+            push(invariant-params, param)
+        save mentioned, not(is-cov)
         walk variant-fields
           take field
           fork test
@@ -7887,7 +8757,7 @@ task kt-variant-class
         fork test, mentioned
           hold
             push(own, param)
-            push(super-parts, to-upper-case(param))
+            push(super-parts, kotlin-pascal(param))
           miss
             push(super-parts, 'Nothing')
       save super-args, ''
@@ -7896,6 +8766,14 @@ task kt-variant-class
           save super-args, '\<{join-texts(super-parts, ', ')}\>'
       fork test, is-equal(variant-fields/length, 0)
         hold
+          fork test, is-above(invariant-params/length, 0)
+            hold
+              save inv-decls, make list
+              walk invariant-params
+                take param
+                push(inv-decls, kotlin-pascal(param))
+              save inv-stars, '\<{stars(invariant-params/length)}\>'
+              back 'class {cls}\<{join-texts(inv-decls, ', ')}\> : {form-name}{super-args}() \{\n{pad(1)}override fun equals(other: Any?): Boolean = other is {cls}{inv-stars}\n{pad(1)}override fun hashCode(): Int = {json-quote(cls)}.hashCode()\n{pad(1)}override fun toString(): String = "{cls}"\n\}'
           save object-super, ''
           fork test, is-above(rt-params/length, 0)
             hold
@@ -7908,14 +8786,20 @@ task kt-variant-class
       save generic-decl, ''
       fork test, is-above(own/length, 0)
         hold
-          save outs, make list
+          save param-decls, make list
           walk own
             take param
-            push(outs, 'out {to-upper-case(param)}')
-          save generic-decl, '\<{join-texts(outs, ', ')}\>'
-      # a reused variant's fields are written when its spare is rebuilt
+            save param-pascal, kotlin-pascal(param)
+            fork test, kt-param-covariant-in-node(form-node, param, facts)
+              hold
+                push(param-decls, 'out {param-pascal}')
+              miss
+                push(param-decls, param-pascal)
+          save generic-decl, '\<{join-texts(param-decls, ', ')}\>'
+      # a reused variant's fields are written when its spare is rebuilt (keyed by `{form}/{variant}`)
       save held, 'val'
-      fork test, facts/reuse-variants/has(variant-name)
+      save reuse-key, '{rt-name}/{variant-name}'
+      fork test, facts/reuse-variants/has(reuse-key)
         hold
           save held, '@JvmField var'
       save field-texts, make list
@@ -7951,13 +8835,13 @@ task kt-variant-class
             save float-case, true
       save printed
         '{pad(1)}override fun toString(): String = "{cls}({join-texts(printed-parts, ', ')})"'
+      save own-stars, ''
+      fork test, is-above(own/length, 0)
+        hold
+          save own-stars, '\<{stars(own/length)}\>'
       save body, ''
       fork test, float-case
         hold
-          save own-stars, ''
-          fork test, is-above(own/length, 0)
-            hold
-              save own-stars, '\<{stars(own/length)}\>'
           save members, float-members('{cls}{own-stars}', names, 0, st)
           fork test, any-array
             hold
@@ -7975,7 +8859,7 @@ task kt-variant-class
                     save hashed, '31 * ({hashed}) + {part}'
                 save at, add(at, 1)
               save body
-                ' \{\n{pad(1)}override fun equals(other: Any?): Boolean = other is {cls} && {join-texts(equal-parts, ' && ')}\n{pad(1)}override fun hashCode(): Int = {hashed}\n{pad(1)}override fun toString(): String = "{cls}({join-texts(printed-parts, ', ')})"\n\}'
+                ' \{\n{pad(1)}override fun equals(other: Any?): Boolean = other is {cls}{own-stars} && {join-texts(equal-parts, ' && ')}\n{pad(1)}override fun hashCode(): Int = {hashed}\n{pad(1)}override fun toString(): String = "{cls}({join-texts(printed-parts, ', ')})"\n\}'
       save valued, ''
       fork test, float-case
         hold

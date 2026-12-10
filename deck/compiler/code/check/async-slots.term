@@ -50,79 +50,193 @@ load ../compile/node-rewrite
   find rewrite-program
   find rewrite-rule
 
+task merge-flag-lists
+  take existing, like list, like boolean
+  take incoming, like list, like boolean
+
+  like list, like boolean
+
+  mark private
+
+  save out, make list
+  save limit, existing/length
+  fork test, is-above(incoming/length, limit)
+    hold
+      save limit, incoming/length
+  save index, 0
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      save flag, false
+      fork test, and(is-below(index, existing/length), get(existing, index))
+        hold
+          save flag, true
+      fork test, and(is-below(index, incoming/length), get(incoming, index))
+        hold
+          save flag, true
+      push(out, flag)
+      save index, add(index, 1)
+  back out
+
 task async-slots
   take program, like list, like statement
 
   like list, like statement
 
-  # by task name: where its last definition stands, and each parameter's slot, an
-  # async task or a list of them
-  save last-at, make hash
+  # by task name: each parameter's slot, an async task or a list of them, merged
+  # across overloads so earlier definitions are never clobbered
   save slots, make hash
   save item-slots, make hash
 
   walk program
     take one
-    take at
     sift one
       case function
-        save last-at/{name}, at
         save slot-flags, make list
         save item-flags, make list
         walk params
           take param
           push(slot-flags, is-async-task(param/type))
           push(item-flags, is-async-task(item-of(param/type)))
-        save slots/{name}, slot-flags
-        save item-slots/{name}, item-flags
-      # a record field that is `like task / mark async`, keyed `<form>/<field>` (a
-      # case's fields by the case's name),
-      # which no task name can be: a task literal bound to it in a `make` is made
-      # async (term/compiler decision 006)
+        fork test, slots/has(name)
+          hold
+            save slots/{name}, merge-flag-lists(slots/get(name), slot-flags)
+          miss
+            save slots/{name}, slot-flags
+        fork test, item-slots/has(name)
+          hold
+            save item-slots/{name}, merge-flag-lists(item-slots/get(name), item-flags)
+          miss
+            save item-slots/{name}, item-flags
+      # a record field that is `like task / mark async` or `like list, like task / mark async`,
+      # keyed `<form>/<field>` (a case's fields by the case's name)
       case record-type
         walk fields
           take field
+          save field-key, '{name}/{field/name}'
           fork test, is-async-task(make(some, field/type))
             hold
               save field-flag, make list
               push(field-flag, true)
-              save field-key, '{name}/{field/name}'
               save slots/{field-key}, field-flag
+          fork test, is-async-task(item-of(make(some, field/type)))
+            hold
+              save field-item-flag, make list
+              push(field-item-flag, true)
+              save item-slots/{field-key}, field-item-flag
         walk variants
           take variant
           walk variant/fields
             take field
+            save field-key, '{variant/name}/{field/name}'
             fork test, is-async-task(make(some, field/type))
               hold
                 save field-flag, make list
                 push(field-flag, true)
-                save field-key, '{variant/name}/{field/name}'
                 save slots/{field-key}, field-flag
+            fork test, is-async-task(item-of(make(some, field/type)))
+              hold
+                save field-item-flag, make list
+                push(field-item-flag, true)
+                save item-slots/{field-key}, field-item-flag
       miss turn next
   save out, make list
 
   walk program
     take one
-    take at
     sift one
       case function
-        fork test, is-unequal(last-at/get(name), at)
-          hold
-            push(out, one)
-            turn next
         save lists, lists-of(body, item-slots)
         save rule
           make async-slots
             bind slots, slots
             bind item-slots, item-slots
             bind lists, lists
-        save one/body, rewrite-program(body, rule)
+        save rewritten, rewrite-program(body, rule)
+        save one/body, mark-array-literals-body(rewritten, lists, item-slots)
         push(out, one)
       miss push(out, one)
   back out
 
-# the list locals of a task both pushed a task literal and handed to a slot of async
-# tasks
+# whether an expression is an array literal containing at least one task literal
+task is-array-with-closure
+  take value, like expression
+
+  like boolean
+
+  mark private
+
+  sift value
+    case array
+      walk items
+        take item
+        fork test, is-equal(item/form, 'closure')
+          hold
+            back true
+      back false
+    miss back false
+
+# collect list local names initialized or assigned from an array literal containing closures
+task array-literal-lists-into
+  take body, like list, like statement
+  take collected, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save out, collected
+
+  walk body
+    take one
+    sift one
+      case let
+        fork test, is-array-with-closure(init)
+          hold
+            push(out, name)
+      case assign
+        save assigned, variable-name(target)
+        fork test, and(is-unequal(assigned, ''), is-array-with-closure(read(value)))
+          hold
+            push(out, assigned)
+      case if
+        walk branches
+          take branch
+          save out, array-literal-lists-into(branch/body, out)
+        sift otherwise
+          case some
+            link other
+            save out, array-literal-lists-into(other, out)
+          case none
+            save nothing, 0
+      case while
+        save out, array-literal-lists-into(body, out)
+      case for-each
+        save out, array-literal-lists-into(body, out)
+      case match
+        walk cases
+          take arm
+          save out, array-literal-lists-into(arm/body, out)
+        sift otherwise
+          case some
+            link other
+            save out, array-literal-lists-into(other, out)
+          case none
+            save nothing, 0
+      case guard
+        save out, array-literal-lists-into(body, out)
+        sift catch
+          case some
+            link clause
+            save out, array-literal-lists-into(clause/body, out)
+          case none
+            save nothing, 0
+      miss save nothing, 0
+
+  back out
+
+# the list locals of a task both holding a task literal (via push or array literal)
+# and handed to a slot of async tasks
 task lists-of
   take body, like list, like statement
   take item-slots
@@ -134,7 +248,7 @@ task lists-of
 
   mark private
 
-  save pushed, make list
+  save pushed, array-literal-lists-into(body, make list)
   save handed, make list
 
   walk expressions-in(body)
@@ -163,6 +277,16 @@ task lists-of
                 case variable
                   push(handed, name)
                 miss turn next
+      case record
+        walk fields
+          take field
+          save field-key, '{name}/{field/name}'
+          fork test, item-slots/has(field-key)
+            hold
+              sift field/value
+                case variable
+                  push(handed, name)
+                miss save nothing, 0
       miss turn next
   save out, make list
 
@@ -172,6 +296,278 @@ task lists-of
       hold
         push(out, name)
   back out
+
+task type-with-async-effect
+  take given, like type
+
+  like type
+
+  mark private
+
+  sift given
+    case function
+      save effects-out, make list
+      save has-async, false
+      walk effects
+        take effect
+        fork test, is-equal(effect, 'async')
+          hold
+            save has-async, true
+        push(effects-out, effect)
+      fork test, not(has-async)
+        hold
+          push(effects-out, 'async')
+      save given/effects, effects-out
+      back given
+    miss back given
+
+task array-type-with-async-items
+  take given, like maybe, like type
+
+  like maybe, like type
+
+  mark private
+
+  sift given
+    case some
+      link held
+      sift held
+        case array
+          save held/element, type-with-async-effect(element)
+          back make some, held
+        case named
+          fork test, and(is-equal(name, 'list'), is-above(args/length, 0))
+            hold
+              save args-out, make list
+              walk args
+                take argument
+                take index
+                fork test, is-equal(index, 0)
+                  hold
+                    push(args-out, type-with-async-effect(argument))
+                  miss
+                    push(args-out, argument)
+              save held/args, args-out
+              back make some, held
+          back given
+        miss back given
+    case none
+      back given
+
+task mark-closure-async
+  take given, like expression
+
+  like expression
+
+  mark private
+
+  sift given
+    case closure
+      save given/async, true
+      sift type
+        case some
+          link held
+          save updated-type, type-with-async-effect(held)
+          save given/type, make some, updated-type
+        case none
+          save nothing, 0
+      back given
+    miss back given
+
+task mark-array-elements-async
+  take given, like expression
+
+  like expression
+
+  mark private
+
+  sift given
+    case array
+      save items-out, make list
+      walk items
+        take item
+        push(items-out, mark-closure-async(item))
+      save given/items, items-out
+      save given/type, array-type-with-async-items(type)
+      back given
+    miss back given
+
+task mark-array-literals-body
+  take body, like list, like statement
+  take lists, like list, like text
+  take item-slots
+    like hash
+      like text
+      like list, like boolean
+
+  like list, like statement
+
+  mark private
+
+  save out, make list
+  walk body
+    take one
+    push(out, mark-array-literals-statement(one, lists, item-slots))
+  back out
+
+task mark-array-literals-statement
+  take one, like statement
+  take lists, like list, like text
+  take item-slots
+    like hash
+      like text
+      like list, like boolean
+
+  like statement
+
+  mark private
+
+  sift one
+    case let
+      save next-init, mark-array-literals-expression(init, lists, item-slots)
+      fork test, or(has-text(lists, name), is-async-task(item-of(type)))
+        hold
+          save next-init, mark-array-elements-async(next-init)
+          save one/type, array-type-with-async-items(type)
+      save one/init, next-init
+    case assign
+      save next-value, mark-array-literals-expression(read(value), lists, item-slots)
+      save assigned, variable-name(target)
+      fork test, and(is-unequal(assigned, ''), has-text(lists, assigned))
+        hold
+          save next-value, mark-array-elements-async(next-value)
+      save one/target, mark-array-literals-expression(target, lists, item-slots)
+      save one/value, next-value
+    case expression
+      save one/expr, mark-array-literals-expression(expr, lists, item-slots)
+    case return
+      sift value
+        case some
+          link given
+          save written, mark-array-literals-expression(given, lists, item-slots)
+          save one/value, make some, written
+        case none
+          save nothing, 0
+    case throw
+      save one/value, mark-array-literals-expression(read(value), lists, item-slots)
+    case while
+      save one/cond, mark-array-literals-expression(cond, lists, item-slots)
+      save one/body, mark-array-literals-body(body, lists, item-slots)
+    case for-each
+      save one/iterable, mark-array-literals-expression(iterable, lists, item-slots)
+      save one/body, mark-array-literals-body(body, lists, item-slots)
+    case if
+      save branches-out, make list
+      walk branches
+        take branch
+        save branch/cond, mark-array-literals-expression(branch/cond, lists, item-slots)
+        save branch/body, mark-array-literals-body(branch/body, lists, item-slots)
+        push(branches-out, branch)
+      save one/branches, branches-out
+      sift otherwise
+        case some
+          link other
+          save written, mark-array-literals-body(other, lists, item-slots)
+          save one/otherwise, make some, written
+        case none
+          save nothing, 0
+    case match
+      save one/subject, mark-array-literals-expression(subject, lists, item-slots)
+      save cases-out, make list
+      walk cases
+        take arm
+        save arm/body, mark-array-literals-body(arm/body, lists, item-slots)
+        push(cases-out, arm)
+      save one/cases, cases-out
+      sift otherwise
+        case some
+          link other
+          save written, mark-array-literals-body(other, lists, item-slots)
+          save one/otherwise, make some, written
+        case none
+          save nothing, 0
+    case guard
+      save one/body, mark-array-literals-body(body, lists, item-slots)
+      sift catch
+        case some
+          link clause
+          save clause/body, mark-array-literals-body(clause/body, lists, item-slots)
+          save one/catch, make some, clause
+        case none
+          save nothing, 0
+    case function
+      save one/body, mark-array-literals-body(body, lists, item-slots)
+    miss save nothing, 0
+  back one
+
+task mark-array-literals-expression
+  take given, like expression
+  take lists, like list, like text
+  take item-slots
+    like hash
+      like text
+      like list, like boolean
+
+  like expression
+
+  mark private
+
+  sift given
+    case call
+      save given/callee, mark-array-literals-expression(callee, lists, item-slots)
+      save args-out, make list
+      save callee-name, variable-name(callee)
+      walk args
+        take arg
+        take index
+        save next-arg, mark-array-literals-expression(arg, lists, item-slots)
+        fork test
+          and is-unequal(callee-name, '')
+            and item-slots/has(callee-name)
+              and(is-below(index, item-slots/get(callee-name)/length), get(item-slots/get(callee-name), index))
+          hold
+            save next-arg, mark-array-elements-async(next-arg)
+        push(args-out, next-arg)
+      save given/args, args-out
+    case record
+      save fields-out, make list
+      walk fields
+        take field
+        save next-val, mark-array-literals-expression(field/value, lists, item-slots)
+        save field-key, '{name}/{field/name}'
+        fork test, item-slots/has(field-key)
+          hold
+            save next-val, mark-array-elements-async(next-val)
+        save field/value, next-val
+        push(fields-out, field)
+      save given/fields, fields-out
+    case array
+      save items-out, make list
+      walk items
+        take item
+        push(items-out, mark-array-literals-expression(item, lists, item-slots))
+      save given/items, items-out
+    case closure
+      save given/body, mark-array-literals-body(body, lists, item-slots)
+    case await
+      save given/expr, mark-array-literals-expression(expr, lists, item-slots)
+    case conditional
+      save branches-out, make list
+      walk branches
+        take branch
+        save branch/cond, mark-array-literals-expression(branch/cond, lists, item-slots)
+        save branch/value, mark-array-literals-expression(branch/value, lists, item-slots)
+        push(branches-out, branch)
+      save given/branches, branches-out
+      sift otherwise
+        case some
+          link other
+          save written, mark-array-literals-expression(other, lists, item-slots)
+          save given/otherwise, make some, written
+        case none
+          save nothing, 0
+    miss save nothing, 0
+  back given
 
 # the list a call pushes onto: `works/push(task ...)`, or the method lowered to a
 # call with the list first; `<>` for

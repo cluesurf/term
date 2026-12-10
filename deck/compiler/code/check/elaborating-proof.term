@@ -53,6 +53,7 @@ load ./elaborating-rewrite
   find rewrite-rule
   find rewrite-once
   find rewrite-with-lemmas
+  find terms-equal
 
 bind text-present, take value, like text
   like boolean
@@ -173,6 +174,14 @@ form lemma-state
     like hash
       like text
       like boolean
+  link binder-types
+    like hash
+      like text
+      like list, like kernel-term
+  link scoped-binder-types
+    like hash
+      like text
+      like list, like kernel-term
 
 task new-lemma-state
   take theorems
@@ -202,6 +211,61 @@ task new-lemma-state
       bind scoped-proofs, make hash
       bind scoped-proof-arities, make hash
       bind collided-rules, make hash
+      bind binder-types, make hash
+      bind scoped-binder-types, make hash
+
+# record the quoted binder domain types for a lemma proven under `ctx`
+task register-scoped-binder-types
+  take st, like judge-state
+  take ls, like lemma-state
+  take owner-module, like text
+  take name, like text
+  take ctx, like context
+
+  fork test, is-equal(text-filled(name), false)
+    hold
+      back
+  save domains, make list
+  save index, subtract(ctx/level, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save domain-depth, subtract(subtract(ctx/level, 1), index)
+      push(domains, quote(st, domain-depth, get(ctx/types, index)))
+      save index, subtract(index, 1)
+  save qualified-key, scoped-rule-key(owner-module, name)
+
+  fork test, text-filled(owner-module)
+    hold
+      ls/scoped-binder-types/set(qualified-key, domains)
+  fork test, is-equal(ls/collided-rules/has(name), false)
+    hold
+      ls/binder-types/set(name, domains)
+    miss
+      ls/binder-types/set(qualified-key, domains)
+
+task lookup-scoped-binder-types
+  take ls, like lemma-state
+  take owner-module, like text
+  take name, like text
+
+  like maybe, like list, like kernel-term
+
+  fork test, text-filled(owner-module)
+    hold
+      save qualified-key, scoped-rule-key(owner-module, name)
+      fork test, ls/scoped-binder-types/has(qualified-key)
+        hold
+          back make some, ls/scoped-binder-types/get(qualified-key)
+  fork test, ls/scoped-binder-types/has(name)
+    hold
+      back make some, ls/scoped-binder-types/get(name)
+  fork test
+    and(is-equal(ls/collided-rules/has(name), false), ls/binder-types/has(name))
+    hold
+      back make some, ls/binder-types/get(name)
+  back make none
 
 # build a module-qualified key for a rule when an owning module is known
 task scoped-rule-key
@@ -686,6 +750,7 @@ task record-scoped-verified-proof
         ls/proof-types/set(qkey, expected-type)
         ls/closed-proofs/set(qkey, closed)
         ls/proof-arities/set(qkey, ctx/level)
+    register-scoped-binder-types(st, ls, owner-module, name, ctx)
     back true
   halt take
     take problem
@@ -761,7 +826,7 @@ task match-proof-pattern
               back false
           fork test, subst/has(base)
             hold
-              back is-equal(show-term(subst/get(base)), show-term(target))
+              back terms-equal(subst/get(base), target)
           subst/set(base, target)
           back true
       sift target
@@ -797,7 +862,7 @@ task match-proof-pattern
           link tname
           back match-proof-pattern(pbody, tbody, binder-count, add(depth, 1), subst)
         miss back false
-    miss back is-equal(show-term(pattern), show-term(target))
+    miss back terms-equal(pattern, target)
 
 task apply-closed-proof
   take closed, like kernel-term
@@ -1355,7 +1420,8 @@ task directed
 
 # IS THIS GOAL AN INSTANCE OF A PROVEN EQUATION: both sides normalized with the
 # equation's own operators kept folded,
-# and one rewrite by it, either way round and on either side, makes them identical
+# and one rewrite by it, either way round and on either side, makes them structurally
+# equal (never via lossy `show-term` strings)
 task instance-of
   take st, like judge-state
   take level, like number
@@ -1379,9 +1445,6 @@ task instance-of
   save sides, make list
   push(sides, normal-term(st, level, left, opaque, 0))
   push(sides, normal-term(st, level, right, opaque, 0))
-  save printed, make list
-  push(printed, show-term(get(sides, 0)))
-  push(printed, show-term(get(sides, 1)))
 
   save forward
     make rewrite-rule
@@ -1409,7 +1472,7 @@ task instance-of
           case some
             link rewritten
             fork test
-              is-equal(show-term(rewritten), get(printed, subtract(1, from)))
+              terms-equal(rewritten, get(sides, subtract(1, from)))
               hold
                 back true
           case none
@@ -1427,9 +1490,6 @@ task instance-of
   save open-sides, make list
   push(open-sides, normal-term(st, level, left, never-opaque, 0))
   push(open-sides, normal-term(st, level, right, never-opaque, 0))
-  save open-printed, make list
-  push(open-printed, show-term(get(open-sides, 0)))
-  push(open-printed, show-term(get(open-sides, 1)))
 
   walk rules
     take one
@@ -1441,13 +1501,76 @@ task instance-of
           case some
             link rewritten
             fork test
-              is-equal(show-term(rewritten), get(open-printed, subtract(1, from)))
+              terms-equal(rewritten, get(open-sides, subtract(1, from)))
               hold
                 back true
           case none
             save from, from
         save from, add(from, 1)
   back false
+
+# verify that a recorded lemma's binder context agrees with the current context
+# before matching open de Bruijn indices directly
+task binder-context-agrees
+  take st, like judge-state
+  take ls, like lemma-state
+  take owner-module, like text
+  take name, like text
+  take rule, like lemma-rule
+  take current-ctx, like maybe, like context
+  take level, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(rule/binder-count, 0)
+    hold
+      back true
+  fork test, is-unequal(rule/binder-count, level)
+    hold
+      back false
+  sift current-ctx
+    case none
+      back true
+    case some
+      link ctx
+      sift lookup-scoped-binder-types(ls, owner-module, name)
+        case none
+          back true
+        case some
+          link recorded-domains
+          fork test, is-unequal(recorded-domains/length, ctx/level)
+            hold
+              back false
+          save i, 0
+          walk test
+            hook test, is-below(i, ctx/level)
+            hook hold
+              save type-index, subtract(subtract(ctx/level, 1), i)
+              save current-domain, quote(st, i, get(ctx/types, type-index))
+              fork test, not(terms-equal(get(recorded-domains, i), current-domain))
+                hold
+                  back false
+              save i, add(i, 1)
+          back true
+
+# check whether a lemma rule has untyped bare-variable sides (`#a == #b`) that must
+# only be applied after verifying binder types in the current context
+task rule-is-bare-variables
+  take rule, like lemma-rule
+
+  like boolean
+
+  mark private
+
+  sift rule/lhs
+    case var
+      sift rule/rhs
+        case var
+          back is-above(rule/binder-count, 0)
+        miss back false
+    miss back false
 
 # check an explicit proof of `left == right`: `ok`, `fail`, `open` or `bad`
 task check-proof
@@ -1474,6 +1597,24 @@ task check-proof-in
 
   like text
 
+  save no-ctx, like maybe, like context
+    make none
+  back check-proof-in-context(st, ls, owner-module, proof, level, no-ctx, left, right)
+
+# check an explicit proof of `left == right` using structural kernel-term equality
+# and full binder-context checking (never lossy `show-term` string comparison)
+task check-proof-in-context
+  take st, like judge-state
+  take ls, like lemma-state
+  take owner-module, like text
+  take proof, like list, like proof
+  take level, like number
+  take current-ctx, like maybe, like context
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like text
+
   fork test, is-equal(proof/length, 0)
     hold
       fork test, are-convertible(st, level, left, right)
@@ -1485,8 +1626,8 @@ task check-proof-in
     hold
       back 'open'
   save tactic, get(proof, 0)
-  save here-left, show-term(quote(st, level, left))
-  save here-right, show-term(quote(st, level, right))
+  save here-left-term, quote(st, level, left)
+  save here-right-term, quote(st, level, right)
   save arg, tactic/arg
   save head, tactic/head
 
@@ -1513,20 +1654,22 @@ task check-proof-in
         sift lookup-scoped-rule(ls, owner-module, sname)
           case some
             link sr
-            save r
-              make rewrite-rule
-                bind binder-count, sr/binder-count
-                bind lhs, sr/lhs
-                bind rhs, sr/rhs
-                bind holes, make hash
-            push(simp-list, r)
+            fork test, not(rule-is-bare-variables(sr))
+              hold
+                save r
+                  make rewrite-rule
+                    bind binder-count, sr/binder-count
+                    bind lhs, sr/lhs
+                    bind rhs, sr/rhs
+                    bind holes, make hash
+                push(simp-list, r)
           case none
             save sname, sname
       fork test, is-above(simp-list/length, 0)
         hold
-          save lq, rewrite-with-lemmas(quote(st, level, left), simp-list, 64)
-          save rq, rewrite-with-lemmas(quote(st, level, right), simp-list, 64)
-          fork test, is-equal(show-term(lq), show-term(rq))
+          save lq, rewrite-with-lemmas(here-left-term, simp-list, 64)
+          save rq, rewrite-with-lemmas(here-right-term, simp-list, 64)
+          fork test, terms-equal(lq, rq)
             hold
               back 'ok'
       back 'fail'
@@ -1535,31 +1678,30 @@ task check-proof-in
       fork test, is-equal(text-filled(arg), false)
         hold
           back 'bad'
-      save lemma-opt, lookup-scoped-lemma(ls, owner-module, arg)
-      sift lemma-opt
+      sift lookup-scoped-rule(ls, owner-module, arg)
         case none
           fork test, ls/theorems/has(arg)
             hold
               back 'open'
           back 'bad'
         case some
-          link lemma
+          link found-rule
           fork test
-            and(is-equal(lemma/left, here-left), is-equal(lemma/right, here-right))
+            binder-context-agrees(st, ls, owner-module, arg, found-rule, current-ctx, level)
             hold
-              back 'ok'
-          fork test
-            and(is-equal(lemma/left, here-right), is-equal(lemma/right, here-left))
-            hold
-              back 'ok'
-          sift lookup-scoped-rule(ls, owner-module, arg)
-            case some
-              link found-rule
-              fork test, instance-of(st, level, left, right, found-rule)
+              fork test
+                and(terms-equal(found-rule/lhs, here-left-term), terms-equal(found-rule/rhs, here-right-term))
                 hold
                   back 'ok'
-            case none
-              save arg, arg
+              fork test
+                and(terms-equal(found-rule/lhs, here-right-term), terms-equal(found-rule/rhs, here-left-term))
+                hold
+                  back 'ok'
+          fork test
+            and not(rule-is-bare-variables(found-rule))
+              instance-of(st, level, left, right, found-rule)
+            hold
+              back 'ok'
           fork test, ls/theorems/has(arg)
             hold
               back 'open'
@@ -1578,23 +1720,21 @@ task check-proof-in
       fork test, is-equal(text-filled(turn-arg), false)
         hold
           back 'bad'
-      sift lookup-scoped-lemma(ls, owner-module, turn-arg)
+      sift lookup-scoped-rule(ls, owner-module, turn-arg)
         case none
           back 'bad'
         case some
-          link lemma
+          link found-rule
           fork test
-            and(is-equal(lemma/left, here-right), is-equal(lemma/right, here-left))
+            and binder-context-agrees(st, ls, owner-module, turn-arg, found-rule, current-ctx, level)
+              and(terms-equal(found-rule/lhs, here-right-term), terms-equal(found-rule/rhs, here-left-term))
             hold
               back 'ok'
-          sift lookup-scoped-rule(ls, owner-module, turn-arg)
-            case some
-              link found-rule
-              fork test, instance-of(st, level, right, left, found-rule)
-                hold
-                  back 'ok'
-            case none
-              save turn-arg, turn-arg
+          fork test
+            and not(rule-is-bare-variables(found-rule))
+              instance-of(st, level, right, left, found-rule)
+            hold
+              back 'ok'
           back 'fail'
   fork test, is-equal(head, 'link')
     hold
@@ -1610,24 +1750,28 @@ task check-proof-in
           or(is-unequal(step/head, 'cite'), is-equal(text-filled(step/arg), false))
           hold
             back 'open'
-        sift lookup-scoped-lemma(ls, owner-module, step/arg)
+        sift lookup-scoped-rule(ls, owner-module, step/arg)
           case some
-            link found-lemma
-            push(chain, found-lemma)
+            link found-rule
+            fork test
+              not(binder-context-agrees(st, ls, owner-module, step/arg, found-rule, current-ctx, level))
+              hold
+                back 'fail'
+            push(chain, found-rule)
           case none
             back 'bad'
-      fork test, is-unequal(get(chain, 0)/left, here-left)
+      fork test, not(terms-equal(get(chain, 0)/lhs, here-left-term))
         hold
           back 'fail'
       save i, 0
       walk test
         hook test, is-below(i, subtract(chain/length, 1))
         hook hold
-          fork test, is-unequal(get(chain, i)/right, get(chain, add(i, 1))/left)
+          fork test, not(terms-equal(get(chain, i)/rhs, get(chain, add(i, 1))/lhs))
             hold
               back 'fail'
           save i, add(i, 1)
-      fork test, is-equal(get(chain, subtract(chain/length, 1))/right, here-right)
+      fork test, terms-equal(get(chain, subtract(chain/length, 1))/rhs, here-right-term)
         hold
           back 'ok'
       back 'fail'
