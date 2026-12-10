@@ -1,0 +1,324 @@
+note 'port-build --units incremental selective filtering, unified closure deduplication, and memoized unit output stay sound'
+
+# Unit tests for the incremental engine primitives in task/port-build.term:
+#   1. Reverse-import dirty-entry selection (0 changes, 1 leaf change, 1 shared
+#      module change, native runtime shim change, corrupted unit/shim, new port,
+#      missing deps metadata fallback, structural invalidation fallbacks)
+#   2. Unified single-graph closure deduplication, Tarjan SCC wave pre-warming,
+#      selective pre-warm filtering, under-proof & cycle flags, and acyclic DAG
+#      topological scheduling
+#   3. Memoized unit prelude construction and SHA-256 hashing
+#   4. Carried port-keeper preservation, unchanged-table merging/pruning, and
+#      additive manifest.deps construction
+
+load ../../task/port-build
+  find build-reverse-index
+  find closure-slugs-of
+  find select-dirty-entries
+  find dedupe-unified-closure
+  find make-unified-dag-queue
+  find memoized-unit-output
+  find apply-carried-to-seen
+  find merge-unchanged-table
+  find build-manifest-deps
+  find make-selector-item
+  find make-dirty-item
+  find make-carried-own
+
+# ---- test fixture helpers ----
+
+bind make-fixture-state, like dynamic
+  case node
+    role typescript
+      (() => { const term = "/repo"; const items = [ { root: "/repo/deck/cli", file: "/repo/deck/cli/code/leaf-a.term", name: "deck/cli/code/leaf-a.term", shimKey: "deck/cli/host/port/code/leaf-a.ts", shimPath: "/repo/deck/cli/host/port/code/leaf-a.ts", runPath: "/repo/deck/cli/host/port/code/leaf-a-run.ts" }, { root: "/repo/deck/cli", file: "/repo/deck/cli/code/leaf-b.term", name: "deck/cli/code/leaf-b.term", shimKey: "deck/cli/host/port/code/leaf-b.ts", shimPath: "/repo/deck/cli/host/port/code/leaf-b.ts", runPath: "/repo/deck/cli/host/port/code/leaf-b-run.ts" }, { root: "/repo/deck/compiler", file: "/repo/deck/compiler/code/mid-c.term", name: "deck/compiler/code/mid-c.term", shimKey: "deck/compiler/host/port/code/mid-c.ts", shimPath: "/repo/deck/compiler/host/port/code/mid-c.ts", runPath: "/repo/deck/compiler/host/port/code/mid-c-run.ts" }, { root: "/repo/deck/cli", file: "/repo/deck/cli/code/top-d.term", name: "deck/cli/code/top-d.term", shimKey: "deck/cli/host/port/code/top-d.ts", shimPath: "/repo/deck/cli/host/port/code/top-d.ts", runPath: "/repo/deck/cli/host/port/code/top-d-run.ts" } ]; const files = new Map([ ["/repo/deck/cli/code/leaf-a.term", "h-src-a"], ["/repo/deck/cli/code/leaf-b.term", "h-src-b"], ["/repo/deck/compiler/code/mid-c.term", "h-src-c"], ["/repo/deck/cli/code/top-d.term", "h-src-d"], ["/repo/deck/base/code/shared.term", "h-src-shared"], ["/repo/deck/base/code/native/node/runtime/regex.ts", "h-nat-regex"], ["/repo/deck/cli/deck.term", "h-deck-cli"], ["/repo/deck/cli/host/port/code/leaf-a.ts", "h-shim-a"], ["/repo/deck/cli/host/port/code/leaf-b.ts", "h-shim-b"], ["/repo/deck/compiler/host/port/code/mid-c.ts", "h-shim-c"], ["/repo/deck/cli/host/port/code/top-d.ts", "h-shim-d"], ["/repo/deck/cli/host/port/code/top-d-run.ts", "h-run-d"], ["/repo/host/unit/leaf_a.ts", "h-unit-a"], ["/repo/host/unit/leaf_b.ts", "h-unit-b"], ["/repo/host/unit/mid_c.ts", "h-unit-c"], ["/repo/host/unit/top_d.ts", "h-unit-d"], ["/repo/host/unit/shared.ts", "h-unit-shared"] ]); const obs = new Map([ ["read\0/repo/deck/cli/code/leaf-a.term", "h-src-a"], ["read\0/repo/deck/cli/code/leaf-b.term", "h-src-b"], ["read\0/repo/deck/compiler/code/mid-c.term", "h-src-c"], ["read\0/repo/deck/cli/code/top-d.term", "h-src-d"], ["read\0/repo/deck/base/code/shared.term", "h-src-shared"], ["read\0/repo/deck/base/code/native/node/runtime/regex.ts", "h-nat-regex"], ["read\0/repo/deck/cli/deck.term", "h-deck-cli"], ["exists\0/repo/deck/cli/code/shadow.term", "0"] ]); const manifest = { schema: 3, stage0: "stage0-abc", fingerprint: "print-123", table: [...obs.entries()], units: { leaf_a: { sources: { "deck/cli/code/leaf-a.term": "h-src-a" }, interface: "i-a", imports: {}, out: "h-unit-a" }, leaf_b: { sources: { "deck/cli/code/leaf-b.term": "h-src-b" }, interface: "i-b", imports: {}, out: "h-unit-b" }, shared: { sources: { "deck/base/code/shared.term": "h-src-shared" }, interface: "i-shared", imports: {}, out: "h-unit-shared" }, mid_c: { sources: { "deck/compiler/code/mid-c.term": "h-src-c" }, interface: "i-c", imports: { shared: "i-shared" }, out: "h-unit-c" }, top_d: { sources: { "deck/cli/code/top-d.term": "h-src-d" }, interface: "i-d", imports: { mid_c: "i-c" }, out: "h-unit-d" } }, shims: { "deck/cli/host/port/code/leaf-a.ts": { module: "deck/cli/code/leaf-a.term", unit: "leaf_a", text: "h-src-a", out: "h-shim-a" }, "deck/cli/host/port/code/leaf-b.ts": { module: "deck/cli/code/leaf-b.term", unit: "leaf_b", text: "h-src-b", out: "h-shim-b" }, "deck/compiler/host/port/code/mid-c.ts": { module: "deck/compiler/code/mid-c.term", unit: "mid_c", text: "h-src-c", out: "h-shim-c" }, "deck/cli/host/port/code/top-d.ts": { module: "deck/cli/code/top-d.term", unit: "top_d", text: "h-src-d", out: "h-shim-d", run: "h-run-d" } }, deps: { version: 1, natives: { mid_c: ["deck/base/code/native/node/runtime/regex.ts"] }, extra: {} } }; return { term, items, files, obs, manifest } })()
+
+bind run-select, take fx, like dynamic
+  take opts, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const o = $opts ?? {}; const items = o.items ?? $fx.items; const manifest = "manifest" in o ? o.manifest : $fx.manifest; const stage0 = o.stage0 ?? "stage0-abc"; const print = o.print ?? "print-123"; const forceFull = Boolean(o.forceFull); const only = o.only; const files = new Map($fx.files); for (const [k, v] of Object.entries(o.fileOverrides ?? {})) { if (v === undefined) files.delete(k); else files.set(k, v) } const obs = new Map($fx.obs); for (const [k, v] of Object.entries(o.obsOverrides ?? {})) obs.set(k, v); return { items, manifest, stage0, print, forceFull, only, observe: (op, p) => obs.get(`${op}\0${p}`) ?? "throw:ENOENT", hash: (p) => files.get(p) } })()
+
+bind json-eq, take a, like dynamic
+  take b, like dynamic
+  like boolean
+  case node
+    role typescript
+      (JSON.stringify($a) === JSON.stringify($b))
+
+bind field-of, take obj, like dynamic
+  take key, like text
+  like dynamic
+  case node
+    role typescript
+      ($obj?.[$key])
+
+bind without-deps, take manifest, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const { deps, ...rest } = $manifest; return rest })()
+
+bind with-extra-entry, take items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ([...$items, { root: "/repo/deck/cli", file: "/repo/deck/cli/code/leaf-e.term", name: "deck/cli/code/leaf-e.term", shimKey: "deck/cli/host/port/code/leaf-e.ts", shimPath: "/repo/deck/cli/host/port/code/leaf-e.ts", runPath: "/repo/deck/cli/host/port/code/leaf-e-run.ts" }])
+
+bind without-last-entry, take items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      $items.slice(0, -1)
+
+bind override-obj, take key, like text
+  take value, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({ [$key]: $value })
+
+bind run-select-with, take fx, like dynamic
+  take overrides, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const o = $overrides ?? {}; const items = o.items ?? $fx.items; const manifest = "manifest" in o ? o.manifest : $fx.manifest; const stage0 = o.stage0 ?? "stage0-abc"; const print = o.print ?? "print-123"; const forceFull = Boolean(o.forceFull); const only = o.only; const files = new Map($fx.files); for (const [k, v] of Object.entries(o.fileOverrides ?? {})) { if (v === undefined) files.delete(k); else files.set(k, v) } const obs = new Map($fx.obs); for (const [k, v] of Object.entries(o.obsOverrides ?? {})) obs.set(k, v); return { term: $fx.term, items, manifest, stage0, print, forceFull, only, observe: (op, p) => obs.get(`${op}\0${p}`) ?? "throw:ENOENT", hash: (p) => files.get(p) } })()
+
+bind opts-empty, like dynamic
+  case node
+    role typescript
+      ({})
+
+bind opts-leaf-a, like dynamic
+  case node
+    role typescript
+      ({ fileOverrides: { "/repo/deck/cli/code/leaf-a.term": "h-src-a-v2" }, obsOverrides: { "read\0/repo/deck/cli/code/leaf-a.term": "h-src-a-v2" } })
+
+bind opts-shared, like dynamic
+  case node
+    role typescript
+      ({ fileOverrides: { "/repo/deck/base/code/shared.term": "h-src-shared-v2" }, obsOverrides: { "read\0/repo/deck/base/code/shared.term": "h-src-shared-v2" } })
+
+bind opts-native-shim, like dynamic
+  case node
+    role typescript
+      ({ fileOverrides: { "/repo/deck/base/code/native/node/runtime/regex.ts": "h-nat-regex-v2" }, obsOverrides: { "read\0/repo/deck/base/code/native/node/runtime/regex.ts": "h-nat-regex-v2" } })
+
+bind opts-corrupt-unit, like dynamic
+  case node
+    role typescript
+      ({ fileOverrides: { "/repo/host/unit/mid_c.ts": "h-unit-c-corrupt" } })
+
+bind opts-corrupt-shim, like dynamic
+  case node
+    role typescript
+      ({ fileOverrides: { "/repo/deck/cli/host/port/code/leaf-b.ts": "h-shim-b-corrupt" } })
+
+bind opts-deck-moved, like dynamic
+  case node
+    role typescript
+      ({ obsOverrides: { "read\0/repo/deck/cli/deck.term": "h-deck-cli-v2" } })
+
+bind opts-exists-flipped, like dynamic
+  case node
+    role typescript
+      ({ obsOverrides: { "exists\0/repo/deck/cli/code/shadow.term": "1" } })
+
+bind opts-force-full, like dynamic
+  case node
+    role typescript
+      ({ forceFull: true })
+
+bind opts-stage0-moved, like dynamic
+  case node
+    role typescript
+      ({ stage0: "stage0-xyz" })
+
+bind opts-print-moved, like dynamic
+  case node
+    role typescript
+      ({ print: "print-999" })
+
+bind opts-manifest, take m, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({ manifest: $m })
+
+bind opts-items, take items, like dynamic
+  like dynamic
+  case node
+    role typescript
+      ({ items: $items })
+
+task eval-select
+  take opts, like dynamic
+  like dynamic
+
+  save fx, make-fixture-state()
+  save cfg, run-select-with(fx, opts)
+  back select-dirty-entries(cfg/term, cfg/items, cfg/manifest, cfg/stage0, cfg/print, cfg/force-full, cfg/only, cfg/observe, cfg/hash)
+
+# ---- 1. Selective entry filtering tests ----
+
+test '0 changes selects 0 dirty entries and preserves unchanged table'
+  save res, eval-select(opts-empty())
+  want hold, and(is-equal(res/mode, 'fast'), and(json-eq(res/dirty, make list), and(is-equal(res/skipped/length, 4), is-equal(res/unchanged-table/length, 8))))
+
+test '1 leaf file change selects only that 1 dirty entry and skips the other 3'
+  save res, eval-select(opts-leaf-a())
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(0)), and(json-eq(res/skipped, make list(1, 2, 3)), json-eq(res/changed-sources, make list('deck/cli/code/leaf-a.term')))))
+
+test '1 shared module change selects exact reverse-transitive set (mid_c and top_d only)'
+  save res, eval-select(opts-shared())
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(2, 3)), and(json-eq(res/skipped, make list(0, 1)), json-eq(res/affected-units, make list('mid_c', 'shared', 'top_d')))))
+
+test '1 native runtime shim change selects exact reverse-transitive dependents'
+  save res, eval-select(opts-native-shim())
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(2, 3)), json-eq(res/skipped, make list(0, 1))))
+
+test 'corrupted unit file on disk invalidates only its reverse-transitive entries'
+  save res, eval-select(opts-corrupt-unit())
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(2, 3)), json-eq(res/skipped, make list(0, 1))))
+
+test 'corrupted shim file on disk invalidates only that single entry'
+  save res, eval-select(opts-corrupt-shim())
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(1)), json-eq(res/skipped, make list(0, 2, 3))))
+
+test 'missing manifest dependency metadata falls back cleanly to full dispatch'
+  save fx, make-fixture-state()
+  save old-manifest, without-deps(fx/manifest)
+  save res, eval-select(opts-manifest(old-manifest))
+  want hold, and(is-equal(res/mode, 'full'), and(json-eq(res/dirty, make list(0, 1, 2, 3)), and(is-equal(res/skipped/length, 0), is-equal(res/reason, 'manifest missing dependency metadata'))))
+
+test 'forced full flag, stage0 change, and fingerprint change fall back to full dispatch'
+  save r1, eval-select(opts-force-full())
+  save r2, eval-select(opts-stage0-moved())
+  save r3, eval-select(opts-print-moved())
+  want hold, and(and(is-equal(r1/mode, 'full'), is-equal(r1/dirty/length, 4)), and(and(is-equal(r2/mode, 'full'), is-equal(r2/dirty/length, 4)), and(is-equal(r3/mode, 'full'), is-equal(r3/dirty/length, 4))))
+
+test 'structural changes (deck.term edit, exists flip, removed port) fall back safely to full dispatch'
+  save fx, make-fixture-state()
+  save r1, eval-select(opts-deck-moved())
+  save r2, eval-select(opts-exists-flipped())
+  save r3, eval-select(opts-items(without-last-entry(fx/items)))
+  want hold, and(is-equal(r1/mode, 'full'), and(is-equal(r2/mode, 'full'), is-equal(r3/mode, 'full')))
+
+test 'newly added port with no shadowed exists check marks only the new entry dirty'
+  save fx, make-fixture-state()
+  save res, eval-select(opts-items(with-extra-entry(fx/items)))
+  want hold, and(is-equal(res/mode, 'selective'), and(json-eq(res/dirty, make list(4)), json-eq(res/skipped, make list(0, 1, 2, 3))))
+
+# ---- 2. Unified single-graph closure deduplication & DAG wave scheduling tests ----
+
+bind run-unified-fixture, take affected, like dynamic
+  like dynamic
+  case node
+    role typescript
+      (() => { const graph = new Map([ ["/repo/base/leaf.term", { text: "task l", deps: [] }], ["/repo/base/mid.term", { text: "task m", deps: ["/repo/base/leaf.term"] }], ["/repo/base/cyc-a.term", { text: "task ca", deps: ["/repo/base/cyc-b.term", "/repo/base/leaf.term"] }], ["/repo/base/cyc-b.term", { text: "task cb", deps: ["/repo/base/cyc-a.term"] }], ["/repo/base/only-e4.term", { text: "task o4", deps: [] }], ["/repo/cli/e1.term", { text: "task e1", deps: ["/repo/base/mid.term", "/repo/base/cyc-a.term"] }], ["/repo/cli/e2.term", { text: "task e2", deps: ["/repo/cli/e1.term", "/repo/cli/e3.term", "/repo/base/cyc-b.term"] }], ["/repo/cli/e3.term", { text: "rule r\ntask e3", deps: ["/repo/cli/e2.term", "/repo/base/mid.term"] }], ["/repo/cli/e4.term", { text: "task e4", deps: ["/repo/base/only-e4.term"] }] ]); const dirtyItems = [ { at: 0, root: "/repo/cli", file: "/repo/cli/e1.term", name: "cli/e1.term", shimKey: "s1" }, { at: 1, root: "/repo/cli", file: "/repo/cli/e2.term", name: "cli/e2.term", shimKey: "s2" }, { at: 2, root: "/repo/cli", file: "/repo/cli/e3.term", name: "cli/e3.term", shimKey: "s3" }, { at: 3, root: "/repo/cli", file: "/repo/cli/e4.term", name: "cli/e4.term", shimKey: "s4" } ]; const collectFor = (_root, entryFile) => { const seen = new Set(); const sources = []; const edges = new Map(); const visit = (f) => { if (seen.has(f)) return; seen.add(f); const node = graph.get(f) ?? { text: "", deps: [] }; edges.set(f, node.deps.slice()); for (const d of node.deps) visit(d); sources.push({ file: f, text: node.text }) }; visit(entryFile); return { sources, edges } }; const slugOf = (f) => f.replace(/^\/repo\//, "").replace(/\.term$/, "").replace(/[^A-Za-z0-9._-]/g, "_"); const affected = $affected ? new Set($affected) : undefined; return { dirtyItems, collectFor, affected, slugOf } })()
+
+bind check-topo-respects-deps, take topo, like dynamic
+  take deps, like dynamic
+  like boolean
+  case node
+    role typescript
+      (() => { const pos = new Map(); $topo.forEach((node, idx) => pos.set(node, idx)); if (pos.size !== $deps.length) return false; for (let u = 0; u < $deps.length; u++) { for (const d of $deps[u]) { if (pos.get(d) >= pos.get(u)) return false } } return true })()
+
+bind prewarm-files-of, take nodes, like dynamic
+  like list, like text
+  case node
+    role typescript
+      $nodes.map((n) => n.file)
+
+bind prewarm-node-by-file, take nodes, like dynamic
+  take file, like text
+  like dynamic
+  case node
+    role typescript
+      $nodes.find((n) => n.file === $file)
+
+bind list-has, take items, like dynamic
+  take value, like text
+  like boolean
+  case node
+    role typescript
+      Array.isArray($items) && $items.includes($value)
+
+bind nothing-value, like dynamic
+  case node
+    role typescript
+      undefined
+
+test 'unified closure deduplicates shared foundations, detects cycles and under-proof, and skips single-user non-ports'
+  save fx, run-unified-fixture(nothing-value())
+  save uni, dedupe-unified-closure(fx/dirty-items, fx/collect-for, fx/affected, fx/slug-of)
+  save pfiles, prewarm-files-of(uni/prewarm-nodes)
+  save cyc, prewarm-node-by-file(uni/prewarm-nodes, '/repo/base/cyc-a.term')
+  save mid, prewarm-node-by-file(uni/prewarm-nodes, '/repo/base/mid.term')
+  save leaf, prewarm-node-by-file(uni/prewarm-nodes, '/repo/base/leaf.term')
+  save queue, make-unified-dag-queue(add(uni/prewarm-nodes/length, 4), uni/deps-by-node)
+  save topo, queue/topo-order()
+  want hold, and(is-equal(uni/unique-files, 9), and(is-equal(uni/prewarm-nodes/length, 3), and(and(is-equal(cyc/as-import, true), is-equal(mid/under-proof, true)), and(and(is-equal(leaf/under-proof, true), not(list-has(pfiles, '/repo/base/only-e4.term'))), check-topo-respects-deps(topo, uni/deps-by-node)))))
+
+test 'selective unified closure pre-warms only affected shared foundation SCCs'
+  save fx, run-unified-fixture(make list('base_mid', 'cli_e1', 'cli_e2', 'cli_e3'))
+  save uni, dedupe-unified-closure(fx/dirty-items, fx/collect-for, fx/affected, fx/slug-of)
+  save pfiles, prewarm-files-of(uni/prewarm-nodes)
+  want hold, json-eq(pfiles, make list('/repo/base/mid.term'))
+
+# ---- 3. Memoized prelude & SHA-256 hashing tests ----
+
+bind run-memo-probe, like dynamic
+  case node
+    role typescript
+      (() => { const cache = new Map(); let computes = 0; let hashes = 0; const hashFn = (s) => { hashes += 1; return `sha:${s.length}:${s}` }; const compute1 = () => { computes += 1; return { content: "prelude+code-v1", natives: ["deck/base/code/native/node/runtime/regex.ts"] } }; const compute2 = () => { computes += 1; return { content: "prelude+code-v2", natives: [] } }; return { cache, getCounts: () => ({ computes, hashes }), hashFn, compute1, compute2 } })()
+
+test 'memoized unit output computes prelude and SHA-256 once per (key, code) and invalidates on code change'
+  save p, run-memo-probe()
+  save first, memoized-unit-output(p/cache, 'mod\00\0sig', 'code-v1', p/compute1, p/hash-fn)
+  save second, memoized-unit-output(p/cache, 'mod\00\0sig', 'code-v1', p/compute1, p/hash-fn)
+  save c1, p/get-counts()
+  save third, memoized-unit-output(p/cache, 'mod\00\0sig', 'code-v2', p/compute2, p/hash-fn)
+  save fourth, memoized-unit-output(p/cache, 'mod\00\0sig', 'code-v2', p/compute2, p/hash-fn)
+  save c2, p/get-counts()
+  want hold, and(and(is-equal(first/cached, false), is-equal(second/cached, true)), and(and(is-equal(first/hash, second/hash), and(is-equal(c1/computes, 1), is-equal(c1/hashes, 1))), and(and(is-equal(third/cached, false), is-equal(fourth/cached, true)), and(is-equal(c2/computes, 2), is-equal(c2/hashes, 2)))))
+
+# ---- 4. Carried keeper metadata, table pruning, and manifest.deps tests ----
+
+bind probe-carried-keeper, like dynamic
+  case node
+    role typescript
+      (() => { const seen = new Map([ ["port_clean", { module: "deck/cli/code/clean.term", outs: new Map([["hash-no-keeper", ["deck/cli/code/dirty.term"]]]), written: false, faces: new Set(["f-clean"]), imports: [] }] ]); const carriedUnits = new Set(["port_clean", "printer"]); const carriedOwn = new Map([ ["port_clean", { module: "deck/cli/code/clean.term", out: "hash-with-keeper", face: "f-clean", imports: ["printer"] }] ]); const prevUnits = { port_clean: { out: "hash-with-keeper" }, printer: { out: "hash-printer" } }; return { seen, carriedUnits, carriedOwn, prevUnits } })()
+
+bind probe-table-merge, like dynamic
+  case node
+    role typescript
+      (() => { const runTable = new Map([ ["read\0/repo/deck/cli/code/dirty.term", "h-dirty-v2"] ]); const unchanged = [ ["read\0/repo/deck/cli/code/clean.term", "h-clean"], ["read\0/repo/deck/cli/code/orphaned.term", "h-orphaned"], ["exists\0/repo/deck/cli/code/shadow.term", "0"] ]; const unitRows = { dirty: { sources: { "deck/cli/code/dirty.term": "h-dirty-v2" }, imports: {}, interface: "i1", out: "o1" }, clean: { sources: { "deck/cli/code/clean.term": "h-clean" }, imports: {}, interface: "i2", out: "o2" } }; const prevUnits = { ...unitRows, orphaned: { sources: { "deck/cli/code/orphaned.term": "h-orphaned" }, imports: {}, interface: "i3", out: "o3" } }; return { runTable, unchanged, unitRows, prevUnits } })()
+
+bind probe-deps-build, like dynamic
+  case node
+    role typescript
+      (() => { const unitRows = { a: { sources: {}, imports: { b: "ib" }, interface: "ia", out: "oa" }, b: { sources: {}, imports: {}, interface: "ib", out: "ob" }, extra_u: { sources: {}, imports: {}, interface: "ie", out: "oe" } }; const shimRows = { "s-a": { module: "a.term", unit: "a", text: "ta", out: "sa" } }; const entryModules = new Map([["s-a", ["a", "b", "extra_u"]]]); const unitNatives = new Map([["b", ["deck/base/code/native/node/runtime/regex.ts"]], ["dropped", ["x.ts"]]]); return { unitRows, shimRows, entryModules, unitNatives } })()
+
+test 'carried port keeper preserves own hash and keeper imports when dirty entry imports skipped port'
+  save p, probe-carried-keeper()
+  apply-carried-to-seen(p/seen, p/carried-units, p/carried-own, p/prev-units)
+  save row, p/seen/get('port_clean')
+  want hold, and(is-equal(row/own, 'hash-with-keeper'), and(is-equal(row/outs/size, 2), json-eq(row/own-imports, make list('printer'))))
+
+test 'unchanged table merge prunes orphaned unit sources, keeps active reads, and flags drift'
+  save p, probe-table-merge()
+  save drifted, merge-unchanged-table(p/run-table, p/unchanged, p/unit-rows, p/prev-units, '/repo')
+  save has-clean, p/run-table/has('read\0/repo/deck/cli/code/clean.term')
+  save has-orphan, p/run-table/has('read\0/repo/deck/cli/code/orphaned.term')
+  save has-exists, p/run-table/has('exists\0/repo/deck/cli/code/shadow.term')
+  save p2, probe-table-merge()
+  save conflict-list, make list(make list('read\0/repo/deck/cli/code/dirty.term', 'h-dirty-v1'))
+  save drifted2, merge-unchanged-table(p2/run-table, conflict-list, p2/unit-rows, p2/prev-units, '/repo')
+  want hold, and(and(is-equal(drifted, false), is-equal(drifted2, true)), and(has-clean, and(not(has-orphan), has-exists)))
+
+test 'build-manifest-deps records version 1 natives and non-BFS extra closure slugs'
+  save p, probe-deps-build()
+  save deps, build-manifest-deps(p/unit-rows, p/shim-rows, p/entry-modules, p/unit-natives, nothing-value())
+  want hold, and(is-equal(deps/version, 1), and(json-eq(field-of(deps/natives, 'b'), make list('deck/base/code/native/node/runtime/regex.ts')), and(is-equal(field-of(deps/natives, 'dropped'), nothing-value()), json-eq(field-of(deps/extra, 's-a'), make list('extra_u')))))
