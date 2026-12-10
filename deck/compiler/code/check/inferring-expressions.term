@@ -5599,9 +5599,55 @@ task is-true-literal
       back literal-value
     miss back false
 
+# whether a match's listed case arms unambiguously cover every variant of every matching enum (or boolean)
+task match-exhausts-known-enum
+  take st, like infer-state
+  take cases, like list, like match-case
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(cases/length, 0)
+    hold
+      back false
+  save labels, make list
+  walk cases
+    take arm
+    push(labels, arm/label)
+  fork test, and(contains(labels, 'true'), contains(labels, 'false'))
+    hold
+      back true
+  save first-label, get(labels, 0)
+  fork test, not(st/variant-owners/has(first-label))
+    hold
+      back false
+  save matched-owner, false
+  walk st/variant-owners/get(first-label)
+    take owner
+    fork test, st/enums/has(owner)
+      hold
+        save variants, st/enums/get(owner)
+        save labels-fit, true
+        walk labels
+          take label
+          fork test, not(contains(variants, label))
+            hold
+              save labels-fit, false
+        fork test, labels-fit
+          hold
+            save matched-owner, true
+            walk variants
+              take variant
+              fork test, not(contains(labels, variant))
+                hold
+                  back false
+  back matched-owner
+
 # whether a statement list unconditionally exits (return, throw, exit, or exhaustive
 # branching that exits on all paths)
 task body-leaves-unconditionally
+  take st, like infer-state
   take body, like list, like statement
 
   like boolean
@@ -5623,10 +5669,10 @@ task body-leaves-unconditionally
         sift if-otherwise
           case some
             link miss-body
-            save all-leave, body-leaves-unconditionally(miss-body)
+            save all-leave, body-leaves-unconditionally(st, miss-body)
             walk if-branches
               take b
-              fork test, not(body-leaves-unconditionally(b/body))
+              fork test, not(body-leaves-unconditionally(st, b/body))
                 hold
                   save all-leave, false
             fork test, all-leave
@@ -5638,20 +5684,24 @@ task body-leaves-unconditionally
         link m-subject
         link m-cases
         link m-otherwise
+        save all-arms-leave, is-above(m-cases/length, 0)
+        walk m-cases
+          take m-arm
+          fork test, not(body-leaves-unconditionally(st, m-arm/body))
+            hold
+              save all-arms-leave, false
         sift m-otherwise
           case some
             link m-miss
-            save all-leave, body-leaves-unconditionally(m-miss)
-            walk m-cases
-              take m-arm
-              fork test, not(body-leaves-unconditionally(m-arm/body))
-                hold
-                  save all-leave, false
-            fork test, all-leave
+            fork test
+              and(all-arms-leave, body-leaves-unconditionally(st, m-miss))
               hold
                 back true
           case none
-            save nothing, 0
+            fork test
+              and(all-arms-leave, match-exhausts-known-enum(st, m-cases))
+              hold
+                back true
       miss save nothing, 0
   back false
 
@@ -5659,6 +5709,7 @@ task body-leaves-unconditionally
 # that exits on some path while allowing fallthrough on another), even when
 # preceded by `let` bindings or other statements
 task body-has-guarded-exit
+  take st, like infer-state
   take statements, like list, like statement
 
   like boolean
@@ -5675,15 +5726,15 @@ task body-has-guarded-exit
           case some
             link miss-body
             save any-exits
-              or(body-leaves-unconditionally(miss-body), body-has-guarded-exit(miss-body))
-            save all-leave, body-leaves-unconditionally(miss-body)
+              or(body-leaves-unconditionally(st, miss-body), body-has-guarded-exit(st, miss-body))
+            save all-leave, body-leaves-unconditionally(st, miss-body)
             walk g-branches
               take gb
               fork test
-                or(body-leaves-unconditionally(gb/body), body-has-guarded-exit(gb/body))
+                or(body-leaves-unconditionally(st, gb/body), body-has-guarded-exit(st, gb/body))
                 hold
                   save any-exits, true
-              fork test, not(body-leaves-unconditionally(gb/body))
+              fork test, not(body-leaves-unconditionally(st, gb/body))
                 hold
                   save all-leave, false
             fork test, and(any-exits, not(all-leave))
@@ -5695,7 +5746,7 @@ task body-has-guarded-exit
               fork test
                 and
                   not(is-true-literal(gb/cond))
-                  or(body-leaves-unconditionally(gb/body), body-has-guarded-exit(gb/body))
+                  or(body-leaves-unconditionally(st, gb/body), body-has-guarded-exit(st, gb/body))
                 hold
                   back true
       case match
@@ -5706,25 +5757,29 @@ task body-has-guarded-exit
         save all-arms-leave, true
         walk m-cases
           take m-arm
-          fork test
-            or(body-leaves-unconditionally(m-arm/body), body-has-guarded-exit(m-arm/body))
+          fork test, body-has-guarded-exit(st, m-arm/body)
+            hold
+              back true
+          fork test, body-leaves-unconditionally(st, m-arm/body)
             hold
               save any-arm-exits, true
-          fork test, not(body-leaves-unconditionally(m-arm/body))
-            hold
+            miss
               save all-arms-leave, false
         sift m-otherwise
           case some
             link m-miss
-            fork test
-              or(body-leaves-unconditionally(m-miss), body-has-guarded-exit(m-miss))
+            fork test, body-has-guarded-exit(st, m-miss)
+              hold
+                back true
+            fork test, body-leaves-unconditionally(st, m-miss)
               hold
                 save any-arm-exits, true
-            fork test, not(body-leaves-unconditionally(m-miss))
-              hold
+              miss
                 save all-arms-leave, false
           case none
-            save all-arms-leave, false
+            fork test, not(match-exhausts-known-enum(st, m-cases))
+              hold
+                save all-arms-leave, false
         fork test, and(any-arm-exits, not(all-arms-leave))
           hold
             back true
@@ -5734,6 +5789,7 @@ task body-has-guarded-exit
 # whether a match arm is conditionally guarded (can fall through without
 # unconditionally exiting, because of a fallible guard after zero or more statements)
 task is-guarded-arm
+  take st, like infer-state
   take branch, like match-case
 
   like boolean
@@ -5743,14 +5799,15 @@ task is-guarded-arm
   fork test, is-equal(branch/body/length, 0)
     hold
       back false
-  fork test, body-leaves-unconditionally(branch/body)
+  fork test, body-leaves-unconditionally(st, branch/body)
     hold
       back false
-  back body-has-guarded-exit(branch/body)
+  back body-has-guarded-exit(st, branch/body)
 
 # whether every arm in a match exits or is a guarded-exit arm (distinguishing
 # value-producing matches from imperative fallthrough)
 task match-is-returning
+  take st, like infer-state
   take cases, like list, like match-case
 
   like boolean
@@ -5763,7 +5820,7 @@ task match-is-returning
   walk cases
     take branch
     fork test
-      and not(is-guarded-arm(branch)), not(body-leaves-unconditionally(branch/body))
+      and not(is-guarded-arm(st, branch)), not(body-leaves-unconditionally(st, branch/body))
       hold
         back false
   back true
@@ -5822,7 +5879,7 @@ task enum-closes
               'remove the duplicate `case {branch/label}` arm'
           miss
             push(seen, branch/label)
-            save branch-guarded, is-guarded-arm(branch)
+            save branch-guarded, is-guarded-arm(st, branch)
             fork test, branch-guarded
               hold
                 save any-guarded-arm, true
@@ -6417,7 +6474,7 @@ task check-match
           save saw-false, false
           save covered-true, false
           save covered-false, false
-          save bool-returning, and(guard-strict, match-is-returning(cleared))
+          save bool-returning, and(guard-strict, match-is-returning(st, cleared))
           walk cleared
             take arm
             save lit-kind, arm-literal-kind(arm/type)
@@ -6440,7 +6497,7 @@ task check-match
                       'remove the duplicate `case true` arm'
                   miss
                     save saw-true, true
-                    fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                    fork test, not(and(bool-returning, is-guarded-arm(st, arm)))
                       hold
                         save covered-true, true
               miss
@@ -6455,7 +6512,7 @@ task check-match
                           'remove the duplicate `case false` arm'
                       miss
                         save saw-false, true
-                        fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                        fork test, not(and(bool-returning, is-guarded-arm(st, arm)))
                           hold
                             save covered-false, true
                   miss
