@@ -16,6 +16,7 @@ enum TokenType {
   PAREN_MATH_CONTENT,
   PAREN_PATTERN_CONTENT,
   PAREN_DOUBLE_CONTENT,
+  PAREN_VERBATIM_CONTENT,
   INLINE_TEXT_START,
   INLINE_TEXT_CONTENT,
   TEXT_BLOCK_ENTER,
@@ -217,7 +218,8 @@ static bool scan_paren_content(
   bool verbatim_escapes,
   bool double_only,
   bool allow_bare_int,
-  bool math_mode
+  bool math_mode,
+  bool allow_interp
 ) {
   if (scanner->paren_len == 0) {
     return false;
@@ -258,7 +260,7 @@ static bool scan_paren_content(
       continue;
     }
 
-    if (c == '{') {
+    if (c == '{' && allow_interp) {
       if (has_content) {
         break;
       }
@@ -328,6 +330,9 @@ static bool scan_text_block_content(
   TSLexer *lexer,
   const bool *valid_symbols
 ) {
+  if (scanner->stack_len == 0) {
+    return false;
+  }
   uint16_t base_indent = scanner->indent_stack[scanner->stack_len - 1];
   bool has_content = false;
   lexer->mark_end(lexer);
@@ -452,6 +457,9 @@ static bool scan_verbatim_block_body(
   const bool *valid_symbols,
   enum TokenType token_type
 ) {
+  if (scanner->stack_len == 0) {
+    return false;
+  }
   uint16_t base_indent = scanner->indent_stack[scanner->stack_len - 1];
   bool has_content = false;
   lexer->mark_end(lexer);
@@ -695,21 +703,26 @@ bool tree_sitter_tree_external_scanner_scan(
       valid_symbols[PAREN_MATH_CONTENT] ||
       valid_symbols[PAREN_PATTERN_CONTENT] ||
       valid_symbols[PAREN_DOUBLE_CONTENT] ||
+      valid_symbols[PAREN_VERBATIM_CONTENT] ||
       valid_symbols[PAREN_CLOSE]) {
     if (valid_symbols[PAREN_TEXT_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_TEXT_CONTENT, false, false, true, false)) {
+      if (scan_paren_content(scanner, lexer, PAREN_TEXT_CONTENT, false, false, true, false, true)) {
         return true;
       }
     } else if (valid_symbols[PAREN_MATH_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_MATH_CONTENT, false, false, false, true)) {
+      if (scan_paren_content(scanner, lexer, PAREN_MATH_CONTENT, false, false, false, true, true)) {
         return true;
       }
     } else if (valid_symbols[PAREN_PATTERN_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_PATTERN_CONTENT, true, false, false, false)) {
+      if (scan_paren_content(scanner, lexer, PAREN_PATTERN_CONTENT, true, false, false, false, true)) {
         return true;
       }
     } else if (valid_symbols[PAREN_DOUBLE_CONTENT]) {
-      if (scan_paren_content(scanner, lexer, PAREN_DOUBLE_CONTENT, true, true, true, false)) {
+      if (scan_paren_content(scanner, lexer, PAREN_DOUBLE_CONTENT, true, true, true, false, true)) {
+        return true;
+      }
+    } else if (valid_symbols[PAREN_VERBATIM_CONTENT]) {
+      if (scan_paren_content(scanner, lexer, PAREN_VERBATIM_CONTENT, true, false, false, false, false)) {
         return true;
       }
     }

@@ -194,7 +194,7 @@ Xcode's `swiftc` builds the Swift directly, `kotlinc` (with Android build tools 
 
 ## Proofs before code runs
 
-A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items/0` reads index 0 of `items`, and `save` binds a local variable:
+A unit test checks a program on the inputs someone thought to write. `term prove` checks whether any input at all can make a list read fall out of bounds, divide by zero, or fail to terminate a loop. Here `items.0` reads index 0 of `items`, and `save` binds a local variable:
 
 ```tree
 task first
@@ -202,7 +202,7 @@ task first
 
   like number
 
-  back items/0
+  back items.0
 
 task newest
   like number
@@ -235,7 +235,7 @@ task first
 
   like number
 
-  back items/0
+  back items.0
 
 task newest
   like number
@@ -363,7 +363,7 @@ take
     text
 ```
 
-Text literals sit inside `<...>` with `{x}` interpolation (or `<<...>>` for raw text with no escapes), `#` starts a comment, `a/b` walks into a record field or list index, and arithmetic and comparisons are ordinary calls (`add(a, b)`, `is-above(a, 10)`) with no infix operators like `+` or `>`.
+Text literals sit inside `<...>` with `{x}` interpolation (or `<<...>>` for raw text with no escapes), `#` starts a comment, `a.b` walks into a record field, method, or list index (while `/` stays for import paths, file paths, globs, URL routes, and math division), and arithmetic and comparisons are ordinary calls (`add(a, b)`, `is-above(a, 10)`) with no infix operators like `+` or `>`.
 
 Translating familiar concepts from TypeScript, Rust, or Python:
 

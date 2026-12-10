@@ -1,5 +1,5 @@
 /**
- * @file Tree-sitter grammar for Term (.tree and .term)
+ * @file Tree-sitter grammar for Term (.term and .tree)
  * @author ClueSurf
  * @license Apache-2.0
  */
@@ -15,10 +15,16 @@ const SOFT_KEYWORDS = [
   'look',
   'face',
   'rule',
+  'fact',
+  'hold',
+  'miss',
   'test',
   'hook',
   'dock',
+  'bear',
   'mask',
+  'suit',
+  'band',
   'wear',
   'tree',
   'fuse',
@@ -42,6 +48,10 @@ const SOFT_KEYWORDS = [
   'walk',
   'sift',
   'back',
+  'halt',
+  'wait',
+  'sandbox',
+  'allow',
   'role',
   'text',
   'math',
@@ -55,10 +65,18 @@ const SOFT_KEYWORDS = [
   'swift',
   'kotlin',
   'code',
+  'sql',
   'json',
   'html',
   'css',
   'shell',
+  'bash',
+  'markdown',
+  'python',
+  'yaml',
+  'toml',
+  'xml',
+  'graphql',
 ];
 
 const VERBATIM_ROLE_LANGUAGES = [
@@ -72,10 +90,18 @@ const VERBATIM_ROLE_LANGUAGES = [
   'rust',
   'swift',
   'kotlin',
+  'sql',
   'json',
   'html',
   'css',
   'shell',
+  'bash',
+  'markdown',
+  'python',
+  'yaml',
+  'toml',
+  'xml',
+  'graphql',
 ];
 
 module.exports = grammar({
@@ -98,6 +124,7 @@ module.exports = grammar({
     $._paren_math_content,
     $._paren_pattern_content,
     $._paren_double_content,
+    $._paren_verbatim_content,
     $._inline_text_start,
     $._inline_text_content,
     $._text_block_enter,
@@ -110,13 +137,13 @@ module.exports = grammar({
   word: $ => $.identifier,
 
   conflicts: $ => [
-    [$._expr_atom, $.path_expression],
-    [$.path_expression, $.call_expression],
+    [$._expr_atom, $.member_expression],
+    [$.member_expression, $.call_expression],
     [$.inline_expression, $.inline_clause],
     [$._decl_name, $._expr_atom],
-    [$._decl_name, $.path_expression],
+    [$._decl_name, $.member_expression],
     [$._target, $._expr_atom],
-    [$._target, $.path_expression],
+    [$._target, $.member_expression],
     [$.take_clause, $.inline_clause],
     [$.like_clause, $.inline_clause],
     [$.link_clause, $.inline_clause],
@@ -133,6 +160,12 @@ module.exports = grammar({
     [$.walk_statement, $.inline_clause],
     [$.sift_statement, $.inline_clause],
     [$.back_statement, $.inline_clause],
+    [$.hold_statement, $.inline_clause],
+    [$.miss_statement, $.inline_clause],
+    [$.halt_statement, $.inline_clause],
+    [$.wait_statement, $.inline_clause],
+    [$.bear_statement, $.inline_clause],
+    [$.allow_clause, $.inline_clause],
     [$.find_statement, $.inline_clause],
     [$.load_statement, $.inline_clause],
     [$.fuse_statement, $.inline_clause],
@@ -142,15 +175,19 @@ module.exports = grammar({
     [$.look_declaration, $.inline_clause],
     [$.face_declaration, $.inline_clause],
     [$.rule_declaration, $.inline_clause],
+    [$.fact_declaration, $.inline_clause],
     [$.test_declaration, $.inline_clause],
     [$.hook_declaration, $.inline_clause],
     [$.deck_declaration, $.inline_clause],
     [$.dock_declaration, $.inline_clause],
     [$.mask_declaration, $.inline_clause],
+    [$.suit_declaration, $.inline_clause],
+    [$.band_declaration, $.inline_clause],
     [$.wear_declaration, $.inline_clause],
     [$.tree_declaration, $.inline_clause],
     [$.mine_declaration, $.inline_clause],
     [$.mint_declaration, $.inline_clause],
+    [$.sandbox_declaration, $.inline_clause],
     [$._soft_keyword, $.grammar_literal],
     [$._soft_keyword, $._grammar_block_statement],
     [$._soft_keyword, $._inline_text_literal],
@@ -159,6 +196,8 @@ module.exports = grammar({
     [$._soft_keyword, $.grammar_literal, $._inline_text_literal],
     [$._soft_keyword, $.grammar_literal, $._grammar_block_statement, $._inline_text_literal],
     [$._soft_keyword, $.grammar_literal, $._grammar_block_statement, $._role_inline_text_statement],
+    [$._soft_keyword, $._role_code_paren_literal],
+    [$._soft_keyword, $._role_code_paren_literal, $._grammar_block_statement],
     [$._grammar_block_statement, $.statement],
     [$._role_inline_text_statement, $.statement],
     [$._inline_text_statement, $.statement],
@@ -183,16 +222,21 @@ module.exports = grammar({
       $.look_declaration,
       $.face_declaration,
       $.rule_declaration,
+      $.fact_declaration,
       $.test_declaration,
       $.hook_declaration,
       $.dock_declaration,
       $.mask_declaration,
+      $.suit_declaration,
+      $.band_declaration,
       $.wear_declaration,
       $.tree_declaration,
       $.fuse_statement,
       $.mine_declaration,
       $.mint_declaration,
+      $.sandbox_declaration,
       $.load_statement,
+      $.bear_statement,
       $.find_statement,
       $.take_clause,
       $.like_clause,
@@ -206,10 +250,15 @@ module.exports = grammar({
       $.must_clause,
       $.want_statement,
       $.mark_clause,
+      $.allow_clause,
       $.fork_statement,
+      $.hold_statement,
+      $.miss_statement,
       $.walk_statement,
       $.sift_statement,
       $.back_statement,
+      $.halt_statement,
+      $.wait_statement,
       alias($._grammar_block_statement, $.grammar_literal),
       alias($._role_inline_text_statement, $.grammar_literal),
       alias($._inline_text_statement, $.grammar_literal),
@@ -274,6 +323,14 @@ module.exports = grammar({
       optional(field('body', $.block)),
     )),
 
+    fact_declaration: $ => prec(1, seq(
+      'fact',
+      field('name', choice($.text_literal, $.grammar_literal, $._decl_name)),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
     test_declaration: $ => prec(1, seq(
       'test',
       field('name', choice($.text_literal, $.grammar_literal, $.path_expression, $._decl_name)),
@@ -300,6 +357,22 @@ module.exports = grammar({
 
     mask_declaration: $ => prec(1, seq(
       'mask',
+      field('name', $._decl_name),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    suit_declaration: $ => prec(1, seq(
+      'suit',
+      field('name', $._decl_name),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    band_declaration: $ => prec(1, seq(
+      'band',
       field('name', $._decl_name),
       optional($._comma_tail),
       $._newline,
@@ -346,10 +419,26 @@ module.exports = grammar({
       optional(field('body', $.block)),
     )),
 
+    sandbox_declaration: $ => prec(1, seq(
+      'sandbox',
+      optional(field('name', choice($.text_literal, $._decl_name))),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
     // ---- Imports & clauses ----
 
     load_statement: $ => prec(1, seq(
       'load',
+      field('path', choice($.path_expression, $._decl_name, $.text_literal)),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    bear_statement: $ => prec(1, seq(
+      'bear',
       field('path', choice($.path_expression, $._decl_name, $.text_literal)),
       optional($._comma_tail),
       $._newline,
@@ -480,8 +569,36 @@ module.exports = grammar({
       optional(field('body', $.block)),
     )),
 
+    allow_clause: $ => prec(1, seq(
+      'allow',
+      repeat1($._expression),
+      optional($._comma_tail),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
     fork_statement: $ => prec(1, seq(
       'fork',
+      optional(seq(
+        repeat1($._expression),
+        optional($._comma_tail),
+      )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    hold_statement: $ => prec(1, seq(
+      'hold',
+      optional(seq(
+        repeat1($._expression),
+        optional($._comma_tail),
+      )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    miss_statement: $ => prec(1, seq(
+      'miss',
       optional(seq(
         repeat1($._expression),
         optional($._comma_tail),
@@ -515,6 +632,27 @@ module.exports = grammar({
           optional($._comma_tail),
         ),
       )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    halt_statement: $ => prec(1, seq(
+      'halt',
+      optional(choice(
+        seq(
+          repeat1($._expression),
+          optional($._comma_tail),
+        ),
+        $._comma_tail,
+      )),
+      $._newline,
+      optional(field('body', $.block)),
+    )),
+
+    wait_statement: $ => prec(1, seq(
+      'wait',
+      repeat1($._expression),
+      optional($._comma_tail),
       $._newline,
       optional(field('body', $.block)),
     )),
@@ -585,6 +723,7 @@ module.exports = grammar({
     ),
 
     _target: $ => choice(
+      $.member_expression,
       $.path_expression,
       $._ident,
       $.interpolated_identifier,
@@ -595,6 +734,7 @@ module.exports = grammar({
 
     _expression: $ => choice(
       $.call_expression,
+      $.member_expression,
       $.path_expression,
       $.parenthesized_expression,
       $._expr_atom,
@@ -602,6 +742,7 @@ module.exports = grammar({
 
     _expr_atom: $ => choice(
       $.grammar_literal,
+      alias($._role_code_paren_literal, $.grammar_literal),
       $.math_literal,
       $.text_literal,
       $.rune_literal,
@@ -616,7 +757,7 @@ module.exports = grammar({
       field('function', choice(
         $._ident,
         $.interpolated_identifier,
-        $.path_expression,
+        $.member_expression,
         $.call_expression,
       )),
       field('arguments', $.argument_list),
@@ -662,27 +803,50 @@ module.exports = grammar({
         $._path_segment,
         repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
+      // Root-anchored workspace path or glob: `@/code/**/*.term`, `@/book/**/(code|view)/**/*.term`
+      prec.right(4, seq(
+        '@',
+        token.immediate('/'),
+        $._path_segment,
+        repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
+      )),
       // Scoped package path: `@term/base/list`, `@scope/pkg`
       prec.right(4, seq(
         '@',
         $._path_segment,
         repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
-      // Member / slash path: `grid/cells`, `compute-stats(x)/alive`, `text-depths/{idx}`
-      prec.left(2, seq(
-        field('object', choice(
-          $._ident,
-          $.interpolated_identifier,
-          $.interpolation,
-          $.call_expression,
-          $.path_expression,
-        )),
-        token.immediate('/'),
-        field('property', $._path_segment),
+      // Bare wildcard glob path: `**/*.term`, `*/index.term`
+      prec.right(4, seq(
+        choice('**/', '*/'),
+        $._path_segment,
+        repeat(prec.right(4, seq(token.immediate('/'), $._path_segment))),
       )),
     ),
 
+    member_expression: $ => prec.left(2, seq(
+      field('object', choice(
+        $._ident,
+        $.interpolated_identifier,
+        $.interpolation,
+        $.call_expression,
+        $.member_expression,
+        $.parenthesized_expression,
+      )),
+      choice(token.immediate('?.'), token.immediate('.')),
+      field('property', $._member_property),
+      optional(field('optional', token.immediate('?'))),
+    )),
+
+    _member_property: $ => choice(
+      $._ident,
+      $.interpolated_identifier,
+      alias($.immediate_interpolation, $.interpolation),
+      alias(token.immediate(/[0-9]+/), $.number_literal),
+    ),
+
     _path_segment: $ => choice(
+      $.glob_segment,
       $._ident,
       $.interpolated_identifier,
       $.interpolation,
@@ -690,8 +854,14 @@ module.exports = grammar({
       $.route_parameter,
       token.immediate('..'),
       token.immediate('.'),
-      token.immediate('*'),
     ),
+
+    glob_segment: $ => token.immediate(choice(
+      /\*\*/,
+      /\*[a-zA-Z0-9_.*?-]*/,
+      /[a-zA-Z0-9_*?.-]*\([^()\s/,]+\)[a-zA-Z0-9_*?.-]*/,
+      /[a-zA-Z_][a-zA-Z0-9_-]*\.[a-zA-Z0-9_.*-]+/,
+    )),
 
     route_parameter: $ => token.immediate(seq(':', /[a-zA-Z_][a-zA-Z0-9_-]*/)),
 
@@ -793,6 +963,17 @@ module.exports = grammar({
         alias($._paren_close, ')'),
       ),
     )),
+
+    _role_code_paren_literal: $ => seq(
+      'role',
+      field('name', alias('code', $.identifier)),
+      token.immediate('('),
+      $._paren_enter,
+      optional(field('body', alias($._paren_verbatim_body, $.grammar_body))),
+      alias($._paren_close, ')'),
+    ),
+
+    _paren_verbatim_body: $ => repeat1($._paren_verbatim_content),
 
     _paren_text_body: $ => repeat1(choice(
       $.escape_sequence,

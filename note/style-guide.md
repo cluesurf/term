@@ -143,17 +143,17 @@ test <api works>
   host db, sample-store-file()
   host st, load-store(db)
   host srv, start-test-server(bridge-handler(st, build-web-server(st)))
-  host base, <http://127.0.0.1:{srv/port}>
+  host base, <http://127.0.0.1:{srv.port}>
   host r1, http-send(<GET>, <{base}/health>, <>)
-  want hold, is-equal(r1/status, 200)
-  host j1, json-read-doc(r1/body)
+  want hold, is-equal(r1.status, 200)
+  host j1, json-read-doc(r1.body)
   want hold, json-bool(j1, <ok>)
   host r2, http-send(<POST>, <{base}/api/todos>, <not-json>)
-  want hold, is-equal(r2/status, 400)
+  want hold, is-equal(r2.status, 400)
   host r3, http-send(<POST>, <{base}/api/todos>, <{"title":"Ship"}>)
-  want hold, is-equal(r3/status, 201)
+  want hold, is-equal(r3.status, 201)
   host r4, http-send(<DELETE>, <{base}/health>, <>)
-  want hold, is-equal(r4/status, 405)
+  want hold, is-equal(r4.status, 405)
   stop-test-server(srv)
 ```
 
@@ -167,19 +167,19 @@ test <health check returns ok and rejects malformed create payloads>
   host health-response
     http-send
       bind method, <GET>
-      bind url, <{live/base-url}/health>
+      bind url, <{live.base-url}/health>
       bind body, <>
-  host health-body, json-read-doc(health-response/body)
+  host health-body, json-read-doc(health-response.body)
 
-  want hold, is-equal(health-response/status, 200)
+  want hold, is-equal(health-response.status, 200)
   want hold, json-bool(health-body, <ok>)
 
   host bad-json-response
     http-send
       bind method, <POST>
-      bind url, <{live/base-url}/api/todos>
+      bind url, <{live.base-url}/api/todos>
       bind body, <not-json>
-  want hold, is-equal(bad-json-response/status, 400)
+  want hold, is-equal(bad-json-response.status, 400)
 
   want hold, is-equal(close-live-server(live), <>)
 
@@ -189,9 +189,9 @@ test <unsupported HTTP methods return 405>
   host method-response
     http-send
       bind method, <DELETE>
-      bind url, <{live/base-url}/health>
+      bind url, <{live.base-url}/health>
       bind body, <>
-  want hold, is-equal(method-response/status, 405)
+  want hold, is-equal(method-response.status, 405)
 
   want hold, is-equal(close-live-server(live), <>)
 ```
