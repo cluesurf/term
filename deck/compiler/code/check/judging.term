@@ -4615,11 +4615,311 @@ task max-unfold
 
   back 1024
 
-task convert-spine
+# ---- per-conversion path-compressing share-cell union-find ----
+# maps each kernel-value reference to a dense integer identity scoped strictly to
+# one conversion query (never mutating kernel values in place; falls through safely
+# on value-type backends)
+bind new-identity-table, like unknown
+  case node
+    text '(new Map())'
+  case browser
+    text '(new Map())'
+  case rust
+    text '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+  case swift
+    text '(() as Any)'
+  case kotlin
+    text '(java.util.IdentityHashMap<Any, Long>() as Any)'
+
+bind lookup-reference-identity, take table, like unknown
+  take value, like kernel-value
+  like number
+  case node
+    text '(($table as Map<object, number>).get($value as object) ?? -1)'
+  case browser
+    text '(($table as Map<object, number>).get($value as object) ?? -1)'
+  case rust
+    text '-1'
+  case swift
+    text '-1'
+  case kotlin
+    text '((($table as java.util.IdentityHashMap<Any, Long>)[$value as Any]) ?: -1L)'
+
+bind store-reference-identity, take table, like unknown
+  take value, like kernel-value
+  take identifier, like number
+  case node
+    text '(($table as Map<object, number>).set($value as object, $identifier))'
+  case browser
+    text '(($table as Map<object, number>).set($value as object, $identifier))'
+  case rust
+    text '()'
+  case swift
+    text '()'
+  case kotlin
+    text '(($table as java.util.IdentityHashMap<Any, Long>).put($value as Any, $identifier))'
+
+# per-conversion equivalence table keyed by (binder depth, object reference identity)
+# with path compression, union-by-rank, and exact LIFO speculative rollback
+form conversion-equivalence
+  mark shared
+  link identity-table, like unknown
+  link next-identity, like number
+  link depth-slots
+    like hash
+      like number
+      like hash
+        like number
+        like number
+  link parent, like list, like number
+  link rank, like list, like number
+  link undo-slot, like list, like number
+  link undo-parent, like list, like number
+  link undo-rank, like list, like number
+  link speculative-depth, like number
+  link needs-full-pass, like boolean
+
+task new-conversion-equivalence
+  like conversion-equivalence
+
+  back
+    make conversion-equivalence
+      bind identity-table, new-identity-table()
+      bind next-identity, 0
+      bind depth-slots, make hash
+      bind parent, make list
+      bind rank, make list
+      bind undo-slot, make list
+      bind undo-parent, make list
+      bind undo-rank, make list
+      bind speculative-depth, 0
+      bind needs-full-pass, false
+
+task equivalence-checkpoint
+  take equivalence, like conversion-equivalence
+
+  like number
+
+  save equivalence/speculative-depth, add(equivalence/speculative-depth, 1)
+  back equivalence/undo-slot/length
+
+task equivalence-commit
+  take equivalence, like conversion-equivalence
+  take checkpoint, like number
+
+  fork test, is-above(equivalence/speculative-depth, 0)
+    hold
+      save equivalence/speculative-depth, subtract(equivalence/speculative-depth, 1)
+  fork test, is-equal(equivalence/speculative-depth, 0)
+    hold
+      walk test
+        hook test, is-above(equivalence/undo-slot/length, 0)
+        hook hold
+          equivalence/undo-slot/pop()
+          equivalence/undo-parent/pop()
+          equivalence/undo-rank/pop()
+
+task equivalence-rollback
+  take equivalence, like conversion-equivalence
+  take checkpoint, like number
+
+  walk test
+    hook test, is-above(equivalence/undo-slot/length, checkpoint)
+    hook hold
+      save slot, equivalence/undo-slot/pop()
+      save previous-parent, equivalence/undo-parent/pop()
+      save previous-rank, equivalence/undo-rank/pop()
+      save equivalence/parent/{slot}, previous-parent
+      save equivalence/rank/{slot}, previous-rank
+  fork test, is-above(equivalence/speculative-depth, 0)
+    hold
+      save equivalence/speculative-depth, subtract(equivalence/speculative-depth, 1)
+
+task write-equivalence-slot
+  take equivalence, like conversion-equivalence
+  take slot, like number
+  take next-parent, like number
+  take next-rank, like number
+
+  mark private
+
+  fork test, is-above(equivalence/speculative-depth, 0)
+    hold
+      push(equivalence/undo-slot, slot)
+      push(equivalence/undo-parent, get(equivalence/parent, slot))
+      push(equivalence/undo-rank, get(equivalence/rank, slot))
+  save equivalence/parent/{slot}, next-parent
+  save equivalence/rank/{slot}, next-rank
+
+task equivalence-representative
+  take equivalence, like conversion-equivalence
+  take slot, like number
+
+  like number
+
+  save current, slot
+
+  walk test
+    hook test, is-unequal(get(equivalence/parent, current), current)
+    hook hold
+      save current, get(equivalence/parent, current)
+  save representative, current
+  save cursor, slot
+
+  walk test
+    hook test, is-unequal(get(equivalence/parent, cursor), representative)
+    hook hold
+      save next-cursor, get(equivalence/parent, cursor)
+      write-equivalence-slot
+        bind equivalence, equivalence
+        bind slot, cursor
+        bind next-parent, representative
+        bind next-rank, get(equivalence/rank, cursor)
+      save cursor, next-cursor
+  back representative
+
+task lookup-scoped-slot
+  take equivalence, like conversion-equivalence
+  take depth, like number
+  take value, like kernel-value
+
+  like number
+
+  mark private
+
+  fork test, is-equal(equivalence/depth-slots/has(depth), false)
+    hold
+      back -1
+  save identity, lookup-reference-identity(equivalence/identity-table, value)
+
+  fork test, is-below(identity, 0)
+    hold
+      back -1
+  save table, equivalence/depth-slots/get(depth)
+
+  fork test, is-equal(table/has(identity), false)
+    hold
+      back -1
+  back table/get(identity)
+
+task ensure-scoped-slot
+  take equivalence, like conversion-equivalence
+  take depth, like number
+  take value, like kernel-value
+
+  like number
+
+  mark private
+
+  save identity, lookup-reference-identity(equivalence/identity-table, value)
+
+  fork test, is-below(identity, 0)
+    hold
+      save assigned, equivalence/next-identity
+      store-reference-identity(equivalence/identity-table, value, assigned)
+      fork test, is-below(lookup-reference-identity(equivalence/identity-table, value), 0)
+        hold
+          back -1
+      save equivalence/next-identity, add(assigned, 1)
+      save identity, assigned
+  fork test, is-equal(equivalence/depth-slots/has(depth), false)
+    hold
+      equivalence/depth-slots/set(depth, make hash)
+  save table, equivalence/depth-slots/get(depth)
+
+  fork test, table/has(identity)
+    hold
+      back table/get(identity)
+  save slot, equivalence/parent/length
+  push(equivalence/parent, slot)
+  push(equivalence/rank, 0)
+  table/set(identity, slot)
+  back slot
+
+task are-equivalent-in
+  take equivalence, like conversion-equivalence
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like boolean
+
+  save left-slot, lookup-scoped-slot(equivalence, depth, left)
+
+  fork test, is-below(left-slot, 0)
+    hold
+      back false
+  save right-slot, lookup-scoped-slot(equivalence, depth, right)
+
+  fork test, is-below(right-slot, 0)
+    hold
+      back false
+  fork test, is-equal(left-slot, right-slot)
+    hold
+      back true
+  back
+    is-equal
+      equivalence-representative(equivalence, left-slot)
+      equivalence-representative(equivalence, right-slot)
+
+task record-equivalence
+  take equivalence, like conversion-equivalence
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+
+  save left-slot, ensure-scoped-slot(equivalence, depth, left)
+
+  fork test, is-below(left-slot, 0)
+    hold
+      back
+  save right-slot, ensure-scoped-slot(equivalence, depth, right)
+
+  fork test, is-below(right-slot, 0)
+    hold
+      back
+  save left-representative, equivalence-representative(equivalence, left-slot)
+  save right-representative, equivalence-representative(equivalence, right-slot)
+
+  fork test, is-equal(left-representative, right-representative)
+    hold
+      back
+  save left-rank, get(equivalence/rank, left-representative)
+  save right-rank, get(equivalence/rank, right-representative)
+
+  fork test, is-below(left-rank, right-rank)
+    hold
+      write-equivalence-slot
+        bind equivalence, equivalence
+        bind slot, left-representative
+        bind next-parent, right-representative
+        bind next-rank, left-rank
+      back
+  fork test, is-above(left-rank, right-rank)
+    hold
+      write-equivalence-slot
+        bind equivalence, equivalence
+        bind slot, right-representative
+        bind next-parent, left-representative
+        bind next-rank, right-rank
+      back
+  write-equivalence-slot
+    bind equivalence, equivalence
+    bind slot, right-representative
+    bind next-parent, left-representative
+    bind next-rank, right-rank
+  write-equivalence-slot
+    bind equivalence, equivalence
+    bind slot, left-representative
+    bind next-parent, left-representative
+    bind next-rank, add(left-rank, 1)
+
+task convert-spine-step
   take st, like judge-state
   take lv, like number
   take a, like list, like kernel-elim
   take b, like list, like kernel-elim
+  take equivalence, like conversion-equivalence
 
   like boolean
 
@@ -4639,7 +4939,7 @@ task convert-spine
         sift y
           case app
             link arg
-            fork test, is-equal(convert(st, lv, left-arg, arg), false)
+            fork test, is-equal(convert-step(st, lv, left-arg, arg, equivalence), false)
               hold
                 back false
           miss back false
@@ -4653,8 +4953,8 @@ task convert-spine
             link motive
             link base
             fork test
-              or is-equal(convert(st, lv, left-motive, motive), false)
-                is-equal(convert(st, lv, left-base, base), false)
+              or is-equal(convert-step(st, lv, left-motive, motive, equivalence), false)
+                is-equal(convert-step(st, lv, left-base, base, equivalence), false)
               hold
                 back false
           miss back false
@@ -4665,6 +4965,62 @@ task convert-spine
           miss back false
       case snd
         sift y
+          case snd
+            turn next
+          miss back false
+  back true
+
+task convert-rigid-spine
+  take st, like judge-state
+  take depth, like number
+  take left-spine, like list, like kernel-elim
+  take right-spine, like list, like kernel-elim
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
+  fork test, is-unequal(left-spine/length, right-spine/length)
+    hold
+      back false
+  walk left-spine
+    take left-frame
+    take index
+    save right-frame, get(right-spine, index)
+    sift left-frame
+      case app
+        link arg
+        save left-argument, arg
+        sift right-frame
+          case app
+            link arg
+            fork test, is-equal(convert-rigid-step(st, depth, left-argument, arg, equivalence), false)
+              hold
+                back false
+          miss back false
+      case j
+        link motive
+        link base
+        save left-motive, motive
+        save left-base, base
+        sift right-frame
+          case j
+            link motive
+            link base
+            fork test
+              or is-equal(convert-rigid-step(st, depth, left-motive, motive, equivalence), false)
+                is-equal(convert-rigid-step(st, depth, left-base, base, equivalence), false)
+              hold
+                back false
+          miss back false
+      case fst
+        sift right-frame
+          case fst
+            turn next
+          miss back false
+      case snd
+        sift right-frame
           case snd
             turn next
           miss back false
@@ -4704,11 +5060,12 @@ task apply-struct-proj
 # DEFINITIONAL STRUCTURE ETA: compare `make__S p.. f0..fk-1` against any
 # neutral/non-ctor value `other`
 # by comparing each field `f_i` against `S__field_i p.. other`
-task struct-eta-match
+task struct-eta-match-step
   take st, like judge-state
   take lv, like number
   take ctor-val, like kernel-value
   take other-val, like kernel-value
+  take equivalence, like conversion-equivalence
 
   like boolean
 
@@ -4751,6 +5108,9 @@ task struct-eta-match
             push(fields, arg)
       miss back false
     save idx, add(idx, 1)
+  save meta-checkpoint, meta-mark(st)
+  save level-checkpoint, level-constraint-mark(st)
+  save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
   save st/unfold-fuel, add(st/unfold-fuel, 1)
   save matched, true
   save fi, 0
@@ -4759,12 +5119,20 @@ task struct-eta-match
     hook test, and(matched, is-below(fi, k))
     hook hold
       save proj, apply-struct-proj(st, get(info/projections, fi), params, other-val)
-      fork test, is-equal(convert(st, lv, get(fields, fi), proj), false)
+      fork test, is-equal(convert-step(st, lv, get(fields, fi), proj, equivalence), false)
         hold
           save matched, false
       save fi, add(fi, 1)
   save st/unfold-fuel, subtract(st/unfold-fuel, 1)
-  back matched
+
+  fork test, matched
+    hold
+      equivalence-commit(equivalence, equivalence-checkpoint-value)
+      back true
+  meta-undo(st, meta-checkpoint)
+  level-constraint-undo(st, level-checkpoint)
+  equivalence-rollback(equivalence, equivalence-checkpoint-value)
+  back false
 
 task struct-eta-match-mod
   take st, like judge-state
@@ -4948,42 +5316,548 @@ bind same-ref, take a, like kernel-value
   case kotlin
     text '($a === $b)'
 
-task convert
+task is-untyped-proof-value
   take st, like judge-state
-  take lv, like number
-  take given-a, like kernel-value
-  take given-b, like kernel-value
+  take value, like kernel-value
 
   like boolean
 
-  fork test, same-ref(given-a, given-b)
+  mark private
+
+  fork test, not(is-proof-value(st, value))
+    hold
+      back false
+  sift proof-type-of(st, value)
+    case some
+      back false
+    case none
+      back true
+
+task record-conversion-pair
+  take st, like judge-state
+  take equivalence, like conversion-equivalence
+  take depth, like number
+  take original-left, like kernel-value
+  take forced-left, like kernel-value
+  take original-right, like kernel-value
+  take forced-right, like kernel-value
+
+  mark private
+
+  fork test
+    or is-untyped-proof-value(st, forced-left)
+      is-untyped-proof-value(st, forced-right)
+    hold
+      back
+  record-equivalence(equivalence, depth, forced-left, forced-right)
+
+  fork test
+    and not(same-ref(original-left, forced-left))
+      not(is-untyped-proof-value(st, original-left))
+    hold
+      record-equivalence(equivalence, depth, original-left, forced-left)
+  fork test
+    and not(same-ref(original-right, forced-right))
+      not(is-untyped-proof-value(st, original-right))
+    hold
+      record-equivalence(equivalence, depth, original-right, forced-right)
+
+task same-bare-atom
+  take left-kind, like text
+  take right-kind, like text
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like boolean
+
+  mark private
+
+  fork test, and(is-equal(left-kind, 'prop'), is-equal(right-kind, 'prop'))
     hold
       back true
-  save a, force(st, given-a)
-  save b, force(st, given-b)
+  fork test, and(is-equal(left-kind, 'neutral'), is-equal(right-kind, 'neutral'))
+    hold
+      back
+        and is-equal(neutral-head-of(left), neutral-head-of(right))
+          and(is-equal(spine-of(left)/length, 0), is-equal(spine-of(right)/length, 0))
+  fork test, and(is-equal(left-kind, 'rigid'), is-equal(right-kind, 'rigid'))
+    hold
+      back
+        and is-equal(rigid-name-of(left), rigid-name-of(right))
+          and(is-equal(spine-of(left)/length, 0), is-equal(spine-of(right)/length, 0))
+  back false
 
-  fork test, same-ref(a, b)
+task convert-universe-levels
+  take st, like judge-state
+  take left-level, like level
+  take right-level, like level
+
+  like boolean
+
+  mark private
+
+  fork test, eq-level(left-level, right-level)
     hold
       back true
-  save ka, kind-of(a)
-  save kb, kind-of(b)
+  fork test, or(has-level-meta(st, left-level), has-level-meta(st, right-level))
+    hold
+      save level-checkpoint, level-constraint-mark(st)
+      fork test
+        and add-level-constraint(st, left-level, right-level)
+          add-level-constraint(st, right-level, left-level)
+        hold
+          back true
+      level-constraint-undo(st, level-checkpoint)
+  back false
 
-  # fast structural identity for bare variables and bare constants before
-  # proof-irrelevance, eta, or unfolding
-  fork test, and(is-equal(ka, 'neutral'), is-equal(kb, 'neutral'))
+task is-reducible-rigid-head
+  take st, like judge-state
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(st/inductive-elims/has(name), st/struct-projs/has(name))
     hold
-      fork test
-        and is-equal(neutral-head-of(a), neutral-head-of(b))
-          and(is-equal(spine-of(a)/length, 0), is-equal(spine-of(b)/length, 0))
-        hold
-          back true
-  fork test, and(is-equal(ka, 'rigid'), is-equal(kb, 'rigid'))
+      back true
+  fork test
+    or is-cast-const(st, name)
+      or(is-equal(name, 'arrayElim'), is-equal(name, 'quotLift'))
     hold
-      fork test
-        and is-equal(rigid-name-of(a), rigid-name-of(b))
-          and(is-equal(spine-of(a)/length, 0), is-equal(spine-of(b)/length, 0))
-        hold
+      back true
+  back and(st/circle, or(is-equal(name, 'circleRec'), is-equal(name, 'circleApLoop')))
+
+task mark-if-expandable-rigid
+  take st, like judge-state
+  take equivalence, like conversion-equivalence
+  take value, like kernel-value
+
+  mark private
+
+  save name, rigid-name-of(value)
+
+  fork test
+    or st/definition/has(name)
+      or(is-reducible-rigid-head(st, name), st/struct-ctors/has(name))
+    hold
+      save equivalence/needs-full-pass, true
+
+task can-rigid-eta-apply
+  take st, like judge-state
+  take value-kind, like text
+  take value, like kernel-value
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(value-kind, 'neutral')
+    hold
+      back true
+  back
+    and is-equal(value-kind, 'rigid')
+      not(is-reducible-rigid-head(st, rigid-name-of(value)))
+
+task can-rigid-eta-project
+  take st, like judge-state
+  take value-kind, like text
+  take value, like kernel-value
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(value-kind, 'neutral')
+    hold
+      back true
+  fork test, is-equal(value-kind, 'rigid')
+    hold
+      save name, rigid-name-of(value)
+      back and(not(st/definition/has(name)), not(is-reducible-rigid-head(st, name)))
+  back false
+
+# Phase 1 structural conversion: compares identical global heads, neutral spines,
+# binders, pairs, identities, proofs, metavariables, and universes WITHOUT unfolding
+# transparent definitions or firing WHNF reducers
+task convert-rigid-body
+  take st, like judge-state
+  take depth, like number
+  take left-kind, like text
+  take right-kind, like text
+  take left, like kernel-value
+  take right, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(left-kind, 'rigid')
+    hold
+      mark-if-expandable-rigid(st, equivalence, left)
+  fork test, is-equal(right-kind, 'rigid')
+    hold
+      mark-if-expandable-rigid(st, equivalence, right)
+  # metavariable solving by Miller pattern unification
+  sift left
+    case flex
+      link id
+      link spine
+      save equivalence/needs-full-pass, true
+      save left-identifier, id
+      save left-spine, spine
+      sift right
+        case flex
+          link id
+          link spine
+          fork test, is-equal(left-identifier, id)
+            hold
+              back convert-rigid-spine(st, depth, left-spine, spine, equivalence)
+          fork test, solve-meta(st, depth, left-identifier, left-spine, right)
+            hold
+              back true
+          back solve-meta(st, depth, id, spine, left)
+        miss back solve-meta(st, depth, left-identifier, left-spine, right)
+    miss save nothing, 0
+  sift right
+    case flex
+      link id
+      link spine
+      save equivalence/needs-full-pass, true
+      back solve-meta(st, depth, id, spine, left)
+    miss save nothing, 0
+  # definitional proof irrelevance guarded by rigid proposition-type conversion
+  fork test, and(is-proof-value(st, left), is-proof-value(st, right))
+    hold
+      save left-proposition, proof-type-of(st, left)
+      save right-proposition, proof-type-of(st, right)
+      sift left-proposition
+        case some
+          link left-type
+          sift right-proposition
+            case some
+              link right-type
+              save meta-checkpoint, meta-mark(st)
+              save level-checkpoint, level-constraint-mark(st)
+              save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
+              fork test, convert-rigid-step(st, depth, left-type, right-type, equivalence)
+                hold
+                  equivalence-commit(equivalence, equivalence-checkpoint-value)
+                  back true
+              meta-undo(st, meta-checkpoint)
+              level-constraint-undo(st, level-checkpoint)
+              equivalence-rollback(equivalence, equivalence-checkpoint-value)
+            case none
+              back true
+        case none
           back true
+  fork test, and(is-equal(left-kind, 'sort'), is-equal(right-kind, 'sort'))
+    hold
+      back convert-universe-levels(st, level-of(left), level-of(right))
+  fork test, and(is-equal(left-kind, 'type'), is-equal(right-kind, 'type'))
+    hold
+      back convert-universe-levels(st, level-of(left), level-of(right))
+  fork test, and(is-equal(left-kind, 'pi'), is-equal(right-kind, 'pi'))
+    hold
+      back
+        and
+          and(is-equal(mult-of(left), mult-of(right)), convert-rigid-step(st, depth, domain-of(left), domain-of(right), equivalence))
+          convert-rigid-step(st, add(depth, 1), close-over(st, codomain-of(left), neutral-var(depth)), close-over(st, codomain-of(right), neutral-var(depth)), equivalence)
+  fork test, and(is-equal(left-kind, 'lam'), is-equal(right-kind, 'lam'))
+    hold
+      save fresh-variable, neutral-var(depth)
+      back
+        convert-rigid-step st
+          add(depth, 1)
+          close-over(st, body-of(left), fresh-variable)
+          close-over(st, body-of(right), fresh-variable)
+          equivalence
+  fork test, is-equal(left-kind, 'lam')
+    hold
+      fork test, can-rigid-eta-apply(st, right-kind, right)
+        hold
+          save fresh-variable, neutral-var(depth)
+          sift extend-stuck(right, e-app(fresh-variable))
+            case some
+              link applied-right
+              back
+                convert-rigid-step st
+                  add(depth, 1)
+                  close-over(st, body-of(left), fresh-variable)
+                  applied-right
+                  equivalence
+            case none
+              save equivalence/needs-full-pass, true
+              back false
+      save equivalence/needs-full-pass, true
+      back false
+  fork test, is-equal(right-kind, 'lam')
+    hold
+      fork test, can-rigid-eta-apply(st, left-kind, left)
+        hold
+          save fresh-variable, neutral-var(depth)
+          sift extend-stuck(left, e-app(fresh-variable))
+            case some
+              link applied-left
+              back
+                convert-rigid-step st
+                  add(depth, 1)
+                  applied-left
+                  close-over(st, body-of(right), fresh-variable)
+                  equivalence
+            case none
+              save equivalence/needs-full-pass, true
+              back false
+      save equivalence/needs-full-pass, true
+      back false
+  fork test, and(is-equal(left-kind, 'sigma'), is-equal(right-kind, 'sigma'))
+    hold
+      back
+        and
+          and(is-equal(mult-of(left), mult-of(right)), convert-rigid-step(st, depth, domain-of(left), domain-of(right), equivalence))
+          convert-rigid-step(st, add(depth, 1), close-over(st, codomain-of(left), neutral-var(depth)), close-over(st, codomain-of(right), neutral-var(depth)), equivalence)
+  fork test, and(is-equal(left-kind, 'pair'), is-equal(right-kind, 'pair'))
+    hold
+      sift left
+        case pair
+          link first
+          link second
+          save left-first, first
+          save left-second, second
+          sift right
+            case pair
+              link first
+              link second
+              back
+                and
+                  convert-rigid-step(st, depth, left-first, first, equivalence)
+                  convert-rigid-step(st, depth, left-second, second, equivalence)
+            miss back false
+        miss back false
+  fork test, is-equal(left-kind, 'pair')
+    hold
+      fork test, can-rigid-eta-project(st, right-kind, right)
+        hold
+          sift left
+            case pair
+              link first
+              link second
+              save left-first, first
+              save left-second, second
+              sift extend-stuck(right, e-fst())
+                case some
+                  link right-first
+                  sift extend-stuck(right, e-snd())
+                    case some
+                      link right-second
+                      back
+                        and
+                          convert-rigid-step(st, depth, left-first, right-first, equivalence)
+                          convert-rigid-step(st, depth, left-second, right-second, equivalence)
+                    case none
+                      save equivalence/needs-full-pass, true
+                      back false
+                case none
+                  save equivalence/needs-full-pass, true
+                  back false
+            miss back false
+      save equivalence/needs-full-pass, true
+      back false
+  fork test, is-equal(right-kind, 'pair')
+    hold
+      fork test, can-rigid-eta-project(st, left-kind, left)
+        hold
+          sift right
+            case pair
+              link first
+              link second
+              save right-first, first
+              save right-second, second
+              sift extend-stuck(left, e-fst())
+                case some
+                  link left-first
+                  sift extend-stuck(left, e-snd())
+                    case some
+                      link left-second
+                      back
+                        and
+                          convert-rigid-step(st, depth, left-first, right-first, equivalence)
+                          convert-rigid-step(st, depth, left-second, right-second, equivalence)
+                    case none
+                      save equivalence/needs-full-pass, true
+                      back false
+                case none
+                  save equivalence/needs-full-pass, true
+                  back false
+            miss back false
+      save equivalence/needs-full-pass, true
+      back false
+  fork test, and(is-equal(left-kind, 'self'), is-equal(right-kind, 'self'))
+    hold
+      back
+        convert-rigid-step st
+          add(depth, 1)
+          close-over(st, body-of(left), neutral-var(depth))
+          close-over(st, body-of(right), neutral-var(depth))
+          equivalence
+  fork test, and(is-equal(left-kind, 'id'), is-equal(right-kind, 'id'))
+    hold
+      back
+        and
+          and(convert-rigid-step(st, depth, id-type-of(left), id-type-of(right), equivalence), convert-rigid-step(st, depth, id-left-of(left), id-left-of(right), equivalence))
+          convert-rigid-step(st, depth, id-right-of(left), id-right-of(right), equivalence)
+  fork test, and(is-equal(left-kind, 'refl'), is-equal(right-kind, 'refl'))
+    hold
+      back convert-rigid-step(st, depth, refl-value-of(left), refl-value-of(right), equivalence)
+  fork test, and(is-equal(left-kind, 'neutral'), is-equal(right-kind, 'neutral'))
+    hold
+      fork test, is-unequal(neutral-head-of(left), neutral-head-of(right))
+        hold
+          back false
+      back convert-rigid-spine(st, depth, spine-of(left), spine-of(right), equivalence)
+  fork test, and(is-equal(left-kind, 'j-elim'), is-equal(right-kind, 'j-elim'))
+    hold
+      sift left
+        case j-elim
+          link left-proof
+          link left-motive
+          link left-base
+          link left-spine
+          sift right
+            case j-elim
+              link right-proof
+              link right-motive
+              link right-base
+              link right-spine
+              back
+                and
+                  and(convert-rigid-step(st, depth, left-proof, right-proof, equivalence), convert-rigid-step(st, depth, left-motive, right-motive, equivalence))
+                  and(convert-rigid-step(st, depth, left-base, right-base, equivalence), convert-rigid-spine(st, depth, left-spine, right-spine, equivalence))
+            miss back false
+        miss back false
+  fork test, and(is-equal(left-kind, 'rigid'), is-equal(right-kind, 'rigid'))
+    hold
+      save left-name, rigid-name-of(left)
+      save right-name, rigid-name-of(right)
+      save left-spine, spine-of(left)
+      save right-spine, spine-of(right)
+      fork test
+        and is-equal(left-name, right-name)
+          and(st/truncation/has(left-name), and(and(is-equal(st/truncation/get(left-name), left-spine/length), is-equal(left-spine/length, right-spine/length)), is-minimum(left-spine/length, 1)))
+        hold
+          back
+            convert-rigid-spine st
+              depth
+              slice-to(left-spine, subtract(left-spine/length, 1))
+              slice-to(right-spine, subtract(right-spine/length, 1))
+              equivalence
+      fork test
+        and(is-equal(left-name, right-name), is-equal(left-spine/length, right-spine/length))
+        hold
+          back convert-rigid-spine(st, depth, left-spine, right-spine, equivalence)
+      back false
+  back false
+
+task convert-rigid-step
+  take st, like judge-state
+  take depth, like number
+  take given-left, like kernel-value
+  take given-right, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
+  tick-eval(st)
+
+  fork test, same-ref(given-left, given-right)
+    hold
+      back true
+  fork test, are-equivalent-in(equivalence, depth, given-left, given-right)
+    hold
+      back true
+  save left, force(st, given-left)
+  save right, force(st, given-right)
+
+  fork test, same-ref(left, right)
+    hold
+      back true
+  fork test, are-equivalent-in(equivalence, depth, left, right)
+    hold
+      back true
+  save left-kind, kind-of(left)
+  save right-kind, kind-of(right)
+
+  fork test, same-bare-atom(left-kind, right-kind, left, right)
+    hold
+      back true
+  save matched, convert-rigid-body(st, depth, left-kind, right-kind, left, right, equivalence)
+
+  fork test, matched
+    hold
+      record-conversion-pair(st, equivalence, depth, given-left, left, given-right, right)
+      back true
+  back false
+
+task try-convert-rigid
+  take st, like judge-state
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
+  save meta-checkpoint, meta-mark(st)
+  save level-checkpoint, level-constraint-mark(st)
+  save matched, convert-rigid-step(st, depth, left, right, equivalence)
+
+  fork test, matched
+    hold
+      back true
+  meta-undo(st, meta-checkpoint)
+  level-constraint-undo(st, level-checkpoint)
+  back false
+
+# public full-term rigid structural conversion (never unfolds transparent definitions;
+# rolls back all metavariable and universe constraints on miss)
+task convert-rigid
+  take st, like judge-state
+  take depth, like number
+  take given-left, like kernel-value
+  take given-right, like kernel-value
+
+  like boolean
+
+  save previous-steps, st/eval-steps
+  save previous-depth, st/eval-depth
+  save st/eval-steps, 0
+  save st/eval-depth, 0
+  save equivalence, new-conversion-equivalence()
+  save answer, try-convert-rigid(st, depth, given-left, given-right, equivalence)
+  save st/eval-steps, previous-steps
+  save st/eval-depth, previous-depth
+  back answer
+
+# Phase 2 full WHNF/unfolding conversion body backed by the per-conversion
+# path-compressing union-find equivalence table
+task convert-body
+  take st, like judge-state
+  take lv, like number
+  take ka, like text
+  take kb, like text
+  take a, like kernel-value
+  take b, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
   # metavariable solving by Miller pattern unification
   sift a
     case flex
@@ -4997,7 +5871,7 @@ task convert
           link spine
           fork test, is-equal(a-id, id)
             hold
-              back convert-spine(st, lv, a-spine, spine)
+              back convert-spine-step(st, lv, a-spine, spine, equivalence)
           # flex-flex with different heads: either orientation
           fork test, solve-meta(st, lv, a-id, a-spine, b)
             hold
@@ -5026,94 +5900,92 @@ task convert
             case some
               link ty-b
               save prop-mark, meta-mark(st)
-              fork test, convert(st, lv, ty-a, ty-b)
+              save level-checkpoint, level-constraint-mark(st)
+              save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
+              fork test, convert-step(st, lv, ty-a, ty-b, equivalence)
                 hold
+                  equivalence-commit(equivalence, equivalence-checkpoint-value)
                   back true
               meta-undo(st, prop-mark)
+              level-constraint-undo(st, level-checkpoint)
+              equivalence-rollback(equivalence, equivalence-checkpoint-value)
             case none
               back true
         case none
           back true
-  fork test, and(is-equal(ka, 'prop'), is-equal(kb, 'prop'))
-    hold
-      back true
   fork test, and(is-equal(ka, 'sort'), is-equal(kb, 'sort'))
     hold
-      save la, level-of(a)
-      save lb, level-of(b)
-      fork test, eq-level(la, lb)
-        hold
-          back true
-      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
-        hold
-          save lmark, level-constraint-mark(st)
-          fork test, and(add-level-constraint(st, la, lb), add-level-constraint(st, lb, la))
-            hold
-              back true
-          level-constraint-undo(st, lmark)
-      back false
+      back convert-universe-levels(st, level-of(a), level-of(b))
   fork test, and(is-equal(ka, 'type'), is-equal(kb, 'type'))
     hold
-      save la, level-of(a)
-      save lb, level-of(b)
-      fork test, eq-level(la, lb)
-        hold
-          back true
-      fork test, or(has-level-meta(st, la), has-level-meta(st, lb))
-        hold
-          save lmark, level-constraint-mark(st)
-          fork test, and(add-level-constraint(st, la, lb), add-level-constraint(st, lb, la))
-            hold
-              back true
-          level-constraint-undo(st, lmark)
-      back false
+      back convert-universe-levels(st, level-of(a), level-of(b))
   fork test, and(is-equal(ka, 'pi'), is-equal(kb, 'pi'))
     hold
       back
         and
-          and(is-equal(mult-of(a), mult-of(b)), convert(st, lv, domain-of(a), domain-of(b)))
-          convert(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)))
+          and(is-equal(mult-of(a), mult-of(b)), convert-step(st, lv, domain-of(a), domain-of(b), equivalence))
+          convert-step(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)), equivalence)
   fork test, or(is-equal(ka, 'lam'), is-equal(kb, 'lam'))
     hold
       back
-        convert st
+        convert-step st
           add(lv, 1)
           apply-value(st, a, neutral-var(lv))
           apply-value(st, b, neutral-var(lv))
+          equivalence
   fork test, and(is-equal(ka, 'sigma'), is-equal(kb, 'sigma'))
     hold
       back
         and
-          and(is-equal(mult-of(a), mult-of(b)), convert(st, lv, domain-of(a), domain-of(b)))
-          convert(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)))
+          and(is-equal(mult-of(a), mult-of(b)), convert-step(st, lv, domain-of(a), domain-of(b), equivalence))
+          convert-step(st, add(lv, 1), close-over(st, codomain-of(a), neutral-var(lv)), close-over(st, codomain-of(b), neutral-var(lv)), equivalence)
+  fork test, and(is-equal(ka, 'pair'), is-equal(kb, 'pair'))
+    hold
+      sift a
+        case pair
+          link first
+          link second
+          save left-first, first
+          save left-second, second
+          sift b
+            case pair
+              link first
+              link second
+              back
+                and
+                  convert-step(st, lv, left-first, first, equivalence)
+                  convert-step(st, lv, left-second, second, equivalence)
+            miss back false
+        miss back false
   # eta for pairs: compare componentwise, a neutral pair through its projections
   fork test, or(is-equal(ka, 'pair'), is-equal(kb, 'pair'))
     hold
       back
-        and convert(st, lv, apply-fst(st, a), apply-fst(st, b))
-          convert(st, lv, apply-snd(st, a), apply-snd(st, b))
+        and convert-step(st, lv, apply-fst(st, a), apply-fst(st, b), equivalence)
+          convert-step(st, lv, apply-snd(st, a), apply-snd(st, b), equivalence)
   fork test, and(is-equal(ka, 'self'), is-equal(kb, 'self'))
     hold
       back
-        convert st
+        convert-step st
           add(lv, 1)
           close-over(st, body-of(a), neutral-var(lv))
           close-over(st, body-of(b), neutral-var(lv))
+          equivalence
   fork test, and(is-equal(ka, 'id'), is-equal(kb, 'id'))
     hold
       back
         and
-          and(convert(st, lv, id-type-of(a), id-type-of(b)), convert(st, lv, id-left-of(a), id-left-of(b)))
-          convert(st, lv, id-right-of(a), id-right-of(b))
+          and(convert-step(st, lv, id-type-of(a), id-type-of(b), equivalence), convert-step(st, lv, id-left-of(a), id-left-of(b), equivalence))
+          convert-step(st, lv, id-right-of(a), id-right-of(b), equivalence)
   fork test, and(is-equal(ka, 'refl'), is-equal(kb, 'refl'))
     hold
-      back convert(st, lv, refl-value-of(a), refl-value-of(b))
+      back convert-step(st, lv, refl-value-of(a), refl-value-of(b), equivalence)
   fork test, and(is-equal(ka, 'neutral'), is-equal(kb, 'neutral'))
     hold
       fork test, is-unequal(neutral-head-of(a), neutral-head-of(b))
         hold
           back false
-      back convert-spine(st, lv, spine-of(a), spine-of(b))
+      back convert-spine-step(st, lv, spine-of(a), spine-of(b), equivalence)
   fork test, and(is-equal(ka, 'j-elim'), is-equal(kb, 'j-elim'))
     hold
       sift a
@@ -5130,8 +6002,8 @@ task convert
               link b-spine
               back
                 and
-                  and(convert(st, lv, a-proof, b-proof), convert(st, lv, a-motive, b-motive))
-                  and(convert(st, lv, a-base, b-base), convert-spine(st, lv, a-spine, b-spine))
+                  and(convert-step(st, lv, a-proof, b-proof, equivalence), convert-step(st, lv, a-motive, b-motive, equivalence))
+                  and(convert-step(st, lv, a-base, b-base, equivalence), convert-spine-step(st, lv, a-spine, b-spine, equivalence))
             miss back false
         miss back false
   fork test, and(is-equal(ka, 'rigid'), is-equal(kb, 'rigid'))
@@ -5147,20 +6019,26 @@ task convert
           and(st/truncation/has(a-name), and(and(is-equal(st/truncation/get(a-name), a-spine/length), is-equal(a-spine/length, b-spine/length)), is-minimum(a-spine/length, 1)))
         hold
           back
-            convert-spine st
+            convert-spine-step st
               lv
               slice-to(a-spine, subtract(a-spine/length, 1))
               slice-to(b-spine, subtract(b-spine/length, 1))
-      # rigid constants: the fast structural path first (rolling back solved metas
-      # on mismatch before unfolding)
+              equivalence
+      # rigid constants: try structural spine match first (rolling back solved metas,
+      # universe constraints, and union-find merges on mismatch before unfolding)
       fork test
         and(is-equal(a-name, b-name), is-equal(a-spine/length, b-spine/length))
         hold
           save rigid-mark, meta-mark(st)
-          fork test, convert-spine(st, lv, a-spine, b-spine)
+          save level-checkpoint, level-constraint-mark(st)
+          save equivalence-checkpoint-value, equivalence-checkpoint(equivalence)
+          fork test, convert-spine-step(st, lv, a-spine, b-spine, equivalence)
             hold
+              equivalence-commit(equivalence, equivalence-checkpoint-value)
               back true
           meta-undo(st, rigid-mark)
+          level-constraint-undo(st, level-checkpoint)
+          equivalence-rollback(equivalence, equivalence-checkpoint-value)
       # fast rigid-head rejection when neither side is unfoldable nor a struct
       # constructor
       fork test
@@ -5188,7 +6066,7 @@ task convert
       fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
-      back convert-unfolding(st, lv, unfolded, b)
+      back convert-unfolding-step(st, lv, unfolded, b, equivalence)
   fork test
     and(is-unfoldable-rigid(st, b), not(st/struct-ctors/has(rigid-name-of(b))))
     hold
@@ -5196,7 +6074,7 @@ task convert
       fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
-      back convert-unfolding(st, lv, a, unfolded)
+      back convert-unfolding-step(st, lv, a, unfolded, equivalence)
   # DEFINITIONAL STRUCTURE ETA: `make__S p.. (S__f0 p.. x) ... === x`
   fork test, and(is-equal(ka, 'rigid'), st/struct-ctors/has(rigid-name-of(a)))
     hold
@@ -5204,7 +6082,7 @@ task convert
         or is-equal(kb, 'neutral')
           and(is-equal(kb, 'rigid'), not(st/struct-ctors/has(rigid-name-of(b))))
         hold
-          fork test, struct-eta-match(st, lv, a, b)
+          fork test, struct-eta-match-step(st, lv, a, b, equivalence)
             hold
               back true
   fork test, and(is-equal(kb, 'rigid'), st/struct-ctors/has(rigid-name-of(b)))
@@ -5213,7 +6091,7 @@ task convert
         or is-equal(ka, 'neutral')
           and(is-equal(ka, 'rigid'), not(st/struct-ctors/has(rigid-name-of(a))))
         hold
-          fork test, struct-eta-match(st, lv, b, a)
+          fork test, struct-eta-match-step(st, lv, b, a, equivalence)
             hold
               back true
   # the whole chain of transparent heads unfolded in one step; a head still
@@ -5224,25 +6102,106 @@ task convert
       fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
-      back convert-unfolding(st, lv, unfolded, b)
+      back convert-unfolding-step(st, lv, unfolded, b, equivalence)
   fork test, is-unfoldable-rigid(st, b)
     hold
       save unfolded, whnf(st, b)
       fork test, is-unfoldable-rigid(st, unfolded)
         hold
           back false
-      back convert-unfolding(st, lv, a, unfolded)
+      back convert-unfolding-step(st, lv, a, unfolded, equivalence)
   back false
+
+task convert-step
+  take st, like judge-state
+  take lv, like number
+  take given-a, like kernel-value
+  take given-b, like kernel-value
+  take equivalence, like conversion-equivalence
+
+  like boolean
+
+  mark private
+
+  tick-eval(st)
+
+  fork test, same-ref(given-a, given-b)
+    hold
+      back true
+  fork test, are-equivalent-in(equivalence, lv, given-a, given-b)
+    hold
+      back true
+  save a, force(st, given-a)
+  save b, force(st, given-b)
+
+  fork test, same-ref(a, b)
+    hold
+      back true
+  fork test, are-equivalent-in(equivalence, lv, a, b)
+    hold
+      back true
+  save ka, kind-of(a)
+  save kb, kind-of(b)
+
+  fork test, same-bare-atom(ka, kb, a, b)
+    hold
+      back true
+  save matched, convert-body(st, lv, ka, kb, a, b, equivalence)
+
+  fork test, matched
+    hold
+      record-conversion-pair(st, equivalence, lv, given-a, a, given-b, b)
+      back true
+  back false
+
+task convert
+  take st, like judge-state
+  take lv, like number
+  take given-a, like kernel-value
+  take given-b, like kernel-value
+
+  like boolean
+
+  fork test, same-ref(given-a, given-b)
+    hold
+      back true
+  save a, force(st, given-a)
+  save b, force(st, given-b)
+
+  fork test, same-ref(a, b)
+    hold
+      back true
+  save ka, kind-of(a)
+  save kb, kind-of(b)
+
+  fork test, same-bare-atom(ka, kb, a, b)
+    hold
+      back true
+  # Phase 1: full-term rigid structural conversion without unfolding definitions,
+  # wrapped in exact metavariable and universe-constraint rollback on miss
+  save rigid-equivalence, new-conversion-equivalence()
+
+  fork test, try-convert-rigid(st, lv, a, b, rigid-equivalence)
+    hold
+      back true
+  fork test, is-equal(rigid-equivalence/needs-full-pass, false)
+    hold
+      back false
+  # Phase 2: full WHNF/unfolding conversion backed by a fresh per-conversion
+  # path-compressing union-find equivalence table
+  save full-equivalence, new-conversion-equivalence()
+  back convert-step(st, lv, a, b, full-equivalence)
 
 # convert after a delta unfold, charging fuel so a self-referential definition
 # cannot loop the checker. The original
 # gave the fuel back in a `finally`. The face gives it back where a call into the
 # kernel throws
-task convert-unfolding
+task convert-unfolding-step
   take st, like judge-state
   take lv, like number
   take a, like kernel-value
   take b, like kernel-value
+  take equivalence, like conversion-equivalence
 
   like boolean
 
@@ -5252,7 +6211,7 @@ task convert-unfolding
     hold
       back false
   save st/unfold-fuel, add(st/unfold-fuel, 1)
-  save answer, convert(st, lv, a, b)
+  save answer, convert-step(st, lv, a, b, equivalence)
   save st/unfold-fuel, subtract(st/unfold-fuel, 1)
   back answer
 

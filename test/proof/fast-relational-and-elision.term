@@ -1,0 +1,724 @@
+note 'Fast linear relational pre-filter (exact intervals, LUF, difference graph, 2-SAT UTVPI, Kahn acyclic linear peeling, float safety guard) and end-to-end proof-elide wiring across TypeScript, Rust, Swift, and Kotlin'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+  find emit-text
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains, name text-contains
+  find index-of, name text-index-of
+  find substring, name text-substring
+
+load @term/base/integer/big
+  find big-from-number
+  find make-big-integer
+  find big-compare
+
+load @term/compiler/check/certificate
+  find linear
+  find inequality
+
+load @term/compiler/check/eliminate
+  find at-most
+  find at-least
+  find below
+  find above
+
+load @term/compiler/check/fast-relational
+  find fast-relational-proves
+  find make-bounded-interval
+  find make-point-interval
+  find make-lower-interval
+  find make-upper-interval
+  find interval-add
+  find interval-subtract
+  find interval-multiply
+  find interval-floor-divide
+  find interval-modulo
+  find interval-minimum
+  find interval-maximum
+  find interval-refine-comparison
+  find interval-is-empty
+  find interval-is-within-range
+  find make-labeled-union-find
+  find union-offset
+  find query-difference
+  find query-difference-with-steps
+  find detach-variable
+  find join-labeled-union-find
+  find make-difference-graph
+  find difference-graph-add-difference
+  find difference-graph-check-negative-cycle
+  find difference-graph-shortest-path
+
+# ---- linear constraint builders ----
+task variable-linear
+  take name, like text
+
+  like linear
+
+  save terms, make hash
+  save terms/{name}, 1.0
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task constant-linear
+  take value, like float
+
+  like linear
+
+  back
+    make linear
+      bind terms, make hash
+      bind constant, value
+
+task scaled-linear
+  take name, like text
+  take coefficient, like float
+
+  like linear
+
+  save terms, make hash
+  save terms/{name}, coefficient
+
+  back
+    make linear
+      bind terms, terms
+      bind constant, 0.0
+
+task linear-sum
+  take first, like linear
+  take second, like linear
+
+  like linear
+
+  save terms, make hash
+
+  walk first/terms/keys()
+    take key
+    save terms/{key}, first/terms/get(key)
+  walk second/terms/keys()
+    take key
+    save existing, 0.0
+    fork test, terms/has(key)
+      hold
+        save existing, terms/get(key)
+    save terms/{key}, add(existing, second/terms/get(key))
+  back
+    make linear
+      bind terms, terms
+      bind constant, add(first/constant, second/constant)
+
+task linear-difference
+  take first, like linear
+  take second, like linear
+
+  like linear
+
+  save terms, make hash
+
+  walk first/terms/keys()
+    take key
+    save terms/{key}, first/terms/get(key)
+  walk second/terms/keys()
+    take key
+    save existing, 0.0
+    fork test, terms/has(key)
+      hold
+        save existing, terms/get(key)
+    save terms/{key}, subtract(existing, second/terms/get(key))
+  back
+    make linear
+      bind terms, terms
+      bind constant, subtract(first/constant, second/constant)
+
+task push-equality
+  take facts, like list, like inequality
+  take left, like linear
+  take right, like linear
+
+  push(facts, at-most(left, right))
+  push(facts, at-least(left, right))
+
+task compile-lean-source
+  take source, like text
+
+  like compile-outcome
+
+  back
+    compile-text source
+      make compile-choice
+        bind file, 'fast-relational-probe.term'
+        bind lean, true
+        bind stdlib, 'node'
+        bind env, 'node'
+        bind optimize, false
+
+task extract-block
+  take emitted, like text
+  take header, like text
+
+  like text
+
+  save start, text-index-of(emitted, header)
+
+  fork test, is-below(start, 0)
+    hold
+      back '(missing {header})'
+  save end, text-index-of(emitted, '\n\}\n', start)
+
+  fork test, is-below(end, 0)
+    hold
+      back text-substring(emitted, start)
+  back text-substring(emitted, start, add(end, 2))
+
+# ---- 1. Exact arbitrary-precision interval abstract domain ----
+test 'exact big-integer intervals propagate arithmetic, large products past 2^53, floor division, modulo, min, max, and refinements'
+  save huge-low, make-big-integer('1000000000000')
+  save huge-high, make-big-integer('2000000000000')
+  save huge, make-bounded-interval(huge-low, huge-high)
+  save squared, interval-multiply(huge, huge)
+  want hold, squared/has-lower
+  want hold, squared/has-upper
+  want hold, is-equal(big-compare(squared/lower, make-big-integer('1000000000000000000000000')), 0)
+  want hold, is-equal(big-compare(squared/upper, make-big-integer('4000000000000000000000000')), 0)
+  save dividend, make-bounded-interval(big-from-number(-7), big-from-number(7))
+  save positive-divisor, make-bounded-interval(big-from-number(2), big-from-number(3))
+  save negative-divisor, make-bounded-interval(big-from-number(-3), big-from-number(-2))
+  save positive-quotient, interval-floor-divide(dividend, positive-divisor)
+  want hold, is-equal(big-compare(positive-quotient/lower, big-from-number(-4)), 0)
+  want hold, is-equal(big-compare(positive-quotient/upper, big-from-number(3)), 0)
+  save negative-quotient, interval-floor-divide(dividend, negative-divisor)
+  want hold, is-equal(big-compare(negative-quotient/lower, big-from-number(-4)), 0)
+  want hold, is-equal(big-compare(negative-quotient/upper, big-from-number(3)), 0)
+  save zero-spanning, make-bounded-interval(big-from-number(-1), big-from-number(1))
+  save unsafe-quotient, interval-floor-divide(dividend, zero-spanning)
+  want hold, not(unsafe-quotient/has-lower)
+  want hold, not(unsafe-quotient/has-upper)
+  save remainder-range, interval-modulo(make-bounded-interval(big-from-number(0), big-from-number(500)), make-point-interval(big-from-number(10)))
+  want hold, is-equal(big-compare(remainder-range/lower, big-from-number(0)), 0)
+  want hold, is-equal(big-compare(remainder-range/upper, big-from-number(9)), 0)
+  save left-range, make-bounded-interval(big-from-number(2), big-from-number(8))
+  save right-range, make-bounded-interval(big-from-number(5), big-from-number(12))
+  save min-range, interval-minimum(left-range, right-range)
+  save max-range, interval-maximum(left-range, right-range)
+  want hold, is-equal(big-compare(min-range/lower, big-from-number(2)), 0)
+  want hold, is-equal(big-compare(min-range/upper, big-from-number(8)), 0)
+  want hold, is-equal(big-compare(max-range/lower, big-from-number(5)), 0)
+  want hold, is-equal(big-compare(max-range/upper, big-from-number(12)), 0)
+  save refined
+    interval-refine-comparison
+      bind(subject, make-bounded-interval(big-from-number(0), big-from-number(10)))
+      bind(operator, '!=')
+      bind(bound, make-point-interval(big-from-number(0)))
+  want hold, is-equal(big-compare(refined/lower, big-from-number(1)), 0)
+  want hold, is-equal(big-compare(refined/upper, big-from-number(10)), 0)
+  save emptied
+    interval-refine-comparison
+      bind(subject, make-bounded-interval(big-from-number(5), big-from-number(10)))
+      bind(operator, '\<')
+      bind(bound, make-point-interval(big-from-number(5)))
+  want hold, interval-is-empty(emptied)
+  want hold, interval-is-within-range(make-bounded-interval(big-from-number(0), big-from-number(255)), big-from-number(0), big-from-number(255))
+
+# ---- 2. Labeled Union-Find (`x = y + c`) including 50-variable chain, detach, and branch join ----
+test 'labeled union-find resolves 50-variable telescoping chain, detects conflicts, detaches, and joins branches'
+  save table, make-labeled-union-find()
+  save facts, make list
+  save all-merged, true
+  save index, 0
+
+  walk test
+    hook test, is-below(index, 50)
+    hook hold
+      save current, 'v{index}'
+      save next-index, add(index, 1)
+      save next, 'v{next-index}'
+      save merged
+        union-offset
+          bind(table, table)
+          bind(left, current)
+          bind(right, next)
+          bind(delta, big-from-number(1))
+      fork test, not(merged/consistent)
+        hold
+          save all-merged, false
+      push-equality facts
+        variable-linear(current)
+        linear-sum(variable-linear(next), constant-linear(1.0))
+      save index, next-index
+  want hold, all-merged
+  save queried, query-difference-with-steps(table, 'v0', 'v50')
+  want hold, queried/found
+  want hold, is-equal(big-compare(queried/delta, big-from-number(50)), 0)
+  want hold, is-above(queried/witness-steps/length, 0)
+  # Contradictory union fails consistency check
+  save conflict
+    union-offset
+      bind(table, table)
+      bind(left, 'v0')
+      bind(right, 'v50')
+      bind(delta, big-from-number(51))
+  want hold, not(conflict/consistent)
+  # Full fast-relational-proves discharges 50-variable chain immediately
+  save chain-goal
+    at-most
+      linear-difference(variable-linear('v0'), variable-linear('v50'))
+      constant-linear(50.0)
+  save proved-chain, fast-relational-proves(facts, chain-goal)
+  want hold, proved-chain/proved
+  want hold, not(proved-chain/refuted)
+  want hold, is-equal(proved-chain/reason, 'luf-telescoping')
+  want hold, is-above(proved-chain/witness-steps/length, 0)
+  save refuted-chain
+    at-most
+      linear-difference(variable-linear('v0'), variable-linear('v50'))
+      constant-linear(49.0)
+  save refuted-result, fast-relational-proves(facts, refuted-chain)
+  want hold, not(refuted-result/proved)
+  want hold, refuted-result/refuted
+  # Detach preserves remaining equalities while freeing detached variable
+  detach-variable(table, 'v25')
+  save kept-outer, false
+  sift query-difference(table, 'v0', 'v50')
+    case some
+      link delta
+      save kept-outer, is-equal(big-compare(delta, big-from-number(50)), 0)
+    case none
+      save kept-outer, false
+  want hold, kept-outer
+  save detached-free, false
+  sift query-difference(table, 'v25', 'v50')
+    case some
+      link unexpected
+      save detached-free, false
+    case none
+      save detached-free, true
+  want hold, detached-free
+  # Branch-scoped join retains shared relation `x = y + 2` and drops diverging `z`
+  save left-branch, make-labeled-union-find()
+  union-offset(bind(table, left-branch), bind(left, 'x'), bind(right, 'y'), bind(delta, big-from-number(2)))
+  union-offset(bind(table, left-branch), bind(left, 'z'), bind(right, 'y'), bind(delta, big-from-number(5)))
+  save right-branch, make-labeled-union-find()
+  union-offset(bind(table, right-branch), bind(left, 'x'), bind(right, 'y'), bind(delta, big-from-number(2)))
+  union-offset(bind(table, right-branch), bind(left, 'z'), bind(right, 'y'), bind(delta, big-from-number(9)))
+  save joined, join-labeled-union-find(left-branch, right-branch)
+  save kept-shared, false
+  sift query-difference(joined, 'x', 'y')
+    case some
+      link shared-delta
+      save kept-shared, is-equal(big-compare(shared-delta, big-from-number(2)), 0)
+    case none
+      save kept-shared, false
+  want hold, kept-shared
+  save dropped-diverging, false
+  sift query-difference(joined, 'z', 'y')
+    case some
+      link leaked-delta
+      save dropped-diverging, false
+    case none
+      save dropped-diverging, true
+  want hold, dropped-diverging
+
+# ---- 3. Decoupled difference graph shortest-path & negative-cycle detection ----
+test 'difference graph detects negative cycles and derives shortest-path bounds'
+  save cyclic, make-difference-graph()
+  difference-graph-add-difference(bind(graph, cyclic), bind(left, 'a'), bind(right, 'b'), bind(bound, big-from-number(3)), bind(label, 'e1'))
+  difference-graph-add-difference(bind(graph, cyclic), bind(left, 'b'), bind(right, 'c'), bind(bound, big-from-number(-5)), bind(label, 'e2'))
+  difference-graph-add-difference(bind(graph, cyclic), bind(left, 'c'), bind(right, 'a'), bind(bound, big-from-number(1)), bind(label, 'e3'))
+  save cycle-check, difference-graph-check-negative-cycle(cyclic)
+  want hold, cycle-check/has-negative-cycle
+  want hold, is-above(cycle-check/witness-steps/length, 0)
+  save consistent, make-difference-graph()
+  difference-graph-add-difference(bind(graph, consistent), bind(left, 'a'), bind(right, 'b'), bind(bound, big-from-number(3)), bind(label, 'e1'))
+  difference-graph-add-difference(bind(graph, consistent), bind(left, 'b'), bind(right, 'c'), bind(bound, big-from-number(4)), bind(label, 'e2'))
+  difference-graph-add-difference(bind(graph, consistent), bind(left, 'c'), bind(right, 'd'), bind(bound, big-from-number(2)), bind(label, 'e3'))
+  save no-cycle, difference-graph-check-negative-cycle(consistent)
+  want hold, not(no-cycle/has-negative-cycle)
+  save path, difference-graph-shortest-path(consistent, 'd', 'a')
+  want hold, path/reachable
+  want hold, is-equal(big-compare(path/distance, big-from-number(9)), 0)
+  # Through fast-relational-proves
+  save facts, make list
+  push(facts, at-most(linear-difference(variable-linear('a'), variable-linear('b')), constant-linear(3.0)))
+  push(facts, at-most(linear-difference(variable-linear('b'), variable-linear('c')), constant-linear(4.0)))
+  push(facts, at-most(linear-difference(variable-linear('c'), variable-linear('d')), constant-linear(2.0)))
+  save proved-diff, fast-relational-proves(facts, at-most(linear-difference(variable-linear('a'), variable-linear('d')), constant-linear(9.0)))
+  want hold, proved-diff/proved
+  want hold, is-equal(proved-diff/reason, 'difference-graph-shortest-path')
+  save undecided-diff, fast-relational-proves(facts, at-most(linear-difference(variable-linear('a'), variable-linear('d')), constant-linear(8.0)))
+  want hold, not(undecided-diff/proved)
+  want hold, not(undecided-diff/refuted)
+
+# ---- 4. 2-SAT UTVPI solver (`±x ± y <= c`) and odd-parity integer tightening ----
+test '2-SAT UTVPI proves x + y <= 10 and -x + y <= 2 implies y <= 6 and detects odd-parity integer contradiction'
+  save facts, make list
+  push(facts, at-most(linear-sum(variable-linear('x'), variable-linear('y')), constant-linear(10.0)))
+  push(facts, at-most(linear-difference(variable-linear('y'), variable-linear('x')), constant-linear(2.0)))
+  save proved-utvpi, fast-relational-proves(facts, at-most(variable-linear('y'), constant-linear(6.0)))
+  want hold, proved-utvpi/proved
+  want hold, not(proved-utvpi/refuted)
+  want hold, is-equal(proved-utvpi/reason, 'utvpi-closure')
+  save refuted-utvpi, fast-relational-proves(facts, at-least(variable-linear('y'), constant-linear(7.0)))
+  want hold, not(refuted-utvpi/proved)
+  want hold, refuted-utvpi/refuted
+  # Odd-parity integer tightening: x + y <= 3, x - y <= 0, -x + y <= 0, -x - y <= -3
+  # Over reals x = y = 1.5 satisfies all four, over integers 2x <= 3 => x <= 1 and -2x <= -3 => x >= 2.
+  save parity-facts, make list
+  push(parity-facts, at-most(linear-sum(variable-linear('x'), variable-linear('y')), constant-linear(3.0)))
+  push(parity-facts, at-most(linear-difference(variable-linear('x'), variable-linear('y')), constant-linear(0.0)))
+  push(parity-facts, at-most(linear-difference(variable-linear('y'), variable-linear('x')), constant-linear(0.0)))
+  push(parity-facts, at-least(linear-sum(variable-linear('x'), variable-linear('y')), constant-linear(3.0)))
+  save parity-contradiction, fast-relational-proves(parity-facts, at-most(constant-linear(1.0), constant-linear(0.0)))
+  want hold, parity-contradiction/proved
+  want hold, is-equal(parity-contradiction/reason, 'utvpi-assumptions-contradiction')
+
+# ---- 5. Kahn acyclic linear peeling solver ----
+test 'Kahn acyclic linear solver peels multi-step non-unit affine chains with exact cancellation'
+  save facts, make list
+  push(facts, at-least(variable-linear('a'), constant-linear(0.0)))
+  push(facts, at-most(variable-linear('a'), constant-linear(10.0)))
+  push-equality facts
+    variable-linear('b')
+    linear-sum(scaled-linear('a', 2.0), constant-linear(3.0))
+  push-equality facts
+    variable-linear('c')
+    linear-sum(linear-difference(scaled-linear('b', 3.0), variable-linear('a')), constant-linear(1.0))
+  push-equality facts
+    variable-linear('d')
+    linear-sum(scaled-linear('c', 5.0), constant-linear(2.0))
+  # Exact symbolic expansion: b = 2a + 3, c = 5a + 10, d = 25a + 52 in [52, 302]
+  save upper-result, fast-relational-proves(facts, at-most(variable-linear('d'), constant-linear(302.0)))
+  want hold, upper-result/proved
+  want hold, is-equal(upper-result/reason, 'acyclic-linear-peeling')
+  save lower-result, fast-relational-proves(facts, at-least(variable-linear('d'), constant-linear(52.0)))
+  want hold, lower-result/proved
+  want hold, is-equal(lower-result/reason, 'acyclic-linear-peeling')
+  save over-result, fast-relational-proves(facts, at-least(variable-linear('d'), constant-linear(303.0)))
+  want hold, not(over-result/proved)
+  want hold, over-result/refuted
+  # Exact cancellation over unbounded variable `a >= 0`: b = 2a + 3, c = 3b - 6a => c = 9
+  save cancel-facts, make list
+  push(cancel-facts, at-least(variable-linear('a'), constant-linear(0.0)))
+  push-equality cancel-facts
+    variable-linear('b')
+    linear-sum(scaled-linear('a', 2.0), constant-linear(3.0))
+  push-equality cancel-facts
+    variable-linear('c')
+    linear-difference(scaled-linear('b', 3.0), scaled-linear('a', 6.0))
+  save cancel-upper, fast-relational-proves(cancel-facts, at-most(variable-linear('c'), constant-linear(9.0)))
+  want hold, cancel-upper/proved
+  save cancel-lower, fast-relational-proves(cancel-facts, at-least(variable-linear('c'), constant-linear(9.0)))
+  want hold, cancel-lower/proved
+
+# ---- 6. Float-rejection safety guard ----
+test 'strict integer safety guard rejects fractional, non-finite, and unsafe float constraints'
+  save fractional-facts, make list
+  push(fractional-facts, at-most(scaled-linear('x', 0.5), constant-linear(1.0)))
+  save rejected-fact, fast-relational-proves(fractional-facts, at-most(variable-linear('x'), constant-linear(2.0)))
+  want hold, not(rejected-fact/proved)
+  want hold, not(rejected-fact/refuted)
+  want hold, is-equal(rejected-fact/reason, 'non-integer-rejected')
+  save integer-facts, make list
+  push(integer-facts, at-most(variable-linear('x'), constant-linear(1.0)))
+  save rejected-goal, fast-relational-proves(integer-facts, at-most(variable-linear('x'), constant-linear(1.5)))
+  want hold, not(rejected-goal/proved)
+  want hold, not(rejected-goal/refuted)
+  want hold, is-equal(rejected-goal/reason, 'non-integer-rejected')
+  save unsafe-facts, make list
+  push(unsafe-facts, at-most(variable-linear('x'), constant-linear(9007199254740992.0)))
+  save rejected-unsafe, fast-relational-proves(unsafe-facts, at-most(variable-linear('x'), constant-linear(9007199254740992.0)))
+  want hold, not(rejected-unsafe/proved)
+  want hold, not(rejected-unsafe/refuted)
+  want hold, is-equal(rejected-unsafe/reason, 'non-integer-rejected')
+
+# ---- 7. End-to-end integration with inequality.term (`hold` verification + float soundness) ----
+host relational-holds-source
+  role code
+    task prove-utvpi-and-chain
+      take x, like number
+      take y, like number
+      take a, like number
+      like number
+      fork test, and(is-maximum(add(x, y), 10), is-maximum(subtract(y, x), 2))
+        hold
+          hold is-maximum(y, 6)
+      fork test, and(is-minimum(a, 0), is-maximum(a, 10))
+        hold
+          save b, add(multiply(a, 2), 3)
+          save c, add(subtract(multiply(b, 3), a), 1)
+          hold is-maximum(c, 60)
+          hold is-minimum(c, 10)
+      back 0
+
+    task prove-float-not-tightened
+      take f, like float
+      like float
+      fork test, and(is-above(f, 0.0), is-below(f, 1.0))
+        hold
+          back f
+      back 0.0
+
+test 'inequality.term pre-filter discharges UTVPI and acyclic linear holds while preserving float safety'
+  save built, compile-lean-source(relational-holds-source)
+  want hold, built/ok
+  want hold, is-equal(built/open-claims/length, 0)
+
+# ---- 8. End-to-end proof-elide wiring across TypeScript, Rust, Swift, and Kotlin ----
+host elision-backends-source
+  role code
+    load @term/base/list
+      find list
+
+    task proven-arith
+      take a, like number
+      take b, like number
+      take d, like number
+      like number
+      fork test, and(and(is-minimum(a, 0), is-maximum(a, 1000)), and(and(is-minimum(b, 0), is-maximum(b, 1000)), is-minimum(d, 1)))
+        hold
+          save product, multiply(a, b)
+          save bumped, add(product, 1)
+          save quotient, divide(bumped, d)
+          save negated, subtract(0, quotient)
+          back negated
+      back 0
+
+    task unproven-arith
+      take a, like number
+      take b, like number
+      take d, like number
+      like number
+      save product, multiply(a, b)
+      save quotient, divide(product, d)
+      back subtract(0, quotient)
+
+    task proven-negate
+      take a, like number
+      like number
+      fork test, and(is-minimum(a, -1000), is-maximum(a, 1000))
+        hold
+          back $-a$
+      back 0
+
+    task unproven-negate
+      take a, like number
+      like number
+      back $-a$
+
+    task proven-index
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork test, and(is-minimum(i, 0), is-below(i, xs/length))
+        hold
+          back xs/{i}
+      back 0
+
+    task proven-luf-index
+      take xs, like list, like number
+      take i, like number
+      like number
+      save j, add(i, 1)
+      fork test, and(is-minimum(i, 0), is-below(j, xs/length))
+        hold
+          back xs/{i}
+      back 0
+
+    task unproven-index
+      take xs, like list, like number
+      take i, like number
+      like number
+      back xs/{i}
+
+    task proven-index-throwing
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork
+        mark unsafe
+        fork test, and(is-minimum(i, 0), is-below(i, xs/length))
+          hold
+            back xs/{i}
+      halt take
+        take problem
+        back 0
+      back 0
+
+    task unproven-index-throwing
+      take xs, like list, like number
+      take i, like number
+      like number
+      fork
+        mark unsafe
+        back xs/{i}
+      halt take
+        take problem
+        back 0
+
+    task proven-counted-loop
+      take xs, like list, like number
+      like number
+      save last, 0
+      save i, 0
+      walk test
+        hook test, is-below(i, xs/length)
+        hook hold
+          save last, xs/{i}
+          save i, add(i, 1)
+      back last
+
+    task proven-bounded-loop
+      like number
+      save acc, 0
+      save i, 0
+      walk test
+        hook test, is-below(i, 100)
+        hook hold
+          save step, add(multiply(i, 3), 1)
+          save acc, step
+          save i, add(i, 1)
+      back acc
+
+    task unproven-counted-loop
+      take xs, like list, like number
+      take limit, like number
+      like number
+      save last, 0
+      save i, 0
+      walk test
+        hook test, is-below(i, limit)
+        hook hold
+          save last, add(xs/{i}, multiply(i, 3))
+          save i, add(i, 1)
+      back last
+
+host elision-built, compile-lean-source(elision-backends-source)
+host emitted-typescript, emit-text(elision-built, 'typescript')
+host emitted-rust, emit-text(elision-built, 'rust')
+host emitted-swift, emit-text(elision-built, 'swift')
+host emitted-kotlin, emit-text(elision-built, 'kotlin')
+
+test 'TypeScript emitter elides __termInt and __termAt on proven ops and hot loops and retains them on unproven ops'
+  want hold, is-equal(elision-built/messages/join(' | '), '')
+  want hold, elision-built/ok
+  save ts-proven-arith, extract-block(emitted-typescript, 'function provenArith(')
+  want hold, not(text-contains(ts-proven-arith, '__termInt'))
+  want hold, text-contains(ts-proven-arith, 'a * b')
+  want hold, text-contains(ts-proven-arith, 'Math.trunc(')
+  save ts-unproven-arith, extract-block(emitted-typescript, 'function unprovenArith(')
+  want hold, text-contains(ts-unproven-arith, '__termInt')
+  save ts-proven-index, extract-block(emitted-typescript, 'function provenIndex(')
+  want hold, not(text-contains(ts-proven-index, '__termAt'))
+  want hold, not(text-contains(ts-proven-index, '__termReadPast'))
+  want hold, text-contains(ts-proven-index, 'xs[i]!')
+  save ts-luf-index, extract-block(emitted-typescript, 'function provenLufIndex(')
+  want hold, not(text-contains(ts-luf-index, '__termAt'))
+  want hold, not(text-contains(ts-luf-index, '__termReadPast'))
+  want hold, text-contains(ts-luf-index, 'xs[i]!')
+  save ts-unproven-index, extract-block(emitted-typescript, 'function unprovenIndex(')
+  want hold, or(text-contains(ts-unproven-index, '__termAt'), text-contains(ts-unproven-index, '__termReadPast'))
+  save ts-counted-loop, extract-block(emitted-typescript, 'function provenCountedLoop(')
+  want hold, not(text-contains(ts-counted-loop, '__termAt'))
+  want hold, not(text-contains(ts-counted-loop, '__termReadPast'))
+  want hold, text-contains(ts-counted-loop, 'xs[i]!')
+  save ts-bounded-loop, extract-block(emitted-typescript, 'function provenBoundedLoop(')
+  want hold, not(text-contains(ts-bounded-loop, '__termInt'))
+  save ts-unproven-loop, extract-block(emitted-typescript, 'function unprovenCountedLoop(')
+  want hold, or(text-contains(ts-unproven-loop, '__termAt'), text-contains(ts-unproven-loop, '__termReadPast'))
+  want hold, text-contains(ts-unproven-loop, '__termInt')
+
+test 'Rust emitter elides checked ops and term_defect_at on proven ops and hot loops and retains them on unproven ops'
+  want hold, elision-built/ok
+  save rs-proven-arith, extract-block(emitted-rust, 'fn proven_arith(')
+  want hold, not(text-contains(rs-proven-arith, 'checked_mul'))
+  want hold, not(text-contains(rs-proven-arith, 'checked_add'))
+  want hold, not(text-contains(rs-proven-arith, 'checked_div'))
+  save rs-unproven-arith, extract-block(emitted-rust, 'fn unproven_arith(')
+  want hold, text-contains(rs-unproven-arith, 'checked_mul')
+  want hold, text-contains(rs-unproven-arith, 'checked_div')
+  save rs-proven-neg, extract-block(emitted-rust, 'fn proven_negate(')
+  want hold, not(text-contains(rs-proven-neg, 'checked_neg'))
+  want hold, not(text-contains(rs-proven-neg, 'checked_sub'))
+  save rs-unproven-neg, extract-block(emitted-rust, 'fn unproven_negate(')
+  want hold, or(text-contains(rs-unproven-neg, 'checked_neg'), text-contains(rs-unproven-neg, 'checked_sub'))
+  save rs-proven-index, extract-block(emitted-rust, 'fn proven_index(')
+  want hold, not(text-contains(rs-proven-index, 'term_defect_at'))
+  save rs-luf-index, extract-block(emitted-rust, 'fn proven_luf_index(')
+  want hold, not(text-contains(rs-luf-index, 'term_defect_at'))
+  save rs-unproven-index, extract-block(emitted-rust, 'fn unproven_index(')
+  want hold, text-contains(rs-unproven-index, 'term_defect_at')
+  save rs-counted-loop, extract-block(emitted-rust, 'fn proven_counted_loop(')
+  want hold, not(text-contains(rs-counted-loop, 'term_defect_at'))
+  save rs-bounded-loop, extract-block(emitted-rust, 'fn proven_bounded_loop(')
+  want hold, not(text-contains(rs-bounded-loop, 'checked_mul'))
+  want hold, not(text-contains(rs-bounded-loop, 'checked_add'))
+  save rs-unproven-loop, extract-block(emitted-rust, 'fn unproven_counted_loop(')
+  want hold, text-contains(rs-unproven-loop, 'term_defect_at')
+  want hold, text-contains(rs-unproven-loop, 'checked_mul')
+
+test 'Swift emitter elides checked ops and bounds checks on proven ops and hot loops and retains them on unproven ops'
+  want hold, elision-built/ok
+  save sw-proven-arith, extract-block(emitted-swift, 'func provenArith(')
+  want hold, not(text-contains(sw-proven-arith, 'termMultiply'))
+  want hold, not(text-contains(sw-proven-arith, 'termAdd'))
+  want hold, not(text-contains(sw-proven-arith, 'dividedReportingOverflow'))
+  want hold, text-contains(sw-proven-arith, '&*')
+  save sw-unproven-arith, extract-block(emitted-swift, 'func unprovenArith(')
+  want hold, text-contains(sw-unproven-arith, 'termMultiply')
+  want hold, text-contains(sw-unproven-arith, 'dividedReportingOverflow')
+  save sw-proven-neg, extract-block(emitted-swift, 'func provenNegate(')
+  want hold, not(text-contains(sw-proven-neg, 'termNegate'))
+  want hold, not(text-contains(sw-proven-neg, 'termSubtract'))
+  save sw-unproven-neg, extract-block(emitted-swift, 'func unprovenNegate(')
+  want hold, or(text-contains(sw-unproven-neg, 'termNegate'), text-contains(sw-unproven-neg, 'termSubtract'))
+  save sw-proven-throwing, extract-block(emitted-swift, 'func provenIndexThrowing(')
+  want hold, not(text-contains(sw-proven-throwing, 'a list read at'))
+  save sw-unproven-throwing, extract-block(emitted-swift, 'func unprovenIndexThrowing(')
+  want hold, text-contains(sw-unproven-throwing, 'a list read at')
+  save sw-bounded-loop, extract-block(emitted-swift, 'func provenBoundedLoop(')
+  want hold, not(text-contains(sw-bounded-loop, 'termMultiply'))
+  want hold, not(text-contains(sw-bounded-loop, 'termAdd'))
+  want hold, text-contains(sw-bounded-loop, '&*')
+  save sw-unproven-loop, extract-block(emitted-swift, 'func unprovenCountedLoop(')
+  want hold, text-contains(sw-unproven-loop, 'termMultiply')
+
+test 'Kotlin emitter elides checked ops and Math.toIntExact on proven ops and hot loops and retains them on unproven ops'
+  want hold, elision-built/ok
+  save kt-proven-arith, extract-block(emitted-kotlin, 'fun provenArith(')
+  want hold, not(text-contains(kt-proven-arith, 'termMultiply'))
+  want hold, not(text-contains(kt-proven-arith, 'termAdd'))
+  want hold, not(text-contains(kt-proven-arith, 'termDivide'))
+  save kt-unproven-arith, extract-block(emitted-kotlin, 'fun unprovenArith(')
+  want hold, text-contains(kt-unproven-arith, 'termMultiply')
+  want hold, text-contains(kt-unproven-arith, 'termDivide')
+  save kt-proven-neg, extract-block(emitted-kotlin, 'fun provenNegate(')
+  want hold, not(text-contains(kt-proven-neg, 'termNegate'))
+  want hold, not(text-contains(kt-proven-neg, 'termSubtract'))
+  save kt-unproven-neg, extract-block(emitted-kotlin, 'fun unprovenNegate(')
+  want hold, or(text-contains(kt-unproven-neg, 'termNegate'), text-contains(kt-unproven-neg, 'termSubtract'))
+  save kt-proven-index, extract-block(emitted-kotlin, 'fun provenIndex(')
+  want hold, not(text-contains(kt-proven-index, 'Math.toIntExact'))
+  want hold, text-contains(kt-proven-index, '.toInt()')
+  save kt-luf-index, extract-block(emitted-kotlin, 'fun provenLufIndex(')
+  want hold, not(text-contains(kt-luf-index, 'Math.toIntExact'))
+  want hold, text-contains(kt-luf-index, '.toInt()')
+  save kt-unproven-index, extract-block(emitted-kotlin, 'fun unprovenIndex(')
+  want hold, text-contains(kt-unproven-index, 'Math.toIntExact')
+  save kt-counted-loop, extract-block(emitted-kotlin, 'fun provenCountedLoop(')
+  want hold, not(text-contains(kt-counted-loop, 'Math.toIntExact'))
+  want hold, text-contains(kt-counted-loop, '.toInt()')
+  save kt-bounded-loop, extract-block(emitted-kotlin, 'fun provenBoundedLoop(')
+  want hold, not(text-contains(kt-bounded-loop, 'termMultiply'))
+  want hold, not(text-contains(kt-bounded-loop, 'termAdd'))
+  save kt-unproven-loop, extract-block(emitted-kotlin, 'fun unprovenCountedLoop(')
+  want hold, text-contains(kt-unproven-loop, 'Math.toIntExact')
+  want hold, text-contains(kt-unproven-loop, 'termMultiply')

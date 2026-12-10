@@ -142,8 +142,19 @@ load @term/compiler/check/lean-running
   find say-install
   find find-lean
   find run-lean
+  find run-lean-with-options
   find lean-version
   find lean-claim, name lean-verdict
+
+load @term/compiler/check/kernel-tamper
+  find audit-lean-source-with
+  find hash-lean-definitions
+  find verify-definition-hashes
+  find extract-theorem-signatures
+  find make-verification-nonce
+  find slice-transcript-after-nonce
+  find parse-check-signatures
+  find tamper-finding
 
 # ---- reading the exporter's typed answers and raises (item
 # term-self-host-001-1625) ----
@@ -489,6 +500,9 @@ form hold-lean
     need false
   # true when Lean verdicts were replayed from cache without re-running `lean`
   link cached, like boolean
+    need false
+  # anti-tamper, definition-hash, or theorem-signature-lock findings (empty when clean)
+  link tamper-findings, like list, like text
     need false
 
 form file-read
@@ -840,6 +854,34 @@ task hold-lean-with
       save exported, made
     case none
       save nothing, 0
+  save expected-hashes, hash-lean-definitions(exported/lean)
+  save expected-signatures, extract-theorem-signatures(exported/lean)
+  save source-audit, audit-lean-source-with(exported/lean, exported/axioms)
+  save tamper-messages, make list
+
+  walk source-audit/findings
+    take finding
+    tamper-messages/push '{finding/rule} (line {finding/line}): {finding/detail}'
+  fork test, not(source-audit/ok)
+    hold
+      save first-tamper, 'anti-tamper audit failed'
+      fork test, is-above(tamper-messages/length, 0)
+        hold
+          save first-tamper, 'anti-tamper audit failed: {tamper-messages/0}'
+      save tampered-claims, make list
+      walk stated
+        take one
+        tampered-claims/push
+          make(lean-claim, bind(name, one/name), bind(file, one/file), bind(verdict, 'refused'), bind(axioms, make list), bind reason, make some, first-tamper)
+      back
+        make hold-lean
+          bind missing, missing
+          bind claims, tampered-claims
+          bind dropped, order/dropped
+          bind diagnostics, diagnostics
+          bind ok, false
+          bind cached, false
+          bind tamper-findings, tamper-messages
   save parts, make list
   parts/push('lean')
   parts/push('hold.lean')
@@ -851,6 +893,33 @@ task hold-lean-with
       halt refusal
         bind thing, file
         bind reason, 'the Lean file could not be written'
+  # Definition hash lock: verify written file on disk matches SHA-256 of every spec definition.
+  save disk-hash-audit, verify-definition-hashes(read-text(file), expected-hashes)
+
+  walk disk-hash-audit/findings
+    take finding
+    tamper-messages/push '{finding/rule}: {finding/detail}'
+  fork test, not(disk-hash-audit/ok)
+    hold
+      save hash-reason, 'definition hash lock failed'
+      fork test, is-above(tamper-messages/length, 0)
+        hold
+          save hash-reason, 'definition hash lock failed: {tamper-messages/0}'
+      save refused-claims, make list
+      walk stated
+        take one
+        refused-claims/push
+          make(lean-claim, bind(name, one/name), bind(file, one/file), bind(verdict, 'refused'), bind(axioms, make list), bind reason, make some, hash-reason)
+      back
+        make hold-lean
+          bind missing, missing
+          bind claims, refused-claims
+          bind dropped, order/dropped
+          bind diagnostics, diagnostics
+          bind ok, false
+          bind file, make some, file
+          bind cached, false
+          bind tamper-findings, tamper-messages
   save cache-parts, make list
   cache-parts/push('lean')
   cache-parts/push('cache.json')
@@ -869,7 +938,7 @@ task hold-lean-with
   fork test, not(missing)
     hold
       save version, lean-version(lean, version-limit)
-      save key-input, '{version}\n{join(leaning, ',')}\n{exported/lean}'
+      save key-input, 'tamper-v1\n{version}\n{join(leaning, ',')}\n{exported/lean}'
       save cache-key, hash-key(key-input)
       save hit, make none
       fork test, and(use-cache, is-unequal(version, ''))
@@ -881,11 +950,65 @@ task hold-lean-with
           save verdicts, cached-verdicts
           save used-cache, true
         case none
-          save checked-run, run-lean(lean, file, exported/lean, leaning, check-limit)
-          save verdicts, checked-run/claims
+          save checked-run
+            run-lean-with-options
+              bind lean, lean
+              bind file, file
+              bind source, exported/lean
+              bind claims, leaning
+              bind limit, check-limit
+              bind allowed-axioms, exported/axioms
+              bind include-checks, true
+          save run-nonce, make-verification-nonce(exported/lean, leaning, file)
+          save checked-signatures, make hash
+          save nonce-present, false
+          sift slice-transcript-after-nonce(checked-run/output, run-nonce)
+            case some
+              link post-nonce
+              save nonce-present, true
+              save checked-signatures, parse-check-signatures(post-nonce)
+            case none
+              save nonce-present, false
+          save locked-verdicts, make list
+          walk checked-run/claims
+            take one-verdict
+            fork test, is-equal(one-verdict/verdict, 'checked')
+              hold
+                fork test, or(not(nonce-present), not(checked-signatures/has(one-verdict/name)))
+                  hold
+                    save missing-sig, 'theorem signature lock failed: missing #check output for {one-verdict/name}'
+                    tamper-messages/push missing-sig
+                    locked-verdicts/push
+                      make lean-verdict
+                        bind name, one-verdict/name
+                        bind verdict, 'refused'
+                        bind axioms, make list
+                        bind error, missing-sig
+                    turn next
+                save printed-type, checked-signatures/get(one-verdict/name)
+                save trivial-weakened, or(is-equal(printed-type, 'True'), is-equal(printed-type, 'Unit'))
+                save expected-trivial, false
+                fork test, expected-signatures/has(one-verdict/name)
+                  hold
+                    save src-sig, expected-signatures/get(one-verdict/name)
+                    save expected-trivial, or(is-equal(src-sig, ': True'), is-equal(src-sig, ': Unit'))
+                fork test, and(trivial-weakened, not(expected-trivial))
+                  hold
+                    save weak-sig, 'theorem signature lock failed: {one-verdict/name} weakened to {printed-type}'
+                    tamper-messages/push weak-sig
+                    locked-verdicts/push
+                      make lean-verdict
+                        bind name, one-verdict/name
+                        bind verdict, 'refused'
+                        bind axioms, make list
+                        bind error, weak-sig
+                    turn next
+            locked-verdicts/push one-verdict
+          save verdicts, locked-verdicts
           sift checked-run/status
             case some
-              fork test, is-unequal(version, '')
+              link exit-code
+              fork test, and(is-equal(exit-code, 0), and(is-equal(tamper-messages/length, 0), is-unequal(version, '')))
                 hold
                   write-lean-cache(cache-file, cache-key, verdicts)
             case none
@@ -937,9 +1060,10 @@ task hold-lean-with
       bind claims, claims
       bind dropped, order/dropped
       bind diagnostics, diagnostics
-      bind ok, ok
+      bind ok, and(ok, is-equal(tamper-messages/length, 0))
       bind file, make some, file
       bind cached, used-cache
+      bind tamper-findings, tamper-messages
   fork test, not(missing)
     hold
       save answer/lean, make some, lean

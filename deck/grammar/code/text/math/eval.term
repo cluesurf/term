@@ -1,0 +1,3347 @@
+# Exact and numeric evaluator for the Typst-based `math` AST
+# (@term/grammar/text/math). Preserves exact integers and arbitrary-precision
+# rationals until decimal literals, irrational roots, constants, or
+# transcendentals require floating-point promotion; supports complex numbers,
+# dimensional unit arithmetic via `@term/base/unit`, sets and intervals,
+# vectors and matrices, chained relations, finite big operators, adaptive
+# Simpson definite integration, and Richardson/Aitken infinite series
+# convergence acceleration.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+  find trim
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @term/base/text/number
+  find parse-integer
+  find parse-float
+
+load @term/base/integer/big
+  find big-integer
+  find make-big-integer
+  find big-from-number
+  find big-multiply
+  find big-compare
+  find big-negate
+
+load @term/base/rational
+  find rational
+  find make-rational
+  find make-big-rational
+
+load @term/base/complex
+  find complex
+  find make-complex
+
+load @term/base/unit
+  find dimension-power
+  find unit-entry
+  find quantity
+  find unit-table
+  find same-dimension
+  find quantity-add
+  find quantity-subtract
+  find quantity-multiply
+  find quantity-divide
+
+load @term/base/math
+  find absolute, name integer-absolute
+  find power, name integer-power
+  find square-root, name integer-square-root
+  find greatest-common-divisor
+  find least-common-multiple
+  find factorial, name integer-factorial
+
+load @term/base/float
+  find square-root, name float-square-root
+  find round-down
+  find round-up
+  find round
+  find power, name float-power
+  find absolute, name float-absolute
+  find sine
+  find cosine
+  find tangent
+  find arc-sine
+  find arc-cosine
+  find arc-tangent
+  find arc-tangent-of
+  find to-decimal
+  find to-number
+  find pi
+  find tau
+  find euler-number
+  find exponent
+  find natural-logarithm
+  find logarithm-2
+  find logarithm-10
+  find hyperbolic-sine
+  find hyperbolic-cosine
+  find hyperbolic-tangent
+  find is-not-a-number
+  find is-infinite
+  find is-finite
+  find hypotenuse
+
+load ./form
+  find math-row
+  find math-binder
+  find math-big-op-call
+  find math-node
+  find math-document
+
+load ./read
+  find parse-math
+  find extract-big-op-body
+
+load ./value
+  find math-value-row
+  find math-value
+  find math-environment
+  find empty-environment
+  find bind-value
+  find lookup-value
+  find rational-to-float
+  find value-to-text
+  find value-as-float
+  find value-as-boolean
+  find values-equal
+
+host default-tolerance, 0.000000001
+
+host unit-registry-cache
+  like hash
+    like text
+    like hash
+      like text
+      like unit-entry
+  make hash
+
+# ---- unit lookup and compound unit resolution ----
+task unit-lookup-map
+  like hash
+    like text
+    like unit-entry
+
+  mark private
+
+  fork test, unit-registry-cache/has('default')
+    hold
+      back unit-registry-cache/get('default')
+  save table, make hash
+
+  walk unit-table()
+    take entry
+    table/set(entry/symbol, entry)
+  unit-registry-cache/set('default', table)
+  back table
+
+task text-from-rune-slice
+  take runes, like list, like number
+  take start-index, like number
+  take end-index, like number
+
+  like text
+
+  mark private
+
+  save slice, make list
+  save position, start-index
+
+  walk test
+    hook test, is-below(position, end-index)
+    hook hold
+      push(slice, get(runes, position))
+      save position, add(position, 1)
+  back from-runes(slice)
+
+form unit-factor-state
+  link scale, like float
+  link dimension
+    like hash
+      like text
+      like number
+
+task apply-unit-factor
+  take table
+    like hash
+      like text
+      like unit-entry
+  take factor-text, like text
+  take sign, like number
+  take state, like unit-factor-state
+
+  like unit-factor-state
+
+  mark private
+
+  save runes, to-runes(factor-text)
+  save caret-index, subtract(0, 1)
+  save position, 0
+
+  walk test
+    hook test, is-below(position, runes/length)
+    hook hold
+      fork test, is-equal(get(runes, position), 94)
+        hold
+          save caret-index, position
+          halt
+      save position, add(position, 1)
+  save symbol-text, factor-text
+  save exponent-value, 1
+
+  fork test, is-minimum(caret-index, 0)
+    hold
+      save symbol-text, text-from-rune-slice(runes, 0, caret-index)
+      save exponent-text, text-from-rune-slice(runes, add(caret-index, 1), runes/length)
+      save exponent-value, parse-integer(exponent-text, 10)
+  fork test, not(table/has(symbol-text))
+    hold
+      halt 'unknown physical unit: {symbol-text}'
+  save entry, table/get(symbol-text)
+  save total-power, multiply(sign, exponent-value)
+  save entry-scale, parse-float(entry/scale)
+  save next-scale, multiply(state/scale, float-power(entry-scale, to-decimal(total-power)))
+  save next-dimension, state/dimension
+
+  walk entry/dimension
+    take part
+    save existing, next-dimension/get-or-default(part/base, 0)
+    save updated, add(existing, multiply(part/power, total-power))
+    fork test, is-equal(updated, 0)
+      hold
+        next-dimension/remove(part/base)
+      miss
+        next-dimension/set(part/base, updated)
+  back
+    make unit-factor-state
+      bind scale, next-scale
+      bind dimension, next-dimension
+
+task resolve-unit-quantity
+  take amount-text, like text
+  take unit-text, like text
+
+  like quantity
+
+  mark private
+  mark roam
+
+  save numeric-value, parse-float(amount-text)
+  save table, unit-lookup-map()
+  save state
+    make unit-factor-state
+      bind scale, 1.0
+      bind dimension, make hash
+  save runes, to-runes(unit-text)
+  save segment-start, 0
+  save segment-sign, 1
+  save position, 0
+
+  walk test
+    hook test, is-below(position, runes/length)
+    hook hold
+      save code-point, get(runes, position)
+      fork test, or(is-equal(code-point, 42), is-equal(code-point, 47))
+        hold
+          save factor, text-from-rune-slice(runes, segment-start, position)
+          save state
+            apply-unit-factor
+              bind table, table
+              bind factor-text, factor
+              bind sign, segment-sign
+              bind state, state
+          save segment-start, add(position, 1)
+          fork test, is-equal(code-point, 47)
+            hold
+              save segment-sign, subtract(0, 1)
+            miss
+              save segment-sign, 1
+      save position, add(position, 1)
+  save last-factor, text-from-rune-slice(runes, segment-start, runes/length)
+  save state
+    apply-unit-factor
+      bind table, table
+      bind factor-text, last-factor
+      bind sign, segment-sign
+      bind state, state
+  back
+    make quantity
+      bind value, numeric-value
+      bind unit, unit-text
+      bind scale, state/scale
+      bind dimension, state/dimension
+
+# ---- exact big-integer helpers ----
+task big-power-positive
+  take base, like big-integer
+  take exponent-value, like number
+
+  like big-integer
+
+  mark private
+  mark roam
+
+  save result, big-from-number(1)
+  save factor, base
+  save remaining, exponent-value
+
+  walk test
+    hook test, is-above(remaining, 0)
+    hook hold
+      fork test, is-equal(modulo(remaining, 2), 1)
+        hold
+          save result, big-multiply(result, factor)
+      save remaining, divide(remaining, 2)
+      fork test, is-above(remaining, 0)
+        hold
+          save factor, big-multiply(factor, factor)
+  back result
+
+task big-factorial
+  take count, like number
+
+  like big-integer
+
+  mark private
+
+  save result, big-from-number(1)
+  save step, 2
+
+  walk test
+    hook test, is-maximum(step, count)
+    hook hold
+      save result, big-multiply(result, big-from-number(step))
+      save step, add(step, 1)
+  back result
+
+task rational-power-integer
+  take value, like rational
+  take exponent-value, like number
+
+  like rational
+
+  mark private
+
+  fork test, is-equal(exponent-value, 0)
+    hold
+      back make-rational(1, 1)
+  fork test, is-above(exponent-value, 0)
+    hold
+      back
+        make-big-rational
+          big-power-positive(value/numerator, exponent-value)
+          big-power-positive(value/denominator, exponent-value)
+  save positive-exponent, subtract(0, exponent-value)
+  fork test, is-equal(big-compare(value/numerator, big-from-number(0)), 0)
+    hold
+      halt 'cannot raise zero to a negative power'
+  back
+    make-big-rational
+      big-power-positive(value/denominator, positive-exponent)
+      big-power-positive(value/numerator, positive-exponent)
+
+# ---- scalar & algebraic numeric helpers ----
+task is-numeric-scalar
+  take value, like math-value
+
+  like boolean
+
+  mark private
+
+  sift value
+    case whole
+      back true
+    case fraction
+      back true
+    case decimal
+      back true
+    case complex-number
+      back true
+    miss back false
+
+task to-complex-number
+  take value, like math-value
+
+  like complex
+
+  mark private
+
+  sift value
+    case complex-number
+      back value
+    case whole
+      back make-complex(to-decimal(value), 0.0)
+    case fraction
+      back make-complex(rational-to-float(value), 0.0)
+    case decimal
+      back make-complex(value, 0.0)
+    miss halt 'expected numeric value, got {value-to-text(value)}'
+
+task complex-exponent
+  take value, like complex
+
+  like complex
+
+  mark private
+
+  save scale, exponent(value/real)
+  back make-complex(multiply(scale, cosine(value/imaginary)), multiply(scale, sine(value/imaginary)))
+
+task complex-power-float
+  take base, like complex
+  take power-value, like float
+
+  like complex
+
+  mark private
+
+  save radius, base/magnitude()
+  fork test, is-equal(radius, 0.0)
+    hold
+      fork test, is-equal(power-value, 0.0)
+        hold
+          back make-complex(1.0, 0.0)
+      back make-complex(0.0, 0.0)
+  save angle, arc-tangent-of(base/imaginary, base/real)
+  save scaled-radius, float-power(radius, power-value)
+  save scaled-angle, multiply(angle, power-value)
+  back make-complex(multiply(scaled-radius, cosine(scaled-angle)), multiply(scaled-radius, sine(scaled-angle)))
+
+task float-power-complex
+  take base, like float
+  take power-value, like complex
+
+  like complex
+
+  mark private
+
+  fork test, is-maximum(base, 0.0)
+    hold
+      save complex-base, make-complex(base, 0.0)
+      save radius, complex-base/magnitude()
+      fork test, is-equal(radius, 0.0)
+        hold
+          back make-complex(0.0, 0.0)
+      save log-base, make-complex(natural-logarithm(radius), arc-tangent-of(0.0, base))
+      back complex-exponent(log-base/multiply(power-value))
+  save log-real, natural-logarithm(base)
+  save scaled, make-complex(multiply(log-real, power-value/real), multiply(log-real, power-value/imaginary))
+  back complex-exponent(scaled)
+
+task negate-quantity
+  take value, like quantity
+
+  like quantity
+
+  mark private
+
+  back
+    make quantity
+      bind value, subtract(0.0, value/value)
+      bind unit, value/unit
+      bind scale, value/scale
+      bind dimension, value/dimension
+
+task quantity-power-integer
+  take value, like quantity
+  take power-value, like number
+
+  like quantity
+
+  mark private
+
+  save next-dimension, make hash
+
+  walk value/dimension/keys()
+    take base-unit
+    save power-entry, multiply(value/dimension/get-or-default(base-unit, 0), power-value)
+    fork test, is-unequal(power-entry, 0)
+      hold
+        next-dimension/set(base-unit, power-entry)
+  back
+    make quantity
+      bind value, float-power(value/value, to-decimal(power-value))
+      bind unit, '{value/unit}^{power-value}'
+      bind scale, float-power(value/scale, to-decimal(power-value))
+      bind dimension, next-dimension
+
+task scalar-divide-quantity
+  take numerator, like float
+  take denominator, like quantity
+
+  like quantity
+
+  mark private
+
+  save next-dimension, make hash
+
+  walk denominator/dimension/keys()
+    take base-unit
+    save power-entry, subtract(0, denominator/dimension/get-or-default(base-unit, 0))
+    fork test, is-unequal(power-entry, 0)
+      hold
+        next-dimension/set(base-unit, power-entry)
+  back
+    make quantity
+      bind value, divide(numerator, denominator/value)
+      bind unit, '1/{denominator/unit}'
+      bind scale, divide(1.0, denominator/scale)
+      bind dimension, next-dimension
+
+# ---- vector & matrix arithmetic ----
+task vector-add
+  take left, like list, like math-value
+  take right, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(left/length, right/length)
+    hold
+      halt 'cannot add vectors of lengths {left/length} and {right/length}'
+  save items, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, left/length)
+    hook hold
+      push(items, add-values(get(left, index), get(right, index)))
+      save index, add(index, 1)
+  back make math-value/vector-value, bind items, items
+
+task vector-subtract
+  take left, like list, like math-value
+  take right, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(left/length, right/length)
+    hold
+      halt 'cannot subtract vectors of lengths {left/length} and {right/length}'
+  save items, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, left/length)
+    hook hold
+      push(items, subtract-values(get(left, index), get(right, index)))
+      save index, add(index, 1)
+  back make math-value/vector-value, bind items, items
+
+task vector-scale
+  take scalar, like math-value
+  take items, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save scaled, make list
+
+  walk items
+    take item
+    push(scaled, multiply-values(scalar, item))
+  back make math-value/vector-value, bind items, scaled
+
+task vector-dot-product
+  take left, like list, like math-value
+  take right, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(left/length, right/length)
+    hold
+      halt 'cannot compute dot product of vectors of lengths {left/length} and {right/length}'
+  fork test, is-equal(left/length, 0)
+    hold
+      back make math-value/whole, bind value, 0
+  save total, multiply-values(get(left, 0), get(right, 0))
+  save index, 1
+
+  walk test
+    hook test, is-below(index, left/length)
+    hook hold
+      save product, multiply-values(get(left, index), get(right, index))
+      save total, add-values(total, product)
+      save index, add(index, 1)
+  back total
+
+task vector-euclidean-norm
+  take items, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save squared-sum, make math-value/whole, bind value, 0
+
+  walk items
+    take item
+    save squared, multiply-values(item, item)
+    save squared-sum, add-values(squared-sum, squared)
+  back square-root-value(squared-sum)
+
+task matrix-add
+  take left-rows, like list, like math-value-row
+  take right-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(left-rows/length, right-rows/length)
+    hold
+      halt 'cannot add matrices with different row counts ({left-rows/length} vs {right-rows/length})'
+  save rows, make list
+  save row-index, 0
+
+  walk test
+    hook test, is-below(row-index, left-rows/length)
+    hook hold
+      save left-row, get(left-rows, row-index)
+      save right-row, get(right-rows, row-index)
+      fork test, is-unequal(left-row/items/length, right-row/items/length)
+        hold
+          halt 'cannot add matrices with different column counts'
+      save cells, make list
+      save column-index, 0
+      walk test
+        hook test, is-below(column-index, left-row/items/length)
+        hook hold
+          push(cells, add-values(get(left-row/items, column-index), get(right-row/items, column-index)))
+          save column-index, add(column-index, 1)
+      push rows
+        make math-value-row
+          bind items, cells
+      save row-index, add(row-index, 1)
+  back make math-value/matrix-value, bind rows, rows
+
+task matrix-subtract
+  take left-rows, like list, like math-value-row
+  take right-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-unequal(left-rows/length, right-rows/length)
+    hold
+      halt 'cannot subtract matrices with different row counts'
+  save rows, make list
+  save row-index, 0
+
+  walk test
+    hook test, is-below(row-index, left-rows/length)
+    hook hold
+      save left-row, get(left-rows, row-index)
+      save right-row, get(right-rows, row-index)
+      fork test, is-unequal(left-row/items/length, right-row/items/length)
+        hold
+          halt 'cannot subtract matrices with different column counts'
+      save cells, make list
+      save column-index, 0
+      walk test
+        hook test, is-below(column-index, left-row/items/length)
+        hook hold
+          push(cells, subtract-values(get(left-row/items, column-index), get(right-row/items, column-index)))
+          save column-index, add(column-index, 1)
+      push rows
+        make math-value-row
+          bind items, cells
+      save row-index, add(row-index, 1)
+  back make math-value/matrix-value, bind rows, rows
+
+task matrix-scale
+  take scalar, like math-value
+  take source-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save rows, make list
+
+  walk source-rows
+    take row
+    save cells, make list
+    walk row/items
+      take cell
+      push(cells, multiply-values(scalar, cell))
+    push rows
+      make math-value-row
+        bind items, cells
+  back make math-value/matrix-value, bind rows, rows
+
+task matrix-multiply
+  take left-rows, like list, like math-value-row
+  take right-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, or(is-equal(left-rows/length, 0), is-equal(right-rows/length, 0))
+    hold
+      halt 'cannot multiply empty matrices'
+  save shared-size, get(left-rows, 0)/items/length
+
+  fork test, is-unequal(shared-size, right-rows/length)
+    hold
+      halt 'matrix dimension mismatch: left has {shared-size} columns, right has {right-rows/length} rows'
+  save output-columns, get(right-rows, 0)/items/length
+  save result-rows, make list
+  save row-index, 0
+
+  walk test
+    hook test, is-below(row-index, left-rows/length)
+    hook hold
+      save left-row, get(left-rows, row-index)
+      save output-cells, make list
+      save column-index, 0
+      walk test
+        hook test, is-below(column-index, output-columns)
+        hook hold
+          save cell-sum, make math-value/whole, bind value, 0
+          save inner-index, 0
+          walk test
+            hook test, is-below(inner-index, shared-size)
+            hook hold
+              save left-cell, get(left-row/items, inner-index)
+              save right-cell, get(get(right-rows, inner-index)/items, column-index)
+              save cell-sum, add-values(cell-sum, multiply-values(left-cell, right-cell))
+              save inner-index, add(inner-index, 1)
+          push(output-cells, cell-sum)
+          save column-index, add(column-index, 1)
+      push result-rows
+        make math-value-row
+          bind items, output-cells
+      save row-index, add(row-index, 1)
+  back make math-value/matrix-value, bind rows, result-rows
+
+task matrix-vector-multiply
+  take left-rows, like list, like math-value-row
+  take vector-items, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save output, make list
+
+  walk left-rows
+    take row
+    push(output, vector-dot-product(row/items, vector-items))
+  back make math-value/vector-value, bind items, output
+
+task matrix-transpose
+  take source-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+
+  fork test, is-equal(source-rows/length, 0)
+    hold
+      back make math-value/matrix-value, bind rows, make list
+  save column-count, get(source-rows, 0)/items/length
+  save result-rows, make list
+  save column-index, 0
+
+  walk test
+    hook test, is-below(column-index, column-count)
+    hook hold
+      save cells, make list
+      save row-index, 0
+      walk test
+        hook test, is-below(row-index, source-rows/length)
+        hook hold
+          push(cells, get(get(source-rows, row-index)/items, column-index))
+          save row-index, add(row-index, 1)
+      push result-rows
+        make math-value-row
+          bind items, cells
+      save column-index, add(column-index, 1)
+  back make math-value/matrix-value, bind rows, result-rows
+
+task matrix-minor
+  take source-rows, like list, like math-value-row
+  take skip-row, like number
+  take skip-column, like number
+
+  like list, like math-value-row
+
+  mark private
+
+  save minor-rows, make list
+  save row-index, 0
+
+  walk test
+    hook test, is-below(row-index, source-rows/length)
+    hook hold
+      fork test, is-unequal(row-index, skip-row)
+        hold
+          save source-row, get(source-rows, row-index)
+          save cells, make list
+          save column-index, 0
+          walk test
+            hook test, is-below(column-index, source-row/items/length)
+            hook hold
+              fork test, is-unequal(column-index, skip-column)
+                hold
+                  push(cells, get(source-row/items, column-index))
+              save column-index, add(column-index, 1)
+          push minor-rows
+            make math-value-row
+              bind items, cells
+      save row-index, add(row-index, 1)
+  back minor-rows
+
+task matrix-determinant
+  take source-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save size, source-rows/length
+
+  fork test, is-equal(size, 0)
+    hold
+      halt 'cannot compute determinant of empty matrix'
+  fork test, is-unequal(get(source-rows, 0)/items/length, size)
+    hold
+      halt 'determinant requires a square matrix'
+  fork test, is-equal(size, 1)
+    hold
+      back get(get(source-rows, 0)/items, 0)
+  fork test, is-equal(size, 2)
+    hold
+      save row-zero, get(source-rows, 0)/items
+      save row-one, get(source-rows, 1)/items
+      save main-diagonal, multiply-values(get(row-zero, 0), get(row-one, 1))
+      save anti-diagonal, multiply-values(get(row-zero, 1), get(row-one, 0))
+      back subtract-values(main-diagonal, anti-diagonal)
+  fork test, is-equal(size, 3)
+    hold
+      save row-zero, get(source-rows, 0)/items
+      save row-one, get(source-rows, 1)/items
+      save row-two, get(source-rows, 2)/items
+      save first-minor
+        subtract-values
+          multiply-values(get(row-one, 1), get(row-two, 2))
+          multiply-values(get(row-one, 2), get(row-two, 1))
+      save second-minor
+        subtract-values
+          multiply-values(get(row-one, 0), get(row-two, 2))
+          multiply-values(get(row-one, 2), get(row-two, 0))
+      save third-minor
+        subtract-values
+          multiply-values(get(row-one, 0), get(row-two, 1))
+          multiply-values(get(row-one, 1), get(row-two, 0))
+      save first-term, multiply-values(get(row-zero, 0), first-minor)
+      save second-term, multiply-values(get(row-zero, 1), second-minor)
+      save third-term, multiply-values(get(row-zero, 2), third-minor)
+      back add-values(subtract-values(first-term, second-term), third-term)
+  save total, make math-value/whole, bind value, 0
+  save first-row, get(source-rows, 0)/items
+  save column-index, 0
+
+  walk test
+    hook test, is-below(column-index, size)
+    hook hold
+      save minor-rows, matrix-minor(source-rows, 0, column-index)
+      save cofactor, multiply-values(get(first-row, column-index), matrix-determinant(minor-rows))
+      fork test, is-equal(modulo(column-index, 2), 0)
+        hold
+          save total, add-values(total, cofactor)
+        miss
+          save total, subtract-values(total, cofactor)
+      save column-index, add(column-index, 1)
+  back total
+
+task matrix-trace
+  take source-rows, like list, like math-value-row
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save size, source-rows/length
+
+  fork test, or(is-equal(size, 0), is-unequal(get(source-rows, 0)/items/length, size))
+    hold
+      halt 'trace requires a non-empty square matrix'
+  save total, make math-value/whole, bind value, 0
+  save index, 0
+
+  walk test
+    hook test, is-below(index, size)
+    hook hold
+      save total, add-values(total, get(get(source-rows, index)/items, index))
+      save index, add(index, 1)
+  back total
+
+task identity-matrix
+  take size, like number
+
+  like math-value
+
+  mark private
+
+  save rows, make list
+  save row-index, 0
+
+  walk test
+    hook test, is-below(row-index, size)
+    hook hold
+      save cells, make list
+      save column-index, 0
+      walk test
+        hook test, is-below(column-index, size)
+        hook hold
+          fork test, is-equal(row-index, column-index)
+            hold
+              push(cells, make math-value/whole, bind value, 1)
+            miss
+              push(cells, make math-value/whole, bind value, 0)
+          save column-index, add(column-index, 1)
+      push rows
+        make math-value-row
+          bind items, cells
+      save row-index, add(row-index, 1)
+  back make math-value/matrix-value, bind rows, rows
+
+# ---- set operations ----
+task list-contains-math-value
+  take items, like list, like math-value
+  take target, like math-value
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, values-equal(item, target, default-tolerance)
+      hold
+        back true
+  back false
+
+task deduplicate-set-items
+  take items, like list, like math-value
+
+  like list, like math-value
+
+  mark private
+
+  save unique, make list
+
+  walk items
+    take item
+    fork test, not(list-contains-math-value(unique, item))
+      hold
+        push(unique, item)
+  back unique
+
+task set-union
+  take left-items, like list, like math-value
+  take right-items, like list, like math-value
+
+  like math-value
+
+  mark private
+
+  save combined, make list
+
+  walk left-items
+    take item
+    push(combined, item)
+  walk right-items
+    take item
+    push(combined, item)
+  back make math-value/set-value, bind items, deduplicate-set-items(combined)
+
+task set-intersection
+  take left-items, like list, like math-value
+  take right-items, like list, like math-value
+
+  like math-value
+
+  mark private
+
+  save shared, make list
+
+  walk left-items
+    take item
+    fork test, list-contains-math-value(right-items, item)
+      hold
+        push(shared, item)
+  back make math-value/set-value, bind items, deduplicate-set-items(shared)
+
+task set-difference
+  take left-items, like list, like math-value
+  take right-items, like list, like math-value
+
+  like math-value
+
+  mark private
+
+  save remaining, make list
+
+  walk left-items
+    take item
+    fork test, not(list-contains-math-value(right-items, item))
+      hold
+        push(remaining, item)
+  back make math-value/set-value, bind items, deduplicate-set-items(remaining)
+
+task is-subset-items
+  take left-items, like list, like math-value
+  take right-items, like list, like math-value
+
+  like boolean
+
+  mark private
+
+  walk left-items
+    take item
+    fork test, not(list-contains-math-value(right-items, item))
+      hold
+        back false
+  back true
+
+task check-membership
+  take element, like math-value
+  take container, like math-value
+
+  like boolean
+
+  mark private
+
+  sift container
+    case interval-value
+      link low
+      link high
+      link low-open
+      link high-open
+      save scalar, value-as-float(element)
+      save low-holds, is-minimum(scalar, low)
+      fork test, low-open
+        hold
+          save low-holds, is-above(scalar, low)
+      save high-holds, is-maximum(scalar, high)
+      fork test, high-open
+        hold
+          save high-holds, is-below(scalar, high)
+      back and(low-holds, high-holds)
+    case set-value
+      link items
+      back list-contains-math-value(items, element)
+    case symbolic-expression
+      link symbol-node
+      sift symbol-node
+        case symbol
+          link symbol-start
+          link symbol-end
+          link symbol-name
+          fork test, is-equal(symbol-name, 'NN')
+            hold
+              sift element
+                case whole
+                  back is-minimum(value, 0)
+                case decimal
+                  back and(is-minimum(value, 0.0), is-equal(round-down(value), value))
+                miss back false
+          fork test, is-equal(symbol-name, 'ZZ')
+            hold
+              sift element
+                case whole
+                  back true
+                case decimal
+                  back is-equal(round-down(value), value)
+                miss back false
+          fork test, is-equal(symbol-name, 'QQ')
+            hold
+              sift element
+                case whole
+                  back true
+                case fraction
+                  back true
+                miss back false
+          fork test, is-equal(symbol-name, 'RR')
+            hold
+              sift element
+                case whole
+                  back true
+                case fraction
+                  back true
+                case decimal
+                  back is-finite(value)
+                miss back false
+          fork test, is-equal(symbol-name, 'CC')
+            hold
+              back is-numeric-scalar(element)
+          fork test, is-equal(symbol-name, 'BB')
+            hold
+              sift element
+                case truth
+                  back true
+                miss back false
+          halt 'cannot test membership in symbol {symbol-name}'
+        miss halt 'cannot test membership in {value-to-text(container)}'
+    miss halt 'cannot test membership in {value-to-text(container)}'
+
+# ---- exact & promoted arithmetic ----
+task negate-value
+  take operand, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift operand
+    case whole
+      back make math-value/whole, bind value, subtract(0, value)
+    case fraction
+      back make math-value/fraction, bind value, value/negate()
+    case decimal
+      back make math-value/decimal, bind value, subtract(0.0, value)
+    case complex-number
+      back make math-value/complex-number, bind value, value/negate()
+    case physical-quantity
+      back make math-value/physical-quantity, bind value, negate-quantity(value)
+    case vector-value
+      back vector-scale(make(math-value/whole, bind value, subtract(0, 1)), items)
+    case matrix-value
+      back matrix-scale(make(math-value/whole, bind value, subtract(0, 1)), rows)
+    miss halt 'cannot negate {value-to-text(operand)}'
+
+task add-values
+  take left, like math-value
+  take right, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift left
+    case whole
+      link left-whole
+      sift right
+        case whole
+          link right-whole
+          back make math-value/whole, bind value, add(left-whole, right-whole)
+        case fraction
+          link right-fraction
+          save left-rational, make-rational(left-whole, 1)
+          back make math-value/fraction, bind value, left-rational/add(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, add(to-decimal(left-whole), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(to-decimal(left-whole), 0.0)
+          back make math-value/complex-number, bind value, left-complex/add(right-complex)
+        miss halt 'cannot add {value-to-text(left)} and {value-to-text(right)}'
+    case fraction
+      link left-fraction
+      sift right
+        case whole
+          link right-whole
+          save right-rational, make-rational(right-whole, 1)
+          back make math-value/fraction, bind value, left-fraction/add(right-rational)
+        case fraction
+          link right-fraction
+          back make math-value/fraction, bind value, left-fraction/add(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, add(rational-to-float(left-fraction), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(rational-to-float(left-fraction), 0.0)
+          back make math-value/complex-number, bind value, left-complex/add(right-complex)
+        miss halt 'cannot add {value-to-text(left)} and {value-to-text(right)}'
+    case decimal
+      link left-decimal
+      sift right
+        case whole
+          link right-whole
+          back make math-value/decimal, bind value, add(left-decimal, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/decimal, bind value, add(left-decimal, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, add(left-decimal, right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(left-decimal, 0.0)
+          back make math-value/complex-number, bind value, left-complex/add(right-complex)
+        miss halt 'cannot add {value-to-text(left)} and {value-to-text(right)}'
+    case complex-number
+      link left-complex
+      fork test, is-numeric-scalar(right)
+        hold
+          save right-complex, to-complex-number(right)
+          back make math-value/complex-number, bind value, left-complex/add(right-complex)
+      halt 'cannot add {value-to-text(left)} and {value-to-text(right)}'
+    case physical-quantity
+      link left-quantity
+      sift right
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-add(left-quantity, right-quantity)
+        miss halt 'cannot add physical quantity {left-quantity/unit} and {value-to-text(right)}'
+    case vector-value
+      link left-items
+      sift right
+        case vector-value
+          link right-items
+          back vector-add(left-items, right-items)
+        miss halt 'cannot add vector and {value-to-text(right)}'
+    case matrix-value
+      link left-rows
+      sift right
+        case matrix-value
+          link right-rows
+          back matrix-add(left-rows, right-rows)
+        miss halt 'cannot add matrix and {value-to-text(right)}'
+    miss halt 'cannot add {value-to-text(left)} and {value-to-text(right)}'
+
+task subtract-values
+  take left, like math-value
+  take right, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift left
+    case whole
+      link left-whole
+      sift right
+        case whole
+          link right-whole
+          back make math-value/whole, bind value, subtract(left-whole, right-whole)
+        case fraction
+          link right-fraction
+          save left-rational, make-rational(left-whole, 1)
+          back make math-value/fraction, bind value, left-rational/subtract(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, subtract(to-decimal(left-whole), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(to-decimal(left-whole), 0.0)
+          back make math-value/complex-number, bind value, left-complex/subtract(right-complex)
+        miss halt 'cannot subtract {value-to-text(right)} from {value-to-text(left)}'
+    case fraction
+      link left-fraction
+      sift right
+        case whole
+          link right-whole
+          save right-rational, make-rational(right-whole, 1)
+          back make math-value/fraction, bind value, left-fraction/subtract(right-rational)
+        case fraction
+          link right-fraction
+          back make math-value/fraction, bind value, left-fraction/subtract(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, subtract(rational-to-float(left-fraction), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(rational-to-float(left-fraction), 0.0)
+          back make math-value/complex-number, bind value, left-complex/subtract(right-complex)
+        miss halt 'cannot subtract {value-to-text(right)} from {value-to-text(left)}'
+    case decimal
+      link left-decimal
+      sift right
+        case whole
+          link right-whole
+          back make math-value/decimal, bind value, subtract(left-decimal, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/decimal, bind value, subtract(left-decimal, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, subtract(left-decimal, right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(left-decimal, 0.0)
+          back make math-value/complex-number, bind value, left-complex/subtract(right-complex)
+        miss halt 'cannot subtract {value-to-text(right)} from {value-to-text(left)}'
+    case complex-number
+      link left-complex
+      fork test, is-numeric-scalar(right)
+        hold
+          save right-complex, to-complex-number(right)
+          back make math-value/complex-number, bind value, left-complex/subtract(right-complex)
+      halt 'cannot subtract {value-to-text(right)} from {value-to-text(left)}'
+    case physical-quantity
+      link left-quantity
+      sift right
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-subtract(left-quantity, right-quantity)
+        miss halt 'cannot subtract {value-to-text(right)} from physical quantity {left-quantity/unit}'
+    case vector-value
+      link left-items
+      sift right
+        case vector-value
+          link right-items
+          back vector-subtract(left-items, right-items)
+        miss halt 'cannot subtract {value-to-text(right)} from vector'
+    case matrix-value
+      link left-rows
+      sift right
+        case matrix-value
+          link right-rows
+          back matrix-subtract(left-rows, right-rows)
+        miss halt 'cannot subtract {value-to-text(right)} from matrix'
+    miss halt 'cannot subtract {value-to-text(right)} from {value-to-text(left)}'
+
+task multiply-values
+  take left, like math-value
+  take right, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift left
+    case whole
+      link left-whole
+      sift right
+        case whole
+          link right-whole
+          back make math-value/whole, bind value, multiply(left-whole, right-whole)
+        case fraction
+          link right-fraction
+          save left-rational, make-rational(left-whole, 1)
+          back make math-value/fraction, bind value, left-rational/multiply(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, multiply(to-decimal(left-whole), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(to-decimal(left-whole), 0.0)
+          back make math-value/complex-number, bind value, left-complex/multiply(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-multiply(to-decimal(left-whole), right-quantity)
+        case vector-value
+          link right-items
+          back vector-scale(left, right-items)
+        case matrix-value
+          link right-rows
+          back matrix-scale(left, right-rows)
+        miss halt 'cannot multiply {value-to-text(left)} and {value-to-text(right)}'
+    case fraction
+      link left-fraction
+      sift right
+        case whole
+          link right-whole
+          save right-rational, make-rational(right-whole, 1)
+          back make math-value/fraction, bind value, left-fraction/multiply(right-rational)
+        case fraction
+          link right-fraction
+          back make math-value/fraction, bind value, left-fraction/multiply(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, multiply(rational-to-float(left-fraction), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(rational-to-float(left-fraction), 0.0)
+          back make math-value/complex-number, bind value, left-complex/multiply(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-multiply(rational-to-float(left-fraction), right-quantity)
+        case vector-value
+          link right-items
+          back vector-scale(left, right-items)
+        case matrix-value
+          link right-rows
+          back matrix-scale(left, right-rows)
+        miss halt 'cannot multiply {value-to-text(left)} and {value-to-text(right)}'
+    case decimal
+      link left-decimal
+      sift right
+        case whole
+          link right-whole
+          back make math-value/decimal, bind value, multiply(left-decimal, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/decimal, bind value, multiply(left-decimal, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, multiply(left-decimal, right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(left-decimal, 0.0)
+          back make math-value/complex-number, bind value, left-complex/multiply(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-multiply(left-decimal, right-quantity)
+        case vector-value
+          link right-items
+          back vector-scale(left, right-items)
+        case matrix-value
+          link right-rows
+          back matrix-scale(left, right-rows)
+        miss halt 'cannot multiply {value-to-text(left)} and {value-to-text(right)}'
+    case complex-number
+      link left-complex
+      fork test, is-numeric-scalar(right)
+        hold
+          save right-complex, to-complex-number(right)
+          back make math-value/complex-number, bind value, left-complex/multiply(right-complex)
+      sift right
+        case vector-value
+          link right-items
+          back vector-scale(left, right-items)
+        case matrix-value
+          link right-rows
+          back matrix-scale(left, right-rows)
+        miss halt 'cannot multiply {value-to-text(left)} and {value-to-text(right)}'
+    case physical-quantity
+      link left-quantity
+      sift right
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-multiply(left-quantity, right-quantity)
+        case whole
+          link right-whole
+          back make math-value/physical-quantity, bind value, quantity-multiply(left-quantity, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/physical-quantity, bind value, quantity-multiply(left-quantity, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/physical-quantity, bind value, quantity-multiply(left-quantity, right-decimal)
+        miss halt 'cannot multiply physical quantity {left-quantity/unit} and {value-to-text(right)}'
+    case vector-value
+      link left-items
+      sift right
+        case vector-value
+          link right-items
+          back vector-dot-product(left-items, right-items)
+        miss
+          fork test, is-numeric-scalar(right)
+            hold
+              back vector-scale(right, left-items)
+          halt 'cannot multiply vector and {value-to-text(right)}'
+    case matrix-value
+      link left-rows
+      sift right
+        case matrix-value
+          link right-rows
+          back matrix-multiply(left-rows, right-rows)
+        case vector-value
+          link right-items
+          back matrix-vector-multiply(left-rows, right-items)
+        miss
+          fork test, is-numeric-scalar(right)
+            hold
+              back matrix-scale(right, left-rows)
+          halt 'cannot multiply matrix and {value-to-text(right)}'
+    miss halt 'cannot multiply {value-to-text(left)} and {value-to-text(right)}'
+
+task divide-values
+  take left, like math-value
+  take right, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift left
+    case whole
+      link left-whole
+      sift right
+        case whole
+          link right-whole
+          fork test, is-equal(right-whole, 0)
+            hold
+              halt 'division by zero'
+          back make math-value/fraction, bind value, make-rational(left-whole, right-whole)
+        case fraction
+          link right-fraction
+          save left-rational, make-rational(left-whole, 1)
+          back make math-value/fraction, bind value, left-rational/divide(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, divide(to-decimal(left-whole), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(to-decimal(left-whole), 0.0)
+          back make math-value/complex-number, bind value, left-complex/divide(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, scalar-divide-quantity(to-decimal(left-whole), right-quantity)
+        miss halt 'cannot divide {value-to-text(left)} by {value-to-text(right)}'
+    case fraction
+      link left-fraction
+      sift right
+        case whole
+          link right-whole
+          fork test, is-equal(right-whole, 0)
+            hold
+              halt 'division by zero'
+          save right-rational, make-rational(right-whole, 1)
+          back make math-value/fraction, bind value, left-fraction/divide(right-rational)
+        case fraction
+          link right-fraction
+          back make math-value/fraction, bind value, left-fraction/divide(right-fraction)
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, divide(rational-to-float(left-fraction), right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(rational-to-float(left-fraction), 0.0)
+          back make math-value/complex-number, bind value, left-complex/divide(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, scalar-divide-quantity(rational-to-float(left-fraction), right-quantity)
+        miss halt 'cannot divide {value-to-text(left)} by {value-to-text(right)}'
+    case decimal
+      link left-decimal
+      sift right
+        case whole
+          link right-whole
+          back make math-value/decimal, bind value, divide(left-decimal, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/decimal, bind value, divide(left-decimal, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/decimal, bind value, divide(left-decimal, right-decimal)
+        case complex-number
+          link right-complex
+          save left-complex, make-complex(left-decimal, 0.0)
+          back make math-value/complex-number, bind value, left-complex/divide(right-complex)
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, scalar-divide-quantity(left-decimal, right-quantity)
+        miss halt 'cannot divide {value-to-text(left)} by {value-to-text(right)}'
+    case complex-number
+      link left-complex
+      fork test, is-numeric-scalar(right)
+        hold
+          save right-complex, to-complex-number(right)
+          back make math-value/complex-number, bind value, left-complex/divide(right-complex)
+      halt 'cannot divide {value-to-text(left)} by {value-to-text(right)}'
+    case physical-quantity
+      link left-quantity
+      sift right
+        case physical-quantity
+          link right-quantity
+          back make math-value/physical-quantity, bind value, quantity-divide(left-quantity, right-quantity)
+        case whole
+          link right-whole
+          back make math-value/physical-quantity, bind value, quantity-divide(left-quantity, to-decimal(right-whole))
+        case fraction
+          link right-fraction
+          back make math-value/physical-quantity, bind value, quantity-divide(left-quantity, rational-to-float(right-fraction))
+        case decimal
+          link right-decimal
+          back make math-value/physical-quantity, bind value, quantity-divide(left-quantity, right-decimal)
+        miss halt 'cannot divide physical quantity {left-quantity/unit} by {value-to-text(right)}'
+    case vector-value
+      link left-items
+      fork test, is-numeric-scalar(right)
+        hold
+          save reciprocal, divide-values(make(math-value/whole, bind value, 1), right)
+          back vector-scale(reciprocal, left-items)
+      halt 'cannot divide vector by {value-to-text(right)}'
+    case matrix-value
+      link left-rows
+      fork test, is-numeric-scalar(right)
+        hold
+          save reciprocal, divide-values(make(math-value/whole, bind value, 1), right)
+          back matrix-scale(reciprocal, left-rows)
+      halt 'cannot divide matrix by {value-to-text(right)}'
+    miss halt 'cannot divide {value-to-text(left)} by {value-to-text(right)}'
+
+task power-values
+  take base-value, like math-value
+  take exponent-value, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift base-value
+    case whole
+      link base-whole
+      sift exponent-value
+        case whole
+          link exponent-whole
+          fork test, is-minimum(exponent-whole, 0)
+            hold
+              fork test, and(is-maximum(exponent-whole, 18), is-maximum(integer-absolute(base-whole), 1000))
+                hold
+                  back make math-value/whole, bind value, integer-power(base-whole, exponent-whole)
+              back
+                make math-value/fraction
+                  bind value
+                    make-big-rational
+                      big-power-positive(big-from-number(base-whole), exponent-whole)
+                      big-from-number(1)
+          back make math-value/fraction, bind value, rational-power-integer(make-rational(base-whole, 1), exponent-whole)
+        case complex-number
+          link exponent-complex
+          back make math-value/complex-number, bind value, float-power-complex(to-decimal(base-whole), exponent-complex)
+        miss
+          back make math-value/decimal, bind value, float-power(to-decimal(base-whole), value-as-float(exponent-value))
+    case fraction
+      link base-fraction
+      sift exponent-value
+        case whole
+          link exponent-whole
+          back make math-value/fraction, bind value, rational-power-integer(base-fraction, exponent-whole)
+        case complex-number
+          link exponent-complex
+          back make math-value/complex-number, bind value, float-power-complex(rational-to-float(base-fraction), exponent-complex)
+        miss
+          back make math-value/decimal, bind value, float-power(rational-to-float(base-fraction), value-as-float(exponent-value))
+    case decimal
+      link base-decimal
+      sift exponent-value
+        case complex-number
+          link exponent-complex
+          back make math-value/complex-number, bind value, float-power-complex(base-decimal, exponent-complex)
+        miss
+          back make math-value/decimal, bind value, float-power(base-decimal, value-as-float(exponent-value))
+    case complex-number
+      link base-complex
+      back make math-value/complex-number, bind value, complex-power-float(base-complex, value-as-float(exponent-value))
+    case physical-quantity
+      link base-quantity
+      sift exponent-value
+        case whole
+          link exponent-whole
+          back make math-value/physical-quantity, bind value, quantity-power-integer(base-quantity, exponent-whole)
+        miss halt 'physical quantity exponent must be a whole integer'
+    case matrix-value
+      link base-rows
+      sift exponent-value
+        case whole
+          link exponent-whole
+          fork test, is-below(exponent-whole, 0)
+            hold
+              halt 'negative matrix exponent is not supported'
+          save result, identity-matrix(base-rows/length)
+          save step, 0
+          walk test
+            hook test, is-below(step, exponent-whole)
+            hook hold
+              save result, multiply-values(result, base-value)
+              save step, add(step, 1)
+          back result
+        miss halt 'matrix exponent must be a non-negative integer'
+    miss halt 'cannot raise {value-to-text(base-value)} to power {value-to-text(exponent-value)}'
+
+task square-root-value
+  take operand, like math-value
+
+  like math-value
+
+  mark private
+
+  sift operand
+    case whole
+      link whole-value
+      fork test, is-below(whole-value, 0)
+        hold
+          save root-magnitude, float-square-root(to-decimal(subtract(0, whole-value)))
+          back make math-value/complex-number, bind value, make-complex(0.0, root-magnitude)
+      save candidate, integer-square-root(whole-value)
+      fork test, is-equal(multiply(candidate, candidate), whole-value)
+        hold
+          back make math-value/whole, bind value, candidate
+      back make math-value/decimal, bind value, float-square-root(to-decimal(whole-value))
+    case fraction
+      link fraction-value
+      save scalar, rational-to-float(fraction-value)
+      fork test, is-below(scalar, 0.0)
+        hold
+          back make math-value/complex-number, bind value, make-complex(0.0, float-square-root(subtract(0.0, scalar)))
+      back make math-value/decimal, bind value, float-square-root(scalar)
+    case decimal
+      link decimal-value
+      fork test, is-below(decimal-value, 0.0)
+        hold
+          back make math-value/complex-number, bind value, make-complex(0.0, float-square-root(subtract(0.0, decimal-value)))
+      back make math-value/decimal, bind value, float-square-root(decimal-value)
+    case complex-number
+      link complex-value
+      back make math-value/complex-number, bind value, complex-power-float(complex-value, 0.5)
+    miss halt 'cannot take square root of {value-to-text(operand)}'
+
+task absolute-value-of
+  take operand, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  sift operand
+    case whole
+      back make math-value/whole, bind value, integer-absolute(value)
+    case fraction
+      fork test, is-below(big-compare(value/numerator, big-from-number(0)), 0)
+        hold
+          back make math-value/fraction, bind value, value/negate()
+      back operand
+    case decimal
+      back make math-value/decimal, bind value, float-absolute(value)
+    case complex-number
+      back make math-value/decimal, bind value, value/magnitude()
+    case physical-quantity
+      fork test, is-below(value/value, 0.0)
+        hold
+          back make math-value/physical-quantity, bind value, negate-quantity(value)
+      back operand
+    case vector-value
+      back vector-euclidean-norm(items)
+    case set-value
+      back make math-value/whole, bind value, items/length
+    case matrix-value
+      back matrix-determinant(rows)
+    miss halt 'cannot take absolute value of {value-to-text(operand)}'
+
+task factorial-value
+  take operand, like math-value
+
+  like math-value
+
+  mark private
+
+  sift operand
+    case whole
+      fork test, is-below(value, 0)
+        hold
+          halt 'factorial requires a non-negative integer, got {value}'
+      fork test, is-maximum(value, 20)
+        hold
+          back make math-value/whole, bind value, integer-factorial(value)
+      back
+        make math-value/fraction
+          bind value
+            make-big-rational(big-factorial(value), big-from-number(1))
+    miss halt 'factorial requires a whole integer, got {value-to-text(operand)}'
+
+# ---- relation comparisons ----
+task compare-ordered-values
+  take left, like math-value
+  take right, like math-value
+
+  like number
+
+  mark private
+
+  sift left
+    case physical-quantity
+      link left-quantity
+      sift right
+        case physical-quantity
+          link right-quantity
+          fork test, not(same-dimension(left-quantity, right-quantity))
+            hold
+              halt 'the quantities {left-quantity/unit} and {right-quantity/unit} measure different things, so they cannot be compared'
+          save left-base, left-quantity/in-base()
+          save right-base, right-quantity/in-base()
+          fork test, is-below(left-base, right-base)
+            hold
+              back subtract(0, 1)
+          fork test, is-above(left-base, right-base)
+            hold
+              back 1
+          back 0
+        miss halt 'cannot compare physical quantity {left-quantity/unit} with {value-to-text(right)}'
+    case whole
+      link left-whole
+      sift right
+        case whole
+          link right-whole
+          fork test, is-below(left-whole, right-whole)
+            hold
+              back subtract(0, 1)
+          fork test, is-above(left-whole, right-whole)
+            hold
+              back 1
+          back 0
+        case fraction
+          link right-fraction
+          save left-rational, make-rational(left-whole, 1)
+          save difference, left-rational/subtract(right-fraction)
+          back big-compare(difference/numerator, big-from-number(0))
+        miss
+          save left-float, to-decimal(left-whole)
+          save right-float, value-as-float(right)
+          fork test, is-below(left-float, right-float)
+            hold
+              back subtract(0, 1)
+          fork test, is-above(left-float, right-float)
+            hold
+              back 1
+          back 0
+    case fraction
+      link left-fraction
+      sift right
+        case fraction
+          link right-fraction
+          save difference, left-fraction/subtract(right-fraction)
+          back big-compare(difference/numerator, big-from-number(0))
+        case whole
+          link right-whole
+          save difference, left-fraction/subtract(make-rational(right-whole, 1))
+          back big-compare(difference/numerator, big-from-number(0))
+        miss
+          save left-float, rational-to-float(left-fraction)
+          save right-float, value-as-float(right)
+          fork test, is-below(left-float, right-float)
+            hold
+              back subtract(0, 1)
+          fork test, is-above(left-float, right-float)
+            hold
+              back 1
+          back 0
+    miss
+      save left-float, value-as-float(left)
+      save right-float, value-as-float(right)
+      fork test, is-below(left-float, right-float)
+        hold
+          back subtract(0, 1)
+      fork test, is-above(left-float, right-float)
+        hold
+          back 1
+      back 0
+
+task evaluate-relation-operator
+  take operator, like text
+  take left, like math-value
+  take right, like math-value
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, or(is-equal(operator, '='), is-equal(operator, 'equiv'))
+    hold
+      sift left
+        case physical-quantity
+          link left-quantity
+          sift right
+            case physical-quantity
+              link right-quantity
+              fork test, not(same-dimension(left-quantity, right-quantity))
+                hold
+                  halt 'the quantities {left-quantity/unit} and {right-quantity/unit} measure different things, so they cannot be compared'
+              back is-maximum(float-absolute(subtract(left-quantity/in-base(), right-quantity/in-base())), default-tolerance)
+            miss back false
+        miss back values-equal(left, right, default-tolerance)
+  fork test, is-equal(operator, '!=')
+    hold
+      back not(evaluate-relation-operator('=', left, right))
+  fork test, is-equal(operator, 'approx')
+    hold
+      back values-equal(left, right, 0.001)
+  fork test, is-equal(operator, '\<')
+    hold
+      back is-below(compare-ordered-values(left, right), 0)
+  fork test, is-equal(operator, '\<=')
+    hold
+      back is-maximum(compare-ordered-values(left, right), 0)
+  fork test, is-equal(operator, '\>')
+    hold
+      back is-above(compare-ordered-values(left, right), 0)
+  fork test, is-equal(operator, '\>=')
+    hold
+      back is-minimum(compare-ordered-values(left, right), 0)
+  fork test, is-equal(operator, 'in')
+    hold
+      back check-membership(left, right)
+  fork test, is-equal(operator, 'notin')
+    hold
+      back not(check-membership(left, right))
+  fork test, is-equal(operator, 'subseteq')
+    hold
+      sift left
+        case set-value
+          link left-items
+          sift right
+            case set-value
+              link right-items
+              back is-subset-items(left-items, right-items)
+            miss halt 'subseteq requires set operands'
+        miss halt 'subseteq requires set operands'
+  fork test, is-equal(operator, 'subset')
+    hold
+      sift left
+        case set-value
+          link left-items
+          sift right
+            case set-value
+              link right-items
+              back and(is-subset-items(left-items, right-items), is-below(left-items/length, right-items/length))
+            miss halt 'subset requires set operands'
+        miss halt 'subset requires set operands'
+  fork test, is-equal(operator, 'supseteq')
+    hold
+      back evaluate-relation-operator('subseteq', right, left)
+  fork test, is-equal(operator, 'supset')
+    hold
+      back evaluate-relation-operator('subset', right, left)
+  halt 'unsupported relation operator: {operator}'
+
+# ---- adaptive Simpson definite integration ----
+task sample-integrand
+  take body, like math-node
+  take variable, like text
+  take environment, like math-environment
+  take point, like float
+
+  like float
+
+  mark private
+  mark roam
+
+  save local-environment, bind-value(environment, variable, make(math-value/decimal, bind value, point))
+  back value-as-float(evaluate-math-node(body, local-environment))
+
+task adaptive-simpson-step
+  take body, like math-node
+  take variable, like text
+  take environment, like math-environment
+  take left-point, like float
+  take right-point, like float
+  take left-sample, like float
+  take middle-sample, like float
+  take right-sample, like float
+  take whole-estimate, like float
+  take tolerance, like float
+  take depth, like number
+
+  like float
+
+  mark private
+  mark roam
+
+  save middle-point, multiply(add(left-point, right-point), 0.5)
+  save left-quarter-point, multiply(add(left-point, middle-point), 0.5)
+  save right-quarter-point, multiply(add(middle-point, right-point), 0.5)
+  save left-quarter-sample, sample-integrand(body, variable, environment, left-quarter-point)
+  save right-quarter-sample, sample-integrand(body, variable, environment, right-quarter-point)
+  save half-width, subtract(middle-point, left-point)
+  save left-estimate
+    multiply
+      divide(half-width, 6.0)
+      add(add(left-sample, multiply(4.0, left-quarter-sample)), middle-sample)
+  save right-estimate
+    multiply
+      divide(half-width, 6.0)
+      add(add(middle-sample, multiply(4.0, right-quarter-sample)), right-sample)
+  save combined, add(left-estimate, right-estimate)
+  save difference, subtract(combined, whole-estimate)
+
+  fork test, or(is-maximum(depth, 0), is-maximum(float-absolute(difference), multiply(15.0, tolerance)))
+    hold
+      back add(combined, divide(difference, 15.0))
+  save half-tolerance, divide(tolerance, 2.0)
+  save next-depth, subtract(depth, 1)
+  save left-refined
+    adaptive-simpson-step
+      bind body, body
+      bind variable, variable
+      bind environment, environment
+      bind left-point, left-point
+      bind right-point, middle-point
+      bind left-sample, left-sample
+      bind middle-sample, left-quarter-sample
+      bind right-sample, middle-sample
+      bind whole-estimate, left-estimate
+      bind tolerance, half-tolerance
+      bind depth, next-depth
+  save right-refined
+    adaptive-simpson-step
+      bind body, body
+      bind variable, variable
+      bind environment, environment
+      bind left-point, middle-point
+      bind right-point, right-point
+      bind left-sample, middle-sample
+      bind middle-sample, right-quarter-sample
+      bind right-sample, right-sample
+      bind whole-estimate, right-estimate
+      bind tolerance, half-tolerance
+      bind depth, next-depth
+  back add(left-refined, right-refined)
+
+task evaluate-definite-integral
+  take body, like math-node
+  take variable, like text
+  take low-bound, like float
+  take high-bound, like float
+  take environment, like math-environment
+
+  like float
+
+  mark private
+  mark roam
+
+  fork test, is-equal(low-bound, high-bound)
+    hold
+      back 0.0
+  fork test, is-above(low-bound, high-bound)
+    hold
+      back subtract(0.0, evaluate-definite-integral(body, variable, high-bound, low-bound, environment))
+  fork test, and(is-finite(low-bound), is-infinite(high-bound))
+    hold
+      # Transform x = a + t / (1 - t), dx = dt / (1 - t)^2 on [0, 1)
+      save steps, 256
+      save step-size, divide(0.999999, to-decimal(steps))
+      save sum, 0.0
+      save index, 0
+      walk test
+        hook test, is-below(index, steps)
+        hook hold
+          save parameter-left, multiply(to-decimal(index), step-size)
+          save parameter-right, multiply(to-decimal(add(index, 1)), step-size)
+          save parameter-middle, multiply(add(parameter-left, parameter-right), 0.5)
+          save complement-left, subtract(1.0, parameter-left)
+          save complement-middle, subtract(1.0, parameter-middle)
+          save complement-right, subtract(1.0, parameter-right)
+          save point-left, add(low-bound, divide(parameter-left, complement-left))
+          save point-middle, add(low-bound, divide(parameter-middle, complement-middle))
+          save point-right, add(low-bound, divide(parameter-right, complement-right))
+          save value-left, divide(sample-integrand(body, variable, environment, point-left), multiply(complement-left, complement-left))
+          save value-middle, divide(sample-integrand(body, variable, environment, point-middle), multiply(complement-middle, complement-middle))
+          save value-right, divide(sample-integrand(body, variable, environment, point-right), multiply(complement-right, complement-right))
+          save sum
+            add
+              sum
+              multiply(divide(step-size, 6.0), add(add(value-left, multiply(4.0, value-middle)), value-right))
+          save index, add(index, 1)
+      back sum
+  save middle-point, multiply(add(low-bound, high-bound), 0.5)
+  save left-sample, sample-integrand(body, variable, environment, low-bound)
+  save middle-sample, sample-integrand(body, variable, environment, middle-point)
+  save right-sample, sample-integrand(body, variable, environment, high-bound)
+  save whole-estimate
+    multiply
+      divide(subtract(high-bound, low-bound), 6.0)
+      add(add(left-sample, multiply(4.0, middle-sample)), right-sample)
+  back
+    adaptive-simpson-step
+      bind body, body
+      bind variable, variable
+      bind environment, environment
+      bind left-point, low-bound
+      bind right-point, high-bound
+      bind left-sample, left-sample
+      bind middle-sample, middle-sample
+      bind right-sample, right-sample
+      bind whole-estimate, whole-estimate
+      bind tolerance, 0.00000000001
+      bind depth, 18
+
+# ---- infinite series convergence acceleration (Richardson + Aitken Delta^2) ----
+task aitken-step
+  take sequence, like list, like float
+
+  like list, like float
+
+  mark private
+  mark roam
+
+  save accelerated, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(add(index, 2), sequence/length)
+    hook hold
+      save first, get(sequence, index)
+      save second, get(sequence, add(index, 1))
+      save third, get(sequence, add(index, 2))
+      save forward, subtract(second, first)
+      save second-difference, add(subtract(third, multiply(2.0, second)), first)
+      fork test, is-below(float-absolute(second-difference), 0.0000000000000000001)
+        hold
+          push(accelerated, third)
+        miss
+          push(accelerated, subtract(first, divide(multiply(forward, forward), second-difference)))
+      save index, add(index, 1)
+  back accelerated
+
+task richardson-extrapolate
+  take checkpoints, like list, like float
+
+  like list, like float
+
+  mark private
+  mark roam
+
+  # checkpoints holds dyadic partial sums S(32), S(64), S(128), S(256), S(512).
+  # Returns [accelerated-limit, estimated-error].
+  save level, checkpoints
+  save factor, 2.0
+  save previous-best, get(checkpoints, subtract(checkpoints/length, 1))
+
+  walk test
+    hook test, is-above(level/length, 1)
+    hook hold
+      save next-level, make list
+      save index, 1
+      save divisor, subtract(factor, 1.0)
+      walk test
+        hook test, is-below(index, level/length)
+        hook hold
+          save current-entry, get(level, index)
+          save previous-entry, get(level, subtract(index, 1))
+          save extrapolated, divide(subtract(multiply(factor, current-entry), previous-entry), divisor)
+          push(next-level, extrapolated)
+          save index, add(index, 1)
+      save previous-best, get(level, subtract(level/length, 1))
+      save level, next-level
+      save factor, multiply(factor, 2.0)
+  save final-limit, get(level, 0)
+  save estimated-error, float-absolute(subtract(final-limit, previous-best))
+  save pair-output, make list
+  push(pair-output, final-limit)
+  push(pair-output, estimated-error)
+  back pair-output
+
+task evaluate-infinite-series
+  take body, like math-node
+  take variable, like text
+  take start-index, like number
+  take environment, like math-environment
+
+  like math-value
+
+  mark private
+  mark roam
+
+  save maximum-terms, 512
+  save running-sum, 0.0
+  save checkpoints, make list
+  save tail-sums, make list
+  save last-terms, make list
+  save step, 1
+  save current-index, start-index
+  save small-streak, 0
+
+  walk test
+    hook test, is-maximum(step, maximum-terms)
+    hook hold
+      save local-environment, bind-value(environment, variable, make(math-value/whole, bind value, current-index))
+      save term, value-as-float(evaluate-math-node(body, local-environment))
+      fork test, or(is-not-a-number(term), is-infinite(term))
+        hold
+          back
+            make math-value/series-convergence
+              bind partial-sum, running-sum
+              bind accelerated-limit, running-sum
+              bind estimated-error, divide(1.0, 0.0)
+              bind terms-evaluated, step
+              bind converged, false
+      save running-sum, add(running-sum, term)
+      fork test, is-below(float-absolute(term), 0.000000000000001)
+        hold
+          save small-streak, add(small-streak, 1)
+        miss
+          save small-streak, 0
+      fork test, and(is-minimum(step, 24), is-minimum(small-streak, 4))
+        hold
+          back
+            make math-value/series-convergence
+              bind partial-sum, running-sum
+              bind accelerated-limit, running-sum
+              bind estimated-error, float-absolute(term)
+              bind terms-evaluated, step
+              bind converged, true
+      fork test
+        or
+          or(is-equal(step, 32), is-equal(step, 64))
+          or(is-equal(step, 128), or(is-equal(step, 256), is-equal(step, 512)))
+        hold
+          push(checkpoints, running-sum)
+      fork test, is-above(step, subtract(maximum-terms, 13))
+        hold
+          push(tail-sums, running-sum)
+      fork test, is-above(step, subtract(maximum-terms, 8))
+        hold
+          push(last-terms, term)
+      save step, add(step, 1)
+      save current-index, add(current-index, 1)
+  # Check sign alternation in the tail
+  save alternating, true
+  save check-index, 1
+
+  walk test
+    hook test, is-below(check-index, last-terms/length)
+    hook hold
+      save previous-term, get(last-terms, subtract(check-index, 1))
+      save current-term, get(last-terms, check-index)
+      fork test, is-minimum(multiply(previous-term, current-term), 0.0)
+        hold
+          save alternating, false
+      save check-index, add(check-index, 1)
+  fork test, alternating
+    hold
+      save sequence, tail-sums
+      save previous-estimate, running-sum
+      walk test
+        hook test, is-minimum(sequence/length, 3)
+        hook hold
+          save previous-estimate, get(sequence, subtract(sequence/length, 1))
+          save sequence, aitken-step(sequence)
+      save accelerated-limit, get(sequence, subtract(sequence/length, 1))
+      save estimated-error, float-absolute(subtract(accelerated-limit, previous-estimate))
+      save last-magnitude, float-absolute(get(last-terms, subtract(last-terms/length, 1)))
+      save converged
+        and
+          and(is-finite(accelerated-limit), is-below(last-magnitude, 0.1))
+          is-below(estimated-error, 0.0001)
+      back
+        make math-value/series-convergence
+          bind partial-sum, running-sum
+          bind accelerated-limit, accelerated-limit
+          bind estimated-error, estimated-error
+          bind terms-evaluated, maximum-terms
+          bind converged, converged
+  # Monotonic / same-sign tail: check dyadic tail shrinkage and Richardson extrapolate
+  save delta-early, float-absolute(subtract(get(checkpoints, 3), get(checkpoints, 2)))
+  save delta-late, float-absolute(subtract(get(checkpoints, 4), get(checkpoints, 3)))
+  save diverging, false
+
+  fork test, and(is-above(delta-early, 0.000000000001), is-minimum(divide(delta-late, delta-early), 0.92))
+    hold
+      save diverging, true
+  save richardson, richardson-extrapolate(checkpoints)
+  save accelerated-limit, get(richardson, 0)
+  save estimated-error, get(richardson, 1)
+  save converged
+    and
+      and(not(diverging), is-finite(accelerated-limit))
+      is-below(estimated-error, 0.0001)
+  back
+    make math-value/series-convergence
+      bind partial-sum, running-sum
+      bind accelerated-limit, accelerated-limit
+      bind estimated-error, estimated-error
+      bind terms-evaluated, maximum-terms
+      bind converged, converged
+
+# ---- big operator dispatch ----
+task unwrap-parentheses
+  take node, like math-node
+
+  like math-node
+
+  mark private
+
+  sift node
+    case group
+      fork test, is-equal(open, '(')
+        hold
+          back body
+      back node
+    miss back node
+
+task is-infinity-node
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  save clean, unwrap-parentheses(node)
+
+  sift clean
+    case symbol
+      back or(is-equal(name, 'oo'), is-equal(name, 'infinity'))
+    case ident
+      back or(is-equal(name, 'oo'), is-equal(name, 'infinity'))
+    miss back false
+
+task extract-variable-name
+  take node, like math-node
+
+  like text
+
+  mark private
+
+  sift node
+    case ident
+      back name
+    case symbol
+      back name
+    miss halt 'expected variable name in binder'
+
+task evaluate-big-operator
+  take operator-call, like math-big-op-call
+  take environment, like math-environment
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, or(is-equal(operator-call/name, 'sum'), is-equal(operator-call/name, 'product'))
+    hold
+      save variable, 'i'
+      save start-index, 1
+      sift operator-call/sub
+        case some
+          link subscript-node
+          save clean-subscript, unwrap-parentheses(subscript-node)
+          sift clean-subscript
+            case binary
+              fork test, is-equal(operator, '=')
+                hold
+                  save variable, extract-variable-name(left)
+                  save start-value, evaluate-math-node(right, environment)
+                  save start-index, to-number(round(value-as-float(start-value)))
+                miss halt 'expected binding equation like i = 1 in {operator-call/name} subscript'
+            miss halt 'expected binding equation like i = 1 in {operator-call/name} subscript'
+        case none
+          halt '{operator-call/name} requires lower bound subscript'
+      sift operator-call/sup
+        case some
+          link superscript-node
+          fork test, and(is-equal(operator-call/name, 'sum'), is-infinity-node(superscript-node))
+            hold
+              back evaluate-infinite-series(operator-call/body, variable, start-index, environment)
+          save end-value, evaluate-math-node(superscript-node, environment)
+          save end-float, value-as-float(end-value)
+          fork test, and(is-equal(operator-call/name, 'sum'), is-infinite(end-float))
+            hold
+              back evaluate-infinite-series(operator-call/body, variable, start-index, environment)
+          save end-index, to-number(round(end-float))
+          fork test, is-equal(operator-call/name, 'sum')
+            hold
+              fork test, is-above(start-index, end-index)
+                hold
+                  back make math-value/whole, bind value, 0
+              save total, make math-value/whole, bind value, 0
+              save current, start-index
+              walk test
+                hook test, is-maximum(current, end-index)
+                hook hold
+                  save local-environment, bind-value(environment, variable, make(math-value/whole, bind value, current))
+                  save term, evaluate-math-node(operator-call/body, local-environment)
+                  save total, add-values(total, term)
+                  save current, add(current, 1)
+              back total
+          fork test, is-above(start-index, end-index)
+            hold
+              back make math-value/whole, bind value, 1
+          save product-total, make math-value/whole, bind value, 1
+          save current, start-index
+          walk test
+            hook test, is-maximum(current, end-index)
+            hook hold
+              save local-environment, bind-value(environment, variable, make(math-value/whole, bind value, current))
+              save term, evaluate-math-node(operator-call/body, local-environment)
+              save product-total, multiply-values(product-total, term)
+              save current, add(current, 1)
+          back product-total
+        case none
+          halt '{operator-call/name} requires upper bound superscript'
+  fork test, is-equal(operator-call/name, 'integral')
+    hold
+      save variable, 'x'
+      sift operator-call/differential
+        case some
+          link differential-node
+          save variable, extract-variable-name(differential-node)
+        case none
+          save variable, 'x'
+      save low-bound, 0.0
+      save high-bound, 0.0
+      sift operator-call/sub
+        case some
+          link subscript-node
+          save low-bound, value-as-float(evaluate-math-node(unwrap-parentheses(subscript-node), environment))
+        case none
+          halt 'definite integral requires lower bound'
+      sift operator-call/sup
+        case some
+          link superscript-node
+          save high-bound, value-as-float(evaluate-math-node(unwrap-parentheses(superscript-node), environment))
+        case none
+          halt 'definite integral requires upper bound'
+      back
+        make math-value/decimal
+          bind value
+            evaluate-definite-integral
+              bind body, operator-call/body
+              bind variable, variable
+              bind low-bound, low-bound
+              bind high-bound, high-bound
+              bind environment, environment
+  halt 'unsupported big operator: {operator-call/name}'
+
+# ---- function call dispatch ----
+task coerce-matrix-rows
+  take value, like math-value
+
+  like list, like math-value-row
+
+  mark private
+
+  sift value
+    case matrix-value
+      back rows
+    miss halt 'expected matrix argument, got {value-to-text(value)}'
+
+task coerce-vector-items
+  take value, like math-value
+
+  like list, like math-value
+
+  mark private
+
+  sift value
+    case vector-value
+      back items
+    case interval-value
+      fork test, and(not(low-open), not(high-open))
+        hold
+          save pair-items, make list
+          push(pair-items, make(math-value/decimal, bind value, low))
+          push(pair-items, make(math-value/decimal, bind value, high))
+          back pair-items
+      halt 'expected vector argument, got {value-to-text(value)}'
+    miss halt 'expected vector argument, got {value-to-text(value)}'
+
+task evaluate-function-call
+  take name, like text
+  take arguments, like list, like math-value
+
+  like math-value
+
+  mark private
+  mark roam
+
+  fork test, is-equal(arguments/length, 1)
+    hold
+      save first, get(arguments, 0)
+      fork test, is-equal(name, 'sin')
+        hold
+          back make math-value/decimal, bind value, sine(value-as-float(first))
+      fork test, is-equal(name, 'cos')
+        hold
+          back make math-value/decimal, bind value, cosine(value-as-float(first))
+      fork test, is-equal(name, 'tan')
+        hold
+          back make math-value/decimal, bind value, tangent(value-as-float(first))
+      fork test, or(is-equal(name, 'asin'), is-equal(name, 'arcsin'))
+        hold
+          back make math-value/decimal, bind value, arc-sine(value-as-float(first))
+      fork test, or(is-equal(name, 'acos'), is-equal(name, 'arccos'))
+        hold
+          back make math-value/decimal, bind value, arc-cosine(value-as-float(first))
+      fork test, or(is-equal(name, 'atan'), is-equal(name, 'arctan'))
+        hold
+          back make math-value/decimal, bind value, arc-tangent(value-as-float(first))
+      fork test, is-equal(name, 'sinh')
+        hold
+          back make math-value/decimal, bind value, hyperbolic-sine(value-as-float(first))
+      fork test, is-equal(name, 'cosh')
+        hold
+          back make math-value/decimal, bind value, hyperbolic-cosine(value-as-float(first))
+      fork test, is-equal(name, 'tanh')
+        hold
+          back make math-value/decimal, bind value, hyperbolic-tangent(value-as-float(first))
+      fork test, is-equal(name, 'exp')
+        hold
+          sift first
+            case complex-number
+              back make math-value/complex-number, bind value, complex-exponent(value)
+            miss back make math-value/decimal, bind value, exponent(value-as-float(first))
+      fork test, is-equal(name, 'ln')
+        hold
+          back make math-value/decimal, bind value, natural-logarithm(value-as-float(first))
+      fork test, or(is-equal(name, 'log'), is-equal(name, 'log10'))
+        hold
+          back make math-value/decimal, bind value, logarithm-10(value-as-float(first))
+      fork test, is-equal(name, 'log2')
+        hold
+          back make math-value/decimal, bind value, logarithm-2(value-as-float(first))
+      fork test, is-equal(name, 'sqrt')
+        hold
+          back square-root-value(first)
+      fork test, is-equal(name, 'abs')
+        hold
+          back absolute-value-of(first)
+      fork test, is-equal(name, 'norm')
+        hold
+          back vector-euclidean-norm(coerce-vector-items(first))
+      fork test, is-equal(name, 'floor')
+        hold
+          sift first
+            case whole
+              back first
+            miss back make math-value/whole, bind value, to-number(round-down(value-as-float(first)))
+      fork test, or(is-equal(name, 'ceil'), is-equal(name, 'ceiling'))
+        hold
+          sift first
+            case whole
+              back first
+            miss back make math-value/whole, bind value, to-number(round-up(value-as-float(first)))
+      fork test, is-equal(name, 'round')
+        hold
+          sift first
+            case whole
+              back first
+            miss back make math-value/whole, bind value, to-number(round(value-as-float(first)))
+      fork test, is-equal(name, 'det')
+        hold
+          back matrix-determinant(coerce-matrix-rows(first))
+      fork test, or(is-equal(name, 'transpose'), is-equal(name, 'trans'))
+        hold
+          back matrix-transpose(coerce-matrix-rows(first))
+      fork test, or(is-equal(name, 'trace'), is-equal(name, 'tr'))
+        hold
+          back matrix-trace(coerce-matrix-rows(first))
+      fork test, or(is-equal(name, 'conj'), is-equal(name, 'conjugate'))
+        hold
+          save complex-value, to-complex-number(first)
+          back make math-value/complex-number, bind value, complex-value/conjugate()
+      fork test, or(is-equal(name, 're'), is-equal(name, 'real'))
+        hold
+          save complex-value, to-complex-number(first)
+          back make math-value/decimal, bind value, complex-value/real
+      fork test, or(is-equal(name, 'im'), is-equal(name, 'imaginary'))
+        hold
+          save complex-value, to-complex-number(first)
+          back make math-value/decimal, bind value, complex-value/imaginary
+      fork test, is-equal(name, 'factorial')
+        hold
+          back factorial-value(first)
+  fork test, is-equal(arguments/length, 2)
+    hold
+      save first, get(arguments, 0)
+      save second, get(arguments, 1)
+      fork test, is-equal(name, 'log')
+        hold
+          back
+            make math-value/decimal
+              bind value
+                divide(natural-logarithm(value-as-float(second)), natural-logarithm(value-as-float(first)))
+      fork test, is-equal(name, 'atan2')
+        hold
+          back make math-value/decimal, bind value, arc-tangent-of(value-as-float(first), value-as-float(second))
+      fork test, is-equal(name, 'hypot')
+        hold
+          back make math-value/decimal, bind value, hypotenuse(value-as-float(first), value-as-float(second))
+      fork test, is-equal(name, 'gcd')
+        hold
+          sift first
+            case whole
+              link left-whole
+              sift second
+                case whole
+                  link right-whole
+                  back make math-value/whole, bind value, greatest-common-divisor(integer-absolute(left-whole), integer-absolute(right-whole))
+                miss halt 'gcd requires integer arguments'
+            miss halt 'gcd requires integer arguments'
+      fork test, is-equal(name, 'lcm')
+        hold
+          sift first
+            case whole
+              link left-whole
+              sift second
+                case whole
+                  link right-whole
+                  back make math-value/whole, bind value, least-common-multiple(left-whole, right-whole)
+                miss halt 'lcm requires integer arguments'
+            miss halt 'lcm requires integer arguments'
+      fork test, is-equal(name, 'dot')
+        hold
+          back vector-dot-product(coerce-vector-items(first), coerce-vector-items(second))
+      fork test, is-equal(name, 'min')
+        hold
+          fork test, is-maximum(compare-ordered-values(first, second), 0)
+            hold
+              back first
+          back second
+      fork test, is-equal(name, 'max')
+        hold
+          fork test, is-minimum(compare-ordered-values(first, second), 0)
+            hold
+              back first
+          back second
+  fork test, and(or(is-equal(name, 'min'), is-equal(name, 'max')), is-above(arguments/length, 2))
+    hold
+      save chosen, get(arguments, 0)
+      save index, 1
+      walk test
+        hook test, is-below(index, arguments/length)
+        hook hold
+          save candidate, get(arguments, index)
+          fork test, is-equal(name, 'min')
+            hold
+              fork test, is-below(compare-ordered-values(candidate, chosen), 0)
+                hold
+                  save chosen, candidate
+            miss
+              fork test, is-above(compare-ordered-values(candidate, chosen), 0)
+                hold
+                  save chosen, candidate
+          save index, add(index, 1)
+      back chosen
+  halt 'unknown math function: {name}'
+
+# ---- quantifier evaluation over finite domains ----
+task domain-elements
+  take domain-value, like math-value
+
+  like list, like math-value
+
+  mark private
+
+  sift domain-value
+    case set-value
+      back items
+    case interval-value
+      save elements, make list
+      save start-integer, to-number(round-up(low))
+      fork test, and(low-open, is-equal(to-decimal(start-integer), low))
+        hold
+          save start-integer, add(start-integer, 1)
+      save end-integer, to-number(round-down(high))
+      fork test, and(high-open, is-equal(to-decimal(end-integer), high))
+        hold
+          save end-integer, subtract(end-integer, 1)
+      save current, start-integer
+      walk test
+        hook test, is-maximum(current, end-integer)
+        hook hold
+          push(elements, make(math-value/whole, bind value, current))
+          save current, add(current, 1)
+      back elements
+    miss halt 'quantifier evaluation requires a finite set or bounded interval domain'
+
+task evaluate-quantified-binders
+  take quantifier, like text
+  take binders, like list, like math-binder
+  take binder-index, like number
+  take body, like math-node
+  take environment, like math-environment
+
+  like boolean
+
+  mark private
+  mark roam
+
+  fork test, is-minimum(binder-index, binders/length)
+    hold
+      back value-as-boolean(evaluate-math-node(body, environment))
+  save binder, get(binders, binder-index)
+
+  sift binder/domain
+    case some
+      link domain-node
+      save domain-value, evaluate-math-node(domain-node, environment)
+      save elements, domain-elements(domain-value)
+      fork test, is-equal(quantifier, 'forall')
+        hold
+          walk elements
+            take element
+            save next-environment, bind-value(environment, binder/name, element)
+            fork test
+              not
+                evaluate-quantified-binders
+                  bind quantifier, quantifier
+                  bind binders, binders
+                  bind binder-index, add(binder-index, 1)
+                  bind body, body
+                  bind environment, next-environment
+              hold
+                back false
+          back true
+      walk elements
+        take element
+        save next-environment, bind-value(environment, binder/name, element)
+        fork test
+          evaluate-quantified-binders
+            bind quantifier, quantifier
+            bind binders, binders
+            bind binder-index, add(binder-index, 1)
+            bind body, body
+            bind environment, next-environment
+          hold
+            back true
+      back false
+    case none
+      halt 'quantifier evaluation requires an explicit finite domain for {binder/name}'
+
+# ---- main AST evaluator ----
+task try-evaluate-bracket-matrix
+  take low-node, like math-node
+  take high-node, like math-node
+  take environment, like math-environment
+
+  like maybe, like math-value
+
+  mark private
+  mark roam
+
+  sift low-node
+    case interval
+      link first-start
+      link first-end
+      link first-low
+      link first-high
+      link first-low-open
+      link first-high-open
+      fork test, or(first-low-open, first-high-open)
+        hold
+          back make none
+      sift high-node
+        case interval
+          link second-start
+          link second-end
+          link second-low
+          link second-high
+          link second-low-open
+          link second-high-open
+          fork test, or(second-low-open, second-high-open)
+            hold
+              back make none
+          save row-zero-items, make list
+          push(row-zero-items, evaluate-math-node(first-low, environment))
+          push(row-zero-items, evaluate-math-node(first-high, environment))
+          save row-one-items, make list
+          push(row-one-items, evaluate-math-node(second-low, environment))
+          push(row-one-items, evaluate-math-node(second-high, environment))
+          save rows, make list
+          push rows
+            make math-value-row
+              bind items, row-zero-items
+          push rows
+            make math-value-row
+              bind items, row-one-items
+          back make some, make(math-value/matrix-value, bind rows, rows)
+        miss back make none
+    miss back make none
+
+task is-transpose-node
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  sift node
+    case ident
+      back is-equal(name, 'T')
+    miss back false
+
+task is-big-op-node
+  take node, like math-node
+
+  like boolean
+
+  mark private
+
+  sift node
+    case big-op
+      back true
+    miss back false
+
+task lookup-subscript-binding
+  take base-node, like math-node
+  take subscript-node, like math-node
+  take environment, like math-environment
+
+  like maybe, like math-value
+
+  mark private
+
+  sift base-node
+    case ident
+      link base-start
+      link base-end
+      link base-name
+      sift subscript-node
+        case number
+          link subscript-start
+          link subscript-end
+          link subscript-number
+          back lookup-value(environment, '{base-name}_{subscript-number}')
+        case ident
+          link subscript-start
+          link subscript-end
+          link subscript-name
+          back lookup-value(environment, '{base-name}_{subscript-name}')
+        miss back make none
+    miss back make none
+
+task is-unary-function-name
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or
+      or(is-equal(name, 'sin'), or(is-equal(name, 'cos'), is-equal(name, 'tan')))
+      or(is-equal(name, 'ln'), or(is-equal(name, 'log'), or(is-equal(name, 'exp'), is-equal(name, 'sqrt'))))
+
+task evaluate-math-node
+  take node, like math-node
+  take environment, like math-environment
+
+  like math-value
+
+  mark roam
+
+  sift node
+    case number
+      fork test, or(contains(value, '.'), or(contains(value, 'e'), contains(value, 'E')))
+        hold
+          back make math-value/decimal, bind value, parse-float(value)
+      fork test, is-above(to-runes(value)/length, 15)
+        hold
+          back
+            make math-value/fraction
+              bind value
+                make-big-rational(make-big-integer(value), big-from-number(1))
+      back make math-value/whole, bind value, parse-integer(value, 10)
+    case ident
+      sift lookup-value(environment, name)
+        case some
+          link bound
+          back bound
+        case none
+          fork test, is-equal(name, 'e')
+            hold
+              back make math-value/decimal, bind value, euler-number()
+          fork test, is-equal(name, 'i')
+            hold
+              back make math-value/complex-number, bind value, make-complex(0.0, 1.0)
+          fork test, is-equal(name, 'true')
+            hold
+              back make math-value/truth, bind value, true
+          fork test, is-equal(name, 'false')
+            hold
+              back make math-value/truth, bind value, false
+          halt 'unbound math identifier: {name}'
+    case symbol
+      sift lookup-value(environment, name)
+        case some
+          link bound
+          back bound
+        case none
+          fork test, is-equal(name, 'pi')
+            hold
+              back make math-value/decimal, bind value, pi()
+          fork test, is-equal(name, 'tau')
+            hold
+              back make math-value/decimal, bind value, tau()
+          fork test, or(is-equal(name, 'oo'), is-equal(name, 'infinity'))
+            hold
+              back make math-value/decimal, bind value, divide(1.0, 0.0)
+          fork test, is-equal(name, 'emptyset')
+            hold
+              back make math-value/set-value, bind items, make list
+          fork test
+            or
+              or(is-equal(name, 'NN'), or(is-equal(name, 'ZZ'), is-equal(name, 'QQ')))
+              or(is-equal(name, 'RR'), or(is-equal(name, 'CC'), is-equal(name, 'BB')))
+            hold
+              back make math-value/symbolic-expression, bind node, node
+          halt 'unbound math symbol: {name}'
+    case quantity
+      back make math-value/physical-quantity, bind value, resolve-unit-quantity(amount, unit)
+    case interp
+      sift lookup-value(environment, expression)
+        case some
+          link bound
+          back bound
+        case none
+          halt 'unbound interpolation variable: {expression}'
+    case unary
+      save evaluated, evaluate-math-node(operand, environment)
+      fork test, is-equal(operator, '-')
+        hold
+          back negate-value(evaluated)
+      fork test, is-equal(operator, '+')
+        hold
+          back evaluated
+      fork test, is-equal(operator, 'not')
+        hold
+          back make math-value/truth, bind value, not(value-as-boolean(evaluated))
+      halt 'unsupported unary operator: {operator}'
+    case postfix-op
+      save evaluated, evaluate-math-node(operand, environment)
+      fork test, is-equal(operator, '!')
+        hold
+          back factorial-value(evaluated)
+      halt 'unsupported postfix operator: {operator}'
+    case fraction
+      save top, evaluate-math-node(numerator, environment)
+      save bottom, evaluate-math-node(denominator, environment)
+      back divide-values(top, bottom)
+    case superscript
+      # Support M^T matrix transpose
+      save evaluated-base, evaluate-math-node(base, environment)
+      fork test, is-transpose-node(sup)
+        hold
+          sift evaluated-base
+            case matrix-value
+              back matrix-transpose(rows)
+            miss back power-values(evaluated-base, evaluate-math-node(sup, environment))
+      save evaluated-exponent, evaluate-math-node(sup, environment)
+      back power-values(evaluated-base, evaluated-exponent)
+    case sqrt
+      back square-root-value(evaluate-math-node(radicand, environment))
+    case root
+      save degree-float, value-as-float(evaluate-math-node(degree, environment))
+      save radicand-value, evaluate-math-node(radicand, environment)
+      back power-values(radicand-value, make(math-value/decimal, bind value, divide(1.0, degree-float)))
+    case group
+      fork test, is-equal(open, '\{')
+        hold
+          sift body
+            case sequence
+              link sequence-start
+              link sequence-end
+              link sequence-items
+              save set-items, make list
+              walk sequence-items
+                take item
+                push(set-items, evaluate-math-node(item, environment))
+              back make math-value/set-value, bind items, deduplicate-set-items(set-items)
+            miss
+              save single-items, make list
+              push(single-items, evaluate-math-node(body, environment))
+              back make math-value/set-value, bind items, single-items
+      fork test, is-equal(open, '⌊')
+        hold
+          save inner, evaluate-math-node(body, environment)
+          sift inner
+            case whole
+              back inner
+            miss back make math-value/whole, bind value, to-number(round-down(value-as-float(inner)))
+      fork test, is-equal(open, '⌈')
+        hold
+          save inner, evaluate-math-node(body, environment)
+          sift inner
+            case whole
+              back inner
+            miss back make math-value/whole, bind value, to-number(round-up(value-as-float(inner)))
+      fork test, is-equal(open, '|')
+        hold
+          back absolute-value-of(evaluate-math-node(body, environment))
+      fork test, is-equal(open, '‖')
+        hold
+          save inner, evaluate-math-node(body, environment)
+          sift inner
+            case vector-value
+              back vector-euclidean-norm(items)
+            case complex-number
+              back make math-value/decimal, bind value, value/magnitude()
+            miss back absolute-value-of(inner)
+      fork test, is-equal(open, '⟨')
+        hold
+          sift body
+            case sequence
+              link sequence-start
+              link sequence-end
+              link sequence-items
+              fork test, is-equal(sequence-items/length, 2)
+                hold
+                  save left-vector, coerce-vector-items(evaluate-math-node(get(sequence-items, 0), environment))
+                  save right-vector, coerce-vector-items(evaluate-math-node(get(sequence-items, 1), environment))
+                  back vector-dot-product(left-vector, right-vector)
+              save vector-items, make list
+              walk sequence-items
+                take item
+                push(vector-items, evaluate-math-node(item, environment))
+              back make math-value/vector-value, bind items, vector-items
+            miss back evaluate-math-node(body, environment)
+      back evaluate-math-node(body, environment)
+    case interval
+      fork test, and(not(low-open), not(high-open))
+        hold
+          sift try-evaluate-bracket-matrix(low, high, environment)
+            case some
+              link matrix-result
+              back matrix-result
+            case none
+              save low-fallback, value-as-float(evaluate-math-node(low, environment))
+              save high-fallback, value-as-float(evaluate-math-node(high, environment))
+              back
+                make math-value/interval-value
+                  bind low, low-fallback
+                  bind high, high-fallback
+                  bind low-open, low-open
+                  bind high-open, high-open
+      save low-float, value-as-float(evaluate-math-node(low, environment))
+      save high-float, value-as-float(evaluate-math-node(high, environment))
+      back
+        make math-value/interval-value
+          bind low, low-float
+          bind high, high-float
+          bind low-open, low-open
+          bind high-open, high-open
+    case vector
+      save vector-items, make list
+      walk items
+        take item
+        push(vector-items, evaluate-math-node(item, environment))
+      back make math-value/vector-value, bind items, vector-items
+    case matrix
+      save matrix-rows, make list
+      walk rows
+        take row
+        save row-items, make list
+        walk row/cells
+          take cell
+          push(row-items, evaluate-math-node(cell, environment))
+        push matrix-rows
+          make math-value-row
+            bind items, row-items
+      back make math-value/matrix-value, bind rows, matrix-rows
+    case index
+      save target-value, evaluate-math-node(target, environment)
+      save index-value, to-number(round(value-as-float(evaluate-math-node(index, environment))))
+      sift target-value
+        case vector-value
+          back get(items, index-value)
+        case matrix-value
+          back make math-value/vector-value, bind items, get(rows, index-value)/items
+        miss halt 'cannot index into {value-to-text(target-value)}'
+    case apply
+      save evaluated-arguments, make list
+      walk arguments
+        take argument
+        push(evaluated-arguments, evaluate-math-node(argument, environment))
+      back evaluate-function-call(name, evaluated-arguments)
+    case binary
+      # Short-circuit logical connectives
+      fork test, is-equal(operator, 'and')
+        hold
+          save left-truth, value-as-boolean(evaluate-math-node(left, environment))
+          fork test, not(left-truth)
+            hold
+              back make math-value/truth, bind value, false
+          back make math-value/truth, bind value, value-as-boolean(evaluate-math-node(right, environment))
+      fork test, is-equal(operator, 'or')
+        hold
+          save left-truth, value-as-boolean(evaluate-math-node(left, environment))
+          fork test, left-truth
+            hold
+              back make math-value/truth, bind value, true
+          back make math-value/truth, bind value, value-as-boolean(evaluate-math-node(right, environment))
+      fork test, is-equal(operator, '=>')
+        hold
+          save left-truth, value-as-boolean(evaluate-math-node(left, environment))
+          fork test, not(left-truth)
+            hold
+              back make math-value/truth, bind value, true
+          back make math-value/truth, bind value, value-as-boolean(evaluate-math-node(right, environment))
+      fork test, is-equal(operator, '\<==')
+        hold
+          save right-truth, value-as-boolean(evaluate-math-node(right, environment))
+          fork test, not(right-truth)
+            hold
+              back make math-value/truth, bind value, true
+          back make math-value/truth, bind value, value-as-boolean(evaluate-math-node(left, environment))
+      fork test, is-equal(operator, '\<=>')
+        hold
+          save left-truth, value-as-boolean(evaluate-math-node(left, environment))
+          save right-truth, value-as-boolean(evaluate-math-node(right, environment))
+          back make math-value/truth, bind value, is-equal(left-truth, right-truth)
+      save left-value, evaluate-math-node(left, environment)
+      save right-value, evaluate-math-node(right, environment)
+      fork test, is-equal(operator, '+')
+        hold
+          back add-values(left-value, right-value)
+      fork test, is-equal(operator, '-')
+        hold
+          back subtract-values(left-value, right-value)
+      fork test, or(is-equal(operator, '*'), or(is-equal(operator, 'dot'), is-equal(operator, 'times')))
+        hold
+          back multiply-values(left-value, right-value)
+      fork test, or(is-equal(operator, '/'), is-equal(operator, 'div'))
+        hold
+          back divide-values(left-value, right-value)
+      fork test, is-equal(operator, 'mod')
+        hold
+          sift left-value
+            case whole
+              link left-whole
+              sift right-value
+                case whole
+                  link right-whole
+                  back make math-value/whole, bind value, modulo(left-whole, right-whole)
+                miss halt 'modulo requires integer operands'
+            miss halt 'modulo requires integer operands'
+      fork test, is-equal(operator, 'union')
+        hold
+          sift left-value
+            case set-value
+              link left-items
+              sift right-value
+                case set-value
+                  link right-items
+                  back set-union(left-items, right-items)
+                miss halt 'union requires set operands'
+            miss halt 'union requires set operands'
+      fork test, is-equal(operator, 'sect')
+        hold
+          sift left-value
+            case set-value
+              link left-items
+              sift right-value
+                case set-value
+                  link right-items
+                  back set-intersection(left-items, right-items)
+                miss halt 'intersection requires set operands'
+            miss halt 'intersection requires set operands'
+      fork test, is-equal(operator, 'setminus')
+        hold
+          sift left-value
+            case set-value
+              link left-items
+              sift right-value
+                case set-value
+                  link right-items
+                  back set-difference(left-items, right-items)
+                miss halt 'set difference requires set operands'
+            miss halt 'set difference requires set operands'
+      back make math-value/truth, bind value, evaluate-relation-operator(operator, left-value, right-value)
+    case chain
+      save evaluated, make list
+      walk operands
+        take operand
+        push(evaluated, evaluate-math-node(operand, environment))
+      save position, 0
+      walk test
+        hook test, is-below(position, operators/length)
+        hook hold
+          save left-item, get(evaluated, position)
+          save right-item, get(evaluated, add(position, 1))
+          fork test, not(evaluate-relation-operator(get(operators, position), left-item, right-item))
+            hold
+              back make math-value/truth, bind value, false
+          save position, add(position, 1)
+      back make math-value/truth, bind value, true
+    case juxtapose
+      sift extract-big-op-body(node)
+        case some
+          link big-call
+          back evaluate-big-operator(big-call, environment)
+        case none
+          # Check if a big operator appears after leading factors (e.g. `2 ∑_(i=1)^n i`)
+          save big-index, subtract(0, 1)
+          save scan-index, 1
+          walk test
+            hook test, is-below(scan-index, items/length)
+            hook hold
+              fork test, is-big-op-node(get(items, scan-index))
+                hold
+                  save big-index, scan-index
+                  halt
+              save scan-index, add(scan-index, 1)
+          fork test, is-above(big-index, 0)
+            hold
+              save prefix-accumulator, evaluate-math-node(get(items, 0), environment)
+              save prefix-index, 1
+              walk test
+                hook test, is-below(prefix-index, big-index)
+                hook hold
+                  save prefix-accumulator, multiply-values(prefix-accumulator, evaluate-math-node(get(items, prefix-index), environment))
+                  save prefix-index, add(prefix-index, 1)
+              save tail-items, make list
+              save tail-index, big-index
+              walk test
+                hook test, is-below(tail-index, items/length)
+                hook hold
+                  push(tail-items, get(items, tail-index))
+                  save tail-index, add(tail-index, 1)
+              save tail-node
+                make math-node/juxtapose
+                  bind start, start
+                  bind end, end
+                  bind items, tail-items
+              save tail-value, evaluate-math-node(tail-node, environment)
+              back multiply-values(prefix-accumulator, tail-value)
+          # Support unary function juxtaposition like `sin x`
+          fork test, is-equal(items/length, 2)
+            hold
+              sift get(items, 0)
+                case ident
+                  link function-start
+                  link function-end
+                  link function-name
+                  sift lookup-value(environment, function-name)
+                    case none
+                      fork test, is-unary-function-name(function-name)
+                        hold
+                          save single-argument, make list
+                          push(single-argument, evaluate-math-node(get(items, 1), environment))
+                          back evaluate-function-call(function-name, single-argument)
+                    case some
+                      link bound-value
+                      back multiply-values(bound-value, evaluate-math-node(get(items, 1), environment))
+                miss
+                  save first-evaluated, evaluate-math-node(get(items, 0), environment)
+                  save second-evaluated, evaluate-math-node(get(items, 1), environment)
+                  back multiply-values(first-evaluated, second-evaluated)
+          save accumulator, evaluate-math-node(get(items, 0), environment)
+          save position, 1
+          walk test
+            hook test, is-below(position, items/length)
+            hook hold
+              save next-item, evaluate-math-node(get(items, position), environment)
+              save accumulator, multiply-values(accumulator, next-item)
+              save position, add(position, 1)
+          back accumulator
+    case sequence
+      fork test, is-equal(items/length, 0)
+        hold
+          halt 'cannot evaluate empty math sequence'
+      save last-value, evaluate-math-node(get(items, 0), environment)
+      save position, 1
+      walk test
+        hook test, is-below(position, items/length)
+        hook hold
+          save last-value, evaluate-math-node(get(items, position), environment)
+          save position, add(position, 1)
+      back last-value
+    case quantified
+      back
+        make math-value/truth
+          bind value
+            evaluate-quantified-binders
+              bind quantifier, quantifier
+              bind binders, binders
+              bind binder-index, 0
+              bind body, body
+              bind environment, environment
+    case subscript
+      # Support named subscripted variables like `x_0` when bound in environment
+      sift lookup-subscript-binding(base, sub, environment)
+        case some
+          link bound
+          back bound
+        case none
+          halt 'cannot evaluate subscript expression without a matching binding'
+    miss back make math-value/symbolic-expression, bind node, node
+
+# ---- public entry points ----
+task evaluate-math
+  take source, like text
+  take environment, like math-environment
+
+  like math-value
+
+  save document, parse-math(source)
+
+  fork test, not(document/ok)
+    hold
+      halt 'failed to parse math expression: {source}'
+  sift document/body
+    case some
+      link root
+      back evaluate-math-node(root, environment)
+    case none
+      halt 'math expression has no body: {source}'
+
+task evaluate-default
+  take source, like text
+
+  like math-value
+
+  back evaluate-math(source, empty-environment())
+
+task evaluate-float
+  take source, like text
+  take environment, like math-environment
+
+  like float
+
+  back value-as-float(evaluate-math(source, environment))
+
+task evaluate-rational
+  take source, like text
+  take environment, like math-environment
+
+  like rational
+
+  save result, evaluate-math(source, environment)
+
+  sift result
+    case fraction
+      back value
+    case whole
+      back make-rational(value, 1)
+    miss halt 'expected exact rational value, got {value-to-text(result)}'
+
+task evaluate-boolean
+  take source, like text
+  take environment, like math-environment
+
+  like boolean
+
+  back value-as-boolean(evaluate-math(source, environment))
+
+task evaluate-quantity
+  take source, like text
+  take environment, like math-environment
+
+  like quantity
+
+  save result, evaluate-math(source, environment)
+
+  sift result
+    case physical-quantity
+      back value
+    miss halt 'expected physical quantity, got {value-to-text(result)}'

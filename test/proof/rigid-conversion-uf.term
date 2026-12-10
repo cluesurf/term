@@ -1,0 +1,752 @@
+note 'Two-phase rigid-first conversion (convert-rigid) with transactional metavariable and universe rollback plus per-conversion path-compressing share-cell union-find equivalence classes'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/exception
+  find exception
+  find failure
+
+load @term/compiler/check/judging
+  find judge-state
+  find kernel-term
+  find kernel-value
+  find level
+  find signature-entry
+  find conversion-equivalence
+  find new-state
+  find lit-level
+  find var-level
+  find succ-level
+  find fresh-level-meta
+  find solve-level-constraints
+  find fresh-meta
+  find neutral-var
+  find neutral-proof-var
+  find define-constant
+  find register-prop-const
+  find register-prop-type
+  find set-eval-budget
+  find default-eval-budget
+  find evaluate
+  find context-with-signature
+  find are-convertible
+  find convert-rigid
+  find new-conversion-equivalence
+  find equivalence-checkpoint
+  find equivalence-commit
+  find equivalence-rollback
+  find equivalence-representative
+  find are-equivalent-in
+  find record-equivalence
+
+# ---- host helper for wall-clock timing ----
+bind now-milliseconds, like number
+  case node
+    text 'performance.now()'
+
+task meta-identifier-of
+  take term, like kernel-term
+
+  like number
+
+  sift term
+    case meta
+      link id
+      back id
+    miss back -1
+
+task make-proof-neutral-typed
+  take head-level, like number
+  take proposition-type, like kernel-value
+
+  like kernel-value
+
+  save empty-spine, make list
+  save held-proposition, make some, proposition-type
+
+  back
+    make kernel-value/neutral
+      bind head, head-level
+      bind spine, empty-spine
+      bind proof, true
+      bind proof-type, held-proposition
+
+task empty-environment
+  like list, like kernel-value
+
+  back make list
+
+task constant-term
+  take name, like text
+
+  like kernel-term
+
+  back make kernel-term/const, bind name, name
+
+task variable-term
+  take index, like number
+
+  like kernel-term
+
+  back make kernel-term/var, bind index, index
+
+task type-term
+  take universe-level, like level
+
+  like kernel-term
+
+  back make kernel-term/type, bind level, universe-level
+
+task prop-term
+  like kernel-term
+
+  back make kernel-term/prop
+
+task sort-term
+  take universe-level, like level
+
+  like kernel-term
+
+  back make kernel-term/sort, bind level, universe-level
+
+task pi-term
+  take domain, like kernel-term
+  take codomain, like kernel-term
+
+  like kernel-term
+
+  back
+    make kernel-term/pi
+      bind mult, 'many'
+      bind domain, domain
+      bind codomain, codomain
+
+task sigma-term
+  take domain, like kernel-term
+  take codomain, like kernel-term
+
+  like kernel-term
+
+  back
+    make kernel-term/sigma
+      bind mult, 'many'
+      bind domain, domain
+      bind codomain, codomain
+
+task lambda-term
+  take body, like kernel-term
+
+  like kernel-term
+
+  back make kernel-term/lam, bind body, body
+
+task apply-term
+  take callee, like kernel-term
+  take argument, like kernel-term
+
+  like kernel-term
+
+  back
+    make kernel-term/app
+      bind fun, callee
+      bind arg, argument
+
+task pair-term
+  take first, like kernel-term
+  take second, like kernel-term
+
+  like kernel-term
+
+  back
+    make kernel-term/pair
+      bind first, first
+      bind second, second
+
+task signature-item
+  take name, like text
+  take type, like kernel-term
+
+  like signature-entry
+
+  back
+    make signature-entry
+      bind name, name
+      bind type, type
+
+# build a call-by-value shared binary pair DAG of depth `depth` whose tree
+# expansion has 2^depth leaves but only (depth + 1) distinct kernel-value nodes
+task build-shared-pair-dag-term
+  take depth, like number
+  take leaf, like kernel-term
+
+  like kernel-term
+
+  fork test, is-maximum(depth, 0)
+    hold
+      back leaf
+  save inner, pair-term(variable-term(0), variable-term(0))
+  save remaining, subtract(depth, 1)
+
+  walk test
+    hook test, is-above(remaining, 0)
+    hook hold
+      save inner
+        apply-term
+          lambda-term(inner)
+          pair-term(variable-term(0), variable-term(0))
+      save remaining, subtract(remaining, 1)
+  back apply-term(lambda-term(inner), leaf)
+
+# build a call-by-value shared binary rigid-application DAG of depth `depth`:
+# each level applies `head-name` to (previous, previous)
+task build-shared-rigid-dag-term
+  take depth, like number
+  take head-name, like text
+  take leaf, like kernel-term
+
+  like kernel-term
+
+  fork test, is-maximum(depth, 0)
+    hold
+      back leaf
+  save step-call
+    apply-term(apply-term(constant-term(head-name), variable-term(0)), variable-term(0))
+  save inner, step-call
+  save remaining, subtract(depth, 1)
+
+  walk test
+    hook test, is-above(remaining, 0)
+    hook hold
+      save inner, apply-term(lambda-term(inner), step-call)
+      save remaining, subtract(remaining, 1)
+  back apply-term(lambda-term(inner), leaf)
+
+# build a non-shared full binary pair tree of depth `depth` (2^depth distinct nodes)
+task build-unshared-pair-tree-term
+  take depth, like number
+  take leaf, like kernel-term
+
+  like kernel-term
+
+  fork test, is-maximum(depth, 0)
+    hold
+      back leaf
+  save child, build-unshared-pair-tree-term(subtract(depth, 1), leaf)
+  back pair-term(child, child)
+
+task prepared-state
+  like judge-state
+
+  save state, new-state()
+  save signature, make list
+  push(signature, signature-item('A', type-term(lit-level(0))))
+  push(signature, signature-item('B', type-term(lit-level(0))))
+  push(signature, signature-item('a', constant-term('A')))
+  push(signature, signature-item('b', constant-term('A')))
+  push(signature, signature-item('c', constant-term('A')))
+  push(signature, signature-item('leaf', constant-term('A')))
+  push(signature, signature-item('other-leaf', constant-term('A')))
+  push(signature, signature-item('f', pi-term(constant-term('A'), constant-term('A'))))
+  push(signature, signature-item('g', pi-term(constant-term('A'), constant-term('A'))))
+  push(signature, signature-item('node', pi-term(constant-term('A'), pi-term(constant-term('A'), constant-term('A')))))
+  push(signature, signature-item('P', prop-term()))
+  push(signature, signature-item('Q', prop-term()))
+  push(signature, signature-item('proof-p-one', constant-term('P')))
+  push(signature, signature-item('proof-p-two', constant-term('P')))
+  push(signature, signature-item('proof-q-one', constant-term('Q')))
+  context-with-signature(state, signature)
+  register-prop-type(state, 'P')
+  register-prop-type(state, 'Q')
+  register-prop-const(state, 'proof-p-one', 0)
+  register-prop-const(state, 'proof-p-two', 0)
+  register-prop-const(state, 'proof-q-one', 0)
+  back state
+
+task convert-error-text
+  take state, like judge-state
+  take depth, like number
+  take left, like kernel-value
+  take right, like kernel-value
+
+  like text
+
+  fork
+    mark unsafe
+    are-convertible(state, depth, left, right)
+    back ''
+  halt take
+    take problem
+    sift problem
+      case failure
+        link note
+        back note
+      miss back '{problem}'
+  back ''
+
+# ---- 1. Exponential DAG sharing speedup ----
+test 'depth-28 and depth-32 shared pair DAGs with distinct unfolded leaves convert in milliseconds via union-find'
+  save state, prepared-state()
+  save leaf-value, evaluate(state, empty-environment(), constant-term('leaf'))
+  define-constant(state, 'alias-left', leaf-value)
+  define-constant(state, 'alias-right', leaf-value)
+  # depth 28 (2^28 = 268,435,456 leaves if walked as a tree)
+  save left-dag-28
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(28, constant-term('alias-left')))
+  save right-dag-28
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(28, constant-term('alias-right')))
+  # rigid pass rejects without unfolding alias-left/alias-right
+  want hold, not(convert-rigid(state, 0, left-dag-28, right-dag-28))
+  save started-28, now-milliseconds()
+  save converted-28, are-convertible(state, 0, left-dag-28, right-dag-28)
+  save elapsed-28, subtract(now-milliseconds(), started-28)
+  want hold, converted-28
+  want hold, is-below(elapsed-28, 250)
+  # depth 32 (2^32 = 4,294,967,296 leaves if walked as a tree)
+  save left-dag-32
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(32, constant-term('alias-left')))
+  save right-dag-32
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(32, constant-term('alias-right')))
+  save started-32, now-milliseconds()
+  save converted-32, are-convertible(state, 0, left-dag-32, right-dag-32)
+  save elapsed-32, subtract(now-milliseconds(), started-32)
+  want hold, converted-32
+  want hold, is-below(elapsed-32, 250)
+
+test 'depth-28 shared rigid-application DAG under a self-referential transparent head converts rigidly in milliseconds without unfolding'
+  save state, prepared-state()
+  # define `spin-node` as a self-referential transparent definition: unfolding it
+  # would spin until unfold-fuel exhaustion, so only Phase 1 rigid + union-find succeeds
+  save spin-body
+    evaluate
+      state
+      empty-environment()
+      lambda-term
+        lambda-term
+          apply-term(apply-term(constant-term('spin-node'), variable-term(1)), variable-term(0))
+  define-constant(state, 'spin-node', spin-body)
+  save left-rigid
+    evaluate(state, empty-environment(), build-shared-rigid-dag-term(28, 'spin-node', constant-term('leaf')))
+  save right-rigid
+    evaluate(state, empty-environment(), build-shared-rigid-dag-term(28, 'spin-node', constant-term('leaf')))
+  save started, now-milliseconds()
+  save rigid-passed, convert-rigid(state, 0, left-rigid, right-rigid)
+  save rigid-elapsed, subtract(now-milliseconds(), started)
+  want hold, rigid-passed
+  want hold, is-below(rigid-elapsed, 250)
+  save full-started, now-milliseconds()
+  save full-passed, are-convertible(state, 0, left-rigid, right-rigid)
+  save full-elapsed, subtract(now-milliseconds(), full-started)
+  want hold, full-passed
+  want hold, is-below(full-elapsed, 250)
+
+test 'transitive union-find merges three distinct depth-26 shared DAGs in O(alpha(n))'
+  save state, prepared-state()
+  save leaf-value, evaluate(state, empty-environment(), constant-term('leaf'))
+  define-constant(state, 'alias-one', leaf-value)
+  define-constant(state, 'alias-two', leaf-value)
+  define-constant(state, 'alias-three', leaf-value)
+  save dag-one
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(26, constant-term('alias-one')))
+  save dag-two
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(26, constant-term('alias-two')))
+  save dag-three
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(26, constant-term('alias-three')))
+  # compares ((dag-one, dag-two), dag-one) against ((dag-two, dag-three), dag-three):
+  # dag-one ~ dag-two and dag-two ~ dag-three transitively discharge dag-one ~ dag-three
+  save left-outer
+    make kernel-value/pair
+      bind first
+        make kernel-value/pair
+          bind first, dag-one
+          bind second, dag-two
+      bind second, dag-one
+  save right-outer
+    make kernel-value/pair
+      bind first
+        make kernel-value/pair
+          bind first, dag-two
+          bind second, dag-three
+      bind second, dag-three
+  save started, now-milliseconds()
+  save converted, are-convertible(state, 0, left-outer, right-outer)
+  save elapsed, subtract(now-milliseconds(), started)
+  want hold, converted
+  want hold, is-below(elapsed, 250)
+
+test 'depth-28 shared DAG with a rightmost mismatch fails fast in milliseconds with zero false accepts'
+  save state, prepared-state()
+  save left-dag
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(28, constant-term('leaf')))
+  save right-dag
+    evaluate(state, empty-environment(), build-shared-pair-dag-term(28, constant-term('leaf')))
+  save left-mismatch
+    make kernel-value/pair
+      bind first, left-dag
+      bind second, evaluate(state, empty-environment(), constant-term('a'))
+  save right-mismatch
+    make kernel-value/pair
+      bind first, right-dag
+      bind second, evaluate(state, empty-environment(), constant-term('b'))
+  save started, now-milliseconds()
+  save converted, are-convertible(state, 0, left-mismatch, right-mismatch)
+  save elapsed, subtract(now-milliseconds(), started)
+  want hold, not(converted)
+  want hold, is-below(elapsed, 250)
+
+# ---- 2. Rigid-first conversion and transactional rollback safety ----
+test 'rigid-first conversion avoids unfolding a self-referential constant and supports structural lambda eta'
+  save state, prepared-state()
+  save loop-value, evaluate(state, empty-environment(), constant-term('self-loop'))
+  define-constant(state, 'self-loop', loop-value)
+  save left-call
+    evaluate(state, empty-environment(), apply-term(constant-term('self-loop'), constant-term('a')))
+  save right-call
+    evaluate(state, empty-environment(), apply-term(constant-term('self-loop'), constant-term('a')))
+  want hold, convert-rigid(state, 0, left-call, right-call)
+  want hold, are-convertible(state, 0, left-call, right-call)
+  # structural lambda eta: (\x. self-loop x) === self-loop without unfolding self-loop
+  save eta-lambda
+    evaluate(state, empty-environment(), lambda-term(apply-term(constant-term('self-loop'), variable-term(0))))
+  save bare-loop, evaluate(state, empty-environment(), constant-term('self-loop'))
+  want hold, convert-rigid(state, 0, eta-lambda, bare-loop)
+  want hold, are-convertible(state, 0, eta-lambda, bare-loop)
+
+test 'rigid miss that speculatively solves a metavariable rolls back completely before WHNF fallthrough'
+  save state, prepared-state()
+  save type-a, evaluate(state, empty-environment(), constant-term('A'))
+  # transparent function ignoring both arguments: forces WHNF unfolding when arg 1 mismatches
+  define-constant
+    state
+    'constant-a'
+    evaluate(state, empty-environment(), lambda-term(lambda-term(constant-term('a'))))
+  define-constant
+    state
+    'identity-function'
+    evaluate(state, empty-environment(), lambda-term(variable-term(0)))
+  save meta-term, fresh-meta(state, type-a)
+  save meta-identifier, meta-identifier-of(meta-term)
+  # First verify convert-rigid alone: arg 0 solves ?m := b, arg 1 misses rigidly on
+  # identity-function(a) vs a; rollback MUST completely unsolve ?m
+  save rigid-miss-left
+    evaluate
+      state
+      empty-environment()
+      apply-term
+        apply-term(constant-term('constant-a'), meta-term)
+        apply-term(constant-term('identity-function'), constant-term('a'))
+  save rigid-miss-right
+    evaluate
+      state
+      empty-environment()
+      apply-term(apply-term(constant-term('constant-a'), constant-term('b')), constant-term('a'))
+  want hold, not(convert-rigid(state, 0, rigid-miss-left, rigid-miss-right))
+  want hold, not(state/meta-solution/has(meta-identifier))
+  # Now verify full two-phase are-convertible: arg 0 solves ?m := b during rigid pass,
+  # arg 1 misses on b != c, rigid rolls back ?m, Phase 2 unfolds constant-a to a == a
+  save full-left
+    evaluate
+      state
+      empty-environment()
+      apply-term(apply-term(constant-term('constant-a'), meta-term), constant-term('b'))
+  save full-right
+    evaluate
+      state
+      empty-environment()
+      apply-term(apply-term(constant-term('constant-a'), constant-term('b')), constant-term('c'))
+  want hold, not(convert-rigid(state, 0, full-left, full-right))
+  want hold, not(state/meta-solution/has(meta-identifier))
+  want hold, are-convertible(state, 0, full-left, full-right)
+  want hold, not(state/meta-solution/has(meta-identifier))
+  # proving ?m is unpolluted: it can now solve freely to c (which would fail if ?m := b leaked)
+  save meta-value, evaluate(state, empty-environment(), meta-term)
+  save value-c, evaluate(state, empty-environment(), constant-term('c'))
+  want hold, are-convertible(state, 0, meta-value, value-c)
+  want hold, state/meta-solution/has(meta-identifier)
+
+test 'direct convert-rigid miss rolls back speculative metavariable assignment without polluting later checks'
+  save state, prepared-state()
+  save type-a, evaluate(state, empty-environment(), constant-term('A'))
+  save meta-term, fresh-meta(state, type-a)
+  save meta-identifier, meta-identifier-of(meta-term)
+  save left-pair
+    evaluate(state, empty-environment(), pair-term(meta-term, constant-term('a')))
+  save right-pair
+    evaluate(state, empty-environment(), pair-term(constant-term('b'), constant-term('c')))
+  want hold, not(convert-rigid(state, 0, left-pair, right-pair))
+  want hold, not(state/meta-solution/has(meta-identifier))
+  save meta-value, evaluate(state, empty-environment(), meta-term)
+  save value-c, evaluate(state, empty-environment(), constant-term('c'))
+  want hold, are-convertible(state, 0, meta-value, value-c)
+
+test 'rigid miss that adds universe level constraints rolls back completely before WHNF fallthrough'
+  save state, prepared-state()
+  define-constant
+    state
+    'constant-a-universe'
+    evaluate(state, empty-environment(), lambda-term(lambda-term(constant-term('a'))))
+  save universe-meta, fresh-level-meta(state)
+  # arg 0 adds ?u0 == 5 during rigid pass; arg 1 misses on b != c; rollback removes constraints
+  # and Phase 2 unfolds constant-a-universe to a == a with zero leaked level edges
+  save left-term
+    apply-term
+      apply-term(constant-term('constant-a-universe'), type-term(universe-meta))
+      constant-term('b')
+  save right-term
+    apply-term
+      apply-term(constant-term('constant-a-universe'), type-term(lit-level(5)))
+      constant-term('c')
+  save left-value, evaluate(state, empty-environment(), left-term)
+  save right-value, evaluate(state, empty-environment(), right-term)
+  want hold, not(convert-rigid(state, 0, left-value, right-value))
+  want hold, is-equal(state/level-edges/length, 0)
+  want hold, are-convertible(state, 0, left-value, right-value)
+  want hold, is-equal(state/level-edges/length, 0)
+  # ?u0 must now freely unify with Type 0 (would contradict if 5 <= ?u0 leaked)
+  save type-meta, evaluate(state, empty-environment(), type-term(universe-meta))
+  save type-zero, evaluate(state, empty-environment(), type-term(lit-level(0)))
+  want hold, are-convertible(state, 0, type-meta, type-zero)
+  want hold, solve-level-constraints(state)/ok
+
+test 'Phase 2 speculative same-head rigid rollback undoes both metavariables and union-find merges'
+  save state, prepared-state()
+  save type-a, evaluate(state, empty-environment(), constant-term('A'))
+  define-constant
+    state
+    'pick-third'
+    evaluate(state, empty-environment(), lambda-term(lambda-term(lambda-term(variable-term(0)))))
+  define-constant
+    state
+    'identity-function'
+    evaluate(state, empty-environment(), lambda-term(variable-term(0)))
+  save meta-term, fresh-meta(state, type-a)
+  save meta-identifier, meta-identifier-of(meta-term)
+  save left-term
+    apply-term
+      apply-term
+        apply-term(constant-term('pick-third'), pair-term(meta-term, constant-term('a')))
+        pair-term(meta-term, constant-term('c'))
+      apply-term(constant-term('identity-function'), constant-term('a'))
+  save right-term
+    apply-term
+      apply-term
+        apply-term(constant-term('pick-third'), pair-term(constant-term('b'), constant-term('a')))
+        pair-term(constant-term('c'), constant-term('b'))
+      constant-term('a')
+  save left-value, evaluate(state, empty-environment(), left-term)
+  save right-value, evaluate(state, empty-environment(), right-term)
+  want hold, are-convertible(state, 0, left-value, right-value)
+  want hold, not(state/meta-solution/has(meta-identifier))
+
+# ---- 3. Binder-depth and de Bruijn isolation ----
+test 'union-find table strictly isolates equivalence classes across binder depths and supports path compression plus rollback'
+  save state, prepared-state()
+  save value-one, evaluate(state, empty-environment(), apply-term(constant-term('f'), constant-term('a')))
+  save value-two, evaluate(state, empty-environment(), apply-term(constant-term('f'), constant-term('b')))
+  save value-three, evaluate(state, empty-environment(), apply-term(constant-term('f'), constant-term('c')))
+  save equivalence, new-conversion-equivalence()
+  # merge value-one and value-two at binder depth 0
+  record-equivalence(equivalence, 0, value-one, value-two)
+  want hold, are-equivalent-in(equivalence, 0, value-one, value-two)
+  want hold, are-equivalent-in(equivalence, 0, value-two, value-one)
+  # strictly isolated from binder depths 1 and 2
+  want hold, not(are-equivalent-in(equivalence, 1, value-one, value-two))
+  want hold, not(are-equivalent-in(equivalence, 2, value-one, value-two))
+  # speculative checkpoint, merge value-two and value-three, verify transitivity, then rollback
+  save checkpoint, equivalence-checkpoint(equivalence)
+  record-equivalence(equivalence, 0, value-two, value-three)
+  want hold, are-equivalent-in(equivalence, 0, value-one, value-three)
+  equivalence-rollback(equivalence, checkpoint)
+  # pre-checkpoint merge survives; post-checkpoint merge is completely undone
+  want hold, are-equivalent-in(equivalence, 0, value-one, value-two)
+  want hold, not(are-equivalent-in(equivalence, 0, value-two, value-three))
+  want hold, not(are-equivalent-in(equivalence, 0, value-one, value-three))
+  # path compression across a 16-node chain at depth 3 stays isolated from depth 4
+  save chain, make list
+  save index, 0
+  walk test
+    hook test, is-below(index, 16)
+    hook hold
+      push(chain, evaluate(state, empty-environment(), apply-term(constant-term('f'), constant-term('a'))))
+      save index, add(index, 1)
+  save step, 0
+  walk test
+    hook test, is-below(step, 15)
+    hook hold
+      record-equivalence(equivalence, 3, chain/get(step), chain/get(add(step, 1)))
+      save step, add(step, 1)
+  want hold, are-equivalent-in(equivalence, 3, chain/get(0), chain/get(15))
+  want hold, not(are-equivalent-in(equivalence, 4, chain/get(0), chain/get(15)))
+
+test 'binder-depth and de Bruijn scope isolation prevents conflating shadowed variables or out-of-scope pattern spines'
+  save state, prepared-state()
+  # \x. \y. x vs \x. \y. y
+  save project-first, evaluate(state, empty-environment(), lambda-term(lambda-term(variable-term(1))))
+  save project-second, evaluate(state, empty-environment(), lambda-term(lambda-term(variable-term(0))))
+  want hold, not(are-convertible(state, 0, project-first, project-second))
+  want hold, not(convert-rigid(state, 0, project-first, project-second))
+  # nested pair swapping binder levels: \x. (x, \y. (x, y)) vs \x. (x, \y. (y, x))
+  save nested-left
+    evaluate
+      state
+      empty-environment()
+      lambda-term(pair-term(variable-term(0), lambda-term(pair-term(variable-term(1), variable-term(0)))))
+  save nested-right
+    evaluate
+      state
+      empty-environment()
+      lambda-term(pair-term(variable-term(0), lambda-term(pair-term(variable-term(0), variable-term(1)))))
+  want hold, not(are-convertible(state, 0, nested-left, nested-right))
+  # identical body var(1) captured under different outer environments
+  save closure-left
+    evaluate
+      state
+      empty-environment()
+      apply-term(lambda-term(lambda-term(variable-term(1))), constant-term('a'))
+  save closure-left-copy
+    evaluate
+      state
+      empty-environment()
+      apply-term(lambda-term(lambda-term(variable-term(1))), constant-term('a'))
+  save closure-right
+    evaluate
+      state
+      empty-environment()
+      apply-term(lambda-term(lambda-term(variable-term(1))), constant-term('b'))
+  want hold, are-convertible(state, 0, closure-left, closure-left-copy)
+  want hold, not(are-convertible(state, 0, closure-left, closure-right))
+  # binder-depth sensitivity in Miller pattern unification:
+  # neutral-var(1) is out of scope at depth 1 (cannot solve ?f), valid at depth 2
+  save function-type
+    evaluate(state, empty-environment(), pi-term(constant-term('A'), constant-term('A')))
+  save meta-function, fresh-meta(state, function-type)
+  save meta-identifier, meta-identifier-of(meta-function)
+  save environment-two, make list
+  push(environment-two, neutral-var(1))
+  push(environment-two, neutral-var(0))
+  save meta-applied, evaluate(state, environment-two, apply-term(meta-function, variable-term(0)))
+  save target-variable, neutral-var(1)
+  want hold, not(are-convertible(state, 1, meta-applied, target-variable))
+  want hold, not(state/meta-solution/has(meta-identifier))
+  want hold, are-convertible(state, 2, meta-applied, target-variable)
+  want hold, state/meta-solution/has(meta-identifier)
+
+# ---- 4. Negative controls (zero false accepts) ----
+test 'distinct terms, distinct structures, and distinct universes fail conversion cleanly'
+  save state, prepared-state()
+  save value-left, evaluate(state, empty-environment(), constant-term('a'))
+  save value-right, evaluate(state, empty-environment(), constant-term('b'))
+  save pair-ab, evaluate(state, empty-environment(), pair-term(constant-term('a'), constant-term('b')))
+  save pair-ba, evaluate(state, empty-environment(), pair-term(constant-term('b'), constant-term('a')))
+  save call-left, evaluate(state, empty-environment(), apply-term(constant-term('f'), constant-term('a')))
+  save call-right, evaluate(state, empty-environment(), apply-term(constant-term('g'), constant-term('a')))
+  save type-zero, evaluate(state, empty-environment(), type-term(lit-level(0)))
+  save type-one, evaluate(state, empty-environment(), type-term(lit-level(1)))
+  save prop-value, evaluate(state, empty-environment(), prop-term())
+  save sort-variable, evaluate(state, empty-environment(), sort-term(var-level('u')))
+  save sort-successor, evaluate(state, empty-environment(), sort-term(succ-level(var-level('u'))))
+  save pi-value, evaluate(state, empty-environment(), pi-term(constant-term('A'), constant-term('A')))
+  save sigma-value, evaluate(state, empty-environment(), sigma-term(constant-term('A'), constant-term('A')))
+  want hold, not(are-convertible(state, 0, value-left, value-right))
+  want hold, not(are-convertible(state, 0, pair-ab, pair-ba))
+  want hold, not(are-convertible(state, 0, call-left, call-right))
+  want hold, not(are-convertible(state, 0, type-zero, type-one))
+  want hold, not(are-convertible(state, 0, prop-value, type-zero))
+  want hold, not(are-convertible(state, 0, sort-variable, sort-successor))
+  want hold, not(are-convertible(state, 0, pi-value, sigma-value))
+  # universe contradiction rejected cleanly
+  save universe-meta, fresh-level-meta(state)
+  save type-universe-meta, evaluate(state, empty-environment(), type-term(universe-meta))
+  save type-two, evaluate(state, empty-environment(), type-term(lit-level(2)))
+  save type-three, evaluate(state, empty-environment(), type-term(lit-level(3)))
+  want hold, are-convertible(state, 0, type-universe-meta, type-two)
+  want hold, not(are-convertible(state, 0, type-universe-meta, type-three))
+  want hold, solve-level-constraints(state)/ok
+
+test 'proof irrelevance never equates proofs of distinct propositions even through untyped proof-var transitivity'
+  save state, prepared-state()
+  save proposition-p, evaluate(state, empty-environment(), constant-term('P'))
+  save proposition-q, evaluate(state, empty-environment(), constant-term('Q'))
+  # global prop constants
+  save proof-one, evaluate(state, empty-environment(), constant-term('proof-p-one'))
+  save proof-two, evaluate(state, empty-environment(), constant-term('proof-p-two'))
+  save proof-other, evaluate(state, empty-environment(), constant-term('proof-q-one'))
+  want hold, convert-rigid(state, 0, proof-one, proof-two)
+  want hold, are-convertible(state, 0, proof-one, proof-two)
+  want hold, not(convert-rigid(state, 0, proof-one, proof-other))
+  want hold, not(are-convertible(state, 0, proof-one, proof-other))
+  # bound typed proof variables
+  save bound-proof-one, make-proof-neutral-typed(0, proposition-p)
+  save bound-proof-two, make-proof-neutral-typed(1, proposition-p)
+  save bound-proof-other, make-proof-neutral-typed(2, proposition-q)
+  want hold, convert-rigid(state, 3, bound-proof-one, bound-proof-two)
+  want hold, are-convertible(state, 3, bound-proof-one, bound-proof-two)
+  want hold, not(convert-rigid(state, 3, bound-proof-one, bound-proof-other))
+  want hold, not(are-convertible(state, 3, bound-proof-one, bound-proof-other))
+  # transitivity poisoning attack: untyped legacy neutral-proof-var must NEVER
+  # bridge bound-proof-one : P and bound-proof-other : Q in the union-find table
+  save legacy-untyped, neutral-proof-var(3)
+  save left-poison
+    make kernel-value/pair
+      bind first
+        make kernel-value/pair
+          bind first, bound-proof-one
+          bind second, legacy-untyped
+      bind second, bound-proof-one
+  save right-poison
+    make kernel-value/pair
+      bind first
+        make kernel-value/pair
+          bind first, legacy-untyped
+          bind second, bound-proof-other
+      bind second, bound-proof-other
+  want hold, not(convert-rigid(state, 4, left-poison, right-poison))
+  want hold, not(are-convertible(state, 4, left-poison, right-poison))
+
+test 'conversion strictly enforces evaluation step budgets and recovers cleanly'
+  save state, prepared-state()
+  save left-tree, evaluate(state, empty-environment(), build-unshared-pair-tree-term(6, constant-term('a')))
+  save right-tree, evaluate(state, empty-environment(), build-unshared-pair-tree-term(6, constant-term('a')))
+  set-eval-budget(state, 16)
+  save error-message, convert-error-text(state, 0, left-tree, right-tree)
+  want hold, text-contains(error-message, 'evaluation step budget exceeded')
+  set-eval-budget(state, default-eval-budget())
+  want hold, are-convertible(state, 0, left-tree, right-tree)
+
+host proof-smoke-source
+  role code
+    task double-value
+      take input, like number
+
+      like number
+
+      back add(input, input)
+
+    task verify-double
+      take input, like number
+
+      like number
+
+      hold
+        call is-equal
+          call double-value
+            read input
+          call add
+            read input
+            read input
+        melt both
+      back input
+
+test 'end-to-end Term proof compilation succeeds cleanly under two-phase rigid conversion and union-find'
+  save outcome
+    compile-text proof-smoke-source
+      make compile-choice
+        bind file, 'rigid-conversion-uf-probe.term'
+  want hold, outcome/ok
