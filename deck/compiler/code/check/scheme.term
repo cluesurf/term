@@ -17,6 +17,7 @@ load @term/base/list
 
 load ../compile/node
   find expression
+  find statement
   find type
 
 load ./substitution
@@ -259,10 +260,83 @@ task gather-free-deep
         gather-free-deep(arg, sub, into)
     miss back
 
+# active registry of `mark shared` form and variant names for the current
+# inference pass so `is-value-expression` refuses generalizing mutable shared
+# record allocations without changing its 1-argument surface
+form shared-form-registry
+  mark shared
+  link forms
+    like hash
+      like text
+      like boolean
+
+host active-shared-forms
+  make shared-form-registry
+    bind forms, make hash
+
+# collect every `mark shared` form name (and its variant names) from `program`
+task collect-shared-forms
+  take program, like list, like statement
+
+  like hash
+    like text
+    like boolean
+
+  save forms, make hash
+  walk program
+    take statement-node
+    sift statement-node
+      case record-type
+        fork test, shared
+          hold
+            save forms/{name}, true
+            walk variants
+              take variant
+              save forms/{variant/name}, true
+      miss save nothing, 0
+  back forms
+
+# install `program`'s `mark shared` form names as active and return the previous
+# map so nested inference calls restore cleanly
+task set-shared-forms
+  take program, like list, like statement
+
+  like hash
+    like text
+    like boolean
+
+  save previous-forms, active-shared-forms/forms
+  save active-shared-forms/forms, collect-shared-forms(program)
+  back previous-forms
+
+# restore a previously saved `mark shared` form table after inference completes
+task restore-shared-forms
+  take previous-forms
+    like hash
+      like text
+      like boolean
+
+  save active-shared-forms/forms, previous-forms
+
 # the value restriction: only a syntactic value may be generalized (so a mutable
 # reference is never over-generalized)
 task is-value-expression
   take node, like expression
+
+  like boolean
+
+  back is-value-expression-with-shared(node, active-shared-forms/forms)
+
+# value-restriction check with an explicit table of `mark shared` form names:
+# rejects mutable containers (`hash`, `list`, array/map literals), `mark shared`
+# allocations, calls, and any record whose field or positional initializer is
+# itself not a syntactic value
+task is-value-expression-with-shared
+  take node, like expression
+  take shared-forms
+    like hash
+      like text
+      like boolean
 
   like boolean
 
@@ -284,17 +358,53 @@ task is-value-expression
     case hole
       back true
     # `make hash` / `make list` build a mutable native map / array whose key and
-    # element types are fixed by later
-    # use, so the binding stays monomorphic (the value restriction); any other
-    # construction is a value. An array or
-    # map LITERAL is the same mutable native, and the lean `make list` arrives as
-    # one: generalized, `host xs, make list`
-    # gave every use a fresh element, the binding's own was never solved, and
-    # `xs/push(id)` held a `Vec<Rc<dyn Any>>`
-    # on Rust and `[Any]` on Swift and Kotlin while TypeScript's `any` hid it (the
-    # time/profile port, 2026-10-04)
+    # element types are fixed by later use, so the binding stays monomorphic
+    # (the value restriction). A `mark shared` record is likewise a mutable
+    # heap cell, and any record wrapping a non-value initializer (such as
+    # `make holder, bind items, make list` or a call expression) allocates
+    # mutable state or runs effects and must not be generalized.
     case record
-      back and(is-unequal(name, 'hash'), is-unequal(name, 'list'))
+      link record-name
+      link record-fields
+      link record-span
+      link record-type
+      link record-positional
+      link record-function-free
+      link record-lean
+      link record-alias
+      link record-owner
+      fork test, or(is-equal(record-name, 'hash'), is-equal(record-name, 'list'))
+        hold
+          back false
+      fork test, shared-forms/has(record-name)
+        hold
+          back false
+      fork test, and(is-unequal(record-owner, ''), shared-forms/has(record-owner))
+        hold
+          back false
+      sift record-type
+        case some
+          link known-type
+          sift known-type
+            case named
+              link type-name
+              fork test, shared-forms/has(type-name)
+                hold
+                  back false
+            miss save nothing, 0
+        case none
+          save nothing, 0
+      walk record-fields
+        take field-item
+        fork test, not(is-value-expression-with-shared(field-item/value, shared-forms))
+          hold
+            back false
+      walk record-positional
+        take positional-item
+        fork test, not(is-value-expression-with-shared(positional-item, shared-forms))
+          hold
+            back false
+      back true
     miss back false
 
 # a function type of new parameters and result, keeping the effects and parameter

@@ -88,8 +88,10 @@ load ../compile/node-reach
 # - depth: loop depth the name was bound at
 # - linear: true for QTT mult-1 strict linear bindings (must be used exactly once)
 # - oneshot: true for a closure that captured a sole/linear outer value
-# - loan-of: owner variable name when this binding is a scoped loan ('<param>' for
-#            a borrowed parameter), '' for an owned binding
+# - loan-of: primary owner variable name when this binding is a scoped loan
+#            ('<param>' for a borrowed parameter, '<temporary>' for an rvalue),
+#            '' for an owned binding
+# - loan-owners: all possible owners across joined branches (empty for owned)
 # - loan-mut: true for an exclusive mutable borrow (`loan-mut`), false for shared `loan`
 # - loan-released: true once a local scoped loan's last use has passed
 # - loan-span: where a loan was taken (for active-loan conflict diagnostics)
@@ -102,6 +104,7 @@ form sole-slot
   link linear, like boolean
   link oneshot, like boolean
   link loan-of, like text
+  link loan-owners, like list, like text
   link loan-mut, like boolean
   link loan-released, like boolean
   link loan-span, like maybe, like span
@@ -122,12 +125,13 @@ form sole-path
   link last-oneshot, like boolean
   link last-linear, like boolean
   link last-loan-of, like text
+  link last-loan-owners, like list, like text
   link last-loan-mut, like boolean
   link last-loan-span, like maybe, like span
   link last-sort, like text
 
 # the sole, linear, and shared forms of the program, the field names of every form
-# (its cases' included), and each task's parameters
+# (its cases' included), each task's parameters, and async tasks/docks
 form sole-forms
   link sole
     like hash
@@ -149,6 +153,14 @@ form sole-forms
     like hash
       like text
       like list, like function-param
+  link async-tasks
+    like hash
+      like text
+      like boolean
+  link async-docks
+    like hash
+      like text
+      like boolean
 
 # the refusals so far, in order, and the keys already told
 form sole-found
@@ -166,12 +178,114 @@ form sole-walk
   link from, like text
   link parallel-depth, like number
 
-# ---- paths ----
-task make-slot
+# ---- owner lists & paths ----
+task singleton-owner-list
+  take owner, like text
+
+  like list, like text
+
+  mark private
+
+  save result, make list
+  fork test, is-unequal(owner, '')
+    hold
+      push(result, owner)
+  back result
+
+task first-owner-name
+  take owners, like list, like text
+
+  like text
+
+  mark private
+
+  fork test, is-above(owners/length, 0)
+    hold
+      back get(owners, 0)
+  back ''
+
+task union-text-lists
+  take left, like list, like text
+  take right, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save combined, make list
+  walk left
+    take item
+    fork test, not(contains(combined, item))
+      hold
+        push(combined, item)
+  walk right
+    take item
+    fork test, not(contains(combined, item))
+      hold
+        push(combined, item)
+  back combined
+
+task slot-loan-owners
+  take slot, like sole-slot
+
+  like list, like text
+
+  mark private
+
+  fork test, is-above(slot/loan-owners/length, 0)
+    hold
+      back slot/loan-owners
+  back singleton-owner-list(slot/loan-of)
+
+task path-last-loan-owners
+  take path, like sole-path
+
+  like list, like text
+
+  mark private
+
+  fork test, is-above(path/last-loan-owners/length, 0)
+    hold
+      back path/last-loan-owners
+  back singleton-owner-list(path/last-loan-of)
+
+task slot-is-parameter-only-loan
+  take slot, like sole-slot
+
+  like boolean
+
+  mark private
+
+  save owners, slot-loan-owners(slot)
+  fork test, is-equal(owners/length, 0)
+    hold
+      back false
+  walk owners
+    take owner
+    fork test, is-unequal(owner, '<param>')
+      hold
+        back false
+  back true
+
+task first-local-loan-owner
+  take owners, like list, like text
+
+  like text
+
+  mark private
+
+  walk owners
+    take owner
+    fork test, and(is-unequal(owner, ''), is-unequal(owner, '<param>'))
+      hold
+        back owner
+  back ''
+
+task make-slot-with-owners
   take depth, like number
   take linear, like boolean
   take oneshot, like boolean
-  take loan-of, like text
+  take loan-owners, like list, like text
   take loan-mut, like boolean
   take loan-span, like maybe, like span
   take decl-span, like maybe, like span
@@ -188,12 +302,37 @@ task make-slot
       bind depth, depth
       bind linear, linear
       bind oneshot, oneshot
-      bind loan-of, loan-of
+      bind loan-of, first-owner-name(loan-owners)
+      bind loan-owners, loan-owners
       bind loan-mut, loan-mut
       bind loan-released, false
       bind loan-span, loan-span
       bind decl-span, decl-span
       bind sort, sort
+
+task make-slot
+  take depth, like number
+  take linear, like boolean
+  take oneshot, like boolean
+  take loan-of, like text
+  take loan-mut, like boolean
+  take loan-span, like maybe, like span
+  take decl-span, like maybe, like span
+  take sort, like text
+
+  like sole-slot
+
+  mark private
+
+  back
+    make-slot-with-owners depth
+      linear
+      oneshot
+      singleton-owner-list(loan-of)
+      loan-mut
+      loan-span
+      decl-span
+      sort
 
 task fresh-slot
   take depth, like number
@@ -224,6 +363,7 @@ task empty-path
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
+      bind last-loan-owners, make list
       bind last-loan-mut, false
       bind last-loan-span, make none
       bind last-sort, ''
@@ -242,9 +382,35 @@ task clear-last
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
+      bind last-loan-owners, make list
       bind last-loan-mut, false
       bind last-loan-span, make none
       bind last-sort, ''
+
+task with-last-owners
+  take path, like sole-path
+  take oneshot, like boolean
+  take linear, like boolean
+  take loan-owners, like list, like text
+  take loan-mut, like boolean
+  take loan-span, like maybe, like span
+  take sort, like text
+
+  like sole-path
+
+  mark private
+
+  back
+    make sole-path
+      bind dead, path/dead
+      bind vars, path/vars
+      bind last-oneshot, oneshot
+      bind last-linear, linear
+      bind last-loan-of, first-owner-name(loan-owners)
+      bind last-loan-owners, loan-owners
+      bind last-loan-mut, loan-mut
+      bind last-loan-span, loan-span
+      bind last-sort, sort
 
 task with-last
   take path, like sole-path
@@ -260,15 +426,13 @@ task with-last
   mark private
 
   back
-    make sole-path
-      bind dead, path/dead
-      bind vars, path/vars
-      bind last-oneshot, oneshot
-      bind last-linear, linear
-      bind last-loan-of, loan-of
-      bind last-loan-mut, loan-mut
-      bind last-loan-span, loan-span
-      bind last-sort, sort
+    with-last-owners path
+      oneshot
+      linear
+      singleton-owner-list(loan-of)
+      loan-mut
+      loan-span
+      sort
 
 # the slot a name has on a path, none for a name it never bound
 task slot-on
@@ -326,6 +490,7 @@ task with-slot
       bind last-oneshot, path/last-oneshot
       bind last-linear, path/last-linear
       bind last-loan-of, path/last-loan-of
+      bind last-loan-owners, path/last-loan-owners
       bind last-loan-mut, path/last-loan-mut
       bind last-loan-span, path/last-loan-span
       bind last-sort, path/last-sort
@@ -380,6 +545,7 @@ task ended
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
+      bind last-loan-owners, make list
       bind last-loan-mut, false
       bind last-loan-span, make none
       bind last-sort, ''
@@ -398,6 +564,7 @@ task revived
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
+      bind last-loan-owners, make list
       bind last-loan-mut, false
       bind last-loan-span, make none
       bind last-sort, ''
@@ -445,6 +612,95 @@ task check-linear-exit
           here
           single-refusal(kind, from, here, message, hint)
 
+# merge two live branch slots for the same binding:
+# - count takes the maximum across branches (affine max, never sum)
+# - a scoped loan is released only if released on BOTH branches; if still active
+#   on either branch, all active owners and mutability flags remain active
+task merge-slots
+  take left, like sole-slot
+  take right, like sole-slot
+
+  like sole-slot
+
+  mark private
+
+  save merged-count, left/count
+  save merged-first, left/first
+  fork test, is-above(right/count, left/count)
+    hold
+      save merged-count, right/count
+      save merged-first, right/first
+  save merged-depth, left/depth
+  fork test, is-below(right/depth, merged-depth)
+    hold
+      save merged-depth, right/depth
+  save merged-linear, or(left/linear, right/linear)
+  save merged-oneshot, or(left/oneshot, right/oneshot)
+
+  save left-owners, slot-loan-owners(left)
+  save right-owners, slot-loan-owners(right)
+  save left-has-loan, is-above(left-owners/length, 0)
+  save right-has-loan, is-above(right-owners/length, 0)
+  save merged-owners, make list
+  save merged-loan-of, ''
+  save merged-loan-mut, false
+  save merged-loan-released, false
+  save merged-loan-span, left/loan-span
+
+  fork test, or(left-has-loan, right-has-loan)
+    hold
+      save left-active, and(left-has-loan, not(left/loan-released))
+      save right-active, and(right-has-loan, not(right/loan-released))
+      save active-left, make list
+      fork test, left-active
+        hold
+          save active-left, left-owners
+      save active-right, make list
+      fork test, right-active
+        hold
+          save active-right, right-owners
+      save active-owners, union-text-lists(active-left, active-right)
+      fork test, is-above(active-owners/length, 0)
+        hold
+          save merged-owners, active-owners
+          save merged-loan-of, first-owner-name(active-owners)
+          save merged-loan-released, false
+          save merged-loan-mut
+            or and(left-active, left/loan-mut)
+              and(right-active, right/loan-mut)
+          fork test, not(left-active)
+            hold
+              save merged-loan-span, right/loan-span
+        miss
+          save merged-owners, union-text-lists(left-owners, right-owners)
+          save merged-loan-of, first-owner-name(merged-owners)
+          save merged-loan-released, true
+          save merged-loan-mut, or(left/loan-mut, right/loan-mut)
+          fork test, not(left-has-loan)
+            hold
+              save merged-loan-span, right/loan-span
+
+  save merged-sort, left/sort
+  fork test, or(is-equal(merged-sort, ''), is-equal(merged-sort, 'sole value'))
+    hold
+      fork test, is-unequal(right/sort, '')
+        hold
+          save merged-sort, right/sort
+  back
+    make sole-slot
+      bind count, merged-count
+      bind first, merged-first
+      bind depth, merged-depth
+      bind linear, merged-linear
+      bind oneshot, merged-oneshot
+      bind loan-of, merged-loan-of
+      bind loan-owners, merged-owners
+      bind loan-mut, merged-loan-mut
+      bind loan-released, merged-loan-released
+      bind loan-span, merged-loan-span
+      bind decl-span, left/decl-span
+      bind sort, merged-sort
+
 # the paths meet:
 # - for affine (`mark sole`) bindings: each name carries the maximum uses of any
 #   live arm, never the sum, so a permit spent once in each arm is spent once
@@ -477,22 +733,7 @@ task join-paths-checked
           fork test, best/has(entry/name)
             hold
               save had, best/get(entry/name)
-              fork test, is-above(entry/slot/count, had/count)
-                hold
-                  save more
-                    make sole-slot
-                      bind count, entry/slot/count
-                      bind first, entry/slot/first
-                      bind depth, had/depth
-                      bind linear, or(had/linear, entry/slot/linear)
-                      bind oneshot, or(had/oneshot, entry/slot/oneshot)
-                      bind loan-of, had/loan-of
-                      bind loan-mut, had/loan-mut
-                      bind loan-released, and(had/loan-released, entry/slot/loan-released)
-                      bind loan-span, had/loan-span
-                      bind decl-span, had/decl-span
-                      bind sort, had/sort
-                  save best/{entry/name}, more
+              save best/{entry/name}, merge-slots(had, entry/slot)
             miss
               save best/{entry/name}, entry/slot
               push(order, entry/name)
@@ -510,6 +751,7 @@ task join-paths-checked
           bind last-oneshot, false
           bind last-linear, false
           bind last-loan-of, ''
+          bind last-loan-owners, make list
           bind last-loan-mut, false
           bind last-loan-span, make none
           bind last-sort, ''
@@ -568,6 +810,7 @@ task join-paths-checked
       bind last-oneshot, false
       bind last-linear, false
       bind last-loan-of, ''
+      bind last-loan-owners, make list
       bind last-loan-mut, false
       bind last-loan-span, make none
       bind last-sort, ''
@@ -1003,7 +1246,7 @@ task active-loan-of
     take entry
     save slot, entry/slot
     fork test
-      and is-equal(slot/loan-of, owner)
+      and contains(slot-loan-owners(slot), owner)
         not(slot/loan-released)
       hold
         fork test, or(not(mut-only), slot/loan-mut)
@@ -1011,55 +1254,184 @@ task active-loan-of
             back entry/name
   back ''
 
-# release any local scoped loans whose binding is no longer referenced in
-# `statements[from-index .. end]` (non-lexical lifetime release)
-task block-mentions-name
-  take statements, like list, like statement
-  take from-index, like number
-  take name, like text
+# resolve the owner variable list for a `loan(target)` / `loan-mut(target)` target:
+# - reborrowing an existing loan inherits that loan's owners
+# - borrowing a temporary expression gets the frame-local sentinel `<temporary>`
+# - borrowing an owned local or parameter gets `[owner-name]`
+task resolve-loan-owners
+  take path, like sole-path
+  take target-expression, like expression
+
+  like list, like text
+
+  mark private
+
+  save owner-name, root-var-name(target-expression)
+  fork test, is-equal(owner-name, '')
+    hold
+      back singleton-owner-list('<temporary>')
+  sift slot-on(path, owner-name)
+    case some
+      link bound-slot
+      save bound-owners, slot-loan-owners(bound-slot)
+      fork test, is-above(bound-owners/length, 0)
+        hold
+          back bound-owners
+    case none
+      back singleton-owner-list(owner-name)
+  back singleton-owner-list(owner-name)
+
+# whether `node` is a direct variable expression currently bound as a scoped loan
+task is-loan-variable-expression
+  take path, like sole-path
+  take node, like expression
 
   like boolean
 
   mark private
 
-  save rest, make list
-  save i, from-index
-  walk test
-    hook test, is-below(i, statements/length)
-    hook hold
-      push(rest, get(statements, i))
-      save i, add(i, 1)
-  fork test, is-equal(rest/length, 0)
-    hold
-      back false
-  save seen, reach-statements(rest, skipped-keys())
-  walk seen/expressions
+  sift node
+    case variable
+      link variable-name
+      sift slot-on(path, variable-name)
+        case some
+          link bound-slot
+          back is-above(slot-loan-owners(bound-slot)/length, 0)
+        case none
+          back false
+    miss back false
+
+# collect every variable name referenced by a list of expressions into `target`
+task collect-mentioned-names-from-expressions
+  take expressions, like list, like expression
+  take target, like list, like text
+
+  like list, like text
+
+  mark private
+
+  walk expressions
     take one
     sift one
       case variable
-        link var-name
-        fork test, is-equal(var-name, name)
+        link variable-name
+        fork test, not(contains(target, variable-name))
           hold
-            back true
-      miss save nothing, 0
-  back false
+            push(target, variable-name)
+      miss turn next
+  back target
 
+# collect every variable name mentioned in `statements[from-index .. end]`
+task statement-slice-names
+  take statements, like list, like statement
+  take from-index, like number
+
+  like list, like text
+
+  mark private
+
+  save remaining, make list
+  save position, from-index
+  walk test
+    hook test, is-below(position, statements/length)
+    hook hold
+      push(remaining, get(statements, position))
+      save position, add(position, 1)
+  fork test, is-equal(remaining/length, 0)
+    hold
+      back make list
+  save seen, reach-statements(remaining, skipped-keys())
+  back collect-mentioned-names-from-expressions(seen/expressions, make list)
+
+# names live from `statements[from-index .. end]` union enclosing `live-after`
+task continuation-names
+  take live-after, like list, like text
+  take statements, like list, like statement
+  take from-index, like number
+
+  like list, like text
+
+  mark private
+
+  save tail-names, statement-slice-names(statements, from-index)
+  back union-text-lists(live-after, tail-names)
+
+# names live across a loop body: enclosing `live-after` union any variable already
+# bound before the loop that is mentioned in the loop condition or body (so loop
+# back-edges never release an outer loan while later iterations still read it)
+task loop-continuation-names
+  take live-after, like list, like text
+  take path, like sole-path
+  take condition, like maybe, like expression
+  take body, like list, like statement
+  take excluded-names, like list, like text
+
+  like list, like text
+
+  mark private
+
+  save mentioned, make list
+  sift condition
+    case some
+      link condition-expression
+      save seen-condition, reach-expression(condition-expression, skipped-keys())
+      save mentioned
+        collect-mentioned-names-from-expressions seen-condition/expressions
+          mentioned
+    case none
+      save mentioned, mentioned
+  fork test, is-above(body/length, 0)
+    hold
+      save seen-body, reach-statements(body, skipped-keys())
+      save mentioned
+        collect-mentioned-names-from-expressions seen-body/expressions
+          mentioned
+  save back-edge-names, make list
+  walk mentioned
+    take candidate
+    fork test
+      and is-bound-on(path, candidate)
+        not(contains(excluded-names, candidate))
+      hold
+        fork test, not(contains(back-edge-names, candidate))
+          hold
+            push(back-edge-names, candidate)
+  back union-text-lists(live-after, back-edge-names)
+
+# release any local scoped loans whose binding is no longer referenced in
+# `statements[from-index .. end]` AND not in the enclosing `live-after` continuation
 task release-dead-loans
   take path, like sole-path
   take statements, like list, like statement
   take from-index, like number
+  take live-after, like list, like text
 
   like sole-path
 
   mark private
 
+  save has-active-local, false
+  walk path/vars
+    take entry
+    save slot, entry/slot
+    fork test
+      and is-above(slot-loan-owners(slot)/length, 0)
+        and(not(slot-is-parameter-only-loan(slot)), not(slot/loan-released))
+      hold
+        save has-active-local, true
+  fork test, not(has-active-local)
+    hold
+      back path
+
+  save still-live, continuation-names(live-after, statements, from-index)
   save vars, make list
   walk path/vars
     take entry
     save slot, entry/slot
     fork test
-      and and(is-unequal(slot/loan-of, ''), is-unequal(slot/loan-of, '<param>'))
-        and(not(slot/loan-released), not(block-mentions-name(statements, from-index, entry/name)))
+      and is-above(slot-loan-owners(slot)/length, 0)
+        and not(slot-is-parameter-only-loan(slot))
+          and(not(slot/loan-released), not(contains(still-live, entry/name)))
       hold
         save freed
           make sole-slot
@@ -1069,6 +1441,7 @@ task release-dead-loans
             bind linear, slot/linear
             bind oneshot, slot/oneshot
             bind loan-of, slot/loan-of
+            bind loan-owners, slot/loan-owners
             bind loan-mut, slot/loan-mut
             bind loan-released, true
             bind loan-span, slot/loan-span
@@ -1084,6 +1457,7 @@ task release-dead-loans
       bind last-oneshot, path/last-oneshot
       bind last-linear, path/last-linear
       bind last-loan-of, path/last-loan-of
+      bind last-loan-owners, path/last-loan-owners
       bind last-loan-mut, path/last-loan-mut
       bind last-loan-span, path/last-loan-span
       bind last-sort, path/last-sort
@@ -1128,6 +1502,201 @@ task check-take-loan
         from
         here
         single-refusal(kind, from, here, message, hint)
+
+# validate taking a loan over resolved `owners` and forbid upgrading a shared loan
+# into a mutable `loan-mut`
+task check-take-loan-for-owners
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take target-expression, like expression
+  take owners, like list, like text
+  take is-mutable, like boolean
+  take at, like span
+  take given, like maybe, like type
+
+  like void
+
+  mark private
+
+  fork test, path/dead
+    hold
+      back
+  save direct-name, root-var-name(target-expression)
+  fork test, and(is-mutable, is-unequal(direct-name, ''))
+    hold
+      sift slot-on(path, direct-name)
+        case some
+          link bound-slot
+          fork test
+            and is-above(slot-loan-owners(bound-slot)/length, 0)
+              not(bound-slot/loan-mut)
+            hold
+              save from, walk-in/from
+              save here, with-file(at, from)
+              save kind, make sole-reused
+              save message
+                'cannot take mutable `loan-mut` from shared `loan` "{direct-name}"'
+              save hint
+                'borrow directly from an owned binding or take a `loan-mut` parameter'
+              tell-once walk-in/found
+                direct-name
+                'loan-mut-from-shared'
+                from
+                here
+                single-refusal(kind, from, here, message, hint)
+        case none
+          save direct-name, direct-name
+  walk owners
+    take owner
+    fork test, and(is-unequal(owner, '<param>'), is-unequal(owner, '<temporary>'))
+      hold
+        check-take-loan(walk-in, path, owner, is-mutable, at, given)
+
+# refuse holding any active (unreleased) `loan` or `loan-mut` across an `await`
+# suspension point
+task check-no-active-loans-at-await
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take await-span, like span
+
+  like void
+
+  mark private
+
+  fork test, path/dead
+    hold
+      back
+  save from, walk-in/from
+  save here, with-file(await-span, from)
+  walk path/vars
+    take entry
+    save slot, entry/slot
+    fork test
+      and is-above(slot-loan-owners(slot)/length, 0)
+        not(slot/loan-released)
+      hold
+        save kind, make sole-reused
+        save loan-word, 'loan'
+        fork test, slot/loan-mut
+          hold
+            save loan-word, 'loan-mut'
+        save message
+          'active scoped `{loan-word}` "{entry/name}" of {slot/sort} cannot be held across an `await` suspension point'
+        save hint
+          'finish using "{entry/name}" before awaiting, or move an owned value across the `await`'
+        tell-once walk-in/found
+          entry/name
+          'loan-across-await'
+          from
+          here
+          single-refusal(kind, from, here, message, hint)
+
+# refuse passing a scoped loan into an async or background (`tick`) call
+task refuse-loan-across-await-argument
+  take walk-in, like sole-walk
+  take owner-key, like text
+  take sort, like text
+  take argument-span, like span
+
+  like void
+
+  mark private
+
+  save from, walk-in/from
+  save here, with-file(argument-span, from)
+  save kind, make sole-reused
+  save message
+    'scoped `loan` of {sort} cannot be passed across an `await` or background call'
+  save hint
+    'pass an owned value or finish borrowing before awaiting or spawning the call'
+  tell-once walk-in/found
+    owner-key
+    'loan-argument-await'
+    from
+    here
+    single-refusal(kind, from, here, message, hint)
+
+# refuse storing a scoped `loan` or `loan-mut` inside a container (`list`, `map`,
+# `record`, or container field assignment) that may outlive the borrow scope
+task refuse-loan-in-container
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take element-expression, like expression
+  take container-kind, like text
+
+  like void
+
+  mark private
+
+  fork test, path/dead
+    hold
+      back
+  save owners, path-last-loan-owners(path)
+  save has-loan-value, or(is-above(owners/length, 0), is-loan-type(expression-type(element-expression)))
+  fork test, not(has-loan-value)
+    hold
+      back
+  save owner-key, first-owner-name(owners)
+  fork test, is-equal(owner-key, '')
+    hold
+      save owner-key, '<loan>'
+  save sort, path/last-sort
+  fork test, is-equal(sort, '')
+    hold
+      save sort, sole-type-name(expression-type(element-expression))
+  save from, walk-in/from
+  save here, with-file(expression-span(element-expression), from)
+  save kind, make sole-reused
+  save message
+    'scoped `loan` of {sort} cannot be stored in a {container-kind} because containers may outlive the borrow scope'
+  save hint
+    'store an owned value in the {container-kind} instead of a scoped `loan`'
+  tell-once walk-in/found
+    owner-key
+    'loan-escape-container'
+    from
+    here
+    single-refusal(kind, from, here, message, hint)
+
+# variable name of a bare variable expression, '' for any other
+task direct-variable-name
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case variable
+      link variable-name
+      back variable-name
+    miss back ''
+
+# whether a call targets an async native dock (`alias/fn` or `mark async` dock)
+task is-async-dock-call
+  take callee, like expression
+  take async-docks
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  sift callee
+    case member
+      link target
+      link member-name
+      save alias-name, direct-variable-name(target)
+      fork test, is-equal(alias-name, '')
+        hold
+          back false
+      fork test, async-docks/has(alias-name)
+        hold
+          back true
+      back async-docks/has('{alias-name}/{member-name}')
+    miss back false
 
 # ---- uses ----
 # a sole/linear/one-shot value handed on: a second use on the path is refused,
@@ -1250,6 +1819,7 @@ task spend-variable
       bind linear, slot/linear
       bind oneshot, slot/oneshot
       bind loan-of, slot/loan-of
+      bind loan-owners, slot/loan-owners
       bind loan-mut, slot/loan-mut
       bind loan-released, slot/loan-released
       bind loan-span, slot/loan-span
@@ -1279,10 +1849,15 @@ task touch-variable
   sift known
     case some
       link bound
-      # if this is a local loan, check its owner wasn't already consumed either
-      fork test, and(is-unequal(bound/loan-of, ''), is-unequal(bound/loan-of, '<param>'))
+      # if this is a local loan, check none of its owners was already consumed
+      save bound-owners, slot-loan-owners(bound)
+      fork test, is-above(bound-owners/length, 0)
         hold
-          touch-variable(walk-in, path, bound/loan-of, at, given)
+          walk bound-owners
+            take owner
+            fork test, and(is-unequal(owner, '<param>'), is-unequal(owner, '<temporary>'))
+              hold
+                touch-variable(walk-in, path, owner, at, given)
           back
       sift bound/first
         case some
@@ -1549,6 +2124,247 @@ task is-tracked-on
       back false
 
 # ---- the walk ----
+task spend-container-element
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take element, like expression
+  take container-kind, like text
+  take depth, like number
+
+  like sole-path
+
+  mark private
+
+  fork test, is-loan-variable-expression(path, element)
+    hold
+      save next, spend-expression(walk-in, path, element, false, depth)
+      refuse-loan-in-container(walk-in, next, element, container-kind)
+      back clear-last(next)
+  save next, spend-expression(walk-in, path, element, true, depth)
+  refuse-loan-in-container(walk-in, next, element, container-kind)
+  back clear-last(next)
+
+task spend-call-expression
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take callee, like expression
+  take arguments, like list, like expression
+  take is-background, like boolean
+  take call-span, like span
+  take depth, like number
+  take from-await, like boolean
+
+  like sole-path
+
+  mark private
+
+  save forms, walk-in/forms
+  save at, path
+  save called, callee-name(callee)
+
+  # scoped loan constructors: `loan(p)` / `borrow(p)` (shared) and
+  # `loan-mut(p)` / `borrow-mut(p)` (mutable) borrow without consuming
+  fork test
+    and is-equal(arguments/length, 1)
+      or is-equal(called, 'loan')
+        or is-equal(called, 'borrow')
+          or is-equal(called, 'loan-mut')
+            is-equal(called, 'borrow-mut')
+    hold
+      save argument, get(arguments, 0)
+      save is-mutable, or(is-equal(called, 'loan-mut'), is-equal(called, 'borrow-mut'))
+      save owners, resolve-loan-owners(at, argument)
+      save argument-type, expression-type(argument)
+      check-take-loan-for-owners(walk-in, at, argument, owners, is-mutable, expression-span(argument), argument-type)
+      save at, spend-expression(walk-in, at, argument, false, depth)
+      back with-last-owners(at, false, false, owners, is-mutable, make(some, call-span), sole-type-name(argument-type))
+
+  # `list_push(xs, item)` mutates `xs` in place without consuming `xs`, and
+  # refuses storing a scoped loan into the list
+  fork test, and(is-equal(called, 'list_push'), is-equal(arguments/length, 2))
+    hold
+      save at, spend-expression(walk-in, at, get(arguments, 0), false, depth)
+      back spend-container-element(walk-in, at, get(arguments, 1), 'list', depth)
+
+  save call-is-async, or(forms/async-tasks/has(called), is-async-dock-call(callee, forms/async-docks))
+  save suspends, or(from-await, and(call-is-async, not(is-background)))
+  fork test, and(and(call-is-async, not(is-background)), not(from-await))
+    hold
+      check-no-active-loans-at-await(walk-in, at, call-span)
+
+  # calling a one-shot closure consumes the closure variable itself
+  save callee-consumes, false
+  sift callee
+    case variable
+      link callee-variable
+      sift slot-on(at, callee-variable)
+        case some
+          link callee-slot
+          fork test, or(callee-slot/oneshot, callee-slot/linear)
+            hold
+              save callee-consumes, true
+        case none
+          save callee-consumes, callee-consumes
+    miss save callee-consumes, callee-consumes
+  fork test, is-method-call(callee, forms)
+    hold
+      save at, spend-expression(walk-in, at, member-target(callee), true, depth)
+    miss
+      fork test, is-list-in-place-call(callee)
+        hold
+          save at, spend-expression(walk-in, at, member-target(callee), false, depth)
+        miss
+          save at, spend-expression(walk-in, at, callee, callee-consumes, depth)
+  save params, callee-params(callee, forms)
+  # track within-call borrows and moves to catch aliasing conflicts like
+  # `use-both(loan-param: p, owned-param: p)` or two `loan-mut`s of `p`
+  save call-shared, make hash
+  save call-mut, make hash
+  save call-consumed, make hash
+  save list-in-place, is-list-in-place-call(callee)
+  save index, 0
+  walk arguments
+    take argument
+    save parameter-type, call-param-type-at(callee, params, index)
+    save argument-type, expression-type(argument)
+    save argument-span, expression-span(argument)
+    save owner, root-var-name(argument)
+    # resolve if `argument` is a local loan variable (so its underlying owner is
+    # also checked for within-call conflicts)
+    save resolved-owner, owner
+    save argument-is-loan-variable, false
+    fork test, is-unequal(owner, '')
+      hold
+        sift slot-on(at, owner)
+          case some
+            link owner-slot
+            save slot-owners, slot-loan-owners(owner-slot)
+            fork test, is-above(slot-owners/length, 0)
+              hold
+                save argument-is-loan-variable, true
+                save local-from-slot, first-local-loan-owner(slot-owners)
+                fork test, is-unequal(local-from-slot, '')
+                  hold
+                    save resolved-owner, local-from-slot
+          case none
+            save resolved-owner, resolved-owner
+    save parameter-is-loan, is-loan-type(parameter-type)
+    save parameter-is-mutable, is-loan-mut-type(parameter-type)
+    fork test, parameter-is-loan
+      hold
+        fork test, or(suspends, is-background)
+          hold
+            save loan-key, resolved-owner
+            fork test, is-equal(loan-key, '')
+              hold
+                save loan-key, '<loan>'
+            refuse-loan-across-await-argument(walk-in, loan-key, sole-type-name(argument-type), argument-span)
+        fork test, is-unequal(resolved-owner, '')
+          hold
+            fork test, not(argument-is-loan-variable)
+              hold
+                check-take-loan(walk-in, at, resolved-owner, parameter-is-mutable, argument-span, argument-type)
+            save from, walk-in/from
+            save here, with-file(argument-span, from)
+            fork test, parameter-is-mutable
+              hold
+                fork test
+                  or call-shared/has(resolved-owner)
+                    or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
+                  hold
+                    save kind, make sole-reused
+                    save message
+                      '"{resolved-owner}" has conflicting mutable loan and another use in the same call'
+                    save hint
+                      'do not alias a `loan-mut` with another borrow or move of "{resolved-owner}"'
+                    tell-once walk-in/found
+                      resolved-owner
+                      'call-mut-conflict'
+                      from
+                      here
+                      single-refusal(kind, from, here, message, hint)
+                save call-mut/{resolved-owner}, true
+              miss
+                fork test, or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
+                  hold
+                    save kind, make sole-reused
+                    save message
+                      '"{resolved-owner}" cannot be loaned in the same call where it is mutably loaned or consumed'
+                    save hint
+                      'perform shared loans before consuming or mutably loaning "{resolved-owner}"'
+                    tell-once walk-in/found
+                      resolved-owner
+                      'call-loan-conflict'
+                      from
+                      here
+                      single-refusal(kind, from, here, message, hint)
+                save call-shared/{resolved-owner}, true
+        save at, spend-expression(walk-in, at, argument, false, depth)
+        fork test, and(or(suspends, is-background), is-above(path-last-loan-owners(at)/length, 0))
+          hold
+            save loan-key, first-owner-name(path-last-loan-owners(at))
+            refuse-loan-across-await-argument(walk-in, loan-key, at/last-sort, argument-span)
+      miss
+        fork test, list-in-place
+          hold
+            save at, spend-container-element(walk-in, at, argument, 'list', depth)
+          miss
+            sift params
+              case some
+                link held
+                fork test, is-below(index, held/length)
+                  hold
+                    save param, get(held, index)
+                    save word, untracked-word(param/type)
+                    fork test, and(is-unequal(word, ''), is-sole-type(argument-type, forms))
+                      hold
+                        refuse-unknown walk-in
+                          called
+                          argument-span
+                          argument-type
+                          word
+              case none
+                save called, called
+            fork test
+              and is-unequal(resolved-owner, '')
+                or(call-shared/has(resolved-owner), call-mut/has(resolved-owner))
+              hold
+                save from, walk-in/from
+                save here, with-file(argument-span, from)
+                save kind, make sole-reused
+                save message
+                  '"{resolved-owner}" cannot be consumed while actively loaned in the same call'
+                save hint
+                  'finish loaning "{resolved-owner}" before moving it'
+                tell-once walk-in/found
+                  resolved-owner
+                  'call-consume-conflict'
+                  from
+                  here
+                  single-refusal(kind, from, here, message, hint)
+            fork test, and(is-unequal(resolved-owner, ''), is-tracked-on(at, resolved-owner, argument-type, forms))
+              hold
+                save call-consumed/{resolved-owner}, true
+            save at, spend-expression(walk-in, at, argument, true, depth)
+            save passed-loan-owners, path-last-loan-owners(at)
+            fork test, or(is-above(passed-loan-owners/length, 0), and(not(argument-is-loan-variable), is-loan-type(argument-type)))
+              hold
+                fork test, or(suspends, is-background)
+                  hold
+                    save loan-key, first-owner-name(passed-loan-owners)
+                    fork test, is-equal(loan-key, '')
+                      hold
+                        save loan-key, '<loan>'
+                    save loan-sort, at/last-sort
+                    fork test, is-equal(loan-sort, '')
+                      hold
+                        save loan-sort, sole-type-name(argument-type)
+                    refuse-loan-across-await-argument(walk-in, loan-key, loan-sort, argument-span)
+                  miss
+                    refuse-loan-in-container(walk-in, at, argument, 'non-loan parameter')
+    save index, add(index, 1)
+  back clear-last(at)
+
 task spend-maybe
   take walk-in, like sole-walk
   take path, like sole-path
@@ -1599,11 +2415,12 @@ task spend-expression
           sift slot-on(at, called)
             case some
               link slot
-              fork test, is-unequal(slot/loan-of, '')
+              save slot-owners, slot-loan-owners(slot)
+              fork test, is-above(slot-owners/length, 0)
                 hold
-                  back with-last(at, false, false, slot/loan-of, slot/loan-mut, make(some, at-span), slot/sort)
+                  back with-last-owners(at, false, false, slot-owners, slot/loan-mut, make(some, at-span), slot/sort)
             case none
-              save nothing, 0
+              back at
       back at
     case member
       link target
@@ -1619,11 +2436,11 @@ task spend-expression
           sift slot-on(at, root)
             case some
               link rslot
-              fork test, is-unequal(rslot/loan-of, '')
+              fork test, is-above(slot-loan-owners(rslot)/length, 0)
                 hold
                   save target-is-loan, true
             case none
-              save nothing, 0
+              save target-is-loan, target-is-loan
       fork test, and(target-is-loan, and(consuming, is-sole-type(given, forms)))
         hold
           save from, walk-in/from
@@ -1650,169 +2467,8 @@ task spend-expression
     case call
       link callee
       link args
-      save call-span, expression-span(node)
-      save called, callee-name(callee)
-      # scoped loan constructors: `loan(p)` / `borrow(p)` (shared) and
-      # `loan-mut(p)` / `borrow-mut(p)` (mutable) borrow without consuming
-      fork test
-        and is-equal(args/length, 1)
-          or is-equal(called, 'loan')
-            or is-equal(called, 'borrow')
-              or is-equal(called, 'loan-mut')
-                is-equal(called, 'borrow-mut')
-        hold
-          save arg, get(args, 0)
-          save is-mut, or(is-equal(called, 'loan-mut'), is-equal(called, 'borrow-mut'))
-          save owner, root-var-name(arg)
-          save arg-type, expression-type(arg)
-          fork test, is-unequal(owner, '')
-            hold
-              check-take-loan(walk-in, at, owner, is-mut, expression-span(arg), arg-type)
-          save at, spend-expression(walk-in, at, arg, false, depth)
-          back with-last(at, false, false, owner, is-mut, make(some, call-span), sole-type-name(arg-type))
-      # `list_push(xs, item)` mutates `xs` in place without consuming `xs`
-      fork test, and(is-equal(called, 'list_push'), is-equal(args/length, 2))
-        hold
-          save at, spend-expression(walk-in, at, get(args, 0), false, depth)
-          back clear-last(spend-expression(walk-in, at, get(args, 1), true, depth))
-      # calling a one-shot closure consumes the closure variable itself
-      save callee-consumes, false
-      sift callee
-        case variable
-          link cname
-          sift slot-on(at, cname)
-            case some
-              link cslot
-              fork test, or(cslot/oneshot, cslot/linear)
-                hold
-                  save callee-consumes, true
-            case none
-              save nothing, 0
-        miss save nothing, 0
-      fork test, is-method-call(callee, forms)
-        hold
-          save at, spend-expression(walk-in, at, member-target(callee), true, depth)
-        miss
-          fork test, is-list-in-place-call(callee)
-            hold
-              save at, spend-expression(walk-in, at, member-target(callee), false, depth)
-            miss
-              save at, spend-expression(walk-in, at, callee, callee-consumes, depth)
-      save params, callee-params(callee, forms)
-      # track within-call borrows and moves to catch aliasing conflicts like
-      # `use-both(loan-param: p, owned-param: p)` or two `loan-mut`s of `p`
-      save call-shared, make hash
-      save call-mut, make hash
-      save call-consumed, make hash
-      save i, 0
-      walk args
-        take arg
-        save ptype, call-param-type-at(callee, params, i)
-        save arg-type, expression-type(arg)
-        save arg-span, expression-span(arg)
-        save owner, root-var-name(arg)
-        # resolve if `arg` is a local loan variable (so its underlying owner is
-        # also checked for within-call conflicts)
-        save resolved-owner, owner
-        save arg-is-loan-var, false
-        fork test, is-unequal(owner, '')
-          hold
-            sift slot-on(at, owner)
-              case some
-                link oslot
-                fork test, is-unequal(oslot/loan-of, '')
-                  hold
-                    save arg-is-loan-var, true
-                    fork test, is-unequal(oslot/loan-of, '<param>')
-                      hold
-                        save resolved-owner, oslot/loan-of
-              case none
-                save nothing, 0
-        save param-is-loan, is-loan-type(ptype)
-        save param-is-mut, is-loan-mut-type(ptype)
-        fork test, param-is-loan
-          hold
-            fork test, is-unequal(resolved-owner, '')
-              hold
-                fork test, not(arg-is-loan-var)
-                  hold
-                    check-take-loan(walk-in, at, resolved-owner, param-is-mut, arg-span, arg-type)
-                save from, walk-in/from
-                save here, with-file(arg-span, from)
-                fork test, param-is-mut
-                  hold
-                    fork test
-                      or call-shared/has(resolved-owner)
-                        or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
-                      hold
-                        save kind, make sole-reused
-                        save message
-                          '"{resolved-owner}" has conflicting mutable loan and another use in the same call'
-                        save hint
-                          'do not alias a `loan-mut` with another borrow or move of "{resolved-owner}"'
-                        tell-once walk-in/found
-                          resolved-owner
-                          'call-mut-conflict'
-                          from
-                          here
-                          single-refusal(kind, from, here, message, hint)
-                    save call-mut/{resolved-owner}, true
-                  miss
-                    fork test, or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
-                      hold
-                        save kind, make sole-reused
-                        save message
-                          '"{resolved-owner}" cannot be loaned in the same call where it is mutably loaned or consumed'
-                        save hint
-                          'perform shared loans before consuming or mutably loaning "{resolved-owner}"'
-                        tell-once walk-in/found
-                          resolved-owner
-                          'call-loan-conflict'
-                          from
-                          here
-                          single-refusal(kind, from, here, message, hint)
-                    save call-shared/{resolved-owner}, true
-            save at, spend-expression(walk-in, at, arg, false, depth)
-          miss
-            sift params
-              case some
-                link held
-                fork test, is-below(i, held/length)
-                  hold
-                    save param, get(held, i)
-                    save word, untracked-word(param/type)
-                    fork test, and(is-unequal(word, ''), is-sole-type(arg-type, forms))
-                      hold
-                        refuse-unknown walk-in
-                          called
-                          arg-span
-                          arg-type
-                          word
-              case none
-                save nothing, 0
-            fork test
-              and is-unequal(resolved-owner, '')
-                or(call-shared/has(resolved-owner), call-mut/has(resolved-owner))
-              hold
-                save from, walk-in/from
-                save here, with-file(arg-span, from)
-                save kind, make sole-reused
-                save message
-                  '"{resolved-owner}" cannot be consumed while actively loaned in the same call'
-                save hint
-                  'finish loaning "{resolved-owner}" before moving it'
-                tell-once walk-in/found
-                  resolved-owner
-                  'call-consume-conflict'
-                  from
-                  here
-                  single-refusal(kind, from, here, message, hint)
-            fork test, and(is-unequal(resolved-owner, ''), is-tracked-on(at, resolved-owner, arg-type, forms))
-              hold
-                save call-consumed/{resolved-owner}, true
-            save at, spend-expression(walk-in, at, arg, true, depth)
-        save i, add(i, 1)
-      back clear-last(at)
+      link background
+      back spend-call-expression(walk-in, at, callee, args, background, expression-span(node), depth, false)
     case binary
       link left
       link right
@@ -1825,14 +2481,14 @@ task spend-expression
       link items
       walk items
         take item
-        save at, spend-expression(walk-in, at, item, true, depth)
+        save at, spend-container-element(walk-in, at, item, 'list', depth)
       back clear-last(at)
     case map
       link entries
       walk entries
         take entry
-        save at, spend-expression(walk-in, at, entry/key, true, depth)
-        save at, spend-expression(walk-in, at, entry/value, true, depth)
+        save at, spend-container-element(walk-in, at, entry/key, 'map', depth)
+        save at, spend-container-element(walk-in, at, entry/value, 'map', depth)
       back clear-last(at)
     case record
       link name
@@ -1843,27 +2499,25 @@ task spend-expression
         and or(is-equal(name, 'loan'), is-equal(name, 'loan-mut'))
           or(is-equal(fields/length, 1), is-equal(positional/length, 1))
         hold
-          save is-mut, is-equal(name, 'loan-mut')
-          save target-expr, make expression/unit, bind span, expression-span(node)
+          save is-mutable, is-equal(name, 'loan-mut')
+          save target-expression, make expression/unit, bind span, expression-span(node)
           fork test, is-equal(fields/length, 1)
             hold
-              save target-expr, get(fields, 0)/value
+              save target-expression, get(fields, 0)/value
             miss
-              save target-expr, get(positional, 0)
-          save loan-owner, root-var-name(target-expr)
-          save target-type, expression-type(target-expr)
-          fork test, is-unequal(loan-owner, '')
-            hold
-              check-take-loan(walk-in, at, loan-owner, is-mut, expression-span(target-expr), target-type)
+              save target-expression, get(positional, 0)
+          save owners, resolve-loan-owners(at, target-expression)
+          save target-type, expression-type(target-expression)
+          check-take-loan-for-owners(walk-in, at, target-expression, owners, is-mutable, expression-span(target-expression), target-type)
           save node-span, expression-span(node)
-          save at, spend-expression(walk-in, at, target-expr, false, depth)
-          back with-last(at, false, false, loan-owner, is-mut, make(some, node-span), sole-type-name(target-type))
+          save at, spend-expression(walk-in, at, target-expression, false, depth)
+          back with-last-owners(at, false, false, owners, is-mutable, make(some, node-span), sole-type-name(target-type))
       walk fields
         take field
-        save at, spend-expression(walk-in, at, field/value, true, depth)
+        save at, spend-container-element(walk-in, at, field/value, 'record', depth)
       walk positional
         take item
-        save at, spend-expression(walk-in, at, item, true, depth)
+        save at, spend-container-element(walk-in, at, item, 'record', depth)
       back clear-last(at)
     case template
       link parts
@@ -1874,11 +2528,33 @@ task spend-expression
             link inner
             save at, spend-expression(walk-in, at, inner, true, depth)
           case chunk
-            save nothing, 0
+            turn next
       back clear-last(at)
     case await
       link inner
-      back spend-expression(walk-in, at, inner, consuming, depth)
+      save await-span, expression-span(node)
+      check-no-active-loans-at-await(walk-in, at, await-span)
+      sift inner
+        case call
+          link callee
+          link args
+          link background
+          back
+            spend-call-expression walk-in
+              at
+              callee
+              args
+              background
+              expression-span(inner)
+              depth
+              true
+        miss
+          save awaited-result, spend-expression(walk-in, at, inner, consuming, depth)
+          save awaited-owners, path-last-loan-owners(awaited-result)
+          fork test, is-above(awaited-owners/length, 0)
+            hold
+              refuse-loan-across-await-argument(walk-in, first-owner-name(awaited-owners), awaited-result/last-sort, await-span)
+          back clear-last(awaited-result)
     case closure
       link params
       link body
@@ -1897,7 +2573,49 @@ task spend-expression
         save at, spend-expression(walk-in, at, branch/cond, true, depth)
         push(arms, spend-expression(walk-in, at, branch/value, consuming, depth))
       push(arms, spend-maybe(walk-in, at, otherwise, consuming, depth))
-      back join-paths-checked(walk-in, arms, before, expression-span(node))
+      save joined, join-paths-checked(walk-in, arms, before, expression-span(node))
+      save merged-loan-owners, make list
+      save merged-loan-mut, false
+      save merged-loan-span, make none
+      save merged-sort, ''
+      save merged-oneshot, false
+      save merged-linear, false
+      walk arms
+        take arm
+        fork test, not(arm/dead)
+          hold
+            fork test, arm/last-oneshot
+              hold
+                save merged-oneshot, true
+            fork test, arm/last-linear
+              hold
+                save merged-linear, true
+            save arm-owners, path-last-loan-owners(arm)
+            fork test, is-above(arm-owners/length, 0)
+              hold
+                save merged-loan-owners, union-text-lists(merged-loan-owners, arm-owners)
+                fork test, arm/last-loan-mut
+                  hold
+                    save merged-loan-mut, true
+                sift merged-loan-span
+                  case none
+                    save merged-loan-span, arm/last-loan-span
+                  case some
+                    save merged-loan-span, merged-loan-span
+                fork test, is-equal(merged-sort, '')
+                  hold
+                    save merged-sort, arm/last-sort
+      fork test, or(is-above(merged-loan-owners/length, 0), or(merged-oneshot, merged-linear))
+        hold
+          back
+            with-last-owners joined
+              merged-oneshot
+              merged-linear
+              merged-loan-owners
+              merged-loan-mut
+              merged-loan-span
+              merged-sort
+      back joined
     miss back at
 
 task expression-span-of
@@ -1914,23 +2632,26 @@ task spend-block
   take path, like sole-path
   take statements, like list, like statement
   take depth, like number
+  take live-after, like list, like text
 
   like sole-path
 
   mark private
 
   save at, path
-  save i, 0
+  save index, 0
 
   walk statements
     take one
     fork test, at/dead
       hold
         back at
-    # release any local scoped loans whose last use was before statement `i`
-    save at, release-dead-loans(at, statements, i)
-    save at, spend-statement(walk-in, at, one, depth)
-    save i, add(i, 1)
+    # release any local scoped loans no longer referenced in the remainder of
+    # this block OR in any enclosing continuation / loop back-edge
+    save at, release-dead-loans(at, statements, index, live-after)
+    save statement-live-after, continuation-names(live-after, statements, add(index, 1))
+    save at, spend-statement(walk-in, at, one, depth, statement-live-after)
+    save index, add(index, 1)
   back at
 
 task spend-maybe-block
@@ -1938,6 +2659,7 @@ task spend-maybe-block
   take path, like sole-path
   take given, like maybe, like list, like statement
   take depth, like number
+  take live-after, like list, like text
 
   like sole-path
 
@@ -1946,7 +2668,7 @@ task spend-maybe-block
   sift given
     case some
       link body
-      back spend-block(walk-in, path, body, depth)
+      back spend-block(walk-in, path, body, depth, live-after)
     case none
       back path
 
@@ -1955,6 +2677,7 @@ task spend-statement
   take path, like sole-path
   take node, like statement
   take depth, like number
+  take live-after, like list, like text
 
   like sole-path
 
@@ -1976,15 +2699,16 @@ task spend-statement
         case none
           save init-type, expression-type(init)
         case some
-          save nothing, 0
+          save init-type, init-type
       # propagate scoped loans, one-shot closures, or strict linear ownership onto `bound`
-      fork test, is-unequal(at/last-loan-of, '')
+      save init-loan-owners, path-last-loan-owners(at)
+      fork test, is-above(init-loan-owners/length, 0)
         hold
           save loan-slot
-            make-slot depth
+            make-slot-with-owners depth
               false
               false
-              at/last-loan-of
+              init-loan-owners
               at/last-loan-mut
               at/last-loan-span
               make some, let-span
@@ -1992,15 +2716,15 @@ task spend-statement
           back with-slot(clear-last(at), bound, loan-slot)
       fork test, is-loan-type(init-type)
         hold
-          save owner, root-var-name(init)
-          fork test, is-equal(owner, '')
+          save fallback-owners, resolve-loan-owners(at, init)
+          fork test, is-equal(first-owner-name(fallback-owners), '<temporary>')
             hold
-              save owner, '<param>'
+              save fallback-owners, singleton-owner-list('<param>')
           save loan-slot
-            make-slot depth
+            make-slot-with-owners depth
               false
               false
-              owner
+              fallback-owners
               is-loan-mut-type(init-type)
               make some, let-span
               make some, let-span
@@ -2027,10 +2751,27 @@ task spend-statement
       link op
       link value
       link assign-span
-      save at, spend-expression(walk-in, at, value, true, depth)
       sift target
         case variable
           link assigned
+          save at, spend-expression(walk-in, at, value, true, depth)
+          # cannot overwrite an owner while an active scoped loan borrows it
+          save active-lender, active-loan-of(at, assigned, false)
+          fork test, is-unequal(active-lender, '')
+            hold
+              save from, walk-in/from
+              save here, with-file(assign-span, from)
+              save message
+                '"{assigned}" cannot be overwritten while scoped loan "{active-lender}" is still active'
+              save hint
+                'finish using "{active-lender}" before reassigning "{assigned}"'
+              save kind, make sole-reused
+              tell-once walk-in/found
+                assigned
+                'active-loan-overwrite'
+                from
+                here
+                single-refusal(kind, from, here, message, hint)
           # overwriting an unspent strict linear (`mult 1`) variable drops it unused
           save kept-depth, depth
           save known, slot-on(at, assigned)
@@ -2056,15 +2797,16 @@ task spend-statement
                     here
                     single-refusal(kind, from, here, message, hint)
             case none
-              save nothing, 0
+              save kept-depth, kept-depth
           save val-type, expression-type(value)
           save is-lin, or(at/last-linear, is-linear-type(val-type, forms))
           save is-one, at/last-oneshot
+          save value-owners, path-last-loan-owners(at)
           save slot
-            make-slot kept-depth
+            make-slot-with-owners kept-depth
               is-lin
               is-one
-              at/last-loan-of
+              value-owners
               at/last-loan-mut
               at/last-loan-span
               make some, assign-span
@@ -2072,8 +2814,9 @@ task spend-statement
           back with-slot(clear-last(at), assigned, slot)
         case member
           link index
+          save at, spend-container-element(walk-in, at, value, 'container', depth)
           back clear-last(spend-maybe(walk-in, at, index, true, depth))
-        miss back clear-last(at)
+        miss back clear-last(spend-expression(walk-in, at, value, true, depth))
     case expression
       link expr
       back clear-last(spend-expression(walk-in, at, expr, true, depth))
@@ -2087,8 +2830,8 @@ task spend-statement
         take branch
         save at, spend-expression(walk-in, at, branch/cond, true, depth)
         save before, at
-        push(arms, spend-block(walk-in, at, branch/body, depth))
-      push(arms, spend-maybe-block(walk-in, at, otherwise, depth))
+        push(arms, spend-block(walk-in, at, branch/body, depth, live-after))
+      push(arms, spend-maybe-block(walk-in, at, otherwise, depth, live-after))
       back join-paths-checked(walk-in, arms, before, if-span)
     case match
       link subject
@@ -2113,11 +2856,11 @@ task spend-statement
         walk arm/binds
           take each-name
           save one, bind-fresh(one, each-name, depth)
-        push(arms, spend-block(walk-in, one, arm/body, depth))
+        push(arms, spend-block(walk-in, one, arm/body, depth, live-after))
       sift otherwise
         case some
           link other
-          push(arms, spend-block(walk-in, at, other, depth))
+          push(arms, spend-block(walk-in, at, other, depth, live-after))
         case none
           # if match is not closed (and has no otherwise), fall-through is a live arm
           save is-closed, read closed
@@ -2130,8 +2873,14 @@ task spend-statement
       link body
       link while-span
       save inner, add(depth, 1)
+      save loop-live-after
+        loop-continuation-names live-after
+          at
+          make some, cond
+          body
+          make list
       save turn, spend-expression(walk-in, at, cond, true, inner)
-      save turn, spend-block(walk-in, turn, body, inner)
+      save turn, spend-block(walk-in, turn, body, inner, loop-live-after)
       check-linear-exit(walk-in, turn, inner, while-span)
       save arms, make list
       push(arms, at)
@@ -2148,6 +2897,17 @@ task spend-statement
       # exclusive per-element ownership of `item`
       save at, spend-expression(walk-in, at, iterable, true, depth)
       save inner, add(depth, 1)
+      save excluded-names, make list
+      push(excluded-names, item)
+      fork test, is-unequal(index, '')
+        hold
+          push(excluded-names, index)
+      save loop-live-after
+        loop-continuation-names live-after
+          at
+          make none
+          body
+          excluded-names
       save item-type, iterable-element-type(expression-type(iterable))
       save turn
         bind-typed at
@@ -2169,7 +2929,7 @@ task spend-statement
               bind found, walk-in/found
               bind from, walk-in/from
               bind parallel-depth, inner
-      save turn, spend-block(body-walk, turn, body, inner)
+      save turn, spend-block(body-walk, turn, body, inner, loop-live-after)
       check-linear-exit(body-walk, turn, inner, loop-span)
       save arms, make list
       push(arms, at)
@@ -2178,7 +2938,42 @@ task spend-statement
     case return
       link value
       link ret-span
-      save after, spend-maybe(walk-in, at, value, true, depth)
+      save after, clear-last(at)
+      sift value
+        case some
+          link return-expression
+          fork test, is-loan-variable-expression(at, return-expression)
+            hold
+              save after, spend-expression(walk-in, at, return-expression, false, depth)
+            miss
+              save after, spend-expression(walk-in, at, return-expression, true, depth)
+          save returned-owners, path-last-loan-owners(after)
+          save local-owner, first-local-loan-owner(returned-owners)
+          fork test, is-unequal(local-owner, '')
+            hold
+              save from, walk-in/from
+              save here, with-file(expression-span(return-expression), from)
+              save sort, after/last-sort
+              fork test, is-equal(sort, '')
+                hold
+                  save sort, sole-type-name(expression-type(return-expression))
+              save message
+                'cannot return scoped `loan` of {sort} borrowing local "{local-owner}" because "{local-owner}" does not live past this task'
+              fork test, is-equal(local-owner, '<temporary>')
+                hold
+                  save message
+                    'cannot return scoped `loan` of {sort} borrowing a temporary value that does not live past this task'
+              save hint
+                'return an owned value or borrow from a `loan` parameter instead of returning a local borrow'
+              save kind, make sole-reused
+              tell-once walk-in/found
+                local-owner
+                'loan-escape-return'
+                from
+                here
+                single-refusal(kind, from, here, message, hint)
+        case none
+          save after, clear-last(at)
       check-linear-exit(walk-in, after, 0, ret-span)
       back ended(after)
     case throw
@@ -2200,14 +2995,28 @@ task spend-statement
       link body
       link catch
       link guard-span
-      save tried, spend-block(walk-in, at, body, depth)
+      save body-live-after, live-after
+      sift catch
+        case some
+          link clause
+          save catch-names, statement-slice-names(clause/body, 0)
+          save filtered-catch, make list
+          walk catch-names
+            take candidate
+            fork test, is-unequal(candidate, clause/name)
+              hold
+                push(filtered-catch, candidate)
+          save body-live-after, union-text-lists(live-after, filtered-catch)
+        case none
+          save body-live-after, body-live-after
+      save tried, spend-block(walk-in, at, body, depth, body-live-after)
       sift catch
         case some
           link clause
           # the handler runs after any part of the body: everything the body handed
           # on may be gone
           save handler, bind-fresh(revived(tried), clause/name, depth)
-          save handler, spend-block(walk-in, handler, clause/body, depth)
+          save handler, spend-block(walk-in, handler, clause/body, depth, live-after)
           save arms, make list
           push(arms, tried)
           push(arms, handler)
@@ -2244,7 +3053,7 @@ task spend-body-with
 
   mark private
 
-  save finished, spend-block(walk-in, start, body, 0)
+  save finished, spend-block(walk-in, start, body, 0, make(list))
   check-linear-exit(walk-in, finished, 0, body-span)
 
 task skipped-keys
@@ -2507,6 +3316,69 @@ task maybe-type-needs-check
     case none
       back false
 
+# whether a function body performs an await or calls an async task/dock
+task body-suspends-async
+  take body, like list, like statement
+  take async-tasks
+    like hash
+      like text
+      like boolean
+  take async-docks
+    like hash
+      like text
+      like boolean
+
+  like boolean
+
+  mark private
+
+  save seen, reach-statements(body, skipped-keys())
+  walk seen/expressions
+    take one
+    sift one
+      case await
+        back true
+      case call
+        link callee
+        link background
+        fork test, not(background)
+          hold
+            save called, callee-name(callee)
+            fork test, or(async-tasks/has(called), is-async-dock-call(callee, async-docks))
+              hold
+                back true
+      miss turn next
+  back false
+
+# record async dock declarations from a top-level native statement
+task collect-async-dock
+  take node, like statement
+  take async-docks
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  sift node
+    case native
+      link alias
+      link async
+      link async-tasks
+      fork test, async
+        hold
+          save async-docks/{alias}, true
+      walk async-tasks
+        take native-task
+        save dock-key, '{alias}/{native-task}'
+        save async-docks/{dock-key}, true
+      back async-docks
+    miss back async-docks
+
 task check-sole-uses
   take program, like list, like statement
   take file, like text
@@ -2518,6 +3390,8 @@ task check-sole-uses
   save shared-names, make hash
   save field-names, make hash
   save task-params, make hash
+  save async-task-names, make hash
+  save async-docks, make hash
   save any-tracked, false
 
   walk program
@@ -2574,6 +3448,10 @@ task check-sole-uses
         link name
         link params
         link result
+        link async
+        fork test, async
+          hold
+            save async-task-names/{name}, true
         save task-params/{name}, params
         walk params
           take param
@@ -2588,6 +3466,8 @@ task check-sole-uses
         fork test, maybe-type-needs-check(result)
           hold
             save any-tracked, true
+      case native
+        save async-docks, collect-async-dock(top, async-docks)
       miss save nothing, 0
   save found
     make sole-found
@@ -2596,6 +3476,32 @@ task check-sole-uses
   fork test, not(any-tracked)
     hold
       back found/diagnostics
+
+  # propagate async transitively so implicit await-by-default calls to tasks
+  # whose body awaits are recognized as suspension points even before resolve-async
+  save pass-index, 0
+  save pass-limit, program/length
+  save async-changed, true
+  walk test
+    hook test, and(async-changed, is-below(pass-index, pass-limit))
+    hook hold
+      save async-changed, false
+      walk program
+        take top
+        sift top
+          case function
+            link name
+            link body
+            link stub
+            fork test, and(not(stub), not(async-task-names/has(name)))
+              hold
+                fork test, body-suspends-async(body, async-task-names, async-docks)
+                  hold
+                    save async-task-names/{name}, true
+                    save async-changed, true
+          miss turn next
+      save pass-index, add(pass-index, 1)
+
   save forms
     make sole-forms
       bind sole, sole-names
@@ -2603,6 +3509,8 @@ task check-sole-uses
       bind shared, shared-names
       bind fields, field-names
       bind tasks, task-params
+      bind async-tasks, async-task-names
+      bind async-docks, async-docks
   walk program
     take top
     sift top
