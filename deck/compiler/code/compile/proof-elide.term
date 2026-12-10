@@ -1919,7 +1919,12 @@ form elision-collector
     like hash
       like text
       like boolean
+  link address-taken-functions
+    like hash
+      like text
+      like boolean
   link widths-enabled, like boolean
+  link seam-enabled, like boolean
 
 task widths-checking-active
   like boolean
@@ -1956,7 +1961,9 @@ task new-collector
       bind top-consts, make hash
       bind user-functions, make hash
       bind gradual-params, make hash
+      bind address-taken-functions, make hash
       bind widths-enabled, widths-checking-active()
+      bind seam-enabled, switches-from-env()/seam
 
 task is-synthetic-span
   take at, like span
@@ -2334,11 +2341,13 @@ task narrow-env
                   bind(env, env)
                   bind(cond, left)
                   bind(truth, true)
-              back
+              save second
                 narrow-env
                   bind(env, first)
                   bind(cond, right)
                   bind(truth, true)
+              propagate-expr-writes(second, env/user-functions, right)
+              back second
             miss
               save left-f
                 narrow-env
@@ -2350,6 +2359,7 @@ task narrow-env
                   bind(env, env)
                   bind(cond, right)
                   bind(truth, false)
+              propagate-expr-writes(right-f, env/user-functions, right)
               back join-env(left-f, right-f)
       fork test, is-equal(op-text, '||')
         hold
@@ -2365,6 +2375,7 @@ task narrow-env
                   bind(env, env)
                   bind(cond, right)
                   bind(truth, true)
+              propagate-expr-writes(right-t, env/user-functions, right)
               back join-env(left-t, right-t)
             miss
               save first
@@ -2372,11 +2383,13 @@ task narrow-env
                   bind(env, env)
                   bind(cond, left)
                   bind(truth, false)
-              back
+              save second
                 narrow-env
                   bind(env, first)
                   bind(cond, right)
                   bind(truth, false)
+              propagate-expr-writes(second, env/user-functions, right)
+              back second
       fork test, is-compare-op(op-text)
         hold
           save eff-op, op-text
@@ -2584,9 +2597,26 @@ task scan-writes-stmt
           save writes/vars/{vname}, true
           save writes/lists/{vname}, true
         miss
-          fork test, is-unequal(target-list, '')
-            hold
-              save writes/all-lists, true
+          sift target
+            case member
+              link member-target
+              link member-name
+              link member-index
+              save indexed, false
+              sift member-index
+                case some
+                  save indexed, true
+                case none
+                  noop()
+              fork test
+                or or(is-equal(target-list, ''), indexed)
+                  or(not(is-digits(member-name)), not(is-scalar-array(member-target)))
+                hold
+                  save writes/all-lists, true
+            miss
+              fork test, is-equal(target-list, '')
+                hold
+                  save writes/all-lists, true
           scan-writes-expr(writes, user-functions, target)
       scan-writes-expr(writes, user-functions, value)
     case expression
@@ -2663,6 +2693,68 @@ task scan-writes-block
   walk body
     take s
     scan-writes-stmt(writes, user-functions, s)
+
+task apply-writes-to-env
+  take env, like flow-env
+  take writes, like block-writes
+
+  mark private
+
+  fork test, writes/all-lists
+    hold
+      invalidate-all-lists(env)
+    miss
+      walk writes/lists/keys()
+        take list-key
+        invalidate-list(env, list-key)
+  walk writes/vars/keys()
+    take var-name
+    invalidate-var(env, var-name)
+
+task propagate-expr-writes
+  take env, like flow-env
+  take user-functions
+    like hash
+      like text
+      like boolean
+  take expr, like expression
+
+  mark private
+
+  save writes, new-block-writes()
+  scan-writes-expr(writes, user-functions, expr)
+  apply-writes-to-env(env, writes)
+
+task invalidate-assign-target
+  take env, like flow-env
+  take target, like expression
+  take target-list, like text
+
+  mark private
+
+  fork test, is-unequal(target-list, '')
+    hold
+      invalidate-list(env, target-list)
+  sift target
+    case member
+      link member-target
+      link member-name
+      link member-index
+      save indexed, false
+      sift member-index
+        case some
+          save indexed, true
+        case none
+          noop()
+      fork test
+        or or(is-equal(target-list, ''), indexed)
+          or(not(is-digits(member-name)), not(is-scalar-array(member-target)))
+        hold
+          invalidate-all-lists(env)
+    miss
+      fork test, is-equal(target-list, '')
+        hold
+          invalidate-all-lists(env)
 
 # ---- expression evaluation and elision recording ----
 task eval-call
@@ -2842,6 +2934,7 @@ task eval-expr
                 bind(col, col)
                 bind(env, rhs-env)
                 bind(e, right)
+              propagate-expr-writes(env, col/user-functions, right)
           back make unknown
       fork test, is-equal(op-text, '||')
         hold
@@ -2860,6 +2953,7 @@ task eval-expr
                 bind(col, col)
                 bind(env, rhs-env)
                 bind(e, right)
+              propagate-expr-writes(env, col/user-functions, right)
           back make unknown
       save lv
         eval-expr
@@ -3017,6 +3111,7 @@ task eval-expr
     case conditional
       save cur, clone-env(env)
       save acc, make empty
+      save writes, new-block-writes()
       walk branches
         take br
         fork test, not(cur/reachable)
@@ -3026,6 +3121,7 @@ task eval-expr
           bind(col, col)
           bind(env, cur)
           bind(e, br/cond)
+        scan-writes-expr(writes, col/user-functions, br/cond)
         save then-env
           narrow-env
             bind(env, cur)
@@ -3039,6 +3135,7 @@ task eval-expr
                 bind(env, then-env)
                 bind(e, br/value)
             save acc, join-interval(acc, bv)
+            scan-writes-expr(writes, col/user-functions, br/value)
         save cur
           narrow-env
             bind(env, cur)
@@ -3055,8 +3152,10 @@ task eval-expr
                   bind(env, cur)
                   bind(e, alt)
               save acc, join-interval(acc, av)
+              scan-writes-expr(writes, col/user-functions, alt)
         case none
           noop()
+      apply-writes-to-env(env, writes)
       sift acc
         case empty
           back make unknown
@@ -3240,24 +3339,7 @@ task walk-statement
                 bind(rhs, value)
                 bind(rhs-iv, rhs-iv)
             miss
-              fork test, is-unequal(target-list, '')
-                hold
-                  invalidate-list(env, target-list)
-                  sift target
-                    case member
-                      link member-target
-                      link member-name
-                      link member-index
-                      sift member-index
-                        case none
-                          fork test, not(is-digits(member-name))
-                            hold
-                              invalidate-all-lists(env)
-                        case some
-                          fork test, not(is-scalar-array(member-target))
-                            hold
-                              invalidate-all-lists(env)
-                    miss noop()
+              invalidate-assign-target(env, target, target-list)
           back env
       # compound assignment (`+=`, `-=`, `*=`, `/=`)
       save arith-op, assign-arith-op(op-text)
@@ -3322,9 +3404,7 @@ task walk-statement
         bind(col, col)
         bind(env, env)
         bind(e, target)
-      fork test, is-unequal(target-list, '')
-        hold
-          invalidate-list(env, target-list)
+      invalidate-assign-target(env, target, target-list)
       back env
     case expression
       eval-expr
@@ -3388,6 +3468,7 @@ task walk-statement
       link while-span
       link loop-invs
       save writes, new-block-writes()
+      scan-writes-expr(writes, col/user-functions, cond)
       scan-writes-block(writes, col/user-functions, body)
       # build initial loop header invariant: invalidate lists mutated in body and
       # stale relational links on mutated vars
@@ -3849,6 +3930,19 @@ task scan-program-expr
   mark roam
 
   sift e
+    case variable
+      sift binding
+        case some
+          link bound
+          sift bound
+            case parameter
+              noop()
+            case local
+              noop()
+            miss
+              save col/address-taken-functions/{name}, true
+        case none
+          save col/address-taken-functions/{name}, true
     case unary
       scan-program-expr(col, operand)
     case binary
@@ -3873,6 +3967,12 @@ task scan-program-expr
               hold
                 save gradual-key, '{callee-name}:{idx}'
                 save col/gradual-params/{gradual-key}, true
+                fork test, is-below(idx, names/length)
+                  hold
+                    save named-slot, get(names, idx)
+                    fork test, is-unequal(named-slot, '')
+                      hold
+                        save col/gradual-params/{callee-name}@{named-slot}, true
         miss scan-program-expr(col, callee)
       walk args
         take arg
@@ -3954,7 +4054,16 @@ task is-pure-stdlib-list-method
                       link member-index
                       sift member-index
                         case none
-                          back and(is-equal(variable-name-of(target-expression), 'self'), is-equal(member-name, 'length'))
+                          fork test
+                            not
+                              and is-equal(params/length, 1)
+                                and(is-length-fn-name(name), or(is-equal(method-record/name, 'length'), is-equal(method-record/name, 'size')))
+                            hold
+                              back false
+                          save self-param, get(params, 0)/name
+                          back
+                            and is-equal(variable-name-of(target-expression), self-param)
+                              is-equal(member-name, 'length')
                         case some
                           back false
                     case call
@@ -3967,9 +4076,21 @@ task is-pure-stdlib-list-method
                           link method-index
                           sift method-index
                             case none
+                              fork test
+                                not
+                                  and is-equal(params/length, 2)
+                                    and(is-index-read-fn(name), or(is-equal(method-record/name, 'get'), is-equal(method-record/name, 'at')))
+                                hold
+                                  back false
+                              fork test, is-unequal(call-arguments/length, 1)
+                                hold
+                                  back false
+                              save self-param, get(params, 0)/name
+                              save index-param, get(params, 1)/name
                               back
-                                and is-equal(variable-name-of(receiver), 'self')
-                                  and(or(is-equal(method-name, 'at'), is-equal(method-name, 'get')), is-equal(call-arguments/length, 1))
+                                and is-equal(variable-name-of(receiver), self-param)
+                                  and or(is-equal(method-name, 'at'), is-equal(method-name, 'get'))
+                                    is-equal(variable-name-of(get(call-arguments, 0)), index-param)
                             case some
                               back false
                         miss back false
@@ -4092,6 +4213,7 @@ task param-is-gradual-type
 task param-initial-interval
   take col, like elision-collector
   take fn-name, like text
+  take fn-is-local, like boolean
   take param-index, like number
   take param, like function-param
 
@@ -4104,7 +4226,9 @@ task param-initial-interval
   fork test, param-is-gradual-type(param/type)
     hold
       back iv
-  fork test, col/gradual-params/has('{fn-name}:{param-index}')
+  fork test
+    or col/gradual-params/has('{fn-name}:{param-index}')
+      col/gradual-params/has('{fn-name}@{param/name}')
     hold
       back iv
   sift param/fallback
@@ -4115,7 +4239,11 @@ task param-initial-interval
           back iv
     case none
       noop()
-  fork test, col/widths-enabled
+  save can-seed-width
+    and col/widths-enabled
+      and not(col/address-taken-functions/has(fn-name))
+        or(col/seam-enabled, fn-is-local)
+  fork test, can-seed-width
     hold
       fork test, is-unequal(param/width, '')
         hold
@@ -4159,6 +4287,7 @@ task analyze-function
       fork test, stub
         hold
           back
+      save fn-is-local, or(private, internal)
       save prev-unsafe, col/fn-unsafe-arith
       save col/fn-unsafe-arith, false
       save fn-env, empty-env-with(col/user-functions)
@@ -4171,7 +4300,7 @@ task analyze-function
         take param-index
         invalidate-var(fn-env, param/name)
         invalidate-list(fn-env, param/name)
-        save piv, param-initial-interval(col, name, param-index, param)
+        save piv, param-initial-interval(col, name, fn-is-local, param-index, param)
         set-interval
           bind(env, fn-env)
           bind(key, param/name)
@@ -4208,14 +4337,17 @@ task analyze-function
     miss noop()
 
 # ---- entry point ----
-task compute-elision-facts
+task compute-elision-facts-in-context
   take program, like list, like statement
+  take context-program, like list, like statement
 
   like elision-facts
 
   save col, new-collector()
 
-  # 0. pre-scan user function declarations and gradual-unknown call sites
+  # 0. pre-scan user function declarations, gradual-unknown call sites, and
+  # address-taken functions across both enclosing context and target module
+  scan-program-block(col, context-program)
   scan-program-block(col, program)
 
   # 1. collect immutable top-level integer constants so functions may use them
@@ -4278,18 +4410,9 @@ task compute-elision-facts
       bind elided-div-count, div-count
       bind proven-functions, col/proven-functions
 
-# Single-statement entry point for per-function backend emission: seeds all
-# previously seen top-level immutable constants alongside `target`.
-task compute-statement-elision-facts
-  take top-constants, like list, like statement
-  take target, like statement
+task compute-elision-facts
+  take program, like list, like statement
 
   like elision-facts
 
-  save statements, make list
-
-  walk top-constants
-    take constant-stmt
-    push(statements, constant-stmt)
-  push(statements, target)
-  back compute-elision-facts(statements)
+  back compute-elision-facts-in-context(program, make list)
