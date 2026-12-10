@@ -744,6 +744,9 @@ form rust-state
       like hash
         like number
         like boolean
+  # hardware floating-point control-register isolation (MXCSR/FPCR) around native `dock` FFI calls
+  link float-guard-used, like boolean
+  link float-guard-emitted, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -829,6 +832,119 @@ task new-rust-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind float-guard-used, false
+      bind float-guard-emitted, false
+
+# ---- hardware floating-point state isolation for native `dock` FFI ----
+
+task is-dock-ffi-callee
+  take call-callee, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+
+  like boolean
+
+  mark private
+
+  sift call-callee
+    case member
+      save root, root-variable(call-callee)
+      back
+        and and(is-unequal(root, ''), facts/native-aliases/has(root))
+          not(st/local-names/has(root))
+    miss back false
+
+task rust-float-state-guard-definition
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      struct TermFloatStateGuard {
+          #[cfg(target_arch = "x86_64")]
+          saved_state: u32,
+          #[cfg(target_arch = "aarch64")]
+          saved_state: u64,
+      }
+
+      impl TermFloatStateGuard {
+          #[inline]
+          #[allow(dead_code)]
+          fn enter() -> Self {
+              #[cfg(target_arch = "x86_64")]
+              {
+                  let mut saved_state: u32 = 0;
+                  unsafe {
+                      core::arch::asm!(
+                          "stmxcsr [{}]",
+                          in(reg) &mut saved_state,
+                          options(nostack, preserves_flags),
+                      );
+                  }
+                  Self { saved_state }
+              }
+              #[cfg(target_arch = "aarch64")]
+              {
+                  let saved_state: u64;
+                  unsafe {
+                      core::arch::asm!(
+                          "mrs {}, fpcr",
+                          out(reg) saved_state,
+                          options(nomem, nostack, preserves_flags),
+                      );
+                  }
+                  Self { saved_state }
+              }
+              #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+              {
+                  Self {}
+              }
+          }
+      }
+
+      impl Drop for TermFloatStateGuard {
+          #[inline]
+          fn drop(&mut self) {
+              #[cfg(target_arch = "x86_64")]
+              unsafe {
+                  core::arch::asm!(
+                      "ldmxcsr [{}]",
+                      in(reg) &self.saved_state,
+                      options(nostack, preserves_flags),
+                  );
+              }
+              #[cfg(target_arch = "aarch64")]
+              unsafe {
+                  core::arch::asm!(
+                      "msr fpcr, {}",
+                      in(reg) self.saved_state,
+                      options(nomem, nostack, preserves_flags),
+                  );
+              }
+          }
+      }
+
+task wrap-dock-ffi-call
+  take call-expression, like text
+  take st, like rust-state
+
+  like text
+
+  save st/float-guard-used, true
+  back '\{ let _term_fp_guard = TermFloatStateGuard::enter(); {call-expression} \}'
+
+task append-float-guard-if-needed
+  take emitted, like text
+  take st, like rust-state
+
+  like text
+
+  fork test, and(st/float-guard-used, not(st/float-guard-emitted))
+    hold
+      save st/float-guard-emitted, true
+      save definition, rust-float-state-guard-definition()
+      back '{emitted}\n\n{definition}'
+  back emitted
 
 # ---- zero-cost erasure helpers ----
 task form-erased-vars
@@ -7649,6 +7765,9 @@ task emit-call
                       unit
                       fresh
               back lend-wrap('({callee})({args})', hoisted, unit, fresh)
+          fork test, is-dock-ffi-callee(call-callee, st, facts)
+            hold
+              back lend-wrap(wrap-dock-ffi-call('{callee}({args})', st), hoisted, unit, fresh)
           back lend-wrap('{callee}({args})', hoisted, unit, fresh)
         miss save nothing, 0
       # a call to a raising task: `?` inside a raising task, labeled break inside a
@@ -12815,7 +12934,11 @@ task emit-function
       fork test, fn-async
         hold
           save async-mark, 'async '
-      back '{async-mark}fn {snake(fn-name)}{generics}({params}){ret} \{\n{body-text}\n{pad(depth)}\}'
+      save emitted, '{async-mark}fn {snake(fn-name)}{generics}({params}){ret} \{\n{body-text}\n{pad(depth)}\}'
+      fork test, is-equal(depth, 0)
+        hold
+          back append-float-guard-if-needed(emitted, st)
+      back emitted
     miss back ''
 
 # ---- a statement ----
@@ -13044,7 +13167,10 @@ task module-let
       # keeps
       fork test, facts/module-statics/has(let-name)
         hold
-          back 'static {name}: std::sync::LazyLock<{spelled}\> = std::sync::LazyLock::new(|| {emit-expr(let-init, st, facts)});'
+          back
+            append-float-guard-if-needed
+              'static {name}: std::sync::LazyLock<{spelled}\> = std::sync::LazyLock::new(|| {emit-expr(let-init, st, facts)});'
+              st
       # a list of literals that is named somewhere: its items a `const` slice in
       # read-only data, and the thread's list,
       # which its tasks may write, copied from it on the first read
@@ -13069,7 +13195,10 @@ task module-let
                 hold
                   back 'const {name}_ITEMS: &[{literal-item-spelling(first)}] = &[{join-texts(literal-items(array-items, st, facts), ', ')}];\nthread_local! \{ static {name}: {spelled} = std::rc::Rc::new(std::cell::RefCell::new({name}_ITEMS{copied})); \}'
             miss save nothing, 0
-      back 'thread_local! \{ static {name}: {spelled} = {emit-expr(let-init, st, facts)}; \}'
+      back
+        append-float-guard-if-needed
+          'thread_local! \{ static {name}: {spelled} = {emit-expr(let-init, st, facts)}; \}'
+          st
     miss back ''
 
 # a task's copy with plain arithmetic and its proven non-negative divisions
