@@ -1,0 +1,233 @@
+# Removable generational slab Pool(T) with O(1) free-list slot reuse and
+# monotonic per-slot generation counters. Stale handles after removal or slot
+# reuse deterministically yield `none` on lookup and `false` on removal, eliminating
+# use-after-free and ABA aliasing bugs.
+mark stable
+
+load @term/base/atomic
+  find atomic
+  find make-atomic
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+host next-pool-tag-counter, call make-atomic, code 0
+
+# Generational handle referencing one slot inside a specific pool.
+form pool-handle
+  link index, like number
+  link generation, like number
+  link pool-tag, like number
+
+# Internal storage slot tracking generation, occupancy, and optional payload.
+form pool-slot
+  head item
+  link generation, like number
+  link occupied, like boolean
+  link value, like maybe, head item
+
+# Generational slab pool supporting O(1) insert, lookup, replace, and remove.
+form pool
+  mark shared
+  head item
+  link slots, like list, like pool-slot item
+  link free-indices, like list, like number
+  link live-count, like number
+    fall 0
+  link pool-tag, like number
+
+# Create a fresh empty generational pool with a unique monotonic tag.
+task create-pool
+  head item
+
+  like pool item
+
+  host tag, call next-pool-tag-counter/increase, code 1
+  save slots, make list
+  save free-indices, make list
+
+  send back
+    make pool
+      bind slots, read slots
+      bind free-indices, read free-indices
+      bind live-count, code 0
+      bind pool-tag, read tag
+
+# Check whether `handle` currently points to a live slot in `target` whose
+# generation matches `handle/generation`.
+task has-pool-handle
+  head item
+  take target, like pool item
+  take handle, like pool-handle
+
+  like boolean
+
+  fork test
+    hook test, call is-equal, read(handle/pool-tag), read target/pool-tag
+    hook miss
+      send back, false
+  fork test
+    hook test, call is-below, read(handle/index), code 0
+    hook hold
+      send back, false
+  fork test
+    hook test, call is-below, read(handle/index), read target/slots/length
+    hook miss
+      send back, false
+  host slot, call get, read(target/slots), read handle/index
+
+  fork test
+    hook test, read slot/occupied
+    hook miss
+      send back, false
+  send back, call is-equal, read(slot/generation), read handle/generation
+
+# Insert `value` into `target`, reusing a freed slot in O(1) time when available
+# with a strictly newer generation counter, and return its `pool-handle`.
+task insert-pool
+  head item
+  take target, like pool item
+  take value, like item
+
+  like pool-handle
+
+  fork test
+    hook test, call is-above, read(target/free-indices/length), code 0
+    hook hold
+      host slot-index, call target/free-indices/pop
+      host existing, call get, read(target/slots), read slot-index
+      host generation, read existing/generation
+      host replacement
+        make pool-slot
+          bind generation, read generation
+          bind occupied, true
+          bind value
+            make some
+              bind value, read value
+      call target/slots/set, read(slot-index), read replacement
+      save target/live-count, call add, read(target/live-count), code 1
+      send back
+        make pool-handle
+          bind index, read slot-index
+          bind generation, read generation
+          bind pool-tag, read target/pool-tag
+  host slot-index, read target/slots/length
+  host initial-slot
+    make pool-slot
+      bind generation, code 1
+      bind occupied, true
+      bind value
+        make some
+          bind value, read value
+  call target/slots/push, read initial-slot
+  save target/live-count, call add, read(target/live-count), code 1
+
+  send back
+    make pool-handle
+      bind index, read slot-index
+      bind generation, code 1
+      bind pool-tag, read target/pool-tag
+
+# Look up `handle` in `target`. Returns `none` deterministically for freed,
+# stale-generation, out-of-bounds, or foreign-pool handles.
+task lookup-pool
+  head item
+  take target, like pool item
+  take handle, like pool-handle
+
+  like maybe, head item
+
+  fork test
+    hook test, call has-pool-handle, read(target), read handle
+    hook hold
+      host slot, call get, read(target/slots), read handle/index
+      send back, read slot/value
+    hook miss
+      send back, make none
+
+# Replace the value at live `handle` in-place while preserving its generation.
+# Returns `false` if `handle` is stale, freed, or belongs to another pool.
+task replace-pool
+  head item
+  take target, like pool item
+  take handle, like pool-handle
+  take value, like item
+
+  like boolean
+
+  fork test
+    hook test, call has-pool-handle, read(target), read handle
+    hook miss
+      send back, false
+  host slot, call get, read(target/slots), read handle/index
+  host updated
+    make pool-slot
+      bind generation, read slot/generation
+      bind occupied, true
+      bind value
+        make some
+          bind value, read value
+  call target/slots/set, read(handle/index), read updated
+  send back, true
+
+# Remove the entry at `handle` in O(1) time, advancing the slot generation and
+# releasing its value so future lookups or removals with the stale handle fail
+# deterministically. Returns `true` if removed, `false` otherwise.
+task remove-pool
+  head item
+  take target, like pool item
+  take handle, like pool-handle
+
+  like boolean
+
+  fork test
+    hook test, call has-pool-handle, read(target), read handle
+    hook miss
+      send back, false
+  host slot, call get, read(target/slots), read handle/index
+  host next-generation, call add, read(slot/generation), code 1
+  host tombstone
+    make pool-slot
+      bind generation, read next-generation
+      bind occupied, false
+      bind value, make none
+  call target/slots/set, read(handle/index), read tombstone
+  call target/free-indices/push, read handle/index
+  save target/live-count, call subtract, read(target/live-count), code 1
+  send back, true
+
+# Return the number of currently occupied slots in `target`.
+task pool-live-count
+  head item
+  take target, like pool item
+
+  like number
+
+  send back, read target/live-count
+
+# Return the total number of backing slots allocated in `target`.
+task pool-capacity
+  head item
+  take target, like pool item
+
+  like number
+
+  send back, read target/slots/length
+
+# Compare two pool handles for exact identity across pool, index, and generation.
+task equal-pool-handle
+  take left, like pool-handle
+  take right, like pool-handle
+
+  like boolean
+
+  send back
+    call and
+      call is-equal, read(left/pool-tag), read right/pool-tag
+      call and
+        call is-equal, read(left/index), read right/index
+        call is-equal, read(left/generation), read right/generation

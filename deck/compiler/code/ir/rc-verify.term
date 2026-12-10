@@ -1,0 +1,566 @@
+# Independent Perceus+ reference-count balance verifier.
+#
+# Mechanically checks an RC instruction plan along every straight-line and
+# structured control-flow path (`branch`, `match-arms`, `loop-while`,
+# `loop-for-each`), verifying four ownership invariants:
+# - Zero use-after-drop: every read, dup, or return sees live ownership >= 1.
+# - Zero leaks: every owned binding reaches ownership 0 on return or function exit.
+# - Branch agreement: every falling-through branch or match arm exits with the
+#   exact same ownership balance for every outer variable.
+# - Safe dying-aggregate reuse: a `reuse-target` cell must have exact live
+#   ownership balance 1, must never have been reused already, and must not be read
+#   after its cell is consumed.
+load @term/base/list
+  find list
+  find contains
+  find get
+
+load @term/base/hash
+  find hash
+
+form rc-violation-kind
+  mark text
+  case use-after-drop
+    text 'use-after-drop'
+  case leaked-value
+    text 'leaked-value'
+  case branch-mismatch
+    text 'branch-mismatch'
+  case invalid-reuse
+    text 'invalid-reuse'
+  case double-drop
+    text 'double-drop'
+  case loop-balance-mismatch
+    text 'loop-balance-mismatch'
+
+form rc-violation
+  link kind, like rc-violation-kind
+  link variable, like text
+  link instruction-index, like number
+  link message, like text
+
+form rc-verification-result
+  link ok, like boolean
+  link violations, like list, like rc-violation
+
+form rc-violation-log
+  mark shared
+  link items, like list, like rc-violation
+
+# Independent instruction representation verified by `verify-rc-plan`.
+form rc-step
+  case allocate
+    link binding, like text
+    link reads, like list, like text
+    link reuse-target, like text
+  case duplicate
+    link variable, like text
+  case drop
+    link variable, like text
+  case return-value
+    link variable, like text
+  case branch
+    link then-steps, like list, like rc-step
+    link else-steps, like list, like rc-step
+  case match-arms
+    link arms, like list, like list, like rc-step
+  case loop-while
+    link body-steps, like list, like rc-step
+  case loop-for-each
+    link item, like text
+    link iterable, like text
+    link body-steps, like list, like rc-step
+
+form block-verification-state
+  link balances
+    like hash
+      like text
+      like number
+  link reused
+    like hash
+      like text
+      like boolean
+  link terminated, like boolean
+
+task copy-balances
+  take source
+    like hash
+      like text
+      like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save copied, make hash
+
+  walk source/keys()
+    take key
+    copied/set(key, source/get(key))
+  back copied
+
+task copy-flags
+  take source
+    like hash
+      like text
+      like boolean
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  save copied, make hash
+
+  walk source/keys()
+    take key
+    copied/set(key, source/get(key))
+  back copied
+
+task is-tracked-variable
+  take variable-name, like text
+  take heap-names, like list, like text
+  take track-every, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(variable-name, '')
+    hold
+      back false
+  back or(track-every, contains(heap-names, variable-name))
+
+task balance-of
+  take balances
+    like hash
+      like text
+      like number
+  take variable-name, like text
+
+  like number
+
+  mark private
+
+  fork test, balances/has(variable-name)
+    hold
+      back balances/get(variable-name)
+  back 0
+
+task record-violation
+  take log, like rc-violation-log
+  take kind, like rc-violation-kind
+  take variable-name, like text
+  take instruction-index, like number
+  take message, like text
+
+  mark private
+
+  push log/items
+    make rc-violation
+      bind kind, kind
+      bind variable, variable-name
+      bind instruction-index, instruction-index
+      bind message, message
+
+task collect-union-keys
+  take left
+    like hash
+      like text
+      like number
+  take right
+    like hash
+      like text
+      like number
+
+  like list, like text
+
+  mark private
+
+  save keys, make list
+
+  walk left/keys()
+    take key
+    push(keys, key)
+  walk right/keys()
+    take key
+    fork test, not(left/has(key))
+      hold
+        push(keys, key)
+  back keys
+
+task check-no-leaks
+  take balances
+    like hash
+      like text
+      like number
+  take instruction-index, like number
+  take context-label, like text
+  take log, like rc-violation-log
+
+  mark private
+
+  walk balances/keys()
+    take variable-name
+    save remaining, balances/get(variable-name)
+    fork test, is-above(remaining, 0)
+      hold
+        record-violation
+          log
+          make leaked-value
+          variable-name
+          instruction-index
+          'leaked variable "{variable-name}" with ownership balance {remaining} at {context-label}'
+
+task compare-arm-balances
+  take baseline
+    like hash
+      like text
+      like number
+  take candidate
+    like hash
+      like text
+      like number
+  take instruction-index, like number
+  take log, like rc-violation-log
+
+  mark private
+
+  walk collect-union-keys(baseline, candidate)
+    take variable-name
+    save expected-balance, balance-of(baseline, variable-name)
+    save actual-balance, balance-of(candidate, variable-name)
+    fork test, is-unequal(expected-balance, actual-balance)
+      hold
+        record-violation
+          log
+          make branch-mismatch
+          variable-name
+          instruction-index
+          'branch exit ownership mismatch for "{variable-name}": expected {expected-balance}, found {actual-balance}'
+
+task verify-block
+  take steps, like list, like rc-step
+  take initial-balances
+    like hash
+      like text
+      like number
+  take initial-reused
+    like hash
+      like text
+      like boolean
+  take heap-names, like list, like text
+  take track-every, like boolean
+  take log, like rc-violation-log
+
+  like block-verification-state
+
+  mark private
+
+  save balances, copy-balances(initial-balances)
+  save reused, copy-flags(initial-reused)
+  save terminated, false
+  save index, 0
+
+  walk steps
+    take current
+    fork test, terminated
+      hold
+        save index, add(index, 1)
+        turn next
+    sift current
+      case duplicate
+        link variable
+        fork test, is-tracked-variable(variable, heap-names, track-every)
+          hold
+            save live, balance-of(balances, variable)
+            fork test, is-below(live, 1)
+              hold
+                record-violation
+                  log
+                  make use-after-drop
+                  variable
+                  index
+                  'cannot duplicate variable "{variable}" with ownership balance {live}'
+              miss
+                balances/set(variable, add(live, 1))
+      case drop
+        link variable
+        fork test, is-tracked-variable(variable, heap-names, track-every)
+          hold
+            save live, balance-of(balances, variable)
+            fork test, is-below(live, 1)
+              hold
+                record-violation
+                  log
+                  make double-drop
+                  variable
+                  index
+                  'cannot drop variable "{variable}" with ownership balance {live}'
+              miss
+                balances/set(variable, subtract(live, 1))
+      case return-value
+        link variable
+        fork test, is-tracked-variable(variable, heap-names, track-every)
+          hold
+            save live, balance-of(balances, variable)
+            fork test, is-below(live, 1)
+              hold
+                record-violation
+                  log
+                  make use-after-drop
+                  variable
+                  index
+                  'cannot return variable "{variable}" with ownership balance {live}'
+              miss
+                balances/set(variable, subtract(live, 1))
+        check-no-leaks(balances, index, 'return', log)
+        save terminated, true
+      case allocate
+        link binding
+        link reads
+        link reuse-target
+        # 1. Verify dying-aggregate reuse token before reading inputs or binding output.
+        fork test, is-unequal(reuse-target, '')
+          hold
+            fork test, is-tracked-variable(reuse-target, heap-names, track-every)
+              hold
+                save reuse-balance, balance-of(balances, reuse-target)
+                fork test, reused/has(reuse-target)
+                  hold
+                    record-violation
+                      log
+                      make invalid-reuse
+                      reuse-target
+                      index
+                      'double reuse of cell "{reuse-target}"'
+                  miss
+                    fork test, is-equal(reuse-balance, 1)
+                      hold
+                        balances/set(reuse-target, 0)
+                        reused/set(reuse-target, true)
+                      miss
+                        record-violation
+                          log
+                          make invalid-reuse
+                          reuse-target
+                          index
+                          'cannot reuse cell "{reuse-target}" with ownership balance {reuse-balance} (requires exact balance 1)'
+        # 2. Verify and consume every input read.
+        walk reads
+          take variable-name
+          fork test, is-tracked-variable(variable-name, heap-names, track-every)
+            hold
+              save live, balance-of(balances, variable-name)
+              fork test, is-below(live, 1)
+                hold
+                  fork test, reused/has(variable-name)
+                    hold
+                      record-violation
+                        log
+                        make invalid-reuse
+                        variable-name
+                        index
+                        'read of cell "{variable-name}" after in-place reuse'
+                    miss
+                      record-violation
+                        log
+                        make use-after-drop
+                        variable-name
+                        index
+                        'use-after-drop reading variable "{variable-name}" with ownership balance {live}'
+                miss
+                  balances/set(variable-name, subtract(live, 1))
+        # 3. Bind freshly allocated output (overwriting a live owned value leaks it).
+        fork test, is-tracked-variable(binding, heap-names, track-every)
+          hold
+            save previous-balance, balance-of(balances, binding)
+            fork test, is-above(previous-balance, 0)
+              hold
+                record-violation
+                  log
+                  make leaked-value
+                  binding
+                  index
+                  'redefining variable "{binding}" leaks previous ownership balance {previous-balance}'
+            balances/set(binding, 1)
+            save cleaned-reused, make hash
+            walk reused/keys()
+              take reused-name
+              fork test, and(is-unequal(reused-name, binding), reused/get(reused-name))
+                hold
+                  cleaned-reused/set(reused-name, true)
+            save reused, cleaned-reused
+      case branch
+        link then-steps
+        link else-steps
+        save then-result, verify-block(then-steps, balances, reused, heap-names, track-every, log)
+        save else-result, verify-block(else-steps, balances, reused, heap-names, track-every, log)
+        fork test, and(not(then-result/terminated), not(else-result/terminated))
+          hold
+            compare-arm-balances(then-result/balances, else-result/balances, index, log)
+            save balances, then-result/balances
+            save reused, then-result/reused
+          miss
+            fork test, and(then-result/terminated, else-result/terminated)
+              hold
+                save terminated, true
+              miss
+                fork test, then-result/terminated
+                  hold
+                    save balances, else-result/balances
+                    save reused, else-result/reused
+                  miss
+                    save balances, then-result/balances
+                    save reused, then-result/reused
+      case match-arms
+        link arms
+        save first-live-found, false
+        save baseline-balances, balances
+        save baseline-reused, reused
+        save all-terminated, is-above(arms/length, 0)
+        walk arms
+          take arm-steps
+          save arm-result, verify-block(arm-steps, balances, reused, heap-names, track-every, log)
+          fork test, not(arm-result/terminated)
+            hold
+              save all-terminated, false
+              fork test, not(first-live-found)
+                hold
+                  save first-live-found, true
+                  save baseline-balances, arm-result/balances
+                  save baseline-reused, arm-result/reused
+                miss
+                  compare-arm-balances(baseline-balances, arm-result/balances, index, log)
+        fork test, all-terminated
+          hold
+            save terminated, true
+          miss
+            fork test, first-live-found
+              hold
+                save balances, baseline-balances
+                save reused, baseline-reused
+      case loop-while
+        link body-steps
+        save header-balances, copy-balances(balances)
+        save body-result, verify-block(body-steps, header-balances, reused, heap-names, track-every, log)
+        fork test, not(body-result/terminated)
+          hold
+            walk collect-union-keys(header-balances, body-result/balances)
+              take variable-name
+              save header-count, balance-of(header-balances, variable-name)
+              save exit-count, balance-of(body-result/balances, variable-name)
+              fork test, is-unequal(header-count, exit-count)
+                hold
+                  record-violation
+                    log
+                    make loop-balance-mismatch
+                    variable-name
+                    index
+                    'while loop back-edge ownership mismatch for "{variable-name}": header {header-count}, exit {exit-count}'
+      case loop-for-each
+        link item
+        link iterable
+        link body-steps
+        fork test, is-tracked-variable(iterable, heap-names, track-every)
+          hold
+            save iterable-live, balance-of(balances, iterable)
+            fork test, is-below(iterable-live, 1)
+              hold
+                record-violation
+                  log
+                  make use-after-drop
+                  iterable
+                  index
+                  'for-each iterable "{iterable}" is not live (ownership balance {iterable-live})'
+        save header-balances, copy-balances(balances)
+        save body-entry-balances, copy-balances(balances)
+        fork test, is-tracked-variable(item, heap-names, track-every)
+          hold
+            body-entry-balances/set(item, 1)
+        save body-result, verify-block(body-steps, body-entry-balances, reused, heap-names, track-every, log)
+        fork test, not(body-result/terminated)
+          hold
+            fork test, is-tracked-variable(item, heap-names, track-every)
+              hold
+                save item-remaining, balance-of(body-result/balances, item)
+                fork test, is-above(item-remaining, 0)
+                  hold
+                    record-violation
+                      log
+                      make leaked-value
+                      item
+                      index
+                      'for-each item "{item}" leaked at end of iteration with ownership balance {item-remaining}'
+            walk collect-union-keys(header-balances, body-result/balances)
+              take variable-name
+              fork test, is-unequal(variable-name, item)
+                hold
+                  save header-count, balance-of(header-balances, variable-name)
+                  save exit-count, balance-of(body-result/balances, variable-name)
+                  fork test, is-unequal(header-count, exit-count)
+                    hold
+                      record-violation
+                        log
+                        make loop-balance-mismatch
+                        variable-name
+                        index
+                        'for-each back-edge ownership mismatch for "{variable-name}": header {header-count}, exit {exit-count}'
+    save index, add(index, 1)
+  back
+    make block-verification-state
+      bind balances, balances
+      bind reused, reused
+      bind terminated, terminated
+
+task run-verification
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+  take track-every, like boolean
+
+  like rc-verification-result
+
+  mark private
+
+  save initial-balances, make hash
+  save initial-reused, make hash
+
+  walk parameters
+    take parameter
+    fork test, is-tracked-variable(parameter, heap-names, track-every)
+      hold
+        initial-balances/set(parameter, 1)
+  save log, make rc-violation-log, bind items, make list
+  save final-state, verify-block(steps, initial-balances, initial-reused, heap-names, track-every, log)
+
+  fork test, not(final-state/terminated)
+    hold
+      check-no-leaks(final-state/balances, steps/length, 'function exit', log)
+  back
+    make rc-verification-result
+      bind ok, is-equal(log/items/length, 0)
+      bind violations, log/items
+
+# Verify an RC plan assuming every parameter and binding is reference-counted.
+task verify-rc-plan
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+
+  like rc-verification-result
+
+  save empty-heap, make list
+  back run-verification(parameters, steps, empty-heap, true)
+
+# Verify an RC plan tracking only the reference-counted names in `heap-names`.
+task verify-rc-plan-heap
+  take parameters, like list, like text
+  take steps, like list, like rc-step
+  take heap-names, like list, like text
+
+  like rc-verification-result
+
+  back run-verification(parameters, steps, heap-names, false)

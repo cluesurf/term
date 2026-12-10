@@ -1,0 +1,597 @@
+note 'End-to-end verification for hot-sharing inference, Perceus+ RC balance verification, OOM-safe IntrusiveDropQueue, adaptive 1 ms Swift/Kotlin/Rust/TS parallel lowering, and WGSL atomic CAS fail-stop'
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find emit-text
+
+load ../support/running
+  find run-tool
+
+load @term/base/file
+  find write, name write-file
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/ir/hot-sharing
+  find analyze-form-sharing
+  find form-sharing-entry
+  find is-form-hot-shared
+  find is-form-unshared
+
+load @term/compiler/ir/perceus
+  find inst
+  find perceus
+  find perceus-control
+  find perceus-unshared
+  find show-inst
+  find value
+  find verify-rc-balance
+
+load @term/compiler/ir/rc-verify
+  find rc-step
+  find rc-violation
+  find verify-rc-plan
+
+load @term/compiler/ir/shader
+  find shader-binding
+  find shader-expr
+  find shader-function
+  find shader-module
+  find shader-param
+  find shader-stage
+  find shader-stmt
+  find shader-type
+
+load @term/compiler/compile/parallel-lower
+  find default-parallel-spill-policy
+  find emit-parallel-dispatch
+  find parallel-spill-policy
+  find parallel-target
+  find parallel-walk-fact
+  find should-spill-parallel-work
+
+load @term/compiler/compile/rust-program
+  find emit-intrusive-drop-queue-rust
+  find program-has-recursive-form
+
+load @term/compiler/compile/wgsl
+  find emit-wgsl-from-shader-ir-guarded
+  find emit-wgsl-guarded
+  find next-group-zero-binding
+  find shader-needs-fail-stop
+  find wgsl-fail-stop-prelude
+
+load @term/compiler/parser/diagnostic
+  find position, name source-position
+  find span
+
+# ---- helpers ----
+task join-lines
+  take lines, like list, like text
+
+  like text
+
+  back join(lines, '\n')
+
+task compile-program
+  take file, like text
+  take source, like text
+
+  like dynamic
+
+  back compile-text(source, make(compile-choice, bind(file, file), bind(stdlib, 'rust'), bind(env, 'rust')))
+
+task violation-has-kind
+  take violations, like list, like rc-violation
+  take expected-kind, like text
+  take expected-variable, like text
+
+  like boolean
+
+  walk violations
+    take entry
+    save kind-text, '{entry/kind}'
+    fork test, and(is-equal(kind-text, expected-kind), is-equal(entry/variable, expected-variable))
+      hold
+        back true
+  back false
+
+task entry-reason
+  take entries, like list, like form-sharing-entry
+  take form-name, like text
+
+  like text
+
+  walk entries
+    take entry
+    fork test, is-equal(entry/name, form-name)
+      hold
+        back entry/reason
+  back ''
+
+task let-make
+  take name, like text
+  take ctor, like text
+  take args, like list, like text
+  take reuse, like text
+
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value
+        make make
+          bind ctor, ctor
+          bind args, args
+          bind reuse, reuse
+
+task let-call
+  take name, like text
+  take fn, like text
+  take args, like list, like text
+
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value
+        make call
+          bind fn, fn
+          bind args, args
+
+task let-lit
+  take name, like text
+
+  like inst
+
+  back
+    make let
+      bind name, name
+      bind value, make lit
+
+task dummy-span
+  like span
+
+  save origin
+    make source-position
+      bind line, 1
+      bind column, 1
+  back
+    make span
+      bind start, origin
+      bind end, origin
+
+# ---- 1. Per-form unshared / hot-sharing inference ----
+test 'analyze-form-sharing marks single-owner forms unshared and aliased, shared, captured, global, and transitive forms hot-shared'
+  save lines, make list
+  push(lines, 'form packet')
+  push(lines, '  link payload, like number')
+  push(lines, '')
+  push(lines, 'form duplicate-box')
+  push(lines, '  link score, like number')
+  push(lines, '')
+  push(lines, 'form shared-cell')
+  push(lines, '  mark shared')
+  push(lines, '  link count, like number')
+  push(lines, '')
+  push(lines, 'form captured-token')
+  push(lines, '  link label, like number')
+  push(lines, '')
+  push(lines, 'form inner-leaf')
+  push(lines, '  link value, like number')
+  push(lines, '')
+  push(lines, 'form outer-holder')
+  push(lines, '  link child, like inner-leaf')
+  push(lines, '')
+  push(lines, 'form global-record')
+  push(lines, '  link code, like number')
+  push(lines, '')
+  push(lines, 'host saved-global, make(global-record, bind(code, 7))')
+  push(lines, '')
+  push(lines, 'task consume-packet')
+  push(lines, '  take item, like packet')
+  push(lines, '  take flag, like boolean')
+  push(lines, '  like number')
+  push(lines, '  fork test, flag')
+  push(lines, '    hold')
+  push(lines, '      back item/payload')
+  push(lines, '    miss')
+  push(lines, '      back item/payload')
+  push(lines, '')
+  push(lines, 'task read-twice')
+  push(lines, '  take box, like duplicate-box')
+  push(lines, '  like number')
+  push(lines, '  back add(box/score, box/score)')
+  push(lines, '')
+  push(lines, 'task duplicate-holder')
+  push(lines, '  take holder, like outer-holder')
+  push(lines, '  take first, like outer-holder')
+  push(lines, '  like number')
+  push(lines, '  save copy-a, holder')
+  push(lines, '  save copy-b, holder')
+  push(lines, '  back add(copy-a/child/value, add(copy-b/child/value, first/child/value))')
+  push(lines, '')
+  push(lines, 'task capture-in-closure')
+  push(lines, '  take token, like captured-token')
+  push(lines, '  like number')
+  push(lines, '  save reader')
+  push(lines, '    task')
+  push(lines, '      like number')
+  push(lines, '      back token/label')
+  push(lines, '  back reader()')
+
+  host compiled, compile-program('tmp/hot-sharing-check.term', join-lines(lines))
+  want hold, compiled/ok
+  host report, analyze-form-sharing(compiled/program)
+  want hold, is-form-unshared(report, 'packet')
+  want hold, is-form-hot-shared(report, 'duplicate-box')
+  want hold, is-form-hot-shared(report, 'shared-cell')
+  want hold, is-form-hot-shared(report, 'captured-token')
+  want hold, is-form-hot-shared(report, 'outer-holder')
+  want hold, is-form-hot-shared(report, 'inner-leaf')
+  want hold, is-form-hot-shared(report, 'global-record')
+  want hold, is-equal(entry-reason(report/entries, 'packet'), 'single-owner')
+  want hold, is-equal(entry-reason(report/entries, 'shared-cell'), 'mark-shared')
+  want hold, is-equal(entry-reason(report/entries, 'duplicate-box'), 'multi-read')
+  want hold, is-equal(entry-reason(report/entries, 'captured-token'), 'closure-capture')
+  want hold, is-equal(entry-reason(report/entries, 'global-record'), 'module-global')
+
+test 'perceus-unshared omits dup and drop for unshared single-owner bindings while keeping RC on shared bindings'
+  save params, make(list, 'owned', 'shared')
+  save body, make list
+  push(body, let-call('r1', 'use-both', make(list, 'owned', 'shared')))
+  push(body, let-call('r2', 'use-again', make(list, 'shared', 'r1')))
+  push(body, make(return, bind(name, 'r2')))
+
+  save heap-all, make(list, 'owned', 'shared', 'r1', 'r2')
+  save unshared, make(list, 'owned')
+  save planned, perceus-unshared(params, body, heap-all, unshared)
+  save shown-parts, make list
+  walk planned
+    take item
+    push(shown-parts, show-inst(item))
+  save rendered, join(shown-parts, ' | ')
+  want hold, text-contains(rendered, 'dup shared')
+  want hold, is-equal(text-contains(rendered, 'dup owned'), false)
+  want hold, is-equal(text-contains(rendered, 'drop owned'), false)
+
+# ---- 2. Independent Perceus+ RC Balance Verifier ----
+test 'verify-rc-balance accepts balanced straight-line, branch, loop, and dying-aggregate reuse plans'
+  # Straight-line Perceus output
+  save straight-params, make(list, 'x', 'y')
+  save straight-body, make list
+  push(straight-body, let-call('z', 'combine', make(list, 'x', 'x')))
+  push(straight-body, make(return, bind(name, 'z')))
+  save straight-plan, perceus(straight-params, straight-body)
+  save straight-result, verify-rc-balance(straight-params, straight-plan)
+  want hold, straight-result/ok
+  want hold, is-equal(straight-result/violations/length, 0)
+
+  # Structured branch Perceus output
+  save then-arm, make list
+  push(then-arm, let-call('out', 'use-x', make(list, 'x')))
+  push(then-arm, make(return, bind(name, 'out')))
+  save else-arm, make list
+  push(else-arm, let-call('out', 'use-y', make(list, 'y')))
+  push(else-arm, make(return, bind(name, 'out')))
+  save branch-body, make list
+  push(branch-body, make(if, bind(cond, 'flag'), bind(then, then-arm), bind(else, else-arm)))
+  save branch-plan, perceus-control(straight-params, branch-body)
+  save branch-result, verify-rc-balance(straight-params, branch-plan)
+  want hold, branch-result/ok
+  want hold, is-equal(branch-result/violations/length, 0)
+
+  # Structured while loop Perceus output
+  save loop-body, make list
+  push(loop-body, let-call('step', 'touch', make(list, 'x')))
+  save while-body, make list
+  push(while-body, make(while, bind(cond, 'keep'), bind(body, loop-body)))
+  push(while-body, make(return, bind(name, 'y')))
+  save while-plan, perceus-control(straight-params, while-body)
+  save while-result, verify-rc-balance(straight-params, while-plan)
+  want hold, while-result/ok
+  want hold, is-equal(while-result/violations/length, 0)
+
+  # Valid dying-aggregate FBIP reuse plan
+  save reuse-params, make(list, 'a', 'b', 'c', 'd')
+  save reuse-plan, make list
+  push(reuse-plan, let-make('old-pair', 'Pair', make(list, 'a', 'b'), ''))
+  push(reuse-plan, let-make('new-pair', 'Pair', make(list, 'c', 'd'), 'old-pair'))
+  push(reuse-plan, make(return, bind(name, 'new-pair')))
+  save reuse-result, verify-rc-balance(reuse-params, reuse-plan)
+  want hold, reuse-result/ok
+  want hold, is-equal(reuse-result/violations/length, 0)
+
+test 'verify-rc-plan rejects negative controls: use-after-drop, leaked local, branch mismatch, double-reuse, shared reuse, double-drop, and loop mismatch'
+  # Negative control 1: use-after-drop
+  save uad-steps, make list
+  push(uad-steps, make(drop, bind(variable, 'x')))
+  push(uad-steps, make(return-value, bind(variable, 'x')))
+  save uad-result, verify-rc-plan(make(list, 'x'), uad-steps)
+  want hold, is-equal(uad-result/ok, false)
+  want hold, violation-has-kind(uad-result/violations, 'use-after-drop', 'x')
+
+  # Negative control 2: leaked local
+  save leak-steps, make list
+  push(leak-steps, make(allocate, bind(binding, 'temp'), bind(reads, make(list)), bind(reuse-target, '')))
+  push(leak-steps, make(return-value, bind(variable, 'x')))
+  save leak-result, verify-rc-plan(make(list, 'x'), leak-steps)
+  want hold, is-equal(leak-result/ok, false)
+  want hold, violation-has-kind(leak-result/violations, 'leaked-value', 'temp')
+
+  # Negative control 3: branch-arm ownership mismatch
+  save then-drop, make(list, make(drop, bind(variable, 'x')))
+  save else-keep, make list
+  save mismatch-steps, make list
+  push(mismatch-steps, make(branch, bind(then-steps, then-drop), bind(else-steps, else-keep)))
+  push(mismatch-steps, make(return-value, bind(variable, 'y')))
+  save mismatch-result, verify-rc-plan(make(list, 'x', 'y'), mismatch-steps)
+  want hold, is-equal(mismatch-result/ok, false)
+  want hold, violation-has-kind(mismatch-result/violations, 'branch-mismatch', 'x')
+
+  # Negative control 4: double-reuse of the same dying cell
+  save double-reuse-steps, make list
+  push(double-reuse-steps, make(allocate, bind(binding, 'first'), bind(reads, make(list)), bind(reuse-target, 'cell')))
+  push(double-reuse-steps, make(allocate, bind(binding, 'second'), bind(reads, make(list, 'first')), bind(reuse-target, 'cell')))
+  push(double-reuse-steps, make(return-value, bind(variable, 'second')))
+  save double-reuse-result, verify-rc-plan(make(list, 'cell'), double-reuse-steps)
+  want hold, is-equal(double-reuse-result/ok, false)
+  want hold, violation-has-kind(double-reuse-result/violations, 'invalid-reuse', 'cell')
+
+  # Negative control 5: reuse of shared cell (balance 2 != 1)
+  save shared-reuse-steps, make list
+  push(shared-reuse-steps, make(duplicate, bind(variable, 'cell')))
+  push(shared-reuse-steps, make(allocate, bind(binding, 'next'), bind(reads, make(list)), bind(reuse-target, 'cell')))
+  push(shared-reuse-steps, make(drop, bind(variable, 'cell')))
+  push(shared-reuse-steps, make(drop, bind(variable, 'cell')))
+  push(shared-reuse-steps, make(return-value, bind(variable, 'next')))
+  save shared-reuse-result, verify-rc-plan(make(list, 'cell'), shared-reuse-steps)
+  want hold, is-equal(shared-reuse-result/ok, false)
+  want hold, violation-has-kind(shared-reuse-result/violations, 'invalid-reuse', 'cell')
+
+  # Negative control 6: double-drop
+  save double-drop-steps, make list
+  push(double-drop-steps, make(drop, bind(variable, 'x')))
+  push(double-drop-steps, make(drop, bind(variable, 'x')))
+  save double-drop-result, verify-rc-plan(make(list, 'x'), double-drop-steps)
+  want hold, is-equal(double-drop-result/ok, false)
+  want hold, violation-has-kind(double-drop-result/violations, 'double-drop', 'x')
+
+  # Negative control 7: loop back-edge ownership mismatch
+  save bad-loop-steps, make list
+  push(bad-loop-steps, make(loop-while, bind(body-steps, make(list, make(drop, bind(variable, 'x'))))))
+  push(bad-loop-steps, make(return-value, bind(variable, 'x')))
+  save bad-loop-result, verify-rc-plan(make(list, 'x'), bad-loop-steps)
+  want hold, is-equal(bad-loop-result/ok, false)
+  want hold, violation-has-kind(bad-loop-result/violations, 'loop-balance-mismatch', 'x')
+
+# ---- 3. OOM-Safe Constant-Stack IntrusiveDropQueue in rust-program.term ----
+test 'rust-program emits OOM-safe constant-stack IntrusiveDropQueue for recursive forms and omits it for flat programs'
+  save helper, emit-intrusive-drop-queue-rust()
+  want hold, text-contains(helper, 'pub struct IntrusiveDropQueue<T>')
+  want hold, text-contains(helper, 'pub trait TermIterativeDrop: Sized')
+  want hold, text-contains(helper, 'inline_slots: [Option<T>; 64]')
+  want hold, text-contains(helper, 'self.overflow.try_reserve(1).is_ok()')
+  want hold, text-contains(helper, 'pub fn drain_all(&mut self, root: T)')
+  want hold, text-contains(helper, 'pub fn drop_chain<F>')
+
+  save recursive-lines, make list
+  push(recursive-lines, 'form chain')
+  push(recursive-lines, '  case empty')
+  push(recursive-lines, '  case node')
+  push(recursive-lines, '    link head, like number')
+  push(recursive-lines, '    link tail, like chain')
+  push(recursive-lines, '')
+  push(recursive-lines, 'task chain-length')
+  push(recursive-lines, '  take current, like chain')
+  push(recursive-lines, '  like number')
+  push(recursive-lines, '  sift current')
+  push(recursive-lines, '    case empty')
+  push(recursive-lines, '      back 0')
+  push(recursive-lines, '    case node')
+  push(recursive-lines, '      back add(1, chain-length(tail))')
+
+  host recursive-out, compile-program('tmp/recursive-drop.term', join-lines(recursive-lines))
+  want hold, recursive-out/ok
+  want hold, program-has-recursive-form(recursive-out/program)
+  host recursive-rust, emit-text(recursive-out, 'rust')
+  want hold, text-contains(recursive-rust, 'pub struct IntrusiveDropQueue<T>')
+  want hold, text-contains(recursive-rust, 'try_reserve(1)')
+
+  save flat-lines, make list
+  push(flat-lines, 'form flat-point')
+  push(flat-lines, '  link x, like number')
+  push(flat-lines, '  link y, like number')
+  push(flat-lines, '')
+  push(flat-lines, 'task sum-flat')
+  push(flat-lines, '  take point, like flat-point')
+  push(flat-lines, '  like number')
+  push(flat-lines, '  back add(point/x, point/y)')
+
+  host flat-out, compile-program('tmp/flat-drop.term', join-lines(flat-lines))
+  want hold, flat-out/ok
+  want hold, is-equal(program-has-recursive-form(flat-out/program), false)
+  host flat-rust, emit-text(flat-out, 'rust')
+  want hold, is-equal(text-contains(flat-rust, 'IntrusiveDropQueue'), false)
+
+test 'emitted Rust with IntrusiveDropQueue compiles cleanly with rustc'
+  fork test, is-equal(find-tool('rustc'), '')
+    hold
+      skip 'rustc not installed'
+  save recursive-lines, make list
+  push(recursive-lines, 'form chain')
+  push(recursive-lines, '  case empty')
+  push(recursive-lines, '  case node')
+  push(recursive-lines, '    link head, like number')
+  push(recursive-lines, '    link tail, like chain')
+  push(recursive-lines, '')
+  push(recursive-lines, 'task make-empty')
+  push(recursive-lines, '  like chain')
+  push(recursive-lines, '  back make empty')
+
+  host compiled, compile-program('tmp/rustc-intrusive-drop.term', join-lines(recursive-lines))
+  want hold, compiled/ok
+  host rust-code, emit-text(compiled, 'rust')
+  save folder, temp-folder('term-intrusive-drop-')
+  save rust-file, '{folder}/intrusive_drop.rs'
+  write-file(rust-file, rust-code)
+  save rustc-output
+    run-tool
+      make(list, 'rustc', '--edition', '2021', '--crate-type', 'lib', '-A', 'warnings', '-o', '{folder}/libintrusive_drop.rlib', rust-file)
+  want hold, is-equal(rustc-output, '')
+
+# ---- 4. Adaptive 1 ms CPU Fork Spilling + Real Swift & Kotlin Parallel Lowering ----
+test 'adaptive 1 ms parallel spill policy and Swift, Kotlin, Rust, TypeScript emitters lower cleanly'
+  save policy, default-parallel-spill-policy()
+  want hold, is-equal(policy/spill-threshold-microseconds, 1000)
+  want hold, is-equal(should-spill-parallel-work(1, 5000, policy), false)
+  want hold, is-equal(should-spill-parallel-work(64, 500, policy), false)
+  want hold, should-spill-parallel-work(64, 1000, policy)
+  want hold, should-spill-parallel-work(64, 2500, policy)
+
+  save fact
+    make parallel-walk-fact
+      bind place, 42
+      bind key, 'score-items#0'
+      bind item, 'entry'
+      bind item-type, make none
+      bind index, 'position'
+      bind index-type, make none
+      bind captures, make list
+      bind slots, make list
+      bind raises, make list
+
+  save swift-code, emit-parallel-dispatch(fact, make(swift), policy)
+  want hold, text-contains(swift-code, 'DispatchQueue.concurrentPerform(iterations: workerCount)')
+  want hold, text-contains(swift-code, 'spillThresholdNanoseconds: UInt64 = 1000000')
+  want hold, text-contains(swift-code, 'DispatchTime.now().uptimeNanoseconds')
+
+  save kotlin-code, emit-parallel-dispatch(fact, make(kotlin), policy)
+  want hold, text-contains(kotlin-code, 'ForkJoinPool')
+  want hold, text-contains(kotlin-code, 'pool.invokeAll(tasks)')
+  want hold, text-contains(kotlin-code, 'spillThresholdNanoseconds = 1000000L')
+  want hold, text-contains(kotlin-code, 'System.nanoTime()')
+
+  save rust-code, emit-parallel-dispatch(fact, make(rust), policy)
+  want hold, text-contains(rust-code, 'std::thread::scope')
+  want hold, text-contains(rust-code, 'spill_threshold_microseconds: u128 = 1000')
+
+  save typescript-code, emit-parallel-dispatch(fact, make(typescript), policy)
+  want hold, text-contains(typescript-code, 'Promise.all(tasks)')
+  want hold, text-contains(typescript-code, 'spillThresholdMilliseconds = 1000 / 1000')
+
+# ---- 5. GPU Atomic CAS Error-Word Fail-Stop Protocol in wgsl.term ----
+test 'wgsl emits atomicCompareExchangeWeak error-word fail-stop protocol for guarded AST and Shader IR kernels'
+  save spot, dummy-span()
+  save input-binding
+    make shader-binding
+      bind name, 'input-buffer'
+      bind kind, make storage-read
+      bind group, 0
+      bind binding, 0
+      bind value-type, make(array, bind(element, make(i32)), bind(size, make(none)))
+      bind span, spot
+  save output-binding
+    make shader-binding
+      bind name, 'output-buffer'
+      bind kind, make storage-read-write
+      bind group, 0
+      bind binding, 1
+      bind value-type, make(array, bind(element, make(i32)), bind(size, make(none)))
+      bind span, spot
+  save bindings, make(list, input-binding, output-binding)
+  want hold, is-equal(next-group-zero-binding(bindings), 2)
+
+  save prelude, wgsl-fail-stop-prelude(2)
+  want hold, text-contains(prelude, '@group(0) @binding(2) var<storage, read_write> term_error_code: atomic<u32>;')
+  want hold, text-contains(prelude, 'atomicCompareExchangeWeak(&term_error_code, 0u, code)')
+  want hold, text-contains(prelude, 'fn term_has_error() -> bool')
+  want hold, text-contains(prelude, 'fn term_safe_divide_i32(')
+  want hold, text-contains(prelude, 'fn term_check_bounds(')
+
+  # Build a Shader IR compute kernel containing division and an output write
+  save idx-ref, make(var-ref, bind(name, 'index'), bind(span, spot))
+  save div-expr
+    make binary
+      bind op, make divide
+      bind left, make(int-lit, bind(value, 100), bind(unsigned, false), bind(span, spot))
+      bind right, make(index, bind(target, make(var-ref, bind(name, 'input-buffer'), bind(span, spot))), bind(index, idx-ref), bind(span, spot))
+      bind span, spot
+  save write-stmt
+    make assign
+      bind target, make(index, bind(target, make(var-ref, bind(name, 'output-buffer'), bind(span, spot))), bind(index, idx-ref), bind(span, spot))
+      bind op, make set
+      bind value, div-expr
+      bind span, spot
+  save id-param
+    make shader-param
+      bind name, 'global-id'
+      bind value-type, make uvec3
+      bind slot, make(some, make(builtin, bind(name, make(global-invocation-id))))
+      bind span, spot
+  save idx-decl
+    make var-decl
+      bind name, 'index'
+      bind mutable, false
+      bind value-type, make(some, make(u32))
+      bind init, make(field, bind(target, make(var-ref, bind(name, 'global-id'), bind(span, spot))), bind(name, 'x'), bind(span, spot))
+      bind span, spot
+  save compute-entry
+    make shader-function
+      bind name, 'safe-kernel'
+      bind stage, make(some, make(compute, bind(workgroup-x, 64), bind(workgroup-y, 1), bind(workgroup-z, 1)))
+      bind params, make(list, id-param)
+      bind inputs, make list
+      bind outputs, make list
+      bind return-type, make void-type
+      bind return-slot, make none
+      bind body, make(list, idx-decl, write-stmt)
+      bind span, spot
+  save module
+    make shader-module
+      bind structs, make list
+      bind bindings, bindings
+      bind functions, make list
+      bind entrypoints, make(list, compute-entry)
+      bind diagnostics, make list
+
+  want hold, shader-needs-fail-stop(module)
+  save guarded-ir, emit-wgsl-from-shader-ir-guarded(module)
+  want hold, guarded-ir/ok
+  want hold, text-contains(guarded-ir/code, '@group(0) @binding(2) var<storage, read_write> term_error_code: atomic<u32>;')
+  want hold, text-contains(guarded-ir/code, 'atomicCompareExchangeWeak(&term_error_code, 0u, code)')
+  want hold, text-contains(guarded-ir/code, 'if (term_has_error()) {')
+  want hold, text-contains(guarded-ir/code, 'term_safe_divide_i32(')
+  want hold, text-contains(guarded-ir/code, 'if (!term_has_error()) {')
+
+  # AST path (`emit-wgsl-guarded`) with integer division
+  save wgsl-lines, make list
+  push(wgsl-lines, 'task safe-ratio')
+  push(wgsl-lines, '  take top, like number')
+  push(wgsl-lines, '  take bottom, like number')
+  push(wgsl-lines, '  like number')
+  push(wgsl-lines, '  back divide(top, bottom)')
+
+  host wgsl-compiled, compile-program('tmp/wgsl-guarded.term', join-lines(wgsl-lines))
+  want hold, wgsl-compiled/ok
+  save guarded-ast, emit-wgsl-guarded(wgsl-compiled/program)
+  want hold, text-contains(guarded-ast, 'atomicCompareExchangeWeak(&term_error_code, 0u, code)')
+  want hold, text-contains(guarded-ast, 'term_safe_divide_i32(top, bottom)')
