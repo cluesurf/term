@@ -1,0 +1,228 @@
+# Node WebSocket server transport wrapping the battle-tested `ws` package
+# (`WebSocketServer({ noServer: true })`) hooked to `node:http`'s `'upgrade'`
+# event. Zero hand-rolled RFC 6455 binary framing.
+load ../../http
+  find request
+
+load ../../websocket
+  find websocket-socket
+  find websocket-handler
+  find make-websocket-socket
+  find find-websocket-handler
+  find dispatch-websocket-open
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+
+load @term/base/list
+  find list
+
+load @term/base/hash
+  find hash
+
+# Load `ws` lazily via `node:module` `createRequire` and attach a noServer
+# `WebSocketServer` to `http-server`'s `'upgrade'` event.
+bind node-attach-ws-upgrade
+  take http-server, like dynamic
+  take on-upgrade
+    like task
+      take incoming, like dynamic
+      take raw-socket, like dynamic
+      take head, like dynamic
+      take wss, like dynamic
+      like void
+  like void
+  case node
+    text '((srv: any, onUpgrade: (req: any, sock: any, head: any, wss: any) => void): void => \{ let wss: any = null; const ensureWss = () => \{ if (wss) return wss; const mod = process.getBuiltinModule(\'node:module\') as typeof import(\'node:module\'); const req = mod.createRequire(import.meta.url); let wsPkg: any; try \{ wsPkg = req(\'ws\'); \} catch \{ throw new Error("WebSocket server on Node requires the \'ws\' package (install with: pnpm add ws)"); \} const WssCtor = wsPkg.WebSocketServer ?? wsPkg.default?.WebSocketServer; if (typeof WssCtor !== \'function\') \{ throw new Error("The \'ws\' package did not expose WebSocketServer"); \} wss = new WssCtor(\{ noServer: true \}); return wss; \}; srv.on(\'upgrade\', (req: any, socket: any, head: any) => \{ try \{ onUpgrade(req, socket, head, ensureWss()); \} catch (err) \{ try \{ socket.write(\'HTTP/1.1 500 Internal Server Error\\r\\nConnection: close\\r\\n\\r\\n\'); socket.destroy(); \} catch \{\} \} \}); \})($http-server, $on-upgrade)'
+
+bind node-ws-reject-upgrade
+  take raw-socket, like dynamic
+  take status, like number
+  take reason, like text
+  like void
+  case node
+    text '((sock: any, status: number, reason: string): void => \{ try \{ sock.write(`HTTP/1.1 $\{status\} $\{reason\}\\r\\nConnection: close\\r\\n\\r\\n`); sock.destroy(); \} catch \{\} \})($raw-socket, $status, $reason)'
+
+bind node-ws-incoming-url, take incoming, like dynamic
+  like dynamic
+  case node
+    text '((incoming: \{ url?: string; headers: \{ host?: string \} \}): URL => \{ const path = incoming.url || \'/\'; return /^https?:\\/\\//.test(path) ? new URL(path) : new URL(`http://$\{incoming.headers.host || \'localhost\'\}$\{path\}`); \})($incoming)'
+
+bind node-ws-url-path, take url, like dynamic
+  like text
+  case node
+    text '($url as URL).pathname'
+
+bind node-ws-url-query, take url, like dynamic
+  like hash
+    like text
+    like text
+  case node
+    text 'new Map(($url as URL).searchParams)'
+
+bind node-ws-incoming-headers, take incoming, like dynamic
+  like hash
+    like text
+    like text
+  case node
+    text '((raw: string[]): Map<string, string> => \{ const headers = new Headers(); for (let at = 0; at < raw.length; at += 2) \{ if (!raw[at]!.startsWith(\':\')) headers.append(raw[at]!, raw[at + 1]!); \} const out = new Map<string, string>(); headers.forEach((value, name) => out.set(name.toLowerCase(), value)); return out; \})(($incoming as \{ rawHeaders?: string[] \}).rawHeaders ?? [])'
+
+bind node-ws-handle-upgrade
+  take wss, like dynamic
+  take incoming, like dynamic
+  take raw-socket, like dynamic
+  take head, like dynamic
+  take on-accepted
+    like task
+      take ws, like dynamic
+      like void
+  like void
+  case node
+    text '($wss as any).handleUpgrade($incoming, $raw-socket, $head, (ws: any) => \{ ws.binaryType = \'arraybuffer\'; $on-accepted(ws); \})'
+
+bind node-ws-send-text, take ws, like dynamic
+  take data, like text
+  like void
+  case node
+    text '((ws: any, data: string): void => \{ if (ws && ws.readyState === 1) ws.send(data); \})($ws, $data)'
+
+bind node-ws-send-bytes, take ws, like dynamic
+  take data, like bytes
+  like void
+  case node
+    text '((ws: any, data: Uint8Array): void => \{ if (ws && ws.readyState === 1) ws.send(data); \})($ws, $data)'
+
+bind node-ws-close, take ws, like dynamic
+  take code, like number
+  take reason, like text
+  like void
+  case node
+    text '((ws: any, code: number, reason: string): void => \{ if (ws && typeof ws.close === \'function\') \{ try \{ ws.close(code, reason); \} catch \{\} \} \})($ws, $code, $reason)'
+
+bind node-ws-wire-events
+  take ws, like dynamic
+  take on-text
+    like task
+      take data, like text
+      like void
+  take on-bin
+    like task
+      take data, like bytes
+      like void
+  take on-closed
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  take on-err
+    like task
+      take message, like text
+      like void
+  like void
+  case node
+    text '((ws: any, onText: (d: string) => void, onBin: (d: Uint8Array) => void, onClosed: (c: number, r: string) => void, onErr: (m: string) => void): void => \{ ws.on(\'message\', (data: any, isBinary: boolean) => \{ if (isBinary) \{ if (data instanceof ArrayBuffer) \{ onBin(new Uint8Array(data)); \} else if (ArrayBuffer.isView(data)) \{ onBin(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)); \} else \{ onBin(new Uint8Array(Buffer.from(data))); \} \} else \{ onText(typeof data === \'string\' ? data : Buffer.from(data).toString(\'utf8\')); \} \}); ws.on(\'close\', (code: number, reason: any) => \{ const text = Buffer.isBuffer(reason) ? reason.toString(\'utf8\') : String(reason ?? \'\'); onClosed(Number(code ?? 1000), text); \}); ws.on(\'error\', (err: any) => \{ onErr(String(err?.message ?? err ?? \'websocket error\')); \}); \})($ws, $on-text, $on-bin, $on-closed, $on-err)'
+
+# Wrap an accepted Node `ws` socket in a Term `websocket-socket`, wire events, and
+# fire `upgrade`'s `on-open` callbacks.
+task accept-node-websocket
+  take upgrade, like websocket-handler
+  take req, like request
+  take raw-ws, like dynamic
+
+  like websocket-socket
+
+  save sock
+    call make-websocket-socket
+      bind path, read req/path
+      bind dock, read raw-ws
+      bind send-text-fn
+        task send-t
+          take data, like text
+          like void
+          call node-ws-send-text, read(raw-ws), read data
+      bind send-bytes-fn
+        task send-b
+          take data, like bytes
+          like void
+          call node-ws-send-bytes, read(raw-ws), read data
+      bind close-fn
+        task do-close
+          take code, like number
+          take reason, like text
+          like void
+          call node-ws-close, read(raw-ws), read(code), read reason
+  call node-ws-wire-events
+    bind ws, read raw-ws
+    bind on-text
+      task handle-text
+        take data, like text
+        like void
+        call dispatch-websocket-message, read(sock), read data
+    bind on-bin
+      task handle-bin
+        take data, like bytes
+        like void
+        call dispatch-websocket-binary, read(sock), read data
+    bind on-closed
+      task handle-close
+        take code, like number
+        take reason, like text
+        like void
+        call dispatch-websocket-close, read(sock), read(code), read reason
+    bind on-err
+      task handle-err
+        take message, like text
+        like void
+        call dispatch-websocket-error, read(sock), read message
+  call dispatch-websocket-open, read(upgrade), read(sock), read req
+  send back, read sock
+
+# Attach WebSocket upgrade routing for `handlers` onto a `node:http` `http-server`.
+task attach-websocket-upgrade
+  take http-server, like dynamic
+  take handlers, like list, like websocket-handler
+
+  like void
+
+  call node-attach-ws-upgrade
+    bind http-server, read http-server
+    bind on-upgrade
+      task handle-upgrade
+        take incoming, like dynamic
+        take raw-socket, like dynamic
+        take head, like dynamic
+        take wss, like dynamic
+
+        like void
+
+        save url, call node-ws-incoming-url, read incoming
+        save path, call node-ws-url-path, read url
+        save matched, call find-websocket-handler, read(handlers), read path
+
+        fork case, read matched
+          case some
+            save req
+              make request
+                bind method, text 'GET'
+                bind path, read path
+                bind body, text ''
+                bind headers, call node-ws-incoming-headers, read incoming
+                bind query, call node-ws-url-query, read url
+            save handler, read matched/value
+            call node-ws-handle-upgrade
+              bind wss, read wss
+              bind incoming, read incoming
+              bind raw-socket, read raw-socket
+              bind head, read head
+              bind on-accepted
+                task on-ws
+                  take raw-ws, like dynamic
+                  like void
+                  save accepted, call accept-node-websocket, read(handler), read(req), read raw-ws
+                  read accepted
+          case none
+            call node-ws-reject-upgrade
+              bind raw-socket, read raw-socket
+              bind status, code 404
+              bind reason, text 'Not Found'

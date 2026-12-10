@@ -1,0 +1,868 @@
+# Native Rust SSR HTML runtime: per-request `tokio::task_local!` render scope
+# (mirroring Node's `AsyncLocalStorage` for title, meta tags, HTTP status, proxy
+# target, initial hydration JSON, stylesheets, and pending Suspense boundaries),
+# plus XSS-safe HTML element, attribute, text, JSON-in-script, and Suspense
+# template serialization over the in-memory DOM (`../memory/view`).
+load @term/base/list
+  find list
+  find push
+  find join
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find starts-with
+  find split
+
+load ../memory/view
+  find view
+  find memory-element
+  find memory-pair
+
+# One meta tag name/content pair for the per-request SSR stash.
+form rust-page-pair
+  link name, like text
+  link value, like text
+
+# One pending async SSR Suspense boundary registered during initial render.
+form rust-suspense-boundary
+  link id, like number
+  link resolve
+    like task
+      mark async
+      like text
+      halt exception
+  link on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+
+# Per-request SSR stash scoped via `tokio::task_local!` inside `with-render-scope`,
+# falling back to `fallback-stash` when invoked outside a scope (e.g. unit tests).
+form rust-html-stash
+  mark shared
+  link title, like maybe, like text
+  link meta, like list, like rust-page-pair
+  link proxy, like text
+  link status, like maybe, like number
+  link data, like text
+  link stylesheets, like list, like text
+  link next-suspense-id, like number
+  link pending-boundaries, like list, like rust-suspense-boundary
+
+# Process-wide configured stylesheets.
+form rust-html-memo
+  mark shared
+  link default-stylesheets, like list, like text
+
+task make-rust-stash
+  mark private
+
+  like rust-html-stash
+
+  send back
+    make rust-html-stash
+      bind title, make none
+      bind meta, make list
+      bind proxy, text ''
+      bind status, make none
+      bind data, text ''
+      bind stylesheets, make list
+      bind next-suspense-id, code 0
+      bind pending-boundaries, make list
+
+host fallback-stash, call make-rust-stash
+
+host rust-memo
+  make rust-html-memo
+    bind default-stylesheets, make list
+
+# ---- Tokio task_local! render scope bindings ----
+# Declare one `'static` `tokio::task::LocalKey` for per-request render isolation
+# across `.await` points on Rust (`LocalSet` + `Rc` safe because `LocalKey`
+# requires only `T: 'static`, not `Send`). Includes a `case node` mirror so
+# cross-env route compilation tests (`route-host-view`) typecheck cleanly.
+bind make-rust-render-storage, like dynamic
+  case rust
+    text '\{ tokio::task_local! \{ static __TERM_RUST_HTML_SCOPE: std::rc::Rc<dyn std::any::Any>; \} let key: &\'static tokio::task::LocalKey<std::rc::Rc<dyn std::any::Any>> = &__TERM_RUST_HTML_SCOPE; std::rc::Rc::new(key) as std::rc::Rc<dyn std::any::Any> \}'
+  case node
+    text '(() => \{ const hooks = process.getBuiltinModule(\'node:async_hooks\') as \{ AsyncLocalStorage?: new <T>() => \{ getStore(): T | undefined; run<R>(store: T, fn: () => R): R \} \}; const g = globalThis as Record<string, unknown>; if (!g.__term_rust_html_render_scope && hooks && typeof hooks.AsyncLocalStorage === \'function\') \{ g.__term_rust_html_render_scope = new hooks.AsyncLocalStorage(); \} return g.__term_rust_html_render_scope ?? null; \})()'
+
+bind rust-storage-stash, take storage, like dynamic
+  take fallback, like rust-html-stash
+  like rust-html-stash
+  case rust
+    text '\{ fn __term_read_scope<T: Clone + \'static>(storage: &std::rc::Rc<dyn std::any::Any>, fallback: T) -> T \{ if let Some(key) = storage.downcast_ref::<&\'static tokio::task::LocalKey<std::rc::Rc<dyn std::any::Any>>>() \{ if let Ok(Some(val)) = key.try_with(|cell| cell.downcast_ref::<T>().cloned()) \{ return val; \} \} fallback \} __term_read_scope(&($storage), ($fallback).clone()) \}'
+  case node
+    text '(($storage && typeof $storage.getStore === \'function\' ? $storage.getStore() : undefined) ?? $fallback)'
+
+bind rust-run-in-scope, mark async
+  take storage, like dynamic
+  take scope, like rust-html-stash
+  take work, like dynamic
+  like dynamic
+  case rust
+    text '\{ async fn __term_run_scope<T: \'static, R: \'static>(storage: std::rc::Rc<dyn std::any::Any>, scope: T, fut: std::pin::Pin<Box<dyn std::future::Future<Output = R>>>) -> std::rc::Rc<dyn std::any::Any> \{ let out = if let Some(key) = storage.downcast_ref::<&\'static tokio::task::LocalKey<std::rc::Rc<dyn std::any::Any>>>() \{ key.scope(std::rc::Rc::new(scope) as std::rc::Rc<dyn std::any::Any>, fut).await \} else \{ fut.await \}; std::rc::Rc::new(out) as std::rc::Rc<dyn std::any::Any> \} __term_run_scope(($storage).clone(), ($scope).clone(), ($work)()) \}'
+  case node
+    text '($storage && typeof $storage.run === \'function\' ? $storage.run($scope, $work) : $work())'
+
+bind rust-env-var, take name, like text
+  like text
+  case rust
+    text 'std::env::var(($name).as_str()).unwrap_or_default()'
+  case node
+    text '(process.env[$name] ?? \'\')'
+
+bind rust-indent, take depth, like number
+  like text
+  case rust
+    text '"  ".repeat(($depth).max(0) as usize)'
+  case node
+    text '\'  \'.repeat(Math.max(0, $depth))'
+
+# XSS-safe HTML text escaper (`&`, `<`, `>`).
+bind rust-escape-text, take value, like text
+  like text
+  case rust
+    text '\{ let raw: &str = ($value).as_str(); let mut out = String::with_capacity(raw.len()); for ch in raw.chars() \{ match ch \{ \'&\' => out.push_str("&amp;"), \'<\' => out.push_str("&lt;"), \'>\' => out.push_str("&gt;"), _ => out.push(ch) \} \} out \}'
+  case node
+    text 'String($value ?? \'\').replace(/&/g, \'&amp;\').replace(/</g, \'&lt;\').replace(/>/g, \'&gt;\')'
+
+# XSS-safe HTML attribute escaper (`&`, `"`, `<`, `>`).
+bind rust-escape-attribute, take value, like text
+  like text
+  case rust
+    text '\{ let raw: &str = ($value).as_str(); let mut out = String::with_capacity(raw.len()); for ch in raw.chars() \{ match ch \{ \'&\' => out.push_str("&amp;"), \'"\' => out.push_str("&quot;"), \'<\' => out.push_str("&lt;"), \'>\' => out.push_str("&gt;"), _ => out.push(ch) \} \} out \}'
+  case node
+    text 'String($value ?? \'\').replace(/&/g, \'&amp;\').replace(/"/g, \'&quot;\').replace(/</g, \'&lt;\').replace(/>/g, \'&gt;\')'
+
+# Escape serialized JSON for safe embedding inside `<script type="application/json">`
+# so `</script>`, `<!--`, `&`, and JS line separators U+2028/U+2029 can never break out.
+bind rust-escape-script-json, take value, like text
+  like text
+  case rust
+    text '\{ let raw: &str = ($value).as_str(); let mut out = String::with_capacity(raw.len()); for ch in raw.chars() \{ match ch \{ \'<\' => out.push_str("\\\\u003c"), \'>\' => out.push_str("\\\\u003e"), \'&\' => out.push_str("\\\\u0026"), \'\\u\{2028\}\' => out.push_str("\\\\u2028"), \'\\u\{2029\}\' => out.push_str("\\\\u2029"), _ => out.push(ch) \} \} out \}'
+  case node
+    text 'String($value ?? \'\').replace(/</g, \'\\\\u003c\').replace(/>/g, \'\\\\u003e\').replace(/&/g, \'\\\\u0026\').split(String.fromCharCode(0x2028)).join(\'\\\\u2028\').split(String.fromCharCode(0x2029)).join(\'\\\\u2029\')'
+
+# Neutralize `</template`, `</script`, and `<script` tags (case-insensitively) inside
+# Suspense resolution chunks so untrusted fragments cannot escape `<template id="term-r-N">`.
+bind rust-sanitize-template-html, take value, like text
+  like text
+  case rust
+    text '\{ let src: &str = ($value).as_str(); let bytes = src.as_bytes(); let len = bytes.len(); let mut out = String::with_capacity(len); let mut i = 0usize; while i < len \{ if bytes[i] == b\'<\' \{ let mut j = i + 1; while j < len && bytes[j].is_ascii_whitespace() \{ j += 1; \} if j < len && bytes[j] == b\'/\' \{ let mut k = j + 1; while k < len && bytes[k].is_ascii_whitespace() \{ k += 1; \} if k + 8 <= len && bytes[k..k + 8].eq_ignore_ascii_case(b"template") \{ out.push_str("&lt;/template"); i = k + 8; continue; \} if k + 6 <= len && bytes[k..k + 6].eq_ignore_ascii_case(b"script") \{ out.push_str("&lt;/script"); i = k + 6; continue; \} \} else if j + 6 <= len && bytes[j..j + 6].eq_ignore_ascii_case(b"script") \{ let next_ok = j + 6 == len || bytes[j + 6].is_ascii_whitespace() || bytes[j + 6] == b\'>\' || bytes[j + 6] == b\'/\'; if next_ok \{ out.push_str("&lt;script"); i = j + 6; continue; \} \} \} let ch = src[i..].chars().next().unwrap(); out.push(ch); i += ch.len_utf8(); \} out \}'
+  case node
+    text 'String($value ?? \'\').replace(/<\\s*\\/\\s*template/gi, \'&lt;/template\').replace(/<\\s*\\/\\s*script/gi, \'&lt;/script\').replace(/<\\s*script(?=\\s|>|\\/)/gi, \'&lt;script\')'
+
+host render-storage, call make-rust-render-storage
+
+task current-stash
+  like rust-html-stash
+
+  send back, call rust-storage-stash, read(render-storage), read fallback-stash
+
+# Run async `work` inside an isolated per-request `tokio::task_local!` render scope.
+task with-render-scope
+  mark async
+  head r
+
+  take work
+    like task
+      mark async
+      like r
+
+  like r
+
+  send back
+    call rust-run-in-scope
+      read render-storage
+      call make-rust-stash
+      read work
+      wait true
+
+task is-production
+  mark private
+
+  like boolean
+
+  send back
+    call is-equal
+      call rust-env-var, text 'NODE_ENV'
+      text 'production'
+
+task pretty-wanted
+  mark private
+
+  like boolean
+
+  save mode, call rust-env-var, text 'TERM_HTML'
+
+  fork test
+    hook test, call is-equal, read(mode), text 'pretty'
+    hook hold
+      send back, true
+  fork test
+    hook test, call is-equal, read(mode), text 'compact'
+    hook hold
+      send back, false
+  send back, call not, call is-production
+
+# ---- Per-request stash API ----
+task stash-title
+  take title, like text
+
+  save active, call current-stash
+  save active/title, make some, bind value, read title
+
+task stash-meta
+  take name, like text
+  take content, like text
+
+  save active, call current-stash
+  save kept, make list
+  save found, false
+
+  walk list, read active/meta
+    hook next
+      take site, name entry
+      fork test
+        hook test
+          call and
+            call not, read found
+            call is-equal, read(entry/name), read name
+        hook hold
+          save found, true
+          call push
+            bind list, read kept
+            bind item
+              make rust-page-pair
+                bind name, read name
+                bind value, read content
+        hook miss
+          call push
+            bind list, read kept
+            bind item, read entry
+  fork test
+    hook test, call not, read found
+    hook hold
+      call push
+        bind list, read kept
+        bind item
+          make rust-page-pair
+            bind name, read name
+            bind value, read content
+  save active/meta, read kept
+
+task reset-meta
+  save active, call current-stash
+  save active/title, make none
+  save active/meta, make list
+  save active/data, text ''
+  save active/stylesheets, make list
+
+task set-initial-data
+  take json-text, like text
+
+  save active, call current-stash
+  save active/data, read json-text
+
+task stash-proxy
+  take url, like text
+
+  save active, call current-stash
+  save active/proxy, read url
+
+task take-proxy
+  like text
+
+  save active, call current-stash
+  save url, read active/proxy
+  save active/proxy, text ''
+  send back, read url
+
+task stash-status
+  take code, like number
+
+  save active, call current-stash
+  save active/status, make some, bind value, read code
+
+task take-status
+  like number
+
+  save active, call current-stash
+  save code, code 200
+  save status, read active/status
+
+  fork case, read status
+    case some
+      save code, read status/value
+    case none
+      read code
+  save active/status, make none
+  send back, read code
+
+# ---- Multi-stylesheet support ----
+task register-stylesheet
+  take href, like text
+
+  fork test
+    hook test
+      call and
+        call is-unequal, read(href), text ''
+        call not, call contains, read(rust-memo/default-stylesheets), read href
+    hook hold
+      call push
+        bind list, read rust-memo/default-stylesheets
+        bind item, read href
+
+task clear-registered-stylesheets
+  save rust-memo/default-stylesheets, make list
+
+task add-stylesheet
+  take href, like text
+
+  save active, call current-stash
+  fork test
+    hook test
+      call and
+        call is-unequal, read(href), text ''
+        call not, call contains, read(active/stylesheets), read href
+    hook hold
+      call push
+        bind list, read active/stylesheets
+        bind item, read href
+
+task set-stylesheets
+  take hrefs, like list, like text
+
+  save active, call current-stash
+  save next, like list, like text
+    make list
+  walk list, read hrefs
+    hook next
+      take site, name href
+      fork test
+        hook test
+          call and
+            call is-unequal, read(href), text ''
+            call not, call contains, read(next), read href
+        hook hold
+          call push
+            bind list, read next
+            bind item, read href
+  save active/stylesheets, read next
+
+task resolve-stylesheet-href
+  take entry, like text
+
+  like text
+
+  fork test
+    hook test
+      call or
+        call starts-with, read(entry), text '/'
+        call or
+          call starts-with, read(entry), text 'http://'
+          call starts-with, read(entry), text 'https://'
+    hook hold
+      send back, read entry
+  send back, text '/base/{entry}'
+
+task active-stylesheet-tags
+  like list, like text
+
+  save active, call current-stash
+  save hrefs, like list, like text
+    make list
+  walk list, read rust-memo/default-stylesheets
+    hook next
+      take site, name entry
+      fork test
+        hook test, call not, call contains, read(hrefs), read entry
+        hook hold
+          call push
+            bind list, read hrefs
+            bind item, read entry
+  walk list, read active/stylesheets
+    hook next
+      take site, name entry
+      fork test
+        hook test, call not, call contains, read(hrefs), read entry
+        hook hold
+          call push
+            bind list, read hrefs
+            bind item, read entry
+  fork test
+    hook test, call is-equal, read(hrefs/length), code 0
+    hook hold
+      call push
+        bind list, read hrefs
+        bind item, text '/base/style/look.css'
+  save out, like list, like text
+    make list
+  walk list, read hrefs
+    hook next
+      take site, name entry
+      save resolved, call resolve-stylesheet-href, read entry
+      call push
+        bind list, read out
+        bind item
+          text '<link rel="stylesheet" href="{rust-escape-attribute(resolved)}">'
+  send back, read out
+
+# ---- Public escapers & XSS-safe DOM serializer ----
+task escape-text
+  take raw, like text
+
+  like text
+
+  send back, call rust-escape-text, read raw
+
+task escape-attribute
+  take raw, like text
+
+  like text
+
+  send back, call rust-escape-attribute, read raw
+
+task escape-script-json
+  take raw, like text
+
+  like text
+
+  send back, call rust-escape-script-json, read raw
+
+task sanitize-template-html
+  take raw, like text
+
+  like text
+
+  send back, call rust-sanitize-template-html, read raw
+
+host void-tags
+  make list
+    text 'area'
+    text 'base'
+    text 'br'
+    text 'col'
+    text 'embed'
+    text 'hr'
+    text 'img'
+    text 'input'
+    text 'link'
+    text 'meta'
+    text 'param'
+    text 'source'
+    text 'track'
+    text 'wbr'
+
+task is-void
+  take tag, like text
+
+  like boolean
+
+  walk list, read void-tags
+    hook next
+      take site, name item
+      fork test
+        hook test, call is-equal, read(item), read tag
+        hook hold
+          send back, true
+  send back, false
+
+task open-tag
+  take element, like memory-element
+
+  like text
+
+  save class-attr, text ''
+
+  fork test
+    hook test, call is-above, read(element/classes/length), code 0
+    hook hold
+      save class-attr
+        text ' class="{rust-escape-attribute(join(element/classes, ' '))}"'
+  save style-attr, text ''
+
+  fork test
+    hook test, call is-above, read(element/styles/length), code 0
+    hook hold
+      save style-parts, like list, like text
+        make list
+      walk list, read element/styles
+        hook next
+          take site, name entry
+          call push
+            bind list, read style-parts
+            bind item, text '{entry/name}:{entry/value}'
+      save style-attr
+        text ' style="{rust-escape-attribute(join(style-parts, ';'))}"'
+  save attrs, text ''
+
+  walk list, read element/attributes
+    hook next
+      take site, name attr
+      save attrs
+        text '{attrs} {attr/name}="{rust-escape-attribute(attr/value)}"'
+  send back, text '<{element/tag}{class-attr}{style-attr}{attrs}>'
+
+task compact-node
+  mark roam
+  take element, like memory-element
+
+  like text
+
+  fork test
+    hook test, call is-equal, read(element/tag), text ''
+    hook hold
+      send back, call rust-escape-text, read element/text
+  save open, call open-tag, read element
+
+  fork test
+    hook test, call is-void, read element/tag
+    hook hold
+      send back, read open
+  save inner, like list, like text
+    make list
+  walk list, read element/children
+    hook next
+      take site, name child
+      call push
+        bind list, read inner
+        bind item, call compact-node, read child/handle
+  send back, text '{open}{join(inner, '')}</{element/tag}>'
+
+task pretty-node
+  mark roam
+  take element, like memory-element
+  take depth, like number
+
+  like text
+
+  fork test
+    hook test, call is-equal, read(element/tag), text ''
+    hook hold
+      send back, call rust-escape-text, read element/text
+  save pad, call rust-indent, read depth
+  save open, call open-tag, read element
+
+  fork test
+    hook test, call is-void, read element/tag
+    hook hold
+      send back, text '{pad}{open}'
+  fork test
+    hook test, call is-equal, read(element/children/length), code 0
+    hook hold
+      send back, text '{pad}{open}</{element/tag}>'
+  save inline, false
+
+  walk list, read element/children
+    hook next
+      take site, name child
+      fork test
+        hook test, call is-equal, read(child/handle/tag), text ''
+        hook hold
+          save inline, true
+          halt
+  fork test
+    hook test, read inline
+    hook hold
+      save inner, like list, like text
+        make list
+      walk list, read element/children
+        hook next
+          take site, name child
+          call push
+            bind list, read inner
+            bind item, call compact-node, read child/handle
+      send back, text '{pad}{open}{join(inner, '')}</{element/tag}>'
+  save lines, like list, like text
+    make list
+  walk list, read element/children
+    hook next
+      take site, name child
+      call push
+        bind list, read lines
+        bind item
+          call pretty-node, read(child/handle), call add, read(depth), code 1
+  send back, text '{pad}{open}\n{join(lines, '\n')}\n{pad}</{element/tag}>'
+
+task serialize-node
+  take element, like memory-element
+
+  like text
+
+  fork test
+    hook test, call pretty-wanted
+    hook hold
+      send back, call pretty-node, read(element), code 0
+  send back, call compact-node, read element
+
+task serialize-view
+  take node, like view
+
+  like text
+
+  send back, call serialize-node, read node/handle
+
+# ---- Streaming SSR Suspense boundaries ----
+task register-suspense-boundary
+  take resolve
+    like task
+      mark async
+      like text
+      halt exception
+  take on-error
+    like task
+      take message, like text
+      like text
+      halt exception
+
+  like number
+
+  save active, call current-stash
+  save next-id, call add, read(active/next-suspense-id), code 1
+  save active/next-suspense-id, read next-id
+
+  call push
+    bind list, read active/pending-boundaries
+    bind item
+      make rust-suspense-boundary
+        bind id, read next-id
+        bind resolve, read resolve
+        bind on-error, read on-error
+  send back, read next-id
+
+task suspense-placeholder
+  take id, like number
+  take fallback-html, like text
+
+  like text
+
+  send back
+    text '<template id="term-s-{id}"></template><div id="term-b-{id}" data-term-suspense="pending">{fallback-html}</div>'
+
+task suspense-swap-chunk
+  take id, like number
+  take resolved-html, like text
+
+  like text
+
+  save safe-html, call sanitize-template-html, read resolved-html
+
+  send back
+    text '<template id="term-r-{id}">{safe-html}</template><script>(function()\{var r=document.getElementById("term-r-{id}"),b=document.getElementById("term-b-{id}"),s=document.getElementById("term-s-{id}");if(r&&b&&b.parentNode)\{b.replaceWith(r.content);r.remove();if(s)s.remove();\}\})()</script>'
+
+task has-suspense-boundaries
+  like boolean
+
+  save active, call current-stash
+  send back, call is-above, read(active/pending-boundaries/length), code 0
+
+task take-suspense-boundaries
+  like list, like rust-suspense-boundary
+
+  save active, call current-stash
+  save out, read active/pending-boundaries
+  save active/pending-boundaries, make list
+  save active/next-suspense-id, code 0
+  send back, read out
+
+# ---- EventSource /__hmr dev hook + document shell ----
+task hmr-client-script
+  like text
+
+  send back
+    text '<script>(function()\{var es,delay=500,timer,dead=false;function rmErr()\{var el=document.getElementById("__term_hmr_error__");if(el&&el.parentNode)el.parentNode.removeChild(el);\}function showErr(msg)\{rmErr();var box=document.createElement("div");box.id="__term_hmr_error__";box.setAttribute("role","alert");box.style.cssText="position:fixed;inset:16px;z-index:2147483647;background:#18181b;color:#fafafa;padding:20px;border-radius:4px;overflow:auto;font:13px/1.5 ui-monospace,monospace;white-space:pre-wrap";var btn=document.createElement("button");btn.type="button";btn.textContent="Dismiss";btn.style.cssText="float:right;background:#27272a;color:#fafafa;border:0;padding:4px 10px;border-radius:4px;cursor:pointer";btn.onclick=rmErr;var pre=document.createElement("pre");pre.style.margin="0";pre.textContent=String(msg||"Build error");box.appendChild(btn);box.appendChild(pre);(document.body||document.documentElement).appendChild(box);\}function swapCss(href,ver)\{var links=document.querySelectorAll("link[rel=stylesheet]");var bust=encodeURIComponent(String(ver||Date.now()));for(var i=0;i<links.length;i++)\{var link=links[i];var cur=link.getAttribute("href")||"";var base=cur.split("?")[0];if(href&&base!==href&&cur!==href&&!base.endsWith(href))continue;var next=link.cloneNode();next.setAttribute("href",base+"?v="+bust);next.onload=(function(old)\{return function()\{if(old.parentNode)old.parentNode.removeChild(old);\}\})(link);link.parentNode.insertBefore(next,link.nextSibling);\}\}function handle(type,raw)\{var data=raw;if(typeof raw==="string")\{try\{data=JSON.parse(raw);\}catch(e)\{data=\{message:raw\};\}\}var kind=type||(data&&data.type)||"";if(kind==="css-update")\{rmErr();swapCss(data&&data.href,data&&data.version);\}else if(kind==="error")\{showErr((data&&data.message)||raw);\}else if(kind==="clear-error")\{rmErr();\}else if(kind==="reload")\{location.reload();\}\}function connect()\{if(dead||typeof EventSource!=="function")return;try\{es=new EventSource("/__hmr");\}catch(e)\{schedule();return;\}es.onopen=function()\{delay=500;\};es.onmessage=function(ev)\{handle("",ev.data);\};es.addEventListener("css-update",function(ev)\{handle("css-update",ev.data);\});es.addEventListener("error",function(ev)\{if(ev&&typeof ev.data==="string"&&ev.data)handle("error",ev.data);\});es.addEventListener("clear-error",function()\{handle("clear-error","");\});es.addEventListener("reload",function()\{handle("reload","");\});es.onerror=function()\{if(es)\{try\{es.close();\}catch(e)\{\}es=null;\}schedule();\};\}function schedule()\{if(dead||timer)return;timer=setTimeout(function()\{timer=null;connect();\},delay);delay=Math.min(5000,delay*2);\}window.addEventListener("beforeunload",function()\{dead=true;if(timer)clearTimeout(timer);if(es)try\{es.close();\}catch(e)\{\}\});connect();\})()</script>'
+
+task dev-reload-script
+  like text
+
+  fork test
+    hook test, call not, call is-production
+    hook hold
+      send back, call hmr-client-script
+  send back, text ''
+
+task meta-tag
+  take name, like text
+  take content, like text
+
+  like text
+
+  save attribute, text 'name'
+
+  fork test
+    hook test
+      call or
+        call starts-with, read(name), text 'og:'
+        call starts-with, read(name), text 'article:'
+    hook hold
+      save attribute, text 'property'
+  send back
+    text '<meta {attribute}="{rust-escape-attribute(name)}" content="{rust-escape-attribute(content)}">'
+
+task document-shell-head
+  take fallback-title, like text
+    fall ''
+  take icon, like text
+    fall ''
+
+  like text
+
+  save style-tags, call active-stylesheet-tags
+  save script-src, text '/base/boot.js'
+  save active, call current-stash
+  save title, read fallback-title
+  save pending, read active/title
+
+  fork case, read pending
+    case some
+      save title, read pending/value
+    case none
+      read title
+  save icon-href, read icon
+  save tags, like list, like text
+    make list
+  walk list, read active/meta
+    hook next
+      take site, name entry
+      fork test
+        hook test, call is-equal, read(entry/name), text 'icon'
+        hook hold
+          save icon-href, read entry/value
+        hook miss
+          call push
+            bind list, read tags
+            bind item, call meta-tag, read(entry/name), read entry/value
+  save initial-data, read active/data
+  call reset-meta
+
+  save icon-tag, text ''
+  fork test
+    hook test, call is-unequal, read(icon-href), text ''
+    hook hold
+      save icon-tag, text '<link rel="icon" href="{rust-escape-attribute(icon-href)}">'
+  save title-tag, text ''
+  fork test
+    hook test, call is-unequal, read(title), text ''
+    hook hold
+      save title-tag, text '<title>{rust-escape-text(title)}</title>'
+  save data-tag, text ''
+  fork test
+    hook test, call is-unequal, read(initial-data), text ''
+    hook hold
+      save escaped-data, call escape-script-json, read initial-data
+      save data-tag
+        text '<script id="__term_data__" type="application/json">{escaped-data}</script>'
+  save hmr-tag, call dev-reload-script
+
+  fork test
+    hook test, call not, call pretty-wanted
+    hook hold
+      send back
+        text '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{icon-tag}{title-tag}{join(tags, '')}{join(style-tags, '')}{data-tag}<script type="module" src="{script-src}"></script>{hmr-tag}</head><body data-term-ssr="1">'
+  save lines, like list, like text
+    make list
+  call push
+    bind list, read lines
+    bind item, text '<!doctype html>'
+  call push
+    bind list, read lines
+    bind item, text '<html lang="en">'
+  call push
+    bind list, read lines
+    bind item, text '  <head>'
+  call push
+    bind list, read lines
+    bind item, text '    <meta charset="utf-8">'
+  call push
+    bind list, read lines
+    bind item
+      text '    <meta name="viewport" content="width=device-width, initial-scale=1">'
+  fork test
+    hook test, call is-unequal, read(icon-tag), text ''
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text '    {icon-tag}'
+  fork test
+    hook test, call is-unequal, read(title-tag), text ''
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text '    {title-tag}'
+  walk list, read tags
+    hook next
+      take site, name tag
+      call push
+        bind list, read lines
+        bind item, text '    {tag}'
+  walk list, read style-tags
+    hook next
+      take site, name style-tag
+      call push
+        bind list, read lines
+        bind item, text '    {style-tag}'
+  fork test
+    hook test, call is-unequal, read(data-tag), text ''
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text '    {data-tag}'
+  call push
+    bind list, read lines
+    bind item, text '    <script type="module" src="{script-src}"></script>'
+  fork test
+    hook test, call is-unequal, read(hmr-tag), text ''
+    hook hold
+      call push
+        bind list, read lines
+        bind item, text '    {hmr-tag}'
+  call push
+    bind list, read lines
+    bind item, text '  </head>'
+  call push
+    bind list, read lines
+    bind item, text '  <body data-term-ssr="1">'
+  send back, text '{join(lines, '\n')}\n'
+
+task document-shell-tail
+  like text
+
+  fork test
+    hook test, call not, call pretty-wanted
+    hook hold
+      send back, text '</body></html>'
+  send back, text '\n  </body>\n</html>'
+
+task document-shell
+  take body, like text
+  take fallback-title, like text
+    fall ''
+  take icon, like text
+    fall ''
+
+  like text
+
+  save head, call document-shell-head, read(fallback-title), read icon
+  save tail, call document-shell-tail
+
+  fork test
+    hook test, call not, call pretty-wanted
+    hook hold
+      send back, text '{head}{body}{tail}'
+  save body-lines, like list, like text
+    make list
+  save body-parts, call split, read(body), text '\n'
+
+  walk list, read body-parts
+    hook next
+      take site, name line
+      call push
+        bind list, read body-lines
+        bind item, text '    {line}'
+  send back, text '{head}{join(body-lines, '\n')}{tail}'

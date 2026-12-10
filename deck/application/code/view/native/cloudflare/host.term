@@ -28,12 +28,24 @@ load @term/application/dom/page
 
 load @term/application/dom/native/node/html
   find with-render-scope
+  find document-shell-head
+  find document-shell-tail
+  find suspense-boundary
+  find suspense-swap-chunk
+  find has-suspense-boundaries
+  find take-suspense-boundaries
 
 load @term/application/http/http
   find request
   find response
   find route
   find route-server
+  find stream-writer
+  find stream-write
+  find stream-flush
+  find stream-close
+  find stream-on-close
+  find make-stream-response
 
 load @term/application/http/serve
   find serve
@@ -42,13 +54,190 @@ load @term/base/list
   find list
   find push
 
+load @term/base/hash
+  find hash
+  find set
+
 load @term/base/maybe
   find maybe
+
+load @term/base/task
+  find handle
+  find spawn
+  find wait-all
 
 load @term/application/view/route-answer
   find page-methods
   find answer-nothing
   find answer-failure
+
+# Spawn one concurrent Suspense boundary resolver and flush its XSS-safe
+# out-of-order swap chunk the instant it settles.
+task spawn-suspense-boundary
+  mark private
+
+  take boundary, like suspense-boundary
+  take writer, like stream-writer
+
+  like handle boolean
+
+  send back
+    call spawn
+      task resolve-one
+        mark async
+        like boolean
+
+        save html, text ''
+        fork
+          mark unsafe
+          save html, call boundary/resolve, wait true
+        halt take
+          take problem
+          fork
+            mark unsafe
+            save html, call boundary/on-error, read problem/note
+          halt take
+            take err-problem
+            read err-problem
+            save html, text ''
+        fork test
+          hook test, call not, read writer/closed
+          hook hold
+            call stream-write
+              read writer
+              call suspense-swap-chunk, read(boundary/id), read html
+            call stream-flush, read writer
+        send back, true
+
+# Build a streaming HTML `response` that flushes `<head>` + initial synchronous
+# shell immediately in Chunk 1, resolves pending Suspense boundaries concurrently
+# out-of-order, and closes with `</body></html>`.
+task build-streaming-page
+  mark private
+
+  take status, like number
+  take head-chunk, like text
+  take body-chunk, like text
+  take tail-chunk, like text
+  take boundaries, like list, like suspense-boundary
+
+  like response
+
+  save headers, make hash
+  call set
+    read headers
+    text 'Content-Type'
+    text 'text/html; charset=utf-8'
+  send back
+    call make-stream-response
+      bind status, read status
+      bind headers, read headers
+      bind on-stream
+        task stream-ssr
+          mark async
+          take writer, like stream-writer
+          like void
+
+          call stream-write, read(writer), text '{head-chunk}{body-chunk}'
+          call stream-flush, read writer
+
+          save jobs, like list, like handle boolean
+            make list
+          walk list, read boundaries
+            hook next
+              take site, name boundary
+              fork
+                mark unsafe
+                save job, call spawn-suspense-boundary, read(boundary), read writer
+                call push
+                  bind list, read jobs
+                  bind item, read job
+              halt take
+                take spawn-err
+                read spawn-err
+          call stream-on-close
+            bind writer, read writer
+            bind handler
+              task cancel-pending
+                like void
+                walk list, read jobs
+                  hook next
+                    take site, name job
+                    fork
+                      mark unsafe
+                      call job/cancel
+                    halt take
+                      take cancel-err
+                      read cancel-err
+          fork
+            mark unsafe
+            save settled, call wait-all, read(jobs), wait true
+            read settled
+          halt take
+            take wait-err
+            read wait-err
+          fork test
+            hook test, call not, read writer/closed
+            hook hold
+              call stream-write, read(writer), read tail-chunk
+              call stream-flush, read writer
+              call stream-close, read writer
+
+# Render one page request as a streaming HTML `response` on Cloudflare Workers.
+task render-page-stream
+  mark async
+  take route
+    like task
+      take host, like view
+      take request, like request
+      like maybe, like response
+      mark async
+      halt exception
+  take request, like request
+
+  like response
+
+  send back
+    call with-render-scope
+      task render
+        mark async
+        like response
+
+        save root, call create-element, text 'div'
+        save answer, call answer-nothing
+        fork
+          mark unsafe
+          save answer, call route, read(root), read(request), wait true
+        halt take
+          take problem
+          save answer, call answer-failure, read problem
+        sift answer
+          case some
+            link given
+            send back, read given
+          case none
+            save drawn, true
+        save status, call page-status
+        save target, call proxy-target
+        fork test
+          hook test, call is-unequal, read(target), text ''
+          hook hold
+            send back
+              make response
+                bind status, code 1
+                bind body, read target
+        save body-html, call serialize, read root
+        save head-chunk, call document-shell-head
+        save tail-chunk, call document-shell-tail
+        save boundaries, call take-suspense-boundaries
+        send back
+          call build-streaming-page
+            bind status, read status
+            bind head-chunk, read head-chunk
+            bind body-chunk, read body-html
+            bind tail-chunk, read tail-chunk
+            bind boundaries, read boundaries
+      wait true
 
 task host
   # async, as on node: a `route` that loads its data first may be async
@@ -120,10 +309,25 @@ task host
                     bind status, code 1
                     bind body, read target
               hook miss
-                send back
-                  make response
-                    bind status, read status
-                    bind body, call page-shell, call serialize, read root
+                fork test
+                  hook test, call has-suspense-boundaries
+                  hook hold
+                    save body-html, call serialize, read root
+                    save head-chunk, call document-shell-head
+                    save tail-chunk, call document-shell-tail
+                    save boundaries, call take-suspense-boundaries
+                    send back
+                      call build-streaming-page
+                        bind status, read status
+                        bind head-chunk, read head-chunk
+                        bind body-chunk, read body-html
+                        bind tail-chunk, read tail-chunk
+                        bind boundaries, read boundaries
+                  hook miss
+                    send back
+                      make response
+                        bind status, read status
+                        bind body, call page-shell, call serialize, read root
           wait true
   save routes, make list
 

@@ -1,18 +1,62 @@
-# The app host for a Rust binary (native-navigation-0005): the routed app in the
-# terminal it runs in. The route table
-# mounts on a root the terminal paints (../../../dom/native/terminal/routes), Escape
-# goes back, and the terminal is
-# owned until ctrl-c (../../../dom/native/terminal/app). `port` is the server's and
-# means nothing here.
+# The app host for a Rust binary: supports BOTH real HTTP SSR serving (rendering
+# views through `../../../dom/native/rust/html` with `tokio::task_local!` render
+# scopes, XSS-safe serialization, and streaming Suspense, served over
+# `../../../http/serve` -> `http/native/rust/serve`) AND the existing TUI terminal
+# entry point (`host-terminal`, or `host` when `port <= 0` or `TERM_RUST_HOST=terminal`).
 load ../../../dom/view
   find view
+
+load ../../../dom/dom
+  find create-element
+
+load ../../../dom/native/rust/html
+  find with-render-scope
+  find serialize-view
+  find document-shell
+  find document-shell-head
+  find document-shell-tail
+  find take-status
+  find take-proxy
+  find rust-suspense-boundary
+  find suspense-swap-chunk
+  find has-suspense-boundaries
+  find take-suspense-boundaries
 
 load ../../../http/http
   find request
   find response
+  find route
+  find route-server
+  find stream-writer
+  find stream-write
+  find stream-flush
+  find stream-close
+  find stream-on-close
+  find make-stream-response
+
+load ../../../http/serve
+  find serve
+
+load ../../route-answer
+  find page-methods
+  find answer-nothing
+  find answer-failure
+
+load @term/base/list
+  find list
+  find push
+
+load @term/base/hash
+  find hash
+  find set
 
 load @term/base/maybe
   find maybe
+
+load @term/base/task
+  find handle
+  find spawn
+  find wait-all
 
 load ../../../dom/native/terminal/routes
   find mount-routes
@@ -20,6 +64,301 @@ load ../../../dom/native/terminal/routes
 load ../../../dom/native/terminal/app
   find run-terminal
 
+# Read optional host mode override (`TERM_RUST_HOST` or `TERM_HOST_MODE`).
+# Includes `case node` mirror so cross-env compile tests (`route-host-view`) pass.
+bind rust-host-mode, like text
+  case rust
+    text 'std::env::var("TERM_RUST_HOST").or_else(|_| std::env::var("TERM_HOST_MODE")).unwrap_or_default().to_ascii_lowercase()'
+  case node
+    text 'String(process.env.TERM_RUST_HOST ?? process.env.TERM_HOST_MODE ?? \'\').toLowerCase()'
+
+# Spawn one concurrent Suspense boundary resolver for Rust streaming SSR.
+task spawn-rust-suspense
+  mark private
+
+  take boundary, like rust-suspense-boundary
+  take writer, like stream-writer
+
+  like handle boolean
+
+  send back
+    call spawn
+      task resolve-one
+        mark async
+        like boolean
+
+        save html, text ''
+        fork
+          mark unsafe
+          save html, call boundary/resolve, wait true
+        halt take
+          take problem
+          fork
+            mark unsafe
+            save html, call boundary/on-error, read problem/note
+          halt take
+            take err-problem
+            read err-problem
+            save html, text ''
+        fork test
+          hook test, call not, read writer/closed
+          hook hold
+            call stream-write
+              read writer
+              call suspense-swap-chunk, read(boundary/id), read html
+            call stream-flush, read writer
+        send back, true
+
+# Build a streaming HTML `response` flushing `<head>` + initial shell immediately,
+# streaming out-of-order Suspense swap chunks as async boundaries resolve, and
+# closing with `</body></html>`.
+task build-rust-streaming-page
+  mark private
+
+  take status, like number
+  take head-chunk, like text
+  take body-chunk, like text
+  take tail-chunk, like text
+  take boundaries, like list, like rust-suspense-boundary
+
+  like response
+
+  save headers, make hash
+  call set
+    read headers
+    text 'Content-Type'
+    text 'text/html; charset=utf-8'
+  send back
+    call make-stream-response
+      bind status, read status
+      bind headers, read headers
+      bind on-stream
+        task stream-ssr
+          mark async
+          take writer, like stream-writer
+          like void
+
+          call stream-write, read(writer), text '{head-chunk}{body-chunk}'
+          call stream-flush, read writer
+
+          save jobs, like list, like handle boolean
+            make list
+          walk list, read boundaries
+            hook next
+              take site, name boundary
+              fork
+                mark unsafe
+                save job, call spawn-rust-suspense, read(boundary), read writer
+                call push
+                  bind list, read jobs
+                  bind item, read job
+              halt take
+                take spawn-err
+                read spawn-err
+          call stream-on-close
+            bind writer, read writer
+            bind handler
+              task cancel-pending
+                like void
+                walk list, read jobs
+                  hook next
+                    take site, name job
+                    fork
+                      mark unsafe
+                      call job/cancel
+                    halt take
+                      take err
+                      read err
+          fork
+            mark unsafe
+            save settled, call wait-all, read(jobs), wait true
+            read settled
+          halt take
+            take wait-err
+            read wait-err
+          fork test
+            hook test, call not, read writer/closed
+            hook hold
+              call stream-write, read(writer), read tail-chunk
+              call stream-flush, read writer
+              call stream-close, read writer
+
+# Render one request synchronously into a buffered or streaming SSR `response`
+# using `dom/native/rust/html`.
+task render-page-sync
+  mark private
+
+  take route
+    like task
+      take host, like view
+      take request, like request
+      like maybe, like response
+      halt exception
+  take request, like request
+
+  like response
+
+  save root, call create-element, text 'div'
+  save answer, call answer-nothing
+
+  fork
+    mark unsafe
+    save answer, call route, read(root), read request
+  halt take
+    take problem
+    save answer, call answer-failure, read problem
+  sift answer
+    case some
+      link given
+      send back, read given
+    case none
+      read root
+  save status, call take-status
+  save target, call take-proxy
+
+  fork test
+    hook test, call is-unequal, read(target), text ''
+    hook hold
+      send back
+        make response
+          bind status, code 1
+          bind body, read target
+  save body-html, call serialize-view, read root
+
+  fork test
+    hook test, call has-suspense-boundaries
+    hook hold
+      save head-chunk, call document-shell-head
+      save tail-chunk, call document-shell-tail
+      save boundaries, call take-suspense-boundaries
+      send back
+        call build-rust-streaming-page
+          bind status, read status
+          bind head-chunk, read head-chunk
+          bind body-chunk, read body-html
+          bind tail-chunk, read tail-chunk
+          bind boundaries, read boundaries
+  save headers, make hash
+  call set
+    read headers
+    text 'Content-Type'
+    text 'text/html; charset=utf-8'
+  send back
+    make response
+      bind status, read status
+      bind body, call document-shell, read body-html
+      bind headers, read headers
+
+# Render one page request as a streaming HTML `response` inside an isolated
+# per-request `tokio::task_local!` render scope (`with-render-scope`).
+task render-page-stream
+  mark async
+  take route
+    like task
+      take host, like view
+      take request, like request
+      like maybe, like response
+      halt exception
+  take request, like request
+
+  like response
+
+  send back
+    call with-render-scope
+      task scoped-render
+        mark async
+        like response
+
+        save root, call create-element, text 'div'
+        save answer, call answer-nothing
+        fork
+          mark unsafe
+          save answer, call route, read(root), read request
+        halt take
+          take problem
+          save answer, call answer-failure, read problem
+        sift answer
+          case some
+            link given
+            send back, read given
+          case none
+            save drawn, true
+        save status, call take-status
+        save target, call take-proxy
+        fork test
+          hook test, call is-unequal, read(target), text ''
+          hook hold
+            send back
+              make response
+                bind status, code 1
+                bind body, read target
+        save body-html, call serialize-view, read root
+        save head-chunk, call document-shell-head
+        save tail-chunk, call document-shell-tail
+        save boundaries, call take-suspense-boundaries
+        send back
+          call build-rust-streaming-page
+            bind status, read status
+            bind head-chunk, read head-chunk
+            bind body-chunk, read body-html
+            bind tail-chunk, read tail-chunk
+            bind boundaries, read boundaries
+      wait true
+
+# Explicit TUI entry point: mount the route table onto the terminal screen and own
+# the terminal until ctrl-c (Escape navigates back).
+task host-terminal
+  take route
+    like task
+      take host, like view
+      take request, like request
+      like maybe, like response
+      halt exception
+
+  call run-terminal, call mount-routes, read(route), text 'Escape'
+
+# Explicit HTTP SSR entry point: render every request through `dom/native/rust/html`
+# and serve it over `http/serve` (`http/native/rust/serve` on Rust).
+task host-http
+  take route
+    like task
+      take host, like view
+      take request, like request
+      like maybe, like response
+      halt exception
+  take port, like u16
+
+  save render-request
+    task handle
+      take request, like request
+      take params
+        like hash
+          like text
+          like text
+
+      like response
+
+      read params
+      send back, call render-page-sync, read(route), read request
+  save routes, like list, like route
+    make list
+  walk list, call page-methods
+    hook next
+      take site, name method
+      call push
+        bind list, read routes
+        bind item
+          make route
+            bind method, read method
+            bind path, text '/**'
+            bind handle, read render-request
+  call serve
+    call route-server, read routes
+    read port
+
+# Unified Rust app host: serves HTTP SSR on `port` when `port > 0` (unless
+# `TERM_RUST_HOST=terminal` / `TERM_HOST_MODE=terminal` is set), and runs the TUI
+# terminal host when TUI mode is selected or `port <= 0`.
 task host
   take route
     like task
@@ -29,4 +368,16 @@ task host
       halt exception
   take port, like number
 
-  call run-terminal, call mount-routes, read(route), text 'Escape'
+  save mode, call rust-host-mode
+
+  fork test
+    hook test
+      call or
+        call is-maximum, read(port), code 0
+        call or
+          call is-equal, read(mode), text 'terminal'
+          call is-equal, read(mode), text 'tui'
+    hook hold
+      call host-terminal, read route
+    hook miss
+      call host-http, read(route), read port

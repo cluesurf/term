@@ -20,6 +20,17 @@ load ../../http
   find response
   find header-pair
   find handle-request
+  find stream-writer
+  find stream-producer
+  find stream-close
+
+load ../../websocket
+  find websocket-handler
+  find is-websocket-upgrade-request
+  find find-websocket-handler
+
+load ./websocket
+  find upgrade-cloudflare-websocket
 
 load ../answer-kind
   find answer-path-extension
@@ -183,6 +194,40 @@ bind cloud-answer, take body, like dynamic
   case cloudflare
     text '((body: BodyInit | null, status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>): Response => \{ const out = new Headers(); for (const [name, value] of headers) out.set(name, value); for (const pair of extra) out.append(pair.name, pair.value); return new Response(body, \{ status, headers: out \}) \})($body as BodyInit | null, $status, $headers, $extra)'
 
+# Build a streaming Web `Response` backed by a `ReadableStream<Uint8Array>` with
+# UTF-8 `TextEncoder`, closing the controller on `close()` and wiring `cancel()`
+# to `on-close` for client disconnect cleanup.
+bind cloud-stream-answer
+  take status, like number
+  take headers
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  take run-producer
+    like task
+      mark async
+      take write-fn
+        like task
+          take chunk, like text
+          like void
+      take flush-fn
+        like task
+          like void
+      take close-fn
+        like task
+          like void
+      take on-close-fn
+        like task
+          take handler
+            like task
+              like void
+          like void
+      like void
+  like dynamic
+  case cloudflare
+    text '((status: number, headers: Map<string, string>, extra: Array<\{ name: string; value: string \}>, runProducer: any): Response => \{ const out = new Headers(); for (const [name, value] of headers) \{ if (name.toLowerCase() !== \'content-length\') out.set(name, value); \} for (const pair of extra) \{ if (pair.name.toLowerCase() !== \'content-length\') out.append(pair.name, pair.value); \} const ct = (out.get(\'content-type\') ?? \'\').toLowerCase(); if (ct.includes(\'text/event-stream\') && !out.has(\'cache-control\')) \{ out.set(\'Cache-Control\', \'no-cache, no-transform\'); \} const encoder = new TextEncoder(); let ctrl: ReadableStreamDefaultController<Uint8Array> | null = null; let closed = false; let notified = false; const closeHandlers: Array<() => void> = []; const notifyClose = (): void => \{ if (notified) return; notified = true; closed = true; for (const fn of closeHandlers.splice(0)) \{ try \{ fn(); \} catch \{\} \} \}; const readable = new ReadableStream<Uint8Array>(\{ start(controller) \{ ctrl = controller; \}, cancel() \{ notifyClose(); \} \}); const writeFn = (chunk: string): void => \{ if (!closed && ctrl) \{ try \{ ctrl.enqueue(encoder.encode(chunk)); \} catch \{ notifyClose(); \} \} \}; const flushFn = (): void => \{\}; const closeFn = (): void => \{ if (closed) \{ notifyClose(); return; \} closed = true; try \{ ctrl?.close(); \} catch \{\} notifyClose(); \}; const onCloseFn = (fn: () => void): void => \{ if (notified) \{ try \{ fn(); \} catch \{\} \} else \{ closeHandlers.push(fn); \} \}; Promise.resolve().then(() => runProducer(writeFn, flushFn, closeFn, onCloseFn)).catch(() => closeFn()); return new Response(readable, \{ status, headers: out \}); \})($status, $headers, $extra, $run-producer)'
+
 # the upstream of a proxy route, fetched and streamed through with its content type
 bind cloud-proxy, mark async
   take address, like text
@@ -274,6 +319,18 @@ task serve
   take server, like server
   take port, like u16
 
+  save empty-ws, like list, like websocket-handler
+    make list
+  send back, call serve-with-websockets, read(server), read(port), read empty-ws
+
+# Return a Cloudflare Workers `{ fetch }` handler serving HTTP routes plus
+# `WebSocketPair` upgrades for `ws-handlers`.
+task serve-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  read port
   send back
     call cloud-fetch-handler
       task on-request
@@ -283,13 +340,15 @@ task serve
         like dynamic
 
         mark async
-        send back, call answer-fetch, read(server), read(incoming), read bindings
+        send back
+          call answer-fetch, read(server), read(ws-handlers), read(incoming), read bindings
 
 task answer-fetch
   mark private
 
   mark async
   take server, like server
+  take ws-handlers, like list, like websocket-handler
   take incoming, like dynamic
   take bindings, like dynamic
 
@@ -327,6 +386,25 @@ task answer-fetch
     hook hold
       save method, text 'GET'
   save headers, call cloud-request-headers, read incoming
+
+  # WebSocket upgrade check via Cloudflare `WebSocketPair`
+  save probe-req
+    make request
+      bind method, read method
+      bind path, read path
+      bind body, text ''
+      bind headers, read headers
+      bind query, call cloud-url-query, read url
+  fork test
+    hook test, call is-websocket-upgrade-request, read probe-req
+    hook hold
+      save matched-ws, call find-websocket-handler, read(ws-handlers), read path
+      fork case, read matched-ws
+        case some
+          send back, call upgrade-cloudflare-websocket, read(matched-ws/value), read probe-req
+        case none
+          read path
+
   save body, text ''
 
   fork test
@@ -382,9 +460,69 @@ task answer-fetch
           bind query, call cloud-url-query, read url
   send back, call web-answer, read(path), read answer
 
-# the response as a Web Response, the way the shim chose: tree/code, a typed body,
-# the proxy, a redirect, an asset, a
-# page, or as it is
+# Run a `stream-producer` against Cloudflare `ReadableStream` callbacks, closing
+# cleanly if the producer raises.
+task start-cloud-stream
+  mark private
+
+  take status, like number
+  take headers
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  take producer, like stream-producer
+
+  like dynamic
+
+  send back
+    call cloud-stream-answer
+      bind status, read status
+      bind headers, read headers
+      bind extra, read extra
+      bind run-producer
+        task run-prod
+          mark async
+          take write-fn
+            like task
+              take chunk, like text
+              like void
+          take flush-fn
+            like task
+              like void
+          take close-fn
+            like task
+              like void
+          take on-close-fn
+            like task
+              take handler
+                like task
+                  like void
+              like void
+
+          like void
+
+          save writer
+            make stream-writer
+              bind write, read write-fn
+              bind flush, read flush-fn
+              bind close, read close-fn
+              bind on-close, read on-close-fn
+              bind closed, false
+          call on-close-fn
+            task sync-closed
+              like void
+              save writer/closed, true
+          fork
+            mark unsafe
+            call producer/start, read(writer), wait true
+          halt take
+            take problem
+            read problem
+            call stream-close, read writer
+
+# the response as a Web Response, the way the shim chose: live stream, tree/code,
+# a typed body, the proxy, a redirect, an asset, a page, or as it is
 task web-answer
   mark private
 
@@ -398,6 +536,19 @@ task web-answer
   save code, read answer/status
   save given, read answer/headers
   save extra, read answer/extra-headers
+
+  sift answer/stream
+    case some
+      link producer
+      send back
+        call start-cloud-stream
+          read code
+          read given
+          read extra
+          read producer
+    case none
+      read code
+
   save redirect, call answer-is-redirect, read code
   save proxied, call is-equal, read(code), code 1
 
