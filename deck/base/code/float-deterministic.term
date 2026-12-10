@@ -1,0 +1,535 @@
+# Boundary-canonicalized deterministic Float64 operations, total ordering, and
+# canonical balanced-tree Neumaier parallel reductions.
+#
+# Normalizes -0.0 to +0.0 and any NaN bit pattern to canonical quiet NaN
+# (0x7ff8000000000000, high word 2146959360, low word 0) strictly at observation
+# boundaries (equality, comparison, hashing, formatting, min/max, reduction
+# output) with zero hot-loop overhead.
+#
+# Total order: -Infinity < finite (-0.0 == +0.0) < +Infinity < canonical NaN.
+#
+# Canonical balanced-tree reduction splits any length-n slice at p = max 2^k < n
+# so sequential and parallel evaluations execute the identical binary tree
+# topology and produce bit-identical IEEE-754 results independent of chunking.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find multiply-32
+  find unsigned-shift-right
+
+load @term/base/float
+  find absolute
+  find is-finite
+  find is-infinite
+  find is-not-a-number
+
+load @term/base/float/bits
+  find float-from-words
+  find float-high-word
+  find float-low-word
+
+load @term/base/list
+  find list
+  find get
+  find sort
+
+load @term/base/ordering
+  find ordering
+
+# Format a finite nonzero float as decimal text on the host platform.
+bind format-finite-float, take value, like float
+  like text
+  case node
+    text 'String($value)'
+  case browser
+    text 'String($value)'
+  case rust
+    text 'format!("\{\}", ($value) as f64)'
+  case swift
+    text 'String($value)'
+  case kotlin
+    text '($value).toString()'
+
+# Return the canonical quiet NaN (IEEE-754 0x7ff8000000000000).
+task canonical-nan
+  like float
+
+  send back, call float-from-words, code(2146959360), code 0
+
+# Return IEEE-754 positive infinity (0x7ff0000000000000).
+task positive-infinity
+  like float
+
+  send back, call float-from-words, code(2146435072), code 0
+
+# Return IEEE-754 negative infinity (0xfff0000000000000).
+task negative-infinity
+  like float
+
+  send back, call float-from-words, code(4293918720), code 0
+
+# Return IEEE-754 negative zero (0x8000000000000000), useful for boundary tests.
+task negative-zero
+  like float
+
+  send back, call float-from-words, code(2147483648), code 0
+
+# Return whether two floats have the exact same 64-bit IEEE-754 representation.
+task float-bit-equal
+  take left, like float
+  take right, like float
+
+  like boolean
+
+  send back
+    call and
+      call is-equal
+        call float-high-word, read left
+        call float-high-word, read right
+      call is-equal
+        call float-low-word, read left
+        call float-low-word, read right
+
+# Normalize a float at an observation boundary: -0.0 becomes +0.0 and any NaN
+# becomes canonical quiet NaN (0x7ff8000000000000).
+task canonicalize-float
+  take value, like float
+
+  like float
+
+  fork test
+    hook test, call is-not-a-number, read value
+    hook hold
+      send back, call canonical-nan
+  fork test
+    hook test, call is-equal, read(value), code 0.0
+    hook hold
+      send back, code 0.0
+  send back, read value
+
+# Deterministic boundary equality: -0.0 == +0.0 and NaN == NaN.
+task equal-float
+  take left, like float
+  take right, like float
+
+  like boolean
+
+  host left-nan, call is-not-a-number, read left
+  host right-nan, call is-not-a-number, read right
+
+  fork test
+    hook test, call and, read(left-nan), read right-nan
+    hook hold
+      send back, true
+  fork test
+    hook test, call or, read(left-nan), read right-nan
+    hook hold
+      send back, false
+  send back, call is-equal, read(left), read right
+
+# Total deterministic order on Float64:
+#   -Infinity < finite (-0.0 == +0.0) < +Infinity < canonical NaN.
+# Reflexive, antisymmetric, and transitive across every backend.
+task compare-float
+  take left, like float
+  take right, like float
+
+  like ordering
+
+  host left-nan, call is-not-a-number, read left
+  host right-nan, call is-not-a-number, read right
+
+  fork test
+    hook test, call and, read(left-nan), read right-nan
+    hook hold
+      send back, make equal
+  fork test
+    hook test, read left-nan
+    hook hold
+      send back, make greater
+  fork test
+    hook test, read right-nan
+    hook hold
+      send back, make less
+  fork test
+    hook test, call is-below, read(left), read right
+    hook hold
+      send back, make less
+  fork test
+    hook test, call is-above, read(left), read right
+    hook hold
+      send back, make greater
+  send back, make equal
+
+# Return the smaller of two floats under the deterministic total order,
+# canonicalized at the observation boundary.
+task minimum-float
+  take left, like float
+  take right, like float
+
+  like float
+
+  host order, call compare-float, read(left), read right
+
+  fork case, read order
+    case greater
+      send back, call canonicalize-float, read right
+    case less
+      send back, call canonicalize-float, read left
+    case equal
+      send back, call canonicalize-float, read left
+
+# Return the larger of two floats under the deterministic total order,
+# canonicalized at the observation boundary.
+task maximum-float
+  take left, like float
+  take right, like float
+
+  like float
+
+  host order, call compare-float, read(left), read right
+
+  fork case, read order
+    case less
+      send back, call canonicalize-float, read right
+    case greater
+      send back, call canonicalize-float, read left
+    case equal
+      send back, call canonicalize-float, read left
+
+# Deterministic 32-bit unsigned hash consistent with `equal-float`.
+# Guarantees equal-float(a, b) => hash-float(a) == hash-float(b) for -0.0, +0.0,
+# and all NaN payloads across every backend.
+task hash-float
+  take value, like float
+
+  like number
+
+  host canonical, call canonicalize-float, read value
+  host high, call float-high-word, read canonical
+  host low, call float-low-word, read canonical
+  save mixed, call multiply-32, read(high), code 668265263
+  save mixed, call bitwise-exclusive-or, read(mixed), read low
+  save mixed, call multiply-32, read(mixed), code 1597334677
+  save mixed
+    call bitwise-exclusive-or
+      read mixed
+      call unsigned-shift-right, read(mixed), code 16
+  save mixed, call multiply-32, read(mixed), code 16777619
+  save mixed
+    call bitwise-exclusive-or
+      read mixed
+      call unsigned-shift-right, read(mixed), code 13
+  send back, call bitwise-and, read(mixed), code 4294967295
+
+# Canonical boundary formatting: -0.0 prints as '0', any NaN prints as 'NaN',
+# and infinities print as 'Infinity' / '-Infinity'.
+task format-float
+  take value, like float
+
+  like text
+
+  host canonical, call canonicalize-float, read value
+
+  fork test
+    hook test, call is-not-a-number, read canonical
+    hook hold
+      send back, text 'NaN'
+  fork test
+    hook test, call is-infinite, read canonical
+    hook hold
+      fork test
+        hook test, call is-below, read(canonical), code 0.0
+        hook hold
+          send back, text '-Infinity'
+        hook miss
+          send back, text 'Infinity'
+  fork test
+    hook test, call is-equal, read(canonical), code 0.0
+    hook hold
+      send back, text '0'
+  send back, call format-finite-float, read canonical
+
+# Sort a list of floats stably under the deterministic total order.
+task sort-floats
+  take values, like list, like float
+
+  like list, like float
+
+  send back, call sort, read(values), read compare-float
+
+# Compensated accumulator holding a running sum and its Neumaier rounding
+# compensation term.
+form compensated-sum
+  link total, like float
+  link compensation, like float
+
+# Compute the largest power of two strictly less than `length` (p = max 2^k < n).
+# Defines the canonical left-complete binary reduction tree for any slice size.
+task largest-power-of-two-below
+  take length, like number
+
+  like number
+
+  fork test
+    hook test, call is-maximum, read(length), code 2
+    hook hold
+      send back, code 1
+  save power, code 1
+
+  walk size
+    bind base, code 0
+    bind head, code 54
+    hook next
+      take site, name step
+      host doubled, call multiply, read(power), code 2
+      fork test
+        hook test, call is-below, read(doubled), read length
+        hook hold
+          save power, read doubled
+        hook miss
+          send back, read power
+  send back, read power
+
+# Single Neumaier compensated addition step. Guards non-finite intermediate sums
+# so +/-Infinity does not turn into NaN during error extraction.
+task neumaier-step
+  take accumulator, like compensated-sum
+  take value, like float
+
+  like compensated-sum
+
+  host next-total, call add, read(accumulator/total), read value
+
+  fork test
+    hook test, call is-finite, read next-total
+    hook miss
+      send back
+        make compensated-sum
+          bind total, read next-total
+          bind compensation, code 0.0
+  host absolute-total, call absolute, read accumulator/total
+  host absolute-value, call absolute, read value
+  save correction, code 0.0
+
+  fork test
+    hook test, call is-minimum, read(absolute-total), read absolute-value
+    hook hold
+      save correction
+        call add
+          call subtract, read(accumulator/total), read next-total
+          read value
+    hook miss
+      save correction
+        call add
+          call subtract, read(value), read next-total
+          read accumulator/total
+  send back
+    make compensated-sum
+      bind total, read next-total
+      bind compensation, call add, read(accumulator/compensation), read correction
+
+# Deterministically combine two compensated subtree reductions.
+task combine-compensated
+  take left, like compensated-sum
+  take right, like compensated-sum
+
+  like compensated-sum
+
+  host merged, call neumaier-step, read(left), read right/total
+
+  fork test
+    hook test
+      call and
+        call is-finite, read merged/total
+        call is-finite, read right/compensation
+    hook hold
+      send back, call neumaier-step, read(merged), read right/compensation
+  send back, read merged
+
+# Collapse a `compensated-sum` into its final Float64 value.
+task finalize-compensated
+  take accumulator, like compensated-sum
+
+  like float
+
+  fork test
+    hook test, call is-finite, read accumulator/total
+    hook hold
+      send back, call add, read(accumulator/total), read accumulator/compensation
+  send back, read accumulator/total
+
+# Canonical balanced-tree plain IEEE-754 sum over `values[start .. start + length)`.
+# Uses an O(log n) level-indexed carry stack that executes the exact same
+# binary tree topology as recursive splitting at p = max 2^k < n.
+task balanced-tree-range
+  take values, like list, like float
+  take start, like number
+  take length, like number
+
+  like float
+
+  fork test
+    hook test, call is-maximum, read(length), code 0
+    hook hold
+      send back, code 0.0
+  save stack-values, make list
+  save stack-levels, make list
+
+  walk size
+    bind base, code 0
+    bind head, read length
+    hook next
+      take site, name offset
+      host item, call get, read(values), call add(read(start), read offset)
+      save current-value, read item
+      save current-level, code 0
+      walk size
+        bind base, code 0
+        bind head, code 54
+        hook next
+          take site, name merge-step
+          fork test
+            hook test, call is-equal, read(stack-levels/length), code 0
+            hook hold
+              halt
+          host top-index, call subtract, read(stack-levels/length), code 1
+          host top-level, call get, read(stack-levels), read top-index
+          fork test
+            hook test, call is-equal, read(top-level), read current-level
+            hook hold
+              host left-value, call stack-values/pop
+              call stack-levels/pop
+              save current-value, call add, read(left-value), read current-value
+              save current-level, call add, read(current-level), code 1
+            hook miss
+              halt
+      call stack-values/push, read current-value
+      call stack-levels/push, read current-level
+  save result, call stack-values/pop
+
+  walk size
+    bind base, code 0
+    bind head, code 54
+    hook next
+      take site, name fold-step
+      fork test
+        hook test, call is-equal, read(stack-values/length), code 0
+        hook hold
+          halt
+      host left-value, call stack-values/pop
+      save result, call add, read(left-value), read result
+  send back, read result
+
+# Canonical balanced-tree IEEE-754 float sum over the full list.
+task balanced-tree-sum
+  take values, like list, like float
+
+  like float
+
+  send back
+    call canonicalize-float
+      call balanced-tree-range
+        bind values, read values
+        bind start, code 0
+        bind length, read values/length
+
+# Sequential Neumaier compensated float sum over `values`.
+task neumaier-sum
+  take values, like list, like float
+
+  like float
+
+  save accumulator
+    make compensated-sum
+      bind total, code 0.0
+      bind compensation, code 0.0
+  walk list, read values
+    hook next
+      take site, name item
+      save accumulator, call neumaier-step, read(accumulator), read item
+  send back, call canonicalize-float, call finalize-compensated, read accumulator
+
+# Canonical balanced-tree Neumaier reduction over `values[start .. start + length)`.
+# Uses an O(log n) level-indexed carry stack producing the exact same binary
+# reduction tree as recursive splitting at p = max 2^k < n, so any parallel
+# split aligned to `largest-power-of-two-below` yields bit-identical results.
+task balanced-neumaier-range
+  take values, like list, like float
+  take start, like number
+  take length, like number
+
+  like compensated-sum
+
+  fork test
+    hook test, call is-maximum, read(length), code 0
+    hook hold
+      send back
+        make compensated-sum
+          bind total, code 0.0
+          bind compensation, code 0.0
+  save stack-sums, make list
+  save stack-levels, make list
+
+  walk size
+    bind base, code 0
+    bind head, read length
+    hook next
+      take site, name offset
+      host item, call get, read(values), call add(read(start), read offset)
+      save current-sum
+        make compensated-sum
+          bind total, read item
+          bind compensation, code 0.0
+      save current-level, code 0
+      walk size
+        bind base, code 0
+        bind head, code 54
+        hook next
+          take site, name merge-step
+          fork test
+            hook test, call is-equal, read(stack-levels/length), code 0
+            hook hold
+              halt
+          host top-index, call subtract, read(stack-levels/length), code 1
+          host top-level, call get, read(stack-levels), read top-index
+          fork test
+            hook test, call is-equal, read(top-level), read current-level
+            hook hold
+              host left-sum, call stack-sums/pop
+              call stack-levels/pop
+              save current-sum, call combine-compensated, read(left-sum), read current-sum
+              save current-level, call add, read(current-level), code 1
+            hook miss
+              halt
+      call stack-sums/push, read current-sum
+      call stack-levels/push, read current-level
+  save result, call stack-sums/pop
+
+  walk size
+    bind base, code 0
+    bind head, code 54
+    hook next
+      take site, name fold-step
+      fork test
+        hook test, call is-equal, read(stack-sums/length), code 0
+        hook hold
+          halt
+      host left-sum, call stack-sums/pop
+      save result, call combine-compensated, read(left-sum), read result
+  send back, read result
+
+# Canonical balanced-tree Neumaier float sum over the full list.
+task balanced-neumaier-sum
+  take values, like list, like float
+
+  like float
+
+  host reduced
+    call balanced-neumaier-range
+      bind values, read values
+      bind start, code 0
+      bind length, read values/length
+  send back, call canonicalize-float, call finalize-compensated, read reduced

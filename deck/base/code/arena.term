@@ -1,0 +1,221 @@
+# Monotonic contiguous Arena(T) with O(1) zero-copy freeze into FrozenArena(T).
+# Stores values in an append-only list indexed by lightweight arena-handles carrying
+# both slot index and monotonic arena-tag, enabling cyclic graphs without reference
+# cycles and lock-free parallel reads after freezing.
+mark stable
+
+load @term/base/atomic
+  find atomic
+  find make-atomic
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+host next-arena-tag-counter, call make-atomic, code 0
+
+# Lightweight handle referencing a single slot inside a specific arena.
+form arena-handle
+  link index, like number
+  link arena-tag, like number
+
+# Append-only monotonic arena owning values of type `item`.
+form arena
+  mark shared
+  head item
+  link entries, like list, like item
+  link arena-tag, like number
+  link frozen, like boolean
+    fall false
+
+# Immutable read-only snapshot produced in O(1) time by `freeze-arena`.
+form frozen-arena
+  head item
+  link entries, like list, like item
+  link arena-tag, like number
+
+# Create a fresh empty monotonic arena with a unique monotonic tag.
+task create-arena
+  head item
+
+  like arena item
+
+  host tag, call next-arena-tag-counter/increase, code 1
+  save entries, make list
+
+  send back
+    make arena
+      bind entries, read entries
+      bind arena-tag, read tag
+      bind frozen, false
+
+# Check whether `handle` belongs to `source` and points within bounds.
+task has-handle
+  head item
+  take source, like arena item
+  take handle, like arena-handle
+
+  like boolean
+
+  fork test
+    hook test, call is-equal, read(handle/arena-tag), read source/arena-tag
+    hook miss
+      send back, false
+  fork test
+    hook test, call is-below, read(handle/index), code 0
+    hook hold
+      send back, false
+  send back, call is-below, read(handle/index), read source/entries/length
+
+# Append `value` to `source` in O(1) amortized time and return its arena-handle.
+# Halts deterministically if `source` has already been frozen.
+task allocate
+  head item
+  take source, like arena item
+  take value, like item
+
+  like arena-handle
+
+  fork test
+    hook test, read source/frozen
+    hook hold
+      halt 'cannot allocate into a frozen arena'
+  host index, read source/entries/length
+  call source/entries/push, read value
+
+  send back
+    make arena-handle
+      bind index, read index
+      bind arena-tag, read source/arena-tag
+
+# Read the value referenced by `handle` from `source`, or `none` if `handle`
+# belongs to another arena or is out of bounds.
+task read-handle
+  head item
+  take source, like arena item
+  take handle, like arena-handle
+
+  like maybe, head item
+
+  fork test
+    hook test, call has-handle, read(source), read handle
+    hook hold
+      send back
+        make some
+          bind value, call get, read(source/entries), read handle/index
+    hook miss
+      send back, make none
+
+# Replace the value at `handle` in-place. Returns `false` if `source` is frozen
+# or `handle` does not belong to `source`.
+task replace-handle
+  head item
+  take source, like arena item
+  take handle, like arena-handle
+  take value, like item
+
+  like boolean
+
+  fork test
+    hook test, read source/frozen
+    hook hold
+      send back, false
+  fork test
+    hook test, call has-handle, read(source), read handle
+    hook miss
+      send back, false
+  call source/entries/set, read(handle/index), read value
+  send back, true
+
+# Return the number of entries allocated in `source`.
+task arena-length
+  head item
+  take source, like arena item
+
+  like number
+
+  send back, read source/entries/length
+
+# Return whether `source` has been frozen.
+task is-frozen
+  head item
+  take source, like arena item
+
+  like boolean
+
+  send back, read source/frozen
+
+# Freeze `source` in O(1) time without copying its backing list, sealing `source`
+# against further mutation and returning an immutable `frozen-arena`.
+task freeze-arena
+  head item
+  take source, like arena item
+
+  like frozen-arena item
+
+  save source/frozen, true
+
+  send back
+    make frozen-arena
+      bind entries, read source/entries
+      bind arena-tag, read source/arena-tag
+
+# Check whether `handle` belongs to `frozen` and points within bounds.
+task has-frozen-handle
+  head item
+  take frozen, like frozen-arena item
+  take handle, like arena-handle
+
+  like boolean
+
+  fork test
+    hook test, call is-equal, read(handle/arena-tag), read frozen/arena-tag
+    hook miss
+      send back, false
+  fork test
+    hook test, call is-below, read(handle/index), code 0
+    hook hold
+      send back, false
+  send back, call is-below, read(handle/index), read frozen/entries/length
+
+# Read the value referenced by `handle` from `frozen`, or `none` if `handle`
+# belongs to a different arena or is out of bounds.
+task read-frozen
+  head item
+  take frozen, like frozen-arena item
+  take handle, like arena-handle
+
+  like maybe, head item
+
+  fork test
+    hook test, call has-frozen-handle, read(frozen), read handle
+    hook hold
+      send back
+        make some
+          bind value, call get, read(frozen/entries), read handle/index
+    hook miss
+      send back, make none
+
+# Return the number of entries stored in `frozen`.
+task frozen-length
+  head item
+  take frozen, like frozen-arena item
+
+  like number
+
+  send back, read frozen/entries/length
+
+# Compare two arena handles for exact identity (same arena and same slot index).
+task equal-arena-handle
+  take left, like arena-handle
+  take right, like arena-handle
+
+  like boolean
+
+  send back
+    call and
+      call is-equal, read(left/arena-tag), read right/arena-tag
+      call is-equal, read(left/index), read right/index
