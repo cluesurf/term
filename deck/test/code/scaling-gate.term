@@ -340,6 +340,64 @@ task run-workload-discarded
     miss
       clear-measurement-sink()
 
+task record-trial-sample
+  take size, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+  take time-samples, like list, like float
+  take bytes-samples, like list, like float
+
+  like void
+
+  mark private
+
+  host before-bytes, read-heap-bytes()
+  host started-nanoseconds, read-nanoseconds()
+  host produced, workload(size)
+  host elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+  host kept, retain-measurement-value(produced)
+  host after-bytes, read-heap-bytes()
+  clear-measurement-sink()
+  time-samples/push(to-decimal(elapsed-nanoseconds))
+  host delta-bytes, subtract(after-bytes, before-bytes)
+  fork test, and(is-minimum(delta-bytes, 0), or(kept, true))
+    hold
+      bytes-samples/push(to-decimal(delta-bytes))
+
+task fill-heap-retries
+  take size, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+  take bytes-samples, like list, like float
+
+  like void
+
+  mark private
+
+  # If V8 ran a minor GC during several trials, gather bounded retries so the
+  # heap median reflects real allocation rather than GC dips.
+  save retry-index, 0
+
+  walk test
+    hook test, is-below(retry-index, 4)
+    hook hold
+      fork test, is-below(bytes-samples/length, 3)
+        hold
+          host before-retry, read-heap-bytes()
+          host retry-value, workload(size)
+          host kept-retry, retain-measurement-value(retry-value)
+          host after-retry, read-heap-bytes()
+          clear-measurement-sink()
+          host delta-retry, subtract(after-retry, before-retry)
+          fork test, and(is-minimum(delta-retry, 0), or(kept-retry, true))
+            hold
+              bytes-samples/push(to-decimal(delta-retry))
+      save retry-index, add(retry-index, 1)
+
 task measure-single-scale
   take size, like number
   take warmup-trials, like number
@@ -366,39 +424,10 @@ task measure-single-scale
   walk test
     hook test, is-below(trial-index, measured-trials)
     hook hold
-      host before-bytes, read-heap-bytes()
-      host started-nanoseconds, read-nanoseconds()
-      host produced, workload(size)
-      host elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
-      host kept, retain-measurement-value(produced)
-      host after-bytes, read-heap-bytes()
-      clear-measurement-sink()
-      time-samples/push(to-decimal(elapsed-nanoseconds))
-      host delta-bytes, subtract(after-bytes, before-bytes)
-      fork test, and(is-minimum(delta-bytes, 0), or(kept, true))
-        hold
-          bytes-samples/push(to-decimal(delta-bytes))
+      record-trial-sample(size, workload, time-samples, bytes-samples)
       save trial-index, add(trial-index, 1)
 
-  # If V8 ran a minor GC during several trials, gather a few bounded retries so the
-  # heap median reflects real allocation rather than GC dips.
-  save retry-index, 0
-
-  walk test
-    hook test, is-below(retry-index, 4)
-    hook hold
-      fork test, is-below(bytes-samples/length, 3)
-        hold
-          host before-retry, read-heap-bytes()
-          host retry-value, workload(size)
-          host kept-retry, retain-measurement-value(retry-value)
-          host after-retry, read-heap-bytes()
-          clear-measurement-sink()
-          host delta-retry, subtract(after-retry, before-retry)
-          fork test, and(is-minimum(delta-retry, 0), or(kept-retry, true))
-            hold
-              bytes-samples/push(to-decimal(delta-retry))
-      save retry-index, add(retry-index, 1)
+  fill-heap-retries(size, workload, bytes-samples)
 
   back
     make scale-measurement
@@ -521,38 +550,54 @@ task measure-scaling
   host scaled-size, multiply(baseline-size, 8)
   host third-size, multiply(scaled-size, 8)
 
-  # Pre-warm the workload at the largest measured scale before timing `baseline-size` so
-  # JIT tiers (V8 Maglev/TurboFan) and nursery sizing reach steady state across all scales.
-  fork test, is-above(configuration/warmup-trials, 0)
-    hold
-      save prewarm-size, scaled-size
+  # Interleaved warmup across all active scales so JIT tiers, CPU frequency, and
+  # nursery sizing settle uniformly before measured trials begin.
+  save warmup-index, 0
+
+  walk test
+    hook test, is-below(warmup-index, configuration/warmup-trials)
+    hook hold
+      run-workload-discarded(baseline-size, workload)
+      run-workload-discarded(scaled-size, workload)
       fork test, configuration/check-acceleration
         hold
-          save prewarm-size, third-size
-      save prewarm-count, configuration/warmup-trials
-      fork test, is-above(prewarm-count, 3)
+          run-workload-discarded(third-size, workload)
+      save warmup-index, add(warmup-index, 1)
+
+  # Interleaved round-robin trials across (n, 8n) [and 64n] so transient host CPU
+  # contention affects scales symmetrically and is rejected by each scale's median.
+  host baseline-times, make list
+  host baseline-bytes, make list
+  host scaled-times, make list
+  host scaled-bytes, make list
+  host third-times, make list
+  host third-bytes, make list
+  save trial-index, 0
+
+  walk test
+    hook test, is-below(trial-index, configuration/measured-trials)
+    hook hold
+      record-trial-sample(baseline-size, workload, baseline-times, baseline-bytes)
+      record-trial-sample(scaled-size, workload, scaled-times, scaled-bytes)
+      fork test, configuration/check-acceleration
         hold
-          save prewarm-count, 3
-      save prewarm-index, 0
-      walk test
-        hook test, is-below(prewarm-index, prewarm-count)
-        hook hold
-          run-workload-discarded(prewarm-size, workload)
-          save prewarm-index, add(prewarm-index, 1)
+          record-trial-sample(third-size, workload, third-times, third-bytes)
+      save trial-index, add(trial-index, 1)
+
+  fill-heap-retries(baseline-size, workload, baseline-bytes)
+  fill-heap-retries(scaled-size, workload, scaled-bytes)
 
   host baseline
-    measure-single-scale
+    make scale-measurement
       bind size, baseline-size
-      bind warmup-trials, configuration/warmup-trials
-      bind measured-trials, configuration/measured-trials
-      bind workload, workload
+      bind median-nanoseconds, median-float(baseline-times)
+      bind median-bytes, median-float(baseline-bytes)
 
   host scaled
-    measure-single-scale
+    make scale-measurement
       bind size, scaled-size
-      bind warmup-trials, configuration/warmup-trials
-      bind measured-trials, configuration/measured-trials
-      bind workload, workload
+      bind median-nanoseconds, median-float(scaled-times)
+      bind median-bytes, median-float(scaled-bytes)
 
   save third
     make scale-measurement
@@ -562,12 +607,12 @@ task measure-scaling
 
   fork test, configuration/check-acceleration
     hold
+      fill-heap-retries(third-size, workload, third-bytes)
       save third
-        measure-single-scale
+        make scale-measurement
           bind size, third-size
-          bind warmup-trials, configuration/warmup-trials
-          bind measured-trials, configuration/measured-trials
-          bind workload, workload
+          bind median-nanoseconds, median-float(third-times)
+          bind median-bytes, median-float(third-bytes)
 
   back evaluate-scaling-measurements(configuration, baseline, scaled, third)
 
