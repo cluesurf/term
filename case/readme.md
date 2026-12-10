@@ -7,6 +7,7 @@ Three complete reference applications written in pure Term. Each mirrors a famil
 | [`note`](./note) | TodoMVC and Todoist with a REST API | Full-stack web and native apps |
 | [`seek`](./seek) | Simplified `grep` and `ripgrep` | Command-line search tool |
 | [`flux`](./flux) | Conway's Game of Life and cellular automata | Simulation and terminal UI |
+| [`code`](./code) | Symbolic notebook and shorthand showcase | `math()`, `$...$`, `note`, `glob()`, `pattern()`, `schedule()`, `query()`, and concise idioms |
 
 ## Idioms demonstrated
 
