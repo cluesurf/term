@@ -1,0 +1,863 @@
+note 'end-to-end verification suite for paranoid native dock binary auditing, deck-layer DAG hygiene, CWE-22 confined directories, and Rust MXCSR/FPCR floating-point FFI isolation'
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/bytes
+  find bytes
+  find from-byte-list
+  find from-text, name bytes-from-text
+
+load @term/base/text
+  find contains, name text-contains
+  find char-count
+  find char-code-at
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/environment
+  find directory, name current-directory
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/file/directory
+  find make, name make-directory
+
+load @term/base/file/blocking
+  find write-path
+  find make-folder-link
+
+load @term/base/confined-directory
+  find confined-directory
+  find open-confined-directory
+  find resolve-confined-path
+  find read-confined-text
+  find write-confined-text
+  find list-confined-entries
+
+load @term/audit/dock-audit
+  find dock-audit-finding
+  find dock-binary-report
+  find shim-pin
+  find shim-pin-report
+  find audit-native-binary
+  find verify-shim-pins
+  find verify-shim-bytes-pins
+
+load @term/audit/layer-dag
+  find module-edge
+  find layer-violation
+  find layer-dag-report
+  find classify-module-layer
+  find check-layer-dag
+  find audit-workspace-layers
+
+load @term/base/process/run
+  find run, name run-command
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/compiler/compile/rust-emit
+  find new-rust-state
+  find wrap-dock-ffi-call
+  find append-float-guard-if-needed
+
+# ---- binary synthesis helpers ----
+
+form byte-writer
+  mark shared
+  link octets, like list, like number
+
+task make-byte-writer
+  like byte-writer
+
+  back
+    make byte-writer
+      bind octets, make list
+
+task push-octet
+  take writer, like byte-writer
+  take value, like number
+
+  like void
+
+  writer/octets/push(value)
+
+task push-zeros
+  take writer, like byte-writer
+  take count, like number
+
+  like void
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      writer/octets/push(0)
+      save index, add(index, 1)
+
+task push-u16-le
+  take writer, like byte-writer
+  take value, like number
+
+  like void
+
+  writer/octets/push(modulo(value, 256))
+  writer/octets/push(modulo(divide(value, 256), 256))
+
+task push-u32-le
+  take writer, like byte-writer
+  take value, like number
+
+  like void
+
+  writer/octets/push(modulo(value, 256))
+  writer/octets/push(modulo(divide(value, 256), 256))
+  writer/octets/push(modulo(divide(value, 65536), 256))
+  writer/octets/push(modulo(divide(value, 16777216), 256))
+
+task push-u32-be
+  take writer, like byte-writer
+  take value, like number
+
+  like void
+
+  writer/octets/push(modulo(divide(value, 16777216), 256))
+  writer/octets/push(modulo(divide(value, 65536), 256))
+  writer/octets/push(modulo(divide(value, 256), 256))
+  writer/octets/push(modulo(value, 256))
+
+task push-u64-le
+  take writer, like byte-writer
+  take value, like number
+
+  like void
+
+  push-u32-le(writer, value)
+  push-u32-le(writer, 0)
+
+task push-ascii
+  take writer, like byte-writer
+  take content, like text
+
+  like void
+
+  save count, char-count(content)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      writer/octets/push(char-code-at(content, index))
+      save index, add(index, 1)
+
+task push-fixed-ascii
+  take writer, like byte-writer
+  take content, like text
+  take width, like number
+  take pad-byte, like number
+
+  like void
+
+  save count, char-count(content)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, width)
+    hook hold
+      fork test, is-below(index, count)
+        hold
+          writer/octets/push(char-code-at(content, index))
+        miss
+          writer/octets/push(pad-byte)
+      save index, add(index, 1)
+
+task push-octets
+  take writer, like byte-writer
+  take source, like list, like number
+
+  like void
+
+  walk source
+    take octet, like number
+    writer/octets/push(octet)
+
+task has-finding-kind
+  take findings, like list, like dock-audit-finding
+  take expected-kind, like text
+
+  like boolean
+
+  walk findings
+    take finding, like dock-audit-finding
+    fork test, is-equal(finding/kind, expected-kind)
+      hold
+        back true
+  back false
+
+task has-violation-kind
+  take violations, like list, like layer-violation
+  take expected-kind, like text
+
+  like boolean
+
+  walk violations
+    take violation, like layer-violation
+    fork test, is-equal(violation/kind, expected-kind)
+      hold
+        back true
+  back false
+
+task has-text-item
+  take items, like list, like text
+  take expected, like text
+
+  like boolean
+
+  walk items
+    take item, like text
+    fork test, is-equal(item, expected)
+      hold
+        back true
+  back false
+
+# Build a real minimal ELF64 little-endian binary containing:
+#   section 0: null
+#   section 1: .text (or .init_array when include-init is true)
+#   section 2: .shstrtab
+#   section 3: .strtab
+#   section 4: .symtab (one global defined symbol `exported-symbol`)
+task build-synthetic-elf64
+  take exported-symbol, like text
+  take include-init, like boolean
+
+  like list, like number
+
+  save code-section-name, '.text'
+  save code-section-type, 1
+  fork test, include-init
+    hold
+      save code-section-name, '.init_array'
+      save code-section-type, 14
+  # build .shstrtab
+  save shstrtab, make-byte-writer()
+  push-octet(shstrtab, 0)
+  save name-code-offset, shstrtab/octets/length
+  push-ascii(shstrtab, code-section-name)
+  push-octet(shstrtab, 0)
+  save name-shstrtab-offset, shstrtab/octets/length
+  push-ascii(shstrtab, '.shstrtab')
+  push-octet(shstrtab, 0)
+  save name-strtab-offset, shstrtab/octets/length
+  push-ascii(shstrtab, '.strtab')
+  push-octet(shstrtab, 0)
+  save name-symtab-offset, shstrtab/octets/length
+  push-ascii(shstrtab, '.symtab')
+  push-octet(shstrtab, 0)
+
+  # build .strtab
+  save strtab, make-byte-writer()
+  push-octet(strtab, 0)
+  save symbol-name-offset, strtab/octets/length
+  push-ascii(strtab, exported-symbol)
+  push-octet(strtab, 0)
+
+  # build .symtab: null entry (24B) + exported global defined symbol (24B)
+  save symtab, make-byte-writer()
+  push-zeros(symtab, 24)
+  push-u32-le(symtab, symbol-name-offset)
+  # st_info = (STB_GLOBAL << 4) | STT_FUNC = 0x12 (18)
+  push-octet(symtab, 18)
+  push-octet(symtab, 0)
+  # st_shndx = 1 (defined in section 1)
+  push-u16-le(symtab, 1)
+  push-u64-le(symtab, 0)
+  push-u64-le(symtab, 16)
+
+  save shstrtab-offset, 64
+  save strtab-offset, add(shstrtab-offset, shstrtab/octets/length)
+  save symtab-offset, add(strtab-offset, strtab/octets/length)
+  save section-table-offset, add(symtab-offset, symtab/octets/length)
+
+  save buffer, make-byte-writer()
+  # ELF64 header (64 bytes)
+  push-octet(buffer, 127)
+  push-octet(buffer, 69)
+  push-octet(buffer, 76)
+  push-octet(buffer, 70)
+  # EI_CLASS=2 (64-bit), EI_DATA=1 (LE), EI_VERSION=1
+  push-octet(buffer, 2)
+  push-octet(buffer, 1)
+  push-octet(buffer, 1)
+  push-zeros(buffer, 9)
+  # e_type=1 (ET_REL), e_machine=62 (x86_64), e_version=1
+  push-u16-le(buffer, 1)
+  push-u16-le(buffer, 62)
+  push-u32-le(buffer, 1)
+  # e_entry, e_phoff, e_shoff
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, section-table-offset)
+  # e_flags, e_ehsize=64, e_phentsize=0, e_phnum=0, e_shentsize=64, e_shnum=5, e_shstrndx=2
+  push-u32-le(buffer, 0)
+  push-u16-le(buffer, 64)
+  push-u16-le(buffer, 0)
+  push-u16-le(buffer, 0)
+  push-u16-le(buffer, 64)
+  push-u16-le(buffer, 5)
+  push-u16-le(buffer, 2)
+
+  # payloads
+  push-octets(buffer, shstrtab/octets)
+  push-octets(buffer, strtab/octets)
+  push-octets(buffer, symtab/octets)
+
+  # section 0: SHT_NULL (64 bytes)
+  push-zeros(buffer, 64)
+
+  # section 1: .text or .init_array
+  push-u32-le(buffer, name-code-offset)
+  push-u32-le(buffer, code-section-type)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 64)
+  push-u64-le(buffer, 8)
+  push-u32-le(buffer, 0)
+  push-u32-le(buffer, 0)
+  push-u64-le(buffer, 8)
+  push-u64-le(buffer, 0)
+
+  # section 2: .shstrtab (SHT_STRTAB = 3)
+  push-u32-le(buffer, name-shstrtab-offset)
+  push-u32-le(buffer, 3)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, shstrtab-offset)
+  push-u64-le(buffer, shstrtab/octets/length)
+  push-u32-le(buffer, 0)
+  push-u32-le(buffer, 0)
+  push-u64-le(buffer, 1)
+  push-u64-le(buffer, 0)
+
+  # section 3: .strtab (SHT_STRTAB = 3)
+  push-u32-le(buffer, name-strtab-offset)
+  push-u32-le(buffer, 3)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, strtab-offset)
+  push-u64-le(buffer, strtab/octets/length)
+  push-u32-le(buffer, 0)
+  push-u32-le(buffer, 0)
+  push-u64-le(buffer, 1)
+  push-u64-le(buffer, 0)
+
+  # section 4: .symtab (SHT_SYMTAB = 2, sh_link = 3, sh_entsize = 24)
+  push-u32-le(buffer, name-symtab-offset)
+  push-u32-le(buffer, 2)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, 0)
+  push-u64-le(buffer, symtab-offset)
+  push-u64-le(buffer, symtab/octets/length)
+  push-u32-le(buffer, 3)
+  push-u32-le(buffer, 1)
+  push-u64-le(buffer, 8)
+  push-u64-le(buffer, 24)
+
+  back buffer/octets
+
+# Build a real minimal Mach-O 64-bit little-endian binary containing:
+#   LC_SEGMENT_64 (1 section: __text or __mod_init_func)
+#   LC_SYMTAB (1 external defined symbol `exported-symbol`)
+task build-synthetic-macho64
+  take exported-symbol, like text
+  take include-mod-init, like boolean
+
+  like list, like number
+
+  save section-name, '__text'
+  save segment-name, '__TEXT'
+  save section-flags, 0
+  fork test, include-mod-init
+    hold
+      save section-name, '__mod_init_func'
+      save segment-name, '__DATA'
+      save section-flags, 9
+  # string table
+  save string-table, make-byte-writer()
+  push-octet(string-table, 0)
+  save symbol-name-index, string-table/octets/length
+  push-ascii(string-table, exported-symbol)
+  push-octet(string-table, 0)
+
+  # load commands: LC_SEGMENT_64 (72 + 80 = 152 bytes) + LC_SYMTAB (24 bytes) = 176 bytes
+  save commands-size, 176
+  save symbol-offset, add(32, commands-size)
+  save string-offset, add(symbol-offset, 16)
+
+  save buffer, make-byte-writer()
+  # Mach-O 64 header (32 bytes): MH_MAGIC_64 LE = 0xFEEDFACF -> bytes CF FA ED FE
+  push-octet(buffer, 207)
+  push-octet(buffer, 250)
+  push-octet(buffer, 237)
+  push-octet(buffer, 254)
+  # cputype, cpusubtype, filetype=1 (MH_OBJECT), ncmds=2, sizeofcmds=176, flags=0, reserved=0
+  push-u32-le(buffer, 16777228)
+  push-u32-le(buffer, 0)
+  push-u32-le(buffer, 1)
+  push-u32-le(buffer, 2)
+  push-u32-le(buffer, commands-size)
+  push-u32-le(buffer, 0)
+  push-u32-le(buffer, 0)
+
+  # Command 1: LC_SEGMENT_64 (cmd=25, cmdsize=152)
+  push-u32-le(buffer, 25)
+  push-u32-le(buffer, 152)
+  push-fixed-ascii(buffer, segment-name, 16, 0)
+  # vmaddr, vmsize, fileoff, filesize (32 bytes) + maxprot, initprot, nsects=1, flags=0 (16 bytes)
+  push-zeros(buffer, 32)
+  push-u32-le(buffer, 7)
+  push-u32-le(buffer, 5)
+  push-u32-le(buffer, 1)
+  push-u32-le(buffer, 0)
+
+  # section_64 (80 bytes)
+  push-fixed-ascii(buffer, section-name, 16, 0)
+  push-fixed-ascii(buffer, segment-name, 16, 0)
+  # addr(8), size(8), offset(4), align(4), reloff(4), nreloc(4) = 32 bytes
+  push-zeros(buffer, 32)
+  push-u32-le(buffer, section-flags)
+  # reserved1(4), reserved2(4), reserved3(4)
+  push-zeros(buffer, 12)
+
+  # Command 2: LC_SYMTAB (cmd=2, cmdsize=24)
+  push-u32-le(buffer, 2)
+  push-u32-le(buffer, 24)
+  push-u32-le(buffer, symbol-offset)
+  push-u32-le(buffer, 1)
+  push-u32-le(buffer, string-offset)
+  push-u32-le(buffer, string-table/octets/length)
+
+  # nlist_64 (16 bytes): n_strx(4), n_type=0x0F (N_SECT|N_EXT), n_sect=1, n_desc=0, n_value=0
+  push-u32-le(buffer, symbol-name-index)
+  push-octet(buffer, 15)
+  push-octet(buffer, 1)
+  push-u16-le(buffer, 0)
+  push-u64-le(buffer, 0)
+
+  # string table
+  push-octets(buffer, string-table/octets)
+  back buffer/octets
+
+# Wrap a Mach-O 64 slice inside a Universal Fat container (`0xCAFEBABE`).
+task wrap-in-macho-fat
+  take slice-octets, like list, like number
+
+  like list, like number
+
+  save buffer, make-byte-writer()
+  # FAT_MAGIC = 0xCAFEBABE, nfat_arch = 1
+  push-u32-be(buffer, 3405691582)
+  push-u32-be(buffer, 1)
+  # fat_arch (20 bytes): cputype, cpusubtype, offset=28, size, align=2
+  push-u32-be(buffer, 16777228)
+  push-u32-be(buffer, 0)
+  push-u32-be(buffer, 28)
+  push-u32-be(buffer, slice-octets/length)
+  push-u32-be(buffer, 2)
+  push-octets(buffer, slice-octets)
+  back buffer/octets
+
+# Wrap an object payload inside a POSIX `ar` archive (`!<arch>\n`).
+task wrap-in-ar-archive
+  take member-name, like text
+  take member-octets, like list, like number
+
+  like list, like number
+
+  save buffer, make-byte-writer()
+  # magic `!<arch>\n`
+  push-ascii(buffer, '!<arch>')
+  push-octet(buffer, 10)
+  # 60-byte member header: name(16), mtime(12), uid(6), gid(6), mode(8), size(10), trailer(` \n)
+  push-fixed-ascii(buffer, '{member-name}/', 16, 32)
+  push-fixed-ascii(buffer, '0', 12, 32)
+  push-fixed-ascii(buffer, '0', 6, 32)
+  push-fixed-ascii(buffer, '0', 6, 32)
+  push-fixed-ascii(buffer, '100644', 8, 32)
+  push-fixed-ascii(buffer, '{member-octets/length}', 10, 32)
+  push-octet(buffer, 96)
+  push-octet(buffer, 10)
+  push-octets(buffer, member-octets)
+  fork test, is-equal(modulo(member-octets/length, 2), 1)
+    hold
+      push-octet(buffer, 10)
+  back buffer/octets
+
+# ---- 1. Paranoid native dock binary audit tests ----
+
+test 'dock-audit: accepts clean minimal ELF64 object with allowlisted export'
+  save octets, build-synthetic-elf64('term_safe_add', false)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, true)
+  want hold, is-equal(report/format, 'elf64')
+  want hold, has-text-item(report/exports, 'term_safe_add')
+  want hold, is-equal(report/findings/length, 0)
+
+test 'dock-audit: rejects ELF64 object with hidden .init_array static constructor'
+  save octets, build-synthetic-elf64('term_safe_add', true)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, false)
+  want hold, has-finding-kind(report/findings, 'static-constructor')
+  want hold, has-text-item(report/constructors, '.init_array')
+
+test 'dock-audit: rejects ELF64 object exporting unlisted symbol'
+  save octets, build-synthetic-elf64('term_secret_backdoor', false)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, false)
+  want hold, has-finding-kind(report/findings, 'unlisted-export')
+
+test 'dock-audit: accepts clean Mach-O 64-bit binary with allowlisted export'
+  save octets, build-synthetic-macho64('_term_safe_add', false)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, true)
+  want hold, is-equal(report/format, 'macho64')
+  want hold, has-text-item(report/exports, '_term_safe_add')
+
+test 'dock-audit: rejects Mach-O 64-bit binary with __mod_init_func static constructor'
+  save octets, build-synthetic-macho64('_term_safe_add', true)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, false)
+  want hold, has-finding-kind(report/findings, 'static-constructor')
+  want hold, has-text-item(report/constructors, '__mod_init_func')
+
+test 'dock-audit: rejects Mach-O 64-bit binary with unlisted exported symbol'
+  save octets, build-synthetic-macho64('_evil_hook', false)
+  save allowed, make(list, 'term_safe_add')
+  save report, audit-native-binary(from-byte-list(octets), allowed)
+  want hold, is-equal(report/passed, false)
+  want hold, has-finding-kind(report/findings, 'unlisted-export')
+
+test 'dock-audit: inspects Mach-O Universal Fat slices and rejects hidden constructor slice'
+  save clean-fat, wrap-in-macho-fat(build-synthetic-macho64('_term_safe_add', false))
+  save dirty-fat, wrap-in-macho-fat(build-synthetic-macho64('_term_safe_add', true))
+  save allowed, make(list, 'term_safe_add')
+  save clean-report, audit-native-binary(from-byte-list(clean-fat), allowed)
+  save dirty-report, audit-native-binary(from-byte-list(dirty-fat), allowed)
+  want hold, is-equal(clean-report/passed, true)
+  want hold, is-equal(clean-report/format, 'macho-fat')
+  want hold, is-equal(dirty-report/passed, false)
+  want hold, has-finding-kind(dirty-report/findings, 'static-constructor')
+
+test 'dock-audit: inspects POSIX ar archive members and rejects bad member object'
+  save clean-archive, wrap-in-ar-archive('safe.o', build-synthetic-elf64('term_safe_add', false))
+  save dirty-archive, wrap-in-ar-archive('evil.o', build-synthetic-elf64('term_safe_add', true))
+  save allowed, make(list, 'term_safe_add')
+  save clean-report, audit-native-binary(from-byte-list(clean-archive), allowed)
+  save dirty-report, audit-native-binary(from-byte-list(dirty-archive), allowed)
+  want hold, is-equal(clean-report/passed, true)
+  want hold, is-equal(clean-report/format, 'ar-archive')
+  want hold, is-equal(dirty-report/passed, false)
+  want hold, has-finding-kind(dirty-report/findings, 'static-constructor')
+
+test 'dock-audit: fails closed on bad magic or empty buffer'
+  save garbage, make(list, 222, 173, 190, 239)
+  save allowed, make(list, 'term_safe_add')
+  save garbage-report, audit-native-binary(from-byte-list(garbage), allowed)
+  save empty-report, audit-native-binary(from-byte-list(make list), allowed)
+  want hold, is-equal(garbage-report/passed, false)
+  want hold, has-finding-kind(garbage-report/findings, 'invalid-magic')
+  want hold, is-equal(empty-report/passed, false)
+  want hold, has-finding-kind(empty-report/findings, 'invalid-magic')
+
+test 'dock-audit: verify-shim-bytes-pins accepts matching SHA-256 and rejects mismatch or unlisted header'
+  save shim-content, bytes-from-text('int term_safe_add(int a, int b) \{ return a + b; \}')
+  save digest, digest-sha256-bytes-text(shim-content)
+  save files
+    like hash
+      like text
+      like bytes
+    make hash
+  files/set('shim.c', shim-content)
+  save good-pins, like list, like shim-pin
+    make list
+  good-pins/push
+    make shim-pin
+      bind path, 'shim.c'
+      bind expected-sha256, digest
+  save ok-report, verify-shim-bytes-pins(good-pins, files, make(list, 'shim.c'))
+  want hold, is-equal(ok-report/passed, true)
+  want hold, is-equal(ok-report/verified-count, 1)
+
+  save bad-pins, like list, like shim-pin
+    make list
+  bad-pins/push
+    make shim-pin
+      bind path, 'shim.c'
+      bind expected-sha256, '0000000000000000000000000000000000000000000000000000000000000000'
+  save mismatch-report, verify-shim-bytes-pins(bad-pins, files, make(list, 'shim.c'))
+  want hold, is-equal(mismatch-report/passed, false)
+  want hold, has-finding-kind(mismatch-report/findings, 'shim-digest-mismatch')
+
+  save unlisted-report, verify-shim-bytes-pins(good-pins, files, make(list, 'shim.c', 'hidden-local.h'))
+  want hold, is-equal(unlisted-report/passed, false)
+  want hold, has-finding-kind(unlisted-report/findings, 'unlisted-header')
+
+# ---- 2. Deck-layer acyclic DAG hygiene gate tests ----
+
+task make-edge
+  take source, like text
+  take target, like text
+
+  like module-edge
+
+  back
+    make module-edge
+      bind source, source
+      bind target, target
+
+test 'layer-dag: clean layered dependency graph passes'
+  save edges, like list, like module-edge
+    make list
+  edges/push(make-edge('audit/dock-audit', 'compiler/compile/rust-emit'))
+  edges/push(make-edge('compiler/compile/rust-emit', 'compiler/ir/lower'))
+  edges/push(make-edge('compiler/ir/lower', 'compiler/check/scope'))
+  edges/push(make-edge('compiler/check/scope', 'compiler/check/certificate'))
+  edges/push(make-edge('compiler/check/certificate', 'compiler/parser/tree'))
+  edges/push(make-edge('compiler/parser/tree', 'grammar/text/math'))
+  edges/push(make-edge('grammar/text/math', 'base/list'))
+  save report, check-layer-dag(edges)
+  want hold, is-equal(report/passed, true)
+  want hold, is-equal(report/violations/length, 0)
+
+test 'layer-dag: rejects cyclic imports and self-loops'
+  save cycle-edges, like list, like module-edge
+    make list
+  cycle-edges/push(make-edge('audit/alpha', 'audit/beta'))
+  cycle-edges/push(make-edge('audit/beta', 'audit/alpha'))
+  save cycle-report, check-layer-dag(cycle-edges)
+  want hold, is-equal(cycle-report/passed, false)
+  want hold, has-violation-kind(cycle-report/violations, 'cycle')
+
+  save self-edges, like list, like module-edge
+    make list
+  self-edges/push(make-edge('audit/solo', 'audit/solo'))
+  save self-report, check-layer-dag(self-edges)
+  want hold, is-equal(self-report/passed, false)
+  want hold, has-violation-kind(self-report/violations, 'cycle')
+
+test 'layer-dag: rejects upward layer edge and TCB boundary violation'
+  save upward-edges, like list, like module-edge
+    make list
+  upward-edges/push(make-edge('base/bytes', 'compiler/compile/rust-emit'))
+  save upward-report, check-layer-dag(upward-edges)
+  want hold, is-equal(upward-report/passed, false)
+  want hold, has-violation-kind(upward-report/violations, 'upward-layer-edge')
+
+  save tcb-edges, like list, like module-edge
+    make list
+  tcb-edges/push(make-edge('compiler/check/certificate', 'compiler/ir/lower'))
+  save tcb-report, check-layer-dag(tcb-edges)
+  want hold, is-equal(tcb-report/passed, false)
+  want hold, has-violation-kind(tcb-report/violations, 'tcb-boundary-violation')
+
+test 'layer-dag: scans real Term workspace audit and base modules cleanly'
+  save workspace-root, current-directory()
+  save targets, make(list, 'deck/audit/code', 'deck/base/code/capability', 'deck/base/code/cryptography')
+  save report, audit-workspace-layers(workspace-root, targets)
+  want hold, is-equal(report/passed, true)
+  want hold, is-above(report/module-count, 10)
+  want hold, is-above(report/edge-count, 15)
+  want hold, is-equal(report/violations/length, 0)
+
+# ---- 3. CWE-22 capability-confined directory tests ----
+
+test 'confined-directory: permits normal inside reads/writes/lists and blocks all CWE-22 escapes'
+  save base, temp-folder('term-confined-dir-')
+  save root-directory, '{base}/confined'
+  save nested-directory, '{root-directory}/sub'
+  save outside-directory, '{base}/outside'
+  make-directory(nested-directory)
+  make-directory(outside-directory)
+  write-path('{root-directory}/hello.txt', 'hello confined world')
+  write-path('{nested-directory}/nested.txt', 'nested payload')
+  write-path('{outside-directory}/secret.txt', 'TOP-SECRET-OUTSIDE')
+  make-folder-link('{outside-directory}/secret.txt', '{root-directory}/escape-link.txt')
+
+  save opened, open-confined-directory(root-directory)
+  want hold, is-equal(opened/ok, true)
+  save directory, opened/directory
+
+  # positive controls
+  save read-ok, read-confined-text(directory, 'hello.txt')
+  want hold, is-equal(read-ok/ok, true)
+  want hold, is-equal(read-ok/content, 'hello confined world')
+
+  save nested-ok, read-confined-text(directory, 'sub/nested.txt')
+  want hold, is-equal(nested-ok/ok, true)
+  want hold, is-equal(nested-ok/content, 'nested payload')
+
+  save write-ok, write-confined-text(directory, 'created.txt', 'safe-write')
+  want hold, is-equal(write-ok/ok, true)
+  want hold, is-equal(write-ok/bytes-written, 10)
+
+  save read-back, read-confined-text(directory, 'created.txt')
+  want hold, is-equal(read-back/ok, true)
+  want hold, is-equal(read-back/content, 'safe-write')
+
+  save listed, list-confined-entries(directory, '.')
+  want hold, is-equal(listed/ok, true)
+  want hold, has-text-item(listed/entries, 'hello.txt')
+  want hold, has-text-item(listed/entries, 'created.txt')
+
+  # negative controls: every escape vector must fail closed
+  save parent-attack, read-confined-text(directory, '../outside/secret.txt')
+  want hold, is-equal(parent-attack/ok, false)
+  want hold, is-equal(parent-attack/code, 'parent-traversal')
+
+  save deep-parent-attack, read-confined-text(directory, 'sub/../../outside/secret.txt')
+  want hold, is-equal(deep-parent-attack/ok, false)
+  want hold, is-equal(deep-parent-attack/code, 'parent-traversal')
+
+  save absolute-attack, read-confined-text(directory, '/etc/passwd')
+  want hold, is-equal(absolute-attack/ok, false)
+  want hold, is-equal(absolute-attack/code, 'absolute-path')
+
+  save drive-attack, resolve-confined-path(directory, 'C:/Windows/win.ini')
+  want hold, is-equal(drive-attack/ok, false)
+  want hold, is-equal(drive-attack/code, 'absolute-path')
+
+  save null-attack, resolve-confined-path(directory, 'hello{rune-to-text(0)}.txt')
+  want hold, is-equal(null-attack/ok, false)
+  want hold, is-equal(null-attack/code, 'null-byte')
+
+  save backslash-attack, resolve-confined-path(directory, 'sub{rune-to-text(92)}nested.txt')
+  want hold, is-equal(backslash-attack/ok, false)
+  want hold, is-equal(backslash-attack/code, 'backslash-separator')
+
+  save empty-attack, resolve-confined-path(directory, '')
+  want hold, is-equal(empty-attack/ok, false)
+  want hold, is-equal(empty-attack/code, 'empty-path')
+
+  save symlink-attack, read-confined-text(directory, 'escape-link.txt')
+  want hold, is-equal(symlink-attack/ok, false)
+  want hold, is-equal(symlink-attack/code, 'symlink-escape')
+
+  save symlink-write-attack, write-confined-text(directory, 'escape-link.txt', 'overwrite')
+  want hold, is-equal(symlink-write-attack/ok, false)
+
+# ---- 4. Rust hardware FP-state isolation (MXCSR/FPCR) tests ----
+
+test 'rust-emit: emits TermFloatStateGuard (MXCSR/FPCR) around dock FFI calls and zero overhead without FFI'
+  save dock-state, new-rust-state()
+  save wrapped-call, wrap-dock-ffi-call('native_math::scale(value)', dock-state)
+  want hold, text-contains(wrapped-call, 'TermFloatStateGuard::enter()')
+  want hold, text-contains(wrapped-call, 'native_math::scale(value)')
+
+  save first-function, append-float-guard-if-needed('fn compute(value: i64) -> i64 \{ {wrapped-call} \}', dock-state)
+  want hold, text-contains(first-function, 'struct TermFloatStateGuard')
+  want hold, text-contains(first-function, 'stmxcsr')
+  want hold, text-contains(first-function, 'ldmxcsr')
+  want hold, text-contains(first-function, 'mrs {}, fpcr')
+  want hold, text-contains(first-function, 'msr fpcr, {}')
+
+  # second top-level function must not duplicate the struct definition
+  save second-function, append-float-guard-if-needed('fn second() -> i64 \{ 1 \}', dock-state)
+  want hold, not(text-contains(second-function, 'struct TermFloatStateGuard'))
+
+  # pure program with no dock FFI emits zero guard overhead
+  save pure-state, new-rust-state()
+  save pure-function, append-float-guard-if-needed('fn compute(value: i64) -> i64 \{ value + 1 \}', pure-state)
+  want hold, not(text-contains(pure-function, 'TermFloatStateGuard'))
+
+test 'rust-emit: emitted TermFloatStateGuard compiles cleanly with rustc and restores FP register'
+  save rustc-path, call find-tool, 'rustc', wait true
+  fork test, is-equal(rustc-path, '')
+    hold
+      skip 'no rustc'
+  save sandbox-base, temp-folder('term-fp-guard-')
+  save rust-source-path, '{sandbox-base}/fp_guard_check.rs'
+  save binary-path, '{sandbox-base}/fp_guard_check'
+  save dock-state, new-rust-state()
+  save guarded-expr, wrap-dock-ffi-call('foreign_corrupt_fp(41)', dock-state)
+  save harness-header
+    role rust
+      fn foreign_corrupt_fp(x: i64) -> i64 {
+          #[cfg(target_arch = "aarch64")]
+          unsafe {
+              let fpcr: u64;
+              core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+              // flip FZ (Flush-to-Zero, bit 24) as a hostile foreign library might
+              let corrupted = fpcr ^ (1u64 << 24);
+              core::arch::asm!("msr fpcr, {}", in(reg) corrupted, options(nomem, nostack, preserves_flags));
+          }
+          #[cfg(target_arch = "x86_64")]
+          unsafe {
+              let mut mxcsr: u32 = 0;
+              core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+              let corrupted = mxcsr ^ (1u32 << 15);
+              core::arch::asm!("ldmxcsr [{}]", in(reg) &corrupted, options(nostack, preserves_flags));
+          }
+          x + 1
+      }
+
+      fn read_fp_control() -> u64 {
+          #[cfg(target_arch = "aarch64")]
+          {
+              let fpcr: u64;
+              unsafe {
+                  core::arch::asm!("mrs {}, fpcr", out(reg) fpcr, options(nomem, nostack, preserves_flags));
+              }
+              fpcr
+          }
+          #[cfg(target_arch = "x86_64")]
+          {
+              let mut mxcsr: u32 = 0;
+              unsafe {
+                  core::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+              }
+              mxcsr as u64
+          }
+          #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+          {
+              0
+          }
+      }
+  save main-body
+    text
+      fn main() \{
+          let before = read_fp_control();
+          let answer = {guarded-expr};
+          let after = read_fp_control();
+          assert_eq!(answer, 42);
+          assert_eq!(before, after, "FP control register was not restored");
+          println!("RESTORED_OK");
+      \}
+  save emitted-main, append-float-guard-if-needed(main-body, dock-state)
+  save newline, rune-to-text(10)
+  write-path(rust-source-path, '{harness-header}{newline}{newline}{emitted-main}{newline}')
+
+  save compile-args, make(list, '--edition', '2021', '-D', 'warnings', rust-source-path, '-o', binary-path)
+  save compile-result, call run-command, rustc-path, compile-args, wait true
+  want hold, is-equal(compile-result/code, 0)
+
+  save empty-args, like list, like text
+    make list
+  save run-result, call run-command, binary-path, empty-args, wait true
+  want hold, is-equal(run-result/code, 0)
+  want hold, text-contains(run-result/output, 'RESTORED_OK')

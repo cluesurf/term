@@ -1,0 +1,1240 @@
+# Paranoid native binary and FFI shim audit for `dock` boundaries.
+#
+# Parses ELF64 objects/shared libraries, Mach-O 64-bit binaries, Mach-O
+# Universal Fat containers, and POSIX `ar` static archives directly in pure Term.
+# Fails closed on any unrecognized magic, truncated or corrupted headers, hidden
+# static constructor or destructor sections (`.init_array`, `.preinit_array`,
+# `.ctors`, `.fini_array`, `__mod_init_func`, `__mod_term_func`), or exported
+# symbols outside the declared allowlist. Also enforces SHA-256 pinning across
+# declared native shims and discovered local headers.
+mark stable
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/bytes
+  find bytes
+  find to-byte-list
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find trim
+  find to-lower-case
+  find char-count
+  find char-code-at
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @term/base/file/blocking
+  find read-bytes
+
+# ---- public audit forms ----
+
+form dock-audit-finding
+  link kind, like text
+  link target, like text
+  link detail, like text
+
+form dock-binary-report
+  link passed, like boolean
+  link format, like text
+  link sections, like list, like text
+  link constructors, like list, like text
+  link exports, like list, like text
+  link findings, like list, like dock-audit-finding
+
+form shim-pin
+  link path, like text
+  link expected-sha256, like text
+
+form shim-pin-report
+  link passed, like boolean
+  link verified-count, like number
+  link findings, like list, like dock-audit-finding
+
+# ---- private binary reading helpers ----
+
+task make-finding
+  take kind, like text
+  take target, like text
+  take detail, like text
+
+  like dock-audit-finding
+
+  mark private
+
+  back
+    make dock-audit-finding
+      bind kind, kind
+      bind target, target
+      bind detail, detail
+
+task make-empty-report
+  take format, like text
+
+  like dock-binary-report
+
+  mark private
+
+  back
+    make dock-binary-report
+      bind passed, true
+      bind format, format
+      bind sections, make list
+      bind constructors, make list
+      bind exports, make list
+      bind findings, make list
+
+task contains-text-value
+  take items, like list, like text
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(value, '')
+    hold
+      back true
+  walk items
+    take existing, like text
+    fork test, is-equal(existing, value)
+      hold
+        back true
+  back false
+
+task octet-at
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  fork test, or(is-below(offset, 0), is-minimum(offset, octets/length))
+    hold
+      back -1
+  back get(octets, offset)
+
+task read-u16-le
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  save byte-zero, octet-at(octets, offset)
+  save byte-one, octet-at(octets, add(offset, 1))
+  fork test, or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    hold
+      back -1
+  back add(byte-zero, multiply(byte-one, 256))
+
+task read-u16-be
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  save byte-zero, octet-at(octets, offset)
+  save byte-one, octet-at(octets, add(offset, 1))
+  fork test, or(is-below(byte-zero, 0), is-below(byte-one, 0))
+    hold
+      back -1
+  back add(multiply(byte-zero, 256), byte-one)
+
+task read-u16
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+
+  like number
+
+  mark private
+
+  fork test, little-endian
+    hold
+      back read-u16-le(octets, offset)
+  back read-u16-be(octets, offset)
+
+task read-u32-le
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  save byte-zero, octet-at(octets, offset)
+  save byte-one, octet-at(octets, add(offset, 1))
+  save byte-two, octet-at(octets, add(offset, 2))
+  save byte-three, octet-at(octets, add(offset, 3))
+  fork test
+    or or(is-below(byte-zero, 0), is-below(byte-one, 0))
+      or(is-below(byte-two, 0), is-below(byte-three, 0))
+    hold
+      back -1
+  save low, add(byte-zero, multiply(byte-one, 256))
+  save high, add(multiply(byte-two, 65536), multiply(byte-three, 16777216))
+  back add(low, high)
+
+task read-u32-be
+  take octets, like list, like number
+  take offset, like number
+
+  like number
+
+  mark private
+
+  save byte-zero, octet-at(octets, offset)
+  save byte-one, octet-at(octets, add(offset, 1))
+  save byte-two, octet-at(octets, add(offset, 2))
+  save byte-three, octet-at(octets, add(offset, 3))
+  fork test
+    or or(is-below(byte-zero, 0), is-below(byte-one, 0))
+      or(is-below(byte-two, 0), is-below(byte-three, 0))
+    hold
+      back -1
+  save high, add(multiply(byte-zero, 16777216), multiply(byte-one, 65536))
+  save low, add(multiply(byte-two, 256), byte-three)
+  back add(high, low)
+
+task read-u32
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+
+  like number
+
+  mark private
+
+  fork test, little-endian
+    hold
+      back read-u32-le(octets, offset)
+  back read-u32-be(octets, offset)
+
+task read-u64
+  take octets, like list, like number
+  take offset, like number
+  take little-endian, like boolean
+
+  like number
+
+  mark private
+
+  save first, read-u32(octets, offset, little-endian)
+  save second, read-u32(octets, add(offset, 4), little-endian)
+  fork test, or(is-below(first, 0), is-below(second, 0))
+    hold
+      back -1
+  fork test, little-endian
+    hold
+      back add(first, multiply(second, 4294967296))
+  back add(multiply(first, 4294967296), second)
+
+task read-cstring
+  take octets, like list, like number
+  take start-offset, like number
+  take limit-offset, like number
+
+  like text
+
+  mark private
+
+  fork test, or(is-below(start-offset, 0), is-minimum(start-offset, limit-offset))
+    hold
+      back ''
+  save end-limit, limit-offset
+  fork test, is-above(end-limit, octets/length)
+    hold
+      save end-limit, octets/length
+  save cursor, start-offset
+  save output, ''
+  save maximum-length, 4096
+  save steps, 0
+
+  walk test
+    hook test, and(is-below(cursor, end-limit), is-below(steps, maximum-length))
+    hook hold
+      save value, get(octets, cursor)
+      fork test, is-equal(value, 0)
+        hold
+          back output
+      save output, '{output}{rune-to-text(value)}'
+      save cursor, add(cursor, 1)
+      save steps, add(steps, 1)
+  back output
+
+task read-fixed-ascii
+  take octets, like list, like number
+  take start-offset, like number
+  take width, like number
+
+  like text
+
+  mark private
+
+  save limit, add(start-offset, width)
+  back read-cstring(octets, start-offset, limit)
+
+task slice-octets
+  take octets, like list, like number
+  take start-offset, like number
+  take count, like number
+
+  like list, like number
+
+  mark private
+
+  save result, like list, like number
+    make list
+  save cursor, start-offset
+  save limit, add(start-offset, count)
+
+  walk test
+    hook test, and(is-below(cursor, limit), is-below(cursor, octets/length))
+    hook hold
+      result/push(get(octets, cursor))
+      save cursor, add(cursor, 1)
+  back result
+
+task parse-decimal-number
+  take value, like text
+
+  like number
+
+  mark private
+
+  save cleaned, trim(value)
+  save count, char-count(cleaned)
+  fork test, is-equal(count, 0)
+    hold
+      back -1
+  save total, 0
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save code-point, char-code-at(cleaned, index)
+      fork test, or(is-below(code-point, 48), is-above(code-point, 57))
+        hold
+          back -1
+      save total, add(multiply(total, 10), subtract(code-point, 48))
+      save index, add(index, 1)
+  back total
+
+task is-forbidden-constructor-section
+  take section-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or or(is-equal(section-name, '.init_array'), starts-with(section-name, '.init_array.'))
+      or(is-equal(section-name, '.preinit_array'), starts-with(section-name, '.preinit_array.'))
+    hold
+      back true
+  fork test
+    or or(is-equal(section-name, '.ctors'), starts-with(section-name, '.ctors.'))
+      or(is-equal(section-name, '.fini_array'), starts-with(section-name, '.fini_array.'))
+    hold
+      back true
+  fork test
+    or or(is-equal(section-name, '.dtors'), starts-with(section-name, '.dtors.'))
+      or(is-equal(section-name, '__mod_init_func'), is-equal(section-name, '__mod_term_func'))
+    hold
+      back true
+  back is-equal(section-name, '__static_init')
+
+task is-allowed-symbol
+  take symbol-name, like text
+  take allowed-map
+    like hash
+      like text
+      like boolean
+  take strip-leading-underscore, like boolean
+
+  like boolean
+
+  mark private
+
+  fork test, allowed-map/has(symbol-name)
+    hold
+      back true
+  fork test
+    and strip-leading-underscore
+      and(starts-with(symbol-name, '_'), is-above(char-count(symbol-name), 1))
+    hold
+      save stripped, substring(symbol-name, 1, char-count(symbol-name))
+      back allowed-map/has(stripped)
+  back false
+
+task check-export-allowlist
+  take report, like dock-binary-report
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take strip-leading-underscore, like boolean
+
+  like void
+
+  mark private
+
+  save allowed-map
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-exports
+    take allowed-name, like text
+    allowed-map/set(allowed-name, true)
+  walk report/exports
+    take symbol-name, like text
+    fork test, not(is-allowed-symbol(symbol-name, allowed-map, strip-leading-underscore))
+      hold
+        report/findings/push
+          make-finding
+            bind kind, 'unlisted-export'
+            bind target, target-label
+            bind detail, 'Exported symbol {symbol-name} is not in the declared allowlist'
+
+# ---- ELF64 binary parser ----
+
+task has-elf-magic
+  take octets, like list, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-below(octets/length, 4)
+    hold
+      back false
+  back
+    and and(is-equal(get(octets, 0), 127), is-equal(get(octets, 1), 69))
+      and(is-equal(get(octets, 2), 76), is-equal(get(octets, 3), 70))
+
+task audit-elf64-octets
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+
+  like dock-binary-report
+
+  mark private
+
+  save report, make-empty-report('elf64')
+
+  fork test, is-below(octets/length, 64)
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'ELF64 header shorter than 64 bytes'
+      save report/passed, false
+      back report
+  save elf-class, get(octets, 4)
+  fork test, is-unequal(elf-class, 2)
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'invalid-magic'
+          bind target, target-label
+          bind detail, 'Unsupported ELF class {elf-class}; only ELF64 (class 2) is accepted'
+      save report/passed, false
+      back report
+  save elf-data, get(octets, 5)
+  fork test, and(is-unequal(elf-data, 1), is-unequal(elf-data, 2))
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'invalid-magic'
+          bind target, target-label
+          bind detail, 'Invalid ELF data encoding {elf-data}'
+      save report/passed, false
+      back report
+  save little-endian, is-equal(elf-data, 1)
+  save section-table-offset, read-u64(octets, 40, little-endian)
+  save section-entry-size, read-u16(octets, 58, little-endian)
+  save section-count, read-u16(octets, 60, little-endian)
+  save shstrtab-index, read-u16(octets, 62, little-endian)
+
+  fork test, is-equal(section-count, 0)
+    hold
+      save report/passed, true
+      back report
+  fork test
+    or is-below(section-entry-size, 64)
+      is-above(add(section-table-offset, multiply(section-count, section-entry-size)), octets/length)
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'ELF64 section header table exceeds binary bounds'
+      save report/passed, false
+      back report
+  save shstrtab-offset, 0
+  save shstrtab-size, 0
+  fork test, is-below(shstrtab-index, section-count)
+    hold
+      save shstr-header, add(section-table-offset, multiply(shstrtab-index, section-entry-size))
+      save shstrtab-offset, read-u64(octets, add(shstr-header, 24), little-endian)
+      save shstrtab-size, read-u64(octets, add(shstr-header, 32), little-endian)
+      fork test
+        or is-below(shstrtab-offset, 0)
+          is-above(add(shstrtab-offset, shstrtab-size), octets/length)
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'ELF64 .shstrtab section exceeds binary bounds'
+          save report/passed, false
+          back report
+  save section-index, 0
+
+  walk test
+    hook test, is-below(section-index, section-count)
+    hook hold
+      save header-offset, add(section-table-offset, multiply(section-index, section-entry-size))
+      save name-offset, read-u32(octets, header-offset, little-endian)
+      save section-type, read-u32(octets, add(header-offset, 4), little-endian)
+      save section-offset, read-u64(octets, add(header-offset, 24), little-endian)
+      save section-size, read-u64(octets, add(header-offset, 32), little-endian)
+      save section-link, read-u32(octets, add(header-offset, 40), little-endian)
+      save entry-size, read-u64(octets, add(header-offset, 56), little-endian)
+      save section-name, ''
+      fork test, is-above(shstrtab-size, 0)
+        hold
+          save section-name
+            read-cstring octets
+              add(shstrtab-offset, name-offset)
+              add(shstrtab-offset, shstrtab-size)
+      fork test, not(contains-text-value(report/sections, section-name))
+        hold
+          report/sections/push(section-name)
+      save is-constructor-type
+        or is-equal(section-type, 14)
+          or(is-equal(section-type, 15), is-equal(section-type, 16))
+      fork test, or(is-forbidden-constructor-section(section-name), is-constructor-type)
+        hold
+          save label, section-name
+          fork test, is-equal(label, '')
+            hold
+              save label, 'section-type-{section-type}'
+          fork test, not(contains-text-value(report/constructors, label))
+            hold
+              report/constructors/push(label)
+          report/findings/push
+            make-finding
+              bind kind, 'static-constructor'
+              bind target, target-label
+              bind detail, 'Forbidden ELF64 constructor/destructor section {label} (sh_type={section-type})'
+      # SHT_SYMTAB (2) or SHT_DYNSYM (11)
+      fork test, or(is-equal(section-type, 2), is-equal(section-type, 11))
+        hold
+          save symbol-stride, entry-size
+          fork test, is-equal(symbol-stride, 0)
+            hold
+              save symbol-stride, 24
+          fork test
+            or is-below(symbol-stride, 24)
+              is-above(add(section-offset, section-size), octets/length)
+            hold
+              report/findings/push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail, 'ELF64 symbol table {section-name} exceeds binary bounds'
+            miss
+              fork test, is-below(section-link, section-count)
+                hold
+                  save strtab-header, add(section-table-offset, multiply(section-link, section-entry-size))
+                  save strtab-offset, read-u64(octets, add(strtab-header, 24), little-endian)
+                  save strtab-size, read-u64(octets, add(strtab-header, 32), little-endian)
+                  fork test, is-maximum(add(strtab-offset, strtab-size), octets/length)
+                    hold
+                      save symbol-count, divide(section-size, symbol-stride)
+                      save symbol-index, 0
+                      walk test
+                        hook test, is-below(symbol-index, symbol-count)
+                        hook hold
+                          save symbol-cursor, add(section-offset, multiply(symbol-index, symbol-stride))
+                          save symbol-name-offset, read-u32(octets, symbol-cursor, little-endian)
+                          save symbol-info, get(octets, add(symbol-cursor, 4))
+                          save symbol-section-index, read-u16(octets, add(symbol-cursor, 6), little-endian)
+                          save symbol-binding, divide(symbol-info, 16)
+                          # STB_GLOBAL (1) or STB_WEAK (2) and defined (st_shndx != SHN_UNDEF)
+                          fork test
+                            and or(is-equal(symbol-binding, 1), is-equal(symbol-binding, 2))
+                              is-unequal(symbol-section-index, 0)
+                            hold
+                              save symbol-name
+                                read-cstring octets
+                                  add(strtab-offset, symbol-name-offset)
+                                  add(strtab-offset, strtab-size)
+                              fork test, not(contains-text-value(report/exports, symbol-name))
+                                hold
+                                  report/exports/push(symbol-name)
+                          save symbol-index, add(symbol-index, 1)
+      save section-index, add(section-index, 1)
+  check-export-allowlist(report, allowed-exports, target-label, false)
+  save report/passed, is-equal(report/findings/length, 0)
+  back report
+
+# ---- Mach-O 64-bit binary parser ----
+
+task macho64-endian-mode
+  take octets, like list, like number
+
+  like number
+
+  mark private
+
+  # returns 1 for little-endian (0xCFFAEDFE), 2 for big-endian (0xFEEDFACF), 0 otherwise
+  fork test, is-below(octets/length, 4)
+    hold
+      back 0
+  save magic-be, read-u32-be(octets, 0)
+  fork test, is-equal(magic-be, 3489328638)
+    hold
+      back 1
+  fork test, is-equal(magic-be, 4277009103)
+    hold
+      back 2
+  back 0
+
+task audit-macho64-octets
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+
+  like dock-binary-report
+
+  mark private
+
+  save report, make-empty-report('macho64')
+  save mode, macho64-endian-mode(octets)
+
+  fork test, or(is-equal(mode, 0), is-below(octets/length, 32))
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O 64-bit header invalid or shorter than 32 bytes'
+      save report/passed, false
+      back report
+  save little-endian, is-equal(mode, 1)
+  save command-count, read-u32(octets, 16, little-endian)
+  save commands-size, read-u32(octets, 20, little-endian)
+  save commands-limit, add(32, commands-size)
+
+  fork test, is-above(commands-limit, octets/length)
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O load command table exceeds binary bounds'
+      save report/passed, false
+      back report
+  save command-offset, 32
+  save command-index, 0
+
+  walk test
+    hook test, is-below(command-index, command-count)
+    hook hold
+      fork test, is-above(add(command-offset, 8), commands-limit)
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'Mach-O load command header truncated'
+          halt
+      save command-id, read-u32(octets, command-offset, little-endian)
+      save command-size, read-u32(octets, add(command-offset, 4), little-endian)
+      fork test, or(is-below(command-size, 8), is-above(add(command-offset, command-size), commands-limit))
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, target-label
+              bind detail, 'Mach-O load command size {command-size} out of bounds'
+          halt
+      # LC_SEGMENT_64 (0x19 = 25)
+      fork test, is-equal(command-id, 25)
+        hold
+          fork test, is-below(command-size, 72)
+            hold
+              report/findings/push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail, 'Mach-O LC_SEGMENT_64 command shorter than 72 bytes'
+            miss
+              save section-count, read-u32(octets, add(command-offset, 64), little-endian)
+              save needed-size, add(72, multiply(section-count, 80))
+              fork test, is-above(needed-size, command-size)
+                hold
+                  report/findings/push
+                    make-finding
+                      bind kind, 'truncated-binary'
+                      bind target, target-label
+                      bind detail, 'Mach-O LC_SEGMENT_64 sections exceed command size'
+                miss
+                  save section-index, 0
+                  walk test
+                    hook test, is-below(section-index, section-count)
+                    hook hold
+                      save section-offset, add(add(command-offset, 72), multiply(section-index, 80))
+                      save section-name, read-fixed-ascii(octets, section-offset, 16)
+                      save flags, read-u32(octets, add(section-offset, 64), little-endian)
+                      save section-type, modulo(flags, 256)
+                      fork test, not(contains-text-value(report/sections, section-name))
+                        hold
+                          report/sections/push(section-name)
+                      # S_MOD_INIT_FUNC_POINTERS (9), S_MOD_TERM_FUNC_POINTERS (10), S_INIT_FUNC_OFFSETS (22)
+                      save is-init-flag
+                        or is-equal(section-type, 9)
+                          or(is-equal(section-type, 10), is-equal(section-type, 22))
+                      fork test, or(is-forbidden-constructor-section(section-name), is-init-flag)
+                        hold
+                          save label, section-name
+                          fork test, is-equal(label, '')
+                            hold
+                              save label, 'macho-section-type-{section-type}'
+                          fork test, not(contains-text-value(report/constructors, label))
+                            hold
+                              report/constructors/push(label)
+                          report/findings/push
+                            make-finding
+                              bind kind, 'static-constructor'
+                              bind target, target-label
+                              bind detail, 'Forbidden Mach-O constructor/destructor section {label} (type={section-type})'
+                      save section-index, add(section-index, 1)
+      # LC_SYMTAB (0x02 = 2)
+      fork test, is-equal(command-id, 2)
+        hold
+          fork test, is-below(command-size, 24)
+            hold
+              report/findings/push
+                make-finding
+                  bind kind, 'truncated-binary'
+                  bind target, target-label
+                  bind detail, 'Mach-O LC_SYMTAB command shorter than 24 bytes'
+            miss
+              save symbol-offset, read-u32(octets, add(command-offset, 8), little-endian)
+              save symbol-count, read-u32(octets, add(command-offset, 12), little-endian)
+              save string-offset, read-u32(octets, add(command-offset, 16), little-endian)
+              save string-size, read-u32(octets, add(command-offset, 20), little-endian)
+              fork test
+                or is-above(add(symbol-offset, multiply(symbol-count, 16)), octets/length)
+                  is-above(add(string-offset, string-size), octets/length)
+                hold
+                  report/findings/push
+                    make-finding
+                      bind kind, 'truncated-binary'
+                      bind target, target-label
+                      bind detail, 'Mach-O LC_SYMTAB symbol or string table exceeds binary bounds'
+                miss
+                  save symbol-index, 0
+                  walk test
+                    hook test, is-below(symbol-index, symbol-count)
+                    hook hold
+                      save entry-offset, add(symbol-offset, multiply(symbol-index, 16))
+                      save name-index, read-u32(octets, entry-offset, little-endian)
+                      save symbol-type-byte, get(octets, add(entry-offset, 4))
+                      save is-debug-stab, is-minimum(symbol-type-byte, 32)
+                      save is-external, is-equal(modulo(symbol-type-byte, 2), 1)
+                      save type-field, subtract(modulo(symbol-type-byte, 16), modulo(symbol-type-byte, 2))
+                      # N_SECT (0x0E = 14) or N_ABS (0x02 = 2) with N_EXT (0x01)
+                      save is-defined, or(is-equal(type-field, 14), is-equal(type-field, 2))
+                      fork test, and(and(not(is-debug-stab), is-external), is-defined)
+                        hold
+                          save symbol-name
+                            read-cstring octets
+                              add(string-offset, name-index)
+                              add(string-offset, string-size)
+                          fork test, not(contains-text-value(report/exports, symbol-name))
+                            hold
+                              report/exports/push(symbol-name)
+                      save symbol-index, add(symbol-index, 1)
+      save command-offset, add(command-offset, command-size)
+      save command-index, add(command-index, 1)
+  check-export-allowlist(report, allowed-exports, target-label, true)
+  save report/passed, is-equal(report/findings/length, 0)
+  back report
+
+# ---- Mach-O Universal Fat container parser ----
+
+task macho-fat-mode
+  take octets, like list, like number
+
+  like number
+
+  mark private
+
+  # returns 1 for FAT_MAGIC (0xCAFEBABE), 2 for FAT_MAGIC_64 (0xCAFEBABF), 0 otherwise
+  fork test, is-below(octets/length, 8)
+    hold
+      back 0
+  save magic-be, read-u32-be(octets, 0)
+  fork test, is-equal(magic-be, 3405691582)
+    hold
+      back 1
+  fork test, is-equal(magic-be, 3405691583)
+    hold
+      back 2
+  back 0
+
+task merge-child-report
+  take parent-report, like dock-binary-report
+  take child-report, like dock-binary-report
+
+  like dock-binary-report
+
+  mark private
+
+  walk child-report/sections
+    take section-name, like text
+    fork test, not(contains-text-value(parent-report/sections, section-name))
+      hold
+        parent-report/sections/push(section-name)
+  walk child-report/constructors
+    take constructor-name, like text
+    fork test, not(contains-text-value(parent-report/constructors, constructor-name))
+      hold
+        parent-report/constructors/push(constructor-name)
+  walk child-report/exports
+    take export-name, like text
+    fork test, not(contains-text-value(parent-report/exports, export-name))
+      hold
+        parent-report/exports/push(export-name)
+  walk child-report/findings
+    take finding, like dock-audit-finding
+    parent-report/findings/push(finding)
+  back parent-report
+
+task audit-macho-fat-octets
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+
+  like dock-binary-report
+
+  mark private
+  mark roam
+
+  save report, make-empty-report('macho-fat')
+  save mode, macho-fat-mode(octets)
+  save arch-count, read-u32-be(octets, 4)
+
+  fork test, or(is-equal(arch-count, 0), is-above(arch-count, 64))
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O universal fat binary has invalid architecture count {arch-count}'
+      save report/passed, false
+      back report
+  save entry-width, 20
+  fork test, is-equal(mode, 2)
+    hold
+      save entry-width, 32
+  fork test, is-above(add(8, multiply(arch-count, entry-width)), octets/length)
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'truncated-binary'
+          bind target, target-label
+          bind detail, 'Mach-O universal fat architecture table exceeds binary bounds'
+      save report/passed, false
+      back report
+  save index, 0
+
+  walk test
+    hook test, is-below(index, arch-count)
+    hook hold
+      save entry-offset, add(8, multiply(index, entry-width))
+      save slice-offset, 0
+      save slice-size, 0
+      fork test, is-equal(mode, 2)
+        hold
+          save slice-offset, read-u64(octets, add(entry-offset, 8), false)
+          save slice-size, read-u64(octets, add(entry-offset, 16), false)
+        miss
+          save slice-offset, read-u32-be(octets, add(entry-offset, 8))
+          save slice-size, read-u32-be(octets, add(entry-offset, 12))
+      fork test
+        or is-equal(slice-size, 0)
+          is-above(add(slice-offset, slice-size), octets/length)
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'truncated-binary'
+              bind target, '{target-label}[slice-{index}]'
+              bind detail, 'Mach-O universal fat slice {index} exceeds binary bounds'
+        miss
+          save slice-data, slice-octets(octets, slice-offset, slice-size)
+          save child-report
+            audit-octets-dispatch slice-data
+              allowed-exports
+              '{target-label}[slice-{index}]'
+              subtract(remaining-depth, 1)
+          save report, merge-child-report(report, child-report)
+      save index, add(index, 1)
+  save report/passed, is-equal(report/findings/length, 0)
+  back report
+
+# ---- POSIX `ar` static archive parser ----
+
+task has-ar-magic
+  take octets, like list, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-below(octets/length, 8)
+    hold
+      back false
+  back
+    and
+      and(and(is-equal(get(octets, 0), 33), is-equal(get(octets, 1), 60)), and(is-equal(get(octets, 2), 97), is-equal(get(octets, 3), 114)))
+      and(and(is-equal(get(octets, 4), 99), is-equal(get(octets, 5), 104)), and(is-equal(get(octets, 6), 62), is-equal(get(octets, 7), 10)))
+
+task is-ar-index-member
+  take member-name, like text
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-equal(member-name, '/'), is-equal(member-name, '//'))
+    hold
+      back true
+  fork test, or(is-equal(member-name, '/SYM64/'), starts-with(member-name, '__.SYMDEF'))
+    hold
+      back true
+  back false
+
+task audit-ar-archive-octets
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+
+  like dock-binary-report
+
+  mark private
+  mark roam
+
+  save report, make-empty-report('ar-archive')
+  save cursor, 8
+  save member-count, 0
+  save remaining-steps, octets/length
+
+  walk test, down remaining-steps
+    hook test, and(is-below(cursor, octets/length), is-above(remaining-steps, 0))
+    hook hold
+      save remaining-steps, subtract(remaining-steps, 1)
+      fork test, is-above(add(cursor, 60), octets/length)
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'corrupt-archive'
+              bind target, target-label
+              bind detail, 'Truncated ar member header at offset {cursor}'
+          halt
+      save end-byte-zero, get(octets, add(cursor, 58))
+      save end-byte-one, get(octets, add(cursor, 59))
+      fork test, or(is-unequal(end-byte-zero, 96), is-unequal(end-byte-one, 10))
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'corrupt-archive'
+              bind target, target-label
+              bind detail, 'Invalid ar member header trailer at offset {cursor}'
+          halt
+      save raw-name, trim(read-fixed-ascii(octets, cursor, 16))
+      save size-text, read-fixed-ascii(octets, add(cursor, 48), 10)
+      save member-size, parse-decimal-number(size-text)
+      save payload-start, add(cursor, 60)
+      fork test, or(is-below(member-size, 0), is-above(add(payload-start, member-size), octets/length))
+        hold
+          report/findings/push
+            make-finding
+              bind kind, 'corrupt-archive'
+              bind target, target-label
+              bind detail, 'Archive member {raw-name} size {size-text} exceeds archive bounds'
+          halt
+      save member-name, raw-name
+      save object-offset, payload-start
+      save object-size, member-size
+      # BSD extended name: `#1/<length>` stores the name at the front of the payload
+      fork test, starts-with(raw-name, '#1/')
+        hold
+          save extended-length, parse-decimal-number(substring(raw-name, 3, char-count(raw-name)))
+          fork test, or(is-below(extended-length, 0), is-above(extended-length, member-size))
+            hold
+              report/findings/push
+                make-finding
+                  bind kind, 'corrupt-archive'
+                  bind target, target-label
+                  bind detail, 'Invalid BSD extended name length in archive member {raw-name}'
+              halt
+          save member-name, read-fixed-ascii(octets, payload-start, extended-length)
+          save object-offset, add(payload-start, extended-length)
+          save object-size, subtract(member-size, extended-length)
+        miss
+          fork test, and(is-above(char-count(raw-name), 1), ends-with(raw-name, '/'))
+            hold
+              save member-name, substring(raw-name, 0, subtract(char-count(raw-name), 1))
+      fork test, not(is-ar-index-member(member-name))
+        hold
+          save member-count, add(member-count, 1)
+          save member-data, slice-octets(octets, object-offset, object-size)
+          save child-report
+            audit-octets-dispatch member-data
+              allowed-exports
+              '{target-label}({member-name})'
+              subtract(remaining-depth, 1)
+          save report, merge-child-report(report, child-report)
+      save next-cursor, add(payload-start, member-size)
+      fork test, is-equal(modulo(next-cursor, 2), 1)
+        hold
+          save next-cursor, add(next-cursor, 1)
+      save cursor, next-cursor
+  fork test, and(is-equal(member-count, 0), is-equal(report/findings/length, 0))
+    hold
+      report/findings/push
+        make-finding
+          bind kind, 'corrupt-archive'
+          bind target, target-label
+          bind detail, 'Archive contains zero auditable object members'
+  save report/passed, is-equal(report/findings/length, 0)
+  back report
+
+# ---- format dispatcher ----
+
+task audit-octets-dispatch
+  take octets, like list, like number
+  take allowed-exports, like list, like text
+  take target-label, like text
+  take remaining-depth, like number
+
+  like dock-binary-report
+
+  mark private
+  mark roam
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold
+      save deep-report, make-empty-report('unknown')
+      deep-report/findings/push
+        make-finding
+          bind kind, 'corrupt-archive'
+          bind target, target-label
+          bind detail, 'Maximum archive nesting depth exceeded'
+      save deep-report/passed, false
+      back deep-report
+  fork test, is-equal(octets/length, 0)
+    hold
+      save empty-report, make-empty-report('unknown')
+      empty-report/findings/push
+        make-finding
+          bind kind, 'invalid-magic'
+          bind target, target-label
+          bind detail, 'Binary buffer is empty'
+      save empty-report/passed, false
+      back empty-report
+  fork test, has-elf-magic(octets)
+    hold
+      back audit-elf64-octets(octets, allowed-exports, target-label)
+  fork test, is-above(macho64-endian-mode(octets), 0)
+    hold
+      back audit-macho64-octets(octets, allowed-exports, target-label)
+  fork test, is-above(macho-fat-mode(octets), 0)
+    hold
+      back audit-macho-fat-octets(octets, allowed-exports, target-label, subtract(remaining-depth, 1))
+  fork test, has-ar-magic(octets)
+    hold
+      back audit-ar-archive-octets(octets, allowed-exports, target-label, subtract(remaining-depth, 1))
+  save unknown-report, make-empty-report('unknown')
+  unknown-report/findings/push
+    make-finding
+      bind kind, 'invalid-magic'
+      bind target, target-label
+      bind detail, 'Unrecognized native binary magic header'
+  save unknown-report/passed, false
+  back unknown-report
+
+# ---- public audit API ----
+
+# Audit raw native binary bytes (ELF64, Mach-O 64, Mach-O Universal Fat, or ar archive).
+task audit-native-binary
+  take binary-bytes, like bytes
+  take allowed-exports, like list, like text
+
+  like dock-binary-report
+
+  save octets, to-byte-list(binary-bytes)
+  back audit-octets-dispatch(octets, allowed-exports, 'native-binary', 8)
+
+# Audit a native binary or archive file on disk.
+task audit-native-file
+  take file-path, like text
+  take allowed-exports, like list, like text
+
+  like dock-binary-report
+
+  fork
+    mark unsafe
+    save content, read-bytes(file-path)
+    save octets, to-byte-list(content)
+    back audit-octets-dispatch(octets, allowed-exports, file-path, 8)
+  halt take
+    take problem
+    save failed-report, make-empty-report('unknown')
+    failed-report/findings/push
+      make-finding
+        bind kind, 'missing-file'
+        bind target, file-path
+        bind detail, 'Unable to read native binary file for audit'
+    save failed-report/passed, false
+    back failed-report
+
+# Verify SHA-256 digests of declared native shims/headers on disk and reject any
+# discovered local header that is not pinned in the manifest.
+task verify-shim-pins
+  take pins, like list, like shim-pin
+  take discovered-headers, like list, like text
+
+  like shim-pin-report
+
+  save findings, like list, like dock-audit-finding
+    make list
+  save pinned-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  save verified-count, 0
+
+  walk pins
+    take pin, like shim-pin
+    pinned-paths/set(pin/path, true)
+    fork
+      mark unsafe
+      save content, read-bytes(pin/path)
+      save actual-digest, to-lower-case(digest-sha256-bytes-text(content))
+      save expected-digest, to-lower-case(trim(pin/expected-sha256))
+      fork test, is-unequal(actual-digest, expected-digest)
+        hold
+          findings/push
+            make-finding
+              bind kind, 'shim-digest-mismatch'
+              bind target, pin/path
+              bind detail, 'SHA-256 mismatch: expected {expected-digest}, got {actual-digest}'
+        miss
+          save verified-count, add(verified-count, 1)
+    halt take
+      take problem
+      findings/push
+        make-finding
+          bind kind, 'missing-file'
+          bind target, pin/path
+          bind detail, 'Pinned shim or header could not be read from disk'
+  walk discovered-headers
+    take header-path, like text
+    fork test, not(pinned-paths/has(header-path))
+      hold
+        findings/push
+          make-finding
+            bind kind, 'unlisted-header'
+            bind target, header-path
+            bind detail, 'Discovered local header {header-path} is not listed in shim pins'
+  back
+    make shim-pin-report
+      bind passed, is-equal(findings/length, 0)
+      bind verified-count, verified-count
+      bind findings, findings
+
+# In-memory SHA-256 shim and header pin verification for deterministic testing.
+task verify-shim-bytes-pins
+  take pins, like list, like shim-pin
+  take file-contents
+    like hash
+      like text
+      like bytes
+  take discovered-headers, like list, like text
+
+  like shim-pin-report
+
+  save findings, like list, like dock-audit-finding
+    make list
+  save pinned-paths
+    like hash
+      like text
+      like boolean
+    make hash
+  save verified-count, 0
+
+  walk pins
+    take pin, like shim-pin
+    pinned-paths/set(pin/path, true)
+    fork test, not(file-contents/has(pin/path))
+      hold
+        findings/push
+          make-finding
+            bind kind, 'missing-file'
+            bind target, pin/path
+            bind detail, 'Pinned shim or header is missing from input map'
+      miss
+        save content, file-contents/get(pin/path)
+        save actual-digest, to-lower-case(digest-sha256-bytes-text(content))
+        save expected-digest, to-lower-case(trim(pin/expected-sha256))
+        fork test, is-unequal(actual-digest, expected-digest)
+          hold
+            findings/push
+              make-finding
+                bind kind, 'shim-digest-mismatch'
+                bind target, pin/path
+                bind detail, 'SHA-256 mismatch: expected {expected-digest}, got {actual-digest}'
+          miss
+            save verified-count, add(verified-count, 1)
+  walk discovered-headers
+    take header-path, like text
+    fork test, not(pinned-paths/has(header-path))
+      hold
+        findings/push
+          make-finding
+            bind kind, 'unlisted-header'
+            bind target, header-path
+            bind detail, 'Discovered local header {header-path} is not listed in shim pins'
+  back
+    make shim-pin-report
+      bind passed, is-equal(findings/length, 0)
+      bind verified-count, verified-count
+      bind findings, findings

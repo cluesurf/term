@@ -1,0 +1,673 @@
+# Deck-layer acyclic DAG hygiene gate for Term workspaces.
+#
+# Enforces Term's canonical architectural layering:
+#   0: base
+#   1: grammar
+#   2: compiler/parser
+#   3: compiler/check/cert-tcb (trusted proof/certificate checking base)
+#   4: compiler/check
+#   5: compiler/ir
+#   6: compiler/compile
+#   7: audit, test, package, cli, and upper application/platform decks
+#
+# Scans `.term` `load` declarations (or accepts an explicit list of module edges),
+# builds the directed import graph, runs Tarjan's strongly connected components
+# algorithm for cycle detection, and reports structured violations:
+#   - `cycle`: any import cycle (including self-imports)
+#   - `tcb-boundary-violation`: any edge from `compiler/check/cert-tcb` into
+#     untrusted checker, IR, compiler, or upper layers
+#   - `upward-layer-edge`: any edge from a lower architectural layer to a higher one
+mark stable
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find split
+  find trim
+  find index-of
+  find char-count
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/base/file/directory
+  find walk, name walk-directory
+
+load @term/base/file/blocking
+  find read, name read-file-text
+  find exists, name path-exists
+
+# ---- public forms ----
+
+form module-edge
+  link source, like text
+  link target, like text
+
+form layer-violation
+  link kind, like text
+  link source, like text
+  link target, like text
+  link source-layer, like text
+  link target-layer, like text
+  link detail, like text
+
+form layer-dag-report
+  link passed, like boolean
+  link module-count, like number
+  link edge-count, like number
+  link violations, like list, like layer-violation
+
+# ---- private Tarjan SCC state ----
+
+form tarjan-state
+  mark shared
+  link next-index, like number
+  link indices
+    like hash
+      like text
+      like number
+  link lowlinks
+    like hash
+      like text
+      like number
+  link on-stack
+    like hash
+      like text
+      like boolean
+  link stack, like list, like text
+  link components
+    like list
+      like list, like text
+
+# ---- canonical layer classification ----
+
+task strip-prefix-if-present
+  take value, like text
+  take prefix, like text
+
+  like text
+
+  mark private
+
+  fork test, starts-with(value, prefix)
+    hold
+      back substring(value, char-count(prefix), char-count(value))
+  back value
+
+task normalize-module-identifier
+  take raw-identifier, like text
+
+  like text
+
+  mark private
+
+  save cleaned, trim(raw-identifier)
+  save cleaned, strip-prefix-if-present(cleaned, '@term/')
+  save cleaned, strip-prefix-if-present(cleaned, 'deck/')
+  fork test, ends-with(cleaned, '.term')
+    hold
+      save cleaned, substring(cleaned, 0, subtract(char-count(cleaned), 5))
+  fork test, ends-with(cleaned, '.tree')
+    hold
+      save cleaned, substring(cleaned, 0, subtract(char-count(cleaned), 5))
+  save parts, split(cleaned, '/')
+  save filtered, like list, like text
+    make list
+
+  walk parts
+    take segment, like text
+    take position
+    fork test, or(is-equal(segment, ''), is-equal(segment, '.'))
+      hold
+        turn next
+    # collapse `deck/<name>/code/...` -> `<name>/...`
+    fork test, and(is-equal(position, 1), is-equal(segment, 'code'))
+      hold
+        turn next
+    filtered/push(segment)
+  save output, ''
+  save first, true
+
+  walk filtered
+    take segment, like text
+    fork test, first
+      hold
+        save output, segment
+        save first, false
+      miss
+        save output, '{output}/{segment}'
+  back output
+
+task is-tcb-checker-module
+  take normalized, like text
+
+  like boolean
+
+  mark private
+
+  fork test, starts-with(normalized, 'compiler/check/cert-tcb')
+    hold
+      back true
+  fork test
+    or or(is-equal(normalized, 'compiler/check/certificate'), is-equal(normalized, 'compiler/check/judging'))
+      or(is-equal(normalized, 'compiler/check/kernel-terms'), is-equal(normalized, 'compiler/check/axiom-ledger'))
+    hold
+      back true
+  back is-equal(normalized, 'compiler/check/lean-exporting')
+
+# Map a canonical module identifier to its architectural layer name.
+task classify-module-layer
+  take module-identifier, like text
+
+  like text
+
+  save normalized, normalize-module-identifier(module-identifier)
+
+  fork test, or(is-equal(normalized, 'base'), starts-with(normalized, 'base/'))
+    hold
+      back 'base'
+  fork test, or(is-equal(normalized, 'grammar'), starts-with(normalized, 'grammar/'))
+    hold
+      back 'grammar'
+  fork test, or(is-equal(normalized, 'compiler/parser'), starts-with(normalized, 'compiler/parser/'))
+    hold
+      back 'compiler/parser'
+  fork test, is-tcb-checker-module(normalized)
+    hold
+      back 'compiler/check/cert-tcb'
+  fork test, or(is-equal(normalized, 'compiler/check'), starts-with(normalized, 'compiler/check/'))
+    hold
+      back 'compiler/check'
+  fork test, or(is-equal(normalized, 'compiler/ir'), starts-with(normalized, 'compiler/ir/'))
+    hold
+      back 'compiler/ir'
+  fork test, or(is-equal(normalized, 'compiler/compile'), starts-with(normalized, 'compiler/compile/'))
+    hold
+      back 'compiler/compile'
+  fork test, or(is-equal(normalized, 'compiler'), starts-with(normalized, 'compiler/'))
+    hold
+      back 'compiler/compile'
+  fork test, or(is-equal(normalized, 'audit'), starts-with(normalized, 'audit/'))
+    hold
+      back 'audit'
+  fork test, or(is-equal(normalized, 'test'), starts-with(normalized, 'test/'))
+    hold
+      back 'test'
+  fork test, or(is-equal(normalized, 'package'), starts-with(normalized, 'package/'))
+    hold
+      back 'package'
+  fork test, or(is-equal(normalized, 'cli'), starts-with(normalized, 'cli/'))
+    hold
+      back 'cli'
+  fork test, or(is-equal(normalized, 'data'), starts-with(normalized, 'data/'))
+    hold
+      back 'data'
+  fork test, or(is-equal(normalized, 'interface'), starts-with(normalized, 'interface/'))
+    hold
+      back 'interface'
+  fork test, or(is-equal(normalized, 'application'), starts-with(normalized, 'application/'))
+    hold
+      back 'application'
+  fork test, or(is-equal(normalized, 'language-server'), starts-with(normalized, 'language-server/'))
+    hold
+      back 'language-server'
+  fork test, or(is-equal(normalized, 'benchmark'), starts-with(normalized, 'benchmark/'))
+    hold
+      back 'benchmark'
+  fork test, or(is-equal(normalized, 'native'), starts-with(normalized, 'native/'))
+    hold
+      back 'native'
+  fork test, or(is-equal(normalized, 'platform'), starts-with(normalized, 'platform/'))
+    hold
+      back 'platform'
+  back 'unknown'
+
+# Numeric rank of an architectural layer (`-1` for unknown external layers).
+task layer-rank
+  take layer-name, like text
+
+  like number
+
+  fork test, is-equal(layer-name, 'base')
+    hold
+      back 0
+  fork test, is-equal(layer-name, 'grammar')
+    hold
+      back 1
+  fork test, is-equal(layer-name, 'compiler/parser')
+    hold
+      back 2
+  fork test, is-equal(layer-name, 'compiler/check/cert-tcb')
+    hold
+      back 3
+  fork test, is-equal(layer-name, 'compiler/check')
+    hold
+      back 4
+  fork test, is-equal(layer-name, 'compiler/ir')
+    hold
+      back 5
+  fork test, is-equal(layer-name, 'compiler/compile')
+    hold
+      back 6
+  fork test
+    or or(is-equal(layer-name, 'audit'), is-equal(layer-name, 'test'))
+      or(is-equal(layer-name, 'package'), is-equal(layer-name, 'cli'))
+    hold
+      back 7
+  fork test
+    or or(is-equal(layer-name, 'data'), is-equal(layer-name, 'interface'))
+      or(is-equal(layer-name, 'application'), is-equal(layer-name, 'language-server'))
+    hold
+      back 7
+  fork test
+    or or(is-equal(layer-name, 'benchmark'), is-equal(layer-name, 'native'))
+      is-equal(layer-name, 'platform')
+    hold
+      back 7
+  back -1
+
+# ---- source import scanning ----
+
+task resolve-relative-module
+  take source-module, like text
+  take relative-target, like text
+
+  like text
+
+  mark private
+
+  save source-parts, split(normalize-module-identifier(source-module), '/')
+  save stack, like list, like text
+    make list
+
+  # drop the leaf module name to obtain its enclosing directory segments
+  save limit, subtract(source-parts/length, 1)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, limit)
+    hook hold
+      stack/push(get(source-parts, index))
+      save index, add(index, 1)
+  save target-parts, split(relative-target, '/')
+
+  walk target-parts
+    take segment, like text
+    fork test, or(is-equal(segment, ''), is-equal(segment, '.'))
+      hold
+        turn next
+    fork test, is-equal(segment, '..')
+      hold
+        fork test, is-above(stack/length, 0)
+          hold
+            stack/pop()
+      miss
+        stack/push(segment)
+  save output, ''
+  save first, true
+
+  walk stack
+    take segment, like text
+    fork test, first
+      hold
+        save output, segment
+        save first, false
+      miss
+        save output, '{output}/{segment}'
+  back normalize-module-identifier(output)
+
+task parse-load-target-from-line
+  take line, like text
+  take source-module, like text
+
+  like text
+
+  mark private
+
+  fork test, not(starts-with(line, 'load '))
+    hold
+      back ''
+  save rest, trim(substring(line, 5, char-count(line)))
+  fork test, is-equal(rest, '')
+    hold
+      back ''
+  # stop at inline comment, comma, or whitespace
+  save token-end, char-count(rest)
+  save space-at, index-of(rest, ' ', 0)
+  fork test, and(is-minimum(space-at, 0), is-below(space-at, token-end))
+    hold
+      save token-end, space-at
+  save comma-at, index-of(rest, ',', 0)
+  fork test, and(is-minimum(comma-at, 0), is-below(comma-at, token-end))
+    hold
+      save token-end, comma-at
+  save hash-at, index-of(rest, '#', 0)
+  fork test, and(is-minimum(hash-at, 0), is-below(hash-at, token-end))
+    hold
+      save token-end, hash-at
+  save raw-target, trim(substring(rest, 0, token-end))
+  fork test, is-equal(raw-target, '')
+    hold
+      back ''
+  # skip template platform substitutions (`{platform}`) and non-workspace external paths
+  fork test, is-minimum(index-of(raw-target, '{', 0), 0)
+    hold
+      back ''
+  fork test, starts-with(raw-target, '@term/')
+    hold
+      back normalize-module-identifier(raw-target)
+  fork test, or(starts-with(raw-target, './'), starts-with(raw-target, '../'))
+    hold
+      back resolve-relative-module(source-module, raw-target)
+  back ''
+
+# Extract normalized module load targets from one `.term` source text.
+task extract-load-targets
+  take source-text, like text
+  take source-module, like text
+
+  like list, like text
+
+  save newline, rune-to-text(10)
+  save carriage, rune-to-text(13)
+  save lines, split(source-text, newline)
+  save targets, like list, like text
+    make list
+  save seen
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk lines
+    take raw-line, like text
+    save cleaned-line, raw-line
+    fork test, ends-with(cleaned-line, carriage)
+      hold
+        save cleaned-line, substring(cleaned-line, 0, subtract(char-count(cleaned-line), 1))
+    save target, parse-load-target-from-line(cleaned-line, source-module)
+    fork test, and(is-unequal(target, ''), not(seen/has(target)))
+      hold
+        seen/set(target, true)
+        targets/push(target)
+  back targets
+
+# Scan `.term` files under `relative-directories` inside `workspace-root` and build
+# directed module import edges.
+task scan-workspace-edges
+  take workspace-root, like text
+  take relative-directories, like list, like text
+
+  like list, like module-edge
+
+  save edges, like list, like module-edge
+    make list
+  save prefix, '{workspace-root}/'
+  fork test, ends-with(workspace-root, '/')
+    hold
+      save prefix, workspace-root
+
+  walk relative-directories
+    take relative-directory, like text
+    save full-directory, '{prefix}{relative-directory}'
+    fork test, not(path-exists(full-directory))
+      hold
+        turn next
+    save paths, walk-directory(full-directory)
+    walk paths
+      take full-path, like text
+      fork test, not(ends-with(full-path, '.term'))
+        hold
+          turn next
+      save relative-path, strip-prefix-if-present(full-path, prefix)
+      save source-module, normalize-module-identifier(relative-path)
+      fork
+        mark unsafe
+        save content, read-file-text(full-path)
+        save targets, extract-load-targets(content, source-module)
+        walk targets
+          take target-module, like text
+          edges/push
+            make module-edge
+              bind source, source-module
+              bind target, target-module
+      halt take
+        take problem
+        turn next
+  back edges
+
+# ---- Tarjan strongly connected components ----
+
+task minimum-number
+  take left, like number
+  take right, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(left, right)
+    hold
+      back left
+  back right
+
+task tarjan-visit
+  take node, like text
+  take adjacency
+    like hash
+      like text
+      like list, like text
+  take state, like tarjan-state
+  take remaining-depth, like number
+
+  like void
+
+  mark private
+  mark roam
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold
+      back
+  save assigned, state/next-index
+  save state/next-index, add(assigned, 1)
+  state/indices/set(node, assigned)
+  state/lowlinks/set(node, assigned)
+  state/stack/push(node)
+  state/on-stack/set(node, true)
+
+  fork test, adjacency/has(node)
+    hold
+      walk adjacency/get(node)
+        take neighbor, like text
+        fork test, not(state/indices/has(neighbor))
+          hold
+            tarjan-visit(neighbor, adjacency, state, subtract(remaining-depth, 1))
+            save updated, minimum-number(state/lowlinks/get(node), state/lowlinks/get(neighbor))
+            state/lowlinks/set(node, updated)
+          miss
+            fork test, and(state/on-stack/has(neighbor), state/on-stack/get(neighbor))
+              hold
+                save updated, minimum-number(state/lowlinks/get(node), state/indices/get(neighbor))
+                state/lowlinks/set(node, updated)
+  fork test, is-equal(state/lowlinks/get(node), state/indices/get(node))
+    hold
+      save component, like list, like text
+        make list
+      save done, false
+      save remaining, state/stack/length
+      walk test, down remaining
+        hook test, and(not(done), is-above(remaining, 0))
+        hook hold
+          save remaining, subtract(remaining, 1)
+          save member, state/stack/pop()
+          state/on-stack/set(member, false)
+          component/push(member)
+          fork test, is-equal(member, node)
+            hold
+              save done, true
+      state/components/push(component)
+
+task join-cycle-members
+  take members, like list, like text
+
+  like text
+
+  mark private
+
+  save output, ''
+  save first, true
+
+  walk members
+    take member, like text
+    fork test, first
+      hold
+        save output, member
+        save first, false
+      miss
+        save output, '{output} -> {member}'
+  back output
+
+# ---- public DAG and layer gate ----
+
+# Check directed module edges for cycles, TCB boundary escapes, and upward layer edges.
+task check-layer-dag
+  take edges, like list, like module-edge
+
+  like layer-dag-report
+
+  save violations, like list, like layer-violation
+    make list
+  save adjacency
+    like hash
+      like text
+      like list, like text
+    make hash
+  save nodes, like list, like text
+    make list
+  save seen-nodes
+    like hash
+      like text
+      like boolean
+    make hash
+  save self-loops
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk edges
+    take edge, like module-edge
+    save source, normalize-module-identifier(edge/source)
+    save target, normalize-module-identifier(edge/target)
+    fork test, not(seen-nodes/has(source))
+      hold
+        seen-nodes/set(source, true)
+        nodes/push(source)
+    fork test, not(seen-nodes/has(target))
+      hold
+        seen-nodes/set(target, true)
+        nodes/push(target)
+    fork test, not(adjacency/has(source))
+      hold
+        save empty-neighbors, like list, like text
+          make list
+        adjacency/set(source, empty-neighbors)
+    save neighbors, adjacency/get(source)
+    neighbors/push(target)
+    fork test, is-equal(source, target)
+      hold
+        self-loops/set(source, true)
+    save source-layer, classify-module-layer(source)
+    save target-layer, classify-module-layer(target)
+    save source-rank, layer-rank(source-layer)
+    save target-rank, layer-rank(target-layer)
+    fork test, and(is-equal(source-layer, 'compiler/check/cert-tcb'), is-above(target-rank, 3))
+      hold
+        violations/push
+          make layer-violation
+            bind kind, 'tcb-boundary-violation'
+            bind source, source
+            bind target, target
+            bind source-layer, source-layer
+            bind target-layer, target-layer
+            bind detail, 'TCB module {source} must not depend on untrusted layer {target-layer} ({target})'
+      miss
+        fork test
+          and and(is-minimum(source-rank, 0), is-minimum(target-rank, 0))
+            is-below(source-rank, target-rank)
+          hold
+            violations/push
+              make layer-violation
+                bind kind, 'upward-layer-edge'
+                bind source, source
+                bind target, target
+                bind source-layer, source-layer
+                bind target-layer, target-layer
+                bind detail, 'Lower layer {source-layer} (rank {source-rank}) must not import higher layer {target-layer} (rank {target-rank})'
+  save state
+    make tarjan-state
+      bind next-index, 0
+      bind indices, make hash
+      bind lowlinks, make hash
+      bind on-stack, make hash
+      bind stack, make list
+      bind components, make list
+
+  walk nodes
+    take node, like text
+    fork test, not(state/indices/has(node))
+      hold
+        tarjan-visit(node, adjacency, state, add(nodes/length, 1))
+  walk state/components
+    take component, like list, like text
+    fork test, is-above(component/length, 1)
+      hold
+        save first-node, get(component, 0)
+        save second-node, get(component, 1)
+        save chain, join-cycle-members(component)
+        violations/push
+          make layer-violation
+            bind kind, 'cycle'
+            bind source, first-node
+            bind target, second-node
+            bind source-layer, classify-module-layer(first-node)
+            bind target-layer, classify-module-layer(second-node)
+            bind detail, 'Import cycle detected across modules: {chain}'
+      miss
+        fork test, is-equal(component/length, 1)
+          hold
+            save only-node, get(component, 0)
+            fork test, self-loops/has(only-node)
+              hold
+                violations/push
+                  make layer-violation
+                    bind kind, 'cycle'
+                    bind source, only-node
+                    bind target, only-node
+                    bind source-layer, classify-module-layer(only-node)
+                    bind target-layer, classify-module-layer(only-node)
+                    bind detail, 'Self-import cycle detected on module {only-node}'
+  back
+    make layer-dag-report
+      bind passed, is-equal(violations/length, 0)
+      bind module-count, nodes/length
+      bind edge-count, edges/length
+      bind violations, violations
+
+# Scan workspace directories and run the deck-layer DAG gate end to end.
+task audit-workspace-layers
+  take workspace-root, like text
+  take relative-directories, like list, like text
+
+  like layer-dag-report
+
+  save edges, scan-workspace-edges(workspace-root, relative-directories)
+  back check-layer-dag(edges)

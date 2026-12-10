@@ -1,0 +1,577 @@
+# Capability-confined directory handle protecting against CWE-22 path traversal
+# and symlink escape attacks.
+#
+# Every relative path is validated before any filesystem call: empty paths, NUL
+# bytes, backslashes, absolute paths, Windows drive prefixes, UNC prefixes, and
+# any `..` traversal segment are refused immediately. Every path component is
+# then inspected without following symbolic links (`lstat` via `path-kind`), and
+# every existing ancestor and target is canonicalized (`resolve-real`) and
+# verified to stay strictly within the canonical root directory.
+#
+# Native runtime note: on POSIX platforms (Linux, macOS, BSD), native file opens
+# under a confined directory correspond to `openat(root_fd, component, O_NOFOLLOW)`
+# walked one segment at a time so symlink races cannot escape the root descriptor.
+# Error messages intentionally omit the host root path so filesystem layout is
+# never leaked to untrusted callers.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find starts-with
+  find ends-with
+  find substring
+  find split
+  find char-count
+  find char-code-at
+  find replace-all
+
+load @term/base/text/unicode
+  find to-runes
+  find rune-to-text
+
+load @term/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @term/base/path
+  find join, name path-join
+  find directory, name path-directory
+  find file-name, name path-file-name
+  find resolve-path, name path-resolve
+
+load @term/base/environment
+  find directory, name current-directory
+
+load @term/base/file/blocking
+  find read, name blocking-read
+  find list, name blocking-directory-list
+  find resolve-real, name blocking-real
+  find path-kind, name blocking-path-kind
+  find write-path, name blocking-write
+  find path-entry
+  find entry-kind
+
+# ---- capability and outcome forms ----
+
+form confined-directory
+  link root-path, like text
+
+form confined-directory-result
+  link ok, like boolean
+  link directory, like confined-directory
+  link code, like text
+  link message, like text
+
+form confined-path-result
+  link ok, like boolean
+  link path, like text
+  link code, like text
+  link message, like text
+
+form confined-text-result
+  link ok, like boolean
+  link content, like text
+  link code, like text
+  link message, like text
+
+form confined-write-result
+  link ok, like boolean
+  link bytes-written, like number
+  link code, like text
+  link message, like text
+
+form confined-list-result
+  link ok, like boolean
+  link entries, like list, like text
+  link code, like text
+  link message, like text
+
+# ---- private validation helpers ----
+
+task contains-null-byte
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save runes, to-runes(value)
+
+  walk runes
+    take code-point, like number
+    fork test, is-equal(code-point, 0)
+      hold
+        back true
+  back false
+
+task contains-backslash
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  save runes, to-runes(value)
+
+  walk runes
+    take code-point, like number
+    fork test, is-equal(code-point, 92)
+      hold
+        back true
+  back false
+
+task is-ascii-letter-code
+  take code-point, like number
+
+  like boolean
+
+  mark private
+
+  save upper, and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+  save lower, and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+  back or(upper, lower)
+
+task has-drive-prefix
+  take value, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-below(char-count(value), 2)
+    hold
+      back false
+  save first-code, char-code-at(value, 0)
+  save second-code, char-code-at(value, 1)
+  back and(is-ascii-letter-code(first-code), is-equal(second-code, 58))
+
+task strip-trailing-slash
+  take value, like text
+
+  like text
+
+  mark private
+
+  save output, value
+  save remaining, char-count(output)
+
+  walk test, down remaining
+    hook test
+      and is-above(remaining, 0)
+        and(is-above(char-count(output), 1), ends-with(output, '/'))
+    hook hold
+      save output, substring(output, 0, subtract(char-count(output), 1))
+      save remaining, subtract(remaining, 1)
+  back output
+
+task resolve-host-absolute
+  take target, like text
+
+  like text
+
+  mark private
+
+  save normalized, replace-all(target, rune-to-text(92), '/')
+
+  fork test, starts-with(normalized, '/')
+    hold
+      back strip-trailing-slash(path-resolve('/', normalized))
+  save working-directory, replace-all(current-directory(), rune-to-text(92), '/')
+  back strip-trailing-slash(path-resolve(working-directory, normalized))
+
+task real-path-or-empty
+  take target, like text
+
+  like text
+
+  mark private
+
+  fork
+    mark unsafe
+    save resolved, blocking-real(target)
+    back strip-trailing-slash(replace-all(resolved, rune-to-text(92), '/'))
+  halt take
+    take problem
+    back ''
+
+task entry-kind-name
+  take target, like text
+
+  like text
+
+  mark private
+
+  fork
+    mark unsafe
+    save kind, blocking-path-kind(target)
+    sift kind
+      case file
+        back 'file'
+      case directory
+        back 'directory'
+      case link
+        back 'link'
+      case other
+        back 'other'
+  halt take
+    take problem
+    back ''
+
+task canonical-path-with-ancestors
+  take target, like text
+
+  like text
+
+  mark private
+
+  save absolute-target, resolve-host-absolute(target)
+  save current, absolute-target
+  save suffix, ''
+  save remaining, 512
+
+  walk test, down remaining
+    hook test, is-above(remaining, 0)
+    hook hold
+      save remaining, subtract(remaining, 1)
+      save resolved, real-path-or-empty(current)
+      fork test, is-unequal(resolved, '')
+        hold
+          fork test, is-equal(suffix, '')
+            hold
+              back resolved
+          back strip-trailing-slash(path-join(resolved, suffix))
+      save parent, strip-trailing-slash(path-directory(current))
+      fork test, is-equal(parent, current)
+        hold
+          back absolute-target
+      save leaf, path-file-name(current)
+      fork test, is-equal(suffix, '')
+        hold
+          save suffix, leaf
+        miss
+          save suffix, path-join(leaf, suffix)
+      save current, parent
+  back absolute-target
+
+task is-inside-canonical-root
+  take candidate, like text
+  take canonical-root, like text
+
+  like boolean
+
+  mark private
+
+  save normalized-candidate, strip-trailing-slash(candidate)
+  save normalized-root, strip-trailing-slash(canonical-root)
+
+  fork test, is-equal(normalized-candidate, normalized-root)
+    hold
+      back true
+  fork test, is-equal(normalized-root, '/')
+    hold
+      back starts-with(normalized-candidate, '/')
+  back starts-with(normalized-candidate, '{normalized-root}/')
+
+task append-segment
+  take base, like text
+  take segment, like text
+
+  like text
+
+  mark private
+
+  fork test, is-equal(base, '/')
+    hold
+      back '/{segment}'
+  back '{base}/{segment}'
+
+task path-refusal
+  take code, like text
+  take message, like text
+
+  like confined-path-result
+
+  mark private
+
+  back
+    make confined-path-result
+      bind ok, false
+      bind path, ''
+      bind code, code
+      bind message, message
+
+task validate-relative-segments
+  take relative-path, like text
+  take allow-root-dot, like boolean
+
+  like confined-path-result
+
+  mark private
+
+  fork test, is-equal(relative-path, '')
+    hold
+      back path-refusal('empty-path', 'Relative path must not be empty')
+  fork test, contains-null-byte(relative-path)
+    hold
+      back path-refusal('null-byte', 'Path must not contain NUL bytes')
+  fork test, contains-backslash(relative-path)
+    hold
+      back path-refusal('backslash-separator', 'Path must not contain backslash separators')
+  fork test
+    or starts-with(relative-path, '/')
+      has-drive-prefix(relative-path)
+    hold
+      back path-refusal('absolute-path', 'Path must be relative to the confined directory')
+  save segments, split(relative-path, '/')
+  save meaningful-count, 0
+
+  walk segments
+    take segment, like text
+    fork test, is-equal(segment, '..')
+      hold
+        back path-refusal('parent-traversal', 'Path must not contain parent traversal segments')
+    fork test, and(is-unequal(segment, ''), is-unequal(segment, '.'))
+      hold
+        save meaningful-count, add(meaningful-count, 1)
+  fork test, and(is-equal(meaningful-count, 0), not(allow-root-dot))
+    hold
+      back path-refusal('empty-path', 'Relative path must name a file or subdirectory')
+  back
+    make confined-path-result
+      bind ok, true
+      bind path, relative-path
+      bind code, ''
+      bind message, ''
+
+task resolve-confined-internal
+  take directory, like confined-directory
+  take relative-path, like text
+  take allow-root-dot, like boolean
+
+  like confined-path-result
+
+  mark private
+
+  save root-path, directory/root-path
+
+  fork test, is-equal(root-path, '')
+    hold
+      back path-refusal('invalid-root', 'Confined directory root is empty')
+  save canonical-root, real-path-or-empty(root-path)
+  fork test, is-equal(canonical-root, '')
+    hold
+      back path-refusal('missing-root', 'Confined directory root does not exist')
+  save syntax-check, validate-relative-segments(relative-path, allow-root-dot)
+  fork test, not(syntax-check/ok)
+    hold
+      back syntax-check
+  save segments, split(relative-path, '/')
+  save current, canonical-root
+
+  walk segments
+    take segment, like text
+    fork test, or(is-equal(segment, ''), is-equal(segment, '.'))
+      hold
+        turn next
+    save next-path, append-segment(current, segment)
+    save kind, entry-kind-name(next-path)
+    fork test, is-equal(kind, 'link')
+      hold
+        save link-real, real-path-or-empty(next-path)
+        fork test, is-equal(link-real, '')
+          hold
+            back path-refusal('dangling-symlink', 'Symbolic link target is missing or cyclic')
+        fork test, not(is-inside-canonical-root(link-real, canonical-root))
+          hold
+            back path-refusal('symlink-escape', 'Symbolic link escapes confined directory')
+        save current, link-real
+      miss
+        save current, next-path
+  save resolved-final, canonical-path-with-ancestors(current)
+  fork test, not(is-inside-canonical-root(resolved-final, canonical-root))
+    hold
+      back path-refusal('escape-root', 'Resolved path escapes confined directory')
+  back
+    make confined-path-result
+      bind ok, true
+      bind path, resolved-final
+      bind code, ''
+      bind message, ''
+
+# ---- public capability API ----
+
+# Open a capability handle pinned to an existing directory's canonical real path.
+task open-confined-directory
+  take root, like text
+
+  like confined-directory-result
+
+  fork test, is-equal(root, '')
+    hold
+      back
+        make confined-directory-result
+          bind ok, false
+          bind directory, make confined-directory, bind root-path, ''
+          bind code, 'empty-root'
+          bind message, 'Root directory path must not be empty'
+  fork test, contains-null-byte(root)
+    hold
+      back
+        make confined-directory-result
+          bind ok, false
+          bind directory, make confined-directory, bind root-path, ''
+          bind code, 'null-byte'
+          bind message, 'Root directory path must not contain NUL bytes'
+  save canonical-root, real-path-or-empty(root)
+  fork test, is-equal(canonical-root, '')
+    hold
+      back
+        make confined-directory-result
+          bind ok, false
+          bind directory, make confined-directory, bind root-path, ''
+          bind code, 'missing-root'
+          bind message, 'Root directory does not exist'
+  save kind, entry-kind-name(canonical-root)
+  fork test, is-unequal(kind, 'directory')
+    hold
+      back
+        make confined-directory-result
+          bind ok, false
+          bind directory, make confined-directory, bind root-path, ''
+          bind code, 'not-directory'
+          bind message, 'Root path is not a directory'
+  back
+    make confined-directory-result
+      bind ok, true
+      bind directory, make confined-directory, bind root-path, canonical-root
+      bind code, ''
+      bind message, ''
+
+# Validate and resolve a relative path strictly within the confined directory.
+task resolve-confined-path
+  take directory, like confined-directory
+  take relative-path, like text
+
+  like confined-path-result
+
+  back resolve-confined-internal(directory, relative-path, false)
+
+# Read UTF-8 text from a file strictly inside the confined directory.
+task read-confined-text
+  take directory, like confined-directory
+  take relative-path, like text
+
+  like confined-text-result
+
+  save resolved, resolve-confined-internal(directory, relative-path, false)
+  fork test, not(resolved/ok)
+    hold
+      back
+        make confined-text-result
+          bind ok, false
+          bind content, ''
+          bind code, resolved/code
+          bind message, resolved/message
+  fork
+    mark unsafe
+    save content, blocking-read(resolved/path)
+    back
+      make confined-text-result
+        bind ok, true
+        bind content, content
+        bind code, ''
+        bind message, ''
+  halt take
+    take problem
+    back
+      make confined-text-result
+        bind ok, false
+        bind content, ''
+        bind code, 'read-failed'
+        bind message, 'Unable to read file inside confined directory'
+
+# Write UTF-8 text to a file strictly inside the confined directory.
+# Refuses writing through a symbolic link target (O_NOFOLLOW semantics).
+task write-confined-text
+  take directory, like confined-directory
+  take relative-path, like text
+  take content, like text
+
+  like confined-write-result
+
+  save resolved, resolve-confined-internal(directory, relative-path, false)
+  fork test, not(resolved/ok)
+    hold
+      back
+        make confined-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, resolved/code
+          bind message, resolved/message
+  save raw-target, append-segment(directory/root-path, relative-path)
+  fork test, is-equal(entry-kind-name(raw-target), 'link')
+    hold
+      back
+        make confined-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, 'symlink-write-refused'
+          bind message, 'Refused writing through a symbolic link target'
+  save wrote, blocking-write(resolved/path, content)
+  fork test, not(wrote)
+    hold
+      back
+        make confined-write-result
+          bind ok, false
+          bind bytes-written, 0
+          bind code, 'write-failed'
+          bind message, 'Unable to write file inside confined directory'
+  save written-count, bytes-length(bytes-from-text(content))
+  back
+    make confined-write-result
+      bind ok, true
+      bind bytes-written, written-count
+      bind code, ''
+      bind message, ''
+
+# List entry names in a directory strictly inside the confined directory.
+# Pass '.' to list the confined root directory itself.
+task list-confined-entries
+  take directory, like confined-directory
+  take relative-path, like text
+
+  like confined-list-result
+
+  save resolved, resolve-confined-internal(directory, relative-path, true)
+  fork test, not(resolved/ok)
+    hold
+      back
+        make confined-list-result
+          bind ok, false
+          bind entries, make list
+          bind code, resolved/code
+          bind message, resolved/message
+  fork
+    mark unsafe
+    save raw-entries, blocking-directory-list(resolved/path)
+    save names, like list, like text
+      make list
+    walk raw-entries
+      take entry, like path-entry
+      names/push(entry/name)
+    back
+      make confined-list-result
+        bind ok, true
+        bind entries, names
+        bind code, ''
+        bind message, ''
+  halt take
+    take problem
+    back
+      make confined-list-result
+        bind ok, false
+        bind entries, make list
+        bind code, 'list-failed'
+        bind message, 'Unable to list directory inside confined directory'

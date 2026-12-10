@@ -1,0 +1,764 @@
+# Strict 1x -> 8x complexity and heap-bytes scaling CI gate (zero O(n^2) escape hatch).
+#
+# Measures median wall-clock nanoseconds and heap allocation deltas across
+# (n, 8n) pairs and optional (n, 8n, 64n) acceleration triples, rejecting
+# super-linear regressions in either work or memory.
+
+load @term/base/list
+  find list
+  find get
+  find sort
+  find join
+
+load @term/base/clock
+  find read-nanoseconds
+
+load @term/base/ordering
+  find ordering
+
+load @term/base/float
+  find to-decimal
+
+load @term/base/text/number
+  find to-fixed
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load @term/compiler/compile/program-entry
+  find compile-text
+  find emit-typescript
+  find text-request
+
+# ---- scaling expectations ----
+
+form complexity-class
+  case linear
+  case linear-logarithmic
+  case constant
+
+form work-expectation
+  link kind, like complexity-class
+  link maximum-ratio, like float
+  link preferred-ratio, like float
+
+form bytes-expectation
+  link kind, like complexity-class
+  link maximum-ratio, like float
+  link preferred-ratio, like float
+
+form scaling-configuration
+  link name, like text
+  link baseline-size, like number
+  link work, like work-expectation
+  link bytes, like bytes-expectation
+  link check-acceleration, like boolean
+  link warmup-trials, like number
+  link measured-trials, like number
+  link acceleration-threshold, like float
+
+form scale-measurement
+  link size, like number
+  link median-nanoseconds, like float
+  link median-bytes, like float
+
+form scaling-report
+  link name, like text
+  link baseline-size, like number
+  link scaled-size, like number
+  link third-size, like number
+  link baseline-nanoseconds, like float
+  link scaled-nanoseconds, like float
+  link third-nanoseconds, like float
+  link baseline-bytes, like float
+  link scaled-bytes, like float
+  link third-bytes, like float
+  link time-ratio, like float
+  link second-time-ratio, like float
+  link bytes-ratio, like float
+  link second-bytes-ratio, like float
+  link acceleration-ratio, like float
+  link expectation, like text
+  link preferred-met, like boolean
+  link passed, like boolean
+  link failure-reason, like text
+
+# ---- host memory and anti-dead-code bindings ----
+
+# Live heap bytes on Node/browser; falls back to 0 on targets without a heap counter.
+bind read-heap-bytes, like number
+  case node
+    text 'process.memoryUsage().heapUsed'
+  case browser
+    text '((typeof performance !== \'undefined\' && performance && (performance as any).memory) ? (performance as any).memory.usedJSHeapSize : 0)'
+  case rust
+    text '0'
+  case swift
+    text '0'
+  case kotlin
+    text '0'
+
+# Keeps a workload return value live across heap measurement so GC cannot reclaim it
+# before the post-call heap reading, and prevents dead-code elimination.
+bind retain-measurement-value, take value, like dynamic
+  like boolean
+  case node
+    text '(globalThis.__term_scaling_sink = $value, globalThis.__term_scaling_sink !== undefined)'
+  case browser
+    text '(globalThis.__term_scaling_sink = $value, globalThis.__term_scaling_sink !== undefined)'
+  case rust
+    text 'true'
+  case swift
+    text 'true'
+  case kotlin
+    text 'true'
+
+# Releases the retained value after measurement so subsequent trials start clean.
+bind clear-measurement-sink, like void
+  case node
+    text '(globalThis.__term_scaling_sink = undefined)'
+  case browser
+    text '(globalThis.__term_scaling_sink = undefined)'
+  case rust
+    text '()'
+  case swift
+    text '()'
+  case kotlin
+    text 'Unit'
+
+# ---- expectation constructors ----
+
+task complexity-class-label
+  take kind, like complexity-class
+
+  like text
+
+  sift kind
+    case linear
+      back 'linear'
+    case linear-logarithmic
+      back 'linear-logarithmic'
+    case constant
+      back 'constant'
+
+task work-expectation-from-class
+  take kind, like complexity-class
+
+  like work-expectation
+
+  sift kind
+    case linear
+      back
+        make work-expectation
+          bind kind, make linear
+          bind maximum-ratio, 10.5
+          bind preferred-ratio, 9.0
+    case linear-logarithmic
+      back
+        make work-expectation
+          bind kind, make linear-logarithmic
+          bind maximum-ratio, 14.0
+          bind preferred-ratio, 11.5
+    case constant
+      back
+        make work-expectation
+          bind kind, make constant
+          bind maximum-ratio, 2.5
+          bind preferred-ratio, 1.8
+
+task bytes-expectation-from-class
+  take kind, like complexity-class
+
+  like bytes-expectation
+
+  sift kind
+    case linear
+      back
+        make bytes-expectation
+          bind kind, make linear
+          bind maximum-ratio, 10.5
+          bind preferred-ratio, 9.0
+    case linear-logarithmic
+      back
+        make bytes-expectation
+          bind kind, make linear-logarithmic
+          bind maximum-ratio, 14.0
+          bind preferred-ratio, 11.5
+    case constant
+      back
+        make bytes-expectation
+          bind kind, make constant
+          bind maximum-ratio, 2.5
+          bind preferred-ratio, 1.8
+
+task expect-linear-work
+  like work-expectation
+
+  back work-expectation-from-class(make linear)
+
+task expect-linear-logarithmic-work
+  like work-expectation
+
+  back work-expectation-from-class(make linear-logarithmic)
+
+task expect-constant-work
+  like work-expectation
+
+  back work-expectation-from-class(make constant)
+
+task expect-linear-bytes
+  like bytes-expectation
+
+  back bytes-expectation-from-class(make linear)
+
+task expect-linear-logarithmic-bytes
+  like bytes-expectation
+
+  back bytes-expectation-from-class(make linear-logarithmic)
+
+task expect-constant-bytes
+  like bytes-expectation
+
+  back bytes-expectation-from-class(make constant)
+
+task default-scaling-configuration
+  take name, like text
+  take baseline-size, like number
+  take work, like work-expectation
+  take bytes, like bytes-expectation
+  take check-acceleration, like boolean
+
+  like scaling-configuration
+
+  back
+    make scaling-configuration
+      bind name, name
+      bind baseline-size, baseline-size
+      bind work, work
+      bind bytes, bytes
+      bind check-acceleration, check-acceleration
+      bind warmup-trials, 2
+      bind measured-trials, 5
+      bind acceleration-threshold, 1.35
+
+# ---- statistics helpers ----
+
+task compare-floats
+  take left, like float
+  take right, like float
+
+  like ordering
+
+  mark private
+
+  fork test, is-below(left, right)
+    hold
+      back make less
+  fork test, is-above(left, right)
+    hold
+      back make greater
+  back make equal
+
+task median-float
+  take samples, like list, like float
+
+  like float
+
+  host count, samples/length
+
+  fork test, is-equal(count, 0)
+    hold
+      back 0.0
+  host sorted, sort(samples, compare-floats)
+  host middle, divide(count, 2)
+
+  fork test, is-equal(modulo(count, 2), 1)
+    hold
+      back get(sorted, middle)
+  host lower, get(sorted, subtract(middle, 1))
+  host upper, get(sorted, middle)
+  back divide(add(lower, upper), 2.0)
+
+task maximum-float
+  take left, like float
+  take right, like float
+
+  like float
+
+  mark private
+
+  fork test, is-above(left, right)
+    hold
+      back left
+  back right
+
+# Noise floor for negligible / zero-allocation workloads (4 KiB): avoids dividing tiny
+# runtime bookkeeping jitter by 1 byte.
+host heap-noise-floor-bytes, 4096.0
+
+task compute-bytes-ratio
+  take baseline-bytes, like float
+  take scaled-bytes, like float
+
+  like float
+
+  mark private
+
+  fork test, and(is-maximum(baseline-bytes, heap-noise-floor-bytes), is-maximum(scaled-bytes, heap-noise-floor-bytes))
+    hold
+      back 1.0
+  back divide(scaled-bytes, maximum-float(baseline-bytes, heap-noise-floor-bytes))
+
+task compute-time-ratio
+  take baseline-nanoseconds, like float
+  take scaled-nanoseconds, like float
+
+  like float
+
+  mark private
+
+  back divide(scaled-nanoseconds, maximum-float(baseline-nanoseconds, 1.0))
+
+# ---- measurement engine ----
+
+task run-workload-discarded
+  take size, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+
+  like void
+
+  mark private
+
+  host produced, workload(size)
+  host kept, retain-measurement-value(produced)
+  fork test, kept
+    hold
+      clear-measurement-sink()
+    miss
+      clear-measurement-sink()
+
+form trial-sample
+  link elapsed-nanoseconds, like float
+  link has-bytes, like boolean
+  link allocated-bytes, like float
+
+task capture-trial-sample
+  take size, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+
+  like trial-sample
+
+  mark private
+
+  host before-bytes, read-heap-bytes()
+  host started-nanoseconds, read-nanoseconds()
+  host produced, workload(size)
+  host elapsed-nanoseconds, subtract(read-nanoseconds(), started-nanoseconds)
+  host kept, retain-measurement-value(produced)
+  host after-bytes, read-heap-bytes()
+  clear-measurement-sink()
+  host delta-bytes, subtract(after-bytes, before-bytes)
+  host valid-bytes, and(is-minimum(delta-bytes, 0), or(kept, true))
+  save recorded-bytes, 0.0
+  fork test, valid-bytes
+    hold
+      save recorded-bytes, to-decimal(delta-bytes)
+  back
+    make trial-sample
+      bind elapsed-nanoseconds, to-decimal(elapsed-nanoseconds)
+      bind has-bytes, valid-bytes
+      bind allocated-bytes, recorded-bytes
+
+task fill-heap-retries
+  take size, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+  take existing-bytes, like list, like float
+
+  like list, like float
+
+  mark private
+
+  host collected, make list
+  walk existing-bytes
+    take entry
+    collected/push(entry)
+
+  # If V8 ran a minor GC during several trials, gather bounded retries so the
+  # heap median reflects real allocation rather than GC dips.
+  save retry-index, 0
+
+  walk test
+    hook test, is-below(retry-index, 4)
+    hook hold
+      fork test, is-below(collected/length, 3)
+        hold
+          host before-retry, read-heap-bytes()
+          host retry-value, workload(size)
+          host kept-retry, retain-measurement-value(retry-value)
+          host after-retry, read-heap-bytes()
+          clear-measurement-sink()
+          host delta-retry, subtract(after-retry, before-retry)
+          fork test, and(is-minimum(delta-retry, 0), or(kept-retry, true))
+            hold
+              collected/push(to-decimal(delta-retry))
+      save retry-index, add(retry-index, 1)
+  back collected
+
+task measure-single-scale
+  take size, like number
+  take warmup-trials, like number
+  take measured-trials, like number
+  take workload
+    like task
+      take size, like number
+      like dynamic
+
+  like scale-measurement
+
+  save warmup-index, 0
+
+  walk test
+    hook test, is-below(warmup-index, warmup-trials)
+    hook hold
+      run-workload-discarded(size, workload)
+      save warmup-index, add(warmup-index, 1)
+
+  host time-samples, make list
+  host bytes-samples, make list
+  save trial-index, 0
+
+  walk test
+    hook test, is-below(trial-index, measured-trials)
+    hook hold
+      host sample, capture-trial-sample(size, workload)
+      time-samples/push(sample/elapsed-nanoseconds)
+      fork test, sample/has-bytes
+        hold
+          bytes-samples/push(sample/allocated-bytes)
+      save trial-index, add(trial-index, 1)
+
+  host completed-bytes, fill-heap-retries(size, workload, bytes-samples)
+
+  back
+    make scale-measurement
+      bind size, size
+      bind median-nanoseconds, median-float(time-samples)
+      bind median-bytes, median-float(completed-bytes)
+
+task expectation-summary
+  take work, like work-expectation
+  take bytes, like bytes-expectation
+
+  like text
+
+  mark private
+
+  host work-label, complexity-class-label(work/kind)
+  host bytes-label, complexity-class-label(bytes/kind)
+  host work-limit, to-fixed(work/maximum-ratio, 1)
+  host bytes-limit, to-fixed(bytes/maximum-ratio, 1)
+  back 'work:{work-label}(<{work-limit}x) bytes:{bytes-label}(<{bytes-limit}x)'
+
+# Pure evaluator for scaling measurements: separates threshold logic from live timing so
+# boundary cases can be tested deterministically.
+task evaluate-scaling-measurements
+  take configuration, like scaling-configuration
+  take baseline, like scale-measurement
+  take scaled, like scale-measurement
+  take third, like scale-measurement
+
+  like scaling-report
+
+  host work, configuration/work
+  host bytes, configuration/bytes
+  host time-ratio, compute-time-ratio(baseline/median-nanoseconds, scaled/median-nanoseconds)
+  host bytes-ratio, compute-bytes-ratio(baseline/median-bytes, scaled/median-bytes)
+
+  save second-time-ratio, 0.0
+  save second-bytes-ratio, 0.0
+  save acceleration-ratio, 0.0
+  save third-size, 0
+  save third-nanoseconds, 0.0
+  save third-bytes, 0.0
+
+  fork test, configuration/check-acceleration
+    hold
+      save third-size, third/size
+      save third-nanoseconds, third/median-nanoseconds
+      save third-bytes, third/median-bytes
+      save second-time-ratio, compute-time-ratio(scaled/median-nanoseconds, third/median-nanoseconds)
+      save second-bytes-ratio, compute-bytes-ratio(scaled/median-bytes, third/median-bytes)
+      save acceleration-ratio, divide(second-time-ratio, maximum-float(time-ratio, 1.0))
+
+  host failures, make list
+
+  fork test, not(is-below(time-ratio, work/maximum-ratio))
+    hold
+      failures/push('time ratio {to-fixed(time-ratio, 2)}x exceeded {to-fixed(work/maximum-ratio, 1)}x limit for {complexity-class-label(work/kind)} work')
+
+  fork test, not(is-below(bytes-ratio, bytes/maximum-ratio))
+    hold
+      failures/push('bytes ratio {to-fixed(bytes-ratio, 2)}x exceeded {to-fixed(bytes/maximum-ratio, 1)}x limit for {complexity-class-label(bytes/kind)} bytes')
+
+  fork test, configuration/check-acceleration
+    hold
+      fork test, not(is-below(second-time-ratio, work/maximum-ratio))
+        hold
+          failures/push('64n/8n time ratio {to-fixed(second-time-ratio, 2)}x exceeded {to-fixed(work/maximum-ratio, 1)}x limit')
+      fork test, not(is-below(second-bytes-ratio, bytes/maximum-ratio))
+        hold
+          failures/push('64n/8n bytes ratio {to-fixed(second-bytes-ratio, 2)}x exceeded {to-fixed(bytes/maximum-ratio, 1)}x limit')
+      host allowed-second-ratio, multiply(maximum-float(time-ratio, 1.0), configuration/acceleration-threshold)
+      fork test, is-above(second-time-ratio, allowed-second-ratio)
+        hold
+          failures/push('acceleration ratio {to-fixed(acceleration-ratio, 2)}x exceeded {to-fixed(configuration/acceleration-threshold, 2)}x inflection limit (8n/n={to-fixed(time-ratio, 2)}x, 64n/8n={to-fixed(second-time-ratio, 2)}x)')
+
+  save preferred-met, and(is-maximum(time-ratio, work/preferred-ratio), is-maximum(bytes-ratio, bytes/preferred-ratio))
+
+  fork test, configuration/check-acceleration
+    hold
+      save preferred-met
+        and
+          preferred-met
+          and(is-maximum(second-time-ratio, work/preferred-ratio), is-maximum(second-bytes-ratio, bytes/preferred-ratio))
+
+  host passed, is-equal(failures/length, 0)
+  host failure-reason, join(failures, '; ')
+
+  back
+    make scaling-report
+      bind name, configuration/name
+      bind baseline-size, baseline/size
+      bind scaled-size, scaled/size
+      bind third-size, third-size
+      bind baseline-nanoseconds, baseline/median-nanoseconds
+      bind scaled-nanoseconds, scaled/median-nanoseconds
+      bind third-nanoseconds, third-nanoseconds
+      bind baseline-bytes, baseline/median-bytes
+      bind scaled-bytes, scaled/median-bytes
+      bind third-bytes, third-bytes
+      bind time-ratio, time-ratio
+      bind second-time-ratio, second-time-ratio
+      bind bytes-ratio, bytes-ratio
+      bind second-bytes-ratio, second-bytes-ratio
+      bind acceleration-ratio, acceleration-ratio
+      bind expectation, expectation-summary(work, bytes)
+      bind preferred-met, preferred-met
+      bind passed, passed
+      bind failure-reason, failure-reason
+
+task measure-scaling
+  take configuration, like scaling-configuration
+  take workload
+    like task
+      take size, like number
+      like dynamic
+
+  like scaling-report
+
+  host baseline-size, configuration/baseline-size
+  host scaled-size, multiply(baseline-size, 8)
+  host third-size, multiply(scaled-size, 8)
+
+  # Interleaved warmup across all active scales so JIT tiers, CPU frequency, and
+  # nursery sizing settle uniformly before measured trials begin.
+  save warmup-index, 0
+
+  walk test
+    hook test, is-below(warmup-index, configuration/warmup-trials)
+    hook hold
+      run-workload-discarded(baseline-size, workload)
+      run-workload-discarded(scaled-size, workload)
+      fork test, configuration/check-acceleration
+        hold
+          run-workload-discarded(third-size, workload)
+      save warmup-index, add(warmup-index, 1)
+
+  # Interleaved round-robin trials across (n, 8n) [and 64n] so transient host CPU
+  # contention affects scales symmetrically and is rejected by each scale's median.
+  host baseline-times, make list
+  host baseline-bytes, make list
+  host scaled-times, make list
+  host scaled-bytes, make list
+  host third-times, make list
+  host third-bytes, make list
+  save trial-index, 0
+
+  walk test
+    hook test, is-below(trial-index, configuration/measured-trials)
+    hook hold
+      host baseline-sample, capture-trial-sample(baseline-size, workload)
+      baseline-times/push(baseline-sample/elapsed-nanoseconds)
+      fork test, baseline-sample/has-bytes
+        hold
+          baseline-bytes/push(baseline-sample/allocated-bytes)
+
+      host scaled-sample, capture-trial-sample(scaled-size, workload)
+      scaled-times/push(scaled-sample/elapsed-nanoseconds)
+      fork test, scaled-sample/has-bytes
+        hold
+          scaled-bytes/push(scaled-sample/allocated-bytes)
+
+      fork test, configuration/check-acceleration
+        hold
+          host third-sample, capture-trial-sample(third-size, workload)
+          third-times/push(third-sample/elapsed-nanoseconds)
+          fork test, third-sample/has-bytes
+            hold
+              third-bytes/push(third-sample/allocated-bytes)
+      save trial-index, add(trial-index, 1)
+
+  host completed-baseline-bytes, fill-heap-retries(baseline-size, workload, baseline-bytes)
+  host completed-scaled-bytes, fill-heap-retries(scaled-size, workload, scaled-bytes)
+
+  host baseline
+    make scale-measurement
+      bind size, baseline-size
+      bind median-nanoseconds, median-float(baseline-times)
+      bind median-bytes, median-float(completed-baseline-bytes)
+
+  host scaled
+    make scale-measurement
+      bind size, scaled-size
+      bind median-nanoseconds, median-float(scaled-times)
+      bind median-bytes, median-float(completed-scaled-bytes)
+
+  save third
+    make scale-measurement
+      bind size, 0
+      bind median-nanoseconds, 0.0
+      bind median-bytes, 0.0
+
+  fork test, configuration/check-acceleration
+    hold
+      host completed-third-bytes, fill-heap-retries(third-size, workload, third-bytes)
+      save third
+        make scale-measurement
+          bind size, third-size
+          bind median-nanoseconds, median-float(third-times)
+          bind median-bytes, median-float(completed-third-bytes)
+
+  back evaluate-scaling-measurements(configuration, baseline, scaled, third)
+
+# ---- synthetic compiler workload generator ----
+
+# Deterministically generates a valid self-contained .term module containing `size`
+# forms, `size` tasks, and arithmetic expressions (zero external loads).
+task generate-linear-program
+  take size, like number
+
+  like text
+
+  host lines, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, size)
+    hook hold
+      lines/push('form item-{index}')
+      lines/push('  link first, like number')
+      lines/push('  link second, like number')
+      lines/push('')
+      lines/push('task compute-{index}')
+      lines/push('  take value, like number')
+      lines/push('  like number')
+      lines/push('  save pair')
+      lines/push('    make item-{index}')
+      lines/push('      bind first, read value')
+      lines/push('      bind second, call add, read(value), code {add(index, 1)}')
+      lines/push('  send back, call add, read(pair/first), read pair/second')
+      lines/push('')
+      save index, add(index, 1)
+
+  host newline, rune-to-text(10)
+  back join(lines, newline)
+
+# Runs the strict 1x -> 8x linear scaling gate against Term's real end-to-end compiler
+# (tokenize, parse, mill, type-check, and TypeScript emission).
+task measure-compiler-scaling
+  take baseline-size, like number
+
+  like scaling-report
+
+  host scaled-size, multiply(baseline-size, 8)
+  host baseline-source, generate-linear-program(baseline-size)
+  host scaled-source, generate-linear-program(scaled-size)
+
+  save compile-workload
+    task
+      take size, like number
+
+      like dynamic
+
+      save source, scaled-source
+      fork test, is-equal(size, baseline-size)
+        hold
+          save source, baseline-source
+      host request, text-request('scaling-gate-probe.term', source)
+      host compiled, compile-text(request)
+      fork test, not(compiled/ok)
+        hold
+          halt 'scaling-gate synthetic program failed to compile at size {size}'
+      back emit-typescript(compiled)
+
+  host configuration
+    make scaling-configuration
+      bind name, 'compiler:compile-text'
+      bind baseline-size, baseline-size
+      bind work, expect-linear-work()
+      bind bytes, expect-linear-bytes()
+      bind check-acceleration, false
+      bind warmup-trials, 1
+      bind measured-trials, 3
+      bind acceleration-threshold, 1.35
+
+  back measure-scaling(configuration, compile-workload)
+
+# ---- structured report formatting ----
+
+task format-scaling-report
+  take report, like scaling-report
+
+  like text
+
+  save status, 'FAIL'
+  fork test, report/passed
+    hold
+      save status, 'PASS'
+
+  save preferred-tag, 'exceeded-limit'
+  fork test, report/passed
+    hold
+      save preferred-tag, 'within-limit'
+  fork test, report/preferred-met
+    hold
+      save preferred-tag, 'preferred'
+
+  host lines, make list
+  lines/push('[{status}] scaling-gate {report/name} ({report/expectation})')
+
+  fork test, is-above(report/third-size, 0)
+    hold
+      lines/push('  sizes: {report/baseline-size} -> {report/scaled-size} -> {report/third-size}')
+      lines/push('  time: {to-fixed(report/baseline-nanoseconds, 0)}ns -> {to-fixed(report/scaled-nanoseconds, 0)}ns -> {to-fixed(report/third-nanoseconds, 0)}ns (8n/n={to-fixed(report/time-ratio, 2)}x, 64n/8n={to-fixed(report/second-time-ratio, 2)}x, acceleration={to-fixed(report/acceleration-ratio, 2)}x)')
+      lines/push('  bytes: {to-fixed(report/baseline-bytes, 0)}B -> {to-fixed(report/scaled-bytes, 0)}B -> {to-fixed(report/third-bytes, 0)}B (8n/n={to-fixed(report/bytes-ratio, 2)}x, 64n/8n={to-fixed(report/second-bytes-ratio, 2)}x)')
+    miss
+      lines/push('  sizes: {report/baseline-size} -> {report/scaled-size}')
+      lines/push('  time: {to-fixed(report/baseline-nanoseconds, 0)}ns -> {to-fixed(report/scaled-nanoseconds, 0)}ns (ratio={to-fixed(report/time-ratio, 2)}x, {preferred-tag})')
+      lines/push('  bytes: {to-fixed(report/baseline-bytes, 0)}B -> {to-fixed(report/scaled-bytes, 0)}B (ratio={to-fixed(report/bytes-ratio, 2)}x)')
+
+  fork test, not(is-equal(report/failure-reason, ''))
+    hold
+      lines/push('  failure: {report/failure-reason}')
+
+  host newline, rune-to-text(10)
+  back join(lines, newline)
