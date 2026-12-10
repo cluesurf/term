@@ -2,7 +2,7 @@
 #   after `load @scope/pkg/...`   the modules under that prefix
 # after `find <partial>` the top-level definitions of the module the enclosing
 # `load` names
-#   after `<receiver>/`           the fields and methods of the receiver's type
+#   after `<receiver>.` or `<receiver>/`  the fields and methods of the receiver's type
 # anywhere else the names in scope (a value of the type the current argument expects
 # first), the
 # closure's imported callables, then the keywords and their snippets
@@ -51,6 +51,9 @@ load @term/compiler/fixing
 load @term/compiler/compile/main-entry
   find whitespace-code
 
+load @term/compiler/parser/member-path
+  find is-member-separator-code
+
 load @term/compiler/package-paths
   find scan-defs
   find module-completions
@@ -68,6 +71,8 @@ load ./symbol-index
 
 load ./language-server
   find language-server
+  find document
+  find document-view
   find resolve-module
 
 load ./document-analysis
@@ -471,6 +476,15 @@ task is-letter
     or and(is-minimum(unit, 65), is-maximum(unit, 90))
       and(is-minimum(unit, 97), is-maximum(unit, 122))
 
+task is-digit
+  take unit, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(unit, 48), is-maximum(unit, 57))
+
 task skip-space
   take units, like list, like number
   take at, like number
@@ -596,42 +610,164 @@ task enclosing-load
       save i, subtract(i, 1)
   back make none
 
-# the receiver name in a `<receiver>/<partial>` member access ending at the cursor,
-# or none:
-# `/([A-Za-z][A-Za-z0-9-]*)\/[A-Za-z0-9-]*$/`
-task member-receiver
+# true when the line begins with a path directive (`load`, `bear`, `dock`, `hook`)
+# and the cursor token is a path (`/`, `./`, `../`, `@`)
+task is-path-directive-token
+  take units, like list, like number
+  take separator, like number
+
+  like boolean
+
+  mark private
+
+  save first-word-start, skip-space(units, 0)
+  save is-import-keyword
+    or or(spells-at(units, first-word-start, 'load'), spells-at(units, first-word-start, 'bear'))
+      spells-at(units, first-word-start, 'dock')
+  save is-hook-keyword, spells-at(units, first-word-start, 'hook')
+
+  fork test, or(is-import-keyword, is-hook-keyword)
+    miss
+      back false
+  save after-keyword, add(first-word-start, 4)
+
+  fork test
+    and is-below(after-keyword, units/length)
+      whitespace-code(get(units, after-keyword))
+    miss
+      back false
+  save token-start, units/length
+
+  walk test
+    hook test
+      and is-above(token-start, 0)
+        is-equal(whitespace-code(get(units, subtract(token-start, 1))), false)
+    hook hold
+      save token-start, subtract(token-start, 1)
+  fork test, is-below(token-start, units/length)
+    miss
+      back false
+  save first-unit, get(units, token-start)
+
+  fork test, or(is-equal(first-unit, 47), is-equal(first-unit, 64))
+    hold
+      back true
+  fork test
+    or spells-at(units, token-start, './')
+      spells-at(units, token-start, '../')
+    hold
+      back true
+  fork test, and(is-import-keyword, is-equal(separator, 47))
+    hold
+      back true
+  back false
+
+# the receiver segment chain in a `<root>.<field>.<partial>` or `<root>/<field>/<partial>`
+# member access ending at the cursor, in left-to-right order, or none
+task member-receiver-chain
   take line, like text
+
+  like maybe, like list, like text
+
+  save units, units-of(line)
+  save index, units/length
+
+  walk test
+    hook test, and(is-above(index, 0), is-name-unit(get(units, subtract(index, 1))))
+    hook hold
+      save index, subtract(index, 1)
+  fork test, is-above(index, 0)
+    miss
+      back make none
+  save separator, get(units, subtract(index, 1))
+
+  fork test, is-member-separator-code(separator)
+    miss
+      back make none
+  fork test, is-path-directive-token(units, separator)
+    hold
+      back make none
+  save reversed, make list
+  save segment-end, subtract(index, 1)
+  save chain-start, segment-end
+  save scanning, true
+
+  walk test
+    hook test, scanning
+    hook hold
+      save segment-start, segment-end
+      walk test
+        hook test
+          and is-above(segment-start, 0)
+            is-name-unit(get(units, subtract(segment-start, 1)))
+        hook hold
+          save segment-start, subtract(segment-start, 1)
+      fork test, is-below(segment-start, segment-end)
+        miss
+          back make none
+      fork test, is-letter(get(units, segment-start))
+        miss
+          back make none
+      push(reversed, slice-from(line, segment-start, segment-end))
+      save chain-start, segment-start
+      fork test
+        and is-above(segment-start, 0)
+          is-equal(get(units, subtract(segment-start, 1)), separator)
+        hold
+          save segment-end, subtract(segment-start, 1)
+        miss
+          save scanning, false
+  fork test, is-above(chain-start, 0)
+    hold
+      save before, get(units, subtract(chain-start, 1))
+      fork test
+        or or(is-equal(before, 64), is-equal(before, 47))
+          or(is-equal(before, 46), is-digit(before))
+        hold
+          back make none
+  save segments, make list
+  save reverse-index, subtract(reversed/length, 1)
+
+  walk test
+    hook test, is-minimum(reverse-index, 0)
+    hook hold
+      fork test, is-below(reverse-index, reversed/length)
+        hold
+          push(segments, get(reversed, reverse-index))
+      save reverse-index, subtract(reverse-index, 1)
+  back make some, segments
+
+# advance one field segment along a member receiver chain
+task resolve-field-type
+  take server, like language-server
+  take document, like document
+  take view, like document-view
+  take type-name, like text
+  take field-name, like text
 
   like maybe, like text
 
-  save units, units-of(line)
-  save k, units/length
+  mark private
 
-  walk test
-    hook test, and(is-above(k, 0), is-name-unit(get(units, subtract(k, 1))))
-    hook hold
-      save k, subtract(k, 1)
-  fork test, and(is-above(k, 0), is-equal(get(units, subtract(k, 1)), 47))
-    miss
+  fork test, view/summary/fields/has type-name
+    hold
+      walk
+        view/summary/fields/get type-name
+        take field
+        fork test, is-equal(field/name, field-name)
+          hold
+            back leading-name(field/type)
+  sift resolve-form-schema(server, document, type-name)
+    case some
+      link schema
+      sift find-schema-field(schema, field-name)
+        case some
+          link schema-field
+          back leading-name(schema-field/type)
+        case none
+          back make none
+    case none
       back make none
-  save slash, subtract(k, 1)
-  save start, slash
-
-  walk test
-    hook test, and(is-above(start, 0), is-name-unit(get(units, subtract(start, 1))))
-    hook hold
-      save start, subtract(start, 1)
-  # the match starts at the first letter of the run before the slash
-  walk test
-    hook test
-      and(is-below(start, slash), is-equal(is-letter(get(units, start)), false))
-    hook hold
-      save start, add(start, 1)
-  fork test, is-below(start, slash)
-    miss
-      back make none
-  save receiver, slice-from(line, start, slash)
-  back make some, receiver
 
 # the leading type name of a detail (`point` from `point`, `list` from
 # `list<number>`): `/^[A-Za-z][A-Za-z0-9-]*/`
@@ -846,21 +982,44 @@ task complete-document
               save skipped, true
     case none
       save skipped, true
-  # member completion: after `<receiver>/`, the receiver's type's fields and methods
+  # member completion: after `<receiver>.` or `<receiver>/` (including chained paths),
+  # the receiver's resolved type's fields and methods
   sift doc/view
     case some
       link view
-      sift member-receiver(line)
+      sift member-receiver-chain(line)
         case some
-          link receiver
+          link chain
           save detail, ''
-          walk scope
-            take def
-            fork test, is-equal(def/name, receiver)
-              hold
-                save detail, def/detail
-                halt
-          sift leading-name(detail)
+          fork test, is-above(chain/length, 0)
+            hold
+              save root-name, get(chain, 0)
+              walk scope
+                take definition
+                fork test, is-equal(definition/name, root-name)
+                  hold
+                    save detail, definition/detail
+                    halt
+          save resolved-type, leading-name(detail)
+          save segment-index, 1
+          save resolving, true
+          walk test
+            hook test, and(resolving, is-below(segment-index, chain/length))
+            hook hold
+              sift resolved-type
+                case some
+                  link current-type
+                  save resolved-type
+                    call resolve-field-type
+                      bind server, server
+                      bind document, doc
+                      bind view, view
+                      bind type-name, current-type
+                      bind field-name, get(chain, segment-index)
+                  save segment-index, add(segment-index, 1)
+                case none
+                  save resolving, false
+          sift resolved-type
             case some
               link type-name
               save items, make list
