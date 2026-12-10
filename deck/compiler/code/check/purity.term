@@ -283,7 +283,41 @@ task collection-writes
   push(out, 'shift')
   push(out, 'splice')
   push(out, 'clear')
+  push(out, 'sort')
+  push(out, 'reverse')
   back out
+
+task bare-collection-mutators
+  like list, like text
+
+  mark private
+
+  save out, make list
+  push(out, 'push')
+  push(out, 'pop')
+  push(out, 'shift')
+  push(out, 'unshift')
+  push(out, 'splice')
+  push(out, 'set')
+  push(out, 'clear')
+  push(out, 'delete')
+  push(out, 'sort')
+  push(out, 'reverse')
+  push(out, 'list_push')
+  push(out, 'list_pop')
+  push(out, 'list_clear')
+  push(out, 'map_set')
+  push(out, 'map_delete')
+  back out
+
+task is-bare-collection-mutator
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  back contains(bare-collection-mutators(), name)
 
 # ---- small helpers ----
 task add-text
@@ -1703,13 +1737,17 @@ task scan-pure
               back
             case none
               save nothing, 0
-      # a task that may never return (`mark roam`) is not a function: two calls need
-      # not even both answer
-      fork test, or(or(or(async, stub), roam), is-equal(body/length, 0))
+      # a task that is a stub or has an empty body cannot be scanned;
+      # `mark async` and `mark roam` tasks are still scanned for parameter writes
+      # while remaining impure
+      fork test, or(stub, is-equal(body/length, 0))
         hold
           save state/impure/{task-name}, true
           back
       scan-body(state, task-name, params, body)
+      fork test, or(async, roam)
+        hold
+          save state/impure/{task-name}, true
     miss save nothing, 0
 
 task expr-param-sources
@@ -1993,7 +2031,7 @@ task scan-body
         sift callee
           case variable
             link callee-name
-            fork test, state/functions/has(callee-name)
+            fork test, and(state/functions/has(callee-name), not(declared-locals/has(callee-name)))
               hold
                 add-text(called, callee-name)
                 save site
@@ -2002,27 +2040,51 @@ task scan-body
                     bind args, args
                 push(at-sites, site)
               miss
-                fork test, and(state/impure-binds/has(callee-name), not(declared-locals/has(callee-name)))
+                fork test
+                  and not(declared-locals/has(callee-name))
+                    and(is-bare-collection-mutator(callee-name), is-above(args/length, 0))
                   hold
-                    save dirty, true
-                  miss
-                    # PARAMETRIC: calling a function the caller passed in is as pure as
-                    # what the caller passed. The task
-                    # stays pure, and the use site answers for its argument
-                    # (calls-impure reads a task passed as a value).
-                    # A local bound ONCE, never written again, to a value that is not
-                    # read out of a record: whatever it
-                    # holds came from code this same walk checks (a call, a closure, a
-                    # parameter)
+                    save target-argument, get(args, 0)
+                    save target-name, variable-name(target-argument)
                     fork test
-                      not
-                        or(param-flags/has(callee-name), stable-local(known, callee-name))
+                      and is-unequal(target-name, '')
+                        and(is-below(param-index(params, target-name), 0), made-here(known, target-name))
                       hold
-                        fork test
-                          or own-flags/has(callee-name)
-                            state/mutable-globals/has(callee-name)
+                        save nothing, 0
+                      miss
+                        save target-root, root-text(target-argument)
+                        fork test, and(is-unequal(target-root, ''), alias/sources/has(target-root))
                           hold
+                            walk alias/sources/get(target-root)
+                              take parameter-position
+                              add-number(written, parameter-position)
+                            fork test, alias/non-param/has(target-root)
+                              hold
+                                save dirty, true
+                          miss
                             save dirty, true
+                  miss
+                    fork test, and(state/impure-binds/has(callee-name), not(declared-locals/has(callee-name)))
+                      hold
+                        save dirty, true
+                      miss
+                        # PARAMETRIC: calling a function the caller passed in is as pure as
+                        # what the caller passed. The task
+                        # stays pure, and the use site answers for its argument
+                        # (calls-impure reads a task passed as a value).
+                        # A local bound ONCE, never written again, to a value that is not
+                        # read out of a record: whatever it
+                        # holds came from code this same walk checks (a call, a closure, a
+                        # parameter)
+                        fork test
+                          not
+                            or(param-flags/has(callee-name), stable-local(known, callee-name))
+                          hold
+                            fork test
+                              or own-flags/has(callee-name)
+                                state/mutable-globals/has(callee-name)
+                              hold
+                                save dirty, true
           case call
             # chained call `f(a)(b)`: the inner call `f(a)` is in `seen/expressions`
             # and checked on its own turn
@@ -2138,7 +2200,7 @@ task callback-argument-is-pure
       fork test, and(state/mutable-globals/has(name), not(declared-locals/has(name)))
         hold
           back false
-      fork test, state/functions/has(name)
+      fork test, and(state/functions/has(name), not(declared-locals/has(name)))
         hold
           back true
       back or(param-flags/has(name), stable-local(known, name))
@@ -2575,7 +2637,7 @@ task state-free-body
         sift callee
           case variable
             link callee-name
-            fork test, listing/functions/has(callee-name)
+            fork test, and(listing/functions/has(callee-name), not(declared/has(callee-name)))
               hold
                 fork test, not(pure/has(callee-name))
                   hold
@@ -2585,6 +2647,14 @@ task state-free-body
                       miss
                         back false
               miss
+                fork test
+                  and not(declared/has(callee-name))
+                    and(is-bare-collection-mutator(callee-name), is-above(args/length, 0))
+                  hold
+                    save target-root, root-text(get(args, 0))
+                    fork test, not(and(is-unequal(target-root, ''), fresh/has(target-root)))
+                      hold
+                        back false
                 fork test
                   and and(listing/impure-binds/has(callee-name), not(declared/has(callee-name)))
                     not(scalars)
@@ -2980,13 +3050,26 @@ task length-keeping-body
         sift callee
           case variable
             link callee-name
-            fork test, listing/functions/has(callee-name)
+            fork test, and(listing/functions/has(callee-name), not(declared/has(callee-name)))
               hold
                 fork test
                   and(not(pure/has(callee-name)), not(state-free/has(callee-name)))
                   hold
                     add-text(depends, callee-name)
               miss
+                fork test
+                  and not(declared/has(callee-name))
+                    and(is-bare-collection-mutator(callee-name), is-above(args/length, 0))
+                  hold
+                    save target-argument, get(args, 0)
+                    save target-root, root-text(target-argument)
+                    save is-fresh-target, and(is-unequal(target-root, ''), fresh/has(target-root))
+                    save is-list-set
+                      and is-equal(callee-name, 'set')
+                        and(is-equal(args/length, 3), is-equal(kind-of(expression-type(target-argument)), 'array'))
+                    fork test, not(or(is-fresh-target, is-list-set))
+                      hold
+                        back false
                 fork test
                   or own/has(callee-name)
                     and(listing/impure-binds/has(callee-name), not(declared/has(callee-name)))

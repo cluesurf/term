@@ -44,6 +44,7 @@ load @term/base/maybe
 
 load @term/base/text
   find starts-with
+  find ends-with
   find last-index-of
   find substring
 
@@ -635,6 +636,11 @@ task expression-has-float
         fork test, expression-has-float(field/value)
           hold
             back true
+      walk positional
+        take item
+        fork test, expression-has-float(item)
+          hold
+            back true
       back false
     case conditional
       link branches
@@ -836,6 +842,171 @@ task shift-rules-map
         shifted-map/set(rule-key, shifted-rule)
   back shifted-map
 
+task is-canonical-base-math-path
+  take file, like maybe, like text
+
+  like boolean
+
+  mark private
+
+  sift file
+    case some
+      link path
+      back
+        or
+          ends-with(path, '/base/code/math.term')
+          or(is-equal(path, 'base/code/math.term'), is-equal(path, '@term/base/math'))
+    case none
+      back false
+
+task statements-bind-name
+  take statements, like list, like statement
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk statements
+    take current
+    sift current
+      case let
+        fork test, is-equal(name, target)
+          hold
+            back true
+      case function
+        fork test, is-equal(name, target)
+          hold
+            back true
+      case for-each
+        fork test, or(is-equal(item, target), is-equal(index, target))
+          hold
+            back true
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+      case if
+        walk branches
+          take branch
+          fork test, statements-bind-name(branch/body, target)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, statements-bind-name(fallback-body, target)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case while
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+      case match
+        walk cases
+          take arm
+          walk arm/binds
+            take bound-name
+            fork test, is-equal(bound-name, target)
+              hold
+                back true
+          fork test, statements-bind-name(arm/body, target)
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, statements-bind-name(fallback-body, target)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        fork test, statements-bind-name(body, target)
+          hold
+            back true
+        sift catch
+          case some
+            link handler
+            fork test, or(is-equal(handler/name, target), statements-bind-name(handler/body, target))
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back false
+
+# whether `power` is shadowed by a user declaration or local parameter/binding
+task power-is-shadowed-in-state
+  take hs, like hold-state
+
+  like boolean
+
+  mark private
+
+  walk hs/program
+    take current
+    sift current
+      case function
+        fork test, is-equal(name, 'power')
+          hold
+            fork test, not(and(stub, is-canonical-base-math-path(span/file)))
+              hold
+                back true
+      case let
+        fork test, is-equal(name, 'power')
+          hold
+            back true
+      case
+        bind
+        fork test, is-equal(name, 'power')
+          hold
+            back true
+      case native
+        fork test, is-equal(alias, 'power')
+          hold
+            back true
+      miss save nothing, 0
+  sift hs/within
+    case some
+      link owner-statement
+      sift owner-statement
+        case function
+          walk params
+            take parameter
+            fork test, is-equal(parameter/name, 'power')
+              hold
+                back true
+          walk universals
+            take universal
+            fork test, is-equal(universal/name, 'power')
+              hold
+                back true
+          fork test, statements-bind-name(body, 'power')
+            hold
+              back true
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  back false
+
+task power-is-shadowed
+  take hs, like hold-state
+  take scope
+    like hash
+      like text
+      like number
+
+  like boolean
+
+  mark private
+
+  fork test, scope/has('power')
+    hold
+      back true
+  back power-is-shadowed-in-state(hs)
+
 task ring-pairs
   take hs, like hold-state
   take pairs, like list, like expression-pair
@@ -846,6 +1017,7 @@ task ring-pairs
   mark private
 
   save out, make list
+  save expand-power, not(power-is-shadowed-in-state(hs))
 
   walk pairs
     take pair
@@ -863,15 +1035,18 @@ task ring-pairs
         turn next
     save eq
       make ring-equation
-        bind left, normalize-ring-expression(left)
-        bind right, normalize-ring-expression(right)
+        bind left, normalize-ring-expression(left, expand-power)
+        bind right, normalize-ring-expression(right, expand-power)
     push(out, eq)
   back out
 
 # expand unary negation and small literal integer powers into +/-/* so the ring and
-# order provers handle `-x` and `power(e, k)` uniformly without losing exactness
+# order provers handle `-x` and `power(e, k)` uniformly without losing exactness;
+# never expand `power` when shadowed by a user declaration or local binding, and
+# preserve positional records intact so distinct constructors cannot collapse
 task normalize-ring-expression
   take given, like expression
+  take expand-power, like boolean
 
   like expression
 
@@ -892,13 +1067,13 @@ task normalize-ring-expression
             make expression/binary
               bind op, make binary-op/minus
               bind left, zero-literal
-              bind right, normalize-ring-expression(operand)
+              bind right, normalize-ring-expression(operand, expand-power)
               bind span, unary-span
         case not
           back
             make expression/unary
               bind op, unary-op
-              bind operand, normalize-ring-expression(operand)
+              bind operand, normalize-ring-expression(operand, expand-power)
               bind span, unary-span
     case binary
       link bin-op
@@ -908,53 +1083,55 @@ task normalize-ring-expression
       back
         make expression/binary
           bind op, bin-op
-          bind left, normalize-ring-expression(bin-left)
-          bind right, normalize-ring-expression(bin-right)
+          bind left, normalize-ring-expression(bin-left, expand-power)
+          bind right, normalize-ring-expression(bin-right, expand-power)
           bind span, bin-span
     case call
       link callee
       link arguments
       link call-span
-      sift callee
-        case variable
-          link callee-name
-          fork test, and(is-equal(callee-name, 'power'), is-equal(arguments/length, 2))
-            hold
-              save base-expr, normalize-ring-expression(get(arguments, 0))
-              save exponent-expr, get(arguments, 1)
-              sift exponent-expr
-                case integer
-                  link exponent-value
-                  link exponent-digits
-                  fork test
-                    and is-equal(exponent-digits, '')
-                      and(is-minimum(exponent-value, 0), is-maximum(exponent-value, 16))
-                    hold
-                      fork test, is-equal(exponent-value, 0)
+      fork test, expand-power
+        hold
+          sift callee
+            case variable
+              link callee-name
+              fork test, and(is-equal(callee-name, 'power'), is-equal(arguments/length, 2))
+                hold
+                  save base-expr, normalize-ring-expression(get(arguments, 0), expand-power)
+                  save exponent-expr, get(arguments, 1)
+                  sift exponent-expr
+                    case integer
+                      link exponent-value
+                      link exponent-digits
+                      fork test
+                        and is-equal(exponent-digits, '')
+                          and(is-minimum(exponent-value, 0), is-maximum(exponent-value, 16))
                         hold
-                          back
-                            make expression/integer
-                              bind value, 1
-                              bind span, call-span
-                      save product, base-expr
-                      save step-index, 1
-                      walk test
-                        hook test, is-below(step-index, exponent-value)
-                        hook hold
-                          save product
-                            make expression/binary
-                              bind op, make binary-op/times
-                              bind left, product
-                              bind right, base-expr
-                              bind span, call-span
-                          save step-index, add(step-index, 1)
-                      back product
-                miss save nothing, 0
-        miss save nothing, 0
+                          fork test, is-equal(exponent-value, 0)
+                            hold
+                              back
+                                make expression/integer
+                                  bind value, 1
+                                  bind span, call-span
+                          save product, base-expr
+                          save step-index, 1
+                          walk test
+                            hook test, is-below(step-index, exponent-value)
+                            hook hold
+                              save product
+                                make expression/binary
+                                  bind op, make binary-op/times
+                                  bind left, product
+                                  bind right, base-expr
+                                  bind span, call-span
+                              save step-index, add(step-index, 1)
+                          back product
+                    miss save nothing, 0
+            miss save nothing, 0
       save normalized-arguments, make list
       walk arguments
         take argument
-        push(normalized-arguments, normalize-ring-expression(argument))
+        push(normalized-arguments, normalize-ring-expression(argument, expand-power))
       back
         make expression/call
           bind callee, callee
@@ -964,19 +1141,36 @@ task normalize-ring-expression
       link record-name
       link record-fields
       link record-span
+      link record-type
+      link record-positional
+      link record-function-free
+      link record-lean
+      link record-alias
+      link record-owner
+      link record-place-row
+      fork test, is-above(record-positional/length, 0)
+        hold
+          back given
       save normalized-fields, make list
       walk record-fields
         take field
         save normalized-field
           make field-value
             bind name, field/name
-            bind value, normalize-ring-expression(field/value)
+            bind value, normalize-ring-expression(field/value, expand-power)
         push(normalized-fields, normalized-field)
       back
         make expression/record
           bind name, record-name
           bind fields, normalized-fields
           bind span, record-span
+          bind type, record-type
+          bind positional, record-positional
+          bind function-free, record-function-free
+          bind lean, record-lean
+          bind alias, record-alias
+          bind owner, record-owner
+          bind place-row, record-place-row
     miss back given
 
 # check whether two expressions are equal by commutative-ring normalization (raw or
@@ -994,8 +1188,9 @@ task ring-discharges-equality
   fork test, or(expression-has-float(left-expr), expression-has-float(right-expr))
     hold
       back false
-  save raw-left, normalize-ring-expression(left-expr)
-  save raw-right, normalize-ring-expression(right-expr)
+  save expand-power, not(power-is-shadowed-in-state(hs))
+  save raw-left, normalize-ring-expression(left-expr, expand-power)
+  save raw-right, normalize-ring-expression(right-expr, expand-power)
 
   fork test, ring-equal(raw-left, raw-right)
     hold
@@ -1006,8 +1201,8 @@ task ring-discharges-equality
   fork test, or(expression-has-float(paired/left), expression-has-float(paired/right))
     hold
       back false
-  save norm-unfolded-left, normalize-ring-expression(paired/left)
-  save norm-unfolded-right, normalize-ring-expression(paired/right)
+  save norm-unfolded-left, normalize-ring-expression(paired/left, expand-power)
+  save norm-unfolded-right, normalize-ring-expression(paired/right, expand-power)
 
   fork test, ring-equal(norm-unfolded-left, norm-unfolded-right)
     hold
@@ -1032,6 +1227,7 @@ task ring-discharges-equality
 task push-guard-facts
   take guard-expr, like expression
   take initial, like list, like expression
+  take expand-power, like boolean
 
   like list, like expression
 
@@ -1046,24 +1242,24 @@ task push-guard-facts
       link guard-right
       sift guard-op
         case both
-          save out, push-guard-facts(guard-left, out)
-          save out, push-guard-facts(guard-right, out)
+          save out, push-guard-facts(guard-left, out, expand-power)
+          save out, push-guard-facts(guard-right, out, expand-power)
           back out
         case equal
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
         case unequal
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
         miss
           fork test, is-order-goal(guard-expr)
             hold
-              push(out, normalize-ring-expression(guard-expr))
+              push(out, normalize-ring-expression(guard-expr, expand-power))
           back out
     miss
       fork test, is-order-goal(guard-expr)
         hold
-          push(out, normalize-ring-expression(guard-expr))
+          push(out, normalize-ring-expression(guard-expr, expand-power))
   back out
 
 task collect-order-facts
@@ -1074,6 +1270,7 @@ task collect-order-facts
   mark private
 
   save facts, make list
+  save expand-power, not(power-is-shadowed-in-state(hs))
 
   sift hs/within
     case some
@@ -1113,7 +1310,7 @@ task collect-order-facts
       link guard-list
       walk guard-list
         take guard-one
-        save facts, push-guard-facts(guard-one, facts)
+        save facts, push-guard-facts(guard-one, facts, expand-power)
     case none
       save nothing, 0
   back facts
@@ -2050,8 +2247,9 @@ task settle
               and
                 not(expression-has-float(raw-unfolded-left))
                 not(expression-has-float(raw-unfolded-right))
-          save unfolded-left, normalize-ring-expression(raw-unfolded-left)
-          save unfolded-right, normalize-ring-expression(raw-unfolded-right)
+          save expand-power, not(power-is-shadowed(hs, scope))
+          save unfolded-left, normalize-ring-expression(raw-unfolded-left, expand-power)
+          save unfolded-right, normalize-ring-expression(raw-unfolded-right, expand-power)
           save holds, and(ring-allowed, ring-equal(unfolded-left, unfolded-right))
           save modulo, false
           fork test
@@ -2733,7 +2931,10 @@ task param-constraint-goals
   save op-at-most, make binary-op/at-most
   sift parameter/refine
     case some
-      push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
+      link refined
+      sift refined
+        case natural
+          push(goals, bound-expression(op-at-least, value-expr, integer-expression(0, at), at))
     case none
       save no-refine, 0
   save width-name, parameter/width
@@ -3080,12 +3281,13 @@ task check-order-single
     fork test, same-expr-shape(goal, fact)
       hold
         back true
-  save normalized-goal, normalize-ring-expression(goal)
+  save expand-power, not(power-is-shadowed(hs, scope))
+  save normalized-goal, normalize-ring-expression(goal, expand-power)
   save normalized-facts, make list
 
   walk order-facts
     take fact
-    push(normalized-facts, normalize-ring-expression(fact))
+    push(normalized-facts, normalize-ring-expression(fact, expand-power))
   walk normalized-facts
     take fact
     fork test, same-expr-shape(normalized-goal, fact)
@@ -3113,8 +3315,8 @@ task check-order-single
       fork test, or(expression-has-float(raw-ul), expression-has-float(raw-ur))
         hold
           back false
-      save ul, normalize-ring-expression(raw-ul)
-      save ur, normalize-ring-expression(raw-ur)
+      save ul, normalize-ring-expression(raw-ul, expand-power)
+      save ur, normalize-ring-expression(raw-ur, expand-power)
       save unfolded-goal
         make expression/binary
           bind op, op
@@ -4460,16 +4662,17 @@ task run-eq-vals
           back 'ok'
       fork test, is-above(cur-orders/length, 0)
         hold
+          save expand-power, not(power-is-shadowed(hs, scope))
           save order-equality
             make expression/binary
               bind op, make binary-op/equal
-              bind left, normalize-ring-expression(goal-left)
-              bind right, normalize-ring-expression(goal-right)
+              bind left, normalize-ring-expression(goal-left, expand-power)
+              bind right, normalize-ring-expression(goal-right, expand-power)
               bind span, hs/is/no-span
           save normalized-orders, make list
           walk cur-orders
             take order-one
-            push(normalized-orders, normalize-ring-expression(order-one))
+            push(normalized-orders, normalize-ring-expression(order-one, expand-power))
           fork test, hs/is/order-follows(order-equality, normalized-orders)
             hold
               back 'ok'
@@ -5307,7 +5510,10 @@ task induct-var-non-negative
               hold
                 sift param/refine
                   case some
-                    back true
+                    link refined
+                    sift refined
+                      case natural
+                        back true
                   case none
                     save no-refine, 0
                 fork test
@@ -5786,8 +5992,9 @@ task check-hold
               and
                 not(expression-has-float(raw-order-left))
                 not(expression-has-float(raw-order-right))
-          save order-left, normalize-ring-expression(raw-order-left)
-          save order-right, normalize-ring-expression(raw-order-right)
+          save expand-power, not(power-is-shadowed(hs, scope))
+          save order-left, normalize-ring-expression(raw-order-left, expand-power)
+          save order-right, normalize-ring-expression(raw-order-right, expand-power)
           sift op
             case at-least
               fork test, and(sos-numeric, non-negative-difference(order-left, order-right))
@@ -5820,8 +6027,9 @@ task check-hold
           and
             not(expression-has-float(ring/left))
             not(expression-has-float(ring/right))
-      save ring-left, normalize-ring-expression(ring/left)
-      save ring-right, normalize-ring-expression(ring/right)
+      save expand-power, not(power-is-shadowed(hs, scope))
+      save ring-left, normalize-ring-expression(ring/left, expand-power)
+      save ring-right, normalize-ring-expression(ring/right, expand-power)
       fork test
         and ring-ok
           and(is-equal(has-proof, false), ring-equal(ring-left, ring-right))

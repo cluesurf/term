@@ -148,6 +148,18 @@ form parallel-scan
     like hash
       like text
       like boolean
+  link module-mutables
+    like hash
+      like text
+      like boolean
+  link module-shared
+    like hash
+      like text
+      like boolean
+  link module-mutating-tasks
+    like hash
+      like text
+      like boolean
   link variant-fields
     like hash
       like text
@@ -302,6 +314,31 @@ task is-mutator
   push(known, 'delete')
   push(known, 'clear')
   back has-text(known, method)
+
+task is-bare-mutator
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save known, make list
+  push(known, 'push')
+  push(known, 'pop')
+  push(known, 'shift')
+  push(known, 'unshift')
+  push(known, 'splice')
+  push(known, 'set')
+  push(known, 'clear')
+  push(known, 'delete')
+  push(known, 'sort')
+  push(known, 'reverse')
+  push(known, 'list_push')
+  push(known, 'list_pop')
+  push(known, 'list_clear')
+  push(known, 'map_set')
+  push(known, 'map_delete')
+  back has-text(known, name)
 
 # a native list or hash, by its checked type
 task is-collection
@@ -629,6 +666,9 @@ task new-scan
       bind writes, make hash
       bind module-hosts, make hash
       bind module-lets, make hash
+      bind module-mutables, make hash
+      bind module-shared, make hash
+      bind module-mutating-tasks, make hash
       bind variant-fields, program-variant-fields(program)
   save exception-key, 'exception'
   save scan/exceptions/{exception-key}, true
@@ -1601,7 +1641,14 @@ task check-writes
                       'a parallel walk\'s turn changes {why}, by `{name}`'
                       hint
           case variable
-            fork test, scan/writes/has(name)
+            fork test, and(not(csite/scope/has(name)), scan/module-mutating-tasks/has(name))
+              hold
+                refuse scan
+                  make(parallel-write)
+                  at
+                  'a parallel walk\'s turn calls `{name}`, which mutates module-level state'
+                  hint
+            fork test, and(not(csite/scope/has(name)), scan/writes/has(name))
               hold
                 walk scan/writes/get(name)
                   take position
@@ -1616,6 +1663,20 @@ task check-writes
                             at
                             'a parallel walk\'s turn hands {why}, to `{name}`, which writes it'
                             hint
+              miss
+                fork test
+                  and not(csite/scope/has(name))
+                    and(is-bare-mutator(name), is-above(args/length, 0))
+                  hold
+                    save given, get(args, 0)
+                    save why, arg-write-refusal(facts, csite/scope, given)
+                    fork test, is-unequal(why, '')
+                      hold
+                        refuse scan
+                          make(parallel-write)
+                          at
+                          'a parallel walk\'s turn changes {why}, by `{name}`'
+                          hint
           miss save nothing, 0
       miss save nothing, 0
 
@@ -2919,6 +2980,13 @@ task tally-task-closure-effects
             tally-task-closure-effects(scan, scope, catch-block/body, catch-shadowed, weight, seen)
           case none
             save ignored-guard, 0
+      case function
+        save active-shadowed/{name}, true
+        save nested-shadowed, clone-flags(active-shadowed)
+        walk params
+          take function-parameter
+          save nested-shadowed/{function-parameter/name}, true
+        tally-task-closure-effects(scan, scope, body, nested-shadowed, weight, seen)
       miss save ignored-other, 0
 
 task tally-task-expression-effects
@@ -2972,7 +3040,7 @@ task tally-task-expression-effects
                             increment-counter(scope/task-collection-writes, root-name, weight)
         case variable
           link callee-name
-          fork test, scan/writes/has(callee-name)
+          fork test, and(not(shadowed/has(callee-name)), scan/writes/has(callee-name))
             hold
               save written-positions, scan/writes/get(callee-name)
               save argument-index, 0
@@ -2997,6 +3065,28 @@ task tally-task-expression-effects
                                 save scope/task-collection-writes
                                   increment-counter(scope/task-collection-writes, root-name, weight)
                 save argument-index, add(argument-index, 1)
+            miss
+              fork test
+                and not(shadowed/has(callee-name))
+                  and(is-bare-mutator(callee-name), is-above(args/length, 0))
+                hold
+                  save target-argument, get(args, 0)
+                  save root-name, root-of(target-argument)
+                  fork test
+                    and
+                      is-unequal(root-name, '')
+                      and
+                        not(shadowed/has(root-name))
+                        scope/outer-locals/has(root-name)
+                    hold
+                      save argument-type, type-of-local-or-expression(scope, root-name, target-argument)
+                      fork test, is-collection(argument-type)
+                        hold
+                          fork test, not(seen/writes/has(root-name))
+                            hold
+                              save seen/writes/{root-name}, true
+                              save scope/task-collection-writes
+                                increment-counter(scope/task-collection-writes, root-name, weight)
         miss save dynamic-target, 0
       tally-task-expression-effects(scan, scope, callee, shadowed, weight, seen)
       walk args
@@ -3094,6 +3184,18 @@ task record-tick-call-writes
                             save scope/task-collection-writes
                               increment-counter(scope/task-collection-writes, root-name, weight)
                 save argument-index, add(argument-index, 1)
+            miss
+              fork test, and(is-bare-mutator(callee-name), is-above(args/length, 0))
+                hold
+                  save target-argument, get(args, 0)
+                  save root-name, root-of(target-argument)
+                  fork test, and(is-unequal(root-name, ''), scope/outer-locals/has(root-name))
+                    hold
+                      save argument-type, type-of-local-or-expression(scope, root-name, target-argument)
+                      fork test, is-collection(argument-type)
+                        hold
+                          save scope/task-collection-writes
+                            increment-counter(scope/task-collection-writes, root-name, weight)
         miss save non-named-tick, 0
       walk args
         take argument-item
@@ -3201,6 +3303,9 @@ task scan-enclosing-statements
             scan-enclosing-statements(scan, scope, catch-block/body, in-loop)
           case none
             save no-guard-catch, 0
+      case function
+        save scope/outer-locals/{name}, true
+        scan-enclosing-statements(scan, scope, body, in-loop)
       miss save other-statement, 0
 
 task scan-enclosing-expression
@@ -3277,6 +3382,13 @@ task scan-enclosing-expression
                       hold
                         save scope/outer-mutated/{root-name}, true
                 save argument-index, add(argument-index, 1)
+            miss
+              fork test, and(is-bare-mutator(callee-name), is-above(args/length, 0))
+                hold
+                  save root-name, root-of(get(args, 0))
+                  fork test, is-unequal(root-name, '')
+                    hold
+                      save scope/outer-mutated/{root-name}, true
         miss save other-callee, 0
       scan-enclosing-expression(scan, scope, callee, in-loop)
       walk args
@@ -3391,6 +3503,20 @@ task check-concurrent-closure-statements
                   span
                   '{boundary-label} mutates outer binding "{root-name}" across a task boundary'
                   'return the computed value from the task instead of writing an outer `save` variable'
+          miss
+            fork test
+              and
+                is-unequal(root-name, '')
+                and
+                  not(active-shadowed/has(root-name))
+                  or(scan/module-mutables/has(root-name), scan/module-shared/has(root-name))
+              hold
+                refuse
+                  scan
+                  make parallel-write
+                  span
+                  '{boundary-label} mutates module-level binding "{root-name}" across a task boundary'
+                  'keep mutable state local to the task or synchronize shared updates through channels'
         check-concurrent-closure-expression(scan, scope, value, active-shadowed, boundary-label, forbid-all-captures)
       case expression
         check-concurrent-closure-expression(scan, scope, expr, active-shadowed, boundary-label, forbid-all-captures)
@@ -3450,6 +3576,13 @@ task check-concurrent-closure-statements
             check-concurrent-closure-statements(scan, scope, catch-block/body, catch-shadowed, boundary-label, forbid-all-captures)
           case none
             save ignored-guard-else, 0
+      case function
+        save active-shadowed/{name}, true
+        save nested-shadowed, clone-flags(active-shadowed)
+        walk params
+          take function-parameter
+          save nested-shadowed/{function-parameter/name}, true
+        check-concurrent-closure-statements(scan, scope, body, nested-shadowed, boundary-label, forbid-all-captures)
       miss save ignored-closure-statement, 0
 
 task check-concurrent-closure-expression
@@ -3510,6 +3643,16 @@ task check-concurrent-closure-expression
                 '{boundary-label} cannot share `mark sole` binding "{name}" across multiple concurrent tasks'
                 'hand each concurrent task its own owned value'
               back
+        miss
+          fork test, and(not(shadowed/has(name)), scan/module-shared/has(name))
+            hold
+              refuse
+                scan
+                make parallel-crossing
+                span
+                '{boundary-label} cannot capture module-level `mark shared` binding "{name}" across a task boundary'
+                'pass immutable data or synchronize state through channels instead of capturing a `mark shared` record'
+              back
     case call
       sift callee
         case member
@@ -3541,9 +3684,31 @@ task check-concurrent-closure-expression
                             span
                             '{boundary-label} mutates outer collection "{root-name}" concurrently via "{method-name}" without synchronization'
                             'build a fresh local collection inside the task and merge results after waiting'
+                miss
+                  fork test
+                    and
+                      is-unequal(root-name, '')
+                      and
+                        not(shadowed/has(root-name))
+                        or(scan/module-mutables/has(root-name), scan/module-shared/has(root-name))
+                    hold
+                      refuse
+                        scan
+                        make parallel-write
+                        span
+                        '{boundary-label} mutates module-level collection "{root-name}" via "{method-name}" across a task boundary'
+                        'keep mutable collections local to the task or merge results after waiting'
         case variable
           link callee-name
-          fork test, scan/writes/has(callee-name)
+          fork test, and(not(shadowed/has(callee-name)), scan/module-mutating-tasks/has(callee-name))
+            hold
+              refuse
+                scan
+                make parallel-write
+                span
+                '{boundary-label} calls "{callee-name}", which mutates module-level state across a task boundary'
+                'keep mutable state local to the task or synchronize updates through channels'
+          fork test, and(not(shadowed/has(callee-name)), scan/writes/has(callee-name))
             hold
               save written-positions, scan/writes/get(callee-name)
               save argument-index, 0
@@ -3575,7 +3740,65 @@ task check-concurrent-closure-expression
                                   span
                                   '{boundary-label} passes outer collection "{root-name}" to mutating task "{callee-name}" concurrently without synchronization'
                                   'pass a fresh copy or wait before mutating "{root-name}"'
+                      miss
+                        fork test
+                          and
+                            is-unequal(root-name, '')
+                            and
+                              not(shadowed/has(root-name))
+                              or(scan/module-mutables/has(root-name), scan/module-shared/has(root-name))
+                          hold
+                            refuse
+                              scan
+                              make parallel-write
+                              span
+                              '{boundary-label} passes module-level binding "{root-name}" to mutating task "{callee-name}" across a task boundary'
+                              'pass a fresh copy or synchronize shared updates through channels'
                 save argument-index, add(argument-index, 1)
+            miss
+              fork test
+                and not(shadowed/has(callee-name))
+                  and(is-bare-mutator(callee-name), is-above(args/length, 0))
+                hold
+                  save target-argument, get(args, 0)
+                  save root-name, root-of(target-argument)
+                  fork test
+                    and
+                      is-unequal(root-name, '')
+                      and
+                        not(shadowed/has(root-name))
+                        scope/outer-locals/has(root-name)
+                    hold
+                      save argument-type, type-of-local-or-expression(scope, root-name, target-argument)
+                      fork test, is-collection(argument-type)
+                        hold
+                          fork test
+                            or
+                              forbid-all-captures
+                              or
+                                scope/outer-mutated/has(root-name)
+                                is-minimum(count-of(scope/task-collection-writes, root-name), 2)
+                            hold
+                              refuse
+                                scan
+                                make parallel-write
+                                span
+                                '{boundary-label} mutates outer collection "{root-name}" concurrently via "{callee-name}" without synchronization'
+                                'build a fresh local collection inside the task and merge results after waiting'
+                    miss
+                      fork test
+                        and
+                          is-unequal(root-name, '')
+                          and
+                            not(shadowed/has(root-name))
+                            or(scan/module-mutables/has(root-name), scan/module-shared/has(root-name))
+                        hold
+                          refuse
+                            scan
+                            make parallel-write
+                            span
+                            '{boundary-label} mutates module-level collection "{root-name}" via "{callee-name}" across a task boundary'
+                            'keep mutable collections local to the task or merge results after waiting'
         miss save dynamic-callee-call, 0
       check-concurrent-closure-expression(scan, scope, callee, shadowed, boundary-label, forbid-all-captures)
       walk args

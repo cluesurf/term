@@ -225,6 +225,9 @@ task children-of
       walk fields
         take field
         push(out, field/value)
+      walk positional
+        take item
+        push(out, item)
     case conditional
       walk branches
         take branch
@@ -959,6 +962,11 @@ task rewrite-expression
         save field/value, rewrite-expression(field/value, scope)
         push(fields-out, field)
       save given/fields, fields-out
+      save positional-out, make list
+      walk positional
+        take item
+        push(positional-out, rewrite-expression(item, scope))
+      save given/positional, positional-out
     case conditional
       save branches-out, make list
       walk branches
@@ -1027,11 +1035,32 @@ task has-number
         back true
   back false
 
-# An async task handed to a parameter typed as a task that is NOT async, and gives
-# back a value. The callee calls it
-# without waiting and reads the pending value as the result. Runs after
-# `resolve-async`, when every async task is
-# marked, inferred ones included. Only the tasks of `file` are read
+form async-check-context
+  mark shared
+  link program, like list, like statement
+  link indices, like list, like number
+  link record-fields
+    like hash
+      like text
+      like hash
+        like text
+        like type
+  link record-field-order
+    like hash
+      like text
+      like list, like text
+  link file, like text
+  link out, like list, like diagnostic
+  link reported
+    like hash
+      like text
+      like boolean
+
+# An async task handed to a parameter, record field, return position, or list
+# element typed as a task that is NOT async, and gives back a value. The callee
+# calls it without waiting and reads the pending value as the result. Runs after
+# `resolve-async`, when every async task is marked, inferred ones included. Only
+# the tasks of `file` are read
 task check-async-arguments
   take program, like list, like statement
   take file, like text
@@ -1040,6 +1069,36 @@ task check-async-arguments
 
   save indices, task-indices(program)
   save set, make list
+  save record-fields, make hash
+  save record-field-order, make hash
+
+  walk program
+    take statement-node
+    sift statement-node
+      case record-type
+        save typed, make hash
+        save order, make list
+        walk fields
+          take field
+          push(order, field/name)
+          save typed/{field/name}, field/type
+        fork test, is-above(order/length, 0)
+          hold
+            save record-fields/{name}, typed
+            save record-field-order/{name}, order
+        walk variants
+          take variant
+          save variant-typed, make hash
+          save variant-order, make list
+          walk variant/fields
+            take field
+            push(variant-order, field/name)
+            save variant-typed/{field/name}, field/type
+          fork test, is-above(variant-order/length, 0)
+            hold
+              save record-fields/{variant/name}, variant-typed
+              save record-field-order/{variant/name}, variant-order
+      miss save nothing, 0
 
   walk indices
     take at
@@ -1050,6 +1109,15 @@ task check-async-arguments
             save set, add-text(set, name)
       miss turn next
   save out, make list
+  save context
+    make async-check-context
+      bind program, program
+      bind indices, indices
+      bind record-fields, record-fields
+      bind record-field-order, record-field-order
+      bind file, file
+      bind out, out
+      bind reported, make hash
 
   walk indices
     take at
@@ -1071,9 +1139,9 @@ task check-async-arguments
           push(own, param/name)
         walk body
           take inner
-          check-statement(inner, program, indices, visible, own, file, out)
+          check-statement(inner, context, visible, own, result, name)
       miss turn next
-  back out
+  back context/out
 
 form argument-check
   mark shared
@@ -1081,12 +1149,11 @@ form argument-check
 
 task check-statement
   take one, like statement
-  take program, like list, like statement
-  take indices, like list, like number
+  take context, like async-check-context
   take visible, like list, like text
   take own, like list, like text
-  take file, like text
-  take out, like list, like diagnostic
+  take expected-return, like maybe, like type
+  take enclosing-name, like text
 
   like void
 
@@ -1098,16 +1165,16 @@ task check-statement
     case if
       walk branches
         take branch
-        check-expression(branch/cond, program, indices, visible, own, file, out)
+        check-expression(branch/cond, context, visible, own, expected-return, enclosing-name)
         walk branch/body
           take inner
-          check-statement(inner, program, indices, visible, own, file, out)
+          check-statement(inner, context, visible, own, expected-return, enclosing-name)
       sift otherwise
         case some
           link other
           walk other
             take inner
-            check-statement(inner, program, indices, visible, own, file, out)
+            check-statement(inner, context, visible, own, expected-return, enclosing-name)
         case none
           back
       back
@@ -1115,6 +1182,7 @@ task check-statement
       link nested-name
       link nested-params
       link nested-body
+      link nested-result
       save inner-visible, task-scope(visible, one)
       save inner-own, make list
       walk own
@@ -1125,17 +1193,52 @@ task check-statement
         save inner-own, add-text(inner-own, param/name)
       walk nested-body
         take inner
-        check-statement(inner, program, indices, inner-visible, inner-own, file, out)
+        check-statement(inner, context, inner-visible, inner-own, nested-result, nested-name)
       back
+    case return
+      sift value
+        case some
+          link returned-expression
+          sift expected-return
+            case some
+              link return-type
+              check-expected-async-value context
+                enclosing-name
+                'return value'
+                return-type
+                returned-expression
+                visible
+            case none
+              save nothing, 0
+        case none
+          save nothing, 0
+    case assign
+      save assigned-value, read value
+      sift target
+        case member
+          link member-target
+          link member-name
+          sift expression-type(target)
+            case some
+              link member-type
+              check-expected-async-value context
+                'record'
+                member-name
+                member-type
+                assigned-value
+                visible
+            case none
+              save nothing, 0
+        miss save nothing, 0
     miss save nothing, 0
   walk statement-expressions(one)
     take value
-    check-expression(value, program, indices, visible, own, file, out)
+    check-expression(value, context, visible, own, expected-return, enclosing-name)
   walk statement-blocks(one)
     take block
     walk block
       take inner
-      check-statement(inner, program, indices, visible, own, file, out)
+      check-statement(inner, context, visible, own, expected-return, enclosing-name)
 
 # the expressions a statement holds directly, and the statement lists under it: the
 # original's `walkStmt`, in order
@@ -1213,12 +1316,11 @@ task statement-blocks
 
 task check-expression
   take value, like expression
-  take program, like list, like statement
-  take indices, like list, like number
+  take context, like async-check-context
   take visible, like list, like text
   take own, like list, like text
-  take file, like text
-  take out, like list, like diagnostic
+  take expected-return, like maybe, like type
+  take enclosing-name, like text
 
   like void
 
@@ -1236,7 +1338,7 @@ task check-expression
         save inner-own, add-text(inner-own, param/name)
       walk body
         take inner
-        check-statement(inner, program, indices, inner-visible, inner-own, file, out)
+        check-statement(inner, context, inner-visible, inner-own, result, 'closure')
       back
     case call
       # check against declared task params when calling a top-level task,
@@ -1246,15 +1348,79 @@ task check-expression
         case variable
           fork test, not(has-text(own, name))
             hold
-              save checked-named, check-arguments(name, args, program, indices, visible, file, out)
+              save checked-named, check-arguments(name, args, context, visible)
         miss save nothing, 0
       fork test, not(checked-named)
         hold
-          check-typed-callee-arguments(callee, args, program, indices, visible, file, out)
+          check-typed-callee-arguments(callee, args, context, visible)
+    case record
+      fork test, context/record-fields/has(name)
+        hold
+          save typed, context/record-fields/get(name)
+          save form-name, name
+          walk fields
+            take field
+            fork test, typed/has(field/name)
+              hold
+                check-expected-async-value context
+                  form-name
+                  field/name
+                  typed/get(field/name)
+                  field/value
+                  visible
+          fork test, context/record-field-order/has(form-name)
+            hold
+              save order, context/record-field-order/get(form-name)
+              walk positional
+                take item
+                take position
+                fork test, is-below(position, order/length)
+                  hold
+                    save field-name, get(order, position)
+                    fork test, typed/has(field-name)
+                      hold
+                        check-expected-async-value context
+                          form-name
+                          field-name
+                          typed/get(field-name)
+                          item
+                          visible
+    case array
+      sift expression-type(value)
+        case some
+          link list-type
+          sift list-type
+            case array
+              link element-type
+              walk items
+                take item
+                check-expected-async-value context
+                  'list'
+                  'element'
+                  element-type
+                  item
+                  visible
+            case named
+              link named-type
+              link named-arguments
+              fork test, and(is-equal(named-type, 'list'), is-equal(named-arguments/length, 1))
+                hold
+                  save element-type, get(named-arguments, 0)
+                  walk items
+                    take item
+                    check-expected-async-value context
+                      'list'
+                      'element'
+                      element-type
+                      item
+                      visible
+            miss save nothing, 0
+        case none
+          save nothing, 0
     miss save nothing, 0
   walk children-of(value)
     take child
-    check-expression(child, program, indices, visible, own, file, out)
+    check-expression(child, context, visible, own, expected-return, enclosing-name)
 
 # whether an async argument returns `unit` (void), either by its expression type or
 # by its top-level task declaration
@@ -1329,16 +1495,155 @@ task argument-is-async
       back async
     miss back false
 
+task check-expected-async-value
+  take context, like async-check-context
+  take holder-name, like text
+  take slot-name, like text
+  take expected, like type
+  take value-expression, like expression
+  take visible, like list, like text
+
+  like void
+
+  mark private
+
+  sift value-expression
+    case conditional
+      walk branches
+        take branch
+        check-expected-async-value context
+          holder-name
+          slot-name
+          expected
+          branch/value
+          visible
+      sift otherwise
+        case some
+          link other
+          check-expected-async-value context
+            holder-name
+            slot-name
+            expected
+            other
+            visible
+        case none
+          save nothing, 0
+      back
+    miss save nothing, 0
+  sift expected
+    case function
+      check-one-callback-argument holder-name
+        slot-name
+        make some, expected
+        value-expression
+        context
+        visible
+    case array
+      link element-type
+      sift value-expression
+        case array
+          walk items
+            take item
+            check-expected-async-value context
+              holder-name
+              slot-name
+              element-type
+              item
+              visible
+        miss save nothing, 0
+    case map
+      link map-key
+      link map-value
+      sift value-expression
+        case map
+          walk entries
+            take entry
+            check-expected-async-value context
+              holder-name
+              slot-name
+              map-value
+              entry/value
+              visible
+        miss save nothing, 0
+    case named
+      link named-type
+      link named-arguments
+      fork test, and(is-equal(named-type, 'list'), is-equal(named-arguments/length, 1))
+        hold
+          save element-type, get(named-arguments, 0)
+          sift value-expression
+            case array
+              walk items
+                take item
+                check-expected-async-value context
+                  holder-name
+                  slot-name
+                  element-type
+                  item
+                  visible
+            miss save nothing, 0
+          back
+      fork test, and(is-equal(named-type, 'hash'), is-equal(named-arguments/length, 2))
+        hold
+          save value-type, get(named-arguments, 1)
+          sift value-expression
+            case map
+              walk entries
+                take entry
+                check-expected-async-value context
+                  holder-name
+                  slot-name
+                  value-type
+                  entry/value
+                  visible
+            miss save nothing, 0
+          back
+      fork test, and(is-equal(named-type, 'maybe'), is-equal(named-arguments/length, 1))
+        hold
+          save inner-type, get(named-arguments, 0)
+          sift value-expression
+            case record
+              fork test, is-equal(name, 'some')
+                hold
+                  fork test, is-above(fields/length, 0)
+                    hold
+                      check-expected-async-value context
+                        holder-name
+                        slot-name
+                        inner-type
+                        get(fields, 0)/value
+                        visible
+                    miss
+                      fork test, is-above(positional/length, 0)
+                        hold
+                          check-expected-async-value context
+                            holder-name
+                            slot-name
+                            inner-type
+                            get(positional, 0)
+                            visible
+            case call
+              sift callee
+                case variable
+                  fork test, and(is-equal(name, 'some'), is-equal(args/length, 1))
+                    hold
+                      check-expected-async-value context
+                        holder-name
+                        slot-name
+                        inner-type
+                        get(args, 0)
+                        visible
+                miss save nothing, 0
+            miss save nothing, 0
+    miss save nothing, 0
+
 task check-one-callback-argument
   take called, like text
   take param-name, like text
   take param-type, like maybe, like type
   take arg, like expression
-  take program, like list, like statement
-  take indices, like list, like number
+  take context, like async-check-context
   take visible, like list, like text
-  take file, like text
-  take out, like list, like diagnostic
 
   like void
 
@@ -1372,10 +1677,16 @@ task check-one-callback-argument
           # must be marked `mark async`
           sift result
             case unit
-              fork test, async-argument-returns-unit(arg, program, indices)
+              fork test, async-argument-returns-unit(arg, context/program, context/indices)
                 hold
                   back
             miss save nothing, 0
+          save arg-span, expression-span(arg)
+          save dedup-key, '{arg-span/start/line}:{arg-span/start/column}:{arg-name}'
+          fork test, context/reported/has(dedup-key)
+            hold
+              back
+          save context/reported/{dedup-key}, true
           save message
             'this task is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
           fork test, is-unequal(arg-name, '')
@@ -1384,11 +1695,11 @@ task check-one-callback-argument
                 '`{arg-name}` is async, and `{param-name}` of `{called}` takes a task that is not: it would be called without waiting'
           save input
             make diagnostic-input
-              bind file, file
-              bind span, expression-span(arg)
+              bind file, context/file
+              bind span, arg-span
               bind message, make some, message
           save kind, make async-argument
-          push(out, diagnose(kind, input))
+          push(context/out, diagnose(kind, input))
         miss back
     case none
       back
@@ -1396,11 +1707,8 @@ task check-one-callback-argument
 task check-typed-callee-arguments
   take callee, like expression
   take args, like list, like expression
-  take program, like list, like statement
-  take indices, like list, like number
+  take context, like async-check-context
   take visible, like list, like text
-  take file, like text
-  take out, like list, like diagnostic
 
   like void
 
@@ -1435,15 +1743,12 @@ task check-typed-callee-arguments
                       hold
                         save param-name, given-name
                 save expected-type, get(fn-params, i)
-                check-one-callback-argument label
+                check-expected-async-value context
+                  label
                   param-name
-                  make some, expected-type
+                  expected-type
                   arg
-                  program
-                  indices
                   visible
-                  file
-                  out
         miss save nothing, 0
     case none
       save nothing, 0
@@ -1451,11 +1756,8 @@ task check-typed-callee-arguments
 task check-arguments
   take called, like text
   take args, like list, like expression
-  take program, like list, like statement
-  take indices, like list, like number
+  take context, like async-check-context
   take visible, like list, like text
-  take file, like text
-  take out, like list, like diagnostic
 
   like boolean
 
@@ -1465,9 +1767,9 @@ task check-arguments
   save exact-match, false
   save callee-params, make list
 
-  walk indices
+  walk context/indices
     take at
-    sift get(program, at)
+    sift get(context/program, at)
       case function
         fork test, is-equal(name, called)
           hold
@@ -1496,13 +1798,15 @@ task check-arguments
       hold
         turn next
     save param, get(callee-params, i)
-    check-one-callback-argument called
-      param/name
-      param/type
-      arg
-      program
-      indices
-      visible
-      file
-      out
+    sift param/type
+      case some
+        link expected-type
+        check-expected-async-value context
+          called
+          param/name
+          expected-type
+          arg
+          visible
+      case none
+        save nothing, 0
   back true
