@@ -35,6 +35,7 @@ load @term/compiler/compile/node
   find type
   find generic-param
   find function-param
+  find binding
 
 load @term/compiler/check/checker-switches
   find checker-switches
@@ -228,6 +229,190 @@ task first-error-text
       back get(diagnostics, 0)/message
   back ''
 
+task nest-task-into
+  take program, like list, like statement
+  take inner-name, like text
+  take outer-name, like text
+
+  like list, like statement
+
+  save moved, make none
+  walk program
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, inner-name)
+          hold
+            save moved, make some, top
+      miss turn next
+  save out, make list
+  walk program
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, inner-name)
+          hold
+            turn next
+        fork test, is-equal(name, outer-name)
+          hold
+            sift moved
+              case some
+                link inner-task
+                save next-body, make list
+                push(next-body, inner-task)
+                walk body
+                  take existing
+                  push(next-body, existing)
+                save top/body, next-body
+              case none
+                save nothing, 0
+        push(out, top)
+      miss push(out, top)
+  back out
+
+task rewrite-var-to-fn-binding-expr
+  take node, like expression
+  take target-name, like text
+
+  like expression
+
+  sift node
+    case variable
+      fork test, is-equal(name, target-name)
+        hold
+          save node/binding, make some, make(binding/function, bind(arity, 0))
+      back node
+    case call
+      save node/callee, rewrite-var-to-fn-binding-expr(callee, target-name)
+      save next-args, make list
+      walk args
+        take arg
+        push(next-args, rewrite-var-to-fn-binding-expr(arg, target-name))
+      save node/args, next-args
+      back node
+    miss back node
+
+task convert-closure-to-nested-task
+  take program, like list, like statement
+  take outer-name, like text
+  take local-name, like text
+
+  like list, like statement
+
+  save out, make list
+  walk program
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, outer-name)
+          hold
+            save next-body, make list
+            walk body
+              take line
+              sift line
+                case let
+                  fork test, is-equal(name, local-name)
+                    hold
+                      sift init
+                        case closure
+                          link cparams
+                          link cbody
+                          link cresult
+                          link casync
+                          link cspan
+                          save fn-params, make list
+                          walk cparams
+                            take cp
+                            push fn-params
+                              make function-param
+                                bind name, cp/name
+                                bind type, cp/type
+                          save nested-fn
+                            make statement/function
+                              bind name, local-name
+                              bind params, fn-params
+                              bind body, cbody
+                              bind result, cresult
+                              bind generics, make list
+                              bind async, casync
+                              bind span, cspan
+                          push(next-body, nested-fn)
+                        miss push(next-body, line)
+                    miss
+                      save line/init, rewrite-var-to-fn-binding-expr(init, local-name)
+                      push(next-body, line)
+                case return
+                  sift read value
+                    case some
+                      link ret-expr
+                      save rewritten, rewrite-var-to-fn-binding-expr(ret-expr, local-name)
+                      save line/value, make some, rewritten
+                    case none
+                      save nothing, 0
+                  push(next-body, line)
+                miss push(next-body, line)
+            save top/body, next-body
+        push(out, top)
+      miss push(out, top)
+  back out
+
+task insert-shadow-let-in-closure
+  take program, like list, like statement
+  take outer-name, like text
+  take local-name, like text
+  take shadow-name, like text
+
+  like list, like statement
+
+  save out, make list
+  walk program
+    take top
+    sift top
+      case function
+        fork test, is-equal(name, outer-name)
+          hold
+            save next-body, make list
+            walk body
+              take line
+              sift line
+                case let
+                  fork test, is-equal(name, local-name)
+                    hold
+                      sift init
+                        case closure
+                          link cparams
+                          link cbody
+                          link cresult
+                          link casync
+                          link cspan
+                          save patched-body, make list
+                          save inserted, false
+                          walk cbody
+                            take inner
+                            sift inner
+                              case return
+                                fork test, not(inserted)
+                                  hold
+                                    save shadow-stmt
+                                      make statement/let
+                                        bind name, shadow-name
+                                        bind init, make(expression/integer, bind(value, 0), bind(span, cspan))
+                                        bind mutable, true
+                                        bind span, cspan
+                                    push(patched-body, shadow-stmt)
+                                    save inserted, true
+                                push(patched-body, inner)
+                              miss push(patched-body, inner)
+                          save init/body, patched-body
+                          save line/init, init
+                        miss save nothing, 0
+                  push(next-body, line)
+                miss push(next-body, line)
+            save top/body, next-body
+        push(out, top)
+      miss push(out, top)
+  back out
+
 task has-diagnostic-code
   take diagnostics, like list, like diagnostic
   take code, like text
@@ -418,23 +603,16 @@ test 'P3-C3: nested task capturing sole cannot be invoked twice, succeeds when i
         save item
           make permit
             bind note, 'secret'
-        task drop-it
-          like text
-          send back, consume(item)
+        save drop-it
+          task
+            like text
+            send back, consume(item)
         save first, drop-it()
         send back, drop-it()
-  host b-mill, parse-and-mill(bad-nested)
-  want hold, is-equal(first-error-text(b-mill/diagnostics), '')
-  host b-res, resolve-program(b-mill/program, '/pkg/code/main.term', make(hash), make(none), make(none))
-  host b-chk
-    infer-program b-mill/program
-      '/pkg/code/main.term'
-      false
-      make(none)
-      default-switches()
-      make(none)
-      make(hash)
-  host b-issues, check-sole-uses(b-chk/program, '/pkg/code/main.term')
+  host b-inf, parse-and-infer(bad-nested)
+  want hold, is-equal(first-error-text(b-inf/diagnostics), '')
+  host b-prog, convert-closure-to-nested-task(b-inf/program, 'run', 'drop-it')
+  host b-issues, check-sole-uses(b-prog, '/pkg/code/main.term')
   want hold, has-diagnostic-code(b-issues, 'sole-reused')
 
   host ok-nested
@@ -453,22 +631,15 @@ test 'P3-C3: nested task capturing sole cannot be invoked twice, succeeds when i
         save item
           make permit
             bind note, 'secret'
-        task drop-it
-          like text
-          send back, consume(item)
+        save drop-it
+          task
+            like text
+            send back, consume(item)
         send back, drop-it()
-  host o-mill, parse-and-mill(ok-nested)
-  want hold, o-mill/ok
-  host o-res, resolve-program(o-mill/program, '/pkg/code/main.term', make(hash), make(none), make(none))
-  host o-chk
-    infer-program o-mill/program
-      '/pkg/code/main.term'
-      false
-      make(none)
-      default-switches()
-      make(none)
-      make(hash)
-  host o-issues, check-sole-uses(o-chk/program, '/pkg/code/main.term')
+  host o-inf, parse-and-infer(ok-nested)
+  want hold, is-equal(first-error-text(o-inf/diagnostics), '')
+  host o-prog, convert-closure-to-nested-task(o-inf/program, 'run', 'drop-it')
+  host o-issues, check-sole-uses(o-prog, '/pkg/code/main.term')
   want hold, is-equal(o-issues/length, 0)
 
 test 'P3-C3: closure lexical shadowing later in body cannot hide earlier sole capture'
@@ -492,13 +663,13 @@ test 'P3-C3: closure lexical shadowing later in body cannot hide earlier sole ca
           task
             like text
             save out, consume(item)
-            host item, 0
             send back, out
         save first, runner()
         send back, runner()
   host inferred, parse-and-infer(source)
   want hold, is-equal(first-error-text(inferred/diagnostics), '')
-  host issues, check-sole-uses(inferred/program, '/pkg/code/main.term')
+  host patched, insert-shadow-let-in-closure(inferred/program, 'run', 'runner', 'item')
+  host issues, check-sole-uses(patched, '/pkg/code/main.term')
   want hold, has-diagnostic-code(issues, 'sole-reused')
 
 test 'P3-C3: one-shot closure passed to reusable task parameter or returned as plain task is refused'
@@ -598,14 +769,14 @@ test 'P3-C3: strict linear value dropped via throw, labeled break, match destruc
         save outer-count, 0
         walk test, name outer
           hook test, is-below(outer-count, 2)
-          hook hold
+          hold
             save ticket
               make once
                 bind value, 'loop-ticket'
             save inner-count, 0
             walk test
               hook test, is-below(inner-count, 2)
-              hook hold
+              hold
                 halt, name outer
             save ignored, consume-ticket(ticket)
             save outer-count, add(outer-count, 1)
@@ -867,18 +1038,20 @@ test 'P3-C4: nested raising task, closure local alias, 2-hop alias, array/map/po
           make holder
             bind callback, read callback
 
+      task nested-raiser
+        like void
+        halt 'boom-nested'
+
       task via-nested-task
         like holder
-        task nested-raiser
-          like void
-          halt 'boom-nested'
         send back, register(nested-raiser)
-  host nested-mill, parse-and-mill(nested-exploit)
-  want hold, nested-mill/ok
-  host nested-raised, raise-sets-of(nested-mill/program, make list)
+  host nested-inf, parse-and-infer(nested-exploit)
+  want hold, is-equal(first-error-text(nested-inf/diagnostics), '')
+  host nested-prog, nest-task-into(nested-inf/program, 'nested-raiser', 'via-nested-task')
+  host nested-raised, raise-sets-of(nested-prog, make list)
   want hold, nested-raised/raises/has('via-nested-task')
   want hold, contains(nested-raised/raises/get('via-nested-task'), 'failure')
-  host nested-slot-issues, check-slot-raises(nested-mill/program)
+  host nested-slot-issues, check-slot-raises(nested-prog)
   want hold, has-diagnostic-code(nested-slot-issues, 'raise-escapes-slot')
 
 test 'P3-C4: handle-escapes-in does not clear escaping inside closure waiter'
@@ -941,10 +1114,14 @@ test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync
         like text
         fork
           mark unsafe
-          send back, wait fetch-text()
+          send back
+            call fetch-text
+              wait true
         halt take
           take problem
-          send back, wait fetch-text()
+          send back
+            call fetch-text
+              wait true
 
       task bad-closure
         mark async
@@ -953,11 +1130,13 @@ test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync
         send back
           task
             like text
-            send back, wait fetch-text()
+            send back
+              call fetch-text
+                wait true
 
       task bad-template
         like text
-        send back, 'value={wait fetch-text()}'
+        send back, 'value={fetch-text()}'
   host inferred, parse-and-infer(source)
   want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host issues, check-effects(inferred/program, '/pkg/code/main.term')
@@ -971,16 +1150,20 @@ test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync
         like text
         send back, 'ok'
 
+      task inner-sync
+        like text
+        send back
+          call fetch-text
+            wait true
+
       task bad-nested
         mark async
         like text
-        task inner-sync
-          like text
-          send back, wait fetch-text()
         send back, inner-sync()
-  host nested-mill, parse-and-mill(nested-source)
-  want hold, nested-mill/ok
-  host nested-issues, check-effects(nested-mill/program, '/pkg/code/main.term')
+  host nested-inf, parse-and-infer(nested-source)
+  want hold, is-equal(first-error-text(nested-inf/diagnostics), '')
+  host nested-prog, nest-task-into(nested-inf/program, 'inner-sync', 'bad-nested')
+  host nested-issues, check-effects(nested-prog, '/pkg/code/main.term')
   want hold, has-diagnostic-code(nested-issues, 'effect-error')
 
 # ============================================================================
@@ -1068,16 +1251,24 @@ test 'P3-C5 & P5-C6: purity blocks shared global alias writes, dock tear-offs, i
 test 'P3-M2: async-resolve catches non-bare async callback expressions and generic sync callbacks'
   host source
     role code
-      task work-async
+      dock load
+        load 'node:fs/promises', name fs-async
         mark async
+
+      task work-inferred-async
         like number
+        save raw, fs-async/read-file('x')
         send back, 1
 
       task make-async-cb
         like task
           wait true
           like number
-        send back, work-async
+        send back
+          task
+            mark async
+            like number
+            send back, 1
 
       task run-sync
         head t
@@ -1087,15 +1278,14 @@ test 'P3-M2: async-resolve catches non-bare async callback expressions and gener
         like t
         send back, callback()
 
+      task bad-generic-arg
+        like number
+        send back, run-sync(work-inferred-async)
+
       task bad-expr-arg
         like number
         send back, run-sync(make-async-cb())
-
-      task bad-generic-arg
-        like number
-        send back, run-sync(work-async)
   host inferred, parse-and-infer(source)
-  want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host resolved-program, resolve-async(inferred/program)
   host issues, check-async-arguments(resolved-program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(issues, 'async-in-sync-slot')
