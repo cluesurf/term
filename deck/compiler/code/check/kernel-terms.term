@@ -955,6 +955,14 @@ task equal-under
   like boolean
 
   spend(work)
+  save a-stripped, strip-neutral-eta(a)
+  save b-stripped, strip-neutral-eta(b)
+  fork test, terms-identical(a-stripped, b-stripped)
+    hold
+      back true
+  fork test, or(not(terms-identical(a-stripped, a)), not(terms-identical(b-stripped, b)))
+    hold
+      back equal-under(book, work, a-stripped, b-stripped, depth)
   save shaped, same-shape-equal(book, work, a, b, depth)
 
   fork test, is-below(shaped, 2)
@@ -1036,7 +1044,8 @@ task has-free-variable
       back has-free-variable(body)
     miss back false
 
-# whether a term is a bare neutral spine headed by a trusted binder `variable`
+# whether a term is a bare neutral spine (or synthetic eta-expansion of one) headed
+# by a trusted binder `variable`
 task is-neutral-variable-spine
   take term, like coc-term
 
@@ -1050,7 +1059,29 @@ task is-neutral-variable-spine
     case apply
       link apply-fun
       back is-neutral-variable-spine(apply-fun)
+    case annotate
+      link annotated-value
+      back is-neutral-variable-spine(annotated-value)
+    case lambda
+      link lambda-body
+      back is-neutral-eta-body(lambda-body)
     miss back false
+
+# peel any stack of `later` thunks without forcing them, to inspect synthetic
+# neutral eta-expansions `lambda y. later(...later({ (x {y:A}) : B })...)`
+task unwrap-later
+  take term, like coc-term
+
+  like coc-term
+
+  mark private
+
+  sift term
+    case later
+      link waiting-depth
+      link waiting-body
+      back unwrap-later(waiting-body)
+    miss back term
 
 # whether a lazy `lambda` body is purely the synthetic eta-expansion of a trusted
 # binder variable `{ x : pi(A, B) } -> lambda y. { (x {y:A}) : B }`
@@ -1065,7 +1096,7 @@ task is-neutral-eta-body
     case later
       link waiting-depth
       link waiting-body
-      sift waiting-body
+      sift unwrap-later(waiting-body)
         case annotate
           link inner-value
           sift inner-value
@@ -1084,6 +1115,52 @@ task is-neutral-eta-body
             miss back false
         miss back false
     miss back false
+
+# peel synthetic neutral eta-expansions `lambda x. later({ (f {x:A}) : B })` back
+# to their underlying neutral spine `f` (sound by the kernel's eta rule)
+task strip-neutral-eta
+  take term, like coc-term
+
+  like coc-term
+
+  mark private
+
+  sift term
+    case annotate
+      link annotated-value
+      fork test, is-neutral-variable-spine(annotated-value)
+        hold
+          back strip-neutral-eta(annotated-value)
+      back term
+    case lambda
+      link lambda-body
+      sift lambda-body
+        case later
+          link waiting-depth
+          link waiting-body
+          sift unwrap-later(waiting-body)
+            case annotate
+              link inner-value
+              sift inner-value
+                case apply
+                  link apply-fun
+                  link apply-arg
+                  sift apply-arg
+                    case annotate
+                      link arg-value
+                      sift arg-value
+                        case bound
+                          link bound-index
+                          fork test, and(is-equal(bound-index, 0), is-neutral-variable-spine(apply-fun))
+                            hold
+                              back strip-neutral-eta(apply-fun)
+                          back term
+                        miss back term
+                    miss back term
+                miss back term
+            miss back term
+        miss back term
+    miss back term
 
 # force every `later` thunk underneath every binder so no unchecked body can hide in a book entry
 task force-all
@@ -1106,7 +1183,7 @@ task force-all
       force-all(book, work, force(book, work, term), depth, in-type)
     case lambda
       link lambda-body
-      fork test, is-neutral-eta-body(lambda-body)
+      fork test, or(in-type, is-neutral-eta-body(lambda-body))
         hold
           back
       save opened, open-body(book, work, lambda-body, make-variable(depth))
@@ -1118,7 +1195,7 @@ task force-all
         hold
           force-all(book, work, pi-input, depth, true)
       save opened, open-body(book, work, pi-body, make-variable(depth))
-      force-all(book, work, opened, add(depth, 1), in-type)
+      force-all(book, work, opened, add(depth, 1), true)
     case self
       link self-body
       fork test, is-self-identity(self-body)
@@ -1136,9 +1213,13 @@ task force-all
     case annotate
       link annotated-value
       link annotated-type
-      force-all(book, work, annotated-value, depth, in-type)
+      # inside a type (`in-type = true`), skip recursively forcing annotated values
+      # such as self-typed inductive arguments `{ true : Bool }` or `{ succ n : Natural }`
+      # to avoid infinite self-type unfolding cycles while still forcing all values
+      # when `in-type = false`
       fork test, not(in-type)
         hold
+          force-all(book, work, annotated-value, depth, false)
           force-all(book, work, annotated-type, depth, true)
     case reference
       link reference-name
