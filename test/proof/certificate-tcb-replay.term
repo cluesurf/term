@@ -1,0 +1,603 @@
+note 'Isolated tiny-TCB exact BigInt certificate verifier, strict import isolation, mixed integer/rational domain guards, shared Lean 4 conformance vectors, live zero-sorry Lean 4 mirror check, and interface-pinned cold-cache keys'
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find split
+  find trim
+  find starts-with
+  find contains
+
+load @term/base/integer/big
+  find big-from-number
+  find make-big-integer
+
+load @term/base/file/blocking
+  find read, name read-file-text
+
+load @term/base/environment
+  find variable
+  find has-variable
+
+load @term/base/process/run
+  find run, name run-process
+
+load @term/compiler/check/cert-tcb
+  find sparse-entry
+  find sparse-row
+  find farkas-multiplier
+  find cutting-plane-step
+  find replay-step
+  find replay-artifact
+  find integer-domain-value
+  find rational-domain-value
+  find make-sparse-row
+  find replay-cutting-plane-exact
+  find verify-sparse-farkas-exact
+  find verify-cutting-plane-exact
+  find verify-replay-artifact-exact
+  find replay-artifact-digest
+
+load @term/compiler/check/certificate
+  find linear
+  find inequality
+  find refutation
+  find check-refutation
+
+load @term/compiler/check/eliminate
+  find at-most
+  find at-least
+
+load @term/compiler/check/lean-running
+  find find-lean
+
+load @term/test/obligation-key
+  find callee-interface
+  find canonicalize-obligation-text
+  find canonical-callee-digest
+  find interface-pinned-key
+
+# ---- builders for concise exact sparse rows ----
+task term-entry
+  take variable, like text
+  take value, like text
+
+  like sparse-entry
+
+  back
+    make sparse-entry
+      bind variable, variable
+      bind coefficient, make-big-integer(value)
+
+task integer-row
+  take entries, like list, like sparse-entry
+  take constant-text, like text
+
+  like sparse-row
+
+  back
+    make-sparse-row
+      bind entries, entries
+      bind constant, make-big-integer(constant-text)
+      bind strict, false
+      bind domain, integer-domain-value()
+
+task rational-row
+  take entries, like list, like sparse-entry
+  take constant-text, like text
+
+  like sparse-row
+
+  back
+    make-sparse-row
+      bind entries, entries
+      bind constant, make-big-integer(constant-text)
+      bind strict, false
+      bind domain, rational-domain-value()
+
+task weight-entry
+  take row-index, like number
+  take weight-text, like text
+
+  like farkas-multiplier
+
+  back
+    make farkas-multiplier
+      bind row-index, row-index
+      bind weight, make-big-integer(weight-text)
+
+task load-step
+  take row-index, like number
+
+  like cutting-plane-step
+
+  back make cutting-plane-step/load-input, bind row-index, row-index
+
+task combine-step
+  take first, like cutting-plane-step
+  take second, like cutting-plane-step
+  take first-weight-text, like text
+  take second-weight-text, like text
+
+  like cutting-plane-step
+
+  back
+    make cutting-plane-step/combine-rows
+      bind first, first
+      bind second, second
+      bind first-weight, make-big-integer(first-weight-text)
+      bind second-weight, make-big-integer(second-weight-text)
+
+task cut-step
+  take inner, like cutting-plane-step
+  take divisor-text, like text
+
+  like cutting-plane-step
+
+  back
+    make cutting-plane-step/gomory-cut
+      bind inner, inner
+      bind divisor, make-big-integer(divisor-text)
+
+task environment-or-empty
+  take name, like text
+
+  like text
+
+  fork test, has-variable(name)
+    hold
+      back variable(name)
+  back ''
+
+# ---- 1. Mechanical import isolation gate on cert-tcb.term ----
+test 'cert-tcb.term imports only pure @term/base primitives with zero solver, IR, compiler, or float imports'
+  save source, read-file-text('deck/compiler/code/check/cert-tcb.term')
+  save lines, split(source, '\n')
+  save load-count, 0
+  save all-pure-base, true
+  save no-forbidden-import, true
+
+  walk lines
+    take raw-line
+    save line, trim(raw-line)
+    fork test, starts-with(line, 'load ')
+      hold
+        save load-count, add(load-count, 1)
+        fork test, not(starts-with(line, 'load @term/base/'))
+          hold
+            save all-pure-base, false
+        fork test
+          or contains(line, 'ir/')
+            or
+              contains(line, 'compile/')
+              or
+                contains(line, 'nonlinear')
+                or
+                  contains(line, 'cad')
+                  or
+                    contains(line, 'sturm')
+                    or
+                      contains(line, 'inequality')
+                      or
+                        contains(line, 'certificate')
+                        or
+                          contains(line, 'eliminate')
+                          or
+                            contains(line, 'float')
+                            or(contains(line, '../'), contains(line, './'))
+          hold
+            save no-forbidden-import, false
+  want hold, is-above(load-count, 0)
+  want hold, all-pure-base
+  want hold, no-forbidden-import
+
+# ---- 2. Shared Conformance Vectors V1-V5: Exact BigInt Farkas + beyond 2^53 ----
+test 'V1-V5 Farkas conformance: valid refutation, exact BigInt beyond 2^53, float64 near-miss refusal, forged negative multiplier, OOB index, and satisfiable refusal'
+  # V1: -x <= 0, x - y <= 0, y + 1 <= 0
+  save v1-inputs, make list
+  push(v1-inputs, integer-row(make(list, term-entry('x', '-1')), '0'))
+  push(v1-inputs, integer-row(make(list, term-entry('x', '1'), term-entry('y', '-1')), '0'))
+  push(v1-inputs, integer-row(make(list, term-entry('y', '1')), '1'))
+  save v1-multipliers
+    make list
+      weight-entry(0, '1')
+      weight-entry(1, '1')
+      weight-entry(2, '1')
+  want hold, verify-sparse-farkas-exact(v1-inputs, v1-multipliers)
+
+  # V2a: Exact cancellation past 2^53 (`2^60 + 1 = 1152921504606846977`)
+  save v2a-inputs, make list
+  push(v2a-inputs, integer-row(make(list, term-entry('x', '1152921504606846977'), term-entry('y', '-1152921504606846977')), '1'))
+  push(v2a-inputs, integer-row(make(list, term-entry('x', '-1152921504606846977'), term-entry('y', '1152921504606846977')), '0'))
+  save pair-ones, make(list, weight-entry(0, '1'), weight-entry(1, '1'))
+  want hold, verify-sparse-farkas-exact(v2a-inputs, pair-ones)
+
+  # V2b: Near-miss past 2^53 (`2^53 + 1` vs `-2^53`) where float64 rounds to 0 and forges `1 <= 0`
+  save v2b-inputs, make list
+  push(v2b-inputs, integer-row(make(list, term-entry('x', '9007199254740993')), '1'))
+  push(v2b-inputs, integer-row(make(list, term-entry('x', '-9007199254740992')), '0'))
+  want hold, not(verify-sparse-farkas-exact(v2b-inputs, pair-ones))
+
+  # V3: Forged negative multiplier rejected
+  save v3-inputs, make list
+  push(v3-inputs, integer-row(make(list, term-entry('x', '1')), '0'))
+  push(v3-inputs, integer-row(make(list, term-entry('x', '1')), '-1'))
+  save v3-forged, make(list, weight-entry(0, '1'), weight-entry(1, '-1'))
+  want hold, not(verify-sparse-farkas-exact(v3-inputs, v3-forged))
+
+  # V4: Out-of-bounds row index rejected
+  want hold, not(verify-sparse-farkas-exact(v3-inputs, make(list, weight-entry(5, '1'))))
+
+  # V5: Satisfiable tautology (`0 - 5 <= 0`) rejected
+  save v5-inputs, make list
+  push(v5-inputs, integer-row(make(list, term-entry('x', '1')), '0'))
+  push(v5-inputs, integer-row(make(list, term-entry('x', '-1')), '-5'))
+  want hold, not(verify-sparse-farkas-exact(v5-inputs, pair-ones))
+
+# ---- 3. Sparse eager zero-clearing and 10^30 BigInt Gomory cuts ----
+test 'eager zero-clearing removes all cancelled sparse coefficients and 10^30 BigInt Gomory cuts verify'
+  save pos-entries, make list
+  save neg-entries, make list
+  save index, 0
+
+  walk test
+    hook test, is-below(index, 20)
+    hook hold
+      push(pos-entries, term-entry('v{index}', '1000000000000000000000000000007'))
+      push(neg-entries, term-entry('v{index}', '-1000000000000000000000000000007'))
+      save index, add(index, 1)
+  save cancel-inputs, make list
+  push(cancel-inputs, integer-row(pos-entries, '1'))
+  push(cancel-inputs, integer-row(neg-entries, '0'))
+  save combined-result
+    replay-cutting-plane-exact
+      combine-step(load-step(0), load-step(1), '1', '1')
+      cancel-inputs
+      0
+  save cleared-empty, false
+  sift combined-result
+    case some
+      link derived
+      save cleared-empty, is-equal(derived/terms/keys()/length, 0)
+    case none
+      save cleared-empty, false
+  want hold, cleared-empty
+  want hold, verify-cutting-plane-exact(cancel-inputs, combine-step(load-step(0), load-step(1), '1', '1'))
+
+  # Huge 10^30 Gomory parity cut: 2*10^30 * x == 2*10^30 + 1 has no integer solution
+  save huge-parity-inputs, make list
+  push(huge-parity-inputs, integer-row(make(list, term-entry('x', '2000000000000000000000000000000')), '-2000000000000000000000000000001'))
+  push(huge-parity-inputs, integer-row(make(list, term-entry('x', '-2000000000000000000000000000000')), '2000000000000000000000000000001'))
+  save huge-cut
+    combine-step
+      cut-step(load-step(0), '2000000000000000000000000000000')
+      cut-step(load-step(1), '2000000000000000000000000000000')
+      '1'
+      '1'
+  want hold, verify-cutting-plane-exact(huge-parity-inputs, huge-cut)
+
+# ---- 4. Shared Conformance Vectors V6-V10: Cutting-plane + mixed integer/rational domain guards ----
+test 'V6-V10 cutting-plane conformance: integer Gomory cut and split pass while rational-domain cut, split, and non-dividing cuts are refused'
+  # V6: 2x == 3 over integers
+  save v6-integer-inputs, make list
+  push(v6-integer-inputs, integer-row(make(list, term-entry('x', '2')), '-3'))
+  push(v6-integer-inputs, integer-row(make(list, term-entry('x', '-2')), '3'))
+  save v6-cut-step
+    combine-step
+      cut-step(load-step(0), '2')
+      cut-step(load-step(1), '2')
+      '1'
+      '1'
+  want hold, verify-cutting-plane-exact(v6-integer-inputs, v6-cut-step)
+
+  # V7: 2x == 3 over rationals (satisfiable at x = 3/2!) MUST be refused
+  save v7-rational-inputs, make list
+  push(v7-rational-inputs, rational-row(make(list, term-entry('x', '2')), '-3'))
+  push(v7-rational-inputs, rational-row(make(list, term-entry('x', '-2')), '3'))
+  want hold, not(verify-cutting-plane-exact(v7-rational-inputs, v6-cut-step))
+
+  # Mixed domain: integer row + rational row combined yields rational row, so cut MUST be refused
+  save mixed-inputs, make list
+  push(mixed-inputs, integer-row(make(list, term-entry('x', '1')), '-1'))
+  push(mixed-inputs, rational-row(make(list, term-entry('x', '1')), '-2'))
+  save mixed-cut, cut-step(combine-step(load-step(0), load-step(1), '1', '1'), '2')
+  want hold, not(verify-cutting-plane-exact(mixed-inputs, mixed-cut))
+
+  # V8: non-dividing divisor rejected
+  want hold, not(verify-cutting-plane-exact(v6-integer-inputs, cut-step(load-step(0), '3')))
+
+  # V9: valid Omega integer split (`2x + 2y == 3` over integers)
+  save v9-integer-inputs, make list
+  push(v9-integer-inputs, integer-row(make(list, term-entry('x', '2'), term-entry('y', '2')), '-3'))
+  push(v9-integer-inputs, integer-row(make(list, term-entry('x', '-2'), term-entry('y', '-2')), '3'))
+  save split-terms, make hash
+  save split-terms/x, make-big-integer('1')
+  save split-terms/y, make-big-integer('1')
+  save v9-split-step
+    make cutting-plane-step/integer-split
+      bind terms, split-terms
+      bind bound, make-big-integer('1')
+      bind low-branch, combine-step(load-step(1), load-step(2), '1', '2')
+      bind high-branch, combine-step(load-step(0), load-step(2), '1', '2')
+  want hold, verify-cutting-plane-exact(v9-integer-inputs, v9-split-step)
+
+  # V10: Omega integer split refused on rational domain
+  save v10-rational-inputs, make list
+  push(v10-rational-inputs, rational-row(make(list, term-entry('x', '2'), term-entry('y', '2')), '-3'))
+  push(v10-rational-inputs, rational-row(make(list, term-entry('x', '-2'), term-entry('y', '-2')), '3'))
+  want hold, not(verify-cutting-plane-exact(v10-rational-inputs, v9-split-step))
+
+# ---- 5. Shared Conformance Vectors V11-V12: End-to-end replay artifacts ----
+test 'V11-V12 replay artifacts verify integer and rational bundles and reject stale digests and mixed-domain goal tightening'
+  save farkas-three
+    make replay-step/farkas-combine
+      bind multipliers
+        make list
+          weight-entry(0, '1')
+          weight-entry(1, '1')
+          weight-entry(2, '1')
+
+  # V11a: valid integer replay artifact
+  save v11a-hypotheses, make list
+  push(v11a-hypotheses, integer-row(make(list, term-entry('x', '-1')), '0'))
+  push(v11a-hypotheses, integer-row(make(list, term-entry('x', '1'), term-entry('y', '-1')), '0'))
+  save v11a-artifact
+    make replay-artifact
+      bind interface-digest, 'sha256:iface-ok'
+      bind hypotheses, v11a-hypotheses
+      bind goal, integer-row(make(list, term-entry('y', '-1')), '0')
+      bind certificate-steps, make(list, farkas-three)
+  want hold, verify-replay-artifact-exact(v11a-artifact, 'sha256:iface-ok')
+
+  # V11b: valid rational replay artifact
+  save v11b-hypotheses, make list
+  push(v11b-hypotheses, rational-row(make(list, term-entry('x', '-1')), '0'))
+  push(v11b-hypotheses, rational-row(make(list, term-entry('x', '1'), term-entry('y', '-1')), '0'))
+  save v11b-artifact
+    make replay-artifact
+      bind interface-digest, 'sha256:iface-rat-ok'
+      bind hypotheses, v11b-hypotheses
+      bind goal, rational-row(make(list, term-entry('y', '-1')), '0')
+      bind certificate-steps, make(list, farkas-three)
+  want hold, verify-replay-artifact-exact(v11b-artifact, 'sha256:iface-rat-ok')
+
+  # V12a: stale interface digest rejected
+  want hold, not(verify-replay-artifact-exact(v11a-artifact, 'sha256:iface-stale'))
+  want hold, not(verify-replay-artifact-exact(v11a-artifact, ''))
+
+  # V12b: mixed-domain forgery (`2x == 3` rational hypotheses, integer goal `x <= 1`) rejected
+  save v12b-hypotheses, make list
+  push(v12b-hypotheses, rational-row(make(list, term-entry('x', '2')), '-3'))
+  push(v12b-hypotheses, rational-row(make(list, term-entry('x', '-2')), '3'))
+  save v12b-steps, make list
+  push
+    v12b-steps
+    make replay-step/gomory-cut-step
+      bind source-index, 0
+      bind divisor, make-big-integer('2')
+  push
+    v12b-steps
+    make replay-step/farkas-combine
+      bind multipliers, make(list, weight-entry(2, '1'), weight-entry(3, '1'))
+  save v12b-artifact
+    make replay-artifact
+      bind interface-digest, 'sha256:iface-mixed'
+      bind hypotheses, v12b-hypotheses
+      bind goal, integer-row(make(list, term-entry('x', '1')), '-1')
+      bind certificate-steps, v12b-steps
+  want hold, not(verify-replay-artifact-exact(v12b-artifact, 'sha256:iface-mixed'))
+
+  # Replay artifact digest sensitivity
+  want hold, is-unequal(replay-artifact-digest(v11a-artifact), replay-artifact-digest(v11b-artifact))
+
+# ---- 6. Backward-compatible certificate.term delegation check ----
+test 'certificate.term check-refutation delegates cleanly to exact BigInt cert-tcb verifier'
+  save x-terms, make hash
+  save x-terms/x, 2.0
+  save two-x
+    make linear
+      bind terms, x-terms
+      bind constant, 0.0
+  save three
+    make linear
+      bind terms, make hash
+      bind constant, 3.0
+  save system, make list
+  push(system, at-most(two-x, three))
+  push(system, at-least(two-x, three))
+  save found, refutation(system)
+  want hold, found/found
+  want hold, check-refutation(system, found/step)
+
+# ---- 7. Interface-pinned cold-cache keys ----
+host baseline-obligation
+  text
+    task verify-transfer
+      take amount, like number
+      have $amount > 0$
+      must $back >= 0$
+      back helper-clamp(amount)
+
+host whitespace-comment-obligation
+  text
+    # leading comment explaining the obligation
+    task   verify-transfer
+      # inline parameter comment
+      take    amount,   like   number
+      have   $amount > 0$   # positive precondition
+      must   $back >= 0$
+      back   helper-clamp(amount)
+
+host edited-ast-obligation
+  text
+    task verify-transfer
+      take amount, like number
+      have $amount >= 0$
+      must $back >= 0$
+      back helper-clamp(amount)
+
+host quote-comment-obligation-a
+  text
+    task label-check
+      save tag, 'keep  # literal'
+      back tag
+
+host quote-comment-obligation-b
+  text
+    task label-check
+      save tag, 'keep   # literal'
+      back tag
+
+task make-callee
+  take name, like text
+  take parameter-types, like list, like text
+  take return-type, like text
+  take have-contracts, like list, like text
+  take must-contracts, like list, like text
+  take axiom-profile, like list, like text
+
+  like callee-interface
+
+  back
+    make callee-interface
+      bind name, name
+      bind parameter-types, parameter-types
+      bind return-type, return-type
+      bind have-contracts, have-contracts
+      bind must-contracts, must-contracts
+      bind axiom-profile, axiom-profile
+
+test 'interface-pinned-key stays invariant under whitespace, comments, and callee order while invalidating on any signature, contract, or axiom change'
+  save helper-base
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make list
+
+  save helper-reformatted
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, '  number  ', 'text  # comment')
+      bind return-type, '  number'
+      bind have-contracts, make(list, '$amount <= 1000$  # reordered', '  $amount > 0$')
+      bind must-contracts, make(list, '  $back >= 0$  # post')
+      bind axiom-profile, make list
+
+  save audit-callee
+    make-callee
+      bind name, 'audit-log'
+      bind parameter-types, make(list, 'text')
+      bind return-type, 'boolean'
+      bind have-contracts, make list
+      bind must-contracts, make(list, '$back = true$')
+      bind axiom-profile, make list
+
+  # Whitespace and comments in obligation and callee contracts do not change key
+  save key-base, interface-pinned-key(baseline-obligation, make(list, helper-base, audit-callee), '3.4.0')
+  save key-ws, interface-pinned-key(whitespace-comment-obligation, make(list, audit-callee, helper-reformatted), '3.4.0')
+  want hold, is-equal(key-base, key-ws)
+  want hold, is-equal(canonical-callee-digest(helper-base), canonical-callee-digest(helper-reformatted))
+
+  # Quoted literals containing `#` and spaces are NOT stripped
+  want hold
+    is-unequal
+      canonicalize-obligation-text(quote-comment-obligation-a)
+      canonicalize-obligation-text(quote-comment-obligation-b)
+
+  # Obligation AST change invalidates key
+  save key-ast, interface-pinned-key(edited-ast-obligation, make(list, helper-base, audit-callee), '3.4.0')
+  want hold, is-unequal(key-base, key-ast)
+
+  # Toolchain version change invalidates key
+  save key-version, interface-pinned-key(baseline-obligation, make(list, helper-base, audit-callee), '3.5.0')
+  want hold, is-unequal(key-base, key-version)
+
+  # Callee name change invalidates key
+  save helper-renamed
+    make-callee
+      bind name, 'helper-clamp-alt'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make list
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-renamed, audit-callee), '3.4.0'))
+
+  # Callee parameter type swap invalidates key (parameter order is significant)
+  save helper-swapped-params
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'text', 'number')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make list
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-swapped-params, audit-callee), '3.4.0'))
+
+  # Callee return type change invalidates key
+  save helper-return-changed
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'float'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make list
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-return-changed, audit-callee), '3.4.0'))
+
+  # Callee have-contract change invalidates key
+  save helper-have-changed
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount >= 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make list
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-have-changed, audit-callee), '3.4.0'))
+
+  # Callee must-contract change invalidates key
+  save helper-must-changed
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back > 0$')
+      bind axiom-profile, make list
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-must-changed, audit-callee), '3.4.0'))
+
+  # Callee axiom-profile change invalidates key
+  save helper-axiom-changed
+    make-callee
+      bind name, 'helper-clamp'
+      bind parameter-types, make(list, 'number', 'text')
+      bind return-type, 'number'
+      bind have-contracts, make(list, '$amount > 0$', '$amount <= 1000$')
+      bind must-contracts, make(list, '$back >= 0$')
+      bind axiom-profile, make(list, 'trusted-oracle')
+  want hold, is-unequal(key-base, interface-pinned-key(baseline-obligation, make(list, helper-axiom-changed, audit-callee), '3.4.0'))
+
+# ---- 8. Live Lean 4 mirror compilation and core-axioms-only check ----
+test 'live Lean 4 verifies CertificateReplay.lean with exit 0, zero sorry, and core axioms only'
+  save lean-binary, find-lean(environment-or-empty('TERM_LEAN'), environment-or-empty('PATH'))
+  fork test, is-equal(lean-binary, '')
+    hold
+      skip 'lean is not installed on PATH or TERM_LEAN'
+  save arguments, make list
+  push(arguments, 'deck/compiler/lean/CertificateReplay.lean')
+  save result
+    run-process lean-binary
+      arguments
+      limit 60000
+  save combined, '{result/output}{result/error}'
+  want hold, is-equal(result/code, 0)
+  want hold, is-equal(result/signal, 0)
+  want hold, not(contains(combined, 'sorryAx'))
+  want hold, contains(combined, 'TermCertTCB.sound_farkas_cert')
+  want hold, contains(combined, 'TermCertTCB.sound_cutting_plane_cert')
+  want hold, contains(combined, 'TermCertTCB.sound_proof_replay_artifact')

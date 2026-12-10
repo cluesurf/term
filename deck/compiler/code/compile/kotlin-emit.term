@@ -57,6 +57,7 @@ load ./node
   find generic-param
   find mask-task
   find expression-type
+  find expression-span
   find binary-op
   find assign-op
   find unary-op
@@ -156,6 +157,13 @@ load ./frames
   find frames-of
   find raise-frames
   find passes-raise
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what the face hands in ----
 # one bound a loop's guard checks (ir/facts/bounds.ts `BoundCheck`): `base + offset`
@@ -465,6 +473,19 @@ form reusing
   link task, like text
   link keep, like text
 
+form kotlin-parallel-slot
+  link name, like text
+  link target, like expression
+  link element-type, like maybe, like type
+
+form kotlin-parallel-slot-bag
+  mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+  link items, like list, like kotlin-parallel-slot
+
 form kotlin-state
   mark shared
   # the prelude helpers the emitted text calls, each recorded where its call is
@@ -574,6 +595,31 @@ form kotlin-state
   # active labeled return target inside a non-tail suspending closure lambda
   link closure-return-label, like text
   link closure-count, like number
+  # active parallel walk staging context (`IntStream.range(...).parallel()`)
+  link parallel-lock, like text
+  link parallel-index, like text
+  link parallel-slots
+    like hash
+      like text
+      like text
+  # retroactive `wear` trait emission & generic call-site dictionary wrapping
+  link emitted-extensions
+    like hash
+      like text
+      like boolean
+  link emitted-adapters
+    like hash
+      like text
+      like boolean
+  link bounded-params
+    like hash
+      like text
+      like hash
+        like number
+        like text
+  # proof-driven overflow and bounds elision state (lazy, computed once per program)
+  link elision-ready, like boolean
+  link elision, like elision-facts
 
 task new-kotlin-state
   like kotlin-state
@@ -616,6 +662,14 @@ task new-kotlin-state
       bind erased-fn-params, make hash
       bind closure-return-label, ''
       bind closure-count, 0
+      bind parallel-lock, ''
+      bind parallel-index, ''
+      bind parallel-slots, make hash
+      bind emitted-extensions, make hash
+      bind emitted-adapters, make hash
+      bind bounded-params, make hash
+      bind elision-ready, false
+      bind elision, empty-elision-facts()
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task kt-is-erased-record-type
@@ -2374,6 +2428,338 @@ task override-method
     case none
       back ''
 
+# ---- retroactive `wear` traits on built-in primitives, sealed classes, and foreign types ----
+task kt-retroactive-target-type
+  take target, like text
+
+  like text
+
+  mark private
+
+  save prim, kotlin-primitive(target)
+
+  fork test, is-unequal(prim, '')
+    hold
+      back prim
+  fork test, is-equal(target, 'bytes')
+    hold
+      back 'ByteArray'
+  back kotlin-pascal(target)
+
+task kt-is-local-class-target
+  take target, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  fork test, not(facts/inspect-forms/has(target))
+    hold
+      back false
+  save form-node, facts/inspect-forms/get(target)
+
+  fork test, kt-is-erased-record-type(form-node)
+    hold
+      back true
+  sift form-node
+    case record-type
+      link rt-name
+      link rt-params
+      link rt-indices
+      link rt-fields
+      link rt-variants
+      save has-alias, false
+      sift
+        read alias
+        case some
+          save has-alias, and(is-equal(rt-fields/length, 0), is-equal(rt-variants/length, 0))
+        case none
+          save nothing, 0
+      back and(is-equal(rt-variants/length, 0), not(has-alias))
+    miss back false
+
+task kt-expr-target-name
+  take arg, like expression
+
+  like text
+
+  mark private
+
+  sift expression-type(arg)
+    case some
+      link known
+      sift known
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case string
+          back 'text'
+        case boolean
+          back 'boolean'
+        case bytes
+          back 'bytes'
+        case named
+          link named-name
+          back named-name
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  sift arg
+    case integer
+      back 'number'
+    case float
+      back 'float'
+    case string
+      back 'text'
+    case boolean
+      back 'boolean'
+    miss back ''
+
+task kt-adapter-name
+  take mask, like text
+  take target, like text
+
+  like text
+
+  mark private
+
+  back '{kotlin-pascal(mask)}For{kt-retroactive-target-type(target)}'
+
+task kt-has-retroactive-conformance
+  take target, like text
+  take mask, like text
+  take facts, like kotlin-facts
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(target, '')
+    hold
+      back false
+  fork test, kt-is-local-class-target(target, facts)
+    hold
+      back false
+  fork test, not(facts/conformances/has(target))
+    hold
+      back false
+  walk facts/conformances/get(target)
+    take conf
+    fork test, is-equal(conf/mask, mask)
+      hold
+        back true
+  back false
+
+# Top-level Kotlin extension function forwarding `<Target>.<method>(...)` to the
+# lowered free implementation function, enabling direct trait calls on primitives
+# and foreign types.
+task extension-method
+  take found, like maybe, like statement
+  take target, like text
+  take mask, like text
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  sift found
+    case some
+      link fn
+      sift fn
+        case function
+          link fn-name
+          link fn-params
+          link fn-body
+          link fn-result
+          save rest, make list
+          save call-args, make list
+          push(call-args, 'this')
+          save at, 0
+          walk fn-params
+            take param
+            fork test, is-above(at, 0)
+              hold
+                push rest
+                  '{kotlin-camel(param/name)}: {kotlin-type(param/type, st, facts)}'
+                push(call-args, kotlin-camel(param/name))
+            save at, add(at, 1)
+          save method-name, ''
+          sift
+            read method
+            case some
+              link method-of
+              save method-name, method-of/name
+            case none
+              save nothing, 0
+          fork test, is-equal(method-name, '')
+            hold
+              back ''
+          save recv, kt-retroactive-target-type(target)
+          save ret, kotlin-type(fn-result, st, facts)
+          back 'fun {recv}.{kotlin-camel(method-name)}({join-texts(rest, ', ')}): {ret} \{ return {kotlin-camel(fn-name)}({join-texts(call-args, ', ')}) \}'
+        miss back ''
+    case none
+      back ''
+
+# Adapter override inside `class <Mask>For<Target>(val value: <Target>) : <Mask>`
+# delegating to the lowered free implementation function.
+task adapter-override-method
+  take found, like maybe, like statement
+  take target, like text
+  take mask, like text
+  take adapter, like text
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  sift found
+    case some
+      link fn
+      sift fn
+        case function
+          link fn-name
+          link fn-params
+          link fn-body
+          link fn-result
+          save rest, make list
+          save call-args, make list
+          push(call-args, 'this.value')
+          save at, 0
+          walk fn-params
+            take param
+            fork test, is-above(at, 0)
+              hold
+                push rest
+                  '{kotlin-camel(param/name)}: {widened-type(param/type, target, mask, st, facts)}'
+                fork test, is-equal(named-of(param/type), target)
+                  hold
+                    push call-args
+                      '({kotlin-camel(param/name)} as {adapter}).value'
+                  miss
+                    push(call-args, kotlin-camel(param/name))
+            save at, add(at, 1)
+          save method-name, ''
+          sift
+            read method
+            case some
+              link method-of
+              save method-name, method-of/name
+            case none
+              save nothing, 0
+          fork test, is-equal(method-name, '')
+            hold
+              back ''
+          save ret, widened-type(fn-result, target, mask, st, facts)
+          save call-text, '{kotlin-camel(fn-name)}({join-texts(call-args, ', ')})'
+          fork test, is-equal(named-of(fn-result), target)
+            hold
+              back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {ret} \{ return {adapter}({call-text}) \}'
+          back 'override fun {kotlin-camel(method-name)}({join-texts(rest, ', ')}): {ret} \{ return {call-text} \}'
+        miss back ''
+    case none
+      back ''
+
+# Emit Kotlin retroactive trait implementation for a built-in primitive, sealed
+# class, typealias, or foreign target: top-level extension functions for direct
+# calls plus a dictionary adapter class implementing the mask interface with
+# `companion object { fun wrap(value: Target): Mask }`.
+task kt-instance
+  take node, like statement
+  take depth, like number
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like text
+
+  mark private
+
+  sift node
+    case instance
+      link instance-mask
+      link instance-target
+      link instance-methods
+      fork test, st/erased-masks/has(instance-mask)
+        hold
+          back ''
+      fork test, kt-is-local-class-target(instance-target, facts)
+        hold
+          back ''
+      save target-type, kt-retroactive-target-type(instance-target)
+      save mask-name, kotlin-pascal(instance-mask)
+      save adapter, kt-adapter-name(instance-mask, instance-target)
+      save blocks, make list
+      # 1. Top-level extension functions for direct dispatch (e.g. `42L.render()`)
+      walk instance-methods
+        take method
+        save ext-key, '{instance-target}:{method}'
+        fork test, not(st/emitted-extensions/has(ext-key))
+          hold
+            save ext-line
+              extension-method impl-fn(ext-key, facts)
+                instance-target
+                instance-mask
+                st
+                facts
+            fork test, is-unequal(ext-line, '')
+              hold
+                save st/emitted-extensions/{ext-key}, true
+                push(blocks, ext-line)
+      # 2. Retroactive dictionary adapter class implementing `interface <Mask>`
+      save adapter-key, '{instance-mask}:{instance-target}'
+      fork test, not(st/emitted-adapters/has(adapter-key))
+        hold
+          save st/emitted-adapters/{adapter-key}, true
+          save override-lines, make list
+          save seen-methods, text-flags()
+          # Emit overrides for the mask and any worn ancestor masks on this target
+          fork test, facts/conformances/has(instance-target)
+            hold
+              walk facts/conformances/get(instance-target)
+                take conf
+                walk conf/methods
+                  take method
+                  fork test, not(seen-methods/has(method))
+                    hold
+                      save line
+                        adapter-override-method impl-fn('{instance-target}:{method}', facts)
+                          instance-target
+                          conf/mask
+                          adapter
+                          st
+                          facts
+                      fork test, is-unequal(line, '')
+                        hold
+                          save seen-methods/{method}, true
+                          push(override-lines, '{pad(add(depth, 1))}{line}')
+          walk instance-methods
+            take method
+            fork test, not(seen-methods/has(method))
+              hold
+                save line
+                  adapter-override-method impl-fn('{instance-target}:{method}', facts)
+                    instance-target
+                    instance-mask
+                    adapter
+                    st
+                    facts
+                fork test, is-unequal(line, '')
+                  hold
+                    save seen-methods/{method}, true
+                    push(override-lines, '{pad(add(depth, 1))}{line}')
+          push override-lines
+            '{pad(add(depth, 1))}companion object \{ fun wrap(value: {target-type}): {mask-name} = {adapter}(value) \}'
+          push blocks
+            'class {adapter}(val value: {target-type}) : {mask-name} \{\n{join-texts(override-lines, '\n')}\n{pad(depth)}\}'
+      back join-texts(blocks, '\n{pad(depth)}')
+    miss back ''
+
 # ---- expressions ----
 # an operand of a `Math.*Exact` call as a Long: an integer literal, a number
 # variable or typed Term member/slot, integer arithmetic and a call to a task
@@ -2586,6 +2972,21 @@ task fill-item-ok
     case string
       back true
     miss back false
+
+# lazily compute proof-elide facts once per emitted program
+task elision-of
+  take st, like kotlin-state
+  take facts, like kotlin-facts
+
+  like elision-facts
+
+  mark private
+
+  fork test, not(st/elision-ready)
+    hold
+      save st/elision, compute-elision-facts(facts/program)
+      save st/elision-ready, true
+  back st/elision
 
 # whether an expression is proven inside [0, 2147483647] by interval analysis, safe
 # for `.toInt()` without `Math.toIntExact`
@@ -3019,8 +3420,8 @@ task kt-expr
       link operand
       # `-Long.MIN_VALUE` is MIN_VALUE again on the JVM: termNegate stops instead
       fork test
-        and is-equal(to-text(unary-op), '-')
-          is-equal(expression-kind(operand), 'number')
+        and and(is-equal(to-text(unary-op), '-'), is-equal(expression-kind(operand), 'number'))
+          not(is-arith-elided(elision-of(st, facts), expression-span(node)))
         hold
           needs-add('stop', st)
           back 'termNegate({long-of(operand, st, facts)})'
@@ -3176,6 +3577,7 @@ task kt-binary
       # program stops: `Math.*Exact` throws
       # past i64 it is a STOP (TermStop, an Error no guard catches), never a Term
       # exception (D15)
+      save elided-arith, is-arith-elided(elision-of(st, facts), expression-span(node))
       save exact, ''
       fork test, is-equal(op-text, '+')
         hold
@@ -3188,7 +3590,7 @@ task kt-binary
           save exact, 'termMultiply'
       fork test
         and and(is-unequal(exact, ''), numbers)
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           needs-add('stop', st)
           back '{exact}({long-of(left, st, facts)}, {long-of(right, st, facts)})'
@@ -3196,7 +3598,7 @@ task kt-binary
       # backend does
       fork test, and(is-equal(op-text, '/'), numbers)
         hold
-          fork test, or(st/unchecked-ints, facts/is-proven(node))
+          fork test, or(or(st/unchecked-ints, facts/is-proven(node)), elided-arith)
             hold
               back '({long-of(left, st, facts)} / {long-of(right, st, facts)})'
           needs-add('exception', st)
@@ -3208,7 +3610,7 @@ task kt-binary
       # a remainder by an unproven divisor raises the `defect` a division does
       fork test
         and and(is-equal(op-text, '%'), numbers)
-          and(not(st/unchecked-ints), not(facts/is-proven(node)))
+          and(and(not(st/unchecked-ints), not(facts/is-proven(node))), not(elided-arith))
         hold
           needs-add('exception', st)
           needs-add('divide', st)
@@ -3445,7 +3847,12 @@ task kt-call
       sift collection-call(call-callee)
         case some
           link operation
-          back kt-collection(operation, call-args, st, facts)
+          back
+            kt-collection operation
+              call-args
+              is-index-elided(elision-of(st, facts), expression-span(node))
+              st
+              facts
         case none
           save nothing, 0
       # a host string method lowers to TermText
@@ -3557,7 +3964,19 @@ task kt-call
               hold
                 push(rendered, filled-or-array(arg, kind, st, facts))
               miss
-                push(rendered, kt-expr(arg, st, facts))
+                save rendered-arg, kt-expr(arg, st, facts)
+                fork test, and(task-callee, st/bounded-params/has(callee-name))
+                  hold
+                    save bound-map, st/bounded-params/get(callee-name)
+                    fork test, bound-map/has(at)
+                      hold
+                        save req-mask, bound-map/get(at)
+                        save arg-target, kt-expr-target-name(arg)
+                        fork test, kt-has-retroactive-conformance(arg-target, req-mask, facts)
+                          hold
+                            save adapter, kt-adapter-name(req-mask, arg-target)
+                            save rendered-arg, '{adapter}.wrap({rendered-arg})'
+                push(rendered, rendered-arg)
         save at, add(at, 1)
       # a trailing parameter left out still exists in the native signature: its
       # type's empty value
@@ -3789,6 +4208,7 @@ task crossed-at
 task kt-collection
   take op, like collection-op
   take args, like list, like expression
+  take elided-index, like boolean
   take st, like kotlin-state
   take facts, like kotlin-facts
 
@@ -3857,15 +4277,22 @@ task kt-collection
     hold
       save idx-text, arg-at(arg, 0)
       save idx-narrow, 'Math.toIntExact({idx-text})'
-      save idx-proven, false
-      fork test, is-above(args/length, 0)
+      save idx-proven, elided-index
+      fork test, elided-index
         hold
-          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
-          save idx-proven
-            or is-proven-int(get(args, 0), st, facts)
-              and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(op/target)))
+          save idx-narrow, to-int-expr(idx-text)
+        miss
+          fork test, is-above(args/length, 0)
+            hold
+              save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+              save idx-proven
+                or is-proven-int(get(args, 0), st, facts)
+                  and(is-above(st/int-lists/length, 0), has-text(st/int-lists, key-or-empty(op/target)))
       fork test, target-unboxed
         hold
+          fork test, elided-index
+            hold
+              back '{target}.data[{idx-narrow}]'
           fork test, idx-proven
             hold
               back '{target}.getLong({idx-narrow})'
@@ -3880,9 +4307,13 @@ task kt-collection
     hold
       save idx-text, arg-at(arg, 0)
       save idx-narrow, 'Math.toIntExact({idx-text})'
-      fork test, is-above(args/length, 0)
+      fork test, elided-index
         hold
-          save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
+          save idx-narrow, to-int-expr(idx-text)
+        miss
+          fork test, is-above(args/length, 0)
+            hold
+              save idx-narrow, narrow-int-index(get(args, 0), idx-text, st, facts)
       fork test, and(target-unboxed, is-above(args/length, 1))
         hold
           back 'kotlin.run \{ {target}.setLong({idx-narrow}, {long-of(get(args, 1), st, facts)}) \}'
@@ -4972,11 +5403,12 @@ task kt-member
           save inside
             and is-above(st/int-lists/length, 0)
               has-text(st/int-lists, key-or-empty(member-target))
+          save elided-index, is-index-elided(elision-of(st, facts), expression-span(node))
           save index-text, kt-expr(index-node, st, facts)
           save narrowed, index-text
           fork test, is-equal(expression-kind(member-target), 'array')
             hold
-              fork test, or(inside, is-proven-int(index-node, st, facts))
+              fork test, or(or(inside, elided-index), is-proven-int(index-node, st, facts))
                 hold
                   save narrowed, to-int-expr(index-text)
                 miss
@@ -4987,7 +5419,7 @@ task kt-member
             or owned-path(member-target, facts)
               and(is-unequal(target-name, ''), st/unboxed-longs/has(target-name))
             hold
-              fork test, inside
+              fork test, or(inside, elided-index)
                 hold
                   back '{kt-target(member-target, st, facts)}.data[{narrowed}]'
               back '{kt-target(member-target, st, facts)}.getLong({narrowed})'
@@ -5906,48 +6338,7 @@ task kt-statement
           back 'interface {kotlin-pascal(mask-name)}{head-clause}{extends} \{\n{join-texts(method-lines, '\n')}\n{pad(depth)}\}'
       back 'interface {kotlin-pascal(mask-name)}{head-clause}{extends} \{\}'
     case instance
-      link instance-mask
-      link instance-target
-      link instance-methods
-      # JVM primitives and stdlib collections cannot retroactively implement interfaces;
-      # emit Kotlin extension functions delegating to the free implementation helpers
-      save receiver-type, kotlin-primitive(instance-target)
-      fork test, is-equal(instance-target, 'bytes')
-        hold
-          save receiver-type, 'ByteArray'
-      fork test, is-equal(receiver-type, '')
-        hold
-          back ''
-      save ext-lines, make list
-      walk instance-methods
-        take method-name
-        sift impl-fn('{instance-target}:{method-name}', facts)
-          case some
-            link fn
-            sift fn
-              case function
-                link fn-name
-                link fn-params
-                link fn-body
-                link fn-result
-                save rest, make list
-                save call-args, make list
-                push(call-args, 'this')
-                save at, 0
-                walk fn-params
-                  take param
-                  fork test, is-above(at, 0)
-                    hold
-                      save param-spelled, kotlin-camel(param/name)
-                      push(rest, '{param-spelled}: {kotlin-type(param/type, st, facts)}')
-                      push(call-args, param-spelled)
-                  save at, add(at, 1)
-                push ext-lines
-                  'fun {receiver-type}.{kotlin-camel(method-name)}({join-texts(rest, ', ')}): {kotlin-type(fn-result, st, facts)} = {kotlin-camel(fn-name)}({join-texts(call-args, ', ')})'
-              miss save nothing, 0
-          case none
-            save nothing, 0
-      back join-texts(ext-lines, '\n')
+      back kt-instance(node, depth, st, facts)
     case hold
       back ''
     case native
@@ -6411,6 +6802,27 @@ task kt-assign
         hold
           back '{kotlin-camel(target-name)}.setLength(0)'
       save op-text, to-text(assign-op)
+      # inside `walk ... mark parallel`, route indexed writes to an outer slot list
+      # into its thread-safe staging map (`__parSlot*`) under `synchronized(__parLock*)`
+      fork test, and(is-unequal(st/parallel-lock, ''), is-equal(op-text, '='))
+        hold
+          sift assign-target
+            case member
+              link par-target
+              link par-field
+              sift
+                read index
+                case some
+                  save par-slot-name, variable-name-of(par-target)
+                  fork test
+                    and(is-unequal(par-slot-name, ''), st/parallel-slots/has(par-slot-name))
+                    hold
+                      save par-buf, st/parallel-slots/get(par-slot-name)
+                      save par-val, kt-expr(assign-value, st, facts)
+                      back 'kotlin.run \{ val __parVal = {par-val}; synchronized({st/parallel-lock}) \{ {par-buf}[{st/parallel-index}] = __parVal \} \}'
+                case none
+                  save nothing, 0
+            miss save nothing, 0
       # a slot of a list of integers a record owns or an unboxed local TermLongs,
       # written past the generic List signature
       fork test, is-equal(op-text, '=')
@@ -6864,6 +7276,100 @@ task block-mutates-list
         back true
   back false
 
+# Scan a `walk ... mark parallel` body for disjoint outer slot-list writes
+# (`save out/{index}, value`) so each worker turn writes to a thread-safe staging
+# map that commits in index order after `IntStream.range(...).parallel()`.
+task kt-collect-parallel-slots
+  take stmts, like list, like statement
+  take index-name, like text
+  take bag, like kotlin-parallel-slot-bag
+
+  mark private
+
+  mark roam
+
+  fork test, is-equal(index-name, '')
+    hold
+      back
+  walk stmts
+    take stmt
+    sift stmt
+      case assign
+        link a-target
+        link a-op
+        link a-value
+        fork test, is-equal(to-text(a-op), '=')
+          hold
+            sift a-target
+              case member
+                link m-target
+                link m-field
+                sift
+                  read index
+                  case some
+                    link idx-node
+                    fork test, is-equal(variable-name-of(idx-node), index-name)
+                      hold
+                        save slot-name, variable-name-of(m-target)
+                        fork test, and(is-unequal(slot-name, ''), not(bag/seen/has(slot-name)))
+                          hold
+                            save bag/seen/{slot-name}, true
+                            save elem-type, element-of(expression-type(m-target))
+                            push bag/items
+                              make kotlin-parallel-slot
+                                bind name, slot-name
+                                bind target, m-target
+                                bind element-type, elem-type
+                  case none
+                    save nothing, 0
+              miss save nothing, 0
+      case if
+        link if-branches
+        link if-other
+        walk if-branches
+          take branch
+          kt-collect-parallel-slots(branch/body, index-name, bag)
+        sift if-other
+          case some
+            link other
+            kt-collect-parallel-slots(other, index-name, bag)
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-other
+        walk m-cases
+          take arm
+          kt-collect-parallel-slots(arm/body, index-name, bag)
+        sift m-other
+          case some
+            link other
+            kt-collect-parallel-slots(other, index-name, bag)
+          case none
+            save nothing, 0
+      case guard
+        link g-body
+        link g-catch
+        kt-collect-parallel-slots(g-body, index-name, bag)
+        sift g-catch
+          case some
+            link caught
+            kt-collect-parallel-slots(caught/body, index-name, bag)
+          case none
+            save nothing, 0
+      case while
+        link w-cond
+        link w-body
+        kt-collect-parallel-slots(w-body, index-name, bag)
+      case for-each
+        link f-item
+        link f-index
+        link f-iterable
+        link f-body
+        kt-collect-parallel-slots(f-body, index-name, bag)
+      miss save nothing, 0
+
 task kt-for-each
   take node, like statement
   take depth, like number
@@ -6888,9 +7394,99 @@ task kt-for-each
       fork test, is-unequal(label-text, '')
         hold
           save named, '{kotlin-camel(label-text)}@ '
+      save is-parallel, read parallel
+      save walked-name, variable-name-of(iterable)
+      # `walk xs, mark parallel`: run disjoint turns concurrently via JVM
+      # `IntStream.range(...).parallel()` (ForkJoinPool), staging slot writes and
+      # propagating the lowest-index Throwable deterministically.
+      fork test, and(is-parallel, is-equal(st/parallel-lock, ''))
+        hold
+          save n, st/walk-count
+          save st/walk-count, add(n, 1)
+          save items-var, '__parItems{n}'
+          save count-var, '__parCount{n}'
+          save at-var, '__parAt{n}'
+          save lock-var, '__parLock{n}'
+          save err-var, '__parErr{n}'
+          save slot-bag
+            make kotlin-parallel-slot-bag
+              bind seen, text-flags()
+              bind items, make list
+          kt-collect-parallel-slots(body, index-name, slot-bag)
+          save slots, slot-bag/items
+          save slot-map, text-texts()
+          save slot-idx, 0
+          walk slots
+            take slot
+            save slot-map/{slot/name}, '__parSlot{n}_{slot-idx}'
+            save slot-idx, add(slot-idx, 1)
+          save prev-lock, st/parallel-lock
+          save prev-index, st/parallel-index
+          save prev-slots, st/parallel-slots
+          save st/parallel-lock, lock-var
+          save st/parallel-index, at-var
+          save st/parallel-slots, slot-map
+          save par-body, kt-block(body, add(depth, 3), st, facts)
+          save st/parallel-lock, prev-lock
+          save st/parallel-index, prev-index
+          save st/parallel-slots, prev-slots
+          save lines, make list
+          fork test, and(is-unequal(walked-name, ''), st/unboxed-longs/has(walked-name))
+            hold
+              save list-var, kotlin-camel(walked-name)
+              push(lines, 'val {items-var} = {list-var}.data.copyOf({list-var}.count)')
+            miss
+              push(lines, 'val {items-var} = ({kt-expr(iterable, st, facts)}).toList()')
+          push(lines, '{pad(depth)}val {count-var} = {items-var}.size')
+          fork test, is-above(slots/length, 0)
+            hold
+              push(lines, '{pad(depth)}val {lock-var} = Any()')
+          push(lines, '{pad(depth)}val {err-var} = java.util.concurrent.atomic.AtomicReference<Pair<Int, Throwable>?>(null)')
+          save k, 0
+          walk slots
+            take slot
+            save elem-ty, 'Any?'
+            sift slot/element-type
+              case some
+                save elem-ty, kotlin-type(slot/element-type, st, facts)
+              case none
+                save nothing, 0
+            push(lines, '{pad(depth)}val __parSlot{n}_{k} = kotlin.collections.mutableMapOf<Int, {elem-ty}>()')
+            save k, add(k, 1)
+          push(lines, '{pad(depth)}java.util.stream.IntStream.range(0, {count-var}).parallel().forEach \{ {at-var} ->')
+          push(lines, '{pad(add(depth, 1))}try \{')
+          push(lines, '{pad(add(depth, 2))}{named}for (__parOnce{n} in 0 until 1) \{')
+          push(lines, '{pad(add(depth, 3))}val {kotlin-camel(item)} = {items-var}[{at-var}]')
+          fork test, is-unequal(index-name, '')
+            hold
+              push(lines, '{pad(add(depth, 3))}val {kotlin-camel(index-name)} = {at-var}.toLong()')
+          fork test, is-unequal(par-body, '')
+            hold
+              push(lines, par-body)
+          push(lines, '{pad(add(depth, 2))}\}')
+          push(lines, '{pad(add(depth, 1))}\} catch (__parCaught{n}: Throwable) \{')
+          push(lines, '{pad(add(depth, 2))}{err-var}.updateAndGet \{ prev -> if (prev == null || {at-var} \< prev.first) Pair({at-var}, __parCaught{n}) else prev \}')
+          push(lines, '{pad(add(depth, 1))}\}')
+          push(lines, '{pad(depth)}\}')
+          push(lines, '{pad(depth)}{err-var}.get()?.let \{ throw it.second \}')
+          save k, 0
+          walk slots
+            take slot
+            save slot-var, kotlin-camel(slot/name)
+            push(lines, '{pad(depth)}for (__parK{n} in 0 until {count-var}) \{')
+            push(lines, '{pad(add(depth, 1))}if (__parSlot{n}_{k}.containsKey(__parK{n})) \{')
+            push(lines, '{pad(add(depth, 2))}val __parV{n} = __parSlot{n}_{k}.getValue(__parK{n})')
+            fork test, st/unboxed-longs/has(slot/name)
+              hold
+                push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.count) {slot-var}.setLong(__parK{n}, __parV{n}) else {slot-var}.addLong(__parV{n})')
+              miss
+                push(lines, '{pad(add(depth, 2))}if (__parK{n} \< {slot-var}.size) {slot-var}[__parK{n}] = __parV{n} else {slot-var}.add(__parV{n})')
+            push(lines, '{pad(add(depth, 1))}\}')
+            push(lines, '{pad(depth)}\}')
+            save k, add(k, 1)
+          back join-texts(lines, '\n')
       # an unboxed local TermLongs walks its backing `LongArray` directly with zero
       # cast and zero boxing
-      save walked-name, variable-name-of(iterable)
       fork test, and(is-unequal(walked-name, ''), st/unboxed-longs/has(walked-name))
         hold
           save n, st/walk-count
@@ -7294,13 +7890,6 @@ task kt-match
           push arms
             else-arm(match-otherwise, add(depth, 1), ' throw {carrier} ', st, facts)
           back 'val {carrier} = {carrier-expr}\n{pad(depth)}when \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
-      save booleans, is-above(match-cases/length, 0)
-      walk match-cases
-        take arm
-        fork test
-          not(or(is-equal(arm/label, 'true'), is-equal(arm/label, 'false')))
-          hold
-            save booleans, false
       # the subject's type is read through an await (walked-type): a sift straight
       # over an async task's `maybe`
       # answer read no type, so its `none` arm took the class of whichever form last
@@ -7308,9 +7897,10 @@ task kt-match
       # where a `Maybe` is matched, boot-running's rebuild, term-self-host-001-2155,
       # Rust's 2150)
       save subject-type, walked-type(match-subject)
+      save scalar-kind, kind-of(subject-type)
       # a fork case over a TEXT subject: the labels are string values, matched by
       # literal
-      fork test, is-equal(kind-of(subject-type), 'string')
+      fork test, is-equal(scalar-kind, 'string')
         hold
           save arms, make list
           walk match-cases
@@ -7320,6 +7910,24 @@ task kt-match
           push(arms, else-arm(match-otherwise, add(depth, 1), '', st, facts))
           save subject-text, kt-expr(match-subject, st, facts)
           back 'when ({subject-text}) \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+      # a fork case over a NUMBER subject: the labels are Long integer literals
+      fork test, is-equal(scalar-kind, 'number')
+        hold
+          save arms, make list
+          walk match-cases
+            take arm
+            push arms
+              '{pad(add(depth, 1))}{arm/label}L -> \{\n{kt-block(arm/body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+          push(arms, else-arm(match-otherwise, add(depth, 1), '', st, facts))
+          save subject-text, kt-expr(match-subject, st, facts)
+          back 'when ({subject-text}) \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+      save booleans, is-above(match-cases/length, 0)
+      walk match-cases
+        take arm
+        fork test
+          not(or(is-equal(arm/label, 'true'), is-equal(arm/label, 'false')))
+          hold
+            save booleans, false
       # an exhaustive `when` on the sealed type: bind subject to an immutable local
       # `val` whenever it is not a proven-immutable local `val` (mutable `var` and
       # module-level globals break Kotlin smart casts)
@@ -7665,6 +8273,29 @@ task kt-function
         hold
           back ''
       save fn-gens, read generics
+      # Record trait-bounded generic parameter positions so calls passing a
+      # retroactive `wear` target (e.g. `Long`, `String`) wrap via `<Mask>For<Target>.wrap(...)`.
+      save gen-bounds, text-texts()
+      walk fn-gens
+        take generic
+        save g-needs, generic-needs(generic)
+        fork test, is-equal(g-needs/length, 1)
+          hold
+            save gen-bounds/{generic/name}, get(g-needs, 0)
+      fork test, is-above(gen-bounds/keys()/length, 0)
+        hold
+          save bound-at, make hash
+          save p-idx, 0
+          walk fn-params
+            take param
+            save p-named, named-of(param/type)
+            fork test, and(is-unequal(p-named, ''), gen-bounds/has(p-named))
+              hold
+                save bound-at/{p-idx}, gen-bounds/get(p-named)
+            save p-idx, add(p-idx, 1)
+          fork test, is-above(bound-at/keys()/length, 0)
+            hold
+              save st/bounded-params/{fn-name}, bound-at
       save fn-erased-vars, kt-erased-vars-of-fn(fn-gens, fn-params, facts/inspect-forms)
       save erased-param-indices, make hash
       walk fn-params

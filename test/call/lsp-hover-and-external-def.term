@@ -1,0 +1,585 @@
+note 'LSP hover on find imports, load path hover, installed toolchain stdlib discovery, external package and manifest/test jump-to-definition'
+
+load ../support/judging
+  find make-record
+  find empty-record
+  find set-field
+  find read-field
+  find read-at
+  find truth
+
+load ../support/temp
+  find temp-folder
+  find remove-at-exit
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find split, name text-split
+  find starts-with
+  find ends-with
+  find contains, name text-contains
+
+load @term/language-server/language-server
+  find make-language-server
+  find resolve-stdlib-from
+
+load @term/language-server/request-loop
+  find dispatch
+
+dock load
+  load 'node:fs', name test-fs
+  load 'node:path', name test-path
+  load 'node:url', name test-url
+
+bind mkdir-all, take fs-mod, like dynamic
+  take dir, like text
+  like void
+  case node
+    role typescript
+      $fs-mod.mkdirSync($dir, { recursive: true })
+
+bind write-utf8, take fs-mod, like dynamic
+  take path-mod, like dynamic
+  take full, like text
+  take body, like text
+  like void
+  case node
+    role typescript
+      void ($fs-mod.mkdirSync($path-mod.dirname($full), { recursive: true }), $fs-mod.writeFileSync($full, $body, "utf8"))
+
+bind read-utf8, take fs-mod, like dynamic
+  take full, like text
+  like text
+  case node
+    text '$fs-mod.readFileSync($full, "utf8")'
+
+bind real-path, take fs-mod, like dynamic
+  take full, like text
+  like text
+  case node
+    text '$fs-mod.realpathSync($full)'
+
+bind make-symlink, take fs-mod, like dynamic
+  take target, like text
+  take link-path, like text
+  like void
+  case node
+    role typescript
+      $fs-mod.symlinkSync($target, $link-path)
+
+bind file-uri-of, take url-mod, like dynamic
+  take full, like text
+  like text
+  case node
+    text '$url-mod.pathToFileURL($full).href'
+
+bind file-path-of, take url-mod, like dynamic
+  take uri, like text
+  like text
+  case node
+    text '$url-mod.fileURLToPath($uri)'
+
+bind is-null-value, take value, like dynamic
+  like boolean
+  case node
+    text '($value === null || $value === undefined)'
+
+bind hover-markdown-of, take res, like dynamic
+  like text
+  case node
+    role typescript
+      (res_ => { if (!res_ || !res_.contents) return ""; if (typeof res_.contents === "string") return res_.contents; return String(res_.contents.value ?? ""); })($res)
+
+bind diagnostic-error-count, take out, like list, like dynamic
+  like number
+  case node
+    role typescript
+      ($out.reduce((acc_, msg_) => { if (!msg_ || msg_.method !== "textDocument/publishDiagnostics") return acc_; const list_ = msg_.params && Array.isArray(msg_.params.diagnostics) ? msg_.params.diagnostics : []; return acc_ + list_.filter((d_) => Number(d_ && d_.severity) === 1).length; }, 0))
+
+# ---- helpers ----
+
+form id-counter
+  mark shared
+  link next, like number
+
+host ids, make(id-counter, bind(next, 1))
+
+task next-id
+  like number
+
+  save id, ids/next
+  save ids/next, add(id, 1)
+  back id
+
+task maybe-text
+  take given, like maybe, like text
+
+  like text
+
+  sift given
+    case some
+      link found
+      back found
+    case none
+      back ''
+
+task deliver
+  take server, like dynamic
+  take message, like dynamic
+
+  like list, like dynamic
+
+  mark async
+
+  set-field(message, 'jsonrpc', '2.0')
+  back wait dispatch(server, message)
+
+task open-doc
+  take server, like dynamic
+  take uri, like text
+  take body, like text
+
+  like list, like dynamic
+
+  mark async
+
+  save doc-rec
+    make-record
+      make(list, 'uri', uri, 'languageId', 'tree', 'version', 1, 'text', body)
+  back
+    deliver server
+      make-record
+        make(list, 'method', 'textDocument/didOpen', 'params', make-record(make(list, 'textDocument', doc-rec)))
+
+task line-holding
+  take body, like text
+  take needle, like text
+
+  like number
+
+  save idx, 0
+
+  walk text-split(body, '\n')
+    take row
+    fork test, text-contains(row, needle)
+      hold
+        back idx
+    save idx, add(idx, 1)
+  back -1
+
+task line-at-index
+  take body, like text
+  take idx, like number
+
+  like text
+
+  save rows, text-split(body, '\n')
+
+  fork test, and(is-above(idx, -1), is-below(idx, rows/length))
+    hold
+      back rows/{idx}
+  back ''
+
+task place-of
+  take body, like text
+  take line-needle, like text
+  take token-needle, like text
+  take offset, like number, fall 1
+
+  like dynamic
+
+  save row-idx, line-holding(body, line-needle)
+  save row-text, line-at-index(body, row-idx)
+  save col, add(index-of(row-text, token-needle), offset)
+  back make-record(make(list, 'line', row-idx, 'character', col))
+
+task request-result
+  take server, like dynamic
+  take method, like text
+  take params, like dynamic
+
+  like dynamic
+
+  mark async
+
+  save id, next-id()
+  save out
+    deliver server
+      make-record(make(list, 'id', id, 'method', method, 'params', params))
+  walk out
+    take answer, like dynamic
+    fork test, is-equal(read-field(answer, 'id'), id)
+      hold
+        back read-field(answer, 'result')
+  back read-field(empty-record(), 'result')
+
+task hover-at-place
+  take server, like dynamic
+  take uri, like text
+  take pos, like dynamic
+
+  like text
+
+  mark async
+
+  save params
+    make-record
+      make(list, 'textDocument', make-record(make(list, 'uri', uri)), 'position', pos)
+  save res, request-result(server, 'textDocument/hover', params)
+  back hover-markdown-of(res)
+
+task def-at-place
+  take server, like dynamic
+  take uri, like text
+  take pos, like dynamic
+
+  like dynamic
+
+  mark async
+
+  save params
+    make-record
+      make(list, 'textDocument', make-record(make(list, 'uri', uri)), 'position', pos)
+  back request-result(server, 'textDocument/definition', params)
+
+task links-for-uri
+  take server, like dynamic
+  take uri, like text
+
+  like dynamic
+
+  mark async
+
+  save params
+    make-record(make(list, 'textDocument', make-record(make(list, 'uri', uri))))
+  back request-result(server, 'textDocument/documentLink', params)
+
+task loc-uri
+  take loc, like dynamic
+
+  like text
+
+  fork test, is-null-value(loc)
+    hold
+      back ''
+  back read-field(loc, 'uri')
+
+task loc-line
+  take loc, like dynamic
+
+  like number
+
+  fork test, is-null-value(loc)
+    hold
+      back -1
+  back read-field(read-field(read-field(loc, 'range'), 'start'), 'line')
+
+task loc-line-text
+  take loc, like dynamic
+
+  like text
+
+  save uri, loc-uri(loc)
+
+  fork test, not(starts-with(uri, 'file:'))
+    hold
+      back ''
+  save full, file-path-of(test-url, uri)
+  back line-at-index(read-utf8(test-fs, full), loc-line(loc))
+
+task links-have-suffix
+  take links, like dynamic
+  take suffix, like text
+
+  like boolean
+
+  fork test, is-null-value(links)
+    hold
+      back false
+  walk links
+    take each, like dynamic
+    fork test, ends-with(read-field(each, 'target'), suffix)
+      hold
+        back true
+  back false
+
+# ---- standalone project fixture (outside the Term repo) ----
+
+form standalone-fixture
+  mark shared
+  link ready, like boolean
+  link server, like dynamic
+  link root, like text
+  link deck-uri, like text
+  link deck-text, like text
+  link boot-uri, like text
+  link boot-text, like text
+  link boot-errors, like number
+  link test-uri, like text
+  link test-text, like text
+
+host fixture
+  make standalone-fixture
+    bind ready, false
+    bind server, empty-record()
+    bind root, ''
+    bind deck-uri, ''
+    bind deck-text, ''
+    bind boot-uri, ''
+    bind boot-text, ''
+    bind boot-errors, 0
+    bind test-uri, ''
+    bind test-text, ''
+
+task ensure-fixture
+  like standalone-fixture
+
+  mark async
+
+  fork test, fixture/ready
+    hold
+      back fixture
+  save root, real-path(test-fs, remove-at-exit(temp-folder('lsp-hover-ext-')))
+
+  save deck-body
+    text
+      deck @demo/foo1
+        mark '0.1.0'
+        boot ./code/boot
+        test ./test
+        link @acme/kit, mark '0.1.0'
+
+  save kit-deck-body
+    text
+      deck @acme/kit
+        mark '0.1.0'
+
+  save kit-math-body
+    text
+      # Double an integer value.
+      task double
+        take n, like number
+
+        like number
+
+        back multiply(n, 2)
+
+  save basepkg-deck-body
+    text
+      deck @acme/basepkg
+        mark '0.1.0'
+
+  save basepkg-util-body
+    text
+      # Format a numeric label cleanly.
+      task label
+        take count, like number
+
+        like text
+
+        back 'ok'
+
+  save boot-body
+    role code
+      load @term/base/console
+        find log
+        find write, name write-out
+
+      load @acme/kit/math
+        find double
+
+      load @acme/basepkg/util
+        find label
+
+      # Greet a person by name.
+      task greet
+        take name, like text
+
+        like text
+
+        back 'hello, {name}'
+
+      task first-name
+        take full, like text
+
+        like text
+
+        back full
+
+      task run
+        like void
+
+        log(greet('hello'))
+        write-out(label(double(2)))
+
+  save test-body
+    text
+      load ../code/boot
+        find greet
+        find first-name
+
+      test 'greet formats a name'
+        want hold, is-equal greet('ada'), 'hello, ada'
+
+  save deck-file, test-path/join(root, 'deck.term')
+  save boot-file, test-path/join(root, 'code', 'boot.term')
+  save test-file, test-path/join(root, 'test', 'boot.term')
+
+  write-utf8(test-fs, test-path, deck-file, deck-body)
+  write-utf8(test-fs, test-path, test-path/join(root, 'link', '@acme', 'kit', 'deck.term'), kit-deck-body)
+  write-utf8(test-fs, test-path, test-path/join(root, 'link', '@acme', 'kit', 'code', 'math.term'), kit-math-body)
+  write-utf8(test-fs, test-path, test-path/join(root, '.base', '@acme', 'basepkg', 'deck.term'), basepkg-deck-body)
+  write-utf8(test-fs, test-path, test-path/join(root, '.base', '@acme', 'basepkg', 'code', 'util.term'), basepkg-util-body)
+  write-utf8(test-fs, test-path, boot-file, boot-body)
+  write-utf8(test-fs, test-path, test-file, test-body)
+
+  save server, make-language-server(empty-record())
+  save deck-uri, file-uri-of(test-url, deck-file)
+  save boot-uri, file-uri-of(test-url, boot-file)
+  save test-uri, file-uri-of(test-url, test-file)
+
+  open-doc(server, deck-uri, deck-body)
+  save boot-out, open-doc(server, boot-uri, boot-body)
+  open-doc(server, test-uri, test-body)
+
+  save fixture/ready, true
+  save fixture/server, server
+  save fixture/root, root
+  save fixture/deck-uri, deck-uri
+  save fixture/deck-text, deck-body
+  save fixture/boot-uri, boot-uri
+  save fixture/boot-text, boot-body
+  save fixture/boot-errors, diagnostic-error-count(boot-out)
+  save fixture/test-uri, test-uri
+  save fixture/test-text, test-body
+  back fixture
+
+# ---- 1. Standalone project compile health ----
+
+test 'standalone project with interpolated single-quoted string compiles with 0 errors'
+  save fx, ensure-fixture()
+  want hold, is-equal(fx/boot-errors, 0)
+
+# ---- 2. Hover on find imports and load paths ----
+
+test 'hover on log in find log shows signature'
+  save fx, ensure-fixture()
+  save md, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find log', 'log'))
+  want hold, and(text-contains(md, 'log('), text-contains(md, 'message: text'))
+
+test 'hover on aliased find write and alias write-out shows signature, doc comment, and alias'
+  save fx, ensure-fixture()
+  save md-orig, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'find write, name write-out', 'write'))
+  save md-alias, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'find write, name write-out', 'write-out'))
+  want hold, and(text-contains(md-orig, 'write('), and(text-contains(md-orig, 'message: text'), text-contains(md-orig, 'write-out')))
+  want hold, and(text-contains(md-alias, 'write('), text-contains(md-alias, 'no newline'))
+
+test 'hover on @term/base/console load path shows module path, resolved file, and header comment'
+  save fx, ensure-fixture()
+  save md, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'load @term/base/console', '@term/base/console', 6))
+  want hold, and(text-contains(md, '@term/base/console'), and(text-contains(md, 'console.term'), text-contains(md, 'Console output')))
+
+test 'hover on log at call site shows full signature'
+  save fx, ensure-fixture()
+  save md, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'log(greet(', 'log'))
+  want hold, and(text-contains(md, 'log('), text-contains(md, 'message: text'))
+
+test 'hover on find double from link/@acme/kit and find label from .base/@acme/basepkg shows signature and doc'
+  save fx, ensure-fixture()
+  save md-kit, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find double', 'double'))
+  save md-base, hover-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find label', 'label'))
+  want hold, and(text-contains(md-kit, 'double('), text-contains(md-kit, 'Double an integer'))
+  want hold, and(text-contains(md-base, 'label('), text-contains(md-base, 'Format a numeric label'))
+
+# ---- 3. Definition into stdlib and external link/ + .base/ packages ----
+
+test 'definition on @term/base/console opens console.term line 0'
+  save fx, ensure-fixture()
+  save loc, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'load @term/base/console', 'console'))
+  want hold, and(ends-with(loc-uri(loc), 'code/console.term'), is-equal(loc-line(loc), 0))
+
+test 'definition on log in find log jumps to task log in console.term'
+  save fx, ensure-fixture()
+  save loc, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find log', 'log'))
+  want hold, and(ends-with(loc-uri(loc), 'code/console.term'), starts-with(loc-line-text(loc), 'task log'))
+
+test 'definition on write-out alias jumps to task write in console.term'
+  save fx, ensure-fixture()
+  save loc, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'find write, name write-out', 'write-out'))
+  want hold, and(ends-with(loc-uri(loc), 'code/console.term'), starts-with(loc-line-text(loc), 'task write'))
+
+test 'definition on log at call site jumps to task log in console.term'
+  save fx, ensure-fixture()
+  save loc, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'log(greet(', 'log'))
+  want hold, and(ends-with(loc-uri(loc), 'code/console.term'), starts-with(loc-line-text(loc), 'task log'))
+
+test 'definition jumps into external link/@acme/kit and .base/@acme/basepkg packages'
+  save fx, ensure-fixture()
+  save kit-find, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find double', 'double'))
+  save kit-call, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'double(2)', 'double'))
+  save base-find, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, '  find label', 'label'))
+  save base-call, def-at-place(fx/server, fx/boot-uri, place-of(fx/boot-text, 'label(double', 'label'))
+  want hold, and(ends-with(loc-uri(kit-find), 'link/@acme/kit/code/math.term'), starts-with(loc-line-text(kit-find), 'task double'))
+  want hold, and(ends-with(loc-uri(kit-call), 'link/@acme/kit/code/math.term'), starts-with(loc-line-text(kit-call), 'task double'))
+  want hold, and(ends-with(loc-uri(base-find), '.base/@acme/basepkg/code/util.term'), starts-with(loc-line-text(base-find), 'task label'))
+  want hold, and(ends-with(loc-uri(base-call), '.base/@acme/basepkg/code/util.term'), starts-with(loc-line-text(base-call), 'task label'))
+
+# ---- 4. Manifest boot/link/test jumps and test/boot.term jumps ----
+
+test 'deck.term boot ./code/boot jumps to code/boot.term and appears in document links'
+  save fx, ensure-fixture()
+  save boot-loc, def-at-place(fx/server, fx/deck-uri, place-of(fx/deck-text, 'boot ./code/boot', './code/boot', 2))
+  save links, links-for-uri(fx/server, fx/deck-uri)
+  want hold, and(ends-with(loc-uri(boot-loc), 'code/boot.term'), is-equal(loc-line(boot-loc), 0))
+  want hold, and(links-have-suffix(links, 'code/boot.term'), links-have-suffix(links, 'link/@acme/kit/deck.term'))
+
+test 'test/boot.term jumps from ../code/boot, find greet, and greet call into code/boot.term'
+  save fx, ensure-fixture()
+  save path-loc, def-at-place(fx/server, fx/test-uri, place-of(fx/test-text, 'load ../code/boot', '../code/boot', 3))
+  save find-loc, def-at-place(fx/server, fx/test-uri, place-of(fx/test-text, '  find greet', 'greet'))
+  save call-loc, def-at-place(fx/server, fx/test-uri, place-of(fx/test-text, 'is-equal greet(', 'greet'))
+  want hold, and(ends-with(loc-uri(path-loc), 'code/boot.term'), is-equal(loc-line(path-loc), 0))
+  want hold, and(ends-with(loc-uri(find-loc), 'code/boot.term'), starts-with(loc-line-text(find-loc), 'task greet'))
+  want hold, and(ends-with(loc-uri(call-loc), 'code/boot.term'), starts-with(loc-line-text(call-loc), 'task greet'))
+
+# ---- 5. Installed toolchain stdlib cascade (symlink, need.tree, highest semver) ----
+
+test 'resolve-stdlib-from discovers installed toolchain via call/term symlink, need.tree, and highest semver'
+  save fake-home, real-path(test-fs, remove-at-exit(temp-folder('lsp-fake-home-')))
+  save ext-server, '/no-repo/.vscode/extensions/cluesurf.term-code-1.0.4/make/server.js'
+  save ext-url, 'file:///no-repo/.vscode/extensions/cluesurf.term-code-1.0.4/make/server.js'
+
+  save tc, test-path/join(fake-home, '.base', '@term', 'code')
+  save v-old, test-path/join(tc, 'code', '2.10.0', 'term', 'deck', 'base', 'code')
+  save v-mid, test-path/join(tc, 'code', '3.0.4', 'term', 'deck', 'base', 'code')
+  save v-new, test-path/join(tc, 'code', '3.4.0', 'term', 'deck', 'base', 'code')
+  mkdir-all(test-fs, v-old)
+  mkdir-all(test-fs, v-mid)
+  mkdir-all(test-fs, v-new)
+
+  # 1. Without symlink or need.tree -> picks highest semver (3.4.0 over 3.0.4 and 2.10.0)
+  save highest, maybe-text(resolve-stdlib-from(ext-server, ext-url, fake-home, false))
+  want hold, ends-with(highest, 'code/3.4.0/term/deck/base')
+
+  # 2. With need.tree pinning 3.0.4 -> picks 3.0.4
+  save need-body
+    text
+      # Active default version
+      need @term/code, mark '3.0.4'
+  write-utf8(test-fs, test-path, test-path/join(tc, 'need.tree'), need-body)
+  save from-need, maybe-text(resolve-stdlib-from(ext-server, ext-url, fake-home, false))
+  want hold, ends-with(from-need, 'code/3.0.4/term/deck/base')
+
+  # 3. With call/term symlink pointing to 3.4.0/term/bin/term -> symlink wins
+  save bin-file, test-path/join(tc, 'code', '3.4.0', 'term', 'bin', 'term')
+  write-utf8(test-fs, test-path, bin-file, '#!/bin/sh')
+  mkdir-all(test-fs, test-path/join(tc, 'call'))
+  make-symlink(test-fs, '../code/3.4.0/term/bin/term', test-path/join(tc, 'call', 'term'))
+  save from-link, maybe-text(resolve-stdlib-from(ext-server, ext-url, fake-home, false))
+  want hold, ends-with(from-link, 'code/3.4.0/term/deck/base')

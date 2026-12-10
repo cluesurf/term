@@ -98,6 +98,7 @@ load ./node
   find expression
   find statement
   find expression-type
+  find expression-span
   find field-value
   find function-param
   find match-case
@@ -230,6 +231,13 @@ load ./lowered-members
 load ../check/arm
   find arm-locals
   find arm-local
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-statement-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what crosses ----
 form bound-limit
@@ -744,6 +752,12 @@ form rust-state
       like hash
         like number
         like boolean
+  # proof-driven overflow and bounds elision state
+  link elision, like elision-facts
+  link top-elision-constants, like list, like statement
+  # hardware floating-point control-register isolation (MXCSR/FPCR) around native `dock` FFI calls
+  link float-guard-used, like boolean
+  link float-guard-emitted, like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -829,6 +843,121 @@ task new-rust-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind elision, empty-elision-facts()
+      bind top-elision-constants, make list
+      bind float-guard-used, false
+      bind float-guard-emitted, false
+
+# ---- hardware floating-point state isolation for native `dock` FFI ----
+
+task is-dock-ffi-callee
+  take call-callee, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+
+  like boolean
+
+  mark private
+
+  sift call-callee
+    case member
+      save root, root-variable(call-callee)
+      back
+        and and(is-unequal(root, ''), facts/native-aliases/has(root))
+          not(st/local-names/has(root))
+    miss back false
+
+task rust-float-state-guard-definition
+  like text
+
+  back
+    role rust
+      #[allow(dead_code)]
+      struct TermFloatStateGuard {
+          #[cfg(target_arch = "x86_64")]
+          saved_state: u32,
+          #[cfg(target_arch = "aarch64")]
+          saved_state: u64,
+      }
+
+      impl TermFloatStateGuard {
+          #[inline]
+          #[allow(dead_code)]
+          fn enter() -> Self {
+              #[cfg(target_arch = "x86_64")]
+              {
+                  let mut saved_state: u32 = 0;
+                  unsafe {
+                      core::arch::asm!(
+                          "stmxcsr [{}]",
+                          in(reg) &mut saved_state,
+                          options(nostack, preserves_flags),
+                      );
+                  }
+                  Self { saved_state }
+              }
+              #[cfg(target_arch = "aarch64")]
+              {
+                  let saved_state: u64;
+                  unsafe {
+                      core::arch::asm!(
+                          "mrs {}, fpcr",
+                          out(reg) saved_state,
+                          options(nomem, nostack, preserves_flags),
+                      );
+                  }
+                  Self { saved_state }
+              }
+              #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+              {
+                  Self {}
+              }
+          }
+      }
+
+      impl Drop for TermFloatStateGuard {
+          #[inline]
+          fn drop(&mut self) {
+              #[cfg(target_arch = "x86_64")]
+              unsafe {
+                  core::arch::asm!(
+                      "ldmxcsr [{}]",
+                      in(reg) &self.saved_state,
+                      options(nostack, preserves_flags),
+                  );
+              }
+              #[cfg(target_arch = "aarch64")]
+              unsafe {
+                  core::arch::asm!(
+                      "msr fpcr, {}",
+                      in(reg) self.saved_state,
+                      options(nomem, nostack, preserves_flags),
+                  );
+              }
+          }
+      }
+
+task wrap-dock-ffi-call
+  take call-expression, like text
+  take st, like rust-state
+
+  like text
+
+  save st/float-guard-used, true
+  back '\{ let _term_fp_guard = TermFloatStateGuard::enter(); {call-expression} \}'
+
+task append-float-guard-if-needed
+  take emitted, like text
+  take st, like rust-state
+
+  like text
+
+  fork test, and(st/float-guard-used, not(st/float-guard-emitted))
+    hold
+      save st/float-guard-emitted, true
+      save definition, rust-float-state-guard-definition()
+      back '{emitted}\n\n{definition}'
+  back emitted
 
 # ---- zero-cost erasure helpers ----
 task form-erased-vars
@@ -3334,6 +3463,7 @@ task guarded-list-read
 task collection-expr
   take op, like collection-op
   take args, like list, like expression
+  take elided-index, like boolean
   take st, like rust-state
   take facts, like rust-facts
 
@@ -3503,7 +3633,7 @@ task collection-expr
       back '(\{ let __popped = {target}.borrow_mut().pop(); match __popped \{ std::option::Option::Some(__v) => __v, std::option::Option::None => {on-empty} \} \})'
   fork test, is-equal(name, 'set')
     hold
-      fork test, st/unchecked-ints
+      fork test, or(st/unchecked-ints, elided-index)
         hold
           fork test, bind-target
             hold
@@ -3549,7 +3679,7 @@ task collection-expr
       facts
   fork test, or(is-equal(name, 'at'), is-equal(name, 'get'))
     hold
-      fork test, st/unchecked-ints
+      fork test, or(st/unchecked-ints, elided-index)
         hold
           back '{data}[{as-usize(first)}].clone()'
       back guarded-list-read(data, first, '.clone()', st)
@@ -4390,11 +4520,12 @@ task emit-binary
               back '!{check}'
         case none
           save nothing, 0
+      save elided-arith, is-arith-elided(st/elision, expression-span(node))
       save checked, checked-name(op)
       fork test
         and
           and(is-unequal(checked, ''), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number')))
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
@@ -4405,7 +4536,7 @@ task emit-binary
       fork test
         and
           and(or(is-equal(op, '/'), is-equal(op, '%')), and(is-equal(left-kind, 'number'), is-equal(right-kind, 'number')))
-          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(is-safe-divisor(binary-right)))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), and(not(is-safe-divisor(binary-right)), not(elided-arith)))
         hold
           save left, bare(emit-expr(binary-left, st, facts))
           save right, bare(emit-expr(binary-right, st, facts))
@@ -5828,7 +5959,7 @@ task emit-member
               st
               facts
           save idx-expr, emit-expr(index, st, facts)
-          fork test, st/unchecked-ints
+          fork test, or(st/unchecked-ints, is-index-elided(st/elision, expression-span(node)))
             hold
               back '{seen}[{as-usize(idx-expr)}]{suffix}'
           back guarded-list-read(seen, idx-expr, suffix, st)
@@ -6698,7 +6829,7 @@ task emit-unary
       save op, to-text(unary-op)
       fork test
         and and(is-equal(op, '-'), is-equal(kind-of-node(unary-operand), 'number'))
-          not(is-form(unary-operand, 'integer'))
+          and(not(is-form(unary-operand, 'integer')), not(is-arith-elided(st/elision, expression-span(node))))
         hold
           back 'i64::checked_neg({emit-expr(unary-operand, st, facts)}).expect("excess: a number past i64")'
       back '{op}{emit-expr(unary-operand, st, facts)}'
@@ -7371,7 +7502,12 @@ task emit-call
       sift collection-call(call-callee)
         case some
           link operation
-          back collection-expr(operation, call-args, st, facts)
+          back
+            collection-expr operation
+              call-args
+              is-index-elided(st/elision, expression-span(node))
+              st
+              facts
         case none
           save nothing, 0
       # a host string method lowers to Rust's str API
@@ -7745,6 +7881,9 @@ task emit-call
                       unit
                       fresh
               back lend-wrap('({callee})({args})', hoisted, unit, fresh)
+          fork test, is-dock-ffi-callee(call-callee, st, facts)
+            hold
+              back lend-wrap(wrap-dock-ffi-call('{callee}({args})', st), hoisted, unit, fresh)
           back lend-wrap('{callee}({args})', hoisted, unit, fresh)
         miss save nothing, 0
       # a call to a raising task: `?` inside a raising task, labeled break inside a
@@ -11775,6 +11914,44 @@ task emit-match
               depth
               st
               facts
+      # a fork case over a text subject: the labels are string values, matched over
+      # `&str` with a wildcard
+      save scalar-kind, kind-of(walked-type(match-subject))
+      fork test, is-equal(scalar-kind, 'string')
+        hold
+          save arms, make list
+          walk match-cases
+            take branch
+            push arms
+              '{pad(add(depth, 1))}{json-text(branch/label)} => \{\n{emit-block(branch/body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+          save rest, ''
+          sift match-otherwise
+            case some
+              link known
+              save rest
+                '\n{emit-block(known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
+            case none
+              save nothing, 0
+          push(arms, '{pad(add(depth, 1))}_ => \{{rest}\}')
+          back 'match {emit-expr(match-subject, st, facts)}.as_str() \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+      # a fork case over a number subject: the labels are integer literals with a wildcard
+      fork test, is-equal(scalar-kind, 'number')
+        hold
+          save arms, make list
+          walk match-cases
+            take branch
+            push arms
+              '{pad(add(depth, 1))}{branch/label} => \{\n{emit-block(branch/body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+          save rest, ''
+          sift match-otherwise
+            case some
+              link known
+              save rest
+                '\n{emit-block(known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
+            case none
+              save nothing, 0
+          push(arms, '{pad(add(depth, 1))}_ => \{{rest}\}')
+          back 'match {emit-expr(match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
       # a match whose labels are only true and false is a match over a native bool
       fork test, boolean-labels(match-cases)
         hold
@@ -11793,25 +11970,6 @@ task emit-match
                 hold
                   push(arms, '{pad(add(depth, 1))}_ => \{\}')
           back 'match {emit-expr(match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
-      # a fork case over a text subject: the labels are string values, matched over
-      # `&str` with a wildcard
-      fork test, is-equal(kind-of-node(match-subject), 'string')
-        hold
-          save arms, make list
-          walk match-cases
-            take branch
-            push arms
-              '{pad(add(depth, 1))}{json-text(branch/label)} => \{\n{emit-block(branch/body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
-          save rest, ''
-          sift match-otherwise
-            case some
-              link known
-              save rest
-                '\n{emit-block(known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
-            case none
-              save nothing, 0
-          push(arms, '{pad(add(depth, 1))}_ => \{{rest}\}')
-          back 'match {emit-expr(match-subject, st, facts)}.as_str() \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
       # a clone of the subject is matched, unless this match is its last read: then
       # it is matched by value
       save subject-var, variable-name-of(match-subject)
@@ -12112,11 +12270,12 @@ task rust-sees-divergence
           fork test, is-above(match-exception-arms/length, 0)
             hold
               back false
-          save booleans, boolean-labels(match-cases)
-          save text, is-equal(kind-of-node(match-subject), 'string')
+          save scalar-kind, kind-of(walked-type(match-subject))
+          save scalar-open, or(is-equal(scalar-kind, 'string'), is-equal(scalar-kind, 'number'))
+          save booleans, and(not(scalar-open), boolean-labels(match-cases))
           save present, has-otherwise(match-otherwise)
           save wildcard
-            or(text, and(booleans, or(present, is-below(match-cases/length, 2))))
+            or(scalar-open, and(booleans, or(present, is-below(match-cases/length, 2))))
           save every, true
           walk match-cases
             take branch
@@ -12524,6 +12683,10 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
+      save previous-elision, st/elision
+      fork test, is-equal(depth, 0)
+        hold
+          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       # the names this function binds itself shadow a module-level constant of the
       # same name
       save locals, make hash
@@ -12892,12 +13055,17 @@ task emit-function
       save st/cell-vars, previous-cells
       save st/assigned-vars, previous-assigned
       save st/erased-vars, previous-erased-vars
+      save st/elision, previous-elision
       facts/leave-task()
       save async-mark, ''
       fork test, fn-async
         hold
           save async-mark, 'async '
-      back '{async-mark}fn {snake(fn-name)}{generics}({params}){ret} \{\n{body-text}\n{pad(depth)}\}'
+      save emitted, '{async-mark}fn {snake(fn-name)}{generics}({params}){ret} \{\n{body-text}\n{pad(depth)}\}'
+      fork test, is-equal(depth, 0)
+        hold
+          back append-float-guard-if-needed(emitted, st)
+      back emitted
     miss back ''
 
 # ---- a statement ----
@@ -12947,6 +13115,9 @@ task emit-statement
       save st/statement-uses, make hash
   sift node
     case let
+      fork test, is-equal(depth, 0)
+        hold
+          push(st/top-elision-constants, node)
       back emit-let(node, st, facts)
     case assign
       back emit-assign(node, st, facts)
@@ -13126,7 +13297,10 @@ task module-let
       # keeps
       fork test, facts/module-statics/has(let-name)
         hold
-          back 'static {name}: std::sync::LazyLock<{spelled}\> = std::sync::LazyLock::new(|| {emit-expr(let-init, st, facts)});'
+          back
+            append-float-guard-if-needed
+              'static {name}: std::sync::LazyLock<{spelled}\> = std::sync::LazyLock::new(|| {emit-expr(let-init, st, facts)});'
+              st
       # a list of literals that is named somewhere: its items a `const` slice in
       # read-only data, and the thread's list,
       # which its tasks may write, copied from it on the first read
@@ -13151,7 +13325,10 @@ task module-let
                 hold
                   back 'const {name}_ITEMS: &[{literal-item-spelling(first)}] = &[{join-texts(literal-items(array-items, st, facts), ', ')}];\nthread_local! \{ static {name}: {spelled} = std::rc::Rc::new(std::cell::RefCell::new({name}_ITEMS{copied})); \}'
             miss save nothing, 0
-      back 'thread_local! \{ static {name}: {spelled} = {emit-expr(let-init, st, facts)}; \}'
+      back
+        append-float-guard-if-needed
+          'thread_local! \{ static {name}: {spelled} = {emit-expr(let-init, st, facts)}; \}'
+          st
     miss back ''
 
 # a task's copy with plain arithmetic and its proven non-negative divisions

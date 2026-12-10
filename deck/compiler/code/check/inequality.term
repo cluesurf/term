@@ -107,6 +107,9 @@ load ./eliminate
   find proves-in
   find note-uncertified
 
+load ./fast-relational
+  find fast-relational-proves
+
 load ./products
   find fact
   find rational
@@ -1300,6 +1303,25 @@ task combined-linear
 load ../compile/node
   find binary-op
 
+# Fast-path linear relational pre-filter before heavier Fourier-Motzkin / Omega
+# elimination. Only short-circuits on a verified integer proof; undecided or
+# refuted-under-subset goals fall through to `proves-in`.
+task fast-or-proves-in
+  take refine, like refine-state
+  take known, like list, like inequality
+  take goal, like inequality
+
+  like boolean
+
+  mark private
+
+  save fast, fast-relational-proves(known, goal)
+
+  fork test, fast/proved
+    hold
+      back true
+  back proves-in(refine, known, goal)
+
 # ---- what the signs decide ----
 # the facts the signs decide, for every remainder, quotient and extremum atom among
 # these: what is proven comes from
@@ -1324,7 +1346,7 @@ task signed-remainders
       fork test, state/mod-dividends/has(key)
         hold
           fork test
-            proves-in calls/provers/refine
+            fast-or-proves-in calls/provers/refine
               all
               at-least(state/mod-dividends/get(key), zero)
             hold
@@ -1335,13 +1357,13 @@ task signed-remainders
           save kq, scale-linear(m, found/k)
           save slack, constant-linear(subtract(found/k, 1.0))
           fork test
-            proves-in(calls/provers/refine, all, at-least(found/dividend, zero))
+            fast-or-proves-in(calls/provers/refine, all, at-least(found/dividend, zero))
             hold
               push(extra, at-most(kq, found/dividend))
               push(extra, at-most(found/dividend, add-linear(kq, slack)))
             miss
               fork test
-                proves-in(calls/provers/refine, all, at-most(found/dividend, zero))
+                fast-or-proves-in(calls/provers/refine, all, at-most(found/dividend, zero))
                 hold
                   push(extra, at-least(kq, found/dividend))
                   push extra
@@ -1349,13 +1371,13 @@ task signed-remainders
       fork test, state/mod-divisors/has(key)
         hold
           save divisor, state/mod-divisors/get(key)
-          fork test, proves-in(calls/provers/refine, all, at-least(divisor, one))
+          fork test, fast-or-proves-in(calls/provers/refine, all, at-least(divisor, one))
             hold
               push(extra, at-most(m, add-linear(divisor, constant-linear(-1.0))))
               push(extra, at-least(m, add-linear(scale-linear(divisor, -1.0), one)))
             miss
               fork test
-                proves-in calls/provers/refine
+                fast-or-proves-in calls/provers/refine
                   all
                   at-most(divisor, constant-linear(-1.0))
                 hold
@@ -1500,12 +1522,12 @@ task extremum-bounds
         fork test, is-min
           hold
             save both
-              and proves-in(calls/provers/refine, all, at-least(pair/a, bound))
-                proves-in(calls/provers/refine, all, at-least(pair/b, bound))
+              and fast-or-proves-in(calls/provers/refine, all, at-least(pair/a, bound))
+                fast-or-proves-in(calls/provers/refine, all, at-least(pair/b, bound))
           miss
             save both
-              and proves-in(calls/provers/refine, all, at-most(pair/a, bound))
-                proves-in(calls/provers/refine, all, at-most(pair/b, bound))
+              and fast-or-proves-in(calls/provers/refine, all, at-most(pair/a, bound))
+                fast-or-proves-in(calls/provers/refine, all, at-most(pair/b, bound))
         fork test, both
           hold
             fork test, is-min
@@ -2836,14 +2858,6 @@ task goal-provable
           back make unproven
         miss save nothing, 0
     miss save nothing, 0
-  # a nonlinear non-negativity goal holds for every assignment, no assumptions
-  # needed
-  save on-uncertified
-    task
-      note-uncertified(calls/provers/refine)
-  fork test, nonlinear-proves-within(state, calls, expr, on-uncertified)
-    hold
-      back make proven
   sift expr
     case binary
       link op
@@ -2854,9 +2868,41 @@ task goal-provable
           back disequality-provable(state, calls, left-expr, right-expr, available)
         miss save nothing, 0
     miss save nothing, 0
+  # Sub-millisecond linear relational pre-filter (exact intervals, LUF,
+  # difference graph, 2-SAT UTVPI, Kahn acyclic linear peeling) BEFORE heavier
+  # nonlinear / Fourier-Motzkin / product / CAD solvers.
   save side, facts()
+  save goal-read, goal-inequalities(state, calls, expr, side)
+  save integer-expr, not(has-float-expr(expr))
 
-  sift goal-inequalities(state, calls, expr, side)
+  sift goal-read
+    case some
+      link goals
+      fork test, and(integer-expr, is-above(goals/length, 0))
+        hold
+          save known-fast, both-facts(available, side)
+          save all-fast-proved, true
+          walk goals
+            take goal
+            save fast-outcome, fast-relational-proves(known-fast, goal)
+            fork test, not(fast-outcome/proved)
+              hold
+                save all-fast-proved, false
+                halt
+          fork test, all-fast-proved
+            hold
+              back make proven
+    case none
+      save nothing, 0
+  # a nonlinear non-negativity goal holds for every assignment, no assumptions
+  # needed
+  save on-uncertified
+    task
+      note-uncertified(calls/provers/refine)
+  fork test, nonlinear-proves-within(state, calls, expr, on-uncertified)
+    hold
+      back make proven
+  sift goal-read
     case some
       link goals
       save known, both-facts(available, side)
@@ -2864,7 +2910,13 @@ task goal-provable
       save every, true
       walk goals
         take goal
-        fork test, not(proves-in(calls/provers/refine, all, goal))
+        save proved-goal, false
+        fork test, integer-expr
+          hold
+            save proved-goal, fast-or-proves-in(calls/provers/refine, all, goal)
+          miss
+            save proved-goal, proves-in(calls/provers/refine, all, goal)
+        fork test, not(proved-goal)
           hold
             save every, false
             halt
@@ -3157,13 +3209,13 @@ task condition-facts
                   link right
                   save all, both-facts(known, side)
                   fork test
-                    proves-in(calls/provers/refine, all, at-least(left, right))
+                    fast-or-proves-in(calls/provers/refine, all, at-least(left, right))
                     hold
                       push found
                         at-least(left, add-linear(right, constant-linear(1.0)))
                     miss
                       fork test
-                        proves-in(calls/provers/refine, all, at-most(left, right))
+                        fast-or-proves-in(calls/provers/refine, all, at-most(left, right))
                         hold
                           push found
                             at-most(left, add-linear(right, constant-linear(-1.0)))

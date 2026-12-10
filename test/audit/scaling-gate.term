@@ -1,0 +1,326 @@
+note 'end-to-end verification suite for strict 1x -> 8x linear scaling and heap-bytes CI gate (zero O(n^2) escape hatch)'
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/compiler/compile/program-entry
+  find compile-text
+  find emit-typescript
+  find text-request
+
+load @term/test/scaling-gate
+  find scaling-configuration
+  find scale-measurement
+  find expect-linear-work
+  find expect-linear-logarithmic-work
+  find expect-constant-work
+  find expect-linear-bytes
+  find expect-linear-logarithmic-bytes
+  find expect-constant-bytes
+  find default-scaling-configuration
+  find evaluate-scaling-measurements
+  find measure-scaling
+  find generate-linear-program
+  find format-scaling-report
+
+load @term/test/compiler-bench
+  find run-tokenizer-scaling-gate
+  find run-parser-scaling-gate
+  find run-compiler-scaling-gate
+
+# ---- 1. Pure threshold, acceleration, and formatting tests ----
+
+test 'scaling-gate: linear, linear-logarithmic, and constant thresholds enforce exact ratio limits'
+  host linear-configuration
+    default-scaling-configuration('unit:linear', 16, expect-linear-work(), expect-linear-bytes(), false)
+
+  host baseline-sample
+    make scale-measurement
+      bind size, 16
+      bind median-nanoseconds, 100000.0
+      bind median-bytes, 65536.0
+  host preferred-scaled
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 840000.0
+      bind median-bytes, 524288.0
+  host empty-third
+    make scale-measurement
+      bind size, 0
+      bind median-nanoseconds, 0.0
+      bind median-bytes, 0.0
+
+  host preferred-report
+    evaluate-scaling-measurements(linear-configuration, baseline-sample, preferred-scaled, empty-third)
+  want hold, is-equal(preferred-report/passed, true)
+  want hold, is-equal(preferred-report/preferred-met, true)
+  want hold, is-below(preferred-report/time-ratio, 9.0)
+  want hold, is-below(preferred-report/bytes-ratio, 9.0)
+  want hold, is-equal(preferred-report/failure-reason, '')
+
+  # Between preferred (9.0x) and maximum (10.5x): passes but preferred-met is false
+  host borderline-scaled
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 980000.0
+      bind median-bytes, 524288.0
+  host borderline-report
+    evaluate-scaling-measurements(linear-configuration, baseline-sample, borderline-scaled, empty-third)
+  want hold, is-equal(borderline-report/passed, true)
+  want hold, is-equal(borderline-report/preferred-met, false)
+
+  # At or above 10.5x: strictly rejected (zero O(n^2) escape hatch)
+  host failing-scaled
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 1050000.0
+      bind median-bytes, 524288.0
+  host failing-report
+    evaluate-scaling-measurements(linear-configuration, baseline-sample, failing-scaled, empty-third)
+  want hold, is-equal(failing-report/passed, false)
+  want hold, text-contains(failing-report/failure-reason, 'time ratio')
+
+  # Linear-logarithmic allows up to 14.0x, rejects >= 14.0x
+  host logarithmic-configuration
+    default-scaling-configuration('unit:nlogn', 16, expect-linear-logarithmic-work(), expect-linear-logarithmic-bytes(), false)
+  host logarithmic-ok
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 1250000.0
+      bind median-bytes, 700000.0
+  host logarithmic-pass
+    evaluate-scaling-measurements(logarithmic-configuration, baseline-sample, logarithmic-ok, empty-third)
+  want hold, is-equal(logarithmic-pass/passed, true)
+
+  host logarithmic-bad
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 1450000.0
+      bind median-bytes, 700000.0
+  host logarithmic-fail
+    evaluate-scaling-measurements(logarithmic-configuration, baseline-sample, logarithmic-bad, empty-third)
+  want hold, is-equal(logarithmic-fail/passed, false)
+
+  # Constant allows < 2.5x, rejects >= 2.5x
+  host constant-configuration
+    default-scaling-configuration('unit:constant', 16, expect-constant-work(), expect-constant-bytes(), false)
+  host constant-ok
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 180000.0
+      bind median-bytes, 65536.0
+  host constant-pass
+    evaluate-scaling-measurements(constant-configuration, baseline-sample, constant-ok, empty-third)
+  want hold, is-equal(constant-pass/passed, true)
+
+  host constant-bad
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 300000.0
+      bind median-bytes, 65536.0
+  host constant-fail
+    evaluate-scaling-measurements(constant-configuration, baseline-sample, constant-bad, empty-third)
+  want hold, is-equal(constant-fail/passed, false)
+
+test 'scaling-gate: (n, 8n, 64n) acceleration check catches hidden super-linear inflection points'
+  host configuration
+    default-scaling-configuration('unit:inflection', 16, expect-linear-work(), expect-linear-bytes(), true)
+
+  host first-scale
+    make scale-measurement
+      bind size, 16
+      bind median-nanoseconds, 100000.0
+      bind median-bytes, 65536.0
+  host second-scale
+    make scale-measurement
+      bind size, 128
+      bind median-nanoseconds, 400000.0
+      bind median-bytes, 524288.0
+  # 8n/n is 4.0x, 64n/8n is 9.0x (each under 10.5x alone, but acceleration is 2.25x > 1.35x)
+  host inflected-third
+    make scale-measurement
+      bind size, 1024
+      bind median-nanoseconds, 3600000.0
+      bind median-bytes, 4194304.0
+
+  host inflected-report
+    evaluate-scaling-measurements(configuration, first-scale, second-scale, inflected-third)
+  want hold, is-equal(inflected-report/passed, false)
+  want hold, is-above(inflected-report/acceleration-ratio, 1.35)
+  want hold, text-contains(inflected-report/failure-reason, 'acceleration ratio')
+
+  host formatted-fail, format-scaling-report(inflected-report)
+  want hold, text-contains(formatted-fail, '[FAIL] scaling-gate unit:inflection')
+  want hold, text-contains(formatted-fail, '16 -> 128 -> 1024')
+  want hold, text-contains(formatted-fail, 'failure:')
+
+# ---- 2. Positive control: real Term compiler 1x -> 8x scaling ----
+
+test 'scaling-gate: positive control for real Term compile-text scaling linearly from 1x to 8x'
+  # First verify the deterministic generator produces valid, zero-diagnostic .term source
+  host sample-source, generate-linear-program(8)
+  host sample-compiled, compile-text(text-request('scaling-gate-check.term', sample-source))
+  want hold, is-equal(sample-compiled/ok, true)
+  want hold, is-equal(sample-compiled/diagnostics/length, 0)
+  want hold, text-contains(emit-typescript(sample-compiled), 'compute')
+
+  # Measure real Term compile-text across N = 16 -> 8N = 128 via compiler-bench hook
+  host report, run-compiler-scaling-gate(16)
+  want hold, is-equal(report/baseline-size, 16)
+  want hold, is-equal(report/scaled-size, 128)
+  want hold, is-below(report/time-ratio, 10.5)
+  want hold, is-below(report/bytes-ratio, 10.5)
+  want hold, is-equal(report/passed, true)
+
+  host formatted, format-scaling-report(report)
+  want hold, text-contains(formatted, '[PASS] scaling-gate compiler:compile-text')
+  want hold, text-contains(formatted, '16 -> 128')
+
+test 'scaling-gate: positive control for real Term tokenize and parse scaling linearly from 1x to 8x'
+  host tokenize-report, run-tokenizer-scaling-gate(8)
+  want hold, is-equal(tokenize-report/failure-reason, '')
+  want hold, is-equal(tokenize-report/passed, true)
+  want hold, is-below(tokenize-report/time-ratio, 10.5)
+  want hold, is-below(tokenize-report/bytes-ratio, 10.5)
+
+  host parse-report, run-parser-scaling-gate(8)
+  want hold, is-equal(parse-report/failure-reason, '')
+  want hold, is-equal(parse-report/passed, true)
+  want hold, is-below(parse-report/time-ratio, 14.0)
+  want hold, is-below(parse-report/bytes-ratio, 10.5)
+
+# ---- 3. Positive control: O(n) linear algorithm with (n, 8n, 64n) acceleration ----
+
+test 'scaling-gate: positive control for O(n) map-and-sum workload passing time, bytes, and (n, 8n, 64n) acceleration'
+  save linear-workload
+    task
+      take size, like number
+
+      like dynamic
+
+      host mapped, make list
+      save total, 0
+      save index, 0
+
+      walk test
+        hook test, is-below(index, size)
+        hook hold
+          save mixed, add(multiply(index, 3), 1)
+          save step, 0
+          walk test
+            hook test, is-below(step, 64)
+            hook hold
+              save mixed, modulo(add(multiply(mixed, 31), step), 104729)
+              save step, add(step, 1)
+          mapped/push(mixed)
+          save total, add(total, mixed)
+          save index, add(index, 1)
+
+      mapped/push(total)
+      back mapped
+
+  host configuration
+    make scaling-configuration
+      bind name, 'positive:linear-map-sum'
+      bind baseline-size, 256
+      bind work, expect-linear-work()
+      bind bytes, expect-linear-bytes()
+      bind check-acceleration, true
+      bind warmup-trials, 3
+      bind measured-trials, 7
+      bind acceleration-threshold, 1.35
+
+  host report, measure-scaling(configuration, linear-workload)
+  want hold, is-equal(report/baseline-size, 256)
+  want hold, is-equal(report/scaled-size, 2048)
+  want hold, is-equal(report/third-size, 16384)
+  want hold, is-below(report/time-ratio, 10.5)
+  want hold, is-below(report/bytes-ratio, 10.5)
+  want hold, is-below(report/second-time-ratio, 10.5)
+  want hold, is-maximum(report/acceleration-ratio, 1.35)
+  want hold, is-equal(report/passed, true)
+
+# ---- 4. Negative control: intentional O(n^2) time regression MUST FAIL ----
+
+test 'scaling-gate: negative control for intentional O(n^2) double-loop workload deterministically failing time gate'
+  save quadratic-time-workload
+    task
+      take size, like number
+
+      like dynamic
+
+      save accumulator, 0
+      save outer, 0
+
+      walk test
+        hook test, is-below(outer, size)
+        hook hold
+          save inner, 0
+          walk test
+            hook test, is-below(inner, size)
+            hook hold
+              save accumulator, add(accumulator, modulo(add(outer, inner), 97))
+              save inner, add(inner, 1)
+          save outer, add(outer, 1)
+      back accumulator
+
+  host configuration
+    make scaling-configuration
+      bind name, 'negative:quadratic-time'
+      bind baseline-size, 128
+      bind work, expect-linear-work()
+      bind bytes, expect-linear-bytes()
+      bind check-acceleration, false
+      bind warmup-trials, 2
+      bind measured-trials, 5
+      bind acceleration-threshold, 1.35
+
+  host report, measure-scaling(configuration, quadratic-time-workload)
+  want hold, is-equal(report/passed, false)
+  want hold, is-above(report/time-ratio, 10.5)
+  want hold, text-contains(report/failure-reason, 'time ratio')
+
+# ---- 5. Negative control: intentional O(n^2) memory allocator MUST FAIL bytes gate ----
+
+test 'scaling-gate: negative control for intentional O(n^2) memory allocator deterministically failing bytes expectation'
+  save quadratic-memory-workload
+    task
+      take size, like number
+
+      like dynamic
+
+      host grid, make list
+      save outer, 0
+
+      walk test
+        hook test, is-below(outer, size)
+        hook hold
+          host row, make list
+          save inner, 0
+          walk test
+            hook test, is-below(inner, size)
+            hook hold
+              row/push(add(multiply(outer, size), inner))
+              save inner, add(inner, 1)
+          grid/push(row)
+          save outer, add(outer, 1)
+      back grid
+
+  host configuration
+    make scaling-configuration
+      bind name, 'negative:quadratic-memory'
+      bind baseline-size, 64
+      bind work, expect-linear-work()
+      bind bytes, expect-linear-bytes()
+      bind check-acceleration, false
+      bind warmup-trials, 1
+      bind measured-trials, 3
+      bind acceleration-threshold, 1.35
+
+  host report, measure-scaling(configuration, quadratic-memory-workload)
+  want hold, is-equal(report/passed, false)
+  want hold, is-above(report/bytes-ratio, 10.5)
+  want hold, text-contains(report/failure-reason, 'bytes ratio')

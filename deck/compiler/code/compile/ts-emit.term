@@ -54,6 +54,7 @@ load ./node
   find generic-param
   find type-index
   find expression-type
+  find expression-span
   find statement-span
 
 load ./ts-names
@@ -137,6 +138,13 @@ load ./frames
   find raise-frames
   find passes-raise
   find holds-passing-call
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-statement-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what the face hands in ----
 # one bound a loop's guard checks (ir/facts/bounds.ts `BoundCheck`): `base + offset`
@@ -497,6 +505,9 @@ form emit-state
       like hash
         like number
         like boolean
+  # proof-driven overflow and bounds elision state
+  link elision, like elision-facts
+  link top-elision-constants, like list, like statement
 
 task new-emit-state
   take fieldless
@@ -554,6 +565,8 @@ task new-emit-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind elision, empty-elision-facts()
+      bind top-elision-constants, make list
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task ts-is-erased-record-type
@@ -2864,6 +2877,13 @@ task emit-call
             and is-equal(target-kind, 'array')
               or(or(is-equal(member-name, 'get'), is-equal(member-name, 'set')), is-equal(member-name, 'at'))
             hold
+              fork test
+                and is-unequal(member-name, 'set')
+                  is-index-elided(st/elision, expression-span(node))
+                hold
+                  save target-safe, emit-expression(member-target, 0, st, facts)
+                  save index-safe, emit-expression(get(args, 0), 0, st, facts)
+                  back '{target-safe}[{index-safe}]!'
               save st/list-used, true
               save target, emit-expression(member-target, 0, st, facts)
               fork test, is-equal(member-name, 'set')
@@ -3486,12 +3506,18 @@ task emit-member
           fork test, st/hoisted/has(key)
             hold
               back st/hoisted/get(key)
-      # a DYNAMIC segment subscripts; on a list it is the checked read
+      # a DYNAMIC segment subscripts; on a list it is the checked read unless
+      # proven in bounds by proof-elide
       sift member-index
         case some
           link index-node
           fork test, is-equal(target-kind, 'array')
             hold
+              fork test, is-index-elided(st/elision, expression-span(node))
+                hold
+                  save xs-safe, emit-expression(member-target, 0, st, facts)
+                  save index-safe, emit-expression(index-node, 0, st, facts)
+                  back '{xs-safe}[{index-safe}]!'
               save st/list-used, true
               back read-at-node(member-target, index-node, st, facts)
           # A PROP OF A CAUGHT VALUE'S LINK BY ITS NAME (`problem/link/{key}`): the
@@ -3520,6 +3546,10 @@ task emit-member
         hold
           fork test, is-equal(target-kind, 'array')
             hold
+              fork test, is-index-elided(st/elision, expression-span(node))
+                hold
+                  save xs-safe, emit-expression(member-target, 0, st, facts)
+                  back '{xs-safe}[{digits-value(member-name)}]!'
               save st/list-used, true
               save xs, emit-expression(member-target, 0, st, facts)
               back
@@ -3711,9 +3741,10 @@ task emit-binary
       save text, '{left-text} {written-op} {right-text}'
       # an integer quotient truncates toward zero, separates zero-divisor defects from
       # overflow stops, and normalizes `-0` to `0`
+      save elided-arith, is-arith-elided(st/elision, expression-span(node))
       fork test, and(is-equal(op, '/'), integer-division(node))
         hold
-          fork test, or(st/unchecked-ints, facts/is-proven(node))
+          fork test, or(or(st/unchecked-ints, facts/is-proven(node)), elided-arith)
             hold
               save quotient, 'Math.trunc({text}) || 0'
               fork test, is-above(parent, 0)
@@ -3725,7 +3756,7 @@ task emit-binary
       # integer remainder separates zero-divisor defects from overflow and normalizes `-0` to `0`
       fork test, and(is-equal(op, '%'), integer-division(node))
         hold
-          fork test, or(st/unchecked-ints, facts/is-proven(node))
+          fork test, or(or(st/unchecked-ints, facts/is-proven(node)), elided-arith)
             hold
               save remainder, '({text}) || 0'
               fork test, is-above(parent, 0)
@@ -3738,7 +3769,7 @@ task emit-binary
       fork test
         and
           and(or(or(is-equal(op, '+'), is-equal(op, '-')), is-equal(op, '*')), integer-division(node))
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           save st/int-used, true
           back '__termInt({text})'
@@ -3900,6 +3931,9 @@ task emit-statement
 
   sift node
     case let
+      fork test, is-equal(depth, 0)
+        hold
+          push(st/top-elision-constants, node)
       back emit-let(node, st, facts)
     case assign
       back emit-assign(node, st, facts)
@@ -4453,11 +4487,12 @@ task emit-assign
                   save nothing, 0
               fork test, is-equal(op, '=')
                 hold
-                  # inside the guarded copy of a counted loop the slot is proven in
-                  # bounds
+                  # inside the guarded copy of a counted loop or when proof-elide
+                  # proves bounds, the slot write is unchecked
                   fork test
-                    and is-above(st/unchecked-lists/length, 0)
-                      has-text(st/unchecked-lists, key-of-list(slot-target))
+                    or
+                      and(is-above(st/unchecked-lists/length, 0), has-text(st/unchecked-lists, key-of-list(slot-target)))
+                      is-index-elided(st/elision, expression-span(assign-target))
                     hold
                       back '{list}[{at}] = {emit-expression(assign-value, 0, st, facts)}'
                   fork test
@@ -5278,6 +5313,94 @@ task ts-raise-identity
       back identity
     miss back ''
 
+# whether statements contain an unlabeled `break` outside nested loops (so a JS `switch` would hijack it)
+task ts-has-unlabeled-break
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case break
+        link br-label
+        fork test, is-equal(br-label, '')
+          hold
+            back true
+      case if
+        link br-branches
+        link br-otherwise
+        walk br-branches
+          take branch
+          fork test, ts-has-unlabeled-break(branch/body)
+            hold
+              back true
+        sift br-otherwise
+          case some
+            link other
+            fork test, ts-has-unlabeled-break(other)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        walk m-cases
+          take arm
+          fork test, ts-has-unlabeled-break(arm/body)
+            hold
+              back true
+        sift m-otherwise
+          case some
+            link other
+            fork test, ts-has-unlabeled-break(other)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        link g-body
+        link g-catch
+        fork test, ts-has-unlabeled-break(g-body)
+          hold
+            back true
+        sift g-catch
+          case some
+            link caught
+            fork test, ts-has-unlabeled-break(caught/body)
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back false
+
+# whether an arm's final statement leaves the switch on its own (`return`, `throw`, or `continue`)
+task ts-arm-exits
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(body/length, 0)
+    hold
+      back false
+  save last, get(body, subtract(body/length, 1))
+
+  sift last
+    case return
+      back true
+    case throw
+      back true
+    case continue
+      back true
+    miss back false
+
 task emit-match
   take node, like statement
   take depth, like number
@@ -5465,18 +5588,34 @@ task emit-match
           back out
       # THE SUBJECT IS EVALUATED ONCE, and a subject that is not already a NAME is
       # bound to one first
+      save match-subject-type, expression-type(match-subject)
+      sift match-subject
+        case await
+          link awaited-subject
+          sift match-subject-type
+            case none
+              save match-subject-type, expression-type(awaited-subject)
+            case some
+              save nothing, 0
+        miss save nothing, 0
+      save subject-kind, kind-of(match-subject-type)
+      save is-scalar-kind
+        or is-equal(subject-kind, 'string')
+          or(is-equal(subject-kind, 'number'), is-equal(subject-kind, 'boolean'))
       save is-name, is-dotted-name(raw)
       save root, root-text(raw)
       save shadowed, false
-      walk match-cases
-        take arm
-        walk
-          arm-locals field-names(case-fields(arm/label, match-subject, facts))
-            arm-binds(arm)
-          take pair
-          fork test, is-equal(to-camel(pair/local), root)
-            hold
-              save shadowed, true
+      fork test, not(is-scalar-kind)
+        hold
+          walk match-cases
+            take arm
+            walk
+              arm-locals field-names(case-fields(arm/label, match-subject, facts))
+                arm-binds(arm)
+              take pair
+              fork test, is-equal(to-camel(pair/local), root)
+                hold
+                  save shadowed, true
       save held, ''
       fork test, or(not(is-name), shadowed)
         hold
@@ -5489,6 +5628,84 @@ task emit-match
       walk match-cases
         take arm
         push(labels, arm/label)
+      # scalar text or number literal match: emit clean `switch` (falling back to
+      # `if`/`else if` only when an arm contains an unlabeled loop `break`)
+      fork test
+        and is-above(labels/length, 0)
+          or(is-equal(subject-kind, 'string'), is-equal(subject-kind, 'number'))
+        hold
+          save use-if, false
+          walk match-cases
+            take arm
+            fork test, ts-has-unlabeled-break(arm/body)
+              hold
+                save use-if, true
+          sift match-otherwise
+            case some
+              link other-check
+              fork test, ts-has-unlabeled-break(other-check)
+                hold
+                  save use-if, true
+            case none
+              save nothing, 0
+          save is-num, is-equal(subject-kind, 'number')
+          fork test, use-if
+            hold
+              save out, ''
+              save at, 0
+              walk match-cases
+                take arm
+                save case-lit, json-quote(arm/label)
+                fork test, is-num
+                  hold
+                    save case-lit, arm/label
+                save opener, ''
+                fork test, is-above(at, 0)
+                  hold
+                    save opener, ' else '
+                save out
+                  '{out}{opener}if ({subject} === {case-lit}) {emit-block(arm/body, depth, st, facts)}'
+                save at, add(at, 1)
+              sift match-otherwise
+                case some
+                  link other
+                  save out, '{out} else {emit-block(other, depth, st, facts)}'
+                case none
+                  save nothing, 0
+              back wrap-held(out, held, raw, depth)
+          save switch-arms, make list
+          save arm-body-pad, pad(add(depth, 2))
+          walk match-cases
+            take arm
+            save case-lit, json-quote(arm/label)
+            fork test, is-num
+              hold
+                save case-lit, arm/label
+            save arm-lines, statement-lines(arm/body, add(depth, 1), st, facts)
+            fork test, not(ts-arm-exits(arm/body))
+              hold
+                push(arm-lines, '{arm-body-pad}break')
+            fork test, is-equal(arm-lines/length, 0)
+              hold
+                push(switch-arms, '{inner-pad}case {case-lit}: \{\}')
+              miss
+                push switch-arms
+                  '{inner-pad}case {case-lit}: \{\n{join-texts(arm-lines, '\n')}\n{inner-pad}\}'
+          sift match-otherwise
+            case some
+              link other
+              save def-lines, statement-lines(other, add(depth, 1), st, facts)
+              fork test, is-equal(def-lines/length, 0)
+                hold
+                  push(switch-arms, '{inner-pad}default: \{\}')
+                miss
+                  push switch-arms
+                    '{inner-pad}default: \{\n{join-texts(def-lines, '\n')}\n{inner-pad}\}'
+            case none
+              save nothing, 0
+          save out
+            'switch ({subject}) \{\n{join-texts(switch-arms, '\n')}\n{pad(depth)}\}'
+          back wrap-held(out, held, raw, depth)
       save booleans, is-above(labels/length, 0)
       walk labels
         take label
@@ -5887,6 +6104,10 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
+      save previous-elision, st/elision
+      fork test, is-equal(depth, 0)
+        hold
+          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       save previous, st/assigned-names
       save assigned, collect-assigned(fn-body)
       # a root a self store rebuilds is assigned (decision 115 2b)
@@ -6077,6 +6298,7 @@ task emit-function
       save st/current-fn, previous-fn
       save st/carrier-locals, previous-carriers
       save st/erased-vars, previous-erased-vars
+      save st/elision, previous-elision
       back out
     miss back ''
 
