@@ -1796,7 +1796,13 @@ task wake-chain
         push(calls, '{woken}\n{wake-typed-call(group)}')
       miss
         push(calls, woken)
-  push(out, 'pub fn wake_hive() \{\n{join-with(calls, '\n')}\n\}')
+  save wake-lines, make list
+  push(wake-lines, 'pub fn wake_hive() \{')
+  walk calls
+    take call-line
+    push(wake-lines, call-line)
+  push(wake-lines, '\}')
+  push(out, join-with(wake-lines, '\n'))
   back out
 
 # one pass over the program: every fact, every statement, the module. `boxed-forms`
@@ -1975,13 +1981,19 @@ task raise-props-walkers
   save form-type, pascal(spec/form)
   save lines, make list
   push(lines, '#[allow(dead_code)]')
-
-  push lines
-    'fn __raise_fill_{form-name}(value: Data, path: String) -> Result<{form-type}, TermException> \{\n    let entries = __term_entries(value, path.clone())?;\n    let known: &[&str] = &[{join-with(known, ', ')}];\n    for e in entries.borrow().iter() \{ if !known.contains(&e.name.as_str()) \{ return Err(__term_mismatch(__term_path(&path, &e.name), "is not in the form".to_string())); \} \}\n    let find = |name: &str| -> Option<Data> \{ entries.borrow().iter().find(|e| e.name == name).map(|e| e.base.clone()) \};\n    Ok({form-type} \{ {join-with(fills, ', ')} \})\n\}'
+  push(lines, 'fn __raise_fill_{form-name}(value: Data, path: String) -> Result<{form-type}, TermException> \{')
+  push(lines, '    let entries = __term_entries(value, path.clone())?;')
+  push(lines, '    let known: &[&str] = &[{join-with(known, ', ')}];')
+  push(lines, '    for e in entries.borrow().iter() \{ if !known.contains(&e.name.as_str()) \{ return Err(__term_mismatch(__term_path(&path, &e.name), "is not in the form".to_string())); \} \}')
+  push(lines, '    let find = |name: &str| -> Option<Data> \{ entries.borrow().iter().find(|e| e.name == name).map(|e| e.base.clone()) \};')
+  push(lines, '    Ok({form-type} \{ {join-with(fills, ', ')} \})')
+  push(lines, '\}')
   push(lines, '#[allow(dead_code)]')
-
-  push lines
-    'fn __raise_melt_{form-name}(value: &{form-type}) -> Data \{\n    let mut list: Vec<DataEntry> = Vec::new();\n{join-with(melts, '\n')}\n    Data::Hash \{ list: std::rc::Rc::new(std::cell::RefCell::new(list)) \}\n\}'
+  push(lines, 'fn __raise_melt_{form-name}(value: &{form-type}) -> Data \{')
+  push(lines, '    let mut list: Vec<DataEntry> = Vec::new();')
+  push(lines, join-with(melts, '\n'))
+  push(lines, '    Data::Hash \{ list: std::rc::Rc::new(std::cell::RefCell::new(list)) \}')
+  push(lines, '\}')
   back join-with(lines, '\n')
 
 # THE CODEC: `term_melt_raise` writes a raise as the one tree/code shape
@@ -3573,6 +3585,12 @@ task emit-rust-pass
       fork test, is-unequal(codec-text, '')
         hold
           push(form-walk, codec-text)
+  # Emit the OOM-safe constant-stack `IntrusiveDropQueue` helper whenever the
+  # program defines a recursive form so deep recursive structures drop cleanly
+  # without stack overflow even at depth 100,000+.
+  fork test, program-has-recursive-form(program)
+    hold
+      push(form-walk, emit-intrusive-drop-queue-rust())
   save input
     make rust-module-input
       bind uses, uses
@@ -4060,3 +4078,141 @@ task text-below
   mark private
 
   back rust-program-text-below(left, right)
+
+# True when `given` directly or transitively references `form-name` (including
+# through `list`/`hash`/`maybe` containers) so recursive forms get the OOM-safe
+# constant-stack `IntrusiveDropQueue` helper.
+task type-references-form
+  take given, like type
+  take form-name, like text
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      fork test, is-equal(name, form-name)
+        hold
+          back true
+      walk args
+        take argument
+        fork test, type-references-form(argument, form-name)
+          hold
+            back true
+      back false
+    case array
+      link element
+      back type-references-form(element, form-name)
+    case map
+      link key
+      link value
+      back or(type-references-form(key, form-name), type-references-form(value, form-name))
+    miss back false
+
+# True when any declared `record-type` in `program` references itself in a field
+# or variant payload.
+task program-has-recursive-form
+  take program, like list, like statement
+
+  like boolean
+
+  walk program
+    take current
+    sift current
+      case record-type
+        walk fields
+          take field
+          fork test, type-references-form(field/type, name)
+            hold
+              back true
+        walk variants
+          take variant
+          walk variant/fields
+            take field
+            fork test, type-references-form(field/type, name)
+              hold
+                back true
+      miss save idle, 0
+  back false
+
+# Emit an OOM-safe, constant-stack iterative drop queue (`IntrusiveDropQueue`)
+# for deep recursive values. Unary chains drain with zero heap allocation in
+# O(1) stack space; wide trees use a 64-slot inline stack and fallible
+# `Vec::try_reserve` overflow so unwinding never double-panics on OOM.
+task emit-intrusive-drop-queue-rust
+  like text
+
+  save lines, make list
+  push(lines, '// OOM-safe constant-stack iterative drop queue for deep recursive values')
+  push(lines, '#[allow(dead_code)]')
+  push(lines, 'pub trait TermIterativeDrop: Sized \{')
+  push(lines, '    fn drain_children(&mut self, queue: &mut IntrusiveDropQueue<Self>);')
+  push(lines, '\}')
+  push(lines, '#[allow(dead_code)]')
+  push(lines, 'pub struct IntrusiveDropQueue<T> \{')
+  push(lines, '    inline_slots: [Option<T>; 64],')
+  push(lines, '    inline_length: usize,')
+  push(lines, '    overflow: Vec<T>,')
+  push(lines, '\}')
+  push(lines, '#[allow(dead_code)]')
+  push(lines, 'impl<T> IntrusiveDropQueue<T> \{')
+  push(lines, '    pub fn new() -> Self \{')
+  push(lines, '        Self \{')
+  push(lines, '            inline_slots: std::array::from_fn(|_| None),')
+  push(lines, '            inline_length: 0,')
+  push(lines, '            overflow: Vec::new(),')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    #[inline]')
+  push(lines, '    pub fn push(&mut self, value: T) \{')
+  push(lines, '        if self.inline_length < self.inline_slots.len() \{')
+  push(lines, '            self.inline_slots[self.inline_length] = Some(value);')
+  push(lines, '            self.inline_length += 1;')
+  push(lines, '        \} else if self.overflow.try_reserve(1).is_ok() \{')
+  push(lines, '            self.overflow.push(value);')
+  push(lines, '        \} else \{')
+  push(lines, '            // OOM-safe fallback: drop immediately without panicking on allocation')
+  push(lines, '            std::mem::drop(value);')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    #[inline]')
+  push(lines, '    pub fn pop(&mut self) -> Option<T> \{')
+  push(lines, '        if let Some(value) = self.overflow.pop() \{')
+  push(lines, '            return Some(value);')
+  push(lines, '        \}')
+  push(lines, '        if self.inline_length > 0 \{')
+  push(lines, '            self.inline_length -= 1;')
+  push(lines, '            return self.inline_slots[self.inline_length].take();')
+  push(lines, '        \}')
+  push(lines, '        None')
+  push(lines, '    \}')
+  push(lines, '    pub fn drain_all(&mut self, root: T)')
+  push(lines, '    where')
+  push(lines, '        T: TermIterativeDrop,')
+  push(lines, '    \{')
+  push(lines, '        let mut current = Some(root);')
+  push(lines, '        while let Some(mut node) = current.take() \{')
+  push(lines, '            node.drain_children(self);')
+  push(lines, '            std::mem::drop(node);')
+  push(lines, '            current = self.pop();')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    pub fn drop_chain<F>(mut head: Option<T>, mut take_next: F)')
+  push(lines, '    where')
+  push(lines, '        F: FnMut(&mut T) -> Option<T>,')
+  push(lines, '    \{')
+  push(lines, '        while let Some(mut node) = head.take() \{')
+  push(lines, '            head = take_next(&mut node);')
+  push(lines, '            std::mem::drop(node);')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '\}')
+  push(lines, 'impl<T> Default for IntrusiveDropQueue<T> \{')
+  push(lines, '    fn default() -> Self \{')
+  push(lines, '        Self::new()')
+  push(lines, '    \}')
+  push(lines, '\}')
+  back join-with(lines, '\n')

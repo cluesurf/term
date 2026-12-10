@@ -32,7 +32,11 @@
 load @term/base/list
   find list
   find get
+  find join
   find sort
+
+load @term/base/text
+  find replace-all
 
 load @term/base/maybe
   find maybe
@@ -271,3 +275,307 @@ task parallel-facts
     push(out, fact-of(one, get(raise-lists, at), variant-fields))
     save at, add(at, 1)
   back out
+
+# ---- Adaptive 1 ms CPU fork spilling & multi-backend parallel lowering ----
+# Tiny parallel walks run inline without thread-dispatch overhead, spilling
+# remaining work onto worker threads only once elapsed inline work crosses the
+# configured threshold (default 1,000 microseconds = 1 ms).
+form parallel-spill-policy
+  link spill-threshold-microseconds, like number
+  link inline-batch-size, like number
+  link minimum-parallel-items, like number
+  link maximum-workers, like number
+
+form parallel-target
+  mark text
+  case rust
+    text 'rust'
+  case typescript
+    text 'typescript'
+  case swift
+    text 'swift'
+  case kotlin
+    text 'kotlin'
+
+task default-parallel-spill-policy
+  like parallel-spill-policy
+
+  back
+    make parallel-spill-policy
+      bind spill-threshold-microseconds, 1000
+      bind inline-batch-size, 16
+      bind minimum-parallel-items, 2
+      bind maximum-workers, 0
+
+task should-spill-parallel-work
+  take item-count, like number
+  take elapsed-microseconds, like number
+  take policy, like parallel-spill-policy
+
+  like boolean
+
+  fork test, is-below(item-count, policy/minimum-parallel-items)
+    hold
+      back false
+  back is-minimum(elapsed-microseconds, policy/spill-threshold-microseconds)
+
+task parallel-identifier
+  take key, like text
+
+  like text
+
+  mark private
+
+  save clean, replace-all(key, '#', '_')
+  save clean, replace-all(clean, '-', '_')
+  back clean
+
+# Emit adaptive 1 ms spill + real Swift `DispatchQueue.concurrentPerform` lowering.
+task emit-swift-parallel-dispatch
+  take fact, like parallel-walk-fact
+  take policy, like parallel-spill-policy
+
+  like text
+
+  save identifier, parallel-identifier(fact/key)
+  save threshold-nanoseconds, multiply(policy/spill-threshold-microseconds, 1000)
+  save lines, make list
+  push(lines, '// Adaptive 1 ms spill + DispatchQueue.concurrentPerform for {fact/key}')
+  push(lines, 'func termParallelWalk_{identifier}<Item, Output>(_ items: [Item], turn: @escaping (Item, Int) throws -> Output) throws -> [Output] \{')
+  push(lines, '    let totalCount = items.count')
+  push(lines, '    if totalCount == 0 \{ return [] \}')
+  push(lines, '    var results = Array<Output?>(repeating: nil, count: totalCount)')
+  push(lines, '    let spillThresholdNanoseconds: UInt64 = {threshold-nanoseconds}')
+  push(lines, '    let inlineBatchSize = {policy/inline-batch-size}')
+  push(lines, '    let minimumParallelItems = {policy/minimum-parallel-items}')
+  push(lines, '    let startNanoseconds = DispatchTime.now().uptimeNanoseconds')
+  push(lines, '    var cursor = 0')
+  push(lines, '    while cursor < totalCount \{')
+  push(lines, '        results[cursor] = try turn(items[cursor], cursor)')
+  push(lines, '        cursor += 1')
+  push(lines, '        let remaining = totalCount - cursor')
+  push(lines, '        if remaining >= minimumParallelItems && (cursor % inlineBatchSize == 0) \{')
+  push(lines, '            let elapsed = DispatchTime.now().uptimeNanoseconds - startNanoseconds')
+  push(lines, '            if elapsed >= spillThresholdNanoseconds \{ break \}')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    if cursor < totalCount \{')
+  push(lines, '        let remaining = totalCount - cursor')
+  push(lines, '        let detectedWorkers = max(1, ProcessInfo.processInfo.activeProcessorCount)')
+  push(lines, '        let configuredMaximum = {policy/maximum-workers}')
+  push(lines, '        let workerCount = min(remaining, configuredMaximum > 0 ? configuredMaximum : detectedWorkers)')
+  push(lines, '        let lock = NSLock()')
+  push(lines, '        var nextIndex = cursor')
+  push(lines, '        var earliestErrorIndex = totalCount')
+  push(lines, '        var earliestError: Error? = nil')
+  push(lines, '        DispatchQueue.concurrentPerform(iterations: workerCount) \{ _ in')
+  push(lines, '            while true \{')
+  push(lines, '                lock.lock()')
+  push(lines, '                if nextIndex >= totalCount || nextIndex >= earliestErrorIndex \{')
+  push(lines, '                    lock.unlock()')
+  push(lines, '                    break')
+  push(lines, '                \}')
+  push(lines, '                let index = nextIndex')
+  push(lines, '                nextIndex += 1')
+  push(lines, '                lock.unlock()')
+  push(lines, '                do \{')
+  push(lines, '                    let value = try turn(items[index], index)')
+  push(lines, '                    lock.lock()')
+  push(lines, '                    results[index] = value')
+  push(lines, '                    lock.unlock()')
+  push(lines, '                \} catch \{')
+  push(lines, '                    lock.lock()')
+  push(lines, '                    if index < earliestErrorIndex \{')
+  push(lines, '                        earliestErrorIndex = index')
+  push(lines, '                        earliestError = error')
+  push(lines, '                    \}')
+  push(lines, '                    lock.unlock()')
+  push(lines, '                \}')
+  push(lines, '            \}')
+  push(lines, '        \}')
+  push(lines, '        if let raised = earliestError \{ throw raised \}')
+  push(lines, '    \}')
+  push(lines, '    return results.map \{ $0! \}')
+  push(lines, '\}')
+  back join(lines, '\n')
+
+# Emit adaptive 1 ms spill + real Kotlin `ForkJoinPool` (`invokeAll`) lowering.
+task emit-kotlin-parallel-dispatch
+  take fact, like parallel-walk-fact
+  take policy, like parallel-spill-policy
+
+  like text
+
+  save identifier, parallel-identifier(fact/key)
+  save threshold-nanoseconds, multiply(policy/spill-threshold-microseconds, 1000)
+  save lines, make list
+  push(lines, '// Adaptive 1 ms spill + ForkJoinPool for {fact/key}')
+  push(lines, 'fun <Item, Output> termParallelWalk_{identifier}(items: List<Item>, turn: (Item, Int) -> Output): List<Output> \{')
+  push(lines, '    val totalCount = items.size')
+  push(lines, '    if (totalCount == 0) return emptyList()')
+  push(lines, '    val results = arrayOfNulls<Any?>(totalCount)')
+  push(lines, '    val spillThresholdNanoseconds = {threshold-nanoseconds}L')
+  push(lines, '    val inlineBatchSize = {policy/inline-batch-size}')
+  push(lines, '    val minimumParallelItems = {policy/minimum-parallel-items}')
+  push(lines, '    val startNanoseconds = System.nanoTime()')
+  push(lines, '    var cursor = 0')
+  push(lines, '    while (cursor < totalCount) \{')
+  push(lines, '        results[cursor] = turn(items[cursor], cursor)')
+  push(lines, '        cursor += 1')
+  push(lines, '        val remaining = totalCount - cursor')
+  push(lines, '        if (remaining >= minimumParallelItems && cursor % inlineBatchSize == 0) \{')
+  push(lines, '            val elapsed = System.nanoTime() - startNanoseconds')
+  push(lines, '            if (elapsed >= spillThresholdNanoseconds) break')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    if (cursor < totalCount) \{')
+  push(lines, '        val remaining = totalCount - cursor')
+  push(lines, '        val configuredMaximum = {policy/maximum-workers}')
+  push(lines, '        val pool = if (configuredMaximum > 0) java.util.concurrent.ForkJoinPool(configuredMaximum) else java.util.concurrent.ForkJoinPool.commonPool()')
+  push(lines, '        val workerCount = kotlin.math.min(remaining, kotlin.math.max(1, pool.parallelism))')
+  push(lines, '        val nextIndex = java.util.concurrent.atomic.AtomicInteger(cursor)')
+  push(lines, '        val earliestErrorIndex = java.util.concurrent.atomic.AtomicInteger(totalCount)')
+  push(lines, '        val earliestError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)')
+  push(lines, '        val tasks = List(workerCount) \{')
+  push(lines, '            java.util.concurrent.Callable<Unit> \{')
+  push(lines, '                while (true) \{')
+  push(lines, '                    val index = nextIndex.getAndIncrement()')
+  push(lines, '                    if (index >= totalCount || index >= earliestErrorIndex.get()) break')
+  push(lines, '                    try \{')
+  push(lines, '                        results[index] = turn(items[index], index)')
+  push(lines, '                    \} catch (raised: Throwable) \{')
+  push(lines, '                        val previous = earliestErrorIndex.getAndUpdate \{ current -> if (index < current) index else current \}')
+  push(lines, '                        if (index < previous) earliestError.set(raised)')
+  push(lines, '                    \}')
+  push(lines, '                \}')
+  push(lines, '            \}')
+  push(lines, '        \}')
+  push(lines, '        try \{')
+  push(lines, '            pool.invokeAll(tasks)')
+  push(lines, '        \} finally \{')
+  push(lines, '            if (configuredMaximum > 0) pool.shutdown()')
+  push(lines, '        \}')
+  push(lines, '        earliestError.get()?.let \{ throw it \}')
+  push(lines, '    \}')
+  push(lines, '    @Suppress("UNCHECKED_CAST")')
+  push(lines, '    return results.map \{ it as Output \}')
+  push(lines, '\}')
+  back join(lines, '\n')
+
+# Emit adaptive 1 ms spill + `std::thread::scope` work-stealing lowering for Rust.
+task emit-rust-parallel-dispatch
+  take fact, like parallel-walk-fact
+  take policy, like parallel-spill-policy
+
+  like text
+
+  save identifier, parallel-identifier(fact/key)
+  save lines, make list
+  push(lines, '// Adaptive 1 ms spill + std::thread::scope for {fact/key}')
+  push(lines, '#[allow(dead_code)]')
+  push(lines, 'pub fn term_parallel_walk_{identifier}<Item: Sync, Output: Send, E: Send, F: Fn(&Item, usize) -> Result<Output, E> + Sync>(items: &[Item], turn: F) -> Result<Vec<Output>, E> \{')
+  push(lines, '    let total_count = items.len();')
+  push(lines, '    if total_count == 0 \{ return Ok(Vec::new()); \}')
+  push(lines, '    let mut results: Vec<Option<Output>> = (0..total_count).map(|_| None).collect();')
+  push(lines, '    let spill_threshold_microseconds: u128 = {policy/spill-threshold-microseconds};')
+  push(lines, '    let inline_batch_size: usize = {policy/inline-batch-size};')
+  push(lines, '    let minimum_parallel_items: usize = {policy/minimum-parallel-items};')
+  push(lines, '    let started = std::time::Instant::now();')
+  push(lines, '    let mut cursor: usize = 0;')
+  push(lines, '    while cursor < total_count \{')
+  push(lines, '        results[cursor] = Some(turn(&items[cursor], cursor)?);')
+  push(lines, '        cursor += 1;')
+  push(lines, '        let remaining = total_count - cursor;')
+  push(lines, '        if remaining >= minimum_parallel_items && cursor % inline_batch_size == 0 && started.elapsed().as_micros() >= spill_threshold_microseconds \{')
+  push(lines, '            break;')
+  push(lines, '        \}')
+  push(lines, '    \}')
+  push(lines, '    if cursor < total_count \{')
+  push(lines, '        let remaining = total_count - cursor;')
+  push(lines, '        let detected = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);')
+  push(lines, '        let configured_maximum: usize = {policy/maximum-workers};')
+  push(lines, '        let worker_count = remaining.min(if configured_maximum > 0 \{ configured_maximum \} else \{ detected \});')
+  push(lines, '        let next_index = std::sync::atomic::AtomicUsize::new(cursor);')
+  push(lines, '        let stop_index = std::sync::atomic::AtomicUsize::new(total_count);')
+  push(lines, '        let shared_results = std::sync::Mutex::new(results);')
+  push(lines, '        let first_error: std::sync::Mutex<Option<(usize, E)>> = std::sync::Mutex::new(None);')
+  push(lines, '        std::thread::scope(|scope| \{')
+  push(lines, '            for _ in 0..worker_count \{')
+  push(lines, '                scope.spawn(|| \{')
+  push(lines, '                    loop \{')
+  push(lines, '                        let index = next_index.fetch_add(1, std::sync::atomic::Ordering::Relaxed);')
+  push(lines, '                        if index >= total_count || index >= stop_index.load(std::sync::atomic::Ordering::Acquire) \{ break; \}')
+  push(lines, '                        match turn(&items[index], index) \{')
+  push(lines, '                            Ok(value) => \{ shared_results.lock().unwrap()[index] = Some(value); \}')
+  push(lines, '                            Err(error) => \{')
+  push(lines, '                                stop_index.fetch_min(index, std::sync::atomic::Ordering::Release);')
+  push(lines, '                                let mut guard = first_error.lock().unwrap();')
+  push(lines, '                                if guard.as_ref().map(|(at, _)| index < *at).unwrap_or(true) \{ *guard = Some((index, error)); \}')
+  push(lines, '                            \}')
+  push(lines, '                        \}')
+  push(lines, '                    \}')
+  push(lines, '                \});')
+  push(lines, '            \}')
+  push(lines, '        \});')
+  push(lines, '        if let Some((_, error)) = first_error.into_inner().unwrap() \{ return Err(error); \}')
+  push(lines, '        results = shared_results.into_inner().unwrap();')
+  push(lines, '    \}')
+  push(lines, '    Ok(results.into_iter().map(|slot| slot.unwrap()).collect())')
+  push(lines, '\}')
+  back join(lines, '\n')
+
+# Emit adaptive 1 ms spill dispatch for TypeScript.
+task emit-typescript-parallel-dispatch
+  take fact, like parallel-walk-fact
+  take policy, like parallel-spill-policy
+
+  like text
+
+  save identifier, parallel-identifier(fact/key)
+  save lines, make list
+  push(lines, '// Adaptive 1 ms spill dispatch for {fact/key}')
+  push(lines, 'export async function termParallelWalk_{identifier}<Item, Output>(items: readonly Item[], turn: (item: Item, index: number) => Output | Promise<Output>): Promise<Output[]> \{')
+  push(lines, '  const totalCount = items.length;')
+  push(lines, '  if (totalCount === 0) return [];')
+  push(lines, '  const results = new Array<Output>(totalCount);')
+  push(lines, '  const spillThresholdMilliseconds = {policy/spill-threshold-microseconds} / 1000;')
+  push(lines, '  const inlineBatchSize = {policy/inline-batch-size};')
+  push(lines, '  const minimumParallelItems = {policy/minimum-parallel-items};')
+  push(lines, '  const started = performance.now();')
+  push(lines, '  let cursor = 0;')
+  push(lines, '  while (cursor < totalCount) \{')
+  push(lines, '    results[cursor] = await turn(items[cursor], cursor);')
+  push(lines, '    cursor += 1;')
+  push(lines, '    const remaining = totalCount - cursor;')
+  push(lines, '    if (remaining >= minimumParallelItems && cursor % inlineBatchSize === 0 && (performance.now() - started) >= spillThresholdMilliseconds) \{')
+  push(lines, '      break;')
+  push(lines, '    \}')
+  push(lines, '  \}')
+  push(lines, '  if (cursor < totalCount) \{')
+  push(lines, '    const tasks: Promise<void>[] = [];')
+  push(lines, '    for (let index = cursor; index < totalCount; index += 1) \{')
+  push(lines, '      tasks.push(Promise.resolve(turn(items[index], index)).then((value) => \{ results[index] = value; \}));')
+  push(lines, '    \}')
+  push(lines, '    await Promise.all(tasks);')
+  push(lines, '  \}')
+  push(lines, '  return results;')
+  push(lines, '\}')
+  back join(lines, '\n')
+
+# Dispatch adaptive parallel lowering to the requested target backend.
+task emit-parallel-dispatch
+  take fact, like parallel-walk-fact
+  take target, like parallel-target
+  take policy, like parallel-spill-policy
+
+  like text
+
+  sift target
+    case rust
+      back emit-rust-parallel-dispatch(fact, policy)
+    case typescript
+      back emit-typescript-parallel-dispatch(fact, policy)
+    case swift
+      back emit-swift-parallel-dispatch(fact, policy)
+    case kotlin
+      back emit-kotlin-parallel-dispatch(fact, policy)
