@@ -1,0 +1,672 @@
+# Verified repair safety and in-memory re-check proving whether a candidate
+# fix truly resolves its diagnostic without introducing new problems.
+#
+# Seven-tier repair safety prevents behavioral rewrites and proof waivers from
+# ever being promoted to automatic sure fixes, even when they silence an error.
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+
+load ../parser/diagnostic
+  find position
+  find span
+  find edit
+  find fix
+  find diagnostic
+
+load ../compile/program-entry
+  find compile-text
+  find text-request
+  find compile-result
+
+# Seven ordered repair safety tiers from purely syntactic formatting to
+# proof-obligation weakening. Only tiers strictly safer than behavioral-rewrite
+# and proof-waiver may be promoted to automatic sure fixes.
+form repair-safety
+  mark text
+  case format-only
+    text 'format-only'
+  case syntax-spelling
+    text 'syntax-spelling'
+  case type-annotation
+    text 'type-annotation'
+  case import-binding
+    text 'import-binding'
+  case semantic-local
+    text 'semantic-local'
+  case behavioral-rewrite
+    text 'behavioral-rewrite'
+  case proof-waiver
+    text 'proof-waiver'
+
+# Outcome of applying a candidate fix in memory and re-checking the resulting
+# program through the real compiler.
+form repair-verification
+  link verified, like boolean
+  link sure, like boolean
+  link safety, like repair-safety
+  link candidate-fix, like fix
+  link candidate-text, like text
+  link eliminated-target, like boolean
+  link introduced-count, like number
+  link reason, like text
+
+# Numeric rank of a repair safety tier, lower meaning safer.
+task repair-safety-rank
+  take safety, like repair-safety
+
+  like number
+
+  sift safety
+    case format-only
+      back 0
+    case syntax-spelling
+      back 1
+    case type-annotation
+      back 2
+    case import-binding
+      back 3
+    case semantic-local
+      back 4
+    case behavioral-rewrite
+      back 5
+    case proof-waiver
+      back 6
+
+# Whether a safety tier permits automatic promotion to sure = true once
+# in-memory re-check succeeds. Behavioral rewrites and proof waivers are
+# always blocked from automatic promotion.
+task repair-safety-allows-automatic
+  take safety, like repair-safety
+
+  like boolean
+
+  back is-below(repair-safety-rank(safety), 5)
+
+# Whether any edit in a candidate fix introduces a proof-waiving or
+# soundness-weakening marker (`mark open`, `mark axiom`, `mark roam`).
+task candidate-introduces-proof-waiver
+  take candidate-fix, like fix
+
+  like boolean
+
+  mark private
+
+  walk candidate-fix/edits
+    take change
+    save replacement, change/text
+    fork test
+      or contains(replacement, 'mark open')
+        or(contains(replacement, 'mark axiom'), contains(replacement, 'mark roam'))
+      hold
+        back true
+  back false
+
+# Classify a diagnostic name and candidate fix into the seven-tier
+# repair-safety lattice.
+task classify-repair-safety
+  take diagnostic-name, like text
+  take candidate-fix, like fix
+
+  like repair-safety
+
+  fork test, candidate-introduces-proof-waiver(candidate-fix)
+    hold
+      back make proof-waiver
+  fork test
+    or is-equal(diagnostic-name, 'L044')
+      is-equal(diagnostic-name, 'invalid-indentation')
+    hold
+      back make format-only
+  fork test
+    or is-equal(diagnostic-name, 'note-private')
+      or is-equal(diagnostic-name, 'note-metadata')
+        or is-equal(diagnostic-name, 'dock-member-spelling')
+          or is-equal(diagnostic-name, 'syntax-error')
+            is-equal(diagnostic-name, 'invalid-nesting')
+    hold
+      back make syntax-spelling
+  fork test
+    or is-equal(diagnostic-name, 'type-mismatch')
+      or is-equal(diagnostic-name, 'unknown-type')
+        or is-equal(diagnostic-name, 'maybe-to-dynamic')
+          or is-equal(diagnostic-name, 'missing-back')
+            is-equal(diagnostic-name, 'missing-wait')
+    hold
+      back make type-annotation
+  fork test
+    or is-equal(diagnostic-name, 'unknown-name')
+      or is-equal(diagnostic-name, 'unresolved-load')
+        or is-equal(diagnostic-name, 'alias-shadow')
+          is-equal(diagnostic-name, 'keyword-import')
+    hold
+      back make import-binding
+  fork test
+    or is-equal(diagnostic-name, 'unused-binding')
+      or is-equal(diagnostic-name, 'non-exhaustive')
+        or is-equal(diagnostic-name, 'stray-save')
+          or is-equal(diagnostic-name, 'private-name')
+            or is-equal(diagnostic-name, 'typed-hole')
+              or is-equal(diagnostic-name, 'effect-error')
+                or is-equal(diagnostic-name, 'async-outside-task')
+                  is-equal(diagnostic-name, 'async-argument')
+    hold
+      back make semantic-local
+  fork test
+    or is-equal(diagnostic-name, 'unproven')
+      or is-equal(diagnostic-name, 'unchecked-hold')
+        or is-equal(diagnostic-name, 'invalid-proof')
+          or is-equal(diagnostic-name, 'open-claim')
+            or is-equal(diagnostic-name, 'open-claim-used')
+              or is-equal(diagnostic-name, 'unverified-proof')
+                or is-equal(diagnostic-name, 'looping-proof')
+                  is-equal(diagnostic-name, 'impure-proof')
+    hold
+      back make proof-waiver
+  back make behavioral-rewrite
+
+# ---- Pure in-memory UTF-16 span application (zero disk writes) ----
+task utf16-units-of
+  take value, like text
+
+  like list, like number
+
+  mark private
+
+  save units, make list
+
+  walk to-runes(value)
+    take rune
+    fork test, is-above(rune, 65535)
+      hold
+        save remainder, subtract(rune, 65536)
+        save low, modulo(remainder, 1024)
+        push(units, add(55296, divide(subtract(remainder, low), 1024)))
+        push(units, add(56320, low))
+      miss
+        push(units, rune)
+  back units
+
+task utf16-slice-text
+  take units, like list, like number
+  take start, like number
+  take stop, like number
+
+  like text
+
+  mark private
+
+  save clamped-start, start
+
+  fork test, is-below(clamped-start, 0)
+    hold
+      save clamped-start, 0
+  fork test, is-above(clamped-start, units/length)
+    hold
+      save clamped-start, units/length
+  save clamped-stop, stop
+
+  fork test, is-below(clamped-stop, 0)
+    hold
+      save clamped-stop, 0
+  fork test, is-above(clamped-stop, units/length)
+    hold
+      save clamped-stop, units/length
+  fork test, is-maximum(clamped-stop, clamped-start)
+    hold
+      back ''
+  save runes, make list
+  save index, clamped-start
+
+  walk test
+    hook test, is-below(index, clamped-stop)
+    hook hold
+      save unit, get(units, index)
+      save paired, false
+      fork test
+        and and(is-minimum(unit, 55296), is-maximum(unit, 56319))
+          is-below(add(index, 1), clamped-stop)
+        hold
+          save following, get(units, add(index, 1))
+          fork test, and(is-minimum(following, 56320), is-maximum(following, 57343))
+            hold
+              push runes
+                add(65536, add(multiply(subtract(unit, 55296), 1024), subtract(following, 56320)))
+              save paired, true
+              save index, add(index, 2)
+      fork test, is-equal(paired, false)
+        hold
+          push(runes, unit)
+          save index, add(index, 1)
+  back from-runes(runes)
+
+task line-break-after
+  take units, like list, like number
+  take start-index, like number
+
+  like number
+
+  mark private
+
+  save index, start-index
+
+  walk test
+    hook test, is-below(index, units/length)
+    hook hold
+      fork test, is-equal(get(units, index), 10)
+        hold
+          back index
+      save index, add(index, 1)
+  back -1
+
+task position-to-offset
+  take units, like list, like number
+  take line, like number
+  take column, like number
+
+  like maybe, like number
+
+  mark private
+
+  fork test, or(is-below(line, 0), is-below(column, 0))
+    hold
+      back make none
+  save offset, 0
+  save current-line, 0
+
+  walk test
+    hook test, is-below(current-line, line)
+    hook hold
+      save break-index, line-break-after(units, offset)
+      fork test, is-below(break-index, 0)
+        hold
+          back make none
+      save offset, add(break-index, 1)
+      save current-line, add(current-line, 1)
+  save line-end, line-break-after(units, offset)
+  save line-length, subtract(units/length, offset)
+
+  fork test, is-minimum(line-end, 0)
+    hold
+      save line-length, subtract(line-end, offset)
+  fork test, is-maximum(column, line-length)
+    hold
+      save resolved, add(offset, column)
+      back make some, resolved
+  back make none
+
+task position-before
+  take first, like position
+  take second, like position
+
+  like boolean
+
+  mark private
+
+  fork test, is-below(first/line, second/line)
+    hold
+      back true
+  back and(is-equal(first/line, second/line), is-below(first/column, second/column))
+
+task spans-overlap
+  take first, like span
+  take second, like span
+
+  like boolean
+
+  mark private
+
+  fork test
+    and is-equal(first/start/line, second/start/line)
+      is-equal(first/start/column, second/start/column)
+    hold
+      back true
+  back and(position-before(first/start, second/end), position-before(second/start, first/end))
+
+task order-edits-reverse
+  take edits, like list, like edit
+
+  like list, like edit
+
+  mark private
+
+  save ordered, like list, like edit
+    make list
+
+  walk edits
+    take change
+    save placed, like list, like edit
+      make list
+    save inserted, false
+    walk ordered
+      take existing
+      fork test
+        and(is-equal(inserted, false), position-before(existing/span/start, change/span/start))
+        hold
+          push(placed, change)
+          save inserted, true
+      push(placed, existing)
+    fork test, is-equal(inserted, false)
+      hold
+        push(placed, change)
+    save ordered, placed
+  back ordered
+
+# Apply one candidate fix strictly in memory. Returns none if any edit has a
+# stale span, out-of-bounds offset, or overlaps another edit in the same fix.
+task apply-candidate-in-memory
+  take source-text, like text
+  take candidate-fix, like fix
+
+  like maybe, like text
+
+  save units, utf16-units-of(source-text)
+  save checked, like list, like edit
+    make list
+
+  walk candidate-fix/edits
+    take change
+    save start-offset
+      position-to-offset(units, change/span/start/line, change/span/start/column)
+    save end-offset
+      position-to-offset(units, change/span/end/line, change/span/end/column)
+    save matched, false
+    sift start-offset
+      case some
+        link from-index
+        sift end-offset
+          case some
+            link to-index
+            fork test, is-minimum(to-index, from-index)
+              hold
+                save actual, utf16-slice-text(units, from-index, to-index)
+                save matched, is-equal(actual, change/was)
+          case none
+            save matched, false
+      case none
+        save matched, false
+    fork test, not(matched)
+      hold
+        back make none
+    walk checked
+      take previous
+      fork test, spans-overlap(change/span, previous/span)
+        hold
+          back make none
+    push(checked, change)
+  save output, source-text
+
+  walk order-edits-reverse(checked)
+    take change
+    save current-units, utf16-units-of(output)
+    save start-offset
+      position-to-offset(current-units, change/span/start/line, change/span/start/column)
+    save end-offset
+      position-to-offset(current-units, change/span/end/line, change/span/end/column)
+    sift start-offset
+      case some
+        link from-index
+        sift end-offset
+          case some
+            link to-index
+            save prefix, utf16-slice-text(current-units, 0, from-index)
+            save suffix, utf16-slice-text(current-units, to-index, current-units/length)
+            save output, '{prefix}{change/text}{suffix}'
+          case none
+            back make none
+      case none
+        back make none
+  back make some, output
+
+# ---- Diagnostic accounting for re-check comparison ----
+task collect-result-diagnostics
+  take result, like compile-result
+
+  like list, like diagnostic
+
+  mark private
+
+  save combined, make list
+
+  walk result/diagnostics
+    take item
+    push(combined, item)
+  walk result/warnings
+    take warning
+    push(combined, warning)
+  back combined
+
+task diagnostic-signature
+  take item, like diagnostic
+
+  like text
+
+  mark private
+
+  back '{item/name}|{item/message}'
+
+task count-signature
+  take diagnostics, like list, like diagnostic
+  take signature, like text
+
+  like number
+
+  mark private
+
+  save count, 0
+
+  walk diagnostics
+    take item
+    fork test, is-equal(diagnostic-signature(item), signature)
+      hold
+        save count, add(count, 1)
+  back count
+
+task count-diagnostic-name
+  take diagnostics, like list, like diagnostic
+  take target-name, like text
+
+  like number
+
+  mark private
+
+  save count, 0
+
+  walk diagnostics
+    take item
+    fork test, is-equal(item/name, target-name)
+      hold
+        save count, add(count, 1)
+  back count
+
+# Count how many diagnostics in `after` were not already present in `baseline`
+# (comparing by exact signature multiset counts).
+task count-introduced-diagnostics
+  take baseline, like list, like diagnostic
+  take after, like list, like diagnostic
+
+  like number
+
+  mark private
+
+  save seen, make hash
+  save introduced, 0
+
+  walk after
+    take item
+    save signature, diagnostic-signature(item)
+    fork test, not(seen/has(signature))
+      hold
+        seen/set(signature, true)
+        save before-count, count-signature(baseline, signature)
+        save after-count, count-signature(after, signature)
+        fork test, is-above(after-count, before-count)
+          hold
+            save introduced, add(introduced, subtract(after-count, before-count))
+  back introduced
+
+task fix-with-sure
+  take candidate-fix, like fix
+  take sure-flag, like boolean
+
+  like fix
+
+  mark private
+
+  back
+    make fix
+      bind title, candidate-fix/title
+      bind sure, sure-flag
+      bind edits, candidate-fix/edits
+
+# Check a single source text in memory using the real compiler.
+task check-source-in-memory
+  take file, like text
+  take source-text, like text
+
+  like compile-result
+
+  back compile-text(text-request(file, source-text))
+
+# Verify a candidate fix against pre-computed baseline diagnostics for a known
+# target diagnostic name. Promotes `sure = true` ONLY when:
+#   (a) the targeted diagnostic is eliminated,
+#   (b) zero new diagnostics are introduced, and
+#   (c) its repair-safety tier is strictly safer than behavioral-rewrite and
+#       proof-waiver.
+task verify-repair-with-baseline
+  take file, like text
+  take source-text, like text
+  take baseline, like list, like diagnostic
+  take target-name, like text
+  take candidate-fix, like fix
+
+  like repair-verification
+
+  save safety, classify-repair-safety(target-name, candidate-fix)
+
+  fork test, not(repair-safety-allows-automatic(safety))
+    hold
+      back
+        make repair-verification
+          bind verified, false
+          bind sure, false
+          bind safety, safety
+          bind candidate-fix, fix-with-sure(candidate-fix, false)
+          bind candidate-text, source-text
+          bind eliminated-target, false
+          bind introduced-count, 0
+          bind reason, 'safety tier {to-text(safety)} blocks automatic promotion'
+  sift apply-candidate-in-memory(source-text, candidate-fix)
+    case none
+      back
+        make repair-verification
+          bind verified, false
+          bind sure, false
+          bind safety, safety
+          bind candidate-fix, fix-with-sure(candidate-fix, false)
+          bind candidate-text, source-text
+          bind eliminated-target, false
+          bind introduced-count, 0
+          bind reason, 'candidate edit did not match source text or overlapped'
+    case some
+      link edited-text
+      save recheck, check-source-in-memory(file, edited-text)
+      save after-diagnostics, collect-result-diagnostics(recheck)
+      save introduced, count-introduced-diagnostics(baseline, after-diagnostics)
+      save eliminated, false
+      fork test, is-unequal(target-name, '')
+        hold
+          save before-target, count-diagnostic-name(baseline, target-name)
+          save after-target, count-diagnostic-name(after-diagnostics, target-name)
+          save eliminated, is-below(after-target, before-target)
+        miss
+          save eliminated, is-below(after-diagnostics/length, baseline/length)
+      fork test, is-above(introduced, 0)
+        hold
+          back
+            make repair-verification
+              bind verified, false
+              bind sure, false
+              bind safety, safety
+              bind candidate-fix, fix-with-sure(candidate-fix, false)
+              bind candidate-text, edited-text
+              bind eliminated-target, eliminated
+              bind introduced-count, introduced
+              bind reason, 're-check introduced {introduced} new diagnostic(s)'
+      fork test, not(eliminated)
+        hold
+          back
+            make repair-verification
+              bind verified, false
+              bind sure, false
+              bind safety, safety
+              bind candidate-fix, fix-with-sure(candidate-fix, false)
+              bind candidate-text, edited-text
+              bind eliminated-target, false
+              bind introduced-count, 0
+              bind reason, 're-check did not eliminate target diagnostic'
+      back
+        make repair-verification
+          bind verified, true
+          bind sure, true
+          bind safety, safety
+          bind candidate-fix, fix-with-sure(candidate-fix, true)
+          bind candidate-text, edited-text
+          bind eliminated-target, true
+          bind introduced-count, 0
+          bind reason, 'verified by in-memory re-check'
+
+# Verify a candidate fix targeting a specific diagnostic in `source-text`.
+task verify-repair-for-diagnostic
+  take file, like text
+  take source-text, like text
+  take target-diagnostic, like diagnostic
+  take candidate-fix, like fix
+
+  like repair-verification
+
+  save baseline-result, check-source-in-memory(file, source-text)
+  save baseline, collect-result-diagnostics(baseline-result)
+  back
+    verify-repair-with-baseline
+      bind file, file
+      bind source-text, source-text
+      bind baseline, baseline
+      bind target-name, target-diagnostic/name
+      bind candidate-fix, candidate-fix
+
+# Primary entry point: verify a candidate fix on `source-text` entirely in
+# memory by running Term's real checker before and after applying the edit.
+task verify-repair-by-recheck
+  take source-text, like text
+  take candidate-fix, like fix
+
+  like repair-verification
+
+  save virtual-file, 'repair-verify.term'
+  save baseline-result, check-source-in-memory(virtual-file, source-text)
+  save baseline, collect-result-diagnostics(baseline-result)
+  save target-name, ''
+
+  fork test, is-above(baseline/length, 0)
+    hold
+      save first-diagnostic, get(baseline, 0)
+      save target-name, first-diagnostic/name
+  back
+    verify-repair-with-baseline
+      bind file, virtual-file
+      bind source-text, source-text
+      bind baseline, baseline
+      bind target-name, target-name
+      bind candidate-fix, candidate-fix

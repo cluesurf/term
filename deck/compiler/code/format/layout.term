@@ -113,6 +113,14 @@ form layout-report
   # why the result was refused and the file returned as written, when it was
   link refused, like maybe, like text
 
+# Outcome of parse-round-trip CST/AST equivalence verification comparing a
+# source text before and after formatting (ignoring whitespace and comments).
+form format-ast-verification
+  link equivalent, like boolean
+  link warning, like maybe, like text
+  link before-signature, like text
+  link after-signature, like text
+
 task no-options
   like layout-options
 
@@ -2761,11 +2769,187 @@ task format-tree
 
   back print-tree-laid(tree, calling(options, tree))
 
+# ---- Mandatory parse-round-trip AST/CST equivalence guard ----
+task ast-node-signature
+  take current, like node
+
+  like text
+
+  mark private
+
+  sift current
+    case group
+      link nodes
+      link optional
+      save rendered, make list
+      walk nodes
+        take child
+        push(rendered, ast-node-signature(child))
+      save marker, ''
+      fork test, is-true(optional)
+        hold
+          save marker, '?'
+      back 'group{marker}({join(rendered, ',')})'
+    case name
+      link parts
+      save rendered, make list
+      walk parts
+        take part
+        push(rendered, ast-node-signature(part))
+      back 'name({join(rendered, '|')})'
+    case text
+      link parts
+      save rendered, make list
+      save pending-chunk, ''
+      save has-chunk, false
+      walk parts
+        take part
+        sift part
+          case chunk
+            link chunk-text
+            save pending-chunk, '{pending-chunk}{chunk-text}'
+            save has-chunk, true
+          miss
+            fork test, has-chunk
+              hold
+                push(rendered, 'chunk:{pending-chunk}')
+                save pending-chunk, ''
+                save has-chunk, false
+            push(rendered, ast-node-signature(part))
+      fork test, has-chunk
+        hold
+          push(rendered, 'chunk:{pending-chunk}')
+      back 'text({join(rendered, '|')})'
+    case interpolation
+      link depth
+      link group
+      save inner, ''
+      sift group
+        case some
+          link group-node
+          save inner, ast-node-signature(group-node)
+        case none
+          save inner, ''
+      back 'interp({depth}:{inner})'
+    case chunk
+      link chunk-text
+      back 'chunk:{chunk-text}'
+    case integer
+      link value
+      back 'int:{value}'
+    case decimal
+      link value
+      back 'dec:{value}'
+    case radix
+      link value
+      link radix
+      back 'rad:{radix}:{value}'
+
+# Compute a trivia-insensitive structural signature of a parsed CST/AST.
+# Comments, spans, and layout punctuation are ignored while every node kind,
+# ordering, identifier, merged text content, interpolation, and literal value
+# is preserved strictly.
+task structural-tree-signature
+  take tree, like root-node
+
+  like text
+
+  save rendered, make list
+
+  sift tree
+    case root
+      link nodes
+      walk nodes
+        take child
+        push(rendered, ast-node-signature(child))
+  back 'root({join(rendered, ',')})'
+
+# Verify that `after` re-parses cleanly and preserves exact structural CST/AST
+# equivalence with `before` (ignoring trivia and whitespace).
+task verify-format-preserves-ast
+  take before, like text
+  take after, like text
+
+  like format-ast-verification
+
+  save before-source
+    make token-source
+      bind file, 'format-verify.term'
+      bind text, before
+  save before-parsed, parse(before-source)
+
+  fork test, not(before-parsed/ok)
+    hold
+      back
+        make format-ast-verification
+          bind equivalent, false
+          bind warning
+            make some
+              'format AST verification refused: original source failed to parse'
+          bind before-signature, ''
+          bind after-signature, ''
+  save after-source
+    make token-source
+      bind file, 'format-verify.term'
+      bind text, after
+  save after-parsed, parse(after-source)
+
+  fork test, not(after-parsed/ok)
+    hold
+      back
+        make format-ast-verification
+          bind equivalent, false
+          bind warning
+            make some
+              'format AST verification refused: formatted output failed to re-parse'
+          bind before-signature, structural-tree-signature(before-parsed/tree)
+          bind after-signature, ''
+  save before-signature, structural-tree-signature(before-parsed/tree)
+  save after-signature, structural-tree-signature(after-parsed/tree)
+
+  fork test, is-equal(before-signature, after-signature)
+    hold
+      back
+        make format-ast-verification
+          bind equivalent, true
+          bind warning, make none
+          bind before-signature, before-signature
+          bind after-signature, after-signature
+  back
+    make format-ast-verification
+      bind equivalent, false
+      bind warning
+        make some
+          'format AST verification refused: formatted CST/AST diverged from original source'
+      bind before-signature, before-signature
+      bind after-signature, after-signature
+
+# Guard any candidate formatted text against `before`. If parse-round-trip AST
+# equivalence fails, refuse the corrupted output and return original `before`
+# together with a structured warning.
+task guard-formatted-output
+  take before, like text
+  take after, like text
+
+  like layout-report
+
+  save verification, verify-format-preserves-ast(before, after)
+
+  fork test, verification/equivalent
+    hold
+      back
+        make layout-report
+          bind text, after
+          bind refused, make none
+  back
+    make layout-report
+      bind text, before
+      bind refused, verification/warning
+
 # Format source text, and say what happened. Tolerant: a file that does not parse
-# comes back unchanged. A file that
-# MILLS is held to its own meaning: the formatted text must mill to the same
-# program, with the same import paths, or it
-# is refused and returned as written
+# comes back unchanged. Every formatted output must pass parse-round-trip AST
+# equivalence verification, and any file that MILLS is also held to its own
+# meaning and import paths, or it is refused and returned as written.
 task format-report
   take file, like text
   take text, like text
@@ -2807,6 +2991,15 @@ task format-report
   save laid, calling(options, result/tree)
   save lean, is-true(options/lean)
   save laid-text, print-tree-laid(result/tree, laid)
+
+  save ast-verification, verify-format-preserves-ast(text, laid-text)
+
+  fork test, not(ast-verification/equivalent)
+    hold
+      back
+        make layout-report
+          bind text, text
+          bind refused, ast-verification/warning
 
   save laid-out
     make layout-report
