@@ -52,6 +52,25 @@ load @term/base/maybe
 load @term/base/text
   find starts-with
   find ends-with
+  find split
+  find substring
+  find trim
+  find char-code-at
+
+load @term/base/environment
+  find variable, name env-variable
+
+load @term/base/environment/path
+  find known-directory
+
+load @term/base/file/blocking
+  find exists, name disk-exists
+  find list, name disk-list
+  find read, name disk-read
+  find resolve-real, name disk-real
+
+load @term/base/process/current
+  find program-file
 
 load @term/compiler/fixing
   find units-of
@@ -61,12 +80,14 @@ load @term/compiler/compile/node
 
 load @term/compiler/package-paths
   find find-project-root
+  find join-two
+  find package-rest
 
 load @term/compiler/package-paths-disk
   find path-exists
   find make-code-roots
   find code-root-on-disk
-  find editor-resolver-of
+  find package-resolver
   find apply-package-resolver
 
 load @term/compiler/compile/native-env
@@ -1049,9 +1070,488 @@ task matches-disk
     back false
   back is-equal(held, text)
 
-task editor-env-resolver
+# ---- installed toolchain stdlib & external package resolution ----
+# parse a non-negative integer version segment, or -1 if non-numeric
+task parse-version-part
+  take raw, like text
+
+  like number
+
+  mark private
+
+  save clean, trim(raw)
+
+  fork test, is-equal(clean/length, 0)
+    hold
+      back -1
+  save total, 0
+  save at, 0
+
+  walk test
+    hook test, is-below(at, clean/length)
+    hook hold
+      save code, char-code-at(clean, at)
+      fork test, and(is-minimum(code, 48), is-maximum(code, 57))
+        hold
+          save total, add(multiply(total, 10), subtract(code, 48))
+        miss
+          # stop at pre-release suffix like `-rc.1` when digits already seen
+          fork test, is-above(at, 0)
+            hold
+              back total
+          back -1
+      save at, add(at, 1)
+  back total
+
+task version-segment
+  take parts, like list, like text
+  take at, like number
+
+  like number
+
+  mark private
+
+  fork test, is-below(at, parts/length)
+    hold
+      save parsed, parse-version-part(get(parts, at))
+      fork test, is-minimum(parsed, 0)
+        hold
+          back parsed
+  back 0
+
+# whether semver string `candidate` is strictly newer than `current`
+task is-higher-semver
+  take candidate, like text
+  take current, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(current, '')
+    hold
+      back true
+  save cand-parts, split(candidate, '.')
+  save curr-parts, split(current, '.')
+  save cand-major, parse-version-part(get(cand-parts, 0))
+  save curr-major, parse-version-part(get(curr-parts, 0))
+
+  fork test, and(is-below(cand-major, 0), is-minimum(curr-major, 0))
+    hold
+      back false
+  fork test, and(is-minimum(cand-major, 0), is-below(curr-major, 0))
+    hold
+      back true
+  save idx, 0
+
+  walk test
+    hook test, is-below(idx, 3)
+    hook hold
+      save c-num, version-segment(cand-parts, idx)
+      save b-num, version-segment(curr-parts, idx)
+      fork test, is-above(c-num, b-num)
+        hold
+          back true
+      fork test, is-below(c-num, b-num)
+        hold
+          back false
+      save idx, add(idx, 1)
+  back false
+
+# whether a candidate stdlib directory looks like a valid `@term/base` deck
+task is-stdlib-dir
+  take dir, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(dir, '')
+    hold
+      back false
+  fork test, disk-exists(node-path/join(dir, 'code'))
+    hold
+      back true
+  fork test, disk-exists(node-path/join(dir, 'deck.term'))
+    hold
+      back true
+  back disk-exists(node-path/join(dir, 'deck.tree'))
+
+# walk up from `start` up to `max-depth` ancestors for `<dir>/deck/base/code`
+task stdlib-above-dir
+  take start, like text
+  take max-depth, like number
+
+  like maybe, like text
+
+  mark private
+
+  fork test, is-equal(start, '')
+    hold
+      back make none
+  save dir, start
+  save depth, 0
+
+  walk test
+    hook test, is-below(depth, max-depth)
+    hook hold
+      save candidate, node-path/join(dir, 'deck', 'base')
+      fork test, disk-exists(node-path/join(candidate, 'code'))
+        hold
+          back make some, candidate
+      save parent, node-path/dirname(dir)
+      fork test, is-equal(parent, dir)
+        hold
+          back make none
+      save dir, parent
+      save depth, add(depth, 1)
+  back make none
+
+# extract the version pin from `need @term/code, mark '3.4.0'` (or `<3.4.0>`)
+task extract-need-version
+  take body, like text
+
+  like text
+
+  mark private
+
+  walk split(body, '\n')
+    take row
+    save clean, trim(row)
+    fork test, or(is-equal(clean, ''), starts-with(clean, '#'))
+      hold
+        turn next
+    fork test, starts-with(clean, 'need ')
+      hold
+        save parts, split(clean, 'mark ')
+        fork test, is-above(parts/length, 1)
+          hold
+            save rest, trim(get(parts, 1))
+            fork test, is-above(rest/length, 1)
+              hold
+                save first, char-code-at(rest, 0)
+                save last, char-code-at(rest, subtract(rest/length, 1))
+                fork test
+                  or
+                    or(and(is-equal(first, 39), is-equal(last, 39)), and(is-equal(first, 34), is-equal(last, 34)))
+                    and(is-equal(first, 60), is-equal(last, 62))
+                  hold
+                    back trim(substring(rest, 1, subtract(rest/length, 1)))
+                back rest
+  back ''
+
+task read-need-version
+  take file, like text
+
+  like text
+
+  mark private
+
+  fork test, disk-exists(file)
+    miss
+      back ''
+  fork
+    mark unsafe
+    back extract-need-version(disk-read(file))
+  halt take
+    take problem
+    back ''
+
+# check a single toolchain home (`~/.base/@term/code` or legacy `~/.base/@cluesurf/term`):
+# 1. active front binary symlink under `call/{term, term.exe, term.cmd}` via `resolve-real`
+# 2. pinned version in `need.term` / `need.tree`
+# 3. highest installed semver version under `code/*/term/deck/base`
+task resolve-stdlib-in-toolchain
+  take toolchain-home, like text
+
+  like maybe, like text
+
+  mark private
+
+  fork test, disk-exists(toolchain-home)
+    miss
+      back make none
+  save call-dir, node-path/join(toolchain-home, 'call')
+  save bin-names, make list('term', 'term.exe', 'term.cmd')
+
+  walk bin-names
+    take bin-name
+    save front-bin, node-path/join(call-dir, bin-name)
+    fork test, disk-exists(front-bin)
+      hold
+        save real-bin, ''
+        fork
+          mark unsafe
+          save real-bin, disk-real(front-bin)
+        halt take
+          take problem
+          save real-bin, ''
+        fork test, is-unequal(real-bin, '')
+          hold
+            sift stdlib-above-dir(node-path/dirname(real-bin), 5)
+              case some
+                link found
+                back make some, found
+              case none
+                save skipped, true
+  save versions-dir, node-path/join(toolchain-home, 'code')
+  save need-files, make list('need.term', 'need.tree')
+
+  walk need-files
+    take need-name
+    save pinned-ver, read-need-version(node-path/join(toolchain-home, need-name))
+    fork test, is-unequal(pinned-ver, '')
+      hold
+        save pinned-base, node-path/join(versions-dir, pinned-ver, 'term', 'deck', 'base')
+        fork test, disk-exists(node-path/join(pinned-base, 'code'))
+          hold
+            back make some, pinned-base
+  fork test, disk-exists(versions-dir)
+    miss
+      back make none
+  save best-ver, ''
+  save best-base, ''
+  save entries, make list
+
+  fork
+    mark unsafe
+    save entries, disk-list(versions-dir)
+  halt take
+    take problem
+    back make none
+  walk entries
+    take entry
+    save ver-name, entry/name
+    save candidate, node-path/join(versions-dir, ver-name, 'term', 'deck', 'base')
+    fork test, disk-exists(node-path/join(candidate, 'code'))
+      hold
+        fork test, is-higher-semver(ver-name, best-ver)
+          hold
+            save best-ver, ver-name
+            save best-base, candidate
+  fork test, is-unequal(best-base, '')
+    hold
+      back make some, best-base
+  back make none
+
+# locate the installed Term stdlib under a user's home directory
+task resolve-installed-stdlib-in
+  take home-dir, like text
+
+  like maybe, like text
+
+  fork test, is-equal(home-dir, '')
+    hold
+      back make none
+  save primary, node-path/join(home-dir, '.base', '@term', 'code')
+
+  sift resolve-stdlib-in-toolchain(primary)
+    case some
+      link found
+      back make some, found
+    case none
+      save skipped, true
+  save legacy, node-path/join(home-dir, '.base', '@cluesurf', 'term')
+  back resolve-stdlib-in-toolchain(legacy)
+
+task user-home-dir
+  like text
+
+  mark private
+
+  save home, env-variable('HOME')
+
+  fork test, is-unequal(home, '')
+    hold
+      back home
+  save profile, env-variable('USERPROFILE')
+
+  fork test, is-unequal(profile, '')
+    hold
+      back profile
+  fork
+    mark unsafe
+    back known-directory('home')
+  halt take
+    take problem
+    back ''
+
+# priority cascade for `@term/base` stdlib discovery:
+# 1. `TERM_STDLIB` env var (when `honor-env` is true and dir exists)
+# 2. `stdlib-base-from(program)` / `stdlib-base-from(module-url)` (repo-local / CLI-bundled)
+# 3. installed Term toolchain under `<home>/.base/@term/code/` (`call/term` symlink -> `need.tree` -> highest semver)
+task resolve-stdlib-from
+  take program, like text
+  take module-url, like text
+  take home-dir, like text
+  take honor-env, like boolean
+
+  like maybe, like text
+
+  fork test, honor-env
+    hold
+      save pinned, env-variable('TERM_STDLIB')
+      fork test, is-stdlib-dir(pinned)
+        hold
+          back make some, pinned
+  fork test, is-unequal(program, '')
+    hold
+      fork
+        mark unsafe
+        sift stdlib-above-dir(node-path/dirname(program), 10)
+          case some
+            link from-prog
+            back make some, from-prog
+          case none
+            save skipped, true
+      halt take
+        take problem
+        save skipped, true
+  fork test, is-unequal(module-url, '')
+    hold
+      save url-path, module-url
+      fork test, starts-with(module-url, 'file:')
+        hold
+          save url-path, path-for(module-url)
+      fork test, is-unequal(url-path, '')
+        hold
+          fork
+            mark unsafe
+            sift stdlib-above-dir(node-path/dirname(url-path), 10)
+              case some
+                link from-url
+                back make some, from-url
+              case none
+                save skipped, true
+          halt take
+            take problem
+            save skipped, true
+  back resolve-installed-stdlib-in(home-dir)
+
+# canonical stdlib directory lookup shared by language-server, navigation, completion, and code-actions
+task resolve-stdlib-dir
+  like maybe, like text
+
+  save prog, ''
+
+  fork
+    mark unsafe
+    save prog, program-file()
+  halt take
+    take problem
+    save prog, ''
+  back resolve-stdlib-from(prog, own-module-url(), user-home-dir(), true)
+
+# resolve a relative `./` or `../` import directly on disk (for standalone files outside any package)
+task resolve-relative-on-disk
+  take import-path, like text
+  take origin, like text
+
+  like maybe, like source
+
+  mark private
+
+  fork test
+    and is-file-path(origin)
+      or(starts-with(import-path, './'), starts-with(import-path, '../'))
+    miss
+      back make none
+  save base, node-path/resolve(node-path/dirname(origin), import-path)
+  save candidates, make list
+  push(candidates, '{base}.term')
+  push(candidates, node-path/join(base, 'base.term'))
+  push(candidates, node-path/join(base, 'note.term'))
+  push(candidates, '{base}.tree')
+  push(candidates, node-path/join(base, 'base.tree'))
+  push(candidates, node-path/join(base, 'note.tree'))
+
+  walk candidates
+    take candidate
+    fork test, disk-exists(candidate)
+      hold
+        fork
+          mark unsafe
+          save real, disk-real(candidate)
+          save body, disk-read(candidate)
+          back
+            make some
+              make source
+                bind file, real
+                bind text, body
+        halt take
+          take problem
+          save skipped, true
+  back make none
+
+task has-deck-manifest
+  take dir, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or disk-exists(node-path/join(dir, 'deck.term'))
+      disk-exists(node-path/join(dir, 'deck.tree'))
+
+# resolve `@scope/pkg/...` inside a package root dir (`<root>/link`, `<root>/.base`, or `~/.base`)
+task resolve-in-packages-dir
+  take pkgs-dir, like text
+  take import-path, like text
+  take base, like maybe, like text
+  take code-root-of
+    like task
+      take dir, like text
+      like text
+  take require-manifest, like boolean
+
+  like maybe, like source
+
+  mark private
+
+  fork test, disk-exists(pkgs-dir)
+    miss
+      back make none
+  save named, package-rest(import-path)
+
+  fork test, named/found
+    miss
+      back make none
+  save pkg-dir, join-two(pkgs-dir, named/pkg)
+
+  fork test, disk-exists(pkg-dir)
+    miss
+      back make none
+  fork test, and(require-manifest, not(has-deck-manifest(pkg-dir)))
+    hold
+      back make none
+  save resolver
+    make package-resolver/linked-packages
+      bind link-dir, pkgs-dir
+      bind code-root-of, code-root-of
+  sift apply-package-resolver(resolver, import-path, base)
+    case some
+      link loaded
+      back
+        make some
+          make source
+            bind file, loaded/file
+            bind text, loaded/text
+    case none
+      back make none
+
+# fallback disk resolver covering:
+# - `<project>/link/@scope/pkg` and `<project>/.base/@scope/pkg`
+# - `@term/base/*` and sibling `@term/<pkg>/*` from `resolve-stdlib-dir()`
+# - globally installed `~/.base/@scope/pkg` (when holding a manifest)
+# - relative `./` and `../` imports when `allow-relative` is true (outside any package)
+task resolve-package-fallback
   take at, like text
+  take import-path, like text
+  take origin, like text
+  take base, like maybe, like text
   take target-env, like text
+  take allow-relative, like boolean
 
   like dynamic
 
@@ -1066,8 +1566,103 @@ task editor-env-resolver
       like text
 
       back code-root-on-disk(roots, dir)
-  save pkg, editor-resolver-of(at, own-module-url(), code-root-of)
   save env, native-env-of(target-env)
+  save candidates, make list
+
+  sift env
+    case some
+      link known
+      save candidates, native-candidates(known, import-path)
+    case none
+      save alone, make list(target-env)
+      save candidates, named-candidates(alone, import-path)
+  save root, ''
+
+  fork test, is-file-path(origin)
+    hold
+      save root, package-root(origin)
+  fork test, and(is-equal(root, ''), is-file-path(at))
+    hold
+      save root, package-root(at)
+  save stdlib-maybe, resolve-stdlib-dir()
+  save home-base, ''
+  save home, user-home-dir()
+
+  fork test, is-unequal(home, '')
+    hold
+      save home-base, node-path/join(home, '.base')
+  walk candidates
+    take candidate
+    fork test, allow-relative
+      hold
+        sift resolve-relative-on-disk(candidate, origin)
+          case some
+            link rel-found
+            back rel-found
+          case none
+            save skipped, true
+    fork test, is-unequal(root, '')
+      hold
+        sift resolve-in-packages-dir(node-path/join(root, 'link'), candidate, base, code-root-of, false)
+          case some
+            link linked-found
+            back linked-found
+          case none
+            save skipped, true
+        sift resolve-in-packages-dir(node-path/join(root, '.base'), candidate, base, code-root-of, false)
+          case some
+            link base-found
+            back base-found
+          case none
+            save skipped, true
+    sift stdlib-maybe
+      case some
+        link stdlib-dir
+        save stdlib-res
+          make package-resolver/stdlib-packages
+            bind stdlib-dir, stdlib-dir
+            bind code-root-of, code-root-of
+        sift apply-package-resolver(stdlib-res, candidate, base)
+          case some
+            link loaded
+            back
+              make source
+                bind file, loaded/file
+                bind text, loaded/text
+          case none
+            save skipped, true
+        save sibling-res
+          make package-resolver/sibling-packages
+            bind deck-root, node-path/dirname(stdlib-dir)
+            bind code-root-of, code-root-of
+        sift apply-package-resolver(sibling-res, candidate, base)
+          case some
+            link loaded
+            back
+              make source
+                bind file, loaded/file
+                bind text, loaded/text
+          case none
+            save skipped, true
+      case none
+        save skipped, true
+    fork test, is-unequal(home-base, '')
+      hold
+        sift resolve-in-packages-dir(home-base, candidate, base, code-root-of, true)
+          case some
+            link global-found
+            back global-found
+          case none
+            save skipped, true
+  back no-value()
+
+task editor-env-resolver
+  take at, like text
+  take target-env, like text
+
+  like dynamic
+
+  mark private
 
   back
     task
@@ -1078,24 +1673,7 @@ task editor-env-resolver
       like dynamic
 
       save base, how-base-maybe(how)
-      save candidates, make list
-
-      sift env
-        case some
-          link known
-          save candidates, native-candidates(known, import-path)
-        case none
-          save alone, make list(target-env)
-          save candidates, named-candidates(alone, import-path)
-      walk candidates
-        take candidate
-        sift apply-package-resolver(pkg, candidate, base)
-          case some
-            link loaded
-            back loaded
-          case none
-            save skipped, true
-      back no-value()
+      back resolve-package-fallback(at, import-path, origin, base, target-env, true)
 
 task editor-node-resolver
   take at, like text
@@ -1404,6 +1982,21 @@ task resolve-through
 
   fork test, is-given(found)
     miss
+      fork test, is-truthy(option-resolve(server/options))
+        miss
+          save fallback
+            resolve-package-fallback
+              doc/path
+              import-path
+              origin
+              how-base-maybe(how)
+              'node'
+              is-equal(package-root(origin), '')
+          fork test, is-given(fallback)
+            hold
+              save found, fallback
+  fork test, is-given(found)
+    miss
       save unsaved, unsaved-at(server, import-path, origin)
       sift unsaved
         case some
@@ -1453,13 +2046,17 @@ task unsaved-at
 
   walk candidates
     take candidate
-    fork test, server/by-file/has(candidate)
+    save matched, candidate
+    fork test, not(server/by-file/has(matched))
+      hold
+        save matched, canonical(candidate)
+    fork test, server/by-file/has(matched)
       hold
         back
           make some
             make source
-              bind file, candidate
-              bind text, server/by-file/get(candidate)/text
+              bind file, matched
+              bind text, server/by-file/get(matched)/text
   back make none
 
 # a file that is not open, as the document `resolve-module` asks from

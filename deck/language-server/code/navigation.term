@@ -58,9 +58,6 @@ load @term/base/float
 load @term/base/file/blocking
   find read, name disk-read
 
-load @term/base/process/current
-  find program-file
-
 load @term/compiler/package-paths
   find find-project-root
   find package-disk
@@ -73,7 +70,6 @@ load @term/compiler/package-paths-disk
   find disk-of
   find make-code-roots
   find code-root-on-disk
-  find stdlib-base-from
 
 load @term/compiler/fixing
   find units-of
@@ -132,6 +128,7 @@ load ./language-server
   find document
   find document-view
   find resolve-module
+  find resolve-stdlib-dir
   find path-for
   find uri-for
   find is-file-path
@@ -300,10 +297,8 @@ task code-root-here
     take problem
     back default-code-root()
 
-# the stdlib package directory, walked up from the running program's file (decision
-# 168 rule 3), where resolve.ts
-# walked from its own `import.meta.url`: on node both are the bundle the server runs
-# from. None when it cannot be read
+# the stdlib package directory: `TERM_STDLIB`, repo/CLI walk, or installed toolchain
+# under `~/.base/@term/code` (via language-server.term `resolve-stdlib-dir`)
 task stdlib-here
   like maybe, like text
 
@@ -311,7 +306,7 @@ task stdlib-here
 
   fork
     mark unsafe
-    back stdlib-base-from(program-file())
+    back resolve-stdlib-dir()
   halt take
     take problem
     back make none
@@ -1060,38 +1055,18 @@ task line-indent
       save at, add(at, 1)
   back at
 
-# The doc comment of the top-level definition on a located line: `#` comment lines
-# directly above it (read upward
-# without re-parsing the file) plus an optional `note <...>` child inside the
-# definition.
-task doc-comment-at
-  take server, like language-server
-  take located, like location
+# extract the doc comment for a declaration at `def-line` inside `body`:
+# contiguous `#` lines immediately above `def-line` plus an optional direct
+# `note <...>` child inside the definition.
+task doc-comment-in-text
+  take body, like text
+  take def-line, like number
 
   like maybe, like text
 
-  save file, path-for(located/uri)
-  save body, ''
-  save known, false
+  mark private
 
-  fork test, server/documents/has(located/uri)
-    hold
-      save body, server/documents/get(located/uri)/text
-      save known, true
-  fork test, and(is-equal(known, false), is-unequal(file, ''))
-    hold
-      fork
-        mark unsafe
-        save body, disk-read(file)
-        save known, true
-      halt take
-        take problem
-        back make none
-  fork test, known
-    miss
-      back make none
   save lines, split(body, '\n')
-  save def-line, located/range/start/line
 
   fork test, or(is-below(def-line, 0), is-minimum(def-line, lines/length))
     hold
@@ -1164,6 +1139,68 @@ task doc-comment-at
       back make none
   back make some, note
 
+# leading `#` header comment block at the top of a file (for module path hover)
+task leading-file-comment
+  take body, like text
+
+  like text
+
+  mark private
+
+  save lines, split(body, '\n')
+  save parts, make list
+  save at, 0
+
+  walk test
+    hook test, is-below(at, lines/length)
+    hook hold
+      save trimmed, trim(get(lines, at))
+      fork test, starts-with(trimmed, '#')
+        hold
+          save prose, comment-prose(trimmed)
+          fork test, is-unequal(prose, '')
+            hold
+              push(parts, prose)
+          save at, add(at, 1)
+        miss
+          halt
+  fork test, is-equal(parts/length, 0)
+    hold
+      back ''
+  back join(parts, ' ')
+
+# The doc comment of the top-level definition on a located line: `#` comment lines
+# directly above it (read upward
+# without re-parsing the file) plus an optional `note <...>` child inside the
+# definition.
+task doc-comment-at
+  take server, like language-server
+  take located, like location
+
+  like maybe, like text
+
+  save file, path-for(located/uri)
+  save body, ''
+  save known, false
+
+  fork test, server/documents/has(located/uri)
+    hold
+      save body, server/documents/get(located/uri)/text
+      save known, true
+  fork test, and(is-equal(known, false), is-unequal(file, ''))
+    hold
+      fork
+        mark unsafe
+        save body, disk-read(file)
+        save known, true
+      halt take
+        take problem
+        back make none
+  fork test, known
+    miss
+      back make none
+  back doc-comment-in-text(body, located/range/start/line)
+
 # ---- definition ----
 # find `deck.term` (preferred) or `deck.tree` inside a directory
 task find-deck-manifest
@@ -1208,6 +1245,12 @@ task resolve-deck-link-manifest
           back make some, linked
         case none
           save skipped, true
+      sift find-deck-manifest(join-two(join-two(root, '.base'), path))
+        case some
+          link in-base
+          back make some, in-base
+        case none
+          save skipped, true
   fork test, starts-with(path, '@term/')
     hold
       save pkg, substring(path, 6, path/length)
@@ -1230,7 +1273,7 @@ task resolve-deck-link-manifest
                   halt
               save dir, parent
               save depth, add(depth, 1)
-          sift stdlib-base-from('file://{program-file()}')
+          sift resolve-stdlib-dir()
             case some
               link stdlib-dir
               sift find-deck-manifest(join-two(dirname-of(stdlib-dir), pkg))
@@ -1243,8 +1286,8 @@ task resolve-deck-link-manifest
               save skipped, true
   back make none
 
-# target file for a path mention: `link @scope/pkg` in `deck.tree` opens its
-# `deck.tree` manifest first, else the
+# target file for a path mention: `link @scope/pkg` in `deck.term`/`deck.tree`
+# opens its manifest first, nested `deck ./dir` opens its member manifest, else the
 # compiler's `resolve-module` answer
 task mention-target-file
   take server, like language-server
@@ -1261,6 +1304,17 @@ task mention-target-file
         case some
           link manifest
           back make some, manifest
+        case none
+          save skipped, true
+  fork test
+    and is-equal(mention/head, 'deck')
+      or(starts-with(mention/path, './'), starts-with(mention/path, '../'))
+    hold
+      save member-dir, join-two(dirname-of(doc/file), mention/path)
+      sift find-deck-manifest(member-dir)
+        case some
+          link member-manifest
+          back make some, member-manifest
         case none
           save skipped, true
   sift resolve-module(server, doc, mention/path)
@@ -1818,6 +1872,515 @@ task schema-form-hover
     case none
       back make none
 
+# ---- import and declaration hover ----
+# normalize a `like <type>` clause into a readable type text
+# (e.g. `like maybe, like text` -> `maybe text`, `like boolean, fall false` -> `boolean`)
+task clean-like-type
+  take raw, like text
+
+  like text
+
+  mark private
+
+  save trimmed, trim(raw)
+
+  fork test, starts-with(trimmed, 'like ')
+    hold
+      save trimmed, trim(substring(trimmed, 5, trimmed/length))
+  save parts, split(trimmed, ',')
+  save out, ''
+
+  walk parts
+    take part
+    save seg, trim(part)
+    fork test, is-equal(seg, '')
+      hold
+        turn next
+    fork test
+      or or(starts-with(seg, 'fall '), starts-with(seg, 'note '))
+        or(starts-with(seg, 'need '), starts-with(seg, 'name '))
+      hold
+        halt
+    fork test, starts-with(seg, 'like ')
+      hold
+        save seg, trim(substring(seg, 5, seg/length))
+      miss
+        fork test, starts-with(seg, 'head ')
+          hold
+            save seg, trim(substring(seg, 5, seg/length))
+    fork test, is-equal(out, '')
+      hold
+        save out, seg
+      miss
+        save out, '{out} {seg}'
+  back out
+
+# parse a `take <name>[, like <type>]` line into `<name>: <type>`
+task parse-take-param
+  take trimmed, like text
+  take next-like, like text
+
+  like text
+
+  mark private
+
+  save rest, trimmed
+
+  fork test, starts-with(rest, 'take ')
+    hold
+      save rest, trim(substring(rest, 5, rest/length))
+    miss
+      fork test, starts-with(rest, 'slot ')
+        hold
+          save rest, trim(substring(rest, 5, rest/length))
+  save units, units-of(rest)
+  save name-end, word-end-at(units, 0)
+  save pname, units-text(units, 0, name-end)
+
+  fork test, is-equal(pname, '')
+    hold
+      back ''
+  save ptype, ''
+  save after-pos, skip-ws-at(units, name-end)
+
+  fork test
+    and(is-below(after-pos, units/length), is-equal(get(units, after-pos), 44))
+    hold
+      save tail, trim(substring(rest, add(after-pos, 1), rest/length))
+      fork test, starts-with(tail, 'like ')
+        hold
+          save ptype, clean-like-type(tail)
+  fork test, and(is-equal(ptype, ''), is-unequal(next-like, ''))
+    hold
+      save ptype, clean-like-type(next-like)
+  fork test, is-equal(ptype, '')
+    hold
+      save ptype, 'unknown'
+  back '{pname}: {ptype}'
+
+# build a fallback `shown-definition` directly from the defining `.term`/`.tree`
+# text starting at `def-line`, used when the current file is mid-edit or when
+# `view/summary/signatures` has no entry for a `form`/`mask`/`host`/`bind`/`view`
+task decl-from-text
+  take body, like text
+  take def-line, like number
+  take wanted, like text
+
+  like maybe, like shown-definition
+
+  mark private
+
+  save lines, split(body, '\n')
+
+  fork test, or(is-below(def-line, 0), is-minimum(def-line, lines/length))
+    hold
+      back make none
+  save header-row, get(lines, def-line)
+  save units, units-of(header-row)
+  save start, skip-ws-at(units, 0)
+
+  fork test, is-minimum(start, units/length)
+    hold
+      back make none
+  save head-end, word-end-at(units, start)
+  save head, units-text(units, start, head-end)
+  save def-indent, line-indent(header-row)
+
+  fork test, is-equal(head, 'form')
+    hold
+      back
+        make some
+          make shown-definition
+            bind name, wanted
+            bind kind, 'type'
+            bind detail, ': form'
+  fork test, is-equal(head, 'mask')
+    hold
+      back
+        make some
+          make shown-definition
+            bind name, wanted
+            bind kind, 'trait'
+            bind detail, ': mask'
+  fork test, is-equal(head, 'host')
+    hold
+      save host-type, ''
+      save inline-parts, split(header-row, ',')
+      save ip-at, 1
+      walk test
+        hook test, is-below(ip-at, inline-parts/length)
+        hook hold
+          save seg, trim(get(inline-parts, ip-at))
+          fork test, starts-with(seg, 'like ')
+            hold
+              save host-type, clean-like-type(seg)
+              halt
+          save ip-at, add(ip-at, 1)
+      fork test, is-equal(host-type, '')
+        hold
+          save down-h, add(def-line, 1)
+          walk test
+            hook test, is-below(down-h, lines/length)
+            hook hold
+              save r-h, get(lines, down-h)
+              save t-h, trim(r-h)
+              fork test, or(is-equal(t-h, ''), starts-with(t-h, '#'))
+                miss
+                  fork test, is-maximum(line-indent(r-h), def-indent)
+                    hold
+                      halt
+                  fork test, starts-with(t-h, 'like ')
+                    hold
+                      save host-type, clean-like-type(t-h)
+                  halt
+              save down-h, add(down-h, 1)
+      save h-detail, ': host'
+      fork test, is-unequal(host-type, '')
+        hold
+          save h-detail, ': {host-type}'
+      back
+        make some
+          make shown-definition
+            bind name, wanted
+            bind kind, 'global'
+            bind detail, h-detail
+  fork test
+    or or(is-equal(head, 'task'), is-equal(head, 'bind'))
+      or(is-equal(head, 'rule'), is-equal(head, 'view'))
+    hold
+      save params, make list
+      save result, ''
+      # handle inline `bind foo, take a, like text` or `bind now-ms, like number`
+      save header-tail, ''
+      save name-start, skip-ws-at(units, head-end)
+      save name-end, word-end-at(units, name-start)
+      save after-name, skip-ws-at(units, name-end)
+      fork test
+        and(is-below(after-name, units/length), is-equal(get(units, after-name), 44))
+        hold
+          save header-tail, trim(substring(header-row, add(after-name, 1), header-row/length))
+      fork test, starts-with(header-tail, 'take ')
+        hold
+          save inline-param, parse-take-param(header-tail, '')
+          fork test, is-unequal(inline-param, '')
+            hold
+              push(params, inline-param)
+        miss
+          fork test, starts-with(header-tail, 'like ')
+            hold
+              save result, clean-like-type(header-tail)
+      # collect direct indented `take` / `slot` params and `like` return type
+      save direct-indent, -1
+      save down, add(def-line, 1)
+      walk test
+        hook test, is-below(down, lines/length)
+        hook hold
+          save row, get(lines, down)
+          save trimmed, trim(row)
+          fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '#'))
+            miss
+              save row-ind, line-indent(row)
+              fork test, is-maximum(row-ind, def-indent)
+                hold
+                  halt
+              fork test, is-below(direct-indent, 0)
+                hold
+                  save direct-indent, row-ind
+              fork test, is-equal(row-ind, direct-indent)
+                hold
+                  fork test, or(starts-with(trimmed, 'take '), starts-with(trimmed, 'slot '))
+                    hold
+                      save next-like, ''
+                      save peek, add(down, 1)
+                      walk test
+                        hook test, is-below(peek, lines/length)
+                        hook hold
+                          save p-row, get(lines, peek)
+                          save p-trim, trim(p-row)
+                          fork test, or(is-equal(p-trim, ''), starts-with(p-trim, '#'))
+                            miss
+                              fork test, is-above(line-indent(p-row), direct-indent)
+                                hold
+                                  fork test, starts-with(p-trim, 'like ')
+                                    hold
+                                      save next-like, p-trim
+                              halt
+                          save peek, add(peek, 1)
+                      save parsed-param, parse-take-param(trimmed, next-like)
+                      fork test, is-unequal(parsed-param, '')
+                        hold
+                          push(params, parsed-param)
+                    miss
+                      fork test, starts-with(trimmed, 'like ')
+                        hold
+                          fork test, is-equal(result, '')
+                            hold
+                              save result, clean-like-type(trimmed)
+                        miss
+                          fork test
+                            or or(starts-with(trimmed, 'mark '), starts-with(trimmed, 'note '))
+                              or(or(starts-with(trimmed, 'head '), starts-with(trimmed, 'have ')), starts-with(trimmed, 'must '))
+                            miss
+                              halt
+          save down, add(down, 1)
+      fork test, and(is-equal(head, 'bind'), and(is-equal(params/length, 0), is-unequal(result, '')))
+        hold
+          back
+            make some
+              make shown-definition
+                bind name, wanted
+                bind kind, 'global'
+                bind detail, ': {result}'
+      fork test, is-equal(result, '')
+        hold
+          fork test, is-equal(head, 'view')
+            hold
+              save result, 'view'
+            miss
+              save result, 'void'
+      save joined, join(params, ', ')
+      back
+        make some
+          make shown-definition
+            bind name, wanted
+            bind kind, 'function'
+            bind detail, '({joined}) -> {result}'
+  back
+    make some
+      make shown-definition
+        bind name, wanted
+        bind kind, 'global'
+        bind detail, ': {head}'
+
+# build a `shown-definition` from `view/summary` for an imported symbol name
+task summary-definition-of
+  take view, like document-view
+  take key-name, like text
+  take display-name, like text
+
+  like maybe, like shown-definition
+
+  mark private
+
+  fork test, view/summary/signatures/has(key-name)
+    hold
+      save sig, view/summary/signatures/get(key-name)
+      save joined, ''
+      save at, 0
+      walk sig/params
+        take param
+        fork test, is-above(at, 0)
+          hold
+            save joined, '{joined}, '
+        save joined, '{joined}{param/name}: {param/type}'
+        save at, add(at, 1)
+      back
+        make some
+          make shown-definition
+            bind name, display-name
+            bind kind, 'function'
+            bind detail, '({joined}) -> {sig/result}'
+  walk view/summary/top-level
+    take entry
+    fork test, is-equal(entry/name, key-name)
+      hold
+        fork test, or(is-equal(entry/kind, 22), is-equal(entry/kind, 13))
+          hold
+            back
+              make some
+                make shown-definition
+                  bind name, display-name
+                  bind kind, 'type'
+                  bind detail, ': form'
+        fork test, is-equal(entry/kind, 8)
+          hold
+            back
+              make some
+                make shown-definition
+                  bind name, display-name
+                  bind kind, 'trait'
+                  bind detail, ': mask'
+        fork test, is-equal(entry/kind, 6)
+          hold
+            back
+              make some
+                make shown-definition
+                  bind name, display-name
+                  bind kind, 'global'
+                  bind detail, ': host'
+  back make none
+
+# read a file's text from an open buffer or disk for hover popovers
+task read-file-for-hover
+  take server, like language-server
+  take file, like text
+
+  like text
+
+  mark private
+
+  save uri, uri-for(file)
+
+  fork test, server/documents/has(uri)
+    hold
+      back server/documents/get(uri)/text
+  fork test, server/by-file/has(file)
+    hold
+      back server/by-file/get(file)/text
+  fork test, is-file-path(file)
+    hold
+      fork
+        mark unsafe
+        back disk-read(file)
+      halt take
+        take problem
+        back ''
+  back ''
+
+# hover popover for `find <symbol>` (and `find <orig>, name <alias>`) as well as
+# `load <path>` / manifest path lines: shows the exact compiled signature (or parsed
+# declaration fallback from the target module), doc comment, form fields, or module
+# path and header comment
+task import-hover
+  take server, like language-server
+  take doc, like document
+  take view-maybe, like maybe, like document-view
+  take position, like lsp-position
+
+  like maybe, like text
+
+  mark private
+
+  save mentions, path-mentions(doc/file, doc/text)
+
+  sift mention-at(mentions, position/line, position/character)
+    case none
+      back make none
+    case some
+      link hit
+      sift hit/find
+        case some
+          link wanted
+          fork test, is-equal(wanted, '')
+            hold
+              back make none
+          save local-name, wanted
+          save alias-name, ''
+          sift hit/alias
+            case some
+              link aliased
+              fork test, is-unequal(aliased, '')
+                hold
+                  save local-name, aliased
+                  save alias-name, aliased
+            case none
+              save skipped, true
+          save def, like maybe, like shown-definition
+            make none
+          save note, like maybe, like text
+            make none
+          save extra, like maybe, like text
+            make none
+          sift view-maybe
+            case some
+              link view
+              save def, summary-definition-of(view, local-name, wanted)
+              sift def
+                case none
+                  fork test, is-unequal(local-name, wanted)
+                    hold
+                      save def, summary-definition-of(view, wanted, wanted)
+                case some
+                  save skipped, true
+            case none
+              save skipped, true
+          save target-text, ''
+          save has-target, false
+          sift resolve-module(server, doc, hit/mention/path)
+            case some
+              link source
+              save target-text, source-text-of(source)
+              save has-target, true
+              sift find-decl-in-text(target-text, wanted)
+                case some
+                  link pos
+                  save note, doc-comment-in-text(target-text, pos/line)
+                  sift def
+                    case none
+                      save def, decl-from-text(target-text, pos/line, wanted)
+                    case some
+                      save skipped, true
+                case none
+                  save skipped, true
+            case none
+              save skipped, true
+          # last-resort signature lookup by unmangled written name if still unresolved
+          sift def
+            case none
+              sift view-maybe
+                case some
+                  link view
+                  walk view/summary/signatures/keys()
+                    take sig-key
+                    save w-key, written-name(sig-key)
+                    fork test, or(is-equal(w-key, local-name), is-equal(w-key, wanted))
+                      hold
+                        save def, summary-definition-of(view, sig-key, wanted)
+                        halt
+                case none
+                  save skipped, true
+            case some
+              save skipped, true
+          # enrich imported `form` hovers with field summaries and note docs
+          sift def
+            case some
+              link shown
+              fork test, and(is-equal(shown/kind, 'type'), has-target)
+                hold
+                  save schema-raw, extract-form-schema(target-text, wanted)
+                  sift merge-schema-with-summary(schema-raw, wanted, view-maybe)
+                    case some
+                      link schema
+                      save fields-md, format-form-fields-summary(schema)
+                      fork test, is-unequal(fields-md, '')
+                        hold
+                          save extra, make some, fields-md
+                      sift note
+                        case none
+                          fork test, is-unequal(schema/doc, '')
+                            hold
+                              save note, make some, schema/doc
+                        case some
+                          save skipped, true
+                    case none
+                      save skipped, true
+            case none
+              save skipped, true
+          fork test, and(is-unequal(alias-name, ''), is-unequal(alias-name, wanted))
+            hold
+              save alias-line, 'Alias: `{alias-name}`'
+              sift extra
+                case some
+                  link existing-extra
+                  save extra, make some, '{alias-line}\n\n{existing-extra}'
+                case none
+                  save extra, make some, alias-line
+          save no-type, make none
+          back hover-markdown(def, no-type, note, extra)
+        case none
+          sift mention-target-file(server, doc, hit/mention)
+            case some
+              link target-file
+              save target-body, read-file-for-hover(server, target-file)
+              save file-doc, leading-file-comment(target-body)
+              save rendered, '```tree\n{hit/mention/head} {hit/mention/path}\n```\n\n`{target-file}`'
+              fork test, is-unequal(file-doc, '')
+                hold
+                  save rendered, '{rendered}\n\n{file-doc}'
+              back make some, rendered
+            case none
+              back make none
+
 # ---- the handlers ----
 task hover
   take server, like language-server
@@ -1833,6 +2396,18 @@ task hover
   sift found
     case some
       link doc
+      sift import-hover(server, doc, doc/view, position)
+        case some
+          link import-md
+          save import-answer
+            make hover-answer
+              bind contents
+                make markdown-content
+                  bind kind, 'markdown'
+                  bind value, import-md
+          back respond(message, import-answer)
+        case none
+          save skipped, true
       sift schema-field-hover(server, doc, position)
         case some
           link field-md
@@ -1862,7 +2437,29 @@ task hover
             hold
               save type, hover-at(view/program, at)
           save note, make none
+          # if an imported symbol has no compiled summary yet (e.g. mid-edit error),
+          # fall back to its defining file declaration and doc comment
           sift def
+            case none
+              sift named
+                case some
+                  link symbol
+                  sift symbol/scope
+                    case none
+                      sift definer(server, doc, symbol/name)
+                        case some
+                          link place
+                          save def-body, read-file-for-hover(server, place/file)
+                          fork test, is-unequal(def-body, '')
+                            hold
+                              save def, decl-from-text(def-body, place/line, written-name(symbol/name))
+                              save note, doc-comment-in-text(def-body, place/line)
+                        case none
+                          save skipped, true
+                    case some
+                      save skipped, true
+                case none
+                  save skipped, true
             case some
               sift named
                 case some
@@ -1879,8 +2476,6 @@ task hover
                           save skipped, true
                 case none
                   save skipped, true
-            case none
-              save skipped, true
           save extra, semantic-hover-extra(view, def)
           # when hovering a `form` definition or reference, append a compact field
           # summary with types, optional/default tags, and `note <...>` prose

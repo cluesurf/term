@@ -22,13 +22,22 @@
 # folder is its deck/language-server.
 load @term/base/console
   find log
+  find error
 
 load @term/base/environment
   find variable
   find directory
 
+load @term/base/file/blocking
+  find exists, name disk-exists
+  find stat, name disk-stat
+  find list, name disk-list
+  find entry-kind
+
 load @term/base/text
   find trim
+  find ends-with
+  find starts-with
 
 dock load
   load 'node:fs', name node-fs
@@ -106,6 +115,229 @@ bind server-resolved-from, take base, like text
   case node
     text 'require("node:path").resolve($base, $given)'
 
+bind run-port-build, take term-dir, like text
+  take launch-file, like text
+  like number
+  case node
+    role typescript
+      (require("node:child_process").spawnSync(process.execPath, [$launch-file, "port-build", "--units"], { cwd: $term-dir, stdio: "inherit" }).status ?? 1)
+
+task is-dir-kind
+  take kind, like entry-kind
+
+  like boolean
+
+  mark private
+
+  sift read kind
+    case directory
+      send back, true
+    miss
+      send back, false
+
+task is-source-file
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    hook test, call ends-with, read(name), text '.term'
+    hook hold
+      send back, true
+  send back, call ends-with, read(name), text '.tree'
+
+task is-skipped-dir
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    hook test, call starts-with, read(name), text '.'
+    hook hold
+      send back, true
+  fork test
+    hook test, call is-equal, read(name), text 'node_modules'
+    hook hold
+      send back, true
+  fork test
+    hook test, call is-equal, read(name), text 'host'
+    hook hold
+      send back, true
+  send back, call is-equal, read(name), text 'tmp'
+
+task max-float
+  take a, like float
+  take b, like float
+
+  like float
+
+  mark private
+
+  fork test
+    hook test, call is-above, read(b), read a
+    hook hold
+      send back, read b
+  send back, read a
+
+# newest mtime (ms) of any `.term` / `.tree` source file under `dir`
+task newest-source-mtime
+  take dir, like text
+
+  like float
+
+  mark private
+
+  fork test
+    hook test, call is-equal, call(disk-exists, read dir), false
+    hook hold
+      send back, code 0.0
+  save best, code 0.0
+
+  fork
+    mark unsafe
+    walk call disk-list, read dir
+      take entry
+      save name, read entry/name
+      fork test
+        hook test, call is-skipped-dir, read name
+        hook hold
+          turn next
+      save full, call node-path/join, read(dir), read name
+      fork test
+        hook test, call is-dir-kind, read entry/kind
+        hook hold
+          save sub, call newest-source-mtime, read full
+          save best, call max-float, read(best), read sub
+        hook miss
+          fork test
+            hook test, call is-source-file, read name
+            hook hold
+              save info, call disk-stat, read full
+              save best, call max-float, read(best), read info/changed
+  halt take
+    take problem
+    save best, read best
+  send back, read best
+
+# oldest mtime (ms) among the generated `host/port/code/{extension,pump}.ts` entries,
+# or 0.0 if either generated entry is missing
+task oldest-port-mtime
+  take server-dir, like text
+
+  like float
+
+  mark private
+
+  save ext-port
+    call node-path/join
+      read server-dir
+      text 'host'
+      text 'port'
+      text 'code'
+      text 'extension.ts'
+  save pump-port
+    call node-path/join
+      read server-dir
+      text 'host'
+      text 'port'
+      text 'code'
+      text 'pump.ts'
+  fork test
+    hook test, call is-equal, call(disk-exists, read ext-port), false
+    hook hold
+      send back, code 0.0
+  fork test
+    hook test, call is-equal, call(disk-exists, read pump-port), false
+    hook hold
+      send back, code 0.0
+  fork
+    mark unsafe
+    save ext-stat, call disk-stat, read ext-port
+    save pump-stat, call disk-stat, read pump-port
+    fork test
+      hook test, call is-below, read(ext-stat/changed), read pump-stat/changed
+      hook hold
+        send back, read ext-stat/changed
+    send back, read pump-stat/changed
+  halt take
+    take problem
+    send back, code 0.0
+
+# safeguard against bundling stale `host/port/` files: compare generated port
+# timestamps against `deck/{language-server,compiler,cli}/code/` and refresh via
+# `port-build --units` when missing or older (set `TERM_SKIP_PORT_REFRESH=1` to skip)
+task ensure-fresh-port
+  take term, like text
+  take server-dir, like text
+
+  like void
+
+  mark private
+
+  save skip, call trim, call variable, text 'TERM_SKIP_PORT_REFRESH'
+
+  fork test
+    hook test, call is-equal, read(skip), text '1'
+    hook hold
+      send back
+  save port-mtime, call oldest-port-mtime, read server-dir
+
+  save lsp-mtime
+    call newest-source-mtime
+      call node-path/join
+        read server-dir
+        text 'code'
+  save compiler-mtime
+    call newest-source-mtime
+      call node-path/join
+        read term
+        text 'deck'
+        text 'compiler'
+        text 'code'
+  save cli-mtime
+    call newest-source-mtime
+      call node-path/join
+        read term
+        text 'deck'
+        text 'cli'
+        text 'code'
+  save src-mtime, call max-float, read(lsp-mtime), call(max-float, read(compiler-mtime), read cli-mtime)
+  save missing, call is-equal, read(port-mtime), code 0.0
+  save stale, call is-above, read(src-mtime), read port-mtime
+
+  fork test
+    hook test, call is-equal, read(missing), false
+    hook hold
+      fork test
+        hook test, call is-equal, read(stale), false
+        hook hold
+          send back
+  fork test
+    hook test, read missing
+    hook hold
+      call log, text 'host/port/code/ missing; refreshing ported TypeScript via port-build --units...'
+    hook miss
+      call log, text 'host/port/code/ is older than deck/language-server, compiler, or cli code; refreshing via port-build --units...'
+  save launch-file
+    call node-path/join
+      read term
+      text 'task'
+      text 'launch.mjs'
+  fork test
+    hook test, call disk-exists, read launch-file
+    hook hold
+      save status, call run-port-build, read(term), read launch-file
+      fork test
+        hook test, call is-unequal, read(status), code 0
+        hook hold
+          call error, text 'warning: port-build --units failed; run pnpm make:port from the Term root to refresh host/port/ before bundling'
+    hook miss
+      call error, text 'warning: host/port/ is stale and task/launch.mjs was not found; run pnpm make:port from the Term root before bundling'
+
 # TERM_ROOT when it is set, else the nearest folder at or above the working
 # directory holding the root marker,
 # else the working directory
@@ -167,6 +399,7 @@ task build-extension
       read term
       text 'deck'
       text 'language-server'
+  call ensure-fresh-port, read(term), read server-dir
   save esbuild, call server-esbuild, read server-dir
   save shared, call server-shared
   save extension, call server-extension-options, read(shared), read server-dir

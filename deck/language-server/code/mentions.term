@@ -44,20 +44,31 @@ load @term/compiler/compile/mill-running
 load @term/compiler/fixing
   find units-of
 
+load @term/base/text
+  find starts-with
+  find ends-with
+  find contains
+
 load @term/base/text/unicode
   find from-runes
 
 # a name a `find` line under a path asks for, with the span of the name
+# and an optional `name <alias>` local alias with its span
 form found-name
   link name, like text
   link span, like span
+  link alias, like maybe, like text
+    need false
+  link alias-span, like maybe, like span
+    need false
 
 form path-mention
   # the path as written, `{platform}` and all
   link path, like text
   # the path's own span (what is underlined and clicked)
   link span, like span
-  # the head that names it: `load`, `bear`, or a manifest's `link` or `code`
+  # the head that names it: `load`, `bear`, or a manifest's `link`, `code`,
+  # `boot`, `task`, `test`, `site`, `deck`, or role's `take` / `miss`
   link head, like text
   # the names its `find` lines ask for
   link finds, like list, like found-name
@@ -68,10 +79,12 @@ form declaration
   link span, like span
 
 # what `mention-at` finds under a position: the mention, and the name of the `find`
-# there when it is one
+# there when it is one (plus its local alias when written as `find orig, name alias`)
 form mention-hit
   link mention, like path-mention
   link find, like maybe, like text
+    need false
+  link alias, like maybe, like text
     need false
 
 # the head of a group, when its first node is a name
@@ -186,8 +199,41 @@ task parse-groups
   save parsed, parse-tolerant(source)
   back root-groups(parsed/tree)
 
-# every path a document names. In a manifest (`deck.tree`), `link` and `code` count
-# under the `deck` head
+task is-role-manifest-file
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or or(ends-with(file, '/role.term'), ends-with(file, '/role.tree'))
+      or(is-equal(file, 'role.term'), is-equal(file, 'role.tree'))
+
+task is-deck-path-head
+  take head, like text
+
+  like boolean
+
+  mark private
+
+  walk
+    make list
+      'link'
+      'code'
+      'boot'
+      'task'
+      'test'
+      'site'
+    take one
+    fork test, is-equal(one, head)
+      hold
+        back true
+  back false
+
+# every path a document names. In a manifest (`deck.term`/`deck.tree`), `link`,
+# `code`, `boot`, `task`, `test`, `site`, and nested `deck` count under `deck`;
+# in `role.term`/`role.tree`, non-glob `take` and `miss` paths count under `role`.
 task path-mentions
   take file, like text
   take text, like text
@@ -195,15 +241,18 @@ task path-mentions
   like list, like path-mention
 
   save out, make list
+  save role-file, is-role-manifest-file(file)
 
   walk parse-groups(file, text)
     take group
-    visit-group(group, false, out)
+    visit-group(group, false, false, role-file, out)
   back out
 
 task visit-group
   take group, like node
   take under-deck, like boolean
+  take under-role, like boolean
+  take role-file, like boolean
   take out, like list, like path-mention
 
   like void
@@ -214,13 +263,39 @@ task visit-group
   save head, head-word(nodes)
   save names-path, or(is-equal(head, 'load'), is-equal(head, 'bear'))
 
-  # a manifest's `code ./src`, `boot ./code/boot`, `task ./task`, and `link
-  # @scope/pkg` name paths under `deck`
-  fork test
-    and under-deck
-      or(or(is-equal(head, 'link'), is-equal(head, 'code')), or(is-equal(head, 'boot'), is-equal(head, 'task')))
+  # a manifest's `code ./src`, `boot ./code/boot`, `task ./task`, `test ./test`,
+  # `site ./site`, `link @scope/pkg`, and workspace member `deck ./deck/pkg`
+  # name paths under `deck`
+  fork test, and(under-deck, is-deck-path-head(head))
     hold
       save names-path, true
+  fork test, and(under-deck, is-equal(head, 'deck'))
+    hold
+      sift first-name-at(nodes, 1)
+        case some
+          link member
+          save member-path, render-head(member)
+          fork test, or(starts-with(member-path, './'), starts-with(member-path, '../'))
+            hold
+              save names-path, true
+        case none
+          save skipped, true
+  # a role file's non-glob `take` / `miss` entries name concrete module paths
+  fork test
+    and and(role-file, under-role)
+      or(is-equal(head, 'take'), is-equal(head, 'miss'))
+    hold
+      sift first-name-at(nodes, 1)
+        case some
+          link role-target
+          save role-path, render-head(role-target)
+          fork test
+            and not(contains(role-path, '*'))
+              or(or(starts-with(role-path, './'), starts-with(role-path, '../')), starts-with(role-path, '@/'))
+            hold
+              save names-path, true
+        case none
+          save skipped, true
   fork test, names-path
     hold
       sift first-name-at(nodes, 1)
@@ -235,6 +310,7 @@ task visit-group
         case none
           save skipped, true
   save deck-below, or(under-deck, is-equal(head, 'deck'))
+  save role-below, or(under-role, is-equal(head, 'role'))
   save at, 1
 
   walk test
@@ -243,7 +319,7 @@ task visit-group
       save child, get(nodes, at)
       fork test, is-group(child)
         hold
-          visit-group(child, deck-below, out)
+          visit-group(child, deck-below, role-below, role-file, out)
       save at, add(at, 1)
 
 # one mention: the WHOLE path as written (the name node's own span stops where an
@@ -289,10 +365,40 @@ task mention-of
                   sift span-of-node(name)
                     case some
                       link name-span
+                      save found-alias, like maybe, like text
+                        make none
+                      save found-alias-span, like maybe, like span
+                        make none
+                      save sub-at, 2
+                      walk test
+                        hook test, is-below(sub-at, child-nodes/length)
+                        hook hold
+                          save sub-child, get(child-nodes, sub-at)
+                          fork test, is-group(sub-child)
+                            hold
+                              save sub-nodes, group-nodes(sub-child)
+                              fork test, is-equal(head-word(sub-nodes), 'name')
+                                hold
+                                  sift first-name-at(sub-nodes, 1)
+                                    case some
+                                      link alias-node
+                                      sift span-of-node(alias-node)
+                                        case some
+                                          link a-span
+                                          save alias-text, render-head(alias-node)
+                                          save found-alias, make some, alias-text
+                                          save found-alias-span, make some, a-span
+                                        case none
+                                          save skipped, true
+                                    case none
+                                      save skipped, true
+                          save sub-at, add(sub-at, 1)
                       save one
                         make found-name
                           bind name, render-head(name)
                           bind span, name-span
+                          bind alias, found-alias
+                          bind alias-span, found-alias-span
                       push(finds, one)
                     case none
                       save skipped, true
@@ -397,7 +503,11 @@ task mention-at
     take mention
     fork test, span-holds(mention/span, line, character)
       hold
-        save hit, make mention-hit, bind mention, mention
+        save hit
+          make mention-hit
+            bind mention, mention
+            bind find, make none
+            bind alias, make none
         back make some, hit
     walk mention/finds
       take one
@@ -407,7 +517,21 @@ task mention-at
             make mention-hit
               bind mention, mention
               bind find, make some, one/name
+              bind alias, one/alias
           back make some, hit
+      sift one/alias-span
+        case some
+          link a-span
+          fork test, span-holds(a-span, line, character)
+            hold
+              save hit
+                make mention-hit
+                  bind mention, mention
+                  bind find, make some, one/name
+                  bind alias, one/alias
+              back make some, hit
+        case none
+          save skipped, true
   back make none
 
 # a unit of a kebab-case word: `[A-Za-z0-9-]`
