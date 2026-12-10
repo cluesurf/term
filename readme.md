@@ -39,8 +39,43 @@ Documentation, the live compiler playground, and the signed package index live o
 - **[term.surf/explore!](https://term.surf/explore!)** for the live browser playground compiling `.term` to all four targets as you type
 - **[term.surf/packages](https://term.surf/packages)** for the signed package index with versions, checksums, and signing keys
 - **[Term for VS Code](https://marketplace.visualstudio.com/items?itemName=cluesurf.term-code)** for `.term` syntax highlighting, snippets, diagnostics, and Proof View (`cluesurf.term-code`)
-- **[case/](./case/readme.md)** for three complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), and [`flux`](./case/flux) (Game of Life cellular automata)
+- **[case/](./case/readme.md)** for four complete runnable reference apps: [`note`](./case/note) (full-stack Todo REST API), [`seek`](./case/seek) (grep CLI search tool), [`flux`](./case/flux) (Game of Life cellular automata), and [`code`](./case/code) (advanced shorthand, math, and embedded grammar showcase)
 - **[note/](./note/readme.md)** for concise AI-ready specs covering syntax, types, proofs, stdlib, apps, parsers, interop, and CLI (point any coding agent at `https://github.com/cluesurf/term/blob/make/note/readme.md` or `https://term.surf/llms.txt`)
+
+## Install
+
+Install `term` on macOS or Linux with one shell command (then open a new shell or run the printed `export PATH` line):
+
+```sh
+curl -fsSL https://term.surf/load | sh
+```
+
+Or with Homebrew:
+
+```sh
+brew install cluesurf/tool/term
+```
+
+Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `windows-x64`):
+
+| platform | install |
+| --- | --- |
+| Windows PowerShell | `irm https://term.surf/load.ps1 \| iex` |
+| Debian or Ubuntu | signed `apt` repo at `https://term.surf/apt/term.list` |
+| Fedora or RHEL | signed `dnf` repo at `https://term.surf/rpm/term.repo` |
+
+The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing the standalone native `term` binary on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. Term installs and runs with zero Node.js required (Node.js 22.3+ is only needed if you choose to run emitted TypeScript/Node output).
+
+Manage multiple versions side by side per project:
+
+```sh
+term --version          # print the active release version
+term use 3.4.0          # pin the project's toolchain (or --local / -g)
+term upgrade            # upgrade to the newest verified release (or --check)
+term show versions      # list installed releases and active pins
+```
+
+See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
 
 ## One source for four platforms
 
@@ -235,41 +270,6 @@ Every piece of Term overlaps with existing tools, and the difference is what hap
 | Writing Rust, Swift, Kotlin, and TypeScript directly | If you ship on one platform and want full access to its native idioms, use that language directly. Term exists both to learn by building a full compiler stack from first principles and to give builders a smaller, customizable language for modeling domain data, defining custom DSLs, proving invariants, and targeting multiple platforms from one source without four drifting rewrites. |
 | Why Tree syntax instead of C-style braces | Braces, operator precedence tables, and separate JSON, YAML, TOML, and DSL formats multiply tooling complexity and make domain modeling noisy. One minimal indentation tree lets you express data models, manifests, reactive UI, text and binary grammars, and custom dialects directly inside one parser, formatter, and compiler pipeline. |
 
-## Install
-
-Install `term` on macOS or Linux with one shell command (then open a new shell or run the printed `export PATH` line):
-
-```sh
-curl -fsSL https://term.surf/load | sh
-```
-
-Or with Homebrew:
-
-```sh
-brew install cluesurf/tool/term
-```
-
-Other platforms use the same signed release (`@term/code` from `ghcr.io/cluesurf/term/code`, built for `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, and `windows-x64`):
-
-| platform | install |
-| --- | --- |
-| Windows PowerShell | `irm https://term.surf/load.ps1 \| iex` |
-| Debian or Ubuntu | signed `apt` repo at `https://term.surf/apt/term.list` |
-| Fedora or RHEL | signed `dnf` repo at `https://term.surf/rpm/term.repo` |
-
-The shell and PowerShell installers (`term.surf/load` and `load.ps1`) verify the release SHA-256 checksum and signature against the `@term` key set before placing the standalone native `term` binary on your `PATH` under `~/.base/@term/code/call/term` (set `TERM_LOAD_PATH=0` to skip shell profile edits), while Homebrew, `apt`, and `dnf` install into their standard system paths. Term installs and runs with zero Node.js required (Node.js 22.3+ is only needed if you choose to run emitted TypeScript/Node output).
-
-Manage multiple versions side by side per project:
-
-```sh
-term -v                 # print the active release version
-term use 3.0.2          # pin the project's toolchain (or --local / -g)
-term upgrade            # upgrade to the newest verified release (or --check)
-term show versions      # list installed releases and active pins
-```
-
-See [Install](https://term.surf/guides/basics/install) for full `apt`, `dnf`, and Windows steps.
-
 ## Quick start
 
 The commands a project uses from day one:
@@ -305,11 +305,11 @@ hello/
 
 ```tree
 deck hello
-  mark <0.0.1>
+  mark '0.0.1'
   boot ./code/boot
 ```
 
-A program starts at `task boot` inside `code/boot.term` (text literals sit inside `<...>` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
+A program starts at `task boot` inside `code/boot.term` (text literals sit inside `'...'` with `{name}` interpolation, and `mark async` lets `boot` run asynchronous work):
 
 ```tree
 load @term/base/console
@@ -317,15 +317,15 @@ load @term/base/console
 
 task greet
   take name, like text
-
   like text
 
-  back <hello, {name}>
+  back 'hello, {name}'
 
 task boot
   mark async
-  log <hello from term>
-  log greet(<ada>)
+
+  log 'hello from term'
+  log greet('ada')
 ```
 
 Running `term run` builds the project and executes `boot` with clean raw stdout (pass `-v` for step-by-step build and runtime traces):

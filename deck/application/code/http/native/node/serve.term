@@ -13,10 +13,23 @@ load ../../http
   find request
   find response
   find header-pair
-  find handle-request
+  find dispatch-route
   find stream-writer
   find stream-producer
   find stream-close
+
+load ../../logging
+  find begin-http-request-scope
+  find emit-http-request-log
+  find end-http-request-scope
+  find make-http-log-error
+  find yield-async-frame
+
+load @term/base/clock
+  find now, name monotonic-now
+
+load @term/base/log/event
+  find no-log-error
 
 load ../../websocket
   find websocket-handler
@@ -67,22 +80,6 @@ bind node-listen
 bind node-is-production, like boolean
   case node
     text '(process.env.NODE_ENV === \'production\')'
-
-bind node-now-ms, like number
-  case node
-    text 'Date.now()'
-
-# emit one structured logfmt line per HTTP request in development (suppressed when
-# NODE_ENV=production or TERM_QUIET_HTTP=1).
-# Under `term run`, the child-output adapter turns logfmt lines into native Term
-# events with glyph, verb, status and duration.
-bind node-log-request, take method, like text
-  take path, like text
-  take status, like number
-  take duration-ms, like number
-  like void
-  case node
-    text '(() => \{ if (process.env.NODE_ENV === \'production\' || process.env.TERM_QUIET_HTTP === \'1\') return; const level = $status >= 500 ? \'error\' : $status >= 400 ? \'warn\' : \'info\'; const safePath = String($path).replace(/["\\r\\n]/g, \'\'); process.stdout.write(`level=$\{level\} name=http msg="$\{$method\} $\{safePath\}" status=$\{$status\} ms=$\{Math.max(0, Math.round($duration-ms))\}\\n`); \})()'
 
 # the request's address as @hono/node-server read it: an absolute form as given,
 # else under its Host
@@ -414,7 +411,7 @@ task answer-request
   take incoming, like dynamic
   take outgoing, like dynamic
 
-  save started, call node-now-ms
+  save started, call monotonic-now
   save url, call node-incoming-url, read incoming
   save path, call node-url-path, read url
   save method, call node-incoming-method, read incoming
@@ -474,37 +471,54 @@ task answer-request
         call dev-headers
         read no-extra
         call node-text-body, text ''
-      call node-log-request
+      call emit-http-request-log
         read method
         read path
         read refused
         call subtract
-          call node-now-ms
+          call monotonic-now
           read started
+        read headers
+        call no-log-error
     hook miss
       # settled first: a page route's handler is async (view/native/node/host.tree's
       # `handle` waits on `route`), and
-      # `handle-request` hands its answer back as it got it, so unsettled the answer
+      # `dispatch-route` hands its answer back as it got it, so unsettled the answer
       # was a promise and every page
       # answered 500 (term-self-host-001-1301). hono awaited it the same way
+      call yield-async-frame, wait true
+      save request-scope, call begin-http-request-scope, read headers
       save answer
-        call node-settle
-          call handle-request
-            read server
-            make request
-              bind method, read method
-              bind path, read path
-              bind body, read body
-              bind headers, read headers
-              bind query, call node-url-query, read url
+        make response
+          bind status, code 500
+          bind body, text 'internal error'
+      save failure, call no-log-error
+      fork
+        mark unsafe
+        save answer
+          call node-settle
+            call dispatch-route
+              read server
+              make request
+                bind method, read method
+                bind path, read path
+                bind body, read body
+                bind headers, read headers
+                bind query, call node-url-query, read url
+      halt take
+        take problem
+        save failure
+          make some
+            bind value
+              call make-http-log-error, read(problem/form), read(problem/code), read problem/note
       call write-answer, read(incoming), read(outgoing), read(path), read(headers), read answer
-      call node-log-request
+      call end-http-request-scope
+        read request-scope
         read method
         read path
         read answer/status
-        call subtract
-          call node-now-ms
-          read started
+        read headers
+        read failure
 
 # Run a `stream-producer` against live Node write/flush/close/on-close callbacks,
 # closing the stream cleanly if the producer raises.

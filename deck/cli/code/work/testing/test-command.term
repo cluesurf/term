@@ -1,7 +1,7 @@
 # `term test`: every test file of a Term project compiled and run, or a package's
 # own `test` script. It prints through
 # the terminal output library as the standard's Test run card does: a `test` item
-# per file with its counts, a `case`
+# per file with its counts and individual test cases, a `case`
 # Problem item per test that did not hold, the compile problems of a file that did
 # not build, and a closing item with
 # the run's totals.
@@ -205,6 +205,9 @@ load ./native-testing
   find missing-tools
   find native-ask
 
+load ./report-running
+  find environment-pair
+
 load ../build/project-resolving
   find make-project-resolver
 
@@ -259,6 +262,7 @@ load @term/cli/work/output/printer
   find field
   find location
   find output-options
+  find output-standard
   find show-path
   find run-opening
   find open-typed-run
@@ -270,6 +274,10 @@ load @term/cli/work/output/printer
   find fail-raised-run
   find no-tallies
   find no-item-fields
+
+load @term/cli/work/item/format
+  find format-duration
+  find spans-text
 
 # the compiler's diagnostics as Problem items through diagnostic-report.tree's typed
 # tasks
@@ -306,6 +314,7 @@ form cached-verdict
   link held, like number
   link proved, like boolean
   link printed, like list, like text
+  link cases, like list, like text
 
 # per-member shared verdict cache state across a round's test pool
 form verdict-cache-state
@@ -395,6 +404,12 @@ form test-context
   link units, like list, like test-units
   link round-started, like number
   link verdict-cache, like verdict-cache-state
+  link simulation-enabled, like boolean
+  link simulation-seed, like text
+  link simulation-fault-mask, like text
+  link simulation-runs, like text
+  link simulation-shrink, like boolean
+  link simulation-environment, like list, like environment-pair
 
 # one project root of the run and the test files collected under it
 form root-files
@@ -563,6 +578,95 @@ form test-ask
   # bypass the cross-run test-verdict cache when true (`--no-cache`)
   link no-cache, like boolean
     need false
+  # run in deterministic VOPR simulation mode (`--simulate`)
+  link simulate, like boolean
+    need false
+  # deterministic simulation seed (`--seed`)
+  link seed, like text
+    need false
+  # serialized 4,096-bit fault mask for exact replay (`--fault-mask`)
+  link fault-mask, like text
+    need false
+  # number of deterministic seeds in a simulation campaign (`--simulate-runs`)
+  link simulate-runs, like text
+    need false
+  # shrink failing simulation fault masks to 1-minimal (`--shrink`)
+  link shrink, like boolean
+    need false
+
+task simulation-text-option
+  take raw-value, like text
+
+  like text
+
+  mark private
+
+  fork test, not(is-truthy(raw-value))
+    hold
+      back ''
+  back trim(raw-value)
+
+task simulation-boolean-option
+  take raw-value, like boolean
+
+  like boolean
+
+  mark private
+
+  back is-truthy(raw-value)
+
+task build-simulation-environment
+  take enabled, like boolean
+  take seed-text, like text
+  take fault-mask-text, like text
+  take runs-text, like text
+  take shrink-enabled, like boolean
+
+  like list, like environment-pair
+
+  mark private
+
+  save pairs, like list, like environment-pair
+    make list
+  fork test, not(enabled)
+    hold
+      back pairs
+  pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE'), bind value, '1'))
+  save resolved-seed, seed-text
+  fork test, is-equal(resolved-seed, '')
+    hold
+      save resolved-seed, '0'
+  pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE_SEED'), bind value, resolved-seed))
+  fork test, is-unequal(fault-mask-text, '')
+    hold
+      pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE_FAULT_MASK'), bind value, fault-mask-text))
+  fork test, is-unequal(runs-text, '')
+    hold
+      pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE_RUNS'), bind value, runs-text))
+  fork test, shrink-enabled
+    hold
+      pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE_SHRINK'), bind value, '1'))
+    miss
+      pairs/push(make(environment-pair, bind(name, 'TERM_SIMULATE_SHRINK'), bind value, '0'))
+  back pairs
+
+task simulation-replay-command
+  take relative-file, like text
+  take context, like test-context
+
+  like text
+
+  mark private
+
+  save resolved-seed, context/simulation-seed
+  fork test, is-equal(resolved-seed, '')
+    hold
+      save resolved-seed, '0'
+  save command, 'term test {relative-file} --simulate --seed {resolved-seed}'
+  fork test, is-unequal(context/simulation-fault-mask, '')
+    hold
+      save command, '{command} --fault-mask {context/simulation-fault-mask}'
+  back command
 
 # a number flag as `Number(value)` reads one: the empty text, and one that is not a
 # decimal, are 0
@@ -1086,12 +1190,28 @@ task read-verdicts
                             hold
                               printed/push(json-as-text(line-val))
                           save at, add(at, 1)
+                  save cases, like list, like text
+                    make list
+                  save raw-cases, json-field(entry, 'cases')
+                  fork test, json-is-array(raw-cases)
+                    hold
+                      save case-count, json-array-size(raw-cases)
+                      save case-at, 0
+                      walk test
+                        hook test, is-below(case-at, case-count)
+                        hook hold
+                          save case-val, json-array-item(raw-cases, case-at)
+                          fork test, json-is-text(case-val)
+                            hold
+                              cases/push(json-as-text(case-val))
+                          save case-at, add(case-at, 1)
                   out/set key
                     make cached-verdict
                       bind total, total
                       bind held, held
                       bind proved, proved
                       bind printed, printed
+                      bind cases, cases
   halt take
     take problem
     save out, make hash
@@ -1131,6 +1251,11 @@ task write-verdicts
           take line
           save lines, json-push(lines, json-text-val(line))
         json-set(entry, 'printed', lines)
+        save case-lines, json-array()
+        walk one/cases
+          take case-line-text
+          save case-lines, json-push(case-lines, json-text-val(case-line-text))
+        json-set(entry, 'cases', case-lines)
         json-set(root-obj, key, entry)
         save at, add(at, 1)
     make-folder(directory-of(path))
@@ -1381,7 +1506,7 @@ task prewarm-member-units
   save base-fp
     join
       make list
-        'test-verdict-v1'
+        'test-verdict-v2'
         compiler-version('unit')
         compiler-version('')
         read-runtime()
@@ -2391,7 +2516,7 @@ task run-file
       counts/push(count(hit/held, 'passed'))
       save hit-item
         make-typed-item
-          make(item-input, bind(glyph, 'done'), bind(verb, 'test'), bind(subject, rel), bind(fields, no-item-fields()), bind duration, turn-ms(turn))
+          make(item-input, bind(glyph, 'done'), bind(verb, 'test'), bind(subject, rel), bind(message, hit/cases), bind(fields, no-item-fields()), bind duration, turn-ms(turn))
       save hit-item/tallies, counts
       save hit-item/quote, hit/printed
       report-typed(hit-item)
@@ -2451,7 +2576,7 @@ task run-file
     hold
       save ran
         run-native-test-file
-          make(native-ask, bind(root, context/root), bind(file, file), bind(text, listed/text), bind(source, source), bind(tests, chosen), bind(env, context/native), bind(role-of, context/role-of), bind(lean-of, context/lean-of), bind(deck-of, context/deck-of), bind(limit, context/limit), bind(chosen, context/chosen), bind gate, gate)
+          make(native-ask, bind(root, context/root), bind(file, file), bind(text, listed/text), bind(source, source), bind(tests, chosen), bind(env, context/native), bind(role-of, context/role-of), bind(lean-of, context/lean-of), bind(deck-of, context/deck-of), bind(limit, context/limit), bind(chosen, context/chosen), bind(gate, gate), bind simulation-environment, context/simulation-environment)
     miss
       save ask
         make run-ask
@@ -2466,6 +2591,7 @@ task run-file
           bind limit, context/limit
           bind chosen, context/chosen
           bind gate, gate
+          bind simulation-environment, context/simulation-environment
       fork test, is-above(context/units/length, 0)
         hold
           save ask/units, context/units/0
@@ -2534,9 +2660,12 @@ task run-file
   save held, 0
   save skips, 0
   save reasons, make list
+  save case-lines, like list, like text
+    make list
 
   walk ran/results
     take one
+    case-lines/push(case-line(one))
     fork test, one/held
       hold
         save held, add(held, 1)
@@ -2560,6 +2689,7 @@ task run-file
               bind held, 0
               bind proved, true
               bind printed, make list
+              bind cases, make list
           save context/verdict-cache/dirty, true
       save tally/proved, add(tally/proved, 1)
       save facts, make list
@@ -2579,6 +2709,7 @@ task run-file
           bind held, held
           bind proved, false
           bind printed, printed
+          bind cases, case-lines
       save context/verdict-cache/dirty, true
   save tally/pass, add(tally/pass, held)
   save tally/fail, add(tally/fail, missed)
@@ -2613,7 +2744,7 @@ task run-file
         skip-fields/push(field('skip', reason))
   save item
     make-typed-item
-      make(item-input, bind(glyph, glyph), bind(verb, 'test'), bind(subject, rel), bind(fields, skip-fields), bind duration, turn-ms(turn))
+      make(item-input, bind(glyph, glyph), bind(verb, 'test'), bind(subject, rel), bind(message, case-lines), bind(fields, skip-fields), bind duration, turn-ms(turn))
   save item/tallies, counts
   save item/quote, printed
   report-typed(item)
@@ -2624,7 +2755,7 @@ task run-file
     take one
     fork test, not(or(one/held, one/skipped))
       hold
-        report-case(one, rel)
+        report-case(one, rel, context)
 
 # whether a snapshot phrase is one of a test's cases: `<label> [<case>]`
 task is-case-phrase
@@ -2637,11 +2768,37 @@ task is-case-phrase
 
   back and(starts-with(phrase, '{label} ['), ends-with(phrase, ']'))
 
+# one individual test line under its file item: glyph, title, and duration when timed
+task case-line
+  take one, like test-result
+
+  like text
+
+  mark private
+
+  save mark, '✗'
+
+  fork test, one/held
+    hold
+      save mark, '✓'
+    miss
+      fork test, one/skipped
+        hold
+          save mark, '○'
+  save title, case-subject(one/label)
+
+  fork test, and(not(one/skipped), is-above(one/ms, 0))
+    hold
+      save elapsed, spans-text(format-duration(one/ms, output-standard(), 'text'))
+      back '{mark} {title} · {elapsed}'
+  back '{mark} {title}'
+
 # a test that did not hold: where it is, `file:line` of its `test` line as written
 # (section 12), and what it threw
 task report-case
   take one, like test-result
   take rel, like text
+  take context, like test-context
 
   like void
 
@@ -2658,6 +2815,9 @@ task report-case
   fork test, is-unequal(one/error, '')
     hold
       fields/push(field('why', one/error))
+  fork test, context/simulation-enabled
+    hold
+      fields/push(field('replay', simulation-replay-command(rel, context)))
   save case-item
     make-typed-item
       make(item-input, bind(glyph, 'failed'), bind(kind, 'problem'), bind(verb, 'case'), bind(subject, case-subject(one/label)), bind(fields, fields), bind duration, one/ms)
@@ -2723,6 +2883,23 @@ task run-seed-tests
   save spelled-old, and(input/update, not(input/commit))
   save update, or(input/commit, input/update)
   save ride, input/ride
+  save simulation-seed, simulation-text-option(input/seed)
+  save simulation-fault-mask, simulation-text-option(input/fault-mask)
+  save simulation-runs, simulation-text-option(input/simulate-runs)
+  save simulation-shrink, simulation-boolean-option(input/shrink)
+  save simulation-enabled
+    or
+      or(simulation-boolean-option(input/simulate), simulation-shrink)
+      or
+        is-unequal(simulation-seed, '')
+        or(is-unequal(simulation-fault-mask, ''), is-unequal(simulation-runs, ''))
+  save simulation-environment
+    build-simulation-environment
+      simulation-enabled
+      simulation-seed
+      simulation-fault-mask
+      simulation-runs
+      simulation-shrink
   save facts, make list
 
   fork test, is-unequal(filter, '')
@@ -2734,6 +2911,21 @@ task run-seed-tests
   fork test, is-unequal(native, '')
     hold
       facts/push('on {native}')
+  fork test, simulation-enabled
+    hold
+      facts/push('simulate')
+      fork test, is-unequal(simulation-seed, '')
+        hold
+          facts/push('seed {simulation-seed}')
+      fork test, is-unequal(simulation-fault-mask, '')
+        hold
+          facts/push('fault-mask {simulation-fault-mask}')
+      fork test, is-unequal(simulation-runs, '')
+        hold
+          facts/push('runs {simulation-runs}')
+      fork test, simulation-shrink
+        hold
+          facts/push('shrink')
   fork test, ride
     hold
       facts/push('watching')
@@ -2824,7 +3016,7 @@ task run-seed-tests
   save round-started, epoch-now()
   save verdict-cache-on
     and
-      and(not(no-cache-asked(input)), not(ride))
+      and(not(no-cache-asked(input)), and(not(ride), not(simulation-enabled)))
       and
         and(not(update), is-equal(filter, ''))
         and(is-equal(chosen, ''), and(is-equal(native, ''), not(merged)))
@@ -2895,6 +3087,12 @@ task run-seed-tests
             bind units, units
             bind round-started, round-started
             bind verdict-cache, vcache
+            bind simulation-enabled, simulation-enabled
+            bind simulation-seed, simulation-seed
+            bind simulation-fault-mask, simulation-fault-mask
+            bind simulation-runs, simulation-runs
+            bind simulation-shrink, simulation-shrink
+            bind simulation-environment, simulation-environment
         members/push
           make(test-member, bind(context, context), bind files, one/files)
   save last-test-turns/members, members/length

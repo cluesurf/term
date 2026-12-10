@@ -1,0 +1,1266 @@
+# Shared error, diagnostic, source excerpt, and stack trace rendering engine.
+# Used across compiler diagnostics, CLI error reports, runtime exceptions,
+# and structured error logging. Builds all ANSI escapes dynamically via
+# `rune-to-text(27)` so every backend (Node, Browser, Rust, Swift, Kotlin)
+# emits identical output without raw escape literals.
+mark stable
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/math
+  find maximum
+  find minimum
+
+load @term/base/text
+  find split
+  find trim
+  find contains
+  find starts-with
+  find ends-with
+  find pad-left
+  find pad-right
+  find replace-all
+
+load @term/base/text/unicode
+  find to-runes
+  find from-runes
+  find rune-to-text
+  find rune-count
+
+# One parsed call stack frame, normalized across Term and host stack formats.
+form stack-frame
+  link task-name, like text
+  link file, like text
+  link line, like number
+  link column, like number
+  link is-stdlib, like boolean
+
+# Internal parsed file:line:column triple.
+form parsed-location
+  mark hide
+  link file, like text
+  link line, like number
+  link column, like number
+
+# Internal redaction scan step result.
+form redact-step
+  mark hide
+  link matched, like boolean
+  link text-chunk, like text
+  link next-index, like number
+
+# ---- shared ANSI escape and text helpers ----
+
+# Build the ASCII ESC character (0x1B) at runtime so native backends never
+# receive an invalid `\e` escape literal.
+task escape-code
+  like text
+
+  back rune-to-text(27)
+
+# Repeat a text fragment `count` times without depending on unstable text/string.
+task repeat-fragment
+  take fragment, like text
+  take count, like number
+
+  like text
+
+  mark private
+
+  save output, ''
+  save index, 0
+
+  walk test
+    hook test, is-below(index, count)
+    hook hold
+      save output, '{output}{fragment}'
+      save index, add(index, 1)
+  back output
+
+# Extract a contiguous slice of runes from `start` up to `stop` (clamped).
+task slice-runes
+  take runes, like list, like number
+  take start, like number
+  take stop, like number
+
+  like text
+
+  mark private
+
+  save begin, maximum(0, start)
+  save finish, minimum(runes/length, stop)
+
+  fork test, is-maximum(finish, begin)
+    hold
+      back ''
+  save picked, make list
+  save index, begin
+
+  walk test
+    hook test, is-below(index, finish)
+    hook hold
+      picked/push(get(runes, index))
+      save index, add(index, 1)
+  back from-runes(picked)
+
+# Close and reopen an ANSI style across line breaks so each line stays self-contained.
+task encase-ansi-lines
+  take value, like text
+  take close, like text
+  take open, like text
+
+  like text
+
+  mark private
+
+  save line-feed, rune-to-text(10)
+  save carriage, rune-to-text(13)
+
+  fork test, is-equal(contains(value, line-feed), false)
+    hold
+      back value
+  save parts, split(value, line-feed)
+  save output, ''
+
+  walk parts
+    take part
+    take index
+    fork test, is-equal(index, subtract(parts/length, 1))
+      hold
+        save output, '{output}{part}'
+      miss
+        fork test, ends-with(part, carriage)
+          hold
+            save part-runes, to-runes(part)
+            save clean-part
+              slice-runes(part-runes, 0, subtract(part-runes/length, 1))
+            save output
+              '{output}{clean-part}{close}{carriage}{line-feed}{open}'
+          miss
+            save output, '{output}{part}{close}{line-feed}{open}'
+  back output
+
+# Apply an ANSI SGR open/close code pair when `enabled` is true and `value` is
+# non-empty. Uses `rune-to-text(27)` exclusively.
+task style-ansi
+  take enabled, like boolean
+  take open-code, like text
+  take close-code, like text
+  take value, like text
+
+  like text
+
+  fork test, or(is-equal(enabled, false), is-equal(value, ''))
+    hold
+      back value
+  save escape, escape-code()
+  save open, '{escape}[{open-code}m'
+  save close, '{escape}[{close-code}m'
+  save inner, value
+
+  fork test, contains(inner, escape)
+    hold
+      save inner, replace-all(inner, close, '{close}{open}')
+  back '{open}{encase-ansi-lines(inner, close, open)}{close}'
+
+task style-red
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '31', '39', value)
+
+task style-yellow
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '33', '39', value)
+
+task style-cyan
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '36', '39', value)
+
+task style-bright
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '97', '39', value)
+
+task style-dim
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '2', '22', value)
+
+task style-bold
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  back style-ansi(enabled, '1', '22', value)
+
+# Choose the severity accent color: warning -> yellow, info/note -> cyan, else red.
+task style-severity
+  take severity, like text
+  take enabled, like boolean
+  take value, like text
+
+  like text
+
+  mark private
+
+  fork test, or(is-equal(severity, 'warning'), is-equal(severity, 'warn'))
+    hold
+      back style-yellow(enabled, value)
+  fork test, or(is-equal(severity, 'info'), is-equal(severity, 'note'))
+    hold
+      back style-cyan(enabled, value)
+  back style-red(enabled, value)
+
+# Format a clickable `file:line:column` (or `file:line` when column <= 0).
+task format-location
+  take file, like text
+  take line, like number
+  take column, like number
+
+  like text
+
+  fork test, is-equal(file, '')
+    hold
+      back ''
+  fork test, is-above(line, 0)
+    hold
+      fork test, is-above(column, 0)
+        hold
+          back '{file}:{line}:{column}'
+      back '{file}:{line}'
+  back file
+
+# ---- stack frame parsing ----
+
+task is-ascii-digit
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back and(is-minimum(rune, 48), is-maximum(rune, 57))
+
+task is-ascii-letter
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or and(is-minimum(rune, 65), is-maximum(rune, 90))
+      and(is-minimum(rune, 97), is-maximum(rune, 122))
+
+task ascii-lower
+  take rune, like number
+
+  like number
+
+  mark private
+
+  fork test, and(is-minimum(rune, 65), is-maximum(rune, 90))
+    hold
+      back add(rune, 32)
+  back rune
+
+# Parse a non-empty run of ASCII digits in `runes[start..stop]`, or -1 if invalid.
+task parse-unsigned-runes
+  take runes, like list, like number
+  take start, like number
+  take stop, like number
+
+  like number
+
+  mark private
+
+  fork test, is-maximum(stop, start)
+    hold
+      back -1
+  save total, 0
+  save index, start
+
+  walk test
+    hook test, is-below(index, stop)
+    hook hold
+      save rune, get(runes, index)
+      fork test, not(is-ascii-digit(rune))
+        hold
+          back -1
+      save digit, subtract(rune, 48)
+      fork test, is-below(total, 1000000000000)
+        hold
+          save total, add(multiply(total, 10), digit)
+      save index, add(index, 1)
+  back total
+
+# Find the last index of `target-rune` inside `runes[0..limit]`, or -1.
+task last-rune-index
+  take runes, like list, like number
+  take target-rune, like number
+  take limit, like number
+
+  like number
+
+  mark private
+
+  save found, -1
+  save bound, minimum(runes/length, limit)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, bound)
+    hook hold
+      fork test, is-equal(get(runes, index), target-rune)
+        hold
+          save found, index
+      save index, add(index, 1)
+  back found
+
+# Find the first horizontal space or tab in `runes`, or -1.
+task first-whitespace-index
+  take runes, like list, like number
+
+  like number
+
+  mark private
+
+  save index, 0
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save rune, get(runes, index)
+      fork test, or(is-equal(rune, 32), is-equal(rune, 9))
+        hold
+          back index
+      save index, add(index, 1)
+  back -1
+
+# Parse `<file>:<line>:<col>`, `<file>:<line>`, or `<file>` from the right so
+# Windows drive letters, `file://`, and `node:internal/...` stay intact.
+task parse-location
+  take raw-location, like text
+
+  like parsed-location
+
+  mark private
+
+  save cleaned, trim(raw-location)
+
+  fork test, starts-with(cleaned, 'file://')
+    hold
+      save cleaned-runes, to-runes(cleaned)
+      save cleaned, slice-runes(cleaned-runes, 7, cleaned-runes/length)
+  save runes, to-runes(cleaned)
+  save last-colon, last-rune-index(runes, 58, runes/length)
+
+  fork test, is-below(last-colon, 1)
+    hold
+      back make parsed-location, bind(file, cleaned), bind(line, 0), bind column, 0
+  save trailing-number
+    parse-unsigned-runes(runes, add(last-colon, 1), runes/length)
+
+  fork test, is-below(trailing-number, 0)
+    hold
+      back make parsed-location, bind(file, cleaned), bind(line, 0), bind column, 0
+  save previous-colon, last-rune-index(runes, 58, last-colon)
+
+  fork test, is-above(previous-colon, 0)
+    hold
+      save middle-number
+        parse-unsigned-runes(runes, add(previous-colon, 1), last-colon)
+      fork test, is-minimum(middle-number, 0)
+        hold
+          back
+            make parsed-location
+              bind file, slice-runes(runes, 0, previous-colon)
+              bind line, middle-number
+              bind column, trailing-number
+  back
+    make parsed-location
+      bind file, slice-runes(runes, 0, last-colon)
+      bind line, trailing-number
+      bind column, 0
+
+# Determine whether a frame belongs to Term stdlib, CLI internals, or a host runtime shim.
+task is-stdlib-frame
+  take task-name, like text
+  take file, like text
+
+  like boolean
+
+  mark private
+
+  save normalized, replace-all(file, rune-to-text(92), '/')
+
+  fork test
+    or contains(normalized, '@term/base/')
+      or contains(normalized, '@term/cli/')
+        or contains(normalized, 'deck/base/')
+          or contains(normalized, 'deck/cli/')
+            contains(normalized, 'node:internal')
+    hold
+      back true
+  fork test
+    or starts-with(normalized, 'node:')
+      or starts-with(normalized, 'internal/')
+        or contains(normalized, '/host/line.js')
+          or contains(normalized, '/host/runtime')
+            contains(normalized, 'term-runtime')
+    hold
+      back true
+  fork test
+    or contains(normalized, '/native/node/')
+      or contains(normalized, '/native/rust/')
+        or contains(normalized, '/native/swift/')
+          or contains(normalized, '/native/kotlin/')
+            contains(normalized, '__term_')
+    hold
+      back true
+  fork test
+    or starts-with(task-name, '__term_')
+      or starts-with(task-name, 'std::')
+        or starts-with(task-name, 'core::')
+          or contains(normalized, 'std::')
+            or contains(normalized, 'core::')
+              or is-equal(normalized, '<anonymous>')
+                is-equal(normalized, 'native')
+    hold
+      back true
+  back false
+
+# Parse a single trimmed stack line into a `stack-frame`.
+task parse-single-frame
+  take line-text, like text
+
+  like stack-frame
+
+  mark private
+
+  save body, line-text
+
+  fork test, starts-with(body, 'at ')
+    hold
+      save body-runes, to-runes(body)
+      save body, trim(slice-runes(body-runes, 3, body-runes/length))
+  save runes, to-runes(body)
+
+  # Format: `<task> (<file>:<line>:<col>)` or `at <task> (<file>:<line>:<col>)`
+  fork test, ends-with(body, ')')
+    hold
+      save open-paren, last-rune-index(runes, 40, runes/length)
+      fork test, is-minimum(open-paren, 0)
+        hold
+          save task-part, trim(slice-runes(runes, 0, open-paren))
+          save inside
+            trim(slice-runes(runes, add(open-paren, 1), subtract(runes/length, 1)))
+          save located, parse-location(inside)
+          back
+            make stack-frame
+              bind task-name, task-part
+              bind file, located/file
+              bind line, located/line
+              bind column, located/column
+              bind is-stdlib, is-stdlib-frame(task-part, located/file)
+  # Format: `<task> <file>:<line>` or `<task> <file>:<line>:<col>`
+  save space-at, first-whitespace-index(runes)
+
+  fork test, is-above(space-at, 0)
+    hold
+      save task-part, trim(slice-runes(runes, 0, space-at))
+      save rest-part, trim(slice-runes(runes, add(space-at, 1), runes/length))
+      save located, parse-location(rest-part)
+      back
+        make stack-frame
+          bind task-name, task-part
+          bind file, located/file
+          bind line, located/line
+          bind column, located/column
+          bind is-stdlib, is-stdlib-frame(task-part, located/file)
+  # Format: bare `<file>:<line>:<col>` or bare `<task>`
+  save located, parse-location(body)
+
+  fork test, or(is-above(located/line, 0), contains(body, '/'))
+    hold
+      back
+        make stack-frame
+          bind task-name, ''
+          bind file, located/file
+          bind line, located/line
+          bind column, located/column
+          bind is-stdlib, is-stdlib-frame('', located/file)
+  back
+    make stack-frame
+      bind task-name, body
+      bind file, ''
+      bind line, 0
+      bind column, 0
+      bind is-stdlib, is-stdlib-frame(body, '')
+
+task is-stack-header-line
+  take cleaned, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(cleaned, '')
+      or is-equal(cleaned, 'Error')
+        or starts-with(cleaned, 'Error: ')
+          starts-with(cleaned, 'TermException: ')
+
+# Parse a list of raw stack frame lines (including multi-line strings) into
+# structured `stack-frame` records with stdlib/runtime classification.
+task parse-stack-frames
+  take flow, like list, like text
+
+  like list, like stack-frame
+
+  save output, make list
+  save line-feed, rune-to-text(10)
+  save carriage, rune-to-text(13)
+
+  walk flow
+    take entry
+    walk split(entry, line-feed)
+      take piece
+      save cleaned, trim(replace-all(piece, carriage, ''))
+      fork test, not(is-stack-header-line(cleaned))
+        hold
+          output/push(parse-single-frame(cleaned))
+  back output
+
+# ---- secret redaction ----
+
+task is-horizontal-space
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back or(is-equal(rune, 32), is-equal(rune, 9))
+
+task is-token-stop
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(rune, 32)
+      or is-equal(rune, 9)
+        or is-equal(rune, 10)
+          or is-equal(rune, 13)
+            or is-equal(rune, 34)
+              or is-equal(rune, 39)
+                or is-equal(rune, 96)
+                  or is-equal(rune, 38)
+                    or is-equal(rune, 59)
+                      or is-equal(rune, 44)
+                        or is-equal(rune, 41)
+                          or is-equal(rune, 93)
+                            or is-equal(rune, 125)
+                              is-equal(rune, 62)
+
+task is-word-rune
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back
+    or is-ascii-letter(rune)
+      or is-ascii-digit(rune)
+        or(is-equal(rune, 95), is-equal(rune, 45))
+
+task is-alnum-rune
+  take rune, like number
+
+  like boolean
+
+  mark private
+
+  back or(is-ascii-letter(rune), is-ascii-digit(rune))
+
+# Case-insensitive ASCII prefix check at `start` in `runes`.
+task matches-ascii-at
+  take runes, like list, like number
+  take start, like number
+  take lower-pattern, like text
+
+  like boolean
+
+  mark private
+
+  save pattern-runes, to-runes(lower-pattern)
+  save count, pattern-runes/length
+
+  fork test, is-above(add(start, count), runes/length)
+    hold
+      back false
+  save offset, 0
+
+  walk test
+    hook test, is-below(offset, count)
+    hook hold
+      save actual, ascii-lower(get(runes, add(start, offset)))
+      save expected, get(pattern-runes, offset)
+      fork test, is-unequal(actual, expected)
+        hold
+          back false
+      save offset, add(offset, 1)
+  back true
+
+# Advance across a single unquoted secret token starting at `start`.
+task scan-token-end
+  take runes, like list, like number
+  take start, like number
+
+  like number
+
+  mark private
+
+  fork test, matches-ascii-at(runes, start, '[redacted]')
+    hold
+      back add(start, 10)
+  save cursor, start
+
+  walk test
+    hook test, is-below(cursor, runes/length)
+    hook hold
+      fork test, is-token-stop(get(runes, cursor))
+        hold
+          back cursor
+      save cursor, add(cursor, 1)
+  back cursor
+
+# Advance past horizontal spaces starting at `start`.
+task skip-spaces
+  take runes, like list, like number
+  take start, like number
+
+  like number
+
+  mark private
+
+  save cursor, start
+
+  walk test
+    hook test, is-below(cursor, runes/length)
+    hook hold
+      fork test, not(is-horizontal-space(get(runes, cursor)))
+        hold
+          back cursor
+      save cursor, add(cursor, 1)
+  back cursor
+
+# Advance past a quoted value whose opening quote sits at `start`.
+task scan-quoted-end
+  take runes, like list, like number
+  take start, like number
+  take quote-rune, like number
+
+  like number
+
+  mark private
+
+  save cursor, add(start, 1)
+  save escaped, false
+
+  walk test
+    hook test, is-below(cursor, runes/length)
+    hook hold
+      save rune, get(runes, cursor)
+      fork test, escaped
+        hold
+          save escaped, false
+        miss
+          fork test, is-equal(rune, 92)
+            hold
+              save escaped, true
+            miss
+              fork test, is-equal(rune, quote-rune)
+                hold
+                  back add(cursor, 1)
+      save cursor, add(cursor, 1)
+  back cursor
+
+task no-redact-match
+  like redact-step
+
+  mark private
+
+  back make redact-step, bind(matched, false), bind(text-chunk, ''), bind next-index, 0
+
+# Try matching `Bearer <tok>` or `Basic <tok>` at `index`.
+task try-redact-scheme
+  take runes, like list, like number
+  take index, like number
+  take scheme, like text
+
+  like redact-step
+
+  mark private
+
+  fork test, is-above(index, 0)
+    hold
+      fork test, is-word-rune(get(runes, subtract(index, 1)))
+        hold
+          back no-redact-match()
+  fork test, not(matches-ascii-at(runes, index, scheme))
+    hold
+      back no-redact-match()
+  save scheme-end, add(index, rune-count(scheme))
+  save value-start, skip-spaces(runes, scheme-end)
+
+  fork test, is-equal(value-start, scheme-end)
+    hold
+      back no-redact-match()
+  save value-end, scan-token-end(runes, value-start)
+
+  fork test, is-maximum(value-end, value-start)
+    hold
+      back no-redact-match()
+  save prefix, slice-runes(runes, index, value-start)
+  back
+    make redact-step
+      bind matched, true
+      bind text-chunk, '{prefix}[redacted]'
+      bind next-index, value-end
+
+# Try matching an `sk-<tok>` API key token at `index`.
+task try-redact-sk
+  take runes, like list, like number
+  take index, like number
+
+  like redact-step
+
+  mark private
+
+  fork test, is-above(index, 0)
+    hold
+      fork test, is-word-rune(get(runes, subtract(index, 1)))
+        hold
+          back no-redact-match()
+  fork test, not(matches-ascii-at(runes, index, 'sk-'))
+    hold
+      back no-redact-match()
+  save token-start, add(index, 3)
+  save token-end, scan-token-end(runes, token-start)
+
+  fork test, is-maximum(token-end, token-start)
+    hold
+      back no-redact-match()
+  back
+    make redact-step
+      bind matched, true
+      bind text-chunk, '[redacted]'
+      bind next-index, token-end
+
+# Try matching `<key>=<val>` or JSON `"<key>": "<val>"` for one secret key name.
+task try-redact-key
+  take runes, like list, like number
+  take index, like number
+  take key-name, like text
+
+  like redact-step
+
+  mark private
+
+  fork test, is-above(index, 0)
+    hold
+      fork test, is-alnum-rune(get(runes, subtract(index, 1)))
+        hold
+          back no-redact-match()
+  fork test, not(matches-ascii-at(runes, index, key-name))
+    hold
+      back no-redact-match()
+  save key-end, add(index, rune-count(key-name))
+
+  fork test, is-minimum(key-end, runes/length)
+    hold
+      back no-redact-match()
+  save separator, get(runes, key-end)
+
+  # Case 1: `<key>=<val>` (query string, logfmt, env line)
+  fork test, is-equal(separator, 61)
+    hold
+      save value-start, add(key-end, 1)
+      fork test, is-minimum(value-start, runes/length)
+        hold
+          back no-redact-match()
+      save first-rune, get(runes, value-start)
+      save key-prefix, slice-runes(runes, index, value-start)
+      # Quoted value: `password="my secret"` or `password='my secret'`
+      fork test, or(is-equal(first-rune, 34), is-equal(first-rune, 39))
+        hold
+          save close-end, scan-quoted-end(runes, value-start, first-rune)
+          save quote-text, rune-to-text(first-rune)
+          save is-empty-quoted
+            and is-equal(close-end, add(value-start, 2))
+              and is-below(add(value-start, 1), runes/length)
+                is-equal(get(runes, add(value-start, 1)), first-rune)
+          fork test, or(is-empty-quoted, is-maximum(close-end, add(value-start, 1)))
+            hold
+              back no-redact-match()
+          back
+            make redact-step
+              bind matched, true
+              bind text-chunk, '{key-prefix}{quote-text}[redacted]{quote-text}'
+              bind next-index, close-end
+      save value-end, scan-token-end(runes, value-start)
+      fork test, is-maximum(value-end, value-start)
+        hold
+          back no-redact-match()
+      # Handle `authorization=Bearer <tok>` or `authorization=Basic <tok>` whole.
+      save token-length, subtract(value-end, value-start)
+      fork test
+        or and(matches-ascii-at(runes, value-start, 'bearer'), is-equal(token-length, 6))
+          and(matches-ascii-at(runes, value-start, 'basic'), is-equal(token-length, 5))
+        hold
+          save after-space, skip-spaces(runes, value-end)
+          fork test, is-above(after-space, value-end)
+            hold
+              save second-end, scan-token-end(runes, after-space)
+              fork test, is-above(second-end, after-space)
+                hold
+                  save value-end, second-end
+      back
+        make redact-step
+          bind matched, true
+          bind text-chunk, '{key-prefix}[redacted]'
+          bind next-index, value-end
+  # Case 2: JSON `"<key>": "<val>"`
+  fork test, is-equal(separator, 34)
+    hold
+      save colon-at, skip-spaces(runes, add(key-end, 1))
+      fork test, and(is-below(colon-at, runes/length), is-equal(get(runes, colon-at), 58))
+        hold
+          save quote-at, skip-spaces(runes, add(colon-at, 1))
+          fork test
+            and(is-below(quote-at, runes/length), is-equal(get(runes, quote-at), 34))
+            hold
+              save close-end, scan-quoted-end(runes, quote-at, 34)
+              save inner-length, subtract(close-end, add(quote-at, 2))
+              fork test, is-above(inner-length, 0)
+                hold
+                  save prefix, slice-runes(runes, index, add(quote-at, 1))
+                  back
+                    make redact-step
+                      bind matched, true
+                      bind text-chunk, '{prefix}[redacted]"'
+                      bind next-index, close-end
+  back no-redact-match()
+
+# Try all secret patterns at `index` in `runes`.
+task try-redact-at
+  take runes, like list, like number
+  take index, like number
+
+  like redact-step
+
+  mark private
+
+  save step, try-redact-scheme(runes, index, 'bearer')
+
+  fork test, step/matched
+    hold
+      back step
+  save step, try-redact-scheme(runes, index, 'basic')
+
+  fork test, step/matched
+    hold
+      back step
+  save step, try-redact-sk(runes, index)
+
+  fork test, step/matched
+    hold
+      back step
+  save keys
+    make list
+      'authorization'
+      'api_key'
+      'api-key'
+      'apikey'
+      'password'
+      'passwd'
+      'secret'
+      'token'
+      'cookie'
+
+  walk keys
+    take key-name
+    save step, try-redact-key(runes, index, key-name)
+    fork test, step/matched
+      hold
+        back step
+  back no-redact-match()
+
+# Scrub secret tokens and credentials from error text, hints, and URLs without
+# altering normal file paths or diagnostic prose.
+task redact-error-text
+  take input, like text
+
+  like text
+
+  fork test, is-equal(input, '')
+    hold
+      back ''
+  save runes, to-runes(input)
+  save total, runes/length
+  save output, ''
+  save index, 0
+
+  walk test, down subtract(total, index)
+    hook test, is-below(index, total)
+    hook hold
+      save step, try-redact-at(runes, index)
+      fork test, and(step/matched, is-above(step/next-index, index))
+        hold
+          save output, '{output}{step/text-chunk}'
+          save index, step/next-index
+        miss
+          save output, '{output}{rune-to-text(get(runes, index))}'
+          save index, add(index, 1)
+  back output
+
+# ---- source excerpt rendering ----
+
+# Render 1 line before + highlighted target line + caret underline (`^~~~`) +
+# 1 line after (when present), with an aligned line-number gutter.
+# `line` and `column` are 1-based.
+task render-source-excerpt
+  take lines, like list, like text
+  take line, like number
+  take column, like number
+  take span-length, like number
+  take label, like text
+  take severity, like text
+  take color, like boolean
+  take indent, like text
+
+  like list, like text
+
+  save output, make list
+  save target-index, subtract(line, 1)
+
+  fork test, or(is-below(target-index, 0), is-minimum(target-index, lines/length))
+    hold
+      back output
+  save first-index, maximum(0, subtract(target-index, 1))
+  save last-index, minimum(subtract(lines/length, 1), add(target-index, 1))
+  save gutter-width, rune-count('{add(last-index, 1)}')
+  save blank-gutter, repeat-fragment(' ', gutter-width)
+  save zero-column, maximum(0, subtract(column, 1))
+  save effective-span, maximum(1, span-length)
+  save index, first-index
+
+  walk test
+    hook test, is-maximum(index, last-index)
+    hook hold
+      save source-line, get(lines, index)
+      save line-label, pad-left('{add(index, 1)}', gutter-width, ' ')
+      fork test, is-equal(index, target-index)
+        hold
+          save line-runes, to-runes(source-line)
+          save start-rune, minimum(zero-column, line-runes/length)
+          save stop-rune
+            minimum(line-runes/length, add(start-rune, effective-span))
+          save before, slice-runes(line-runes, 0, start-rune)
+          save middle, slice-runes(line-runes, start-rune, stop-rune)
+          save after, slice-runes(line-runes, stop-rune, line-runes/length)
+          save painted-line
+            '{style-bright(color, before)}{style-severity(severity, color, middle)}{style-bright(color, after)}'
+          output/push
+            '{indent}{style-dim(color, '{line-label} |')} {painted-line}'
+          save tail-tildes, repeat-fragment('~', subtract(effective-span, 1))
+          save carets, '{repeat-fragment(' ', zero-column)}^{tail-tildes}'
+          save suffix, ''
+          fork test, is-unequal(label, '')
+            hold
+              save suffix, ' {redact-error-text(label)}'
+          output/push
+            '{indent}{style-dim(color, '{blank-gutter} |')} {style-severity(severity, color, '{carets}{suffix}')}'
+        miss
+          output/push
+            '{indent}{style-dim(color, '{line-label} |')} {style-dim(color, source-line)}'
+      save index, add(index, 1)
+  back output
+
+# ---- stack frame rendering ----
+
+task frame-display-name
+  take frame, like stack-frame
+
+  like text
+
+  mark private
+
+  fork test, is-unequal(frame/task-name, '')
+    hold
+      back frame/task-name
+  fork test, is-unequal(frame/file, '')
+    hold
+      back '<anonymous>'
+  back ''
+
+task collapsed-stdlib-line
+  take count, like number
+  take color, like boolean
+  take indent, like text
+
+  like text
+
+  mark private
+
+  save noun, 'frames'
+
+  fork test, is-equal(count, 1)
+    hold
+      save noun, 'frame'
+  back '{indent}{style-dim(color, '... {count} internal {noun}')}'
+
+task more-frames-line
+  take count, like number
+  take color, like boolean
+  take indent, like text
+
+  like text
+
+  mark private
+
+  save noun, 'frames'
+
+  fork test, is-equal(count, 1)
+    hold
+      save noun, 'frame'
+  back '{indent}{style-dim(color, '... {count} more {noun}')}'
+
+# Render aligned `<task-name>  <file>:<line>` stack frames with contiguous
+# stdlib/runtime frames collapsed into `... N internal frames` unless
+# `show-stdlib` is true.
+task render-stack-frames
+  take frames, like list, like stack-frame
+  take color, like boolean
+  take show-stdlib, like boolean
+  take max-frames, like number
+  take indent, like text
+
+  like list, like text
+
+  save output, make list
+
+  fork test, is-equal(frames/length, 0)
+    hold
+      back output
+  save limit, frames/length
+
+  fork test, is-above(max-frames, 0)
+    hold
+      save limit, max-frames
+  # Pass 1: find widest task name among visible frames for clean alignment.
+  save widest, 0
+  save visible-seen, 0
+
+  walk frames
+    take frame
+    fork test, or(show-stdlib, not(frame/is-stdlib))
+      hold
+        fork test, is-below(visible-seen, limit)
+          hold
+            save name, frame-display-name(frame)
+            save width, rune-count(name)
+            fork test, is-above(width, widest)
+              hold
+                save widest, width
+            save visible-seen, add(visible-seen, 1)
+  # Pass 2: emit aligned frames and collapse contiguous stdlib runs.
+  save shown, 0
+  save hidden-extra, 0
+  save stdlib-run, 0
+
+  walk frames
+    take frame
+    fork test, is-minimum(shown, limit)
+      hold
+        fork test, and(not(show-stdlib), frame/is-stdlib)
+          hold
+            save stdlib-run, add(stdlib-run, 1)
+          miss
+            save hidden-extra, add(hidden-extra, add(stdlib-run, 1))
+            save stdlib-run, 0
+      miss
+        fork test, and(not(show-stdlib), frame/is-stdlib)
+          hold
+            save stdlib-run, add(stdlib-run, 1)
+          miss
+            fork test, is-above(stdlib-run, 0)
+              hold
+                output/push(collapsed-stdlib-line(stdlib-run, color, indent))
+                save stdlib-run, 0
+            save name, frame-display-name(frame)
+            save location
+              redact-error-text(format-location(frame/file, frame/line, frame/column))
+            fork test, is-unequal(location, '')
+              hold
+                save padded, pad-right(name, widest, ' ')
+                fork test, frame/is-stdlib
+                  hold
+                    output/push
+                      '{indent}{style-dim(color, '{padded}  {location}')}'
+                  miss
+                    output/push
+                      '{indent}{style-bright(color, padded)}  {style-dim(color, location)}'
+              miss
+                fork test, frame/is-stdlib
+                  hold
+                    output/push('{indent}{style-dim(color, name)}')
+                  miss
+                    output/push('{indent}{style-bright(color, name)}')
+            save shown, add(shown, 1)
+  fork test, and(is-above(stdlib-run, 0), is-equal(hidden-extra, 0))
+    hold
+      output/push(collapsed-stdlib-line(stdlib-run, color, indent))
+    miss
+      fork test, is-above(stdlib-run, 0)
+        hold
+          save hidden-extra, add(hidden-extra, stdlib-run)
+  fork test, is-above(hidden-extra, 0)
+    hold
+      output/push(more-frames-line(hidden-extra, color, indent))
+  back output
+
+# ---- full error block rendering ----
+
+# Render a clean, minimal, borderless error block with redacted message/hint,
+# clickable `file:line:column`, highlighted source excerpt, Term stack frames,
+# and indented `caused by:` lines.
+task render-error-block
+  take kind, like text
+  take code, like text
+  take message, like text
+  take hint, like text
+  take file, like text
+  take line, like number
+  take column, like number
+  take source-lines, like list, like text
+  take span-length, like number
+  take flow, like list, like text
+  take cause-lines, like list, like text
+  take color, like boolean
+  take show-stdlib, like boolean
+  take indent, like text
+
+  like list, like text
+
+  save output, make list
+  save heading-kind, kind
+
+  fork test, is-equal(heading-kind, '')
+    hold
+      save heading-kind, 'error'
+  save safe-message, redact-error-text(message)
+  save safe-hint, redact-error-text(hint)
+  save safe-file, redact-error-text(file)
+  save badge, heading-kind
+
+  fork test, is-unequal(code, '')
+    hold
+      save badge, '{heading-kind}[{code}]'
+  save styled-badge, style-bold(color, style-severity(heading-kind, color, badge))
+
+  fork test, is-unequal(safe-message, '')
+    hold
+      output/push('{indent}{styled-badge}: {style-bold(color, safe-message)}')
+    miss
+      output/push('{indent}{styled-badge}')
+  save location, format-location(safe-file, line, column)
+
+  fork test, is-unequal(location, '')
+    hold
+      output/push('{indent}  {style-dim(color, 'at')} {style-cyan(color, location)}')
+  fork test, and(is-above(source-lines/length, 0), is-above(line, 0))
+    hold
+      save excerpt
+        render-source-excerpt source-lines
+          line
+          column
+          span-length
+          ''
+          heading-kind
+          color
+          '{indent}  '
+      walk excerpt
+        take excerpt-line
+        output/push(excerpt-line)
+  fork test, is-unequal(safe-hint, '')
+    hold
+      output/push('{indent}  {style-dim(color, 'hint')} {safe-hint}')
+  fork test, is-above(flow/length, 0)
+    hold
+      save frames, parse-stack-frames(flow)
+      save frame-lines, render-stack-frames(frames, color, show-stdlib, 12, '{indent}  ')
+      walk frame-lines
+        take frame-line
+        output/push(frame-line)
+  save line-feed, rune-to-text(10)
+  save carriage, rune-to-text(13)
+
+  walk cause-lines
+    take cause
+    save cleaned-cause, redact-error-text(replace-all(cause, carriage, ''))
+    fork test, is-unequal(trim(cleaned-cause), '')
+      hold
+        fork test, starts-with(trim(cleaned-cause), 'caused by:')
+          hold
+            output/push('{indent}  {cleaned-cause}')
+          miss
+            save cause-parts, split(cleaned-cause, line-feed)
+            walk cause-parts
+              take part
+              take part-index
+              fork test, is-equal(part-index, 0)
+                hold
+                  output/push
+                    '{indent}  {style-dim(color, 'caused by:')} {part}'
+                miss
+                  output/push('{indent}    {part}')
+  back output

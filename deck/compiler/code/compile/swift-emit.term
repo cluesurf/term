@@ -423,6 +423,20 @@ form swift-facts
       take right, like expression
       like boolean
 
+# ---- parallel walk slot staging ----
+form swift-parallel-slot
+  link name, like text
+  link target, like expression
+  link element-type, like maybe, like type
+
+form swift-parallel-slot-bag
+  mark shared
+  link seen
+    like hash
+      like text
+      like boolean
+  link items, like list, like swift-parallel-slot
+
 # ---- the emitter's state ----
 form swift-state
   mark shared
@@ -549,6 +563,13 @@ form swift-state
       like hash
         like number
         like boolean
+  # active parallel walk staging context (`DispatchQueue.concurrentPerform`)
+  link parallel-lock, like text
+  link parallel-index, like text
+  link parallel-slots
+    like hash
+      like text
+      like text
   # proof-driven overflow and bounds elision state
   link elision, like elision-facts
   link top-elision-constants, like list, like statement
@@ -601,6 +622,9 @@ task new-swift-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind parallel-lock, ''
+      bind parallel-index, ''
+      bind parallel-slots, make hash
       bind elision, empty-elision-facts()
       bind top-elision-constants, make list
 
@@ -5861,6 +5885,27 @@ task emit-assign
         case none
           save nothing, 0
       save op, to-text(assign-op)
+      # inside `walk ... mark parallel`, route indexed writes to an outer slot list
+      # into its thread-safe staging dictionary (`__parSlot*`) under `__parLock*`
+      fork test, and(is-unequal(st/parallel-lock, ''), is-equal(op, '='))
+        hold
+          sift assign-target
+            case member
+              link par-target
+              link par-field
+              link par-index
+              sift par-index
+                case some
+                  save par-slot-name, variable-name-of(par-target)
+                  fork test
+                    and(is-unequal(par-slot-name, ''), st/parallel-slots/has(par-slot-name))
+                    hold
+                      save par-buf, st/parallel-slots/get(par-slot-name)
+                      save par-val, emit-expr(assign-value, field-scope, st, facts)
+                      back 'do \{ let __parVal = {par-val}; {st/parallel-lock}.lock(); {par-buf}[{st/parallel-index}] = __parVal; {st/parallel-lock}.unlock() \}'
+                case none
+                  save nothing, 0
+            miss save nothing, 0
       # a text variable reset to the empty text keeps its storage for the next build
       fork test, is-equal(op, '=')
         hold
@@ -6433,6 +6478,100 @@ task block-mutates-list
         back true
   back false
 
+# Scan a `walk ... mark parallel` body for disjoint outer slot-list writes
+# (`save out/{index}, value`) so each worker turn writes to a thread-safe staging
+# buffer that commits in index order after `DispatchQueue.concurrentPerform`.
+task swift-collect-parallel-slots
+  take stmts, like list, like statement
+  take index-name, like text
+  take bag, like swift-parallel-slot-bag
+
+  mark private
+
+  mark roam
+
+  fork test, is-equal(index-name, '')
+    hold
+      back
+  walk stmts
+    take stmt
+    sift stmt
+      case assign
+        link a-target
+        link a-op
+        link a-value
+        fork test, is-equal(to-text(a-op), '=')
+          hold
+            sift a-target
+              case member
+                link m-target
+                link m-field
+                link m-index
+                sift m-index
+                  case some
+                    link idx-node
+                    fork test, is-equal(variable-name-of(idx-node), index-name)
+                      hold
+                        save slot-name, variable-name-of(m-target)
+                        fork test, and(is-unequal(slot-name, ''), not(bag/seen/has(slot-name)))
+                          hold
+                            save bag/seen/{slot-name}, true
+                            save elem-type, element-of(expression-type(m-target))
+                            push bag/items
+                              make swift-parallel-slot
+                                bind name, slot-name
+                                bind target, m-target
+                                bind element-type, elem-type
+                  case none
+                    save nothing, 0
+              miss save nothing, 0
+      case if
+        link if-branches
+        link if-other
+        walk if-branches
+          take branch
+          swift-collect-parallel-slots(branch/body, index-name, bag)
+        sift if-other
+          case some
+            link other
+            swift-collect-parallel-slots(other, index-name, bag)
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-other
+        walk m-cases
+          take arm
+          swift-collect-parallel-slots(arm/body, index-name, bag)
+        sift m-other
+          case some
+            link other
+            swift-collect-parallel-slots(other, index-name, bag)
+          case none
+            save nothing, 0
+      case guard
+        link g-body
+        link g-catch
+        swift-collect-parallel-slots(g-body, index-name, bag)
+        sift g-catch
+          case some
+            link caught
+            swift-collect-parallel-slots(caught/body, index-name, bag)
+          case none
+            save nothing, 0
+      case while
+        link w-cond
+        link w-body
+        swift-collect-parallel-slots(w-body, index-name, bag)
+      case for-each
+        link f-item
+        link f-index
+        link f-iterable
+        link f-body
+        swift-collect-parallel-slots(f-body, index-name, bag)
+      miss save nothing, 0
+
 task emit-for-each
   take node, like statement
   take depth, like number
@@ -6456,6 +6595,7 @@ task emit-for-each
       link walk-span
       link walk-must
       link walk-label
+      save walk-is-parallel, read parallel
       add-text(st/bound-names, walk-item)
       fork test, is-unequal(walk-index, '')
         hold
@@ -6469,6 +6609,120 @@ task emit-for-each
       # walk straight over an awaited task's list walks the awaited list's `.data`
       # (walked-type, item 1855)
       save on-list, is-equal(kind-of(walked-type(walk-iterable)), 'array')
+      # `walk xs, mark parallel`: run disjoint turns concurrently via GCD
+      # (`DispatchQueue.concurrentPerform`), staging slot writes and propagating
+      # the lowest-index error deterministically.
+      fork test, and(walk-is-parallel, is-equal(st/parallel-lock, ''))
+        hold
+          save par-iterable, ''
+          fork test, on-list
+            hold
+              fork test, is-awaited(walk-iterable)
+                hold
+                  save par-iterable
+                    '({emit-expr(walk-iterable, field-scope, st, facts)}).data'
+                miss
+                  save par-iterable
+                    view walk-iterable
+                      field-scope
+                      st
+                      facts
+            miss
+              save par-iterable
+                'Array({emit-expr(walk-iterable, field-scope, st, facts)})'
+          save n, st/walk-count
+          save st/walk-count, add(n, 1)
+          save items-var, '__parItems{n}'
+          save count-var, '__parCount{n}'
+          save at-var, '__parAt{n}'
+          save lock-var, '__parLock{n}'
+          save err-var, '__parErr{n}'
+          save err-idx-var, '__parErrIdx{n}'
+          save slot-bag
+            make swift-parallel-slot-bag
+              bind seen, make hash
+              bind items, make list
+          swift-collect-parallel-slots(walk-body, walk-index, slot-bag)
+          save slots, slot-bag/items
+          save slot-map, make hash
+          save slot-idx, 0
+          walk slots
+            take slot
+            save slot-map/{slot/name}, '__parSlot{n}_{slot-idx}'
+            save slot-idx, add(slot-idx, 1)
+          save prev-lock, st/parallel-lock
+          save prev-index, st/parallel-index
+          save prev-slots, st/parallel-slots
+          save st/parallel-lock, lock-var
+          save st/parallel-index, at-var
+          save st/parallel-slots, slot-map
+          save label, open-loop(walk-label, st)
+          save par-body
+            emit-block(walk-body, add(depth, 3), field-scope, st, facts)
+          pop(st/loop-labels)
+          save st/parallel-lock, prev-lock
+          save st/parallel-index, prev-index
+          save st/parallel-slots, prev-slots
+          save may-throw
+            and or(st/current-throws, is-above(st/guard-depth, 0))
+              or(is-minimum(index-of(par-body, 'try '), 0), is-minimum(index-of(par-body, 'throw '), 0))
+          save need-lock, or(may-throw, is-above(slots/length, 0))
+          save lines, make list
+          push(lines, 'let {items-var} = {par-iterable}')
+          push(lines, '{pad(depth)}let {count-var} = {items-var}.count')
+          fork test, need-lock
+            hold
+              push(lines, '{pad(depth)}let {lock-var} = NSLock()')
+          fork test, may-throw
+            hold
+              push(lines, '{pad(depth)}var {err-var}: Error? = nil')
+              push(lines, '{pad(depth)}var {err-idx-var}: Int = Int.max')
+          save k, 0
+          walk slots
+            take slot
+            save elem-ty, 'Any'
+            sift slot/element-type
+              case some
+                save elem-ty, swift-type(slot/element-type, st, facts)
+              case none
+                save nothing, 0
+            push(lines, '{pad(depth)}var __parSlot{n}_{k} = [Int: {elem-ty}]()')
+            save k, add(k, 1)
+          push(lines, '{pad(depth)}DispatchQueue.concurrentPerform(iterations: {count-var}) \{ {at-var} in')
+          fork test, may-throw
+            hold
+              push(lines, '{pad(add(depth, 1))}do \{')
+          push(lines, '{pad(add(depth, 2))}{label}: for _ in 0..\<1 \{')
+          push(lines, '{pad(add(depth, 3))}let {vname(walk-item)} = {items-var}[{at-var}]')
+          fork test, is-unequal(walk-index, '')
+            hold
+              push(lines, '{pad(add(depth, 3))}let {vname(walk-index)} = {at-var}')
+          fork test, is-unequal(par-body, '')
+            hold
+              push(lines, par-body)
+          push(lines, '{pad(add(depth, 2))}\}')
+          fork test, may-throw
+            hold
+              push(lines, '{pad(add(depth, 1))}\} catch \{')
+              push(lines, '{pad(add(depth, 2))}{lock-var}.lock()')
+              push(lines, '{pad(add(depth, 2))}if {at-var} \< {err-idx-var} \{ {err-idx-var} = {at-var}; {err-var} = error \}')
+              push(lines, '{pad(add(depth, 2))}{lock-var}.unlock()')
+              push(lines, '{pad(add(depth, 1))}\}')
+          push(lines, '{pad(depth)}\}')
+          fork test, may-throw
+            hold
+              push(lines, '{pad(depth)}if let __parThrown{n} = {err-var} \{ throw __parThrown{n} \}')
+          save k, 0
+          walk slots
+            take slot
+            save slot-view, view(slot/target, field-scope, st, facts)
+            push(lines, '{pad(depth)}for __parK{n} in 0..\<{count-var} \{')
+            push(lines, '{pad(add(depth, 1))}if let __parV{n} = __parSlot{n}_{k}[__parK{n}] \{')
+            push(lines, '{pad(add(depth, 2))}if __parK{n} \< {slot-view}.count \{ {slot-view}[__parK{n}] = __parV{n} \} else \{ {slot-view}.append(__parV{n}) \}')
+            push(lines, '{pad(add(depth, 1))}\}')
+            push(lines, '{pad(depth)}\}')
+            save k, add(k, 1)
+          back join-texts(lines, '\n')
       save iterable-name, variable-name-of(walk-iterable)
       save is-plain
         or
@@ -6834,13 +7088,25 @@ task emit-match
           back 'switch {subject}.form \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
       # a `fork case` over a TEXT subject: the labels are string values, matched by
       # literal
-      fork test, is-equal(kind-of-node(match-subject), 'string')
+      save scalar-kind, kind-of(walked-type(match-subject))
+      fork test, is-equal(scalar-kind, 'string')
         hold
           save arms, make list
           walk match-cases
             take arm
             push arms
               '{pad(inner)}case {json-quote(arm/label)}:\n{arm-block(arm/body, arm-depth, field-scope, st, facts)}'
+          push arms
+            '{pad(inner)}default:\n{arm-block(otherwise-of(match-otherwise), arm-depth, field-scope, st, facts)}'
+          back 'switch {subject} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+      # a `fork case` over a NUMBER subject: the labels are integer literals
+      fork test, is-equal(scalar-kind, 'number')
+        hold
+          save arms, make list
+          walk match-cases
+            take arm
+            push arms
+              '{pad(inner)}case {arm/label}:\n{arm-block(arm/body, arm-depth, field-scope, st, facts)}'
           push arms
             '{pad(inner)}default:\n{arm-block(otherwise-of(match-otherwise), arm-depth, field-scope, st, facts)}'
           back 'switch {subject} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
