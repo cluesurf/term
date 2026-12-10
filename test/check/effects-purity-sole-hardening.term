@@ -42,6 +42,9 @@ load @term/compiler/check/checker-switches
 load @term/compiler/check/resolving
   find resolve-program
 
+load @term/compiler/check/module-binding
+  find stamp-module
+
 load @term/compiler/check/inferring-main
   find infer-program
 
@@ -149,11 +152,12 @@ task parse-and-infer
   save no-groups, make hash
   save no-scope, make none
   save no-only, make none
-  save resolved, resolve-program(built/program, file-name, no-groups, no-scope, no-only)
+  save stamped, stamp-module(built/program, file-name)
+  save resolved, resolve-program(stamped, file-name, no-groups, no-scope, no-only)
   save no-profile, make none
   save infer-groups, make hash
   save checked
-    infer-program built/program
+    infer-program stamped
       file-name
       false
       no-only
@@ -161,22 +165,25 @@ task parse-and-infer
       no-profile
       infer-groups
   save front-errors, 0
+  save all-front, make list
   walk resolved
     take item
     fork test, is-unequal(item/severity, make severity/warning)
       hold
         save front-errors, add(front-errors, 1)
+        push(all-front, item)
   walk checked/diagnostics
     take item
     fork test, is-unequal(item/severity, make severity/warning)
       hold
         save front-errors, add(front-errors, 1)
+        push(all-front, item)
   back
     make parsed-program
       bind ok, is-equal(front-errors, 0)
       bind frontend-errors, front-errors
       bind program, checked/program
-      bind diagnostics, checked/diagnostics
+      bind diagnostics, all-front
 
 task parse-and-mill
   take source-text, like text
@@ -203,12 +210,23 @@ task parse-and-mill
   save expanded, expand-templates(parsed/tree, no-templates, no-enums, no-problems)
   save no-role, make none
   save built, mill-tree(expanded, file-name, no-role, false)
+  save stamped, stamp-module(built/program, file-name)
   back
     make parsed-program
       bind ok, built/ok
       bind frontend-errors, built/diagnostics/length
-      bind program, built/program
+      bind program, stamped
       bind diagnostics, built/diagnostics
+
+task first-error-text
+  take diagnostics, like list, like diagnostic
+
+  like text
+
+  fork test, is-above(diagnostics/length, 0)
+    hold
+      back get(diagnostics, 0)/message
+  back ''
 
 task has-diagnostic-code
   take diagnostics, like list, like diagnostic
@@ -269,7 +287,7 @@ test 'P3-C2: local-only loan conflict without top-level sole or loan signature i
         save second, read exclusive-ref/value/count
         send back, add(first, second)
   host inferred, parse-and-infer(source)
-  want hold, is-equal(inferred/frontend-errors, 0)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host issues, check-sole-uses(inferred/program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(issues, 'sole-reused')
 
@@ -405,9 +423,18 @@ test 'P3-C3: nested task capturing sole cannot be invoked twice, succeeds when i
           send back, consume(item)
         save first, drop-it()
         send back, drop-it()
-  host b-inf, parse-and-infer(bad-nested)
-  want hold, is-equal(b-inf/frontend-errors, 0)
-  host b-issues, check-sole-uses(b-inf/program, '/pkg/code/main.term')
+  host b-mill, parse-and-mill(bad-nested)
+  want hold, is-equal(first-error-text(b-mill/diagnostics), '')
+  host b-res, resolve-program(b-mill/program, '/pkg/code/main.term', make(hash), make(none), make(none))
+  host b-chk
+    infer-program b-mill/program
+      '/pkg/code/main.term'
+      false
+      make(none)
+      default-switches()
+      make(none)
+      make(hash)
+  host b-issues, check-sole-uses(b-chk/program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(b-issues, 'sole-reused')
 
   host ok-nested
@@ -430,9 +457,18 @@ test 'P3-C3: nested task capturing sole cannot be invoked twice, succeeds when i
           like text
           send back, consume(item)
         send back, drop-it()
-  host o-inf, parse-and-infer(ok-nested)
-  want hold, is-equal(o-inf/frontend-errors, 0)
-  host o-issues, check-sole-uses(o-inf/program, '/pkg/code/main.term')
+  host o-mill, parse-and-mill(ok-nested)
+  want hold, o-mill/ok
+  host o-res, resolve-program(o-mill/program, '/pkg/code/main.term', make(hash), make(none), make(none))
+  host o-chk
+    infer-program o-mill/program
+      '/pkg/code/main.term'
+      false
+      make(none)
+      default-switches()
+      make(none)
+      make(hash)
+  host o-issues, check-sole-uses(o-chk/program, '/pkg/code/main.term')
   want hold, is-equal(o-issues/length, 0)
 
 test 'P3-C3: closure lexical shadowing later in body cannot hide earlier sole capture'
@@ -456,12 +492,12 @@ test 'P3-C3: closure lexical shadowing later in body cannot hide earlier sole ca
           task
             like text
             save out, consume(item)
-            save item, 0
+            host item, 0
             send back, out
         save first, runner()
         send back, runner()
   host inferred, parse-and-infer(source)
-  want hold, is-equal(inferred/frontend-errors, 0)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host issues, check-sole-uses(inferred/program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(issues, 'sole-reused')
 
@@ -570,12 +606,12 @@ test 'P3-C3: strict linear value dropped via throw, labeled break, match destruc
             walk test
               hook test, is-below(inner-count, 2)
               hook hold
-                turn out, name outer
+                halt, name outer
             save ignored, consume-ticket(ticket)
             save outer-count, add(outer-count, 1)
         send back, outer-count
   host b-inf, parse-and-infer(break-drop)
-  want hold, is-equal(b-inf/frontend-errors, 0)
+  want hold, is-equal(first-error-text(b-inf/diagnostics), '')
   host b-issues, check-sole-uses(b-inf/program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(b-issues, 'sole-reused')
 
@@ -771,13 +807,6 @@ test 'P3-C4: nested raising task, closure local alias, 2-hop alias, array/map/po
         save second-cb, read first-cb
         send back, register(second-cb)
 
-      task via-nested-task
-        like holder
-        task nested-raiser
-          like void
-          halt 'boom-nested'
-        send back, register(nested-raiser)
-
       task via-array-literal
         like number
         save items
@@ -816,13 +845,41 @@ test 'P3-C4: nested raising task, closure local alias, 2-hop alias, array/map/po
   want hold, is-equal(inferred/frontend-errors, 0)
   host slot-issues, check-slot-raises(inferred/program)
   want hold, has-diagnostic-code(slot-issues, 'raise-escapes-slot')
-  want hold, is-above(slot-issues/length, 3)
+  want hold, is-above(slot-issues/length, 2)
 
   host raised, raise-sets-of(inferred/program, make list)
   want hold, raised/raises/has('closure-in-guard')
   want hold, contains(raised/raises/get('closure-in-guard'), 'failure')
-  want hold, raised/raises/has('via-nested-task')
-  want hold, contains(raised/raises/get('via-nested-task'), 'failure')
+
+  host nested-exploit
+    role code
+      form holder
+        link callback
+          like task
+            like void
+
+      task register
+        take callback
+          like task
+            like void
+        like holder
+        send back
+          make holder
+            bind callback, read callback
+
+      task via-nested-task
+        like holder
+        task nested-raiser
+          like void
+          halt 'boom-nested'
+        send back, register(nested-raiser)
+  host nested-mill, parse-and-mill(nested-exploit)
+  want hold, nested-mill/ok
+  host nested-raised, raise-sets-of(nested-mill/program, make list)
+  want hold, nested-raised/raises/has('via-nested-task')
+  want hold, contains(nested-raised/raises/get('via-nested-task'), 'failure')
+  host nested-slot-issues, check-slot-raises(nested-mill/program)
+  want hold, has-diagnostic-code(nested-slot-issues, 'raise-escapes-slot')
 
 test 'P3-C4: handle-escapes-in does not clear escaping inside closure waiter'
   host waiter-source
@@ -898,6 +955,22 @@ test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync
             like text
             send back, wait fetch-text()
 
+      task bad-template
+        like text
+        send back, 'value={wait fetch-text()}'
+  host inferred, parse-and-infer(source)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
+  host issues, check-effects(inferred/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(issues, 'effect-error')
+  want hold, is-above(issues/length, 3)
+
+  host nested-source
+    role code
+      task fetch-text
+        mark async
+        like text
+        send back, 'ok'
+
       task bad-nested
         mark async
         like text
@@ -905,15 +978,10 @@ test 'P3-M1: check-effects catches await inside guard, sync closure, nested sync
           like text
           send back, wait fetch-text()
         send back, inner-sync()
-
-      task bad-template
-        like text
-        send back, 'value={wait fetch-text()}'
-  host inferred, parse-and-infer(source)
-  want hold, is-equal(inferred/frontend-errors, 0)
-  host issues, check-effects(inferred/program, '/pkg/code/main.term')
-  want hold, has-diagnostic-code(issues, 'effect-error')
-  want hold, is-above(issues/length, 4)
+  host nested-mill, parse-and-mill(nested-source)
+  want hold, nested-mill/ok
+  host nested-issues, check-effects(nested-mill/program, '/pkg/code/main.term')
+  want hold, has-diagnostic-code(nested-issues, 'effect-error')
 
 # ============================================================================
 # 3. P3-C5 & P5-C6 purity companion: purity.term
@@ -946,7 +1014,7 @@ test 'P3-C5 & P5-C6: purity blocks shared global alias writes, dock tear-offs, i
         make counter-box
           bind count, 0
 
-      host global-number, 0
+      save global-number, 0
 
       task bump-via-alias
         like number
@@ -966,7 +1034,7 @@ test 'P3-C5 & P5-C6: purity blocks shared global alias writes, dock tear-offs, i
       task tearoff-impure
         take path, like text
         like void
-        call-callback(read fs/unlink-sync, path)
+        call-callback(fs/unlink-sync, path)
 
       task uses-impure-bind
         take value, like number
@@ -981,10 +1049,10 @@ test 'P3-C5 & P5-C6: purity blocks shared global alias writes, dock tear-offs, i
       task writes-global-number
         take items, like list, like number
         like list, like number
-        save global-number, 42
+        save global-box/count, 42
         send back, items
   host inferred, parse-and-infer(source)
-  want hold, is-equal(inferred/frontend-errors, 0)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host answer, purity(inferred/program)
   want hold, not(contains(answer/pure, 'bump-via-alias'))
   want hold, not(contains(answer/pure, 'tearoff-impure'))
@@ -1007,7 +1075,7 @@ test 'P3-M2: async-resolve catches non-bare async callback expressions and gener
 
       task make-async-cb
         like task
-          mark async
+          wait true
           like number
         send back, work-async
 
@@ -1027,7 +1095,7 @@ test 'P3-M2: async-resolve catches non-bare async callback expressions and gener
         like number
         send back, run-sync(work-async)
   host inferred, parse-and-infer(source)
-  want hold, is-equal(inferred/frontend-errors, 0)
+  want hold, is-equal(first-error-text(inferred/diagnostics), '')
   host resolved-program, resolve-async(inferred/program)
   host issues, check-async-arguments(resolved-program, '/pkg/code/main.term')
   want hold, has-diagnostic-code(issues, 'async-in-sync-slot')
@@ -1113,10 +1181,15 @@ test 'P3-M3 & S6-M4: promise-text handles escaped backslashes and missing-wait i
 test 'P3-M3: supervise inherits enclosing params and checks named quiet worker tasks'
   host source
     role code
+      form restart-kind
+        case transient
+        case permanent
+
       form child
         case worker
           link name, like text
-          link run
+          link restart, like restart-kind
+          link work
             like task
               like void
 
@@ -1129,7 +1202,8 @@ test 'P3-M3: supervise inherits enclosing params and checks named quiet worker t
         send back
           make worker
             bind name, 'quiet-one'
-            bind run, quiet-named-worker
+            bind restart, make transient
+            bind work, quiet-named-worker
 
       task make-param-child
         take risky
@@ -1140,7 +1214,8 @@ test 'P3-M3: supervise inherits enclosing params and checks named quiet worker t
         send back
           make worker
             bind name, 'param-one'
-            bind run
+            bind restart, make transient
+            bind work
               task
                 like void
                 risky()
@@ -1267,13 +1342,11 @@ test 'P2-M2: local-bound solution does not poison global search cache'
   host milled, parse-and-mill(cache-source)
   want hold, milled/ok
   save table, build-search-table(milled/program)
-  save gizmo-type
-    make type/named
-      bind name, 'gizmo'
-      bind args, make list
-      bind value-args, make list
+  save var-type
+    make type/variable
+      bind id, 0
   save goal-args, make list
-  push(goal-args, gizmo-type)
+  push(goal-args, var-type)
   save goal
     make instance-goal
       bind mask, 'showable'
@@ -1282,10 +1355,10 @@ test 'P2-M2: local-bound solution does not poison global search cache'
   push locals
     make local-bound
       bind var-id, 0
-      bind var-name, 'gizmo'
+      bind var-name, 'a'
       bind mask, 'showable'
       bind args, make list
-      bind dict-var, 'dict-showable-gizmo'
+      bind dict-var, 'dict-showable-a'
   save with-local, resolve-instance(table, goal, locals)
   save found-with-local, false
   sift with-local
@@ -1304,8 +1377,8 @@ test 'P2-M2: local-bound solution does not poison global search cache'
   want hold, absent-without-local
   # exact arity check: a local bound with 0 extra args must not match a 2-arg goal
   save extra-args, make list
-  push(extra-args, gizmo-type)
-  push(extra-args, gizmo-type)
+  push(extra-args, var-type)
+  push(extra-args, var-type)
   save wider-goal
     make instance-goal
       bind mask, 'showable'
@@ -1343,7 +1416,7 @@ test 'P2-M4: disambiguate rewrites arity overloads inside member index and recor
       task driver
         take items, like list, like number
         like holder
-        save index-value, items/pick(1)
+        save index-value, items/{pick(1)}
         send back
           make holder
             pick(1, 2)

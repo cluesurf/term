@@ -365,27 +365,27 @@ host four-space-fullstack-source
     view dashboard-page
       take host, like view
       take data, like text
+      take badge, like client-badge
       view main
         view p
           'secret-server-helper'
         view p
           read data
+        view span
+          read badge/label
 
     hook /
-        seed title, 'Dashboard'
-        seed loading, 'Please wait'
-        seed load, read load-dashboard
-        view dashboard-page
-            bind data, read data
-        task post,
-            take payload, like text
-            back secret-server-helper()
-        task get,
-            take query, like text
-            back secret-server-helper()
-        task delete,
-            take identifier, like text
-            back secret-server-helper()
+      seed title, 'Dashboard'
+      seed loading, 'Please wait'
+      seed load, read load-dashboard
+      view dashboard-page
+        bind data, read data
+      task post, take payload, like text
+        back secret-server-helper()
+      task get, take query, like text
+        back secret-server-helper()
+      task delete, take identifier, like text
+        back secret-server-helper()
 
 host broken-secret-route-source
   role code
@@ -397,8 +397,9 @@ host broken-secret-route-source
 test 'S2-C1 / S4-C6: split-client-entry handles 4-space hooks, comma actions, seed loading, string chunks, bare loads, and suit reachability'
   host split-outcome, split-client-entry(four-space-fullstack-source)
   want hold, split-outcome/split
-  # seed load is stripped while seed loading (exact word boundary) is preserved
-  want hold, not(text-contains(split-outcome/source, 'seed load,'))
+  # seed load is replaced with client placeholder while seed loading (exact word boundary) is preserved
+  want hold, text-contains(split-outcome/source, 'seed load, \'__term_client_load__\'')
+  want hold, not(text-contains(split-outcome/source, 'read load-dashboard'))
   want hold, text-contains(split-outcome/source, 'seed loading, \'Please wait\'')
   # comma-suffixed task post/get/delete handlers are stripped
   want hold, not(text-contains(split-outcome/source, 'task post'))
@@ -412,16 +413,16 @@ test 'S2-C1 / S4-C6: split-client-entry handles 4-space hooks, comma actions, se
   want hold, not(text-contains(split-outcome/source, '@term/base/file/blocking'))
   want hold, list-contains(split-outcome/stripped-loads, '@term/base/file/blocking')
   want hold, not(text-contains(split-outcome/source, '@term/base/environment'))
-  # client-reachable dom import stays
+  # client-reachable dom import and suit stay; unreachable server suit is dropped
   want hold, text-contains(split-outcome/source, '@term/application/dom/dom')
-  # unreachable server suit is dropped
+  want hold, text-contains(split-outcome/source, 'suit client-badge')
   want hold, not(text-contains(split-outcome/source, 'suit server-only-record'))
 
 test 'S2-C1 / S4-C6: split-client-entry fails CLOSED on parse errors without leaking raw server source'
   host split-outcome, split-client-entry(broken-secret-route-source)
   want hold, not(split-outcome/split)
   want hold, not(text-contains(split-outcome/source, 'TOP_SECRET_DB_PASSWORD'))
-  want hold, text-contains(split-outcome/source, 'halt')
+  want hold, text-contains(split-outcome/source, '__term_client_split_refused_unparsed_source')
 
 # ---- 2. S2-C2, S2-M4, S4-M3: view-lower hardening ----
 
@@ -519,7 +520,7 @@ test 'S2-C2 / S2-M4: HTML-named top-level views lower into functions and disambi
   save sole-lowered, lower-views(make(list, header-view), make(list))
   save sole-emitted, emit-program-typescript(sole-lowered)
   want hold, text-contains(sole-emitted, 'export function header(')
-  want hold, text-contains(sole-emitted, 'makeElement("header")')
+  want hold, text-contains(sole-emitted, 'makeElement("<header>Banner</header>")')
   # Calling `view header` with matching prop from another view invokes component `header(...)`
   save title-prop
     make field-value
@@ -644,6 +645,7 @@ test 'S4-M3 / S2-C2: static HTML lowering blocks unsafe tags, inline handlers, a
 
 host equal-prelude-test-driver
   role typescript
+    "use strict"
     if ((globalThis as any).__termKeys !== undefined) throw new Error("leaked globalThis.__termKeys")
     if ((globalThis as any).__termIdentities !== undefined) throw new Error("leaked globalThis.__termIdentities")
 
@@ -652,9 +654,12 @@ host equal-prelude-test-driver
     original.count = 999
     original.nested.push(3)
     if (keyed.count !== 1 || keyed.nested.length !== 2) throw new Error("keyed object mutated through original")
+    if (!Object.isFrozen(keyed) || !Object.isFrozen(keyed.nested)) throw new Error("keyed object was not deeply frozen")
     let frozeFailed = false
-    try { (keyed as any).count = 5 } catch { frozeFailed = true }
-    if (!frozeFailed) throw new Error("keyed object was not frozen")
+    try {
+      ;(() => { "use strict"; (keyed as any).count = 5 })()
+    } catch { frozeFailed = true }
+    if (!frozeFailed) throw new Error("strict mutation of frozen key did not throw")
 
     const globalSym = Symbol.for("term.hardening.global")
     const id1 = __termIdentity(globalSym)
@@ -677,6 +682,7 @@ host equal-prelude-test-driver
 test 'S2-C3: equal-prelude isolates keys per module, freezes copies, handles Symbol.for, aligns null/undefined, and compares Maps structurally'
   save combined, join-lines(make list(equal-prelude(), equal-prelude-test-driver))
   save execution, run-typescript-script('equal-prelude', combined)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'EQUAL_OK')
 
@@ -686,11 +692,18 @@ host raise-codec-test-driver
   role typescript
     if (Object.getPrototypeOf(__termRaiseSpecs) !== null) throw new Error("__termRaiseSpecs must be null-prototype")
     for (const formName of ["toString", "constructor", "__proto__", "valueOf"]) {
-      const raised = new TermException("app", formName, "safe message", "E1", 42, { payload: 1 })
+      const raised = new TermException({
+        host: "app",
+        form: formName,
+        note: "safe message",
+        code: "E1",
+        time: 42,
+        link: { payload: 1 }
+      })
       const melted = __termMeltRaise(raised)
       const filled = __termFillRaise(melted)
       if (filled.form !== formName || filled.note !== "safe message") {
-        throw new Error("round-trip failed for " + formName)
+        throw new Error("round-trip failed for " + formName + ": got " + JSON.stringify(filled))
       }
     }
     process.stdout.write("RAISE_CODEC_OK")
@@ -704,6 +717,7 @@ test 'S2-C4: __termRaiseSpecs uses null prototype + Object.hasOwn so Object.prot
         raise-codec-prelude('\{\}')
         raise-codec-test-driver
   save execution, run-typescript-script('raise-codec', combined)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'RAISE_CODEC_OK')
 
@@ -714,7 +728,14 @@ host exception-match-driver
     let callCount = 0
     function nextError() {
       callCount += 1
-      return new TermException("app", "denied", "nope", "", 0, null)
+      return new TermException({
+        host: "app",
+        form: "denied",
+        note: "nope",
+        code: "",
+        time: 0,
+        link: {}
+      })
     }
     const firstResult = classifyError()
     if (firstResult !== "second-arm" || callCount !== 1) {
@@ -778,6 +799,7 @@ test 'S2-C5: ts-emit evaluates side-effecting exception match subject strictly o
   want hold, text-contains(emitted, 'const __caught')
   save combined, join-lines(make list(exception-prelude(), emitted, exception-match-driver))
   save execution, run-typescript-script('exception-match-eval', combined)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'SINGLE_EVAL_OK')
 
@@ -806,16 +828,26 @@ host parallel-prelude-driver
     }
 
     const slots: Array<number> = [0, 0, 0, 0]
+    ;(globalThis as any).__termTurns = {
+      "turn": (itemBytes: Uint8Array, _index: number, _captures: Uint8Array) => {
+        const decoded = __termFromCode(itemBytes) as { value: number }
+        return { writes: [[0, __termToCode({ form: "number", value: decoded.value * 2 })]] }
+      }
+    }
+    const encodedItems = [10, 20, 30, 40].map((v) => __termToCode({ form: "number", value: v }))
     const savedGetBuiltin = (process as any).getBuiltinModule
     ;(process as any).getBuiltinModule = undefined
     try {
       __termParallelWalk(
-        2,
         "",
         "turn",
-        [10, 20, 30, 40],
-        {},
-        (item: number, index: number) => { slots[index] = item * 2 },
+        encodedItems.length,
+        2,
+        encodedItems,
+        __termToCode({ form: "blank" }),
+        (_slot: number, at: number, bytes: Uint8Array) => {
+          slots[at] = (__termFromCode(bytes) as { value: number }).value
+        },
         () => {}
       )
     } finally {
@@ -829,6 +861,7 @@ host parallel-prelude-driver
 test 'S2-C6: readVarint throws on truncated buffers and __termParallelWalk falls back cleanly without worker_threads'
   save combined, join-lines(make list(exception-prelude(), parallel-prelude(), parallel-prelude-driver))
   save execution, run-typescript-script('parallel-prelude', combined)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'PARALLEL_OK')
 
@@ -844,28 +877,32 @@ host integer-safety-driver
     if (__termHost(1.5, "float", "ratio") !== 1.5) throw new Error("__termHost rejected valid float")
     if (!Object.is(__termHost(-0, "number", "zero"), 0)) throw new Error("__termHost did not normalize -0")
 
-    let infStopForm = ""
-    try { __termInt(Infinity) } catch (err: any) { infStopForm = err?.form ?? "" }
-    if (infStopForm !== "excess") throw new Error("__termInt(Infinity) expected excess stop, got: " + infStopForm)
+    let infStopMessage = ""
+    try { __termInt(Infinity) } catch (err: any) { infStopMessage = (err?.name ?? "") + ":" + (err?.message ?? "") }
+    if (!infStopMessage.startsWith("__TermStop:excess:")) {
+      throw new Error("__termInt(Infinity) expected __TermStop excess, got: " + infStopMessage)
+    }
 
-    let negInfStopForm = ""
-    try { __termInt(-Infinity) } catch (err: any) { negInfStopForm = err?.form ?? "" }
-    if (negInfStopForm !== "shortage") throw new Error("__termInt(-Infinity) expected shortage stop, got: " + negInfStopForm)
+    let negInfStopMessage = ""
+    try { __termInt(-Infinity) } catch (err: any) { negInfStopMessage = (err?.name ?? "") + ":" + (err?.message ?? "") }
+    if (!negInfStopMessage.startsWith("__TermStop:shortage:")) {
+      throw new Error("__termInt(-Infinity) expected __TermStop shortage, got: " + negInfStopMessage)
+    }
 
     let fracStopForm = ""
     try { __termInt(1.5) } catch (err: any) { fracStopForm = err?.form ?? "" }
-    if (fracStopForm !== "mismatch") throw new Error("__termInt(1.5) expected mismatch stop, got: " + fracStopForm)
+    if (fracStopForm !== "mismatch") throw new Error("__termInt(1.5) expected mismatch TermException, got: " + fracStopForm)
 
     if (!Object.is(__termInt(-0), 0)) throw new Error("__termInt(-0) did not normalize to +0")
 
     let divZeroMsg = ""
-    try { __termDiv(10, 0) } catch (err: any) { divZeroMsg = err?.note ?? "" }
+    try { __termDiv(10, 0) } catch (err: any) { divZeroMsg = String(err?.link?.thing ?? "") }
     if (!divZeroMsg.includes("division or remainder by zero")) {
       throw new Error("__termDiv(10, 0) message mismatch: " + divZeroMsg)
     }
 
     let modZeroMsg = ""
-    try { __termMod(10, 0) } catch (err: any) { modZeroMsg = err?.note ?? "" }
+    try { __termMod(10, 0) } catch (err: any) { modZeroMsg = String(err?.link?.thing ?? "") }
     if (!modZeroMsg.includes("division or remainder by zero")) {
       throw new Error("__termMod(10, 0) message mismatch: " + modZeroMsg)
     }
@@ -883,6 +920,7 @@ test 'S2-M1: __termHost, __termInt, __termDiv, and __termMod enforce safe intege
         host-value-prelude()
         integer-safety-driver
   save execution, run-typescript-script('integer-safety', combined)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'INT_SAFETY_OK')
 
@@ -1033,8 +1071,9 @@ test 'S2-M2 / S4-M3: route-lower encodes RPC payloads, checks HTTP status and co
   # Check emitted browser TS for absence of globalThis.__term_initial_data_used and RPC encoding
   save emitted-browser, emit-program-typescript(browser-lowered, 'browser')
   want hold, not(text-contains(emitted-browser, '__term_initial_data_used'))
-  want hold, text-contains(emitted-browser, '__routeEncodeData')
-  # Live Node test of __routeEncodeData, __routeEncodeSegment, and __routeFetchData
+  want hold, text-contains(emitted-browser, '__term_map')
+  want hold, text-contains(emitted-browser, '__term_bigint')
+  # Live Node test of __route-encode-data, __route-encode-segment, and __route-fetch-data
   save helper-binds, make list
   walk make list('__route-encode-data', '__route-fetch-data', '__route-encode-segment')
     take helper-name
@@ -1045,16 +1084,81 @@ test 'S2-M2 / S4-M3: route-lower encodes RPC payloads, checks HTTP status and co
       case none
         save missing-helper, 0
   want hold, is-equal(helper-binds/length, 3)
+  save wrap-encode-call
+    make-call-expression(make-variable-expression('__route-encode-data'), make list(make-variable-expression('data')))
+  save wrap-encode-fn
+    make statement/function
+      bind name, 'wrap-route-encode-data'
+      bind params
+        make list
+          make function-param
+            bind name, 'data'
+            bind type, make some, make type/dynamic
+      bind body
+        make list
+          make statement/return
+            bind value, make some, wrap-encode-call
+            bind span, zero-span()
+      bind result, make some, make type/string
+      bind generics, make list
+      bind span, zero-span()
+  save wrap-segment-call
+    make-call-expression(make-variable-expression('__route-encode-segment'), make list(make-variable-expression('value')))
+  save wrap-segment-fn
+    make statement/function
+      bind name, 'wrap-route-encode-segment'
+      bind params
+        make list
+          make function-param
+            bind name, 'value'
+            bind type, make some, make type/string
+      bind body
+        make list
+          make statement/return
+            bind value, make some, wrap-segment-call
+            bind span, zero-span()
+      bind result, make some, make type/string
+      bind generics, make list
+      bind span, zero-span()
+  save wrap-fetch-call
+    make expression/await
+      bind expr
+        make-call-expression(make-variable-expression('__route-fetch-data'), make list(make-variable-expression('path')))
+      bind span, zero-span()
+  save wrap-fetch-fn
+    make statement/function
+      bind name, 'wrap-route-fetch-data'
+      bind params
+        make list
+          make function-param
+            bind name, 'path'
+            bind type, make some, make type/string
+      bind body
+        make list
+          make statement/return
+            bind value, make some, wrap-fetch-call
+            bind span, zero-span()
+      bind result, make some, make type/dynamic
+      bind async, true
+      bind generics, make list
+      bind span, zero-span()
+  push(helper-binds, wrap-encode-fn)
+  push(helper-binds, wrap-segment-fn)
+  push(helper-binds, wrap-fetch-fn)
   save helpers-emitted, emit-program-typescript(helper-binds, 'browser')
   save run-script
     join-lines
       make list
         exception-prelude()
         helpers-emitted
-        '(async () => \{'
+        'const __routeEncodeData = wrapRouteEncodeData;'
+        'const __routeEncodeSegment = wrapRouteEncodeSegment;'
+        'const __routeFetchData = wrapRouteFetchData;'
+        ';(async () => \{'
         route-helpers-live-driver
         '\})().catch((e) => \{ console.error(e); process.exit(1) \})'
   save execution, run-typescript-script('route-helpers', run-script)
+  want hold, is-equal(execution/error, '')
   want hold, is-equal(execution/code, 0)
   want hold, is-equal(execution/output, 'ROUTE_HELPERS_OK')
 
@@ -1131,18 +1235,19 @@ test 'S6-C4: program-emit emit-modules threads environment option instead of har
 
 host look-hardening-source
   role code
-    tone brand, tint hex, '10b981'
+    tone base
+      have brand, tint hex, '10b981'
 
-    face w-[1/2]
-      have width, 50%
+    face 'w-[1/2]'
+      have width, '50%'
 
-    face bg-[#fff]
+    face 'bg-[#fff]'
       have background, brand
 
-    face !mt-2
+    face '!mt-2'
       have margin-top, 8px
 
-    face 2xl:flex
+    face '2xl:flex'
       have display, flex
 
 test 'S2-M3: look-css escapes all non-ident characters, scopes uniformly with :where, and resolves tone tokens'

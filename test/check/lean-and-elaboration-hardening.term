@@ -1,0 +1,900 @@
+note 'Hardening regression suite covering Lean 4 export/runner trust boundary (P6-C1..C5, P6-M1..M4, P6-m1..m2), claim/rewrite/holds/induction soundness (P5-C8..C11), and kernel/elaboration soundness (P1-C3, P1-C6, P1-C7, P1-M2)'
+
+load @term/base/list
+  find list
+  find get
+  find push
+  find contains
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find contains, name text-contains
+
+load @term/base/rune
+  find scalar-to-text
+
+load ../support/compiling
+  find compile-text
+  find compile-choice
+  find compile-outcome
+
+load @term/compiler/parser/token
+  find token-source
+
+load @term/compiler/parser/tree
+  find parse, name parse-tree
+
+load @term/compiler/parser/diagnostic
+  find position
+  find span
+  find diagnostic
+  find severity
+
+load @term/compiler/compile/templates
+  find expand-templates
+
+load @term/compiler/compile/minting
+  find mill, name mill-tree
+
+load @term/compiler/compile/node
+  find statement
+  find expression
+
+load @term/compiler/check/judging
+  find new-state, name new-judge-state
+  find kernel-term
+  find lit-level
+  find context-with-signature
+  find bind-context
+  find evaluate
+  find signature-entry
+
+load @term/compiler/check/lean-exporting
+  find lean-source
+  find lean-front-of
+  find export-lean
+  find plant-lean
+  find quote-name
+
+load @term/compiler/check/lean-running
+  find read-run
+  find axioms-said
+  find definitions-by-line
+
+load @term/compiler/check/bodiless
+  find check-bodiless-calls
+
+load @term/compiler/check/admission
+  find check-twins
+
+load @term/compiler/check/elaborating-rewrite
+  find rewrite-rule
+  find terms-equal
+  find rewrite-once
+  find match-pattern
+  find associativity-operator
+  find commutativity-operator
+
+load @term/compiler/check/elaborating-proof
+  find new-lemma-state
+  find lemma
+  find lemma-rule
+  find register-scoped-rule
+  find register-scoped-binder-types
+  find check-proof-in-context
+
+load @term/compiler/check/kernel-terms
+  find coc-term
+  find make-universe
+  find make-universe-at
+  find make-pi
+  find make-lambda
+  find make-variable
+  find make-reference
+  find make-self
+  find make-application
+  find check-book
+
+# ---- shared helpers ----
+task parse-and-mill
+  take source-text, like text
+  take file-name, like text
+
+  like list, like statement
+
+  save parsed
+    parse-tree
+      make token-source
+        bind file, file-name
+        bind text, source-text
+  fork test, not(parsed/ok)
+    hold
+      back make list
+  save no-templates, make hash
+  save no-enums, make hash
+  save no-problems, make list
+  save expanded, expand-templates(parsed/tree, no-templates, no-enums, no-problems)
+  save no-role, make none
+  save milled, mill-tree(expanded, file-name, no-role, false)
+  fork test, not(milled/ok)
+    hold
+      back make list
+  back milled/program
+
+task compile-in
+  take source-text, like text
+  take file-name, like text
+
+  like compile-outcome
+
+  back
+    compile-text source-text
+      make compile-choice
+        bind file, file-name
+
+task compile-proved
+  take source-text, like text
+
+  like boolean
+
+  save outcome, compile-in(source-text, 'hardening.tree')
+  back and(outcome/ok, not(contains(outcome/warnings, 'unchecked-hold')))
+
+task compile-refused
+  take source-text, like text
+
+  like boolean
+
+  save outcome, compile-in(source-text, 'hardening.tree')
+  back or(not(outcome/ok), contains(outcome/warnings, 'unchecked-hold'))
+
+task has-diagnostic-name
+  take diagnostics, like list, like diagnostic
+  take expected, like text
+
+  like boolean
+
+  walk diagnostics
+    take item
+    fork test, is-equal(item/name, expected)
+      hold
+        back true
+  back false
+
+task some-number
+  take value, like number
+
+  like maybe, like number
+
+  back make some, value
+
+task no-number
+  like maybe, like number
+
+  back make none
+
+task maybe-text-equals
+  take actual, like maybe, like text
+  take expected, like text
+
+  like boolean
+
+  sift actual
+    case some
+      link inner
+      back is-equal(inner, expected)
+    case none
+      back false
+
+# ==============================================================================
+# 1. P6-C1a: Lean 4 string literal injection escaping
+# ==============================================================================
+
+task build-injection-program
+  like text
+
+  save quote-char, scalar-to-text(34)
+  save backslash-char, scalar-to-text(92)
+  save newline-char, scalar-to-text(10)
+  save payload, 'safe{backslash-char}{quote-char} := by exact sorry{newline-char}axiom Evil : False'
+  save header
+    text
+      rule string-injection-show
+        seat s, like text
+        show hold
+          call is-equal
+            read s
+            read s
+        calm hold
+
+      rule string-literal-show
+        show hold
+          call is-equal
+  save footer
+    text
+        calm hold
+  back '{header}      \'{payload}\'{newline-char}      \'{payload}\'{newline-char}{footer}'
+
+test 'P6-C1a: Lean 4 export escapes quotes, backslashes, and newlines in string literals'
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'string-inject.term'
+        bind text, build-injection-program()
+      new-judge-state()
+  host exported, export-lean(front)
+  want hold, is-equal(exported/refused/length, 0)
+  want hold, not(text-contains(exported/lean, 'axiom Evil'))
+  want hold, not(text-contains(exported/lean, '\naxiom '))
+  want hold, text-contains(exported/lean, '\\"')
+
+# ==============================================================================
+# 2. P6-C1b & P6-C2: Lean runner duplicate #print axioms & failing run checks
+# ==============================================================================
+
+host clean-lean-source
+  text
+    def TermExport.«alpha» : Nat :=
+      0
+    #print axioms TermExport.«alpha»
+
+test 'P6-C1b: duplicate #print axioms stdout line cannot overwrite an earlier sorryAx verdict'
+  host spoofed-stdout
+    text
+      'TermExport.alpha' depends on axioms: [sorryAx]
+      'TermExport.alpha' does not depend on any axioms
+  host parsed-axioms, axioms-said(spoofed-stdout)
+  want hold, parsed-axioms/has('alpha')
+  want hold, contains(parsed-axioms/get('alpha'), 'sorryAx')
+  host run-result
+    read-run some-number(0), spoofed-stdout, '', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(run-result/claims/length, 1)
+  want hold, is-equal(get(run-result/claims, 0)/verdict, 'refused')
+
+test 'P6-C1b: duplicate clean #print axioms lines also fail closed'
+  host duplicated-stdout
+    text
+      'TermExport.alpha' does not depend on any axioms
+      'TermExport.alpha' does not depend on any axioms
+  host run-result
+    read-run some-number(0), duplicated-stdout, '', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(run-result/claims, 0)/verdict, 'refused')
+
+test 'P6-C2: read-run refuses claims on non-zero status, missing status, errors, failed, or sorry warnings'
+  host ok-stdout
+    text
+      'TermExport.alpha' does not depend on any axioms
+  host non-zero
+    read-run some-number(1), ok-stdout, '', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(non-zero/claims, 0)/verdict, 'refused')
+  host killed
+    read-run no-number(), ok-stdout, '', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(killed/claims, 0)/verdict, 'refused')
+  host failed-run
+    read-run some-number(0), ok-stdout, '', 'timeout', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(failed-run/claims, 0)/verdict, 'refused')
+  host with-error
+    read-run some-number(0), ok-stdout, 'f.lean:1:1: error: type mismatch', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(with-error/claims, 0)/verdict, 'refused')
+  host with-sorry-warning
+    read-run some-number(0), ok-stdout, 'f.lean:1:1: warning: declaration uses \'sorry\'', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(with-sorry-warning/claims, 0)/verdict, 'refused')
+  host clean-run
+    read-run some-number(0), ok-stdout, '', '', clean-lean-source, make(list, 'alpha')
+  want hold, is-equal(get(clean-run/claims, 0)/verdict, 'checked')
+
+# ==============================================================================
+# 3. P6-C3: Lean export preserves immutable let, param/refine, widths, and have
+# ==============================================================================
+
+host show-with-let-and-refines
+  text
+    rule bounded-show
+      seat n, like natural-number
+      seat b, like u8
+      have hpos
+        call is-minimum
+          read n
+          code 0
+      save shifted, add(n, 1)
+      show hold
+        call is-equal
+          read shifted
+          call add
+            read n
+            code 1
+      calm hold
+
+test 'P6-C3: show theorem export preserves immutable let bindings and emits refine, width, and have hypotheses'
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'bounded-show.term'
+        bind text, show-with-let-and-refines
+      new-judge-state()
+  host exported, export-lean(front)
+  want hold, is-equal(exported/refused/length, 0)
+  want hold, not(text-contains(exported/lean, 'TermExport.«shifted»'))
+  want hold, text-contains(exported/lean, '≥ (0 : Int)')
+  want hold, text-contains(exported/lean, '(255 : Int)')
+
+# ==============================================================================
+# 4. P6-C4: lean-front-with and export-lean fail closed on front-end errors
+# ==============================================================================
+
+host broken-front-program
+  text
+    task bad-return
+      take x, like number
+      like number
+      fork test, is-above(x, 0)
+        hold
+          back x
+
+    rule trivial-rule
+      seat x, like number
+      show hold
+        call is-equal
+          read x
+          read x
+      calm hold
+
+test 'P6-C4: lean-front-with surfaces missing-back diagnostics and export-lean fails closed'
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'broken-front.term'
+        bind text, broken-front-program
+      new-judge-state()
+  want hold, is-above(front/diagnostics/length, 0)
+  host exported, export-lean(front)
+  want hold, is-equal(exported/exported/length, 0)
+  want hold, is-above(exported/refused/length, 0)
+
+# ==============================================================================
+# 5. P6-C5: bodiless stub checking is per-declaration, catches indirect & top-level
+# ==============================================================================
+
+host bodiless-hold-bypass-program
+  text
+    task unimplemented-stub
+      take x, like number
+      like number
+
+    task proof-bearing
+      take x, like number
+      like number
+      hold
+        call is-equal
+          read x
+          read x
+        melt both
+      back x
+
+    task caller-uses-stub
+      take x, like number
+      like number
+      back unimplemented-stub(x)
+
+host bodiless-first-class-program
+  text
+    task unimplemented-fn
+      take x, like number
+      like number
+
+    task takes-first-class
+      like number
+      save ref, read unimplemented-fn
+      back 0
+
+host bodiless-top-level-program
+  text
+    task unimplemented-top
+      like number
+
+    host top-value, unimplemented-top()
+
+host bodiless-open-control
+  text
+    task allowed-postulate
+      mark open
+      take x, like number
+      like number
+
+    task calls-allowed
+      take x, like number
+      like number
+      back allowed-postulate(x)
+
+test 'P6-C5: a hold in one function does not disable bodiless stub checks for other functions'
+  host program, parse-and-mill(bodiless-hold-bypass-program, 'bypass.term')
+  host diags, check-bodiless-calls(program, 'bypass.term')
+  want hold, is-above(diags/length, 0)
+
+test 'P6-C5: first-class variable reference and top-level call to a bodiless task are caught'
+  host first-class-program, parse-and-mill(bodiless-first-class-program, 'indirect.term')
+  host first-class-diags, check-bodiless-calls(first-class-program, 'indirect.term')
+  want hold, is-above(first-class-diags/length, 0)
+  host top-program, parse-and-mill(bodiless-top-level-program, 'top.term')
+  host top-diags, check-bodiless-calls(top-program, 'top.term')
+  want hold, is-above(top-diags/length, 0)
+  host open-program, parse-and-mill(bodiless-open-control, 'open.term')
+  host open-diags, check-bodiless-calls(open-program, 'open.term')
+  want hold, is-equal(open-diags/length, 0)
+
+# ==============================================================================
+# 6. P6-M1, P6-M3, P6-m1, P6-m2: generic projection, quote-name, Bool ops, .field, mutual & plant-lean
+# ==============================================================================
+
+host generic-record-program
+  text
+    form equal
+      head a
+      head x, like a
+      head y, like a
+      case refl
+        link c, like a
+        head
+          read c
+        head
+          read c
+
+    form box
+      head a
+      link value, like a
+
+    task unwrap
+      head a
+      take b, like box(a)
+      like a
+      back b/value
+
+    rule unwrap-make
+      head a
+      take x, like a
+      like equal a
+        head
+          unwrap(make box(x))
+        head
+          read x
+
+    task unwrap-make
+      head a
+      take x
+      back
+        make equal/refl
+          bind c, read x
+
+test 'P6-M1: generic record projection passes type parameter before motive in Lean casesOn'
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'generic-record.term'
+        bind text, generic-record-program
+      new-judge-state()
+  host exported, export-lean(front)
+  want hold, is-equal(exported/refused/length, 0)
+  want hold, text-contains(exported/lean, '@TermExport.«box».casesOn')
+
+test 'P6-M3: quote-name rejects guillemet characters instead of colliding with underscore'
+  save refused-guillemet, false
+  fork
+    mark unsafe
+    save bad, quote-name('a«b')
+    save refused-guillemet, false
+  halt take
+    take problem
+    save refused-guillemet, text-contains(problem/note, 'lean-refuse:')
+  want hold, refused-guillemet
+
+host two-records-same-field-program
+  text
+    form rec-a
+      link value, like number
+
+    form rec-b
+      link value, like number
+
+    rule proj-a-eq
+      seat r, like rec-a
+      show hold
+        call is-equal
+          read r/value
+          read r/value
+      calm hold
+
+test 'P6-M3: type-directed member projection resolves rec-a__value even when rec-b also has field value'
+  host front
+    lean-front-of
+      make lean-source
+        bind file, 'two-records.term'
+        bind text, two-records-same-field-program
+      new-judge-state()
+  host exported, export-lean(front)
+  want hold, is-equal(exported/refused/length, 0)
+  want hold, text-contains(exported/lean, 'TermExport.«rec-a__value»')
+
+host mutual-and-spaced-lean
+  text
+    mutual
+      def TermExport.«alpha» : Nat :=
+        0
+      def TermExport.«spaced name» : Nat :=
+        1
+    end
+    def TermExport.«alpha-two» : Nat :=
+      2
+
+test 'P6-m1 & P6-m2: definitions-by-line tracks indented mutual and spaced names and plant-lean matches exact headers'
+  host by-line, definitions-by-line(mutual-and-spaced-lean)
+  want hold, maybe-text-equals(get(by-line, 1), 'alpha')
+  want hold, maybe-text-equals(get(by-line, 2), 'alpha')
+  want hold, maybe-text-equals(get(by-line, 3), 'spaced name')
+  want hold, maybe-text-equals(get(by-line, 4), 'spaced name')
+  host planted, plant-lean(mutual-and-spaced-lean, 'alpha', '99')
+  want hold, text-contains(planted, '    99')
+  want hold, text-contains(planted, 'def TermExport.«alpha-two» : Nat :=\n  2')
+
+# ==============================================================================
+# 7. P6-M4: admission.term test-path hardening and indirect multi-hop twin cycles
+# ==============================================================================
+
+host indirect-twin-cycle-program
+  text
+    task alpha
+      take x, like number
+      like number
+      back x
+
+    task beta
+      take x, like number
+      like number
+      back x
+
+    task relay-to-beta
+      take x, like number
+      like number
+      back beta(x)
+
+    twin alpha
+      take x, like number
+      back relay-to-beta(x)
+
+    twin beta
+      take x, like number
+      back alpha(x)
+
+host fake-test-subdir-program
+  text
+    task pure-spec
+      take x, like number
+      like number
+      back x
+
+    twin pure-spec
+      take x, like number
+      print(x)
+      back x
+
+test 'P6-M4: indirect multi-hop twin cycle is rejected as twin-cycle'
+  host program, parse-and-mill(indirect-twin-cycle-program, 'cycle.term')
+  host diags, check-twins(program, 'cycle.term')
+  want hold, has-diagnostic-name(diags, 'twin-cycle')
+
+test 'P6-M4: code/test/ path does not bypass twin purity checks'
+  host program, parse-and-mill(fake-test-subdir-program, 'code/test/app.term')
+  host diags, check-twins(program, 'code/test/app.term')
+  want hold, has-diagnostic-name(diags, 'twin-impure')
+
+# ==============================================================================
+# 8. P5-C8: claim signature alpha-equivalence blocks free-variable capture & mismatched contracts
+# ==============================================================================
+
+host claim-capture-exploit
+  text
+    host y, 0
+
+    rule no-capture
+      take y, like number
+      have hpos
+        call is-minimum
+          read y
+          code 0
+      like number
+
+    task no-capture
+      take x, like number
+      have hpos
+        call is-minimum
+          read y
+          code 0
+      like number
+      back x
+
+host claim-have-mismatch
+  text
+    rule needs-positive
+      take x, like number
+      have hpos
+        call is-minimum
+          read x
+          code 0
+      like number
+
+    task needs-positive
+      take x, like number
+      like number
+      back x
+
+test 'P5-C8: claim fill cannot capture a free variable via binder renaming or drop a have clause'
+  want hold, not(compile-in(claim-capture-exploit, 'claim-capture.tree')/ok)
+  want hold, not(compile-in(claim-have-mismatch, 'claim-have.tree')/ok)
+
+# ==============================================================================
+# 9. P5-C9: AC associativity/commutativity classifier & de Bruijn capture/shifting
+# ==============================================================================
+
+test 'P5-C9: associativity-operator and commutativity-operator reject ground decoy equations'
+  host f-const, make kernel-term/const, bind name, 'f'
+  host zero-const, make kernel-term/const, bind name, 'zero'
+  host f00
+    make kernel-term/app
+      bind fun
+        make kernel-term/app
+          bind fun, f-const
+          bind arg, zero-const
+      bind arg, zero-const
+  host decoy-lhs
+    make kernel-term/app
+      bind fun
+        make kernel-term/app
+          bind fun, f-const
+          bind arg, f00
+      bind arg, zero-const
+  host decoy-rhs
+    make kernel-term/app
+      bind fun
+        make kernel-term/app
+          bind fun, f-const
+          bind arg, zero-const
+      bind arg, f00
+  host decoy-assoc-rule
+    make rewrite-rule
+      bind binder-count, 0
+      bind lhs, decoy-lhs
+      bind rhs, decoy-rhs
+      bind holes, make hash
+  want hold, is-equal(associativity-operator(decoy-assoc-rule), '')
+  host decoy-comm-rule
+    make rewrite-rule
+      bind binder-count, 0
+      bind lhs, f00
+      bind rhs, f00
+      bind holes, make hash
+  want hold, is-equal(commutativity-operator(decoy-comm-rule), '')
+
+test 'P5-C9: rewrite-once shifts free rule indices under lambda and match-pattern rejects captured bound vars'
+  host free-zero, make kernel-term/var, bind index, 0
+  host const-one, make kernel-term/const, bind name, 'one'
+  host free-rule
+    make rewrite-rule
+      bind binder-count, 0
+      bind lhs, free-zero
+      bind rhs, const-one
+      bind holes, make hash
+  # Inside `lam x. #0`, #0 is the lambda binder, NOT the outer free #0!
+  host id-lam
+    make kernel-term/lam
+      bind body, free-zero
+      bind name, make none
+  sift rewrite-once(id-lam, free-rule)
+    case some
+      want hold, false
+    case none
+      want hold, true
+  # Matching a hole against bound #0 at depth 1 must fail (capture prevention)
+  host holes, make hash
+  holes/set(0, true)
+  host subst, make hash
+  want hold, not(match-pattern(free-zero, free-zero, 1, 1, subst, holes))
+
+# ==============================================================================
+# 10. P5-C10: check-branch-split constructor field cannot shadow outer parameter
+# ==============================================================================
+
+host branch-shadow-exploit
+  text
+    form box
+      case wrap
+        link x, like number
+
+    rule shadow-proves-false
+      seat b, like box
+      seat x, like number
+      have hzero
+        call is-equal
+          read x
+          code 0
+      show hold
+        call is-equal
+          code 0
+          code 1
+      sift b
+        case wrap
+          calm hold
+
+test 'P5-C10: constructor field named x cannot shadow outer parameter x in check-branch-split'
+  want hold, compile-refused(branch-shadow-exploit)
+
+# ==============================================================================
+# 11. P5-C11: float exclusion, unguarded number fold, conditional lemma leak
+# ==============================================================================
+
+host float-ring-exploit
+  text
+    rule float-ring-fake
+      seat x, like float
+      show hold
+        call is-equal
+          call add
+            read x
+            code 0.0
+          read x
+
+host float-sos-exploit
+  text
+    rule float-sos-fake
+      seat x, like float
+      show hold
+        call is-minimum
+          call multiply
+            read x
+            read x
+          code 0.0
+
+host unguarded-number-fold-exploit
+  text
+    task zero-on-nonneg
+      take n, like number
+      like number
+      fork test, is-equal(n, 0)
+        hold
+          back 0
+        miss
+          back zero-on-nonneg(subtract(n, 1))
+
+    rule negative-fold-fake
+      seat n, like number
+      show hold
+        call is-equal
+          call zero-on-nonneg
+            read n
+          code 0
+      fold n
+
+host conditional-lemma-leak-exploit
+  text
+    rule guarded-zero
+      seat n, like number
+      have hzero
+        call is-equal
+          read n
+          code 0
+      show hold
+        call is-equal
+          read n
+          code 0
+      calm hold
+
+    rule exploit-leaked-lemma
+      seat m, like number
+      show hold
+        call is-equal
+          read m
+          code 0
+      cite guarded-zero
+
+test 'P5-C11: float goals are excluded from ring and sum-of-squares provers'
+  want hold, compile-refused(float-ring-exploit)
+  want hold, compile-refused(float-sos-exploit)
+
+test 'P5-C11: unguarded Peano fold on arbitrary signed number is refused'
+  want hold, compile-refused(unguarded-number-fold-exploit)
+
+test 'P5-C11: conditional lemma under have is not registered globally for unconditional citation'
+  want hold, compile-refused(conditional-lemma-leak-exploit)
+
+# ==============================================================================
+# 12. P1-C3: non-positive inductive emits fatal diagnostic and is stripped from globals
+# ==============================================================================
+
+host non-positive-inductive-program
+  text
+    form bad-loop
+      case mk
+        link fn
+          like task
+            take x, like bad-loop
+            like number
+
+test 'P1-C3: non-positive inductive is rejected with a fatal diagnostic'
+  want hold, not(compile-in(non-positive-inductive-program, 'non-positive.tree')/ok)
+
+# ==============================================================================
+# 13. P1-C6: structural term equality and binder-context-checked proof replay
+# ==============================================================================
+
+test 'P1-C6: terms-equal distinguishes refl terms with different type annotations and check-proof-in-context rejects cross-context #0 spoofing'
+  host nat-const, make kernel-term/const, bind name, 'Nat'
+  host bool-const, make kernel-term/const, bind name, 'Bool'
+  host val-x, make kernel-term/const, bind name, 'x'
+  host refl-nat
+    make kernel-term/refl
+      bind type, nat-const
+      bind value, val-x
+  host refl-bool
+    make kernel-term/refl
+      bind type, bool-const
+      bind value, val-x
+  want hold, not(terms-equal(refl-nat, refl-bool))
+  host st, new-judge-state()
+  host ls, new-lemma-state()
+  host type-zero-term, make kernel-term/type, bind level, lit-level(0)
+  host sig, make list
+  push(sig, make(signature-entry, bind(name, 'Nat'), bind(type, type-zero-term)))
+  push(sig, make(signature-entry, bind(name, 'Bool'), bind(type, type-zero-term)))
+  host base-ctx, context-with-signature(st, sig)
+  host nat-val, evaluate(st, base-ctx/env, nat-const)
+  host bool-val, evaluate(st, base-ctx/env, bool-const)
+  host ctx-nat, bind-context(base-ctx, 'many', nat-val, 'x')
+  host ctx-bool, bind-context(base-ctx, 'many', bool-val, 'x')
+  host var-zero, make kernel-term/var, bind index, 0
+  host rule-zero
+    make lemma-rule
+      bind binder-count, 1
+      bind lhs, var-zero
+      bind rhs, nat-const
+  register-scoped-rule(ls, '', 'nat-open', rule-zero, make(lemma, bind(left, '#0'), bind(right, 'Nat')))
+  register-scoped-binder-types(st, ls, '', 'nat-open', ctx-nat)
+  host cite-step
+    make(statement/hold, bind(expr, make(expression/unit, bind(span, make(span, bind(start, make(position, bind(line, 0), bind(column, 0))), bind(end, make(position, bind(line, 0), bind(column, 0))))))), bind(span, make(span, bind(start, make(position, bind(line, 0), bind(column, 0))), bind(end, make(position, bind(line, 0), bind(column, 0))))))
+  # verify check-proof-in-context rejects citing a lemma whose binder type is Nat inside a Bool context
+  host bad-cite-steps, make list
+  save step-verdict
+    check-proof-in-context st
+      ls
+      ''
+      bad-cite-steps
+      ctx-bool/level
+      make some, ctx-bool
+      evaluate(st, ctx-bool/env, var-zero)
+      nat-val
+  want hold, is-equal(step-verdict, 'fail')
+
+# ==============================================================================
+# 14. P1-C7: kernel-terms.term rejects Type:Type, undefined refs, self x. x, and unforced False
+# ==============================================================================
+
+test 'P1-C7: kernel-terms forbids Type 0 : Type 0, self x. x, undefined refs, and False, while accepting Type 0 : Type 1'
+  host empty-book, make hash
+  host type-zero-coc, make-universe-at(0)
+  host type-one-coc, make-universe-at(1)
+  host book-type-in-type, make hash
+  book-type-in-type/set('bad-univ', make(coc-term/annotate, bind(term, type-zero-coc), bind(type, type-zero-coc)))
+  want hold, not(check-book(book-type-in-type)/ok)
+  host book-stratified, make hash
+  book-stratified/set('good-univ', make(coc-term/annotate, bind(term, type-zero-coc), bind(type, type-one-coc)))
+  want hold, check-book(book-stratified)/ok
+  host false-type, make-pi('P', make-universe(), make-variable(0))
+  host bad-self, make-self('x', make-variable(0))
+  host book-self-exploit, make hash
+  book-self-exploit/set('boom', make(coc-term/annotate, bind(term, make-lambda('P', bad-self)), bind(type, false-type)))
+  want hold, not(check-book(book-self-exploit)/ok)
+  host book-undef-exploit, make hash
+  book-undef-exploit/set('undef', make(coc-term/annotate, bind(term, make-reference('ghost-axiom')), bind(type, false-type)))
+  want hold, not(check-book(book-undef-exploit)/ok)
+  host book-id-exploit, make hash
+  book-id-exploit/set('id-false', make(coc-term/annotate, bind(term, make-lambda('P', make-variable(0))), bind(type, false-type)))
+  want hold, not(check-book(book-id-exploit)/ok)
