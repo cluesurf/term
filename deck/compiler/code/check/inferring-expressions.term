@@ -4017,6 +4017,12 @@ task check-unknown-match
       walk match-cases
         take branch
         save label, branch/label
+        save lit-kind, arm-literal-kind(branch/type)
+        fork test, is-unequal(lit-kind, '')
+          hold
+            push(outside, 'literal "{label}"')
+            push(cases-out, branch)
+            turn next
         save has-type, false
         save written, make none
         sift branch/type
@@ -4565,6 +4571,15 @@ task enum-closes
 
   walk cases
     take branch
+    save lit-kind, arm-literal-kind(branch/type)
+    fork test, is-unequal(lit-kind, '')
+      hold
+        say-hinted st
+          make(type-mismatch)
+          at
+          'cannot match literal `{branch/label}` against "{enum-name}"'
+          'write a variant name of "{enum-name}"'
+        turn next
     fork test, not(contains(variants, branch/label))
       hold
         say st
@@ -4663,6 +4678,48 @@ task is-module-binding
       back false
   back is-equal(env/get(name)/binding, st/module-env/get(name)/binding)
 
+# scalar literal tag carried on a match arm (`'string'`, `'number'`, `'float'`),
+# or `''` for a word/variant/type arm
+task arm-literal-kind
+  take given, like maybe, like type
+
+  like text
+
+  mark private
+
+  sift given
+    case some
+      link inner
+      sift inner
+        case string
+          back 'string'
+        case number
+          back 'number'
+        case float
+          back 'float'
+        miss back ''
+    case none
+      back ''
+
+# whether a subject type is a primitive scalar (`text`, `number`, `float`, `boolean`)
+task is-scalar-type
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case string
+      back true
+    case number
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    miss back false
+
 # the arms of a match checked: inside each, the subject variable is narrowed to the
 # arm's case, and the case's fields are
 # locals typed as the case declares them with the subject's type arguments put for
@@ -4686,6 +4743,7 @@ task checked-arms
 
   save subject-name, ''
   save subject-args, make list
+  save scalar-subject, is-scalar-type(subject-type)
 
   sift subject-type
     case named
@@ -4704,27 +4762,37 @@ task checked-arms
     take branch
     save label, branch/label
     save st/narrowing, copy-text-hash(before-arms)
-    fork test, is-unequal(subject-var, '')
+    fork test, and(not(scalar-subject), is-unequal(subject-var, ''))
       hold
         save st/narrowing/{subject-var}, label
     save case-key, '{subject-name}/{label}'
     save by-case, and(is-unequal(subject-name, ''), st/case-fields/has(case-key))
     save fields, make none
-    fork test, by-case
+    fork test, scalar-subject
       hold
-        save fields, make some, st/case-fields/get(case-key)
-      miss
-        fork test, st/variant-fields/has(label)
+        save scalar-binds, binds-of(branch)
+        fork test, is-above(scalar-binds/length, 0)
           hold
-            save fields, make some, st/variant-fields/get(label)
+            say st
+              make(type-mismatch)
+              at
+              'a `link` under `case {label}` binds nothing: {show-type(subject-type)} values have no fields'
+      miss
+        fork test, by-case
+          hold
+            save fields, make some, st/case-fields/get(case-key)
           miss
-            # a variantless record matched under its own name binds its fields as a
-            # variant's do
-            fork test
-              and is-equal(subject-name, label)
-                and(is-unequal(subject-name, ''), st/records/has(label))
+            fork test, st/variant-fields/has(label)
               hold
-                save fields, make some, st/records/get(label)
+                save fields, make some, st/variant-fields/get(label)
+              miss
+                # a variantless record matched under its own name binds its fields as a
+                # variant's do
+                fork test
+                  and is-equal(subject-name, label)
+                    and(is-unequal(subject-name, ''), st/records/has(label))
+                  hold
+                    save fields, make some, st/records/get(label)
     save inner, copy-env(env)
     sift fields
       case some
@@ -4895,20 +4963,24 @@ task check-match
         hold
           back check-unknown-match(st, node, env, result, loose)
       # a `like` under an arm names the type an unknown is tested for, and this
-      # subject is no unknown
+      # subject is no unknown; scalar literal tags (`string`, `number`, `float`)
+      # are validated against the subject type below
       save cleared, make list
       walk match-cases
         take branch
-        sift branch/type
-          case some
-            say-hinted st
-              make(type-mismatch)
-              match-span
-              'a `like` under `case {branch/label}` names the type an unknown is tested for, and this sift is over {show-type(subject-type)}'
-              'take the `like` lines out of the arm'
-            save branch/type, make none
-          case none
-            save nothing, 0
+        save lit-kind, arm-literal-kind(branch/type)
+        fork test, is-equal(lit-kind, '')
+          hold
+            sift branch/type
+              case some
+                say-hinted st
+                  make(type-mismatch)
+                  match-span
+                  'a `like` under `case {branch/label}` names the type an unknown is tested for, and this sift is over {show-type(subject-type)}'
+                  'take the `like` lines out of the arm'
+                save branch/type, make none
+              case none
+                save nothing, 0
         push(cleared, branch)
       save node/cases, cleared
       # `case some` and `case none` test a maybe. Over a boolean, a number, a text
@@ -4939,7 +5011,8 @@ task check-match
           walk cleared
             take branch
             fork test
-              or(is-equal(branch/label, 'some'), is-equal(branch/label, 'none'))
+              and is-equal(arm-literal-kind(branch/type), '')
+                or(is-equal(branch/label, 'some'), is-equal(branch/label, 'none'))
               hold
                 say-hinted st
                   make(type-mismatch)
@@ -5020,6 +5093,15 @@ task check-match
                 hold
                   save node/closed, true
             miss
+              walk cleared
+                take arm
+                fork test, is-unequal(arm-literal-kind(arm/type), '')
+                  hold
+                    say-hinted st
+                      make(type-mismatch)
+                      match-span
+                      'cannot match literal `{arm/label}` against form "{enum-name}"'
+                      'sift a text, number, or boolean value for literal cases'
               # an empty form with no fields and no variants (e.g. `form falsity`)
               # is closed on a zero-arm `sift`
               fork test
@@ -5028,6 +5110,102 @@ task check-match
                 hold
                   save node/closed, true
                   save is-empty-closed, true
+        case string
+          save seen-texts, make list
+          walk cleared
+            take arm
+            save lit-kind, arm-literal-kind(arm/type)
+            fork test, is-equal(lit-kind, 'string')
+              hold
+                fork test, contains(seen-texts, arm/label)
+                  hold
+                    say-hinted st
+                      make(unexpected-node)
+                      match-span
+                      'duplicate `case \'{arm/label}\'` arm in match on text: \'{arm/label}\' is already handled by an earlier arm'
+                      'remove the duplicate `case \'{arm/label}\'` arm'
+                  miss
+                    push(seen-texts, arm/label)
+              miss
+                fork test, or(is-equal(lit-kind, 'number'), is-equal(lit-kind, 'float'))
+                  hold
+                    say-hinted st
+                      make(type-mismatch)
+                      match-span
+                      'cannot match numeric literal `{arm/label}` against a `text` value'
+                      'quote it as `case \'{arm/label}\'` to match text'
+                  miss
+                    fork test
+                      not(or(is-equal(arm/label, 'some'), is-equal(arm/label, 'none')))
+                      hold
+                        say-hinted st
+                          make(type-mismatch)
+                          match-span
+                          'cannot match `{arm/label}` against a `text` value: text `sift` arms must be text literals'
+                          'write `case \'{arm/label}\'` to match the text literal'
+          fork test, and(not(has-otherwise), is-above(cleared/length, 0))
+            hold
+              say-hinted st
+                make(non-exhaustive)
+                match-span
+                'match on text needs a `miss` arm: literal cases cannot cover every text value'
+                'add a `miss` arm for every other text'
+        case number
+          save seen-numbers, make list
+          walk cleared
+            take arm
+            save lit-kind, arm-literal-kind(arm/type)
+            fork test, is-equal(lit-kind, 'number')
+              hold
+                fork test, contains(seen-numbers, arm/label)
+                  hold
+                    say-hinted st
+                      make(unexpected-node)
+                      match-span
+                      'duplicate `case {arm/label}` arm in match on number: `{arm/label}` is already handled by an earlier arm'
+                      'remove the duplicate `case {arm/label}` arm'
+                  miss
+                    push(seen-numbers, arm/label)
+              miss
+                fork test, is-equal(lit-kind, 'string')
+                  hold
+                    say-hinted st
+                      make(type-mismatch)
+                      match-span
+                      'cannot match text literal \'{arm/label}\' against a `number` value'
+                      'write an integer literal such as `case 0` instead'
+                  miss
+                    fork test, is-equal(lit-kind, 'float')
+                      hold
+                        say-hinted st
+                          make(type-mismatch)
+                          match-span
+                          'cannot match decimal literal `{arm/label}` against an integer `number` value'
+                          'write an integer literal or branch with `fork test`'
+                      miss
+                        fork test
+                          not(or(is-equal(arm/label, 'some'), is-equal(arm/label, 'none')))
+                          hold
+                            say-hinted st
+                              make(type-mismatch)
+                              match-span
+                              'cannot match `{arm/label}` against a `number` value: numeric `sift` arms must be integer literals'
+                              'write an integer literal such as `case 0`'
+          fork test, and(not(has-otherwise), is-above(cleared/length, 0))
+            hold
+              say-hinted st
+                make(non-exhaustive)
+                match-span
+                'match on number needs a `miss` arm: literal cases cannot cover every number'
+                'add a `miss` arm for every other number'
+        case float
+          fork test, is-above(cleared/length, 0)
+            hold
+              say-hinted st
+                make(type-mismatch)
+                match-span
+                'cannot `sift` over a `float` value with literal cases'
+                'branch on floating-point values with `fork test`'
         case boolean
           save saw-true, false
           save saw-false, false
@@ -5036,6 +5214,15 @@ task check-match
           save bool-returning, and(guard-strict, match-is-returning(cleared))
           walk cleared
             take arm
+            save lit-kind, arm-literal-kind(arm/type)
+            fork test, is-unequal(lit-kind, '')
+              hold
+                say-hinted st
+                  make(type-mismatch)
+                  match-span
+                  'cannot match literal `{arm/label}` against a `boolean` value'
+                  'write `case true` or `case false` instead'
+                turn next
             fork test, is-equal(arm/label, 'true')
               hold
                 fork test, saw-true
@@ -5050,21 +5237,31 @@ task check-match
                     fork test, not(and(bool-returning, is-guarded-arm(arm)))
                       hold
                         save covered-true, true
-            fork test, is-equal(arm/label, 'false')
-              hold
-                fork test, saw-false
+              miss
+                fork test, is-equal(arm/label, 'false')
                   hold
-                    say-hinted st
-                      make(unexpected-node)
-                      match-span
-                      'duplicate `case false` arm in match on boolean: `false` is already handled by an earlier arm'
-                      'remove the duplicate `case false` arm'
-                  miss
-                    save saw-false, true
-                    fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                    fork test, saw-false
                       hold
-                        save covered-false, true
-          fork test, not(has-otherwise)
+                        say-hinted st
+                          make(unexpected-node)
+                          match-span
+                          'duplicate `case false` arm in match on boolean: `false` is already handled by an earlier arm'
+                          'remove the duplicate `case false` arm'
+                      miss
+                        save saw-false, true
+                        fork test, not(and(bool-returning, is-guarded-arm(arm)))
+                          hold
+                            save covered-false, true
+                  miss
+                    fork test
+                      not(or(is-equal(arm/label, 'some'), is-equal(arm/label, 'none')))
+                      hold
+                        say-hinted st
+                          make(type-mismatch)
+                          match-span
+                          '"{arm/label}" is not a boolean value'
+                          'write `case true` or `case false`'
+          fork test, and(not(has-otherwise), is-above(cleared/length, 0))
             hold
               fork test, and(covered-true, covered-false)
                 hold
@@ -5076,6 +5273,20 @@ task check-match
                         make(non-exhaustive)
                         match-span
                         'match on boolean does not unconditionally cover both `true` and `false` (guarded arm may not match)'
+                    miss
+                      save missing-bool, make list
+                      fork test, not(saw-true)
+                        hold
+                          push(missing-bool, 'true')
+                      fork test, not(saw-false)
+                        hold
+                          push(missing-bool, 'false')
+                      save missing-listed, missing-bool/join(', ')
+                      say-hinted st
+                        make(non-exhaustive)
+                        match-span
+                        'match on boolean does not cover: {missing-listed}'
+                        'add the missing case or a `miss` arm'
         case unit
           fork test, and(not(has-otherwise), is-equal(cleared/length, 0))
             hold
