@@ -201,40 +201,6 @@ task js-slice
       back ''
   back units-text(units, from, to)
 
-# JavaScript's `value.slice(start)`, and the whole text when the start is absent
-# (`slice(undefined)`)
-task cut-from
-  take units, like list, like number
-  take start, like maybe, like number
-
-  like text
-
-  mark private
-
-  sift start
-    case some
-      link at
-      back js-slice(units, at, units/length)
-    case none
-      back units-text(units, 0, units/length)
-
-# JavaScript's `value.slice(0, stop)`, and the whole text when the stop is absent
-# (`slice(0, undefined)`)
-task cut-to
-  take units, like list, like number
-  take stop, like maybe, like number
-
-  like text
-
-  mark private
-
-  sift stop
-    case some
-      link at
-      back js-slice(units, 0, at)
-    case none
-      back units-text(units, 0, units/length)
-
 # the first line break at or after `from`, or -1
 task break-after
   take units, like list, like number
@@ -434,9 +400,25 @@ task name-in
     without-head(js-trim(js-slice(units-of(line), where/start/column, end)))
   back leading-name(first)
 
+# strip a single trailing carriage return (`\r`) so CRLF lines match cleanly
+task strip-carriage-return
+  take line, like text
+
+  like text
+
+  mark private
+
+  save runes, to-runes(line)
+  fork test
+    and is-above(runes/length, 0)
+      is-equal(get(runes, subtract(runes/length, 1)), 13)
+    hold
+      back substring(line, 0, subtract(line/length, 1))
+  back line
+
 # the edit that imports `name` from `import-path`: a `find` as the first line under
-# an existing `load` of that module,
-# else a new load block at the top of the file
+# an existing `load` of that module, else a new load block at the top of the file
+# (preserving any leading `#!` shebang on line 0)
 task import-edit
   take value, like text
   take import-path, like text
@@ -444,25 +426,57 @@ task import-edit
 
   like edit
 
-  save lines, split(value, '\n')
+  save line-break, line-break-text()
+  save lines, split(value, line-break)
   save found, -1
 
   walk lines
-    take one
+    take raw-line
     take index
+    save cleaned, strip-carriage-return(raw-line)
     fork test
-      or is-equal(one, 'load {import-path}')
-        starts-with(one, 'load {import-path} ')
+      or is-equal(cleaned, 'load {import-path}')
+        starts-with(cleaned, 'load {import-path} ')
       hold
         save found, index
         halt
   save line, 0
-  save inserted, 'load {import-path}\n  find {name}\n\n'
+  save column, 0
+  save inserted, 'load {import-path}{line-break}  find {name}{line-break}{line-break}'
 
   fork test, is-minimum(found, 0)
     hold
-      save line, add(found, 1)
-      save inserted, '  find {name}\n'
+      save next-line, add(found, 1)
+      fork test, is-below(next-line, lines/length)
+        hold
+          save line, next-line
+          save column, 0
+          save inserted, '  find {name}{line-break}'
+        miss
+          save line, found
+          save column, units-of(get(lines, found))/length
+          save inserted, '{line-break}  find {name}'
+    miss
+      fork test
+        and is-above(lines/length, 0)
+          starts-with(get(lines, 0), '#!')
+        hold
+          fork test, is-above(lines/length, 1)
+            hold
+              save line, 1
+              save column, 0
+              save second-cleaned, strip-carriage-return(get(lines, 1))
+              fork test, is-equal(second-cleaned/length, 0)
+                hold
+                  save inserted, 'load {import-path}{line-break}  find {name}{line-break}'
+                miss
+                  save inserted
+                    'load {import-path}{line-break}  find {name}{line-break}{line-break}'
+            miss
+              save line, 0
+              save column, units-of(get(lines, 0))/length
+              save inserted
+                '{line-break}load {import-path}{line-break}  find {name}{line-break}'
   back
     make edit
       bind span
@@ -470,11 +484,11 @@ task import-edit
           bind start
             make position
               bind line, line
-              bind column, 0
+              bind column, column
           bind end
             make position
               bind line, line
-              bind column, 0
+              bind column, column
       bind text, inserted
       bind was, ''
 
@@ -689,6 +703,33 @@ task stale-edit
         back make some, change
   back make none
 
+# an edit with validated UTF-16 start and end offsets against the original source
+form positioned-edit
+  link start-offset, like number
+  link end-offset, like number
+  link replacement-text, like text
+
+# the first edit within a single fix that overlaps an earlier edit in that same fix, or none
+task self-clashing-edit
+  take one, like fix
+
+  like maybe, like edit
+
+  mark private
+
+  save seen, like list, like edit
+    make list
+
+  walk one/edits
+    take change
+    walk seen
+      take earlier
+      fork test, overlaps(change/span, earlier/span)
+        hold
+          back make some, change
+    push(seen, change)
+  back make none
+
 # the first edit of a fix that overlaps an edit already taken, or none
 task clashing-edit
   take one, like fix
@@ -717,43 +758,80 @@ task place-of
 
   back '{add(where/start/line, 1)}:{add(where/start/column, 1)}'
 
-# the taken edits from the end of the text back, two at one place in the order they
-# were taken
-task from-the-end
-  take taken, like list, like edit
+# resolve an edit's span to validated UTF-16 offsets against `units`, or none if out of bounds
+task resolve-positioned-edit
+  take units, like list, like number
+  take change, like edit
 
-  like list, like edit
+  like maybe, like positioned-edit
 
   mark private
 
-  # typed where they are made: an element read off an untyped empty list is the
-  # gradual unknown (seam decision 002)
-  save ordered, like list, like edit
+  save start-option
+    offset-of(units, change/span/start/line, change/span/start/column)
+  save end-option
+    offset-of(units, change/span/end/line, change/span/end/column)
+
+  sift start-option
+    case some
+      link start-offset
+      sift end-option
+        case some
+          link end-offset
+          fork test
+            and is-minimum(start-offset, 0)
+              and(is-maximum(start-offset, end-offset), is-maximum(end-offset, units/length))
+            hold
+              save built
+                make positioned-edit
+                  bind start-offset, start-offset
+                  bind end-offset, end-offset
+                  bind replacement-text, change/text
+              back make some, built
+          back make none
+        case none
+          back make none
+    case none
+      back make none
+
+# order positioned edits from the end of the text back (descending `start-offset`,
+# then descending `end-offset`), so applying each splice never shifts earlier offsets
+task order-positioned-edits
+  take entries, like list, like positioned-edit
+
+  like list, like positioned-edit
+
+  mark private
+
+  save ordered, like list, like positioned-edit
     make list
-  walk taken
-    take change
-    save placed, like list, like edit
+  walk entries
+    take entry
+    save placed, like list, like positioned-edit
       make list
-    save done, false
+    save inserted-entry, false
     walk ordered
       take other
-      fork test
-        and(is-equal(done, false), is-before(other/span/start, change/span/start))
+      save comes-before
+        or is-above(entry/start-offset, other/start-offset)
+          and is-equal(entry/start-offset, other/start-offset)
+            is-above(entry/end-offset, other/end-offset)
+      fork test, and(is-equal(inserted-entry, false), comes-before)
         hold
-          push(placed, change)
-          save done, true
+          push(placed, entry)
+          save inserted-entry, true
       push(placed, other)
-    fork test, is-equal(done, false)
+    fork test, is-equal(inserted-entry, false)
       hold
-        push(placed, change)
+        push(placed, entry)
     save ordered, placed
   back ordered
 
 # Apply fixes to a text. Every edit of a fix lands or none does: a fix whose edit no
-# longer finds its `was`, or that
-# overlaps an edit already taken, is refused whole and named. Edits are written from
-# the end of the text back, so an
-# earlier one's offsets stay true
+# longer finds its `was`, contains intra-fix overlapping edits, or overlaps an edit
+# already taken is refused whole and named. Offsets are validated once against the
+# original text and spliced from the end back so earlier offsets stay exact and an
+# invalid span can never corrupt or duplicate the file.
 task apply-fixes
   take value, like text
   take fixes, like list, like fix
@@ -763,6 +841,8 @@ task apply-fixes
   save applied, make list
   save refused, make list
   save taken, make list
+  save positioned, like list, like positioned-edit
+    make list
   save units, units-of(value)
 
   walk fixes
@@ -777,29 +857,64 @@ task apply-fixes
               'the text at {place-of(stale/span)} is no longer "{stale/was}"'
         push(refused, refusal-of)
       case none
-        sift clashing-edit(one, taken)
+        sift self-clashing-edit(one)
           case some
-            link clash
+            link self-clash
             save refusal-of
               make refusal
                 bind fix, one
                 bind reason
-                  'it changes text another fix already changes, at {place-of(clash/span)}'
+                  'it contains overlapping edits at {place-of(self-clash/span)}'
             push(refused, refusal-of)
           case none
-            push(applied, one)
-            walk one/edits
-              take change
-              push(taken, change)
+            sift clashing-edit(one, taken)
+              case some
+                link clash
+                save refusal-of
+                  make refusal
+                    bind fix, one
+                    bind reason
+                      'it changes text another fix already changes, at {place-of(clash/span)}'
+                push(refused, refusal-of)
+              case none
+                save batch, like list, like positioned-edit
+                  make list
+                save batch-valid, true
+                walk one/edits
+                  take change
+                  sift resolve-positioned-edit(units, change)
+                    case some
+                      link resolved-entry
+                      push(batch, resolved-entry)
+                    case none
+                      save batch-valid, false
+                fork test, batch-valid
+                  hold
+                    push(applied, one)
+                    walk one/edits
+                      take change
+                      push(taken, change)
+                    walk batch
+                      take resolved-entry
+                      push(positioned, resolved-entry)
+                  miss
+                    save refusal-of
+                      make refusal
+                        bind fix, one
+                        bind reason, 'an edit span is outside the file bounds'
+                    push(refused, refusal-of)
   save out, value
 
-  walk from-the-end(taken)
-    take change
+  walk order-positioned-edits(positioned)
+    take entry
     save out-units, units-of(out)
-    save start
-      offset-of(out-units, change/span/start/line, change/span/start/column)
-    save end, offset-of(out-units, change/span/end/line, change/span/end/column)
-    save out, '{cut-to(out-units, start)}{change/text}{cut-from(out-units, end)}'
+    fork test
+      and is-minimum(entry/start-offset, 0)
+        and(is-maximum(entry/start-offset, entry/end-offset), is-maximum(entry/end-offset, out-units/length))
+      hold
+        save prefix, js-slice(out-units, 0, entry/start-offset)
+        save suffix, js-slice(out-units, entry/end-offset, out-units/length)
+        save out, '{prefix}{entry/replacement-text}{suffix}'
   back
     make fixed-text
       bind text, out
