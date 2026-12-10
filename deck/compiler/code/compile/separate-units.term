@@ -147,6 +147,7 @@ load ./cache-store
   find hash-fields
   find text-hashes
   find content-hash
+  find canonical-content-hash
 
 load ../check/unfolding
   find scope-locator
@@ -469,6 +470,10 @@ form separate-given
       like hash
         like text
         like text
+  # when true, source maps are requested so canonical trivia-free cutoff is disabled
+  # and exact raw source positions are preserved
+  link source-map, like boolean
+    need false
 
 # THE RUN'S STATE, made by the face and passed down as compile/program-driver.tree's
 # `driver-state` is: the linear
@@ -1234,6 +1239,121 @@ task key-as
     push(fields, one)
   back hash-fields(fields)
 
+# whether canonical trivia-free cutoff is permitted for this run: disabled whenever
+# source maps are requested (explicit flag or in switch-key) so emitted positions
+# always match exact raw source line numbers
+task canonical-allowed
+  take run, like separate-run
+
+  like boolean
+
+  mark private
+
+  save given, run/given
+
+  fork test, given/source-map
+    hold
+      back false
+  save switch-key, given/switch-key
+  back not(contains(switch-key(), 'source-map'))
+
+# whether a unit answer has zero diagnostics (no refusal errors and no warnings):
+# only clean answers may be stored or reused under canonical trivia-free keys so
+# diagnostic line numbers are never stale
+task is-clean-answer
+  take answer, like unit-answer
+
+  like boolean
+
+  mark private
+
+  sift answer/refused
+    case some
+      back false
+    case none
+      save nothing, 0
+  sift answer/build
+    case some
+      link built
+      back is-equal(built/warnings/length, 0)
+    case none
+      back false
+
+# a file's canonical trivia-free part of the key: portable path plus canonical hash
+task file-part-canonical
+  take run, like separate-run
+  take file, like text
+
+  like text
+
+  mark private
+
+  save unit, get-or-default(run/by-file, file, run/source)
+  back '{portable-write(run/portable, file)}@{canonical-content-hash(run/given/state/hashes, unit/text)}'
+
+# the unit's own key using canonical trivia-free hashes of its source files
+task own-key-canonical
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+
+  like list, like text
+
+  mark private
+
+  save given, run/given
+  save switch-key, given/switch-key
+  save out, make list
+  push(out, 'separate-canon')
+
+  fork test, state/uses-templates
+    hold
+      push(out, run/template-set/template-key)
+    miss
+      push(out, '')
+  push(out, given/env)
+
+  fork test, is-equal(checked-as, state/as-import)
+    hold
+      push(out, '')
+    miss
+      push(out, 'entry:{portable-write(run/portable, checked-as)}')
+  push(out, switch-key())
+
+  fork test, get(run/under-proof, state/at)
+    hold
+      push(out, 'bodies')
+    miss
+      push(out, '')
+  save file-entries, make list
+
+  walk state/files
+    take file
+    save mine, file-part-canonical(run, file)
+    push(file-entries, '{mine}{read-part(run, file)}')
+  walk sort(file-entries, from-texts)
+    take entry-part
+    push(out, entry-part)
+  back out
+
+# the run's canonical surface key: own canonical content plus reached surface
+task key-as-canonical
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+
+  like text
+
+  mark private
+
+  save fields, own-key-canonical(run, state, checked-as)
+  push(fields, slugs-field(run, reach-sorted(run, state/at)))
+
+  walk state/dep-hashes
+    take one
+    push(fields, one)
+  back hash-fields(fields)
+
 # ---- the import names in the key (item term-self-host-001-1374, resolving 1366)
 # ----
 #
@@ -1581,6 +1701,40 @@ task named-key-of
       back cached-name-key('surface:{surface-key}', job-of(run, state, checked-as))
   back named-key-as(run, state, checked-as)
 
+# the canonical name key: same dependency definitions as `named-key-as`, combined
+# with the unit's canonical trivia-free own key
+task named-key-canonical-as
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+
+  like text
+
+  mark private
+
+  save used, used-of(run, state)
+  index-names(run, state/at)
+
+  save sees
+    like hash
+      like number
+      like number
+    make hash
+  walk reach-sorted(run, state/at)
+    take d
+    save sees/{d}, get-or-default(run/rank, d, 0)
+  save fields, make list
+  push(fields, 'names-canon')
+
+  walk own-key-canonical(run, state, checked-as)
+    take one
+    push(fields, one)
+  walk names-reached-indexed(run/name-index, run/unit-defs, sees, used, 1000000)
+    take one
+    push(fields, one)
+  push(fields, slugs-field(run, units-named(run, state, used)))
+  back hash-fields(fields)
+
 # ---- the trace in the key (decision 103 item 4) ----
 #
 # ONE KEY, ONE ANSWER: a unit's answer is stored under its name key plus the sorted
@@ -1769,14 +1923,202 @@ task stored-by-trace
     case none
       back make none
 
+# a canonical trivia-free hit decoded and verified to be diagnostic-free
+form canonical-hit
+  link named, like text
+  link stored, like text
+  link answer, like unit-answer
+
+# fast canonical lookup: reads `surface-canon:<canon-key>` and resolves the unit
+# without milling or parsing when only comments or formatting changed
+task try-canonical-fast
+  take run, like separate-run
+  take state, like unit-state
+  take canon-key, like text
+  take job, like unit-job
+
+  like maybe, like canonical-hit
+
+  mark private
+
+  save given, run/given
+  save cached-read, given/cached-read
+  save restore, given/restore
+
+  sift cached-read('trace', 'surface-canon:{canon-key}', job)
+    case some
+      link canon-named
+      sift stored-by-trace(run, state, canon-named, job)
+        case some
+          link held
+          sift restore(portable-read(run/portable, held))
+            case some
+              link ans
+              fork test, is-clean-answer(ans)
+                hold
+                  back
+                    make some
+                      make canonical-hit
+                        bind named, canon-named
+                        bind stored, held
+                        bind answer, ans
+            case none
+              save nothing, 0
+        case none
+          save nothing, 0
+    case none
+      save nothing, 0
+  back make none
+
+# name-level canonical lookup: used when an unrelated dependency changed alongside
+# a comment or formatting edit (reuses `state/used` already computed for raw name key)
+task try-canonical-named
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+  take canon-key, like text
+  take job, like unit-job
+
+  like maybe, like canonical-hit
+
+  mark private
+
+  save given, run/given
+  save cached-write, given/cached-write
+  save restore, given/restore
+  save canon-named, named-key-canonical-as(run, state, checked-as)
+
+  sift stored-by-trace(run, state, canon-named, job)
+    case some
+      link held
+      sift restore(portable-read(run/portable, held))
+        case some
+          link ans
+          fork test, is-clean-answer(ans)
+            hold
+              cached-write('trace', 'surface-canon:{canon-key}', job, canon-named)
+              back
+                make some
+                  make canonical-hit
+                    bind named, canon-named
+                    bind stored, held
+                    bind answer, ans
+        case none
+          save nothing, 0
+    case none
+      save nothing, 0
+  back make none
+
+# write canonical trivia-free index entries for a clean unit build so future
+# comment-only or formatting edits reuse it without milling, checking, or emitting.
+# Never writes refused units or units with warnings so diagnostic line numbers
+# remain exact.
+task write-canonical-entries
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+  take canon-key, like text
+  take job, like unit-job
+  take stored, like text
+
+  like boolean
+
+  mark private
+
+  sift state/built-answer
+    case some
+      link built
+      fork test, not(is-clean-answer(built))
+        hold
+          back false
+      save given, run/given
+      save cached-write, given/cached-write
+      save canon-named, named-key-canonical-as(run, state, checked-as)
+      save trace, state/trace
+      sift traced-key(run, state, canon-named, trace)
+        case some
+          link canon-traced
+          cached-write('unit', canon-traced, job, stored)
+        case none
+          save nothing, 0
+      cached-write('trace', 'trace:{canon-named}', job, pointer-text(run, trace))
+      cached-write('trace', 'surface-canon:{canon-key}', job, canon-named)
+      back true
+    case none
+      back false
+
+# verify a canonical cache hit under `TERM_CACHE_VERIFY=hits`: rebuilds from scratch
+# and verifies the fresh build is also clean, has identical `interface-hash`,
+# identical emitted file set, and identical trace pointer (stub spans may shift by
+# comment/blank lines, which do not affect clean semantics or downstream keys)
+task verify-canonical-hit
+  take run, like separate-run
+  take state, like unit-state
+  take checked-as, like text
+  take canon-named, like text
+  take cached, like unit-answer
+  take job, like unit-job
+
+  like boolean
+
+  mark private
+
+  save given, run/given
+  save fresh, make-unit(run, state, checked-as)
+
+  fork test, not(is-clean-answer(fresh))
+    hold
+      verify-same 'hits canonical-clean', state/label, 'clean', 'dirty'
+  sift cached/build
+    case some
+      link cached-build
+      sift fresh/build
+        case some
+          link fresh-build
+          verify-same 'hits canonical-interface'
+            state/label
+            cached-build/interface-hash
+            fresh-build/interface-hash
+          save cached-files, make list
+          walk cached-build/files
+            take f
+            push(cached-files, portable-write(run/portable, f/file))
+          save fresh-files, make list
+          walk fresh-build/files
+            take f
+            push(fresh-files, portable-write(run/portable, f/file))
+          verify-same 'hits canonical-files'
+            state/label
+            join(sort(cached-files, from-texts), '\n')
+            join(sort(fresh-files, from-texts), '\n')
+        case none
+          verify-same 'hits canonical-clean', state/label, 'built', 'none'
+    case none
+      verify-same 'hits canonical-clean', state/label, 'built', 'none'
+  save cached-read, given/cached-read
+
+  sift cached-read('trace', 'trace:{canon-named}', job)
+    case some
+      link pointer
+      verify-same 'hits trace'
+        state/label
+        pointer
+        pointer-text(run, state/trace)
+    case none
+      save nothing, 0
+  back true
+
 # the unit built, its answer written under the key its trace makes, and the pointer
-# to that trace. A locator the run
-# cannot resolve keeps the pointer, whose next read is a miss: the same build again,
-# never a wrong answer
+# to that trace. When canonical cutoff is enabled and the built answer has zero
+# diagnostics, also writes canonical trivia-free entries first (so dirty-file `held`
+# retains the raw entry while clean files persist both).
 task stored-after-build
   take run, like separate-run
   take state, like unit-state
   take named, like text
+  take canon-key, like text
+  take allow-canon, like boolean
+  take checked-as, like text
   take job, like unit-job
 
   like text
@@ -1789,6 +2131,9 @@ task stored-after-build
   save stored, cached-built(job)
   save trace, state/trace
 
+  fork test, allow-canon
+    hold
+      write-canonical-entries(run, state, checked-as, canon-key, job, stored)
   sift traced-key(run, state, named, trace)
     case some
       link key
@@ -2497,7 +2842,8 @@ task take-built-answer
   back found
 
 # the unit checked as `checked-as`: this run's answer first, then the cache (memory,
-# then disk), then a build
+# then disk; raw key first, then canonical trivia-free key for clean units when
+# source maps are off), then a build
 task answer-unit
   take run, like separate-run
   take state, like unit-state
@@ -2510,12 +2856,28 @@ task answer-unit
   save given, run/given
   save state/answering, checked-as
   save key, key-as(run, state, checked-as)
+  save allow-canon, canonical-allowed(run)
+  save canon-key, ''
   save found, make none
 
   fork test, and(given/has-units, given/units/has(key))
     hold
       save memo-held, given/units/get(key)
       save found, make some, memo-held
+  fork test, and(given/has-units, allow-canon)
+    hold
+      sift found
+        case none
+          save canon-key, key-as-canonical(run, state, checked-as)
+          save canon-memo-key, 'canon:{canon-key}'
+          fork test, given/units/has(canon-memo-key)
+            hold
+              save memo-held, given/units/get(canon-memo-key)
+              fork test, is-clean-answer(memo-held)
+                hold
+                  save found, make some, memo-held
+        case some
+          save nothing, 0
   save answer, refused-unit(make list)
 
   sift found
@@ -2530,52 +2892,121 @@ task answer-unit
           save ran-before, state/ran
           save state/ran, false
           save state/built-answer, make none
-          save named, named-key-of(run, state, checked-as, key)
           save job, job-of(run, state, checked-as)
-          save stored, ''
-          sift stored-by-trace(run, state, named, job)
-            case some
-              link held
-              save stored, held
-              save answer, from-store(run, state, stored)
-            case none
-              save stored, stored-after-build(run, state, named, job)
-              sift take-built-answer(state)
-                case some
-                  link fresh
-                  save answer, fresh
-                case none
-                  save answer, from-store(run, state, stored)
-          save hit, not(state/ran)
-          save state/ran, or(ran-before, state/ran)
-          # `hits`: a stored answer built again from nothing must be the bytes the
-          # store held (rustc's verify-ich), and
-          # must consult what the key that found it says it consulted: a consult the
-          # pointer lacks is a dependency the
-          # key missed
+          save cached-read, given/cached-read
           save verify-hit, given/verify-hit
-          fork test, and(hit, verify-hit(named))
-            hold
-              save store, given/store
-              verify-same 'hits'
-                state/label
-                stored
-                portable-write(run/portable, store(make-unit(run, state, checked-as)))
-              save cached-read, given/cached-read
-              sift cached-read('trace', 'trace:{named}', job)
+          save resolved, false
+          save hit-canonical, false
+          save hit-named, ''
+          save stored, ''
+          # Step A: raw surface fast path (unchanged file, zero mill, zero canonical hash)
+          sift cached-read('name', 'surface:{key}', job)
+            case some
+              link raw-named
+              sift stored-by-trace(run, state, raw-named, job)
                 case some
-                  link pointer
-                  verify-same 'hits trace'
-                    state/label
-                    pointer
-                    pointer-text(run, state/trace)
+                  link held
+                  save stored, held
+                  save hit-named, raw-named
+                  save answer, from-store(run, state, stored)
+                  save resolved, true
                 case none
                   save nothing, 0
+            case none
+              save nothing, 0
+          # Step B: canonical surface fast path (comment/formatting edit on clean unit,
+          # zero mill, zero parse, zero typecheck, zero proof, zero emit)
+          fork test, and(not(resolved), allow-canon)
+            hold
+              fork test, is-equal(canon-key, '')
+                hold
+                  save canon-key, key-as-canonical(run, state, checked-as)
+              sift try-canonical-fast(run, state, canon-key, job)
+                case some
+                  link chit
+                  save stored, chit/stored
+                  save hit-named, chit/named
+                  save answer, chit/answer
+                  save hit-canonical, true
+                  save resolved, true
+                case none
+                  save nothing, 0
+          # Steps C-E: raw name-level lookup, canonical name-level lookup, then build
+          fork test, not(resolved)
+            hold
+              save named, named-key-of(run, state, checked-as, key)
+              sift stored-by-trace(run, state, named, job)
+                case some
+                  link held
+                  save stored, held
+                  save hit-named, named
+                  save answer, from-store(run, state, stored)
+                case none
+                  save canon-hit-found, false
+                  fork test, allow-canon
+                    hold
+                      fork test, is-equal(canon-key, '')
+                        hold
+                          save canon-key, key-as-canonical(run, state, checked-as)
+                      sift try-canonical-named(run, state, checked-as, canon-key, job)
+                        case some
+                          link chit
+                          save stored, chit/stored
+                          save hit-named, chit/named
+                          save answer, chit/answer
+                          save hit-canonical, true
+                          save canon-hit-found, true
+                        case none
+                          save nothing, 0
+                  fork test, not(canon-hit-found)
+                    hold
+                      fork test, and(allow-canon, is-equal(canon-key, ''))
+                        hold
+                          save canon-key, key-as-canonical(run, state, checked-as)
+                      save stored, stored-after-build(run, state, named, canon-key, allow-canon, checked-as, job)
+                      save hit-named, named
+                      sift take-built-answer(state)
+                        case some
+                          link fresh
+                          save answer, fresh
+                        case none
+                          save answer, from-store(run, state, stored)
+          save hit, not(state/ran)
+          save state/ran, or(ran-before, state/ran)
+          # `hits`: a stored answer built again from nothing must match (byte-for-byte
+          # on raw hits; clean + interface-hash + file set + trace on canonical hits)
+          fork test, and(hit, verify-hit(hit-named))
+            hold
+              fork test, hit-canonical
+                hold
+                  verify-canonical-hit(run, state, checked-as, hit-named, answer, job)
+                miss
+                  save store, given/store
+                  verify-same 'hits'
+                    state/label
+                    stored
+                    portable-write(run/portable, store(make-unit(run, state, checked-as)))
+                  sift cached-read('trace', 'trace:{hit-named}', job)
+                    case some
+                      link pointer
+                      verify-same 'hits trace'
+                        state/label
+                        pointer
+                        pointer-text(run, state/trace)
+                    case none
+                      save nothing, 0
         miss
           save answer, built-now(run, state, checked-as)
   fork test, given/has-units
     hold
       save given/units/{key}, answer
+      fork test, and(allow-canon, is-clean-answer(answer))
+        hold
+          fork test, is-equal(canon-key, '')
+            hold
+              save canon-key, key-as-canonical(run, state, checked-as)
+          save canon-memo-key, 'canon:{canon-key}'
+          save given/units/{canon-memo-key}, answer
   back answer
 
 # ---- the jobs the cache runs on a miss ----

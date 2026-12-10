@@ -84,7 +84,6 @@ load @term/base/path
 load @term/base/file/blocking
   find read, name read-whole
   find exists, name path-exists
-  find write-path
 
 load @term/base/file/create
   find make-folder
@@ -164,22 +163,32 @@ load ../build/deck-finding
   find make-deck-finder
 
 load ../build/project-compiling
-  find compile-in-project-for
+  find build-request
 
 load ../build/project-search
   find running-stdlib-base
 
+load ../cache/compile-store
+  find process-cache
+
+load ../cache/node-compile-cache
+  find compile-cache-state
+  find compile-cache-clean
+
 load @term/compiler/compile/program-entry
   find compile-result
+  find compile-text
   find emit-typescript
 
 # the native build: the native lane's port of native-build.ts
 # (work/native/building.tree), where it was docked until
-# term-cli-in-term-0069. A task of this file is named build-native too, so the
-# port's is found under a name of its own
+# term-cli-in-term-0069
 load ../native/building
-  find build-native, name native-building
-  find build-through-rust
+  find build-native-typed
+  find native-build-ask
+  find build-through-rust-typed
+  find rust-build-ask
+  find write-text-if-changed
   find run-built
   find built
 
@@ -291,6 +300,7 @@ form emit-call-ask
   link build, like boolean
   link run, like boolean
   link main, like maybe, like text
+  link profile, like text, fall ''
 
 # what `emit-program` is asked (work/native/project.tree asks it for each program of
 # a project)
@@ -672,7 +682,8 @@ task emitted-text
       bind source, source
       bind errors, make list
 
-# the program compiled from `file` for `env` through the project's resolver
+# the program compiled from `file` for `env` through the project's resolver and
+# persistent compile cache
 task compile-entry
   take root, like text
   take file, like text
@@ -687,15 +698,20 @@ task compile-entry
   # host/ (decision 006)
   save install-root, find-project-root(path-join(find-install-root(), 'host'))
   save reader, make-role-reader(root)
+  save host-cache, process-cache(root)
 
-  back
-    compile-in-project-for
+  save request
+    build-request
       bind file, file
       bind text, text
       bind resolver, make-project-resolver(root, env, install-root)
       bind reader, reader
       bind env, env
       bind finder, make-deck-finder()
+      bind cache, compile-cache-state(host-cache)
+      bind clean, compile-cache-clean(host-cache)
+      bind memo, make none
+  back compile-text(request)
 
 # the main file's text of a program cut by module, or the empty text
 task main-source
@@ -1252,8 +1268,8 @@ task command-line
         push(parts, one)
   back join(parts, ' ')
 
-# the folder above a file made, and the text written there, raising when it could
-# not be (writeFileSync threw)
+# the folder above a file made, and the text written there only when changed,
+# preserving mtime for downstream toolchains
 task write-at
   take at, like text
   take text, like text
@@ -1263,10 +1279,7 @@ task write-at
   mark private
 
   make-folder(directory(at))
-
-  fork test, not(write-path(at, text))
-    hold
-      halt '{at} could not be written'
+  write-text-if-changed(at, text)
 
 # a file's name without `.tree`, as `basename(file, ".tree")` cuts it
 task stem-of
@@ -1424,26 +1437,16 @@ task call-through-rust
       save folder, build-folder(input)
   save built, like built
     make built, bind ok, false
-  fork test, is-given(input/main)
-    hold
-      save rust
-        make rust-ask
-          bind source, emitted/source
-          bind target, target
-          bind folder, folder
-          bind name, name
-          bind build, not(ir-only)
-          bind entry, given(input/main)
-      save built, build-through-rust(rust)
-    miss
-      save rust
-        make rust-ask
-          bind source, emitted/source
-          bind target, target
-          bind folder, folder
-          bind name, name
-          bind build, not(ir-only)
-      save built, build-through-rust(rust)
+  save rust-asked
+    make rust-build-ask
+      bind source, emitted/source
+      bind target, target
+      bind folder, folder
+      bind name, name
+      bind build, not(ir-only)
+      bind entry, given(input/main)
+      bind profile, input/profile
+  save built, build-through-rust-typed(rust-asked)
   # the IR-only folder is scratch, removed once the IR is read or the build refused
   # (term-cli-in-term-0178)
   fork test, not(built/ok)
@@ -1540,15 +1543,8 @@ task write-units
   walk pairs
     take one, like list, like text
     save at, path-join(folder, get(one, 0))
-    save fresh, not(path-exists(at))
-    fork test, not(fresh)
+    fork test, write-text-if-changed(at, get(one, 1))
       hold
-        save fresh, is-unequal(read-whole(at), get(one, 1))
-    fork test, fresh
-      hold
-        fork test, not(write-path(at, get(one, 1)))
-          hold
-            halt '{at} could not be written'
         save changed, add(changed, 1)
   save counts, make list
   push(counts, count(count-files, 'files', 'file'))
@@ -1597,11 +1593,14 @@ task call-native
     hold
       fail-usage 'There is no file to emit'
         'term make --emit <node|rust|swift|kotlin> <file.term> [--out <path>]'
-  # one file per module goes in a folder, and needs a native target
+  # one file per module goes in a folder, and needs a native target (with --out
+  # when emitting only; --compile/--run defaults to host/<target>/)
+  save wants-build, or(input/build, input/run)
   fork test
-    and(input/units, or(is-equal(target, 'node'), not(is-given(input/out))))
+    and input/units
+      or(is-equal(target, 'node'), and(not(wants-build), not(is-given(input/out))))
     hold
-      fail-usage '--units writes a native program to a folder, and needs rust, swift or kotlin and --out <folder>'
+      fail-usage '--units writes a native program to a folder, and needs rust, swift or kotlin and --out <folder> (or --compile / --run)'
         'term make --emit rust <file.term> --out <folder> --units'
   save started, now()
 
@@ -1617,14 +1616,50 @@ task call-native
   sift emitted/files
     case some
       link units
-      write-units(units, input, started)
+      fork test, wants-build
+        hold
+          build-native-units(units, input, started)
+        miss
+          write-units(units, input, started)
     case none
       save source, ended(emitted/source)
-      fork test, or(input/build, input/run)
+      fork test, wants-build
         hold
           build-native(source, input, started)
         miss
           write-source(source, target, input/out, input/root, started)
+
+# `--units` combined with `--compile` / `--run`: write each module file via
+# write-if-changed and compile incrementally with the target toolchain
+task build-native-units
+  take units, like units-emitted
+  take input, like emit-call-ask
+  take started, like number
+
+  like void
+
+  mark private
+
+  save target, input/target
+  save folder, build-folder(input)
+  save name, stem-of(given(input/file))
+
+  save asked
+    make native-build-ask
+      bind source, main-source(units)
+      bind target, target
+      bind folder, folder
+      bind name, name
+      bind entry, given(input/main)
+      bind profile, input/profile
+      bind unit-files, units/files
+      bind unit-main, units/main
+  save built, build-native-typed(asked)
+
+  fork test, not(built/ok)
+    hold
+      fail-built(read(built/reason), target)
+  finish-built(built, target, input, started)
 
 # `--build` and `--run`: the program with its main, built by its toolchain into
 # `--out` (host/<target>/ by default)
@@ -1641,26 +1676,16 @@ task build-native
   save folder, build-folder(input)
   save name, stem-of(given(input/file))
 
-  save built, like built
-    make built, bind ok, false
-  fork test, is-given(input/main)
-    hold
-      save asked
-        make native-ask
-          bind source, source
-          bind target, target
-          bind folder, folder
-          bind name, name
-          bind entry, given(input/main)
-      save built, native-building(asked)
-    miss
-      save asked
-        make native-ask
-          bind source, source
-          bind target, target
-          bind folder, folder
-          bind name, name
-      save built, native-building(asked)
+  save asked
+    make native-build-ask
+      bind source, source
+      bind target, target
+      bind folder, folder
+      bind name, name
+      bind entry, given(input/main)
+      bind profile, input/profile
+  save built, build-native-typed(asked)
+
   fork test, not(built/ok)
     hold
       fail-built(read(built/reason), target)

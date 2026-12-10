@@ -1,0 +1,281 @@
+note 'native incremental Rust build: write-if-changed, dev vs release Cargo manifests, linear unit-split, two-layer workspace runtime crate, shared target dir, and atomic binary install'
+
+load @term/base/list
+  find list
+  find get
+  find join
+
+load @term/base/text
+  find contains, name text-contains
+  find ends-with
+
+load @term/base/path
+  find join, name path-join
+
+load @term/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find stat, name path-stat
+
+load @term/base/file/create
+  find make-folder
+
+load @term/base/process/tool
+  find find-tool
+
+load @term/base/process/run
+  find run
+
+load @term/base/test/temp
+  find temp-folder
+
+load @term/base/machine
+  find read-platform
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load @term/cli/work/native/building
+  find write-text-if-changed
+  find write-text-if-changed-atomic
+  find install-binary-atomic
+  find cargo-manifest-text
+  find cargo-dev-config-text
+  find resolve-rust-profile
+  find shared-cargo-target-dir
+
+load @term/cli/work/testing/native-testing
+  find native-test-cargo-target-dir
+  find native-test-rust-profile
+
+load @term/compiler/compile/unit-split
+  find mark-unit
+  find split-units
+  find unmarked
+
+load @term/compiler/compile/rust-assemble
+  find rust-runtime-crate-source
+  find rust-runtime-crate-manifest
+  find has-rust-runtime-block
+  find strip-rust-runtime-for-crate
+
+load @term/compiler/compile/target-source
+  find file-text
+  find unit-files
+  find rust-workspace-from-source
+  find rust-workspace-from-units
+
+# ---- 1. write-text-if-changed preserves mtime on identical content ----
+test 'write-text-if-changed creates once, skips unchanged writes, and updates on change'
+  save dir, temp-folder('term-wic-')
+  save target, path-join(dir, 'main.rs')
+  save first, write-text-if-changed(target, 'fn main() \{\}\n')
+  want hold, is-equal(first, true)
+  want hold, is-equal(read-file(target), 'fn main() \{\}\n')
+
+  save mtime-before, path-stat(target)/changed
+  save second, write-text-if-changed(target, 'fn main() \{\}\n')
+  save mtime-after, path-stat(target)/changed
+  want hold, is-equal(second, false)
+  want hold, is-equal(mtime-before, mtime-after)
+
+  save third, write-text-if-changed(target, 'fn main() \{ println!("ok"); \}\n')
+  want hold, is-equal(third, true)
+  want hold, is-equal(read-file(target), 'fn main() \{ println!("ok"); \}\n')
+
+test 'write-text-if-changed-atomic creates, skips unchanged, and updates cleanly'
+  save dir, temp-folder('term-wica-')
+  save target, path-join(dir, 'lib.rs')
+  want hold, is-equal(write-text-if-changed-atomic(target, 'pub fn one() -> i64 \{ 1 \}\n'), true)
+  save stamp, path-stat(target)/changed
+  want hold, is-equal(write-text-if-changed-atomic(target, 'pub fn one() -> i64 \{ 1 \}\n'), false)
+  want hold, is-equal(path-stat(target)/changed, stamp)
+  want hold, is-equal(write-text-if-changed-atomic(target, 'pub fn one() -> i64 \{ 2 \}\n'), true)
+  want hold, is-equal(read-file(target), 'pub fn one() -> i64 \{ 2 \}\n')
+
+# ---- 2. dev vs release Cargo manifest and config generation ----
+test 'cargo-manifest-text dev profile sets opt-level 0, incremental true, 16 CGUs, debug 0, no LTO'
+  save manifest
+    cargo-manifest-text('app', 'regex = "1"', 'abort', 'thin', 'bin', 'dev', '[workspace]\n\n')
+  want hold, text-contains(manifest, '[workspace]')
+  want hold, text-contains(manifest, '[profile.dev]')
+  want hold, text-contains(manifest, 'opt-level = 0')
+  want hold, text-contains(manifest, 'lto = false')
+  want hold, text-contains(manifest, 'incremental = true')
+  want hold, text-contains(manifest, 'codegen-units = 16')
+  want hold, text-contains(manifest, 'debug = 0')
+  want hold, text-contains(manifest, 'panic = "abort"')
+  want hold, is-equal(text-contains(manifest, '[profile.release]'), false)
+  want hold, is-equal(text-contains(manifest, 'lto = "thin"'), false)
+  want hold, is-equal(text-contains(manifest, 'codegen-units = 1\n'), false)
+
+test 'cargo-manifest-text release profile keeps compact size optimization flags'
+  save manifest, cargo-manifest-text('app', 'regex = "1"', 'abort', 'thin', 'bin', 'release')
+  want hold, text-contains(manifest, '[profile.release]')
+  want hold, text-contains(manifest, 'opt-level = "s"')
+  want hold, text-contains(manifest, 'lto = "thin"')
+  want hold, text-contains(manifest, 'codegen-units = 1')
+  want hold, text-contains(manifest, 'panic = "abort"')
+  want hold, text-contains(manifest, 'strip = "symbols"')
+  want hold, is-equal(text-contains(manifest, '[profile.dev]'), false)
+
+test 'cargo-dev-config-text omits per-project remap flags so CARGO_TARGET_DIR artifacts stay shared'
+  save plain, cargo-dev-config-text('')
+  save mold, cargo-dev-config-text('mold')
+  save lld, cargo-dev-config-text('lld')
+  want hold, is-equal(text-contains(plain, '--remap-path-prefix'), false)
+  want hold, is-equal(text-contains(plain, '-oso_prefix'), false)
+  want hold, text-contains(mold, 'link-arg=-fuse-ld=mold')
+  want hold, is-equal(text-contains(mold, '--remap-path-prefix'), false)
+  want hold, text-contains(lld, 'link-arg=-fuse-ld=lld')
+
+test 'resolve-rust-profile recognizes explicit dev, debug, and release choices'
+  want hold, is-equal(resolve-rust-profile('dev'), 'dev')
+  want hold, is-equal(resolve-rust-profile('debug'), 'dev')
+  want hold, is-equal(resolve-rust-profile('release'), 'release')
+
+# ---- 3. Linear O(N) unit-split partitioning ----
+test 'split-units partitions interleaved modules linearly and collapses triple newlines'
+  save a1, mark-unit('code/alpha.term', 'fn alpha_one() -> i64 \{ 1 \}')
+  save b1, mark-unit('code/beta.term', 'fn beta_one() -> i64 \{ 2 \}')
+  save a2, mark-unit('code/alpha.term', 'fn alpha_two() -> i64 \{ 3 \}')
+  save whole, '// prelude\n\n\n\n{a1}\n\n{b1}\n\n{a2}\n\n// tail\n'
+  save cut, split-units(whole)
+  want hold, is-equal(cut/units/length, 2)
+  want hold, is-equal(get(cut/units, 0)/file, 'code/alpha.term')
+  want hold, is-equal(get(cut/units, 0)/text, 'fn alpha_one() -> i64 \{ 1 \}\n\nfn alpha_two() -> i64 \{ 3 \}\n')
+  want hold, is-equal(get(cut/units, 1)/file, 'code/beta.term')
+  want hold, is-equal(get(cut/units, 1)/text, 'fn beta_one() -> i64 \{ 2 \}\n')
+  want hold, is-equal(text-contains(cut/shared, '\n\n\n'), false)
+  want hold, text-contains(cut/shared, '// prelude')
+  want hold, text-contains(cut/shared, '// tail')
+  want hold, is-equal(text-contains(unmarked(whole), 'fn alpha_two'), true)
+
+test 'split-units handles many modules and statements cleanly'
+  save chunks, make list
+  chunks/push('// shared head')
+  save i, 0
+  walk test
+    hook test, is-below(i, 120)
+    hook hold
+      save mod-id, modulo(i, 15)
+      chunks/push(mark-unit('code/mod-{mod-id}.term', 'fn f_{i}() -> i64 \{ {i} \}'))
+      save i, add(i, 1)
+  save cut, split-units(join(chunks, '\n\n'))
+  want hold, is-equal(cut/units/length, 15)
+  want hold, text-contains(get(cut/units, 0)/text, 'fn f_0()')
+  want hold, text-contains(get(cut/units, 0)/text, 'fn f_105()')
+
+# ---- 4. Two-layer Rust workspace runtime crate split ----
+test 'rust-runtime-crate-source and strip-rust-runtime-for-crate separate core runtime cleanly'
+  save rt-src, rust-runtime-crate-source()
+  save rt-toml, rust-runtime-crate-manifest()
+  want hold, text-contains(rt-toml, 'name = "term_runtime"')
+  want hold, text-contains(rt-src, 'pub struct TermMap')
+  want hold, text-contains(rt-src, 'pub trait TermHash')
+  want hold, text-contains(rt-src, 'pub struct TermShared')
+  want hold, text-contains(rt-src, 'pub struct TermException')
+  want hold, text-contains(rt-src, 'pub fn term_fail(')
+  want hold, text-contains(rt-src, 'pub fn term_defect(')
+  want hold, text-contains(rt-src, 'pub fn __term_boxed')
+  want hold, is-equal(text-contains(rt-src, '__TERM_CATCHING'), false)
+
+  save sample
+    'use std::io;\n\n// __TERM_RUNTIME_START__\n\npub fn term_number(x: f64) -> String \{ x.to_string() \}\n\n// __TERM_RUNTIME_END__\n\nfn run() -> i64 \{ 42 \}\n'
+  want hold, is-equal(has-rust-runtime-block(sample), true)
+  save stripped, strip-rust-runtime-for-crate(sample)
+  want hold, text-contains(stripped, 'pub use term_runtime::*;')
+  want hold, text-contains(stripped, 'use std::io;')
+  want hold, text-contains(stripped, 'fn run() -> i64 \{ 42 \}')
+  want hold, is-equal(text-contains(stripped, 'pub fn term_number'), false)
+
+  save ws, rust-workspace-from-source(sample)
+  want hold, is-equal(ws/uses-runtime-crate, true)
+  want hold, is-equal(ws/src-files/length, 1)
+  want hold, text-contains(get(ws/src-files, 0)/text, 'pub use term_runtime::*;')
+
+  save ufiles, like list, like file-text
+    make list
+  ufiles/push(make(file-text, bind(name, 'main.rs'), bind text, '{sample}\ninclude!("u_mod.rs");\n'))
+  ufiles/push(make(file-text, bind(name, 'u_mod.rs'), bind text, 'fn helper() -> i64 \{ 7 \}\n'))
+  save uws
+    rust-workspace-from-units
+      make(unit-files, bind(main, 'main.rs'), bind files, ufiles)
+      'fn main() \{ println!("\{\}", run()); \}'
+  want hold, is-equal(uws/uses-runtime-crate, true)
+  want hold, is-equal(uws/src-files/length, 2)
+  want hold, text-contains(get(uws/src-files, 0)/text, 'pub use term_runtime::*;')
+  want hold, text-contains(get(uws/src-files, 0)/text, 'fn main()')
+  want hold, is-equal(get(uws/src-files, 1)/name, 'u_mod.rs')
+
+test 'term_runtime library crate compiles standalone and links with a stripped binary crate'
+  fork test, is-equal(find-tool('rustc'), '')
+    hold
+      skip 'rustc not installed'
+  save dir, temp-folder('term-rt-compile-')
+  save lib-rs, path-join(dir, 'lib.rs')
+  save out-rlib, path-join(dir, 'libterm_runtime.rlib')
+  write-text-if-changed(lib-rs, rust-runtime-crate-source())
+  save ran
+    run 'rustc'
+      make(list, '--edition', '2021', '--crate-type', 'lib', '--crate-name', 'term_runtime', '-o', out-rlib, lib-rs)
+  want hold, is-equal(ran/code, 0)
+  want hold, is-equal(path-exists(out-rlib), true)
+
+  save main-src
+    strip-rust-runtime-for-crate
+      '// __TERM_RUNTIME_START__\n// placeholder\n// __TERM_RUNTIME_END__\nfn main() \{\n  let mut m: TermMap<String, i64> = TermMap::new();\n  m.insert("k".to_string(), 42);\n  let s = TermShared::new(term_number(*m.get(&"k".to_string()).unwrap() as f64));\n  let err = term_fail("boom");\n  print!("\{\}:\{\}", s.borrow(), err.note);\n\}\n'
+  save main-rs, path-join(dir, 'main.rs')
+  save bin, path-join(dir, 'app')
+  write-text-if-changed(main-rs, main-src)
+  save linked
+    run 'rustc'
+      make(list, '--edition', '2021', '--extern', 'term_runtime={out-rlib}', '-o', bin, main-rs)
+  want hold, is-equal(linked/code, 0)
+  save exec, run(bin, make list)
+  want hold, is-equal(exec/code, 0)
+  want hold, is-equal(exec/output, '42:boom')
+
+# ---- 5. Shared Cargo target dir configuration ----
+test 'shared-cargo-target-dir and native-test-cargo-target-dir configure persistent shared dirs'
+  save global-dir, shared-cargo-target-dir()
+  want hold, is-above(global-dir/length, 0)
+  save work, '/tmp/sample-project/.base/@term/code/cache/test-native/rust'
+  save test-dir, native-test-cargo-target-dir(work)
+  save test-dir-ok, false
+  fork test, and(has-variable('CARGO_TARGET_DIR'), is-unequal(variable('CARGO_TARGET_DIR'), ''))
+    hold
+      save test-dir-ok, is-equal(test-dir, variable('CARGO_TARGET_DIR'))
+    miss
+      save test-dir-ok, ends-with(test-dir, '/target')
+  want hold, test-dir-ok
+  save profile-ok, false
+  fork test, and(has-variable('TERM_RUST_PROFILE'), is-equal(variable('TERM_RUST_PROFILE'), 'release'))
+    hold
+      save profile-ok, is-equal(native-test-rust-profile(), 'release')
+    miss
+      save profile-ok, is-equal(native-test-rust-profile(), 'dev')
+  want hold, profile-ok
+
+# ---- 6. Atomic binary install replaces inode cleanly ----
+test 'install-binary-atomic replaces destination with fresh inode and leaves no temp file'
+  save dir, temp-folder('term-atomic-bin-')
+  save src1, path-join(dir, 'src1')
+  save src2, path-join(dir, 'src2')
+  save dest, path-join(dir, 'out-bin')
+  write-text-if-changed(src1, 'binary-v1')
+  write-text-if-changed(src2, 'binary-v2')
+
+  install-binary-atomic(src1, dest, false)
+  want hold, is-equal(read-file(dest), 'binary-v1')
+  save inode1, path-stat(dest)/inode
+
+  install-binary-atomic(src2, dest, false)
+  want hold, is-equal(read-file(dest), 'binary-v2')
+  save inode2, path-stat(dest)/inode
+  save inode-ok, true
+  fork test, is-unequal(read-platform(), 'win32')
+    hold
+      save inode-ok, is-unequal(inode1, inode2)
+  want hold, inode-ok
