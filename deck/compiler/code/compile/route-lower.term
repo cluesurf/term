@@ -65,7 +65,9 @@ load ../parser/token
 
 load ../parser/tree
   find node
+  find root-node
   find parse
+  find print-tree
   find render-head
 
 load ./node
@@ -2361,6 +2363,28 @@ task cst-entry-slice
       save relative-end, subtract(lines/length, 1)
   back slice-lines(lines, relative-start, relative-end)
 
+# Render a single CST node canonically via `print-tree` with every output line
+# prefixed by `indent-prefix`. Used when reconstructing inline `dock`/`load`/`find`
+# entries so dropped sibling clauses on line 0 never leak into client output.
+task indent-printed-node
+  take node-item, like node
+  take indent-prefix, like text
+
+  like text
+
+  mark private
+
+  save printed
+    print-tree
+      make root
+        bind nodes, make list(node-item)
+  save raw-lines, split(printed, '\n')
+  save indented, make list
+  walk raw-lines
+    take line-item
+    push(indented, '{indent-prefix}{line-item}')
+  back join(indented, '\n')
+
 # Filter one nested `load <module>` entry inside a `dock` block, keeping the
 # entire multi-line entry when its module alias is reachable or filtering its
 # `find` sub-entries by reachability. Returns `''` when zero bindings are needed.
@@ -2378,47 +2402,64 @@ task filter-dock-load-entry
   fork test, is-equal(full-slice, '')
     hold
       back ''
-  save alias, load-block-alias(load-cst)
-  fork test, and(is-unequal(alias, ''), has-name(reachable, alias))
-    hold
-      back full-slice
   save first-line, cst-first-line(load-cst)
   save load-start, subtract(first-line, block-start-line)
   save head-line, get(lines, load-start)
+  save is-inline-on-dock, is-equal(first-line, block-start-line)
+  save indent-prefix, '  '
+  fork test, not(is-inline-on-dock)
+    hold
+      save indent-prefix, substring(head-line, 0, line-indent(head-line))
+  save alias, load-block-alias(load-cst)
+  fork test, and(is-unequal(alias, ''), has-name(reachable, alias))
+    hold
+      fork test, is-inline-on-dock
+        hold
+          back indent-printed-node(load-cst, indent-prefix)
+      back full-slice
   save meta-slices, make list
+  save meta-nodes, make list
   save kept-finds, make list
+  save kept-find-nodes, make list
   save total-finds, 0
+  save has-inline-find, false
+  save load-head-nodes, make list
 
   sift load-cst
     case group
       save sub-index, 0
       walk nodes
         take sub-child
-        fork test, is-minimum(sub-index, 2)
+        fork test, is-below(sub-index, 2)
           hold
+            push(load-head-nodes, sub-child)
+          miss
             sift cst-head-name(sub-child)
               case some
                 link sub-head
                 fork test, is-equal(sub-head, 'find')
                   hold
                     save total-finds, add(total-finds, 1)
+                    save find-start, subtract(cst-first-line(sub-child), block-start-line)
+                    fork test, is-maximum(find-start, load-start)
+                      hold
+                        save has-inline-find, true
                     save local-name, load-find-local-name(sub-child)
                     fork test, and(is-unequal(local-name, ''), has-name(reachable, local-name))
                       hold
-                        save find-start, subtract(cst-first-line(sub-child), block-start-line)
+                        push(kept-find-nodes, sub-child)
                         fork test, is-above(find-start, load-start)
                           hold
                             save find-slice, cst-entry-slice(lines, sub-child, block-start-line)
                             fork test, is-unequal(find-slice, '')
                               hold
                                 push(kept-finds, find-slice)
-                          miss
-                            push(kept-finds, '')
                   miss
                     fork test
                       or is-equal(sub-head, 'base')
                         or(is-equal(sub-head, 'mark'), is-equal(sub-head, 'note'))
                       hold
+                        push(meta-nodes, sub-child)
                         save meta-start, subtract(cst-first-line(sub-child), block-start-line)
                         fork test, is-above(meta-start, load-start)
                           hold
@@ -2433,12 +2474,28 @@ task filter-dock-load-entry
   fork test, is-equal(total-finds, 0)
     hold
       back ''
-  fork test, is-equal(kept-finds/length, 0)
+  fork test, is-equal(kept-find-nodes/length, 0)
     hold
       back ''
-  fork test, is-equal(kept-finds/length, total-finds)
+  fork test, and(is-equal(kept-find-nodes/length, total-finds), not(is-inline-on-dock))
     hold
       back full-slice
+  fork test, or(is-inline-on-dock, has-inline-find)
+    hold
+      save rebuilt-nodes, make list
+      walk load-head-nodes
+        take head-node
+        push(rebuilt-nodes, head-node)
+      walk meta-nodes
+        take meta-node
+        push(rebuilt-nodes, meta-node)
+      walk kept-find-nodes
+        take find-node
+        push(rebuilt-nodes, find-node)
+      save rebuilt-group
+        make group
+          bind nodes, rebuilt-nodes
+      back indent-printed-node(rebuilt-group, indent-prefix)
   save output, make list
   push(output, head-line)
   walk meta-slices
@@ -2486,7 +2543,8 @@ task filter-dock-block
         fork test, is-minimum(index, 2)
           hold
             save child-first-line, cst-first-line(child)
-            fork test, is-equal(child-first-line, block-start-line)
+            save is-inline-child, is-equal(child-first-line, block-start-line)
+            fork test, is-inline-child
               hold
                 save has-inline-child, true
             sift cst-head-name(child)
@@ -2500,11 +2558,16 @@ task filter-dock-block
                         link alias
                         fork test, and(is-unequal(alias, ''), has-name(reachable, alias))
                           hold
-                            save entry-slice, cst-entry-slice(lines, child, block-start-line)
-                            fork test, is-unequal(entry-slice, '')
+                            fork test, is-inline-child
                               hold
                                 save kept-name, true
-                                push(kept-entries, entry-slice)
+                                push(kept-entries, indent-printed-node(child, '  '))
+                              miss
+                                save entry-slice, cst-entry-slice(lines, child, block-start-line)
+                                fork test, is-unequal(entry-slice, '')
+                                  hold
+                                    save kept-name, true
+                                    push(kept-entries, entry-slice)
                       case none
                         0
                     fork test, not(kept-name)
@@ -2527,8 +2590,10 @@ task filter-dock-block
                       miss
                         fork test, or(is-equal(head, 'mark'), is-equal(head, 'note'))
                           hold
-                            fork test, is-above(child-first-line, block-start-line)
+                            fork test, is-inline-child
                               hold
+                                push(meta-entries, indent-printed-node(child, '  '))
+                              miss
                                 save meta-slice, cst-entry-slice(lines, child, block-start-line)
                                 fork test, is-unequal(meta-slice, '')
                                   hold
