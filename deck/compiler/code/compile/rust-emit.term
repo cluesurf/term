@@ -160,8 +160,18 @@ load ./rust-tables
 load ./rust-forms
   find rust-form-facts
   find emit-form
+  find emit-form-with
   find emit-mask
+  find emit-mask-with
   find emit-instance
+  find emit-instance-with
+  find is-erased-record-type
+  find is-erased-type-in
+  find is-erased-maybe-type
+  find erased-vars-of-indices
+  find is-erased-fn-param
+  find erased-vars-of-fn
+  find is-erased-function
 
 load ./backend-shapes
   find collection-call
@@ -719,6 +729,21 @@ form rust-state
     like hash
       like text
       like number
+  # zero-cost proof / Prop / mult-0 erasure state for the function currently being emitted
+  link erased-vars
+    like hash
+      like text
+      like boolean
+  link erased-masks
+    like hash
+      like text
+      like boolean
+  link erased-fn-params
+    like hash
+      like text
+      like hash
+        like number
+        like boolean
 
 # a shallow copy of an expression, at the same place: the raising instance's call
 bind rust-emit-copy-expression, take value, like expression
@@ -801,6 +826,85 @@ task new-rust-state
       bind parallel-turns, make list
       bind parallel-turn-ids, make hash
       bind parallel-slots, make hash
+      bind erased-vars, make hash
+      bind erased-masks, make hash
+      bind erased-fn-params, make hash
+
+# ---- zero-cost erasure helpers ----
+task form-erased-vars
+  take form-name, like text
+  take facts, like rust-facts
+
+  like hash
+    like text
+    like boolean
+
+  mark private
+
+  fork test, facts/inspect-forms/has(form-name)
+    hold
+      sift facts/inspect-forms/get(form-name)
+        case record-type
+          link n
+          link p
+          link indices
+          back erased-vars-of-indices(indices, facts/inspect-forms)
+        miss save nothing, 0
+  save empty, make hash
+  back empty
+
+task is-erased-form-name
+  take form-name, like text
+  take facts, like rust-facts
+
+  like boolean
+
+  mark private
+
+  fork test, facts/inspect-forms/has(form-name)
+    hold
+      back is-erased-record-type(facts/inspect-forms/get(form-name))
+  back false
+
+task is-erased-fn-param-at
+  take callee-name, like text
+  take index, like number
+  take st, like rust-state
+
+  like boolean
+
+  mark private
+
+  fork test
+    and is-unequal(callee-name, '')
+      st/erased-fn-params/has(callee-name)
+    hold
+      save fn-erased, st/erased-fn-params/get(callee-name)
+      back fn-erased/has(index)
+  back false
+
+task is-erased-call-arg
+  take callee-name, like text
+  take index, like number
+  take arg, like expression
+  take params, like list, like maybe, like type
+  take has-params, like boolean
+  take st, like rust-state
+  take facts, like rust-facts
+
+  like boolean
+
+  mark private
+
+  fork test, is-erased-fn-param-at(callee-name, index, st)
+    hold
+      back true
+  fork test, and(has-params, is-below(index, params/length))
+    hold
+      fork test, is-erased-maybe-type(get(params, index), facts/inspect-forms, st/erased-vars)
+        hold
+          back true
+  back is-erased-maybe-type(expression-type(arg), facts/inspect-forms, st/erased-vars)
 
 # ---- small helpers ----
 task has-text
@@ -5085,6 +5189,11 @@ task emit-record
               save owner-form, type-name
       fork test, is-unequal(owner-form, '')
         hold
+          # zero-cost proof erasure: constructing a case of an erased Prop/hold form emits unit
+          fork test, is-erased-form-name(owner-form, facts)
+            hold
+              back '()'
+          save owner-erased-vars, form-erased-vars(owner-form, facts)
           # read once for this case: its fields are values of their own, with no
           # later save to read a type off
           save infer-here, st/infer-free
@@ -5113,6 +5222,14 @@ task emit-record
           save fields, make list
           walk record-fields
             take field
+            fork test
+              and slot-types/has(field/name)
+                is-erased-type-in(slot-types/get(field/name), facts/inspect-forms, owner-erased-vars)
+              hold
+                turn next
+            fork test, is-erased-maybe-type(expression-type(field/value), facts/inspect-forms, st/erased-vars)
+              hold
+                turn next
             save key, '{record-name}/{field/name}'
             save value, ''
             fork test, facts/field-lists/has(key)
@@ -5181,6 +5298,11 @@ task emit-record
             push(given-names, field/name)
           walk declared-names
             take left-out
+            fork test
+              and declared-types/has(left-out)
+                is-erased-type-in(declared-types/get(left-out), facts/inspect-forms, owner-erased-vars)
+              hold
+                turn next
             fork test, not(has-text(given-names, left-out))
               hold
                 save left-type, make none
@@ -5286,6 +5408,11 @@ task emit-record
             hold
               back '{named}::{pascal(record-name)} \{ {join-texts(fields, ', ')} \}'
           back '{named}::{pascal(record-name)}'
+      # zero-cost proof erasure: constructing an erased Prop/hold struct emits unit
+      fork test, is-erased-form-name(record-name, facts)
+        hold
+          back '()'
+      save record-erased-vars, form-erased-vars(record-name, facts)
       # a field the construction leaves out takes its type's empty value, so the
       # struct is whole
       save given, make list
@@ -5299,6 +5426,9 @@ task emit-record
       save missing, make list
       walk declared-fields
         take field
+        fork test, is-erased-type-in(field/type, facts/inspect-forms, record-erased-vars)
+          hold
+            turn next
         fork test, not(has-text(given, field/name))
           hold
             save empty
@@ -5313,6 +5443,19 @@ task emit-record
       save parts, make list
       walk record-fields
         take field
+        save erased-field, false
+        walk declared-fields
+          take one
+          fork test, is-equal(one/name, field/name)
+            hold
+              fork test, is-erased-type-in(one/type, facts/inspect-forms, record-erased-vars)
+                hold
+                  save erased-field, true
+        fork test
+          or erased-field
+            is-erased-maybe-type(expression-type(field/value), facts/inspect-forms, st/erased-vars)
+          hold
+            turn next
         save value, ''
         fork test, facts/field-lists/has('{record-name}/{field/name}')
           hold
@@ -6018,6 +6161,9 @@ task emit-closure
       save param-names, make hash
       walk closure-params
         take param
+        fork test, is-erased-maybe-type(param/type, facts/inspect-forms, st/erased-vars)
+          hold
+            turn next
         save written, vname(param/name)
         save letters, collect-vars(param/type)
         fork test
@@ -6034,6 +6180,9 @@ task emit-closure
       save shadows, make list
       walk closure-params
         take param
+        fork test, is-erased-maybe-type(param/type, facts/inspect-forms, st/erased-vars)
+          hold
+            turn next
         fork test, and(mutated/has(param/name), not(st/cell-vars/has(param/name)))
           hold
             push(shadows, 'let mut {vname(param/name)} = {vname(param/name)};')
@@ -7170,12 +7319,30 @@ task emit-call
         hold
           save lending, facts/lend-params/get(callee-name)
           save has-lending, true
+      # zero-cost proof erasure: a call whose result is an erased Prop/hold type emits unit
+      fork test, is-erased-maybe-type(call-type, facts/inspect-forms, st/erased-vars)
+        hold
+          back '()'
       save plan, make call-plan, bind raw-lent, make list
       save arg-list, make list
+      save erased-args, make hash
       save shared-before, st/shared-reads
       walk call-args
         take a
         take i
+        fork test
+          is-erased-call-arg
+            callee-name
+            i
+            a
+            params
+            has-params
+            st
+            facts
+          hold
+            save erased-args/{i}, true
+            push(arg-list, '')
+            turn next
         push arg-list
           emit-argument(node, a, i, params, has-params, st, facts, plan)
       save reads-shared, is-above(st/shared-reads, shared-before)
@@ -7188,6 +7355,12 @@ task emit-call
             hook test, is-below(i, params/length)
             hook hold
               save missing, get(params, i)
+              fork test
+                or is-erased-fn-param-at(callee-name, i, st)
+                  is-erased-maybe-type(missing, facts/inspect-forms, st/erased-vars)
+                hold
+                  save i, add(i, 1)
+                  turn next
               save kind, kind-of(missing)
               fork test, or(is-equal(kind, 'unknown'), is-equal(kind, ''))
                 hold
@@ -7215,6 +7388,9 @@ task emit-call
         hold
           walk lending/keys()
             take i
+            fork test, erased-args/has(i)
+              hold
+                turn next
             fork test, plain-at(call-args, i, plan, st, facts)
               hold
                 sift get(call-args, i)
@@ -7227,6 +7403,9 @@ task emit-call
         hold
           walk lending/keys()
             take i
+            fork test, erased-args/has(i)
+              hold
+                turn next
             fork test, not(plain-at(call-args, i, plan, st, facts))
               hold
                 save through-cell, true
@@ -7235,16 +7414,20 @@ task emit-call
               walk call-args
                 take a
                 take i
-                fork test, not(lending/has(i))
+                fork test, or(erased-args/has(i), lending/has(i))
                   hold
-                    walk names-of-expression(a)
-                      take n
-                      fork test, has-text(plain-lent, n)
-                        hold
-                          save through-cell, true
+                    turn next
+                walk names-of-expression(a)
+                  take n
+                  fork test, has-text(plain-lent, n)
+                    hold
+                      save through-cell, true
           walk call-args
             take a
             take i
+            fork test, erased-args/has(i)
+              hold
+                turn next
             save simple, not(through-cell)
             sift a
               case variable
@@ -7307,6 +7490,10 @@ task emit-call
           save handed, make list
           walk call-args
             take a
+            take i
+            fork test, erased-args/has(i)
+              hold
+                turn next
             sift a
               case variable
                 link variable-name
@@ -7330,6 +7517,9 @@ task emit-call
           walk call-args
             take a
             take i
+            fork test, erased-args/has(i)
+              hold
+                turn next
             fork test
               and(not(is-variable(a)), contains-text(get(arg-list, i), '.borrow'))
               hold
@@ -7343,6 +7533,9 @@ task emit-call
               walk call-args
                 take a
                 take i
+                fork test, erased-args/has(i)
+                  hold
+                    turn next
                 save form, form-of(a)
                 fork test
                   not
@@ -7350,6 +7543,14 @@ task emit-call
                   hold
                     push(hoisted, 'let __lend_{i} = {get(arg-list, i)};')
                     save arg-list/{i}, '__lend_{i}'
+      save kept-args, make list
+      walk arg-list
+        take one
+        take i
+        fork test, not(erased-args/has(i))
+          hold
+            push(kept-args, one)
+      save arg-list, kept-args
       save awaited-call
         or is-in-list(st/awaited-calls, node, facts)
           or(is-async-call(call-callee, facts), function-async(expression-type(call-callee)))
@@ -8155,6 +8356,12 @@ task emit-let
       link let-mutable
       link let-span
       link let-type
+      # zero-cost proof erasure: skip dead proof/Prop/mult-0 local bindings
+      fork test
+        or is-erased-maybe-type(let-type, facts/inspect-forms, st/erased-vars)
+          is-erased-maybe-type(expression-type(let-init), facts/inspect-forms, st/erased-vars)
+        hold
+          back ''
       # a local saved under the name of a borrowed record (a field the arm binds by
       # reference, a borrowed parameter) is
       # a value of its own: read as the reference, it was handed bare to a task that
@@ -8970,6 +9177,10 @@ task emit-expression-statement
   sift node
     case expression
       link expression-expr
+      # zero-cost proof erasure: skip standalone dead proof expressions
+      fork test, is-erased-maybe-type(expression-type(expression-expr), facts/inspect-forms, st/erased-vars)
+        hold
+          back ''
       sift expression-expr
         case call
           link call-callee
@@ -11431,6 +11642,22 @@ task emit-match
       link match-exception-arms
       link match-closed
       link match-type-arms
+      # zero-cost proof erasure: subsingleton / empty-Prop elimination on an erased subject
+      fork test, is-erased-maybe-type(expression-type(match-subject), facts/inspect-forms, st/erased-vars)
+        hold
+          fork test, is-equal(match-cases/length, 0)
+            hold
+              sift match-otherwise
+                case some
+                  link known
+                  back emit-block(known, depth, st, facts)
+                case none
+                  back 'unreachable!()'
+          fork test, is-equal(match-cases/length, 1)
+            hold
+              save only-arm, get(match-cases, 0)
+              back emit-block(only-arm/body, depth, st, facts)
+          back 'unreachable!()'
       fork test, match-type-arms
         hold
           back
@@ -12186,12 +12413,32 @@ task emit-function
       link fn-result-width
       link fn-generics
       link fn-async
+      # zero-cost proof erasure: skip rule / theorem / axiom / Prop-returning declarations
+      fork test, is-erased-function(node, facts/inspect-forms)
+        hold
+          back ''
+      save fn-erased-vars, erased-vars-of-fn(fn-generics, fn-params, facts/inspect-forms)
+      save erased-param-indices, make hash
+      walk fn-params
+        take param
+        take at
+        fork test, is-erased-fn-param(param, facts/inspect-forms, fn-erased-vars)
+          hold
+            save erased-param-indices/{at}, true
+      fork test, is-above(erased-param-indices/keys()/length, 0)
+        hold
+          save st/erased-fn-params/{fn-name}, erased-param-indices
+      save previous-erased-vars, st/erased-vars
+      save st/erased-vars, fn-erased-vars
       # the names this function binds itself shadow a module-level constant of the
       # same name
       save locals, make hash
       walk fn-params
         take param
-        locals/set(param/name, true)
+        take at
+        fork test, not(erased-param-indices/has(at))
+          hold
+            locals/set(param/name, true)
       walk let-names(fn-body)
         take name
         locals/set(name, true)
@@ -12201,11 +12448,14 @@ task emit-function
       save ids, make list
       walk fn-params
         take param
-        walk collect-vars(param/type)
-          take id
-          fork test, not(has-number(ids, id))
-            hold
-              push(ids, id)
+        take at
+        fork test, not(erased-param-indices/has(at))
+          hold
+            walk collect-vars(param/type)
+              take id
+              fork test, not(has-number(ids, id))
+                hold
+                  push(ids, id)
       walk collect-vars(fn-result)
         take id
         fork test, not(has-number(ids, id))
@@ -12217,13 +12467,19 @@ task emit-function
           bind names, make list
       walk fn-params
         take param
-        mark-keys(param/type, false, marks, facts)
+        take at
+        fork test, not(erased-param-indices/has(at))
+          hold
+            mark-keys(param/type, false, marks, facts)
       mark-keys(fn-result, false, marks, facts)
       # which declared generics actually appear in the signature
       save named-in-sig, make list
       walk fn-params
         take param
-        scan-named(param/type, named-in-sig)
+        take at
+        fork test, not(erased-param-indices/has(at))
+          hold
+            scan-named(param/type, named-in-sig)
       scan-named(fn-result, named-in-sig)
       save array-bounds, collect-array-bounds(fn-body)
       save pool, split('T U V W X Y Z A B C', ' ')
@@ -12294,7 +12550,9 @@ task emit-function
       walk fn-params
         take param
         take at
-        push(param-texts, param-text(param, at, fn-name, facts))
+        fork test, not(erased-param-indices/has(at))
+          hold
+            push(param-texts, param-text(param, at, fn-name, facts))
       save params, join-texts(param-texts, ', ')
       save previous-lent, st/lent-names
       save previous-owned, st/owned-names
@@ -12426,6 +12684,10 @@ task emit-function
       save shadows, make list
       walk fn-params
         take param
+        take at
+        fork test, erased-param-indices/has(at)
+          hold
+            turn next
         fork test, st/cell-vars/has(param/name)
           hold
             push shadows
@@ -12527,6 +12789,7 @@ task emit-function
       save st/move-args, previous-move-args
       save st/cell-vars, previous-cells
       save st/assigned-vars, previous-assigned
+      save st/erased-vars, previous-erased-vars
       facts/leave-task()
       save async-mark, ''
       fork test, fn-async
@@ -12646,13 +12909,22 @@ task emit-statement
     # a form, a mask and an instance read only the program's tables
     # (compile/rust-forms.tree)
     case record-type
-      back emit-form(node, facts/form-facts, depth)
+      back emit-form-with(node, facts/form-facts, facts/inspect-forms, depth)
     case hold
-      back '// hold: verified at compile time'
+      back ''
     case mask
-      back emit-mask(node, facts/form-facts, depth)
+      link mask-name
+      save mask-text, emit-mask-with(node, facts/form-facts, facts/inspect-forms, depth)
+      fork test, is-equal(mask-text, '')
+        hold
+          save st/erased-masks/{mask-name}, true
+      back mask-text
     case instance
-      back emit-instance(node, facts/form-facts, depth)
+      link instance-mask
+      fork test, st/erased-masks/has(instance-mask)
+        hold
+          back ''
+      back emit-instance-with(node, facts/form-facts, facts/inspect-forms, depth)
     miss back ''
 
 # the Rust element type of a literal in a `const` slice
@@ -12713,6 +12985,12 @@ task module-let
       link let-mutable
       link let-span
       link let-type
+      # zero-cost proof erasure: skip dead proof/Prop/mult-0 local bindings
+      fork test
+        or is-erased-maybe-type(let-type, facts/inspect-forms, st/erased-vars)
+          is-erased-maybe-type(expression-type(let-init), facts/inspect-forms, st/erased-vars)
+        hold
+          back ''
       save name, module-const-name(let-name)
       save given, type-or(expression-type(let-init), let-type)
       fork test, facts/scalar-consts/has(let-name)

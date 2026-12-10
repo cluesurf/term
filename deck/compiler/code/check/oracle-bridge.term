@@ -1,0 +1,1929 @@
+# UNTRUSTED ORACLE BRIDGE, STRICTLY OUTSIDE THE TRUSTED COMPUTING BASE (TCB).
+#
+# CRITICAL SOUNDNESS INVARIANT:
+#   - An oracle verdict of `unsat` or "valid" is NEVER trusted as a proof.
+#   - Every concrete counterexample MUST pass independent exact `big-integer`
+#     evaluation (`verify-counterexample`): ALL assumptions evaluate to `true`
+#     AND the goal evaluates to `false`. Zero false counterexamples.
+#   - Every candidate loop invariant (`suggest-loop-invariant`) is explicitly
+#     untrusted and MUST be replayed through Term's own certified checker
+#     (`hold-loops.term` `certify-loop-invariant` -> `proves-in` -> `certificate.term`).
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+  find trim
+  find starts-with
+  find substring
+  find contains
+
+load @term/base/text/number
+  find parse-integer
+  find read-number
+
+load @term/base/ordering
+  find ordering
+  find from-texts
+
+load @term/base/float
+  find absolute
+  find truncate
+  find is-finite
+  find to-number
+  find to-decimal
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-compare
+
+load @term/base/environment
+  find has-variable
+  find variable
+
+load ../compile/node
+  find expression
+  find statement
+  find binary-op
+  find unary-op
+  find assign-op
+
+load ./certificate
+  find linear
+  find inequality
+
+load ./eliminate
+  find at-least
+  find at-most
+  find below
+  find above
+  find proves-in
+
+load ./inequality
+  find atom-linear
+  find constant-linear
+  find add-linear
+  find scale-linear
+  find to-linear
+  find assumption-inequalities
+  find goal-inequalities
+
+load ./explain
+  find small-task
+  find print-expression
+
+load ./hold-state
+  find hold-state
+
+load ./hold-facts
+  find key-root
+  find is-state-atom
+  find length-prefix
+  find field-prefix
+  find after-prefix
+  find has-text
+  find add-text
+  find both-facts
+  find row-key
+  find exact-value
+
+load ./hold-reach
+  find hold-walk
+  find written-in-block
+  find expression-parts
+  find impure-in
+
+load ./universal
+  find hold-calls
+
+# ---- structured oracle reports & untrusted hints ----
+form counterexample-report
+  link found, like boolean
+  link verified, like boolean
+  link assignments
+    like hash
+      like text
+      like number
+  link printed, like text
+  link source, like text
+
+form invariant-candidate
+  link label, like text
+  link inequalities, like list, like inequality
+  link source, like text
+
+form oracle-hint
+  # 'counterexample', 'invariant-candidate', or 'unknown'
+  link kind, like text
+  link assignments
+    like hash
+      like text
+      like number
+  link predicate, like text
+  link inequalities, like list, like inequality
+  link reason, like text
+
+# exact evaluation value for pure-Term independent verification
+form exact-val
+  case exact-whole
+    link value, like big-integer
+  case exact-truth
+    link flag, like boolean
+  case exact-unread
+
+# optional cross-target Z3 subprocess hook, invoked ONLY when TERM_ORACLE_Z3=1
+# and strictly outside the TCB (every returned model is independently re-evaluated)
+bind run-z3-oracle, take script, like text
+  like text
+  case node
+    text '(() => \{ try \{ const cp = (process as any).getBuiltinModule ? (process as any).getBuiltinModule(\'node:child_process\') : null; if (!cp) return \'\'; const bin = process.env.TERM_Z3 || \'z3\'; const r = cp.spawnSync(bin, [\'-in\'], \{ input: $script + \'\\n(exit)\\n\', encoding: \'utf8\', timeout: 500 \}); return (r && typeof r.stdout === \'string\') ? r.stdout : \'\'; \} catch \{ return \'\'; \} \})()'
+  case browser
+    text '\'\''
+  case rust
+    role rust
+      { use std::io::Write; let bin = std::env::var("TERM_Z3").unwrap_or_else(|_| "z3".to_string()); match std::process::Command::new(bin).arg("-in").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() { Ok(mut child) => { if let Some(mut inp) = child.stdin.take() { let _ = inp.write_all(($script).as_bytes()); let _ = inp.write_all(b"\n(exit)\n"); } match child.wait_with_output() { Ok(done) => String::from_utf8_lossy(&done.stdout).into_owned(), Err(_) => String::new() } } Err(_) => String::new() } }
+  case swift
+    text '""'
+  case kotlin
+    text '""'
+
+# ---- makers & tiny helpers ----
+task empty-number-map
+  like hash
+    like text
+    like number
+
+  mark private
+
+  back make hash
+
+task empty-big-map
+  like hash
+    like text
+    like big-integer
+
+  mark private
+
+  back make hash
+
+task empty-ineqs
+  like list, like inequality
+
+  mark private
+
+  back make list
+
+task empty-texts
+  like list, like text
+
+  mark private
+
+  back make list
+
+task empty-numbers
+  like list, like number
+
+  mark private
+
+  back make list
+
+task empty-candidates
+  like list, like invariant-candidate
+
+  mark private
+
+  back make list
+
+task no-counterexample
+  like counterexample-report
+
+  back
+    make counterexample-report
+      bind found, false
+      bind verified, false
+      bind assignments, empty-number-map()
+      bind printed, ''
+      bind source, 'none'
+
+task is-safe-whole
+  take value, like float
+
+  like boolean
+
+  mark private
+
+  back
+    and is-finite(value)
+      and(is-equal(truncate(value), value), is-maximum(absolute(value), 9007199254740991.0))
+
+task is-verifiable-atom
+  take key, like text
+
+  like boolean
+
+  mark private
+
+  fork test, starts-with(key, '@poly:')
+    hold
+      back false
+  fork test, starts-with(key, '@apply:')
+    hold
+      back false
+  fork test, starts-with(key, '__')
+    hold
+      back false
+  fork test, starts-with(key, '@text:')
+    hold
+      back false
+  back true
+
+task display-key-name
+  take key, like text
+
+  like text
+
+  mark private
+
+  sift after-prefix(key, length-prefix())
+    case some
+      link path
+      back '{path}/length'
+    case none
+      sift after-prefix(key, field-prefix())
+        case some
+          link path
+          back join(split(path, '.'), '/')
+        case none
+          back key
+
+task compare-names
+  take a, like text
+  take b, like text
+
+  like ordering
+
+  mark private
+
+  back from-texts(a, b)
+
+# format an assignment deterministically as `x = 1, y = 2`
+task format-counterexample
+  take assignments
+    like hash
+      like text
+      like number
+
+  like text
+
+  save keys, empty-texts()
+
+  walk assignments/keys()
+    take k
+    push(keys, k)
+  save sorted, sort(keys, compare-names)
+  save parts, empty-texts()
+
+  walk sorted
+    take k
+    save shown, display-key-name(k)
+    save v, assignments/get(k)
+    push(parts, '{shown} = {v}')
+  back join(parts, ', ')
+
+# ---- exact pure-Term independent evaluator (zero false counterexamples) ----
+task eval-linear-exact
+  take lin, like linear
+  take env
+    like hash
+      like text
+      like big-integer
+
+  like maybe, like big-integer
+
+  fork test, not(is-safe-whole(lin/constant))
+    hold
+      back make none
+  save total, big-from-number(to-number(lin/constant))
+
+  walk lin/terms/keys()
+    take key
+    fork test, not(is-verifiable-atom(key))
+      hold
+        back make none
+    save coeff, lin/terms/get(key)
+    fork test, not(is-safe-whole(coeff))
+      hold
+        back make none
+    fork test, is-equal(coeff, 0.0)
+      hold
+        turn next
+    fork test, not(env/has(key))
+      hold
+        back make none
+    save term-val
+      big-multiply(big-from-number(to-number(coeff)), env/get(key))
+    save total, big-add(total, term-val)
+  back make some, bind value, total
+
+task eval-inequality-exact
+  take q, like inequality
+  take env
+    like hash
+      like text
+      like big-integer
+
+  like maybe, like boolean
+
+  sift eval-linear-exact(q/linear, env)
+    case none
+      back make none
+    case some
+      link total
+      save zero, big-from-number(0)
+      save cmp, big-compare(total, zero)
+      fork test, q/strict
+        hold
+          back make some, bind value, is-below(cmp, 0)
+      back make some, bind value, is-maximum(cmp, 0)
+
+task member-atom-key
+  take target, like expression
+  take field-name, like text
+
+  like maybe, like text
+
+  mark private
+
+  sift target
+    case variable
+      link root
+      fork test, is-equal(field-name, 'length')
+        hold
+          save key, '{length-prefix()}{root}'
+          back make some, bind value, key
+      save fkey, '{field-prefix()}{root}.{field-name}'
+      back make some, bind value, fkey
+    miss back make none
+
+task eval-binary-exact
+  take op, like binary-op
+  take l, like exact-val
+  take r, like exact-val
+
+  like exact-val
+
+  mark private
+
+  sift op
+    case both
+      sift l
+        case exact-truth
+          link lf
+          sift r
+            case exact-truth
+              link rf
+              back make exact-truth, bind flag, and(lf, rf)
+            miss back make exact-unread
+        miss back make exact-unread
+    case either
+      sift l
+        case exact-truth
+          link lf
+          sift r
+            case exact-truth
+              link rf
+              back make exact-truth, bind flag, or(lf, rf)
+            miss back make exact-unread
+        miss back make exact-unread
+    miss
+      sift l
+        case exact-whole
+          link a
+          sift r
+            case exact-whole
+              link b
+              save zero, big-from-number(0)
+              sift op
+                case plus
+                  back make exact-whole, bind value, big-add(a, b)
+                case minus
+                  back make exact-whole, bind value, big-subtract(a, b)
+                case times
+                  back make exact-whole, bind value, big-multiply(a, b)
+                case divide
+                  fork test, is-equal(big-compare(b, zero), 0)
+                    hold
+                      back make exact-unread
+                  fork test, is-unequal(big-compare(a/remainder(b), zero), 0)
+                    hold
+                      back make exact-unread
+                  back make exact-whole, bind value, a/divide(b)
+                case remainder
+                  fork test, is-equal(big-compare(b, zero), 0)
+                    hold
+                      back make exact-unread
+                  back make exact-whole, bind value, a/remainder(b)
+                case below
+                  back make exact-truth, bind flag, is-below(big-compare(a, b), 0)
+                case at-most
+                  back make exact-truth, bind flag, is-maximum(big-compare(a, b), 0)
+                case above
+                  back make exact-truth, bind flag, is-above(big-compare(a, b), 0)
+                case at-least
+                  back make exact-truth, bind flag, is-minimum(big-compare(a, b), 0)
+                case equal
+                  back make exact-truth, bind flag, is-equal(big-compare(a, b), 0)
+                case unequal
+                  back make exact-truth, bind flag, is-unequal(big-compare(a, b), 0)
+                miss back make exact-unread
+            miss back make exact-unread
+        miss back make exact-unread
+
+task eval-expression-exact
+  take expr, like expression
+  take env
+    like hash
+      like text
+      like big-integer
+  take small-tasks
+    like hash
+      like text
+      like small-task
+  take remaining-depth, like number
+
+  like exact-val
+
+  fork test, is-maximum(remaining-depth, 0)
+    hold
+      back make exact-unread
+
+  sift expr
+    case integer
+      link n
+      back make exact-whole, bind value, big-from-number(n)
+    case boolean
+      link flag
+      back make exact-truth, bind flag, flag
+    case variable
+      link vname
+      fork test, env/has(vname)
+        hold
+          back make exact-whole, bind value, env/get(vname)
+      back make exact-unread
+    case member
+      link m-target
+      link m-name
+      link m-index
+      sift m-index
+        case some
+          link ignored-idx
+          back make exact-unread
+        case none
+          sift member-atom-key(m-target, m-name)
+            case some
+              link key
+              fork test, env/has(key)
+                hold
+                  back make exact-whole, bind value, env/get(key)
+              back make exact-unread
+            case none
+              back make exact-unread
+    case unary
+      link uop
+      link operand
+      save v, eval-expression-exact(operand, env, small-tasks, subtract(remaining-depth, 1))
+      sift uop
+        case not
+          sift v
+            case exact-truth
+              link flag
+              back make exact-truth, bind flag, not(flag)
+            miss back make exact-unread
+        case negate
+          sift v
+            case exact-whole
+              link n
+              back make exact-whole, bind value, n/negate()
+            miss back make exact-unread
+    case binary
+      link bop
+      link left
+      link right
+      save lv, eval-expression-exact(left, env, small-tasks, subtract(remaining-depth, 1))
+      save rv, eval-expression-exact(right, env, small-tasks, subtract(remaining-depth, 1))
+      back eval-binary-exact(bop, lv, rv)
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link cname
+          fork test, and(is-equal(cname, 'increment'), is-equal(args/length, 1))
+            hold
+              sift eval-expression-exact(get(args, 0), env, small-tasks, subtract(remaining-depth, 1))
+                case exact-whole
+                  link a
+                  back make exact-whole, bind value, big-add(a, big-from-number(1))
+                miss back make exact-unread
+          fork test, and(is-equal(cname, 'decrement'), is-equal(args/length, 1))
+            hold
+              sift eval-expression-exact(get(args, 0), env, small-tasks, subtract(remaining-depth, 1))
+                case exact-whole
+                  link a
+                  back make exact-whole, bind value, big-subtract(a, big-from-number(1))
+                miss back make exact-unread
+          fork test, and(or(is-equal(cname, 'min'), is-equal(cname, 'max')), is-equal(args/length, 2))
+            hold
+              save la, eval-expression-exact(get(args, 0), env, small-tasks, subtract(remaining-depth, 1))
+              save ra, eval-expression-exact(get(args, 1), env, small-tasks, subtract(remaining-depth, 1))
+              sift la
+                case exact-whole
+                  link a
+                  sift ra
+                    case exact-whole
+                      link b
+                      save cmp, big-compare(a, b)
+                      fork test, is-equal(cname, 'min')
+                        hold
+                          fork test, is-maximum(cmp, 0)
+                            hold
+                              back make exact-whole, bind value, a
+                          back make exact-whole, bind value, b
+                      fork test, is-minimum(cmp, 0)
+                        hold
+                          back make exact-whole, bind value, a
+                      back make exact-whole, bind value, b
+                    miss back make exact-unread
+                miss back make exact-unread
+          fork test, not(small-tasks/has(cname))
+            hold
+              back make exact-unread
+          save fn, small-tasks/get(cname)
+          fork test, is-unequal(fn/params/length, args/length)
+            hold
+              back make exact-unread
+          save inner, empty-big-map()
+          save idx, 0
+          walk args
+            take arg
+            save av, eval-expression-exact(arg, env, small-tasks, subtract(remaining-depth, 1))
+            sift av
+              case exact-whole
+                link a
+                save pname, get(fn/params, idx)
+                save inner/{pname}, a
+              miss back make exact-unread
+            save idx, add(idx, 1)
+          back eval-expression-exact(fn/body, inner, small-tasks, subtract(remaining-depth, 1))
+        miss back make exact-unread
+    miss back make exact-unread
+
+task to-big-env
+  take assignment
+    like hash
+      like text
+      like number
+
+  like maybe
+    like hash
+      like text
+      like big-integer
+
+  mark private
+
+  save out, empty-big-map()
+
+  walk assignment/keys()
+    take k
+    fork test, not(is-verifiable-atom(k))
+      hold
+        back make none
+    save v, assignment/get(k)
+    fork test, not(is-safe-whole(to-decimal(v)))
+      hold
+        back make none
+    # list lengths are always non-negative
+    fork test, and(starts-with(k, length-prefix()), is-below(v, 0))
+      hold
+        back make none
+    save out/{k}, big-from-number(v)
+  back make some, bind value, out
+
+# INDEPENDENT COUNTEREXAMPLE GATEKEEPER (over inequality assumptions + expression goal):
+# Returns `true` ONLY when EVERY assumption evaluates to `true` AND `goal` evaluates
+# to `false` in exact `big-integer` arithmetic.
+task verify-counterexample
+  take assumptions, like list, like inequality
+  take goal, like expression
+  take assignment
+    like hash
+      like text
+      like number
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like boolean
+
+  sift to-big-env(assignment)
+    case none
+      back false
+    case some
+      link big-env
+      walk assumptions
+        take q
+        sift eval-inequality-exact(q, big-env)
+          case some
+            link ok
+            fork test, not(ok)
+              hold
+                back false
+          case none
+            back false
+      sift eval-expression-exact(goal, big-env, small-tasks, 24)
+        case exact-truth
+          link holds
+          back not(holds)
+        miss back false
+
+# INDEPENDENT COUNTEREXAMPLE GATEKEEPER (over expression assumptions + expression goal)
+task verify-counterexample-exprs
+  take assumptions, like list, like expression
+  take goal, like expression
+  take assignment
+    like hash
+      like text
+      like number
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like boolean
+
+  sift to-big-env(assignment)
+    case none
+      back false
+    case some
+      link big-env
+      walk assumptions
+        take a
+        sift eval-expression-exact(a, big-env, small-tasks, 24)
+          case exact-truth
+            link ok
+            fork test, not(ok)
+              hold
+                back false
+          miss back false
+      sift eval-expression-exact(goal, big-env, small-tasks, 24)
+        case exact-truth
+          link holds
+          back not(holds)
+        miss back false
+
+# ---- variable & boundary extraction for fast pure-Term counterexample search ----
+form number-bag
+  mark shared
+  link items, like list, like number
+
+task make-number-bag
+  like number-bag
+
+  mark private
+
+  back make number-bag, bind items, empty-numbers()
+
+task add-number-unique
+  take bag, like number-bag
+  take value, like number
+
+  mark private
+
+  walk bag/items
+    take existing
+    fork test, is-equal(existing, value)
+      hold
+        back
+  push(bag/items, value)
+
+task collect-expr-vars-and-consts
+  take expr, like expression
+  take vars, like list, like text
+  take consts, like number-bag
+  take remaining, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold
+      back false
+
+  sift expr
+    case integer
+      link n
+      add-number-unique(consts, n)
+      back true
+    case boolean
+      link flag
+      back true
+    case variable
+      link vname
+      add-text(vars, vname)
+      back true
+    case member
+      link m-target
+      link m-name
+      link m-index
+      sift m-index
+        case some
+          link idx-expr
+          back false
+        case none
+          sift member-atom-key(m-target, m-name)
+            case some
+              link key
+              add-text(vars, key)
+              back true
+            case none
+              back false
+    case unary
+      link uop
+      link operand
+      back collect-expr-vars-and-consts(operand, vars, consts, subtract(remaining, 1))
+    case binary
+      link bop
+      link left
+      link right
+      save lok, collect-expr-vars-and-consts(left, vars, consts, subtract(remaining, 1))
+      save rok, collect-expr-vars-and-consts(right, vars, consts, subtract(remaining, 1))
+      back and(lok, rok)
+    case call
+      link callee
+      link args
+      sift callee
+        case variable
+          link cname
+          walk args
+            take a
+            fork test, not(collect-expr-vars-and-consts(a, vars, consts, subtract(remaining, 1)))
+              hold
+                back false
+          back true
+        miss back false
+    miss back false
+
+# derive tight single-variable lower/upper bounds from linear assumptions
+form var-bounds
+  link has-lo, like boolean
+  link lo, like number
+  link has-hi, like boolean
+  link hi, like number
+
+task bounds-for-var
+  take assumptions, like list, like inequality
+  take key, like text
+
+  like var-bounds
+
+  mark private
+
+  save has-lo, false
+  save lo, 0
+  save has-hi, false
+  save hi, 0
+
+  fork test, starts-with(key, length-prefix())
+    hold
+      save has-lo, true
+      save lo, 0
+  walk assumptions
+    take q
+    fork test, is-unequal(q/linear/terms/keys()/length, 1)
+      hold
+        turn next
+    fork test, not(q/linear/terms/has(key))
+      hold
+        turn next
+    save c, q/linear/terms/get(key)
+    save k, q/linear/constant
+    fork test, or(not(is-safe-whole(c)), not(is-safe-whole(k)))
+      hold
+        turn next
+    # c * x + k <= 0 (or < 0, tightened to + 1 <= 0)
+    save eff-k, k
+    fork test, q/strict
+      hold
+        save eff-k, add(k, 1.0)
+    fork test, is-equal(c, 1.0)
+      hold
+        # x <= -eff-k
+        save bound, to-number(subtract(0.0, eff-k))
+        fork test, or(not(has-hi), is-below(bound, hi))
+          hold
+            save has-hi, true
+            save hi, bound
+    fork test, is-equal(c, -1.0)
+      hold
+        # -x + eff-k <= 0  =>  x >= eff-k
+        save bound, to-number(eff-k)
+        fork test, or(not(has-lo), is-above(bound, lo))
+          hold
+            save has-lo, true
+            save lo, bound
+  back
+    make var-bounds
+      bind has-lo, has-lo
+      bind lo, lo
+      bind has-hi, has-hi
+      bind hi, hi
+
+task fits-bounds
+  take value, like number
+  take bounds, like var-bounds
+
+  like boolean
+
+  mark private
+
+  fork test, and(bounds/has-lo, is-below(value, bounds/lo))
+    hold
+      back false
+  fork test, and(bounds/has-hi, is-above(value, bounds/hi))
+    hold
+      back false
+  back true
+
+task domain-for-var
+  take key, like text
+  take bounds, like var-bounds
+  take consts, like list, like number
+  take arity, like number
+
+  like list, like number
+
+  mark private
+
+  save out, empty-numbers()
+
+  # pinned variable: exact single value
+  fork test, and(and(bounds/has-lo, bounds/has-hi), is-equal(bounds/lo, bounds/hi))
+    hold
+      push(out, bounds/lo)
+      back out
+  save cap, 6
+
+  fork test, is-equal(arity, 1)
+    hold
+      save cap, 18
+  fork test, is-equal(arity, 2)
+    hold
+      save cap, 10
+  fork test, is-equal(arity, 3)
+    hold
+      save cap, 6
+  fork test, is-above(arity, 3)
+    hold
+      save cap, 4
+  save raw, make-number-bag()
+
+  # 1. boundary values from assumptions themselves (lo, lo+1, hi, hi-1)
+  fork test, bounds/has-lo
+    hold
+      add-number-unique(raw, bounds/lo)
+      add-number-unique(raw, add(bounds/lo, 1))
+      add-number-unique(raw, add(bounds/lo, 2))
+  fork test, bounds/has-hi
+    hold
+      add-number-unique(raw, bounds/hi)
+      add-number-unique(raw, subtract(bounds/hi, 1))
+  # 2. standard boundary values {0, 1, -1, 2, -2, 3, -3}
+  add-number-unique(raw, 0)
+  add-number-unique(raw, 1)
+  add-number-unique(raw, -1)
+  add-number-unique(raw, 2)
+  add-number-unique(raw, -2)
+  add-number-unique(raw, 3)
+  add-number-unique(raw, -3)
+  # 3. constants extracted from goal & assumptions (c, c-1, c+1)
+  walk consts
+    take c
+    add-number-unique(raw, c)
+    add-number-unique(raw, subtract(c, 1))
+    add-number-unique(raw, add(c, 1))
+  # 4. width boundaries if large constants appear
+  save large-seen, false
+
+  walk consts
+    take c
+    fork test, or(is-minimum(c, 64), is-maximum(c, -64))
+      hold
+        save large-seen, true
+  fork test, large-seen
+    hold
+      add-number-unique(raw, 127)
+      add-number-unique(raw, -128)
+      add-number-unique(raw, 255)
+      add-number-unique(raw, 256)
+  walk raw/items
+    take cand
+    fork test, is-minimum(out/length, cap)
+      hold
+        halt
+    fork test, fits-bounds(cand, bounds)
+      hold
+        push(out, cand)
+  back out
+
+task copy-assignment
+  take src
+    like hash
+      like text
+      like number
+
+  like hash
+    like text
+    like number
+
+  mark private
+
+  save out, empty-number-map()
+
+  walk src/keys()
+    take k
+    save out/{k}, src/get(k)
+  back out
+
+task search-ineq-counterexample
+  take vars, like list, like text
+  take domains, like list, like list, like number
+  take remaining, like number
+  take current
+    like hash
+      like text
+      like number
+  take assumptions, like list, like inequality
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+  take budget, like list, like number
+
+  like maybe
+    like hash
+      like text
+      like number
+
+  mark private
+
+  fork test, is-maximum(get(budget, 0), 0)
+    hold
+      back make none
+  fork test, is-maximum(remaining, 0)
+    hold
+      budget/set(0, subtract(get(budget, 0), 1))
+      fork test, verify-counterexample(assumptions, goal, current, small-tasks)
+        hold
+          back make some, bind value, copy-assignment(current)
+      back make none
+  save idx, subtract(vars/length, remaining)
+  save vname, get(vars, idx)
+
+  walk get(domains, idx)
+    take cand
+    save current/{vname}, cand
+    sift
+      search-ineq-counterexample vars
+        domains
+        subtract(remaining, 1)
+        current
+        assumptions
+        goal
+        small-tasks
+        budget
+      case some
+        link hit
+        back make some, bind value, hit
+      case none
+        turn next
+  back make none
+
+# ---- optional Z3 batched get-model fallback (strictly outside TCB!) ----
+task z3-oracle-enabled
+  like boolean
+
+  mark private
+
+  fork test, has-variable('TERM_ORACLE_Z3')
+    hold
+      back is-equal(variable('TERM_ORACLE_Z3'), '1')
+  back false
+
+task smt-num
+  take n, like number
+
+  like text
+
+  mark private
+
+  fork test, is-below(n, 0)
+    hold
+      back '(- {subtract(0, n)})'
+  back '{n}'
+
+task smt-var-name
+  take key, like text
+
+  like text
+
+  mark private
+
+  save clean, join(split(key, '@'), '_at_')
+  save clean, join(split(clean, ':'), '_')
+  back join(split(clean, '.'), '_')
+
+task smt-linear
+  take lin, like linear
+
+  like maybe, like text
+
+  mark private
+
+  fork test, not(is-safe-whole(lin/constant))
+    hold
+      back make none
+  save parts, empty-texts()
+  save k, to-number(lin/constant)
+
+  fork test, is-unequal(k, 0)
+    hold
+      push(parts, smt-num(k))
+  walk lin/terms/keys()
+    take key
+    fork test, not(is-verifiable-atom(key))
+      hold
+        back make none
+    save c, lin/terms/get(key)
+    fork test, not(is-safe-whole(c))
+      hold
+        back make none
+    save ci, to-number(c)
+    fork test, is-equal(ci, 0)
+      hold
+        turn next
+    save vn, smt-var-name(key)
+    fork test, is-equal(ci, 1)
+      hold
+        push(parts, vn)
+      miss
+        push(parts, '(* {smt-num(ci)} {vn})')
+  fork test, is-equal(parts/length, 0)
+    hold
+      back make some, bind value, '0'
+  fork test, is-equal(parts/length, 1)
+    hold
+      back make some, bind value, get(parts, 0)
+  save rendered, '(+ {join(parts, ' ')})'
+  back make some, bind value, rendered
+
+task smt-expr
+  take expr, like expression
+  take remaining, like number
+
+  like maybe, like text
+
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold
+      back make none
+  save next-rem, subtract(remaining, 1)
+
+  sift expr
+    case integer
+      link n
+      back make some, bind value, smt-num(n)
+    case boolean
+      link flag
+      fork test, flag
+        hold
+          back make some, bind value, 'true'
+      back make some, bind value, 'false'
+    case variable
+      link vname
+      back make some, bind value, smt-var-name(vname)
+    case member
+      link m-target
+      link m-name
+      link m-index
+      sift m-index
+        case some
+          link ignored-idx
+          back make none
+        case none
+          sift member-atom-key(m-target, m-name)
+            case some
+              link key
+              back make some, bind value, smt-var-name(key)
+            case none
+              back make none
+    case unary
+      link uop
+      link operand
+      sift smt-expr(operand, next-rem)
+        case none
+          back make none
+        case some
+          link inner
+          sift uop
+            case not
+              save txt, '(not {inner})'
+              back make some, bind value, txt
+            case negate
+              save txt, '(- {inner})'
+              back make some, bind value, txt
+    case binary
+      link bop
+      link left
+      link right
+      sift smt-expr(left, next-rem)
+        case none
+          back make none
+        case some
+          link lt
+          sift smt-expr(right, next-rem)
+            case none
+              back make none
+            case some
+              link rt
+              sift bop
+                case plus
+                  back make some, bind value, '(+ {lt} {rt})'
+                case minus
+                  back make some, bind value, '(- {lt} {rt})'
+                case times
+                  back make some, bind value, '(* {lt} {rt})'
+                case below
+                  back make some, bind value, '(< {lt} {rt})'
+                case at-most
+                  back make some, bind value, '(<= {lt} {rt})'
+                case above
+                  back make some, bind value, '(> {lt} {rt})'
+                case at-least
+                  back make some, bind value, '(>= {lt} {rt})'
+                case equal
+                  back make some, bind value, '(= {lt} {rt})'
+                case unequal
+                  back make some, bind value, '(not (= {lt} {rt}))'
+                case both
+                  back make some, bind value, '(and {lt} {rt})'
+                case either
+                  back make some, bind value, '(or {lt} {rt})'
+                miss back make none
+    miss back make none
+
+task parse-z3-model-ints
+  take printed, like text
+  take vars, like list, like text
+
+  like maybe
+    like hash
+      like text
+      like number
+
+  mark private
+
+  save trimmed, trim(printed)
+
+  fork test, not(starts-with(trimmed, 'sat'))
+    hold
+      back make none
+  save by-smt, make hash
+
+  walk vars
+    take v
+    save by-smt/{smt-var-name(v)}, v
+  save tokens, empty-texts()
+  save cur, ''
+
+  walk split(trimmed, '')
+    take ch
+    fork test, or(is-equal(ch, '('), is-equal(ch, ')'))
+      hold
+        fork test, not(is-equal(cur, ''))
+          hold
+            push(tokens, cur)
+            save cur, ''
+        push(tokens, ch)
+      miss
+        fork test
+          or or(is-equal(ch, ' '), is-equal(ch, '\n'))
+            or(is-equal(ch, '\t'), is-equal(ch, '\r'))
+          hold
+            fork test, not(is-equal(cur, ''))
+              hold
+                push(tokens, cur)
+                save cur, ''
+          miss
+            save cur, '{cur}{ch}'
+  fork test, not(is-equal(cur, ''))
+    hold
+      push(tokens, cur)
+  save out, empty-number-map()
+  save i, 0
+
+  walk test
+    hook test, is-below(i, tokens/length)
+    hook hold
+      fork test
+        and is-equal(get(tokens, i), '(')
+          and(is-below(add(i, 6), tokens/length), is-equal(get(tokens, add(i, 1)), 'define-fun'))
+        hold
+          save sname, get(tokens, add(i, 2))
+          fork test, by-smt/has(sname)
+            hold
+              save orig, by-smt/get(sname)
+              # `define-fun <name> ( ) Int <val>` -> val at i + 6
+              save val-at, add(i, 6)
+              fork test
+                and is-equal(get(tokens, val-at), '(')
+                  and(is-below(add(val-at, 2), tokens/length), is-equal(get(tokens, add(val-at, 1)), '-'))
+                hold
+                  sift read-number(get(tokens, add(val-at, 2)))
+                    case some
+                      link f
+                      save out/{orig}, subtract(0, to-number(truncate(f)))
+                    case none
+                      save i, add(i, 1)
+                      turn next
+                miss
+                  sift read-number(get(tokens, val-at))
+                    case some
+                      link f
+                      save out/{orig}, to-number(truncate(f))
+                    case none
+                      save i, add(i, 1)
+                      turn next
+      save i, add(i, 1)
+  # default omitted unconstrained variables to 0; caller will independently verify
+  walk vars
+    take v
+    fork test, not(out/has(v))
+      hold
+        save out/{v}, 0
+  back make some, bind value, out
+
+task try-z3-counterexample
+  take vars, like list, like text
+  take assumptions, like list, like inequality
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like counterexample-report
+
+  mark private
+
+  fork test, not(z3-oracle-enabled())
+    hold
+      back no-counterexample()
+  sift smt-expr(goal, 24)
+    case none
+      back no-counterexample()
+    case some
+      link goal-smt
+      save lines, empty-texts()
+      push(lines, '(set-option :timeout 500)')
+      push(lines, '(set-option :produce-models true)')
+      push(lines, '(push 1)')
+      walk vars
+        take v
+        push(lines, '(declare-const {smt-var-name(v)} Int)')
+        fork test, starts-with(v, length-prefix())
+          hold
+            push(lines, '(assert (>= {smt-var-name(v)} 0))')
+      walk assumptions
+        take q
+        sift smt-linear(q/linear)
+          case none
+            back no-counterexample()
+          case some
+            link lhs
+            fork test, q/strict
+              hold
+                push(lines, '(assert (< {lhs} 0))')
+              miss
+                push(lines, '(assert (<= {lhs} 0))')
+      push(lines, '(assert (not {goal-smt}))')
+      push(lines, '(check-sat)')
+      push(lines, '(get-model)')
+      push(lines, '(pop 1)')
+      save raw-out, run-z3-oracle(join(lines, '\n'))
+      sift parse-z3-model-ints(raw-out, vars)
+        case none
+          back no-counterexample()
+        case some
+          link candidate
+          # MANDATORY INDEPENDENT VERIFICATION: NEVER trust Z3 directly!
+          fork test, verify-counterexample(assumptions, goal, candidate, small-tasks)
+            hold
+              back
+                make counterexample-report
+                  bind found, true
+                  bind verified, true
+                  bind assignments, candidate
+                  bind printed, format-counterexample(candidate)
+                  bind source, 'z3-verified'
+          back no-counterexample()
+
+# ---- public Role 1: Verified Concrete Counterexample Synthesis ----
+task find-counterexample
+  take assumptions, like list, like inequality
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like counterexample-report
+
+  save vars, empty-texts()
+  save consts, make-number-bag()
+
+  fork test, not(collect-expr-vars-and-consts(goal, vars, consts, 32))
+    hold
+      back no-counterexample()
+  walk assumptions
+    take q
+    fork test, not(is-safe-whole(q/linear/constant))
+      hold
+        back no-counterexample()
+    save ck, to-number(q/linear/constant)
+    add-number-unique(consts, ck)
+    add-number-unique(consts, subtract(0, ck))
+    walk q/linear/terms/keys()
+      take k
+      fork test, not(is-verifiable-atom(k))
+        hold
+          back no-counterexample()
+      fork test, not(is-safe-whole(q/linear/terms/get(k)))
+        hold
+          back no-counterexample()
+      add-text(vars, k)
+  fork test, or(is-equal(vars/length, 0), is-above(vars/length, 6))
+    hold
+      back no-counterexample()
+  save domains, make list
+
+  walk vars
+    take v
+    save b, bounds-for-var(assumptions, v)
+    push(domains, domain-for-var(v, b, consts/items, vars/length))
+  save budget, make list(2048)
+  save cur, empty-number-map()
+
+  sift
+    search-ineq-counterexample vars
+      domains
+      vars/length
+      cur
+      assumptions
+      goal
+      small-tasks
+      budget
+    case some
+      link found-assign
+      back
+        make counterexample-report
+          bind found, true
+          bind verified, true
+          bind assignments, found-assign
+          bind printed, format-counterexample(found-assign)
+          bind source, 'pure-term'
+    case none
+      back try-z3-counterexample(vars, assumptions, goal, small-tasks)
+
+# expression-assumption variant for direct obligation checking
+task search-expr-counterexample
+  take vars, like list, like text
+  take domains, like list, like list, like number
+  take remaining, like number
+  take current
+    like hash
+      like text
+      like number
+  take assumptions, like list, like expression
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+  take budget, like list, like number
+
+  like maybe
+    like hash
+      like text
+      like number
+
+  mark private
+
+  fork test, is-maximum(get(budget, 0), 0)
+    hold
+      back make none
+  fork test, is-maximum(remaining, 0)
+    hold
+      budget/set(0, subtract(get(budget, 0), 1))
+      fork test, verify-counterexample-exprs(assumptions, goal, current, small-tasks)
+        hold
+          back make some, bind value, copy-assignment(current)
+      back make none
+  save idx, subtract(vars/length, remaining)
+  save vname, get(vars, idx)
+
+  walk get(domains, idx)
+    take cand
+    save current/{vname}, cand
+    sift
+      search-expr-counterexample vars
+        domains
+        subtract(remaining, 1)
+        current
+        assumptions
+        goal
+        small-tasks
+        budget
+      case some
+        link hit
+        back make some, bind value, hit
+      case none
+        turn next
+  back make none
+
+task find-counterexample-exprs
+  take assumptions, like list, like expression
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like counterexample-report
+
+  save vars, empty-texts()
+  save consts, make-number-bag()
+
+  fork test, not(collect-expr-vars-and-consts(goal, vars, consts, 32))
+    hold
+      back no-counterexample()
+  walk assumptions
+    take a
+    fork test, not(collect-expr-vars-and-consts(a, vars, consts, 32))
+      hold
+        back no-counterexample()
+  fork test, or(is-equal(vars/length, 0), is-above(vars/length, 6))
+    hold
+      back no-counterexample()
+  save empty-assumptions, empty-ineqs()
+  save domains, make list
+
+  walk vars
+    take v
+    save b, bounds-for-var(empty-assumptions, v)
+    push(domains, domain-for-var(v, b, consts/items, vars/length))
+  save budget, make list(2048)
+  save cur, empty-number-map()
+
+  sift
+    search-expr-counterexample vars
+      domains
+      vars/length
+      cur
+      assumptions
+      goal
+      small-tasks
+      budget
+    case some
+      link found-assign
+      back
+        make counterexample-report
+          bind found, true
+          bind verified, true
+          bind assignments, found-assign
+          bind printed, format-counterexample(found-assign)
+          bind source, 'pure-term'
+    case none
+      back no-counterexample()
+
+task find-counterexample-hint
+  take assumptions, like list, like inequality
+  take goal, like expression
+  take small-tasks
+    like hash
+      like text
+      like small-task
+
+  like oracle-hint
+
+  save report, find-counterexample(assumptions, goal, small-tasks)
+
+  fork test, and(report/found, report/verified)
+    hold
+      back
+        make oracle-hint
+          bind kind, 'counterexample'
+          bind assignments, report/assignments
+          bind predicate, report/printed
+          bind inequalities, empty-ineqs()
+          bind reason, report/source
+  back
+    make oracle-hint
+      bind kind, 'unknown'
+      bind assignments, empty-number-map()
+      bind predicate, ''
+      bind inequalities, empty-ineqs()
+      bind reason, 'no verified counterexample found'
+
+# ---- public Role 2: Untrusted Loop-Invariant / Cut Synthesis (WP + CEGIS templates) ----
+# NEVER trusted directly: every returned candidate MUST be replayed through
+# Term's own certified checker in `hold-loops.term`.
+task make-candidate
+  take label, like text
+  take ineqs, like list, like inequality
+  take source, like text
+
+  like invariant-candidate
+
+  back
+    make invariant-candidate
+      bind label, label
+      bind inequalities, ineqs
+      bind source, source
+
+task one-ineq
+  take q, like inequality
+
+  like list, like inequality
+
+  mark private
+
+  save out, empty-ineqs()
+  push(out, q)
+  back out
+
+task two-ineqs
+  take a, like inequality
+  take b, like inequality
+
+  like list, like inequality
+
+  mark private
+
+  save out, empty-ineqs()
+  push(out, a)
+  push(out, b)
+  back out
+
+task candidate-key
+  take ineqs, like list, like inequality
+
+  like text
+
+  mark private
+
+  save parts, empty-texts()
+
+  walk ineqs
+    take q
+    push(parts, row-key(q))
+  back join(sort(parts, compare-names), ' && ')
+
+form candidate-bag
+  mark shared
+  link items, like list, like invariant-candidate
+  link seen
+    like hash
+      like text
+      like boolean
+
+task make-candidate-bag
+  like candidate-bag
+
+  mark private
+
+  back
+    make candidate-bag
+      bind items, empty-candidates()
+      bind seen, make hash
+
+task push-candidate
+  take bag, like candidate-bag
+  take cand, like invariant-candidate
+
+  mark private
+
+  fork test, is-equal(cand/inequalities/length, 0)
+    hold
+      back
+  save key, candidate-key(cand/inequalities)
+
+  fork test, not(bag/seen/has(key))
+    hold
+      save bag/seen/{key}, true
+      push(bag/items, cand)
+
+task add-condition-weakening
+  take state, like hold-state
+  take calls, like hold-calls
+  take cond, like expression
+  take bag, like candidate-bag
+  take remaining, like number
+
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold
+      back
+
+  sift cond
+    case binary
+      link op
+      link left-expr
+      link right-expr
+      sift op
+        case both
+          add-condition-weakening(state, calls, left-expr, bag, subtract(remaining, 1))
+          add-condition-weakening(state, calls, right-expr, bag, subtract(remaining, 1))
+          back
+        miss
+          save side, empty-ineqs()
+          save l-read, to-linear(state, calls, left-expr, side)
+          save r-read, to-linear(state, calls, right-expr, side)
+          fork test, is-above(side/length, 0)
+            hold
+              back
+          sift l-read
+            case some
+              link left-lin
+              sift r-read
+                case some
+                  link right-lin
+                  save ltxt, print-expression(left-expr, 0)
+                  save rtxt, print-expression(right-expr, 0)
+                  sift op
+                    case below
+                      # `a < b` -> `a <= b`, and `a <= b + 1` for stride-2 loops
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-cond')
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt} + 1', one-ineq(at-most(left-lin, add-linear(right-lin, constant-linear(1.0)))), 'wp-cond-stride')
+                    case at-most
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt} + 1', one-ineq(at-most(left-lin, add-linear(right-lin, constant-linear(1.0)))), 'wp-cond')
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-cond')
+                    case above
+                      # countdown `a > b` -> `a >= b` and `a >= b - 1`
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-cond')
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt} - 1', one-ineq(at-least(left-lin, add-linear(right-lin, constant-linear(-1.0)))), 'wp-cond-stride')
+                    case at-least
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt} - 1', one-ineq(at-least(left-lin, add-linear(right-lin, constant-linear(-1.0)))), 'wp-cond')
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-cond')
+                    case unequal
+                      # `a != b` -> `a <= b` or `a >= b`
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-cond')
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-cond')
+                    miss back
+                case none
+                  back
+            case none
+              back
+    miss back
+
+task add-post-weakening
+  take state, like hold-state
+  take calls, like hold-calls
+  take post, like expression
+  take bag, like candidate-bag
+  take remaining, like number
+
+  mark private
+
+  fork test, is-maximum(remaining, 0)
+    hold
+      back
+
+  sift post
+    case binary
+      link op
+      link left-expr
+      link right-expr
+      sift op
+        case both
+          add-post-weakening(state, calls, left-expr, bag, subtract(remaining, 1))
+          add-post-weakening(state, calls, right-expr, bag, subtract(remaining, 1))
+          back
+        miss
+          save side, empty-ineqs()
+          save l-read, to-linear(state, calls, left-expr, side)
+          save r-read, to-linear(state, calls, right-expr, side)
+          fork test, is-above(side/length, 0)
+            hold
+              back
+          sift l-read
+            case some
+              link left-lin
+              sift r-read
+                case some
+                  link right-lin
+                  save ltxt, print-expression(left-expr, 0)
+                  save rtxt, print-expression(right-expr, 0)
+                  sift op
+                    case equal
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-post')
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-post')
+                      push-candidate bag
+                        make-candidate('{ltxt} == {rtxt}', two-ineqs(at-most(left-lin, right-lin), at-least(left-lin, right-lin)), 'wp-post')
+                    case below
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-post')
+                      push-candidate bag
+                        make-candidate('{ltxt} < {rtxt}', one-ineq(below(left-lin, right-lin)), 'wp-post')
+                    case at-most
+                      push-candidate bag
+                        make-candidate('{ltxt} <= {rtxt}', one-ineq(at-most(left-lin, right-lin)), 'wp-post')
+                    case above
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-post')
+                      push-candidate bag
+                        make-candidate('{ltxt} > {rtxt}', one-ineq(above(left-lin, right-lin)), 'wp-post')
+                    case at-least
+                      push-candidate bag
+                        make-candidate('{ltxt} >= {rtxt}', one-ineq(at-least(left-lin, right-lin)), 'wp-post')
+                    miss back
+                case none
+                  back
+            case none
+              back
+    miss back
+
+task collect-plain-loop-vars
+  take pre-facts, like list, like inequality
+  take written, like list, like text
+  take walk, like hold-walk
+
+  like list, like text
+
+  mark private
+
+  save vars, empty-texts()
+
+  walk written
+    take w
+    fork test, and(not(walk/volatile/has(w)), not(is-state-atom(w)))
+      hold
+        add-text(vars, w)
+  walk pre-facts
+    take q
+    walk q/linear/terms/keys()
+      take k
+      fork test
+        and is-verifiable-atom(k)
+          and(not(is-state-atom(k)), not(walk/volatile/has(key-root(k))))
+        hold
+          add-text(vars, k)
+  back vars
+
+# synthesize untrusted candidate loop invariants (WP + CEGIS templates) for a
+# lowered compiler `while` loop. Every candidate returned here is UNTRUSTED and
+# MUST pass Term's certified checker (`hold-loops.term` `certify-loop-invariant`).
+task suggest-loop-invariant
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre-facts, like list, like inequality
+  take loop-cond, like expression
+  take loop-body, like list, like statement
+  take post-hints, like list, like expression
+  take walk, like hold-walk
+
+  like list, like invariant-candidate
+
+  save bag, make-candidate-bag()
+  # 1. WP condition-bound weakening (`a < b` -> `a <= b`, `a > b` -> `a >= b`, etc.)
+  fork test, not(impure-in(expression-parts(loop-cond), walk))
+    hold
+      add-condition-weakening(state, calls, loop-cond, bag, 8)
+  # 2. WP postcondition weakening (`lhs == rhs` -> `lhs <= rhs`, `lhs >= rhs`, `lhs == rhs`)
+  walk post-hints
+    take post
+    fork test, not(impure-in(expression-parts(post), walk))
+      hold
+        add-post-weakening(state, calls, post, bag, 8)
+  # 3. CEGIS linear & octagonal templates over loop variables
+  save written, written-in-block(loop-body)
+  save all-vars, collect-plain-loop-vars(pre-facts, written, walk)
+  save max-vars, 6
+  save vars, empty-texts()
+
+  walk all-vars
+    take v
+    fork test, is-below(vars/length, max-vars)
+      hold
+        push(vars, v)
+  # 3a. unary non-negativity bounds on written variables (`v >= 0`)
+  walk written
+    take w
+    fork test, and(not(walk/volatile/has(w)), not(is-state-atom(w)))
+      hold
+        push-candidate bag
+          make-candidate('{w} >= 0', one-ineq(at-least(atom-linear(w), constant-linear(0.0))), 'cegis-bound')
+  # 3b. pairwise ordering & equality (`a <= b`, `a >= b`, `a == b`)
+  walk vars
+    take a
+    take i
+    walk vars
+      take b
+      take j
+      fork test, is-maximum(j, i)
+        hold
+          turn next
+      save la, atom-linear(a)
+      save lb, atom-linear(b)
+      save a-le-b, at-most(la, lb)
+      save a-ge-b, at-least(la, lb)
+      # quick entry filter so we only emit plausible relational templates
+      save ok-le, proves-in(calls/provers/refine, pre-facts, a-le-b)
+      save ok-ge, proves-in(calls/provers/refine, pre-facts, a-ge-b)
+      fork test, and(ok-le, ok-ge)
+        hold
+          push-candidate bag
+            make-candidate('{a} == {b}', two-ineqs(a-le-b, a-ge-b), 'cegis-eq')
+      fork test, ok-le
+        hold
+          push-candidate bag
+            make-candidate('{a} <= {b}', one-ineq(a-le-b), 'cegis-order')
+      fork test, ok-ge
+        hold
+          push-candidate bag
+            make-candidate('{a} >= {b}', one-ineq(a-ge-b), 'cegis-order')
+      # 3c. constant sum/difference conservation from entry values
+      sift exact-value(calls, pre-facts, a)
+        case some
+          link va
+          sift exact-value(calls, pre-facts, b)
+            case some
+              link vb
+              save sum-ab, add-linear(la, lb)
+              save sum-c, constant-linear(add(va, vb))
+              push-candidate bag
+                make-candidate('{a} + {b} == {add(va, vb)}', two-ineqs(at-most(sum-ab, sum-c), at-least(sum-ab, sum-c)), 'cegis-sum-const')
+              save diff-ab, add-linear(la, scale-linear(lb, -1.0))
+              save diff-c, constant-linear(subtract(va, vb))
+              push-candidate bag
+                make-candidate('{a} - {b} == {subtract(va, vb)}', two-ineqs(at-most(diff-ab, diff-c), at-least(diff-ab, diff-c)), 'cegis-diff-const')
+            case none
+              save ok-eq, ok-le
+        case none
+          save ok-eq, ok-ge
+      # 3d. 3-variable conservation templates (`a + b == c`)
+      walk vars
+        take c
+        take k
+        fork test, and(is-unequal(k, i), is-unequal(k, j))
+          hold
+            save lc, atom-linear(c)
+            save sum-ab, add-linear(la, lb)
+            save sum-le, at-most(sum-ab, lc)
+            save sum-ge, at-least(sum-ab, lc)
+            fork test
+              and proves-in(calls/provers/refine, pre-facts, sum-le)
+                proves-in(calls/provers/refine, pre-facts, sum-ge)
+              hold
+                push-candidate bag
+                  make-candidate('{a} + {b} == {c}', two-ineqs(sum-le, sum-ge), 'cegis-sum')
+  back bag/items

@@ -49,6 +49,7 @@
 # refusal once, as it did.
 load @term/base/list
   find list
+  find get
   find contains
 
 load @term/base/maybe
@@ -71,35 +72,72 @@ load ../compile/node
   find statement-span
   find expression
   find expression-type
+  find expression-span
   find binding
   find type
   find function-param
+  find closure-param
 
 load ../compile/node-reach
   find reach-statements
+  find reach-expression
 
-# the uses of one name on one path: how many, the first, and the loop depth the name
-# was bound at
+# the ownership and borrow state of one name on one path:
+# - count: consuming uses so far (0 or >= 1)
+# - first: span of the first consuming use
+# - depth: loop depth the name was bound at
+# - linear: true for QTT mult-1 strict linear bindings (must be used exactly once)
+# - oneshot: true for a closure that captured a sole/linear outer value
+# - loan-of: owner variable name when this binding is a scoped loan ('<param>' for
+#            a borrowed parameter), '' for an owned binding
+# - loan-mut: true for an exclusive mutable borrow (`loan-mut`), false for shared `loan`
+# - loan-released: true once a local scoped loan's last use has passed
+# - loan-span: where a loan was taken (for active-loan conflict diagnostics)
+# - decl-span: where a linear binding was declared (for unused-drop diagnostics)
+# - sort: human-readable type name for diagnostics
 form sole-slot
   link count, like number
   link first, like maybe, like span
   link depth, like number
+  link linear, like boolean
+  link oneshot, like boolean
+  link loan-of, like text
+  link loan-mut, like boolean
+  link loan-released, like boolean
+  link loan-span, like maybe, like span
+  link decl-span, like maybe, like span
+  link sort, like text
 
 form sole-var
   link name, like text
   link slot, like sole-slot
 
 # the uses on one path so far, never written once made. A dead path (one that has
-# left by `back`, `halt` or a raise)
-# joins nothing
+# left by `back`, `halt` or a raise) joins nothing. The `last-*` metadata records
+# ownership/borrow transfer from the most recently evaluated expression (one-shot
+# closures, strict linear values, and scoped loan expressions)
 form sole-path
   link dead, like boolean
   link vars, like list, like sole-var
+  link last-oneshot, like boolean
+  link last-linear, like boolean
+  link last-loan-of, like text
+  link last-loan-mut, like boolean
+  link last-loan-span, like maybe, like span
+  link last-sort, like text
 
-# the sole forms of the program, the field names of each (its cases' included), and
-# each task's parameters
+# the sole, linear, and shared forms of the program, the field names of every form
+# (its cases' included), and each task's parameters
 form sole-forms
   link sole
+    like hash
+      like text
+      like boolean
+  link linear
+    like hash
+      like text
+      like boolean
+  link shared
     like hash
       like text
       like boolean
@@ -126,10 +164,18 @@ form sole-walk
   link forms, like sole-forms
   link found, like sole-found
   link from, like text
+  link parallel-depth, like number
 
 # ---- paths ----
-task fresh-slot
+task make-slot
   take depth, like number
+  take linear, like boolean
+  take oneshot, like boolean
+  take loan-of, like text
+  take loan-mut, like boolean
+  take loan-span, like maybe, like span
+  take decl-span, like maybe, like span
+  take sort, like text
 
   like sole-slot
 
@@ -140,6 +186,89 @@ task fresh-slot
       bind count, 0
       bind first, make none
       bind depth, depth
+      bind linear, linear
+      bind oneshot, oneshot
+      bind loan-of, loan-of
+      bind loan-mut, loan-mut
+      bind loan-released, false
+      bind loan-span, loan-span
+      bind decl-span, decl-span
+      bind sort, sort
+
+task fresh-slot
+  take depth, like number
+
+  like sole-slot
+
+  mark private
+
+  back
+    make-slot depth
+      false
+      false
+      ''
+      false
+      make none
+      make none
+      'sole value'
+
+task empty-path
+  like sole-path
+
+  mark private
+
+  back
+    make sole-path
+      bind dead, false
+      bind vars, make list
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
+
+task clear-last
+  take path, like sole-path
+
+  like sole-path
+
+  mark private
+
+  back
+    make sole-path
+      bind dead, path/dead
+      bind vars, path/vars
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
+
+task with-last
+  take path, like sole-path
+  take oneshot, like boolean
+  take linear, like boolean
+  take loan-of, like text
+  take loan-mut, like boolean
+  take loan-span, like maybe, like span
+  take sort, like text
+
+  like sole-path
+
+  mark private
+
+  back
+    make sole-path
+      bind dead, path/dead
+      bind vars, path/vars
+      bind last-oneshot, oneshot
+      bind last-linear, linear
+      bind last-loan-of, loan-of
+      bind last-loan-mut, loan-mut
+      bind last-loan-span, loan-span
+      bind last-sort, sort
 
 # the slot a name has on a path, none for a name it never bound
 task slot-on
@@ -194,6 +323,12 @@ task with-slot
     make sole-path
       bind dead, path/dead
       bind vars, vars
+      bind last-oneshot, path/last-oneshot
+      bind last-linear, path/last-linear
+      bind last-loan-of, path/last-loan-of
+      bind last-loan-mut, path/last-loan-mut
+      bind last-loan-span, path/last-loan-span
+      bind last-sort, path/last-sort
 
 # a name bound anew at `depth`: nothing of it is spent yet
 task bind-fresh
@@ -205,7 +340,31 @@ task bind-fresh
 
   mark private
 
-  back with-slot(path, name, fresh-slot(depth))
+  back with-slot(clear-last(path), name, fresh-slot(depth))
+
+task bind-typed
+  take path, like sole-path
+  take name, like text
+  take depth, like number
+  take given, like maybe, like type
+  take param-linear, like boolean
+  take at, like maybe, like span
+  take forms, like sole-forms
+
+  like sole-path
+
+  mark private
+
+  save is-loan, is-loan-type(given)
+  save is-mut, is-loan-mut-type(given)
+  save is-lin, or(param-linear, is-linear-type(given, forms))
+  save sort, sole-type-name(given)
+  fork test, is-loan
+    hold
+      save slot, make-slot(depth, false, false, '<param>', is-mut, at, at, sort)
+      back with-slot(clear-last(path), name, slot)
+  save slot, make-slot(depth, is-lin, false, '', false, make(none), at, sort)
+  back with-slot(clear-last(path), name, slot)
 
 task ended
   take path, like sole-path
@@ -218,6 +377,12 @@ task ended
     make sole-path
       bind dead, true
       bind vars, path/vars
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
 
 task revived
   take path, like sole-path
@@ -230,12 +395,67 @@ task revived
     make sole-path
       bind dead, false
       bind vars, path/vars
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
 
-# the paths meet: each name carries the most uses any live arm made of it, never the
-# sum, and the depth of the first
-# arm that held it. With no live arm the meet is dead, holding the first arm's names
-task join-paths
+# check that every live strict linear (`mult 1`) variable bound at or above
+# `min-depth` has been consumed before leaving scope
+task check-linear-exit
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take min-depth, like number
+  take exit-span, like span
+
+  like void
+
+  mark private
+
+  fork test, path/dead
+    hold
+      back
+  save from, walk-in/from
+  walk path/vars
+    take entry
+    save slot, entry/slot
+    fork test
+      and and(slot/linear, is-minimum(slot/depth, min-depth))
+        and(is-equal(slot/count, 0), is-equal(slot/loan-of, ''))
+      hold
+        save at, exit-span
+        sift slot/decl-span
+          case some
+            link declared
+            save at, declared
+          case none
+            save nothing, 0
+        save here, with-file(at, from)
+        save message
+          'linear value "{entry/name}" (mult 1 {slot/sort}) must be used exactly once and was dropped unused'
+        save hint
+          'consume "{entry/name}" before leaving scope on every path'
+        save kind, make sole-reused
+        tell-once walk-in/found
+          entry/name
+          'unused-linear'
+          from
+          here
+          single-refusal(kind, from, here, message, hint)
+
+# the paths meet:
+# - for affine (`mark sole`) bindings: each name carries the maximum uses of any
+#   live arm, never the sum, so a permit spent once in each arm is spent once
+# - for strict linear (`mult 1`) bindings live before the branch: every live arm
+#   must agree on whether the binding was consumed (0 in all live arms, or >= 1 in
+#   all live arms); otherwise report a linear branch mismatch
+task join-paths-checked
+  take walk-in, like sole-walk
   take arms, like list, like sole-path
+  take before, like sole-path
+  take branch-span, like span
 
   like sole-path
 
@@ -244,12 +464,14 @@ task join-paths
   save best, make hash
   save order, make list
   save any-live, false
+  save live-arms, make list
 
   walk arms
     take arm
     fork test, not(arm/dead)
       hold
         save any-live, true
+        push(live-arms, arm)
         walk arm/vars
           take entry
           fork test, best/has(entry/name)
@@ -262,6 +484,14 @@ task join-paths
                       bind count, entry/slot/count
                       bind first, entry/slot/first
                       bind depth, had/depth
+                      bind linear, or(had/linear, entry/slot/linear)
+                      bind oneshot, or(had/oneshot, entry/slot/oneshot)
+                      bind loan-of, had/loan-of
+                      bind loan-mut, had/loan-mut
+                      bind loan-released, and(had/loan-released, entry/slot/loan-released)
+                      bind loan-span, had/loan-span
+                      bind decl-span, had/decl-span
+                      bind sort, had/sort
                   save best/{entry/name}, more
             miss
               save best/{entry/name}, entry/slot
@@ -277,6 +507,51 @@ task join-paths
         make sole-path
           bind dead, true
           bind vars, kept
+          bind last-oneshot, false
+          bind last-linear, false
+          bind last-loan-of, ''
+          bind last-loan-mut, false
+          bind last-loan-span, make none
+          bind last-sort, ''
+  # enforce strict linear branch consistency across all live arms
+  fork test, is-above(live-arms/length, 1)
+    hold
+      walk before/vars
+        take entry
+        save pre, entry/slot
+        fork test
+          and and(pre/linear, is-equal(pre/count, 0))
+            is-equal(pre/loan-of, '')
+          hold
+            save some-spent, false
+            save some-unspent, false
+            walk live-arms
+              take arm
+              sift slot-on(arm, entry/name)
+                case some
+                  link after-slot
+                  fork test, is-above(after-slot/count, 0)
+                    hold
+                      save some-spent, true
+                    miss
+                      save some-unspent, true
+                case none
+                  save some-unspent, true
+            fork test, and(some-spent, some-unspent)
+              hold
+                save from, walk-in/from
+                save here, with-file(branch-span, from)
+                save message
+                  'linear value "{entry/name}" (mult 1 {pre/sort}) is consumed in one branch but left unused in another branch'
+                save hint
+                  'consume "{entry/name}" in every live branch, or consume it after the branch completes'
+                save kind, make sole-reused
+                tell-once walk-in/found
+                  entry/name
+                  'linear-branch'
+                  from
+                  here
+                  single-refusal(kind, from, here, message, hint)
   save vars, make list
 
   walk order
@@ -290,11 +565,84 @@ task join-paths
     make sole-path
       bind dead, false
       bind vars, vars
+      bind last-oneshot, false
+      bind last-linear, false
+      bind last-loan-of, ''
+      bind last-loan-mut, false
+      bind last-loan-span, make none
+      bind last-sort, ''
 
 # ---- types ----
-task is-sole-type
+task is-loan-mut-raw
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      back and(is-equal(name, 'loan-mut'), is-above(args/length, 0))
+    miss back false
+
+task is-loan-raw
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      fork test, is-equal(args/length, 0)
+        hold
+          back false
+      back or(is-equal(name, 'loan'), is-equal(name, 'loan-mut'))
+    miss back false
+
+task is-loan-type
   take given, like maybe, like type
-  take forms, like sole-forms
+
+  like boolean
+
+  sift given
+    case some
+      link held
+      back is-loan-raw(held)
+    case none
+      back false
+
+task is-loan-mut-type
+  take given, like maybe, like type
+
+  like boolean
+
+  sift given
+    case some
+      link held
+      back is-loan-mut-raw(held)
+    case none
+      back false
+
+task is-linear-carrier
+  take name, like text
+  take arg-count, like number
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(arg-count, 0)
+    hold
+      back false
+  back or(is-equal(name, 'once'), or(is-equal(name, 'linear'), is-equal(name, 'mult-one')))
+
+task is-linear-carrier-type
+  take given, like maybe, like type
 
   like boolean
 
@@ -305,12 +653,159 @@ task is-sole-type
       link held
       sift held
         case named
-          back forms/sole/has(name)
+          link name
+          link args
+          back is-linear-carrier(name, args/length)
         miss back false
     case none
       back false
 
-# the name a refusal calls a sole value by
+task is-linear-raw
+  take given, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      fork test, is-loan-raw(given)
+        hold
+          back false
+      fork test, is-linear-carrier(name, args/length)
+        hold
+          back true
+      fork test, forms/linear/has(name)
+        hold
+          back true
+      walk args
+        take arg
+        fork test, is-linear-raw(arg, forms)
+          hold
+            back true
+      back false
+    case array
+      link element
+      back is-linear-raw(element, forms)
+    case map
+      link map-key
+      link map-value
+      back or(is-linear-raw(map-key, forms), is-linear-raw(map-value, forms))
+    miss back false
+
+task is-linear-type
+  take given, like maybe, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  sift given
+    case some
+      link held
+      back is-linear-raw(held, forms)
+    case none
+      back false
+
+task is-linear-param
+  take param, like function-param
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(param/width, '1')
+      or is-equal(param/width, 'once')
+        or is-equal(param/width, 'linear')
+          is-equal(param/width, 'mult-one')
+    hold
+      back true
+  back is-linear-type(param/type, forms)
+
+task is-sole-raw
+  take given, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      # a scoped `loan<T>` / `loan-mut<T>` is a borrow, not an owned sole value
+      fork test, is-loan-raw(given)
+        hold
+          back false
+      fork test, is-linear-carrier(name, args/length)
+        hold
+          back true
+      fork test, or(forms/sole/has(name), forms/linear/has(name))
+        hold
+          back true
+      # composition by meet: generic containers (`list`, `maybe`, `pair`, user
+      # generic forms) holding a sole/linear element are sole/linear themselves
+      walk args
+        take arg
+        fork test, is-sole-raw(arg, forms)
+          hold
+            back true
+      back false
+    case array
+      link element
+      back is-sole-raw(element, forms)
+    case map
+      link map-key
+      link map-value
+      back or(is-sole-raw(map-key, forms), is-sole-raw(map-value, forms))
+    miss back false
+
+task is-sole-type
+  take given, like maybe, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  sift given
+    case some
+      link held
+      back is-sole-raw(held, forms)
+    case none
+      back false
+
+# element type of a list / array iterable, none for any other
+task iterable-element-type
+  take given, like maybe, like type
+
+  like maybe, like type
+
+  mark private
+
+  sift given
+    case some
+      link held
+      sift held
+        case array
+          link element
+          back make some, element
+        case named
+          link name
+          link args
+          fork test, and(is-equal(name, 'list'), is-above(args/length, 0))
+            hold
+              save first, get(args, 0)
+              back make some, first
+          back make none
+        miss back make none
+    case none
+      back make none
+
+# the name a refusal calls a sole/linear value by
 task sole-type-name
   take given, like maybe, like type
 
@@ -323,7 +818,24 @@ task sole-type-name
       link held
       sift held
         case named
+          link name
+          link args
+          fork test, and(or(is-loan-raw(held), is-linear-carrier(name, args/length)), is-above(args/length, 0))
+            hold
+              save inner, get(args, 0)
+              back sole-type-name(make(some, inner))
           back name
+        case array
+          link element
+          back 'list of {sole-type-name(make(some, element))}'
+        case string
+          back 'text'
+        case number
+          back 'number'
+        case float
+          back 'float'
+        case boolean
+          back 'boolean'
         miss back 'sole value'
     case none
       back 'sole value'
@@ -458,10 +970,169 @@ task single-refusal
       bind hint, make some, hint
   back diagnose(kind, input)
 
+# ---- scoped loan borrow helpers ----
+# root variable name of an expression (`x` or `x/field`), '' if none
+task root-var-name
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case variable
+      link name
+      back name
+    case member
+      link target
+      back root-var-name(target)
+    miss back ''
+
+# whether an active (unreleased) loan currently borrows `owner` on `path`
+# returns the borrowing variable's name, or '' if none
+task active-loan-of
+  take path, like sole-path
+  take owner, like text
+  take mut-only, like boolean
+
+  like text
+
+  mark private
+
+  walk path/vars
+    take entry
+    save slot, entry/slot
+    fork test
+      and is-equal(slot/loan-of, owner)
+        not(slot/loan-released)
+      hold
+        fork test, or(not(mut-only), slot/loan-mut)
+          hold
+            back entry/name
+  back ''
+
+# release any local scoped loans whose binding is no longer referenced in
+# `statements[from-index .. end]` (non-lexical lifetime release)
+task block-mentions-name
+  take statements, like list, like statement
+  take from-index, like number
+  take name, like text
+
+  like boolean
+
+  mark private
+
+  save rest, make list
+  save i, from-index
+  walk test
+    hook test, is-below(i, statements/length)
+    hook hold
+      push(rest, get(statements, i))
+      save i, add(i, 1)
+  fork test, is-equal(rest/length, 0)
+    hold
+      back false
+  save seen, reach-statements(rest, skipped-keys())
+  walk seen/expressions
+    take one
+    sift one
+      case variable
+        link var-name
+        fork test, is-equal(var-name, name)
+          hold
+            back true
+      miss save nothing, 0
+  back false
+
+task release-dead-loans
+  take path, like sole-path
+  take statements, like list, like statement
+  take from-index, like number
+
+  like sole-path
+
+  mark private
+
+  save vars, make list
+  walk path/vars
+    take entry
+    save slot, entry/slot
+    fork test
+      and and(is-unequal(slot/loan-of, ''), is-unequal(slot/loan-of, '<param>'))
+        and(not(slot/loan-released), not(block-mentions-name(statements, from-index, entry/name)))
+      hold
+        save freed
+          make sole-slot
+            bind count, slot/count
+            bind first, slot/first
+            bind depth, slot/depth
+            bind linear, slot/linear
+            bind oneshot, slot/oneshot
+            bind loan-of, slot/loan-of
+            bind loan-mut, slot/loan-mut
+            bind loan-released, true
+            bind loan-span, slot/loan-span
+            bind decl-span, slot/decl-span
+            bind sort, slot/sort
+        push(vars, make(sole-var, bind(name, entry/name), bind(slot, freed)))
+      miss
+        push(vars, entry)
+  back
+    make sole-path
+      bind dead, path/dead
+      bind vars, vars
+      bind last-oneshot, path/last-oneshot
+      bind last-linear, path/last-linear
+      bind last-loan-of, path/last-loan-of
+      bind last-loan-mut, path/last-loan-mut
+      bind last-loan-span, path/last-loan-span
+      bind last-sort, path/last-sort
+
+# check that taking a shared or mutable loan of `owner` does not conflict with
+# already-active loans or a prior consumption
+task check-take-loan
+  take walk-in, like sole-walk
+  take path, like sole-path
+  take owner, like text
+  take is-mut, like boolean
+  take at, like span
+  take given, like maybe, like type
+
+  like void
+
+  mark private
+
+  fork test, path/dead
+    hold
+      back
+  touch-variable(walk-in, path, owner, at, given)
+  save from, walk-in/from
+  save here, with-file(at, from)
+  # a mutable loan conflicts with ANY active loan (shared or mutable);
+  # a shared loan conflicts with an active mutable loan
+  save conflict, active-loan-of(path, owner, not(is-mut))
+  fork test, is-unequal(conflict, '')
+    hold
+      save kind, make sole-reused
+      save message
+        '"{owner}" cannot be loaned while mutable loan "{conflict}" is active'
+      fork test, is-mut
+        hold
+          save message
+            '"{owner}" cannot be mutably loaned while loan "{conflict}" is still active'
+      save hint
+        'finish using "{conflict}" before taking a conflicting loan of "{owner}"'
+      tell-once walk-in/found
+        owner
+        'loan-conflict'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
+
 # ---- uses ----
-# a sole value handed on: a second use on the path is refused, and so is a first one
-# in a walk the name was bound
-# outside of
+# a sole/linear/one-shot value handed on: a second use on the path is refused,
+# consuming during an active scoped loan is refused, consuming a borrowed loan is
+# refused, and consuming an outer variable inside a walk (or parallel walk) is refused
 task spend-variable
   take walk-in, like sole-walk
   take path, like sole-path
@@ -489,12 +1160,55 @@ task spend-variable
   save from, walk-in/from
   save here, with-file(at, from)
   save sort, sole-type-name(given)
+  fork test, and(is-equal(sort, 'sole value'), is-unequal(slot/sort, ''))
+    hold
+      save sort, slot/sort
+
+  # a borrowed `loan` cannot be moved or consumed as an owned value
+  fork test, is-unequal(slot/loan-of, '')
+    hold
+      save message
+        '"{name}" is a borrowed `loan` of {sort} and cannot be consumed or moved as an owned value'
+      save hint
+        'read fields of "{name}" or pass it to another `loan` parameter instead of consuming it'
+      save kind, make sole-reused
+      tell-once walk-in/found
+        name
+        'loan-consume'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
+      back path
+
+  # cannot consume an owner while a scoped loan of it is still active
+  save lender, active-loan-of(path, name, false)
+  fork test, is-unequal(lender, '')
+    hold
+      save message
+        '"{name}" cannot be handed on while scoped loan "{lender}" is still active'
+      save hint
+        'finish using "{lender}" before consuming "{name}"'
+      save kind, make sole-reused
+      tell-once walk-in/found
+        name
+        'active-loan'
+        from
+        here
+        single-refusal(kind, from, here, message, hint)
 
   sift slot/first
     case some
       link earlier
       save message
         '"{name}" is a `mark sole` {sort}, used here again after it was handed on at line {add(earlier/start/line, 1)}'
+      fork test, slot/oneshot
+        hold
+          save message
+            '"{name}" is a one-shot closure capturing a sole value, used here again after it was handed on at line {add(earlier/start/line, 1)}'
+      fork test, and(slot/linear, not(slot/oneshot))
+        hold
+          save message
+            '"{name}" is a linear (mult 1) {sort}, used here again after it was handed on at line {add(earlier/start/line, 1)}'
       save hint
         'a {sort} has one owner: hand it on once, or take a fresh one for the second use'
       tell-once walk-in/found
@@ -510,6 +1224,12 @@ task spend-variable
             '"{name}" is a `mark sole` {sort} bound outside this walk, and a walk may run its body twice'
           save hint
             'make or take the {sort} inside the walk, or hand it on after the walk ends'
+          fork test, is-above(walk-in/parallel-depth, slot/depth)
+            hold
+              save message
+                '"{name}" is a `mark sole` {sort} bound outside this parallel walk and cannot be consumed across parallel iterations'
+              save hint
+                'move per-element owned values through the walked list instead of consuming an outer handle'
           save kind, make sole-reused
           tell-once walk-in/found
             name
@@ -527,11 +1247,19 @@ task spend-variable
       bind count, add(slot/count, 1)
       bind first, first-use
       bind depth, slot/depth
-  back with-slot(path, name, spent)
+      bind linear, slot/linear
+      bind oneshot, slot/oneshot
+      bind loan-of, slot/loan-of
+      bind loan-mut, slot/loan-mut
+      bind loan-released, slot/loan-released
+      bind loan-span, slot/loan-span
+      bind decl-span, slot/decl-span
+      bind sort, sort
+  save updated, with-slot(path, name, spent)
+  back with-last(updated, slot/oneshot, slot/linear, '', false, make(none), sort)
 
-# a read that hands nothing on (a plain field, a match) is still a use of a value
-# already handed on: what was moved is
-# gone, as on Rust
+# a read that hands nothing on (a plain field, a match, a loan borrow) is still a
+# use of a value already handed on: what was moved is gone, as on Rust
 task touch-variable
   take walk-in, like sole-walk
   take path, like sole-path
@@ -551,6 +1279,11 @@ task touch-variable
   sift known
     case some
       link bound
+      # if this is a local loan, check its owner wasn't already consumed either
+      fork test, and(is-unequal(bound/loan-of, ''), is-unequal(bound/loan-of, '<param>'))
+        hold
+          touch-variable(walk-in, path, bound/loan-of, at, given)
+          back
       sift bound/first
         case some
           link earlier
@@ -663,12 +1396,11 @@ task callee-name
       back name
     miss back ''
 
-# a method called on a sole value (`p/stamp()`) hands the receiver on: the method
-# takes it as its first parameter. A
-# field of the form that holds a task (`p/handler()`) is a read
-task is-method-call
+# whether a member call is an in-place list mutator/query (`xs/push`, `xs/pop`,
+# `xs/reverse`, `xs/sort`, `xs/clear`) that operates on the list without consuming
+# ownership of the list binding itself
+task is-list-in-place-call
   take callee, like expression
-  take forms, like sole-forms
 
   like boolean
 
@@ -684,11 +1416,68 @@ task is-method-call
           back false
         case none
           save target-type, expression-type(target)
+          save is-list, false
+          sift target-type
+            case some
+              link held
+              sift held
+                case array
+                  save is-list, true
+                case named
+                  link n
+                  fork test, is-equal(n, 'list')
+                    hold
+                      save is-list, true
+                miss save nothing, 0
+            case none
+              save nothing, 0
+          fork test, not(is-list)
+            hold
+              back false
+          back
+            or is-equal(member-name, 'push')
+              or is-equal(member-name, 'pop')
+                or is-equal(member-name, 'reverse')
+                  or is-equal(member-name, 'sort')
+                    is-equal(member-name, 'clear')
+    miss back false
+
+# a method called on a sole value (`p/stamp()`) hands the receiver on: the method
+# takes it as its first parameter. A field of the form that holds a task
+# (`p/handler()`), a scoped `loan`, or an in-place list method (`xs/push`) is not
+# a consuming move of the receiver
+task is-method-call
+  take callee, like expression
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  fork test, is-list-in-place-call(callee)
+    hold
+      back false
+  sift callee
+    case member
+      link target
+      link member-name
+      link index
+      sift index
+        case some
+          back false
+        case none
+          save target-type, expression-type(target)
+          fork test, is-loan-type(target-type)
+            hold
+              back false
           fork test, not(is-sole-type(target-type, forms))
             hold
               back false
           save owner, sole-type-name(target-type)
-          back not(contains(forms/fields/get(owner), member-name))
+          fork test, forms/fields/has(owner)
+            hold
+              back not(contains(forms/fields/get(owner), member-name))
+          back false
     miss back false
 
 task member-target
@@ -702,6 +1491,62 @@ task member-target
     case member
       back target
     miss back callee
+
+# the parameter type at index `i` of a call, from either the declared task
+# signature or the callee expression's checked function type
+task call-param-type-at
+  take callee, like expression
+  take params, like maybe, like list, like function-param
+  take index, like number
+
+  like maybe, like type
+
+  mark private
+
+  sift params
+    case some
+      link held
+      fork test, is-below(index, held/length)
+        hold
+          back get(held, index)/type
+    case none
+      save nothing, 0
+  sift expression-type(callee)
+    case some
+      link held
+      sift held
+        case function
+          link fn-params
+          fork test, is-below(index, fn-params/length)
+            hold
+              save found, get(fn-params, index)
+              back make some, found
+        miss save nothing, 0
+    case none
+      save nothing, 0
+  back make none
+
+# whether a variable on `path` is currently tracked as sole, linear, one-shot, or
+# a scoped loan
+task is-tracked-on
+  take path, like sole-path
+  take name, like text
+  take given, like maybe, like type
+  take forms, like sole-forms
+
+  like boolean
+
+  mark private
+
+  fork test, is-sole-type(given, forms)
+    hold
+      back true
+  sift slot-on(path, name)
+    case some
+      link slot
+      back or(slot/linear, or(slot/oneshot, is-unequal(slot/loan-of, '')))
+    case none
+      back false
 
 # ---- the walk ----
 task spend-maybe
@@ -720,7 +1565,7 @@ task spend-maybe
       link inner
       back spend-expression(walk-in, path, inner, consuming, depth)
     case none
-      back path
+      back clear-last(path)
 
 task spend-expression
   take walk-in, like sole-walk
@@ -737,7 +1582,7 @@ task spend-expression
     hold
       back path
   save forms, walk-in/forms
-  save at, path
+  save at, clear-last(path)
 
   sift node
     case variable
@@ -745,89 +1590,281 @@ task spend-expression
       link at-span
       link given
       link bound-as
-      fork test, and(is-held-binding(bound-as), is-sole-type(given, forms))
+      fork test, and(is-held-binding(bound-as), is-tracked-on(at, called, given, forms))
         hold
           fork test, consuming
             hold
               back spend-variable(walk-in, at, called, at-span, given, depth)
           touch-variable(walk-in, at, called, at-span, given)
+          sift slot-on(at, called)
+            case some
+              link slot
+              fork test, is-unequal(slot/loan-of, '')
+                hold
+                  back with-last(at, false, false, slot/loan-of, slot/loan-mut, make(some, at-span), slot/sort)
+            case none
+              save nothing, 0
       back at
     case member
       link target
       link index
       save given, expression-type(node)
       save at, spend-maybe(walk-in, at, index, true, depth)
-      # a sole field handed on is its holder handed on; any other field is a read
+      # reading a field through a `loan` never moves the owner; a sole field handed
+      # on from an owned holder moves the holder
+      save target-is-loan, is-loan-type(expression-type(target))
+      save root, root-var-name(target)
+      fork test, is-unequal(root, '')
+        hold
+          sift slot-on(at, root)
+            case some
+              link rslot
+              fork test, is-unequal(rslot/loan-of, '')
+                hold
+                  save target-is-loan, true
+            case none
+              save nothing, 0
+      fork test, and(target-is-loan, and(consuming, is-sole-type(given, forms)))
+        hold
+          save from, walk-in/from
+          save here, with-file(expression-span(node), from)
+          save message
+            'cannot move sole field out of borrowed `loan` "{root}"'
+          save hint
+            'read copyable fields or borrow the field instead of moving out of a `loan`'
+          save kind, make sole-reused
+          tell-once walk-in/found
+            root
+            'loan-field-move'
+            from
+            here
+            single-refusal(kind, from, here, message, hint)
+          back at
+      save target-is-carrier, is-linear-carrier-type(expression-type(target))
       back
         spend-expression walk-in
           at
           target
-          and(consuming, is-sole-type(given, forms))
+          and(and(consuming, not(target-is-loan)), or(is-sole-type(given, forms), target-is-carrier))
           depth
     case call
       link callee
       link args
+      save call-span, expression-span(node)
+      save called, callee-name(callee)
+      # scoped loan constructors: `loan(p)` / `borrow(p)` (shared) and
+      # `loan-mut(p)` / `borrow-mut(p)` (mutable) borrow without consuming
+      fork test
+        and is-equal(args/length, 1)
+          or is-equal(called, 'loan')
+            or is-equal(called, 'borrow')
+              or is-equal(called, 'loan-mut')
+                is-equal(called, 'borrow-mut')
+        hold
+          save arg, get(args, 0)
+          save is-mut, or(is-equal(called, 'loan-mut'), is-equal(called, 'borrow-mut'))
+          save owner, root-var-name(arg)
+          save arg-type, expression-type(arg)
+          fork test, is-unequal(owner, '')
+            hold
+              check-take-loan(walk-in, at, owner, is-mut, expression-span(arg), arg-type)
+          save at, spend-expression(walk-in, at, arg, false, depth)
+          back with-last(at, false, false, owner, is-mut, make(some, call-span), sole-type-name(arg-type))
+      # `list_push(xs, item)` mutates `xs` in place without consuming `xs`
+      fork test, and(is-equal(called, 'list_push'), is-equal(args/length, 2))
+        hold
+          save at, spend-expression(walk-in, at, get(args, 0), false, depth)
+          back clear-last(spend-expression(walk-in, at, get(args, 1), true, depth))
+      # calling a one-shot closure consumes the closure variable itself
+      save callee-consumes, false
+      sift callee
+        case variable
+          link cname
+          sift slot-on(at, cname)
+            case some
+              link cslot
+              fork test, or(cslot/oneshot, cslot/linear)
+                hold
+                  save callee-consumes, true
+            case none
+              save nothing, 0
+        miss save nothing, 0
       fork test, is-method-call(callee, forms)
         hold
           save at, spend-expression(walk-in, at, member-target(callee), true, depth)
         miss
-          save at, spend-expression(walk-in, at, callee, false, depth)
+          fork test, is-list-in-place-call(callee)
+            hold
+              save at, spend-expression(walk-in, at, member-target(callee), false, depth)
+            miss
+              save at, spend-expression(walk-in, at, callee, callee-consumes, depth)
       save params, callee-params(callee, forms)
-      save called, callee-name(callee)
+      # track within-call borrows and moves to catch aliasing conflicts like
+      # `use-both(loan-param: p, owned-param: p)` or two `loan-mut`s of `p`
+      save call-shared, make hash
+      save call-mut, make hash
+      save call-consumed, make hash
       save i, 0
       walk args
         take arg
-        sift params
-          case some
-            link held
-            fork test, is-below(i, held/length)
-              hold
-                save param, get(held, i)
-                save word, untracked-word(param/type)
-                save arg-type, expression-type(arg)
-                fork test, and(is-unequal(word, ''), is-sole-type(arg-type, forms))
+        save ptype, call-param-type-at(callee, params, i)
+        save arg-type, expression-type(arg)
+        save arg-span, expression-span(arg)
+        save owner, root-var-name(arg)
+        # resolve if `arg` is a local loan variable (so its underlying owner is
+        # also checked for within-call conflicts)
+        save resolved-owner, owner
+        save arg-is-loan-var, false
+        fork test, is-unequal(owner, '')
+          hold
+            sift slot-on(at, owner)
+              case some
+                link oslot
+                fork test, is-unequal(oslot/loan-of, '')
                   hold
-                    refuse-unknown walk-in
-                      called
-                      expression-span-of(arg)
-                      arg-type
-                      word
-          case none
-            save nothing, 0
-        save at, spend-expression(walk-in, at, arg, true, depth)
+                    save arg-is-loan-var, true
+                    fork test, is-unequal(oslot/loan-of, '<param>')
+                      hold
+                        save resolved-owner, oslot/loan-of
+              case none
+                save nothing, 0
+        save param-is-loan, is-loan-type(ptype)
+        save param-is-mut, is-loan-mut-type(ptype)
+        fork test, param-is-loan
+          hold
+            fork test, is-unequal(resolved-owner, '')
+              hold
+                fork test, not(arg-is-loan-var)
+                  hold
+                    check-take-loan(walk-in, at, resolved-owner, param-is-mut, arg-span, arg-type)
+                save from, walk-in/from
+                save here, with-file(arg-span, from)
+                fork test, param-is-mut
+                  hold
+                    fork test
+                      or call-shared/has(resolved-owner)
+                        or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
+                      hold
+                        save kind, make sole-reused
+                        save message
+                          '"{resolved-owner}" has conflicting mutable loan and another use in the same call'
+                        save hint
+                          'do not alias a `loan-mut` with another borrow or move of "{resolved-owner}"'
+                        tell-once walk-in/found
+                          resolved-owner
+                          'call-mut-conflict'
+                          from
+                          here
+                          single-refusal(kind, from, here, message, hint)
+                    save call-mut/{resolved-owner}, true
+                  miss
+                    fork test, or(call-mut/has(resolved-owner), call-consumed/has(resolved-owner))
+                      hold
+                        save kind, make sole-reused
+                        save message
+                          '"{resolved-owner}" cannot be loaned in the same call where it is mutably loaned or consumed'
+                        save hint
+                          'perform shared loans before consuming or mutably loaning "{resolved-owner}"'
+                        tell-once walk-in/found
+                          resolved-owner
+                          'call-loan-conflict'
+                          from
+                          here
+                          single-refusal(kind, from, here, message, hint)
+                    save call-shared/{resolved-owner}, true
+            save at, spend-expression(walk-in, at, arg, false, depth)
+          miss
+            sift params
+              case some
+                link held
+                fork test, is-below(i, held/length)
+                  hold
+                    save param, get(held, i)
+                    save word, untracked-word(param/type)
+                    fork test, and(is-unequal(word, ''), is-sole-type(arg-type, forms))
+                      hold
+                        refuse-unknown walk-in
+                          called
+                          arg-span
+                          arg-type
+                          word
+              case none
+                save nothing, 0
+            fork test
+              and is-unequal(resolved-owner, '')
+                or(call-shared/has(resolved-owner), call-mut/has(resolved-owner))
+              hold
+                save from, walk-in/from
+                save here, with-file(arg-span, from)
+                save kind, make sole-reused
+                save message
+                  '"{resolved-owner}" cannot be consumed while actively loaned in the same call'
+                save hint
+                  'finish loaning "{resolved-owner}" before moving it'
+                tell-once walk-in/found
+                  resolved-owner
+                  'call-consume-conflict'
+                  from
+                  here
+                  single-refusal(kind, from, here, message, hint)
+            fork test, and(is-unequal(resolved-owner, ''), is-tracked-on(at, resolved-owner, arg-type, forms))
+              hold
+                save call-consumed/{resolved-owner}, true
+            save at, spend-expression(walk-in, at, arg, true, depth)
         save i, add(i, 1)
-      back at
+      back clear-last(at)
     case binary
       link left
       link right
       save at, spend-expression(walk-in, at, left, true, depth)
-      back spend-expression(walk-in, at, right, true, depth)
+      back clear-last(spend-expression(walk-in, at, right, true, depth))
     case unary
       link operand
-      back spend-expression(walk-in, at, operand, true, depth)
+      back clear-last(spend-expression(walk-in, at, operand, true, depth))
     case array
       link items
       walk items
         take item
         save at, spend-expression(walk-in, at, item, true, depth)
-      back at
+      back clear-last(at)
     case map
       link entries
       walk entries
         take entry
         save at, spend-expression(walk-in, at, entry/key, true, depth)
         save at, spend-expression(walk-in, at, entry/value, true, depth)
-      back at
+      back clear-last(at)
     case record
+      link name
       link fields
       link positional
+      # `make loan, bind value, p` / `make loan-mut, bind value, p` creates a scoped loan
+      fork test
+        and or(is-equal(name, 'loan'), is-equal(name, 'loan-mut'))
+          or(is-equal(fields/length, 1), is-equal(positional/length, 1))
+        hold
+          save is-mut, is-equal(name, 'loan-mut')
+          save target-expr, make expression/unit, bind span, expression-span(node)
+          fork test, is-equal(fields/length, 1)
+            hold
+              save target-expr, get(fields, 0)/value
+            miss
+              save target-expr, get(positional, 0)
+          save loan-owner, root-var-name(target-expr)
+          save target-type, expression-type(target-expr)
+          fork test, is-unequal(loan-owner, '')
+            hold
+              check-take-loan(walk-in, at, loan-owner, is-mut, expression-span(target-expr), target-type)
+          save node-span, expression-span(node)
+          save at, spend-expression(walk-in, at, target-expr, false, depth)
+          back with-last(at, false, false, loan-owner, is-mut, make(some, node-span), sole-type-name(target-type))
       walk fields
         take field
         save at, spend-expression(walk-in, at, field/value, true, depth)
       walk positional
         take item
         save at, spend-expression(walk-in, at, item, true, depth)
-      back at
+      back clear-last(at)
     case template
       link parts
       walk parts
@@ -838,7 +1875,7 @@ task spend-expression
             save at, spend-expression(walk-in, at, inner, true, depth)
           case chunk
             save nothing, 0
-      back at
+      back clear-last(at)
     case await
       link inner
       back spend-expression(walk-in, at, inner, consuming, depth)
@@ -849,18 +1886,18 @@ task spend-expression
       walk params
         take param
         push(names, param/name)
-      spend-closure(walk-in, names, body, at)
-      back at
+      back spend-closure(walk-in, params, names, body, at, expression-span(node), depth)
     case conditional
       link branches
       link otherwise
+      save before, at
       save arms, make list
       walk branches
         take branch
         save at, spend-expression(walk-in, at, branch/cond, true, depth)
         push(arms, spend-expression(walk-in, at, branch/value, consuming, depth))
       push(arms, spend-maybe(walk-in, at, otherwise, consuming, depth))
-      back join-paths(arms)
+      back join-paths-checked(walk-in, arms, before, expression-span(node))
     miss back at
 
 task expression-span-of
@@ -883,13 +1920,17 @@ task spend-block
   mark private
 
   save at, path
+  save i, 0
 
   walk statements
     take one
     fork test, at/dead
       hold
         back at
+    # release any local scoped loans whose last use was before statement `i`
+    save at, release-dead-loans(at, statements, i)
     save at, spend-statement(walk-in, at, one, depth)
+    save i, add(i, 1)
   back at
 
 task spend-maybe-block
@@ -920,55 +1961,143 @@ task spend-statement
   mark private
 
   save at, path
+  save forms, walk-in/forms
 
   sift node
     case let
       link bound
       link init
+      link mutable
+      link let-span
+      link let-type
       save at, spend-expression(walk-in, at, init, true, depth)
-      back bind-fresh(at, bound, depth)
+      save init-type, let-type
+      sift init-type
+        case none
+          save init-type, expression-type(init)
+        case some
+          save nothing, 0
+      # propagate scoped loans, one-shot closures, or strict linear ownership onto `bound`
+      fork test, is-unequal(at/last-loan-of, '')
+        hold
+          save loan-slot
+            make-slot depth
+              false
+              false
+              at/last-loan-of
+              at/last-loan-mut
+              at/last-loan-span
+              make some, let-span
+              at/last-sort
+          back with-slot(clear-last(at), bound, loan-slot)
+      fork test, is-loan-type(init-type)
+        hold
+          save owner, root-var-name(init)
+          fork test, is-equal(owner, '')
+            hold
+              save owner, '<param>'
+          save loan-slot
+            make-slot depth
+              false
+              false
+              owner
+              is-loan-mut-type(init-type)
+              make some, let-span
+              make some, let-span
+              sole-type-name(init-type)
+          back with-slot(clear-last(at), bound, loan-slot)
+      save is-lin, or(at/last-linear, is-linear-type(init-type, forms))
+      save is-one, at/last-oneshot
+      save sort, sole-type-name(init-type)
+      fork test, and(is-one, is-equal(sort, 'sole value'))
+        hold
+          save sort, 'one-shot closure'
+      save slot
+        make-slot depth
+          is-lin
+          is-one
+          ''
+          false
+          make none
+          make some, let-span
+          sort
+      back with-slot(clear-last(at), bound, slot)
     case assign
       link target
+      link op
       link value
+      link assign-span
       save at, spend-expression(walk-in, at, value, true, depth)
       sift target
         case variable
           link assigned
-          # a new value under the old name: nothing of it is spent yet
+          # overwriting an unspent strict linear (`mult 1`) variable drops it unused
           save kept-depth, depth
           save known, slot-on(at, assigned)
           sift known
             case some
               link bound
               save kept-depth, bound/depth
+              fork test
+                and and(bound/linear, is-equal(bound/count, 0))
+                  is-equal(bound/loan-of, '')
+                hold
+                  save from, walk-in/from
+                  save here, with-file(assign-span, from)
+                  save message
+                    'linear value "{assigned}" (mult 1 {bound/sort}) was overwritten before being used'
+                  save hint
+                    'consume "{assigned}" before reassigning it'
+                  save kind, make sole-reused
+                  tell-once walk-in/found
+                    assigned
+                    'linear-overwrite'
+                    from
+                    here
+                    single-refusal(kind, from, here, message, hint)
             case none
               save nothing, 0
-          back bind-fresh(at, assigned, kept-depth)
+          save val-type, expression-type(value)
+          save is-lin, or(at/last-linear, is-linear-type(val-type, forms))
+          save is-one, at/last-oneshot
+          save slot
+            make-slot kept-depth
+              is-lin
+              is-one
+              at/last-loan-of
+              at/last-loan-mut
+              at/last-loan-span
+              make some, assign-span
+              sole-type-name(val-type)
+          back with-slot(clear-last(at), assigned, slot)
         case member
           link index
-          back spend-maybe(walk-in, at, index, true, depth)
-        miss back at
+          back clear-last(spend-maybe(walk-in, at, index, true, depth))
+        miss back clear-last(at)
     case expression
       link expr
-      back spend-expression(walk-in, at, expr, true, depth)
+      back clear-last(spend-expression(walk-in, at, expr, true, depth))
     case if
       link branches
       link otherwise
+      link if-span
       save arms, make list
+      save before, at
       walk branches
         take branch
         save at, spend-expression(walk-in, at, branch/cond, true, depth)
+        save before, at
         push(arms, spend-block(walk-in, at, branch/body, depth))
       push(arms, spend-maybe-block(walk-in, at, otherwise, depth))
-      back join-paths(arms)
+      back join-paths-checked(walk-in, arms, before, if-span)
     case match
       link subject
       link cases
       link otherwise
+      link match-span
       # a match whose arms take the subject's fields (`case granted` / `link note`)
-      # hands the subject on to them, as a
-      # match by value does on Rust: what an arm took is no longer the subject's. A
-      # match that binds nothing only reads
+      # hands the subject on to them, as a match by value does on Rust: what an arm
+      # took is no longer the subject's. A match that binds nothing only reads
       save takes, false
       walk cases
         take arm
@@ -976,6 +2105,7 @@ task spend-statement
           hold
             save takes, true
       save at, spend-expression(walk-in, at, subject, takes, depth)
+      save before, at
       save arms, make list
       walk cases
         take arm
@@ -984,49 +2114,92 @@ task spend-statement
           take each-name
           save one, bind-fresh(one, each-name, depth)
         push(arms, spend-block(walk-in, one, arm/body, depth))
-      push(arms, spend-maybe-block(walk-in, at, otherwise, depth))
-      back join-paths(arms)
+      sift otherwise
+        case some
+          link other
+          push(arms, spend-block(walk-in, at, other, depth))
+        case none
+          # if match is not closed (and has no otherwise), fall-through is a live arm
+          save is-closed, read closed
+          fork test, not(is-closed)
+            hold
+              push(arms, at)
+      back join-paths-checked(walk-in, arms, before, match-span)
     case while
       link cond
       link body
+      link while-span
       save inner, add(depth, 1)
       save turn, spend-expression(walk-in, at, cond, true, inner)
       save turn, spend-block(walk-in, turn, body, inner)
+      check-linear-exit(walk-in, turn, inner, while-span)
       save arms, make list
       push(arms, at)
       push(arms, revived(turn))
-      back join-paths(arms)
+      back join-paths-checked(walk-in, arms, at, while-span)
     case for-each
       link item
       link index
       link iterable
       link body
+      link loop-span
+      save is-parallel, read parallel
+      # walking a `list<sole-T>` consumes the list once and grants each iteration
+      # exclusive per-element ownership of `item`
       save at, spend-expression(walk-in, at, iterable, true, depth)
       save inner, add(depth, 1)
-      save turn, bind-fresh(at, item, inner)
+      save item-type, iterable-element-type(expression-type(iterable))
+      save turn
+        bind-typed at
+          item
+          inner
+          item-type
+          false
+          make some, loop-span
+          forms
       fork test, is-unequal(index, '')
         hold
           save turn, bind-fresh(turn, index, inner)
-      save turn, spend-block(walk-in, turn, body, inner)
+      save body-walk, walk-in
+      fork test, is-parallel
+        hold
+          save body-walk
+            make sole-walk
+              bind forms, walk-in/forms
+              bind found, walk-in/found
+              bind from, walk-in/from
+              bind parallel-depth, inner
+      save turn, spend-block(body-walk, turn, body, inner)
+      check-linear-exit(body-walk, turn, inner, loop-span)
       save arms, make list
       push(arms, at)
       push(arms, revived(turn))
-      back join-paths(arms)
+      back join-paths-checked(walk-in, arms, at, loop-span)
     case return
       link value
-      back ended(spend-maybe(walk-in, at, value, true, depth))
+      link ret-span
+      save after, spend-maybe(walk-in, at, value, true, depth)
+      check-linear-exit(walk-in, after, 0, ret-span)
+      back ended(after)
     case throw
       link value
       back ended(spend-expression(walk-in, at, value, true, depth))
     case break
+      link break-label
+      link break-span
+      check-linear-exit(walk-in, at, depth, break-span)
       back ended(at)
     case continue
+      link cont-label
+      link cont-span
+      check-linear-exit(walk-in, at, depth, cont-span)
       back ended(at)
     case exit
       back ended(at)
     case guard
       link body
       link catch
+      link guard-span
       save tried, spend-block(walk-in, at, body, depth)
       sift catch
         case some
@@ -1038,40 +2211,41 @@ task spend-statement
           save arms, make list
           push(arms, tried)
           push(arms, handler)
-          back join-paths(arms)
+          back join-paths-checked(walk-in, arms, at, guard-span)
         case none
           save arms, make list
           push(arms, tried)
-          back join-paths(arms)
+          back join-paths-checked(walk-in, arms, at, guard-span)
     case function
+      link fn-name
       link params
       link body
+      save fn-span, statement-span(node)
       save names, make list
       walk params
         take param
         push(names, param/name)
-      spend-closure(walk-in, names, body, at)
-      back at
+      save closure-params, make list
+      walk params
+        take param
+        push(closure-params, make(closure-param, bind(name, param/name), bind(type, param/type)))
+      back spend-closure(walk-in, closure-params, names, body, at, fn-span, depth)
     miss back at
 
-# one body: a task's, a closure's or a nested task's, with its own parameters
-task spend-body
+# one body: a task's, a closure's or a nested task's, with its own parameters and
+# optional captured outer sole/linear slots
+task spend-body-with
   take walk-in, like sole-walk
   take body, like list, like statement
-  take params, like list, like text
+  take start, like sole-path
+  take body-span, like span
 
   like void
 
   mark private
 
-  save start
-    make sole-path
-      bind dead, false
-      bind vars, make list
-  walk params
-    take each-name
-    save start, bind-fresh(start, each-name, 0)
-  spend-block(walk-in, start, body, 0)
+  save finished, spend-block(walk-in, start, body, 0)
+  check-linear-exit(walk-in, finished, 0, body-span)
 
 task skipped-keys
   like list, like text
@@ -1087,14 +2261,22 @@ task skipped-keys
   push(skip, 'stubShape')
   back skip
 
-# a closure is a body of its own, and names nothing sole from outside it
+# a closure may capture outer `sole` / linear values:
+# - capturing an active borrowed `loan` is refused (`sole-captured`, as the closure
+#   may outlive the borrow)
+# - capturing an owned `sole` / linear binding consumes it on the outer path and
+#   marks the closure itself as one-shot (`sole` / linear), so calling or copying
+#   the closure more than once is refused
 task spend-closure
   take walk-in, like sole-walk
-  take params, like list, like text
+  take params, like list, like closure-param
+  take param-names, like list, like text
   take body, like list, like statement
   take outer, like sole-path
+  take closure-span, like span
+  take depth, like number
 
-  like void
+  like sole-path
 
   mark private
 
@@ -1103,7 +2285,7 @@ task spend-closure
 
   # every name the closure binds itself
   save inside, make hash
-  walk params
+  walk param-names
     take each-name
     save inside/{each-name}, true
   walk reached/statements
@@ -1127,8 +2309,9 @@ task spend-closure
             take each-name
             save inside/{each-name}, true
       case function
-        link params
-        walk params
+        link fn-name
+        link fn-params
+        walk fn-params
           take param
           save inside/{param/name}, true
       case guard
@@ -1144,11 +2327,18 @@ task spend-closure
     take one
     sift one
       case closure
-        link params
-        walk params
+        link cparams
+        walk cparams
           take param
           save inside/{param/name}, true
       miss save nothing, 0
+
+  # collect outer sole/linear/one-shot/loan captures
+  save after-outer, outer
+  save captured-seen, make hash
+  save captured-slots, make list
+  save any-captured, false
+  save any-linear, false
   walk reached/expressions
     take one
     sift one
@@ -1158,25 +2348,95 @@ task spend-closure
         link given
         link bound-as
         fork test
-          and and(is-held-binding(bound-as), is-sole-type(given, forms))
-            and(not(inside/has(called)), is-bound-on(outer, called))
+          and and(is-held-binding(bound-as), not(inside/has(called)))
+            and(is-bound-on(outer, called), not(captured-seen/has(called)))
           hold
-            save from, walk-in/from
-            save here, with-file(at-span, from)
-            save sort, sole-type-name(given)
-            save message
-              '"{called}" is a `mark sole` {sort}, and a closure that names it could use it any number of times'
-            save hint
-              'pass the {sort} to the closure as a parameter, or use it outside the closure'
-            save kind, make sole-captured
-            tell-once walk-in/found
-              called
-              'captured'
-              from
-              here
-              single-refusal(kind, from, here, message, hint)
+            save tracked, is-tracked-on(outer, called, given, forms)
+            fork test, tracked
+              hold
+                save captured-seen/{called}, true
+                save is-loan, false
+                save cap-linear, is-linear-type(given, forms)
+                save cap-oneshot, false
+                save cap-sort, sole-type-name(given)
+                sift slot-on(outer, called)
+                  case some
+                    link oslot
+                    fork test, is-unequal(oslot/loan-of, '')
+                      hold
+                        save is-loan, true
+                    fork test, oslot/linear
+                      hold
+                        save cap-linear, true
+                    fork test, oslot/oneshot
+                      hold
+                        save cap-oneshot, true
+                    fork test, is-unequal(oslot/sort, '')
+                      hold
+                        save cap-sort, oslot/sort
+                  case none
+                    save nothing, 0
+                fork test, is-loan
+                  hold
+                    save from, walk-in/from
+                    save here, with-file(at-span, from)
+                    save message
+                      '"{called}" is a scoped `loan` of {cap-sort} and cannot be captured by a closure that may outlive the borrow'
+                    save hint
+                      'pass the value to the closure as a parameter or move an owned value into a one-shot closure'
+                    save kind, make sole-captured
+                    tell-once walk-in/found
+                      called
+                      'captured-loan'
+                      from
+                      here
+                      single-refusal(kind, from, here, message, hint)
+                  miss
+                    save any-captured, true
+                    fork test, cap-linear
+                      hold
+                        save any-linear, true
+                    # moving into the closure consumes the binding on the outer path
+                    save after-outer, spend-variable(walk-in, after-outer, called, at-span, given, depth)
+                    save inner-slot
+                      make-slot 0
+                        cap-linear
+                        cap-oneshot
+                        ''
+                        false
+                        make none
+                        make some, at-span
+                        cap-sort
+                    push(captured-slots, make(sole-var, bind(name, called), bind(slot, inner-slot)))
       miss save nothing, 0
-  spend-body(walk-in, body, params)
+
+  # check the closure's own body with its parameters and captured variables fresh
+  save inner-start, empty-path()
+  walk params
+    take param
+    save inner-start
+      bind-typed inner-start
+        param/name
+        0
+        param/type
+        false
+        make some, closure-span
+        forms
+  walk captured-slots
+    take cap
+    save inner-start, with-slot(inner-start, cap/name, cap/slot)
+  save inner-walk
+    make sole-walk
+      bind forms, walk-in/forms
+      bind found, walk-in/found
+      bind from, walk-in/from
+      bind parallel-depth, 0
+  spend-body-with(inner-walk, body, inner-start, closure-span)
+
+  fork test, any-captured
+    hold
+      back with-last(after-outer, true, any-linear, '', false, make(none), 'one-shot closure')
+  back clear-last(after-outer)
 
 task is-bound-on
   take path, like sole-path
@@ -1193,6 +2453,60 @@ task is-bound-on
         back true
   back false
 
+# whether a type anywhere mentions a linear carrier (`once<T>`, `linear<T>`,
+# `mult-one<T>`) or a scoped `loan<T>` / `loan-mut<T>`
+task type-needs-check
+  take given, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case named
+      link name
+      link args
+      fork test, or(is-loan-raw(given), is-linear-carrier(name, args/length))
+        hold
+          back true
+      walk args
+        take arg
+        fork test, type-needs-check(arg)
+          hold
+            back true
+      back false
+    case array
+      link element
+      back type-needs-check(element)
+    case map
+      link map-key
+      link map-value
+      back or(type-needs-check(map-key), type-needs-check(map-value))
+    case function
+      link fn-params
+      link fn-result
+      walk fn-params
+        take p
+        fork test, type-needs-check(p)
+          hold
+            back true
+      back type-needs-check(fn-result)
+    miss back false
+
+task maybe-type-needs-check
+  take given, like maybe, like type
+
+  like boolean
+
+  mark private
+
+  sift given
+    case some
+      link held
+      back type-needs-check(held)
+    case none
+      back false
+
 task check-sole-uses
   take program, like list, like statement
   take file, like text
@@ -1200,9 +2514,11 @@ task check-sole-uses
   like list, like diagnostic
 
   save sole-names, make hash
+  save linear-names, make hash
+  save shared-names, make hash
   save field-names, make hash
   save task-params, make hash
-  save any-sole, false
+  save any-tracked, false
 
   walk program
     take top
@@ -1212,42 +2528,79 @@ task check-sole-uses
         link fields
         link variants
         link sole
+        link shared
+        link twin-sort
+        fork test, shared
+          hold
+            save shared-names/{name}, true
+        save has-linear-field, false
+        save names, make list
+        walk fields
+          take field
+          push(names, field/name)
+          fork test, type-needs-check(field/type)
+            hold
+              save any-tracked, true
+              fork test, not(is-loan-raw(field/type))
+                hold
+                  save has-linear-field, true
+        walk variants
+          take variant
+          walk variant/fields
+            take field
+            push(names, field/name)
+            fork test, type-needs-check(field/type)
+              hold
+                save any-tracked, true
+                fork test, not(is-loan-raw(field/type))
+                  hold
+                    save has-linear-field, true
+        save field-names/{name}, names
         fork test, sole
           hold
-            save any-sole, true
+            save any-tracked, true
             save sole-names/{name}, true
-            # each sole form's field names, its cases' included, so `p/note` (a
-            # field) and `p/stamp()` (a method) are
-            # told apart
-            save names, make list
-            walk fields
-              take field
-              push(names, field/name)
-            walk variants
-              take variant
-              walk variant/fields
-                take field
-                push(names, field/name)
-            save field-names/{name}, names
+            fork test
+              or has-linear-field
+                or(is-equal(twin-sort, '1'), or(is-equal(twin-sort, 'once'), is-equal(twin-sort, 'linear')))
+              hold
+                save linear-names/{name}, true
+          miss
+            fork test, has-linear-field
+              hold
+                save sole-names/{name}, true
+                save linear-names/{name}, true
+      case function
+        link name
+        link params
+        link result
+        save task-params/{name}, params
+        walk params
+          take param
+          fork test
+            or is-equal(param/width, '1')
+              or is-equal(param/width, 'once')
+                or is-equal(param/width, 'linear')
+                  or is-equal(param/width, 'mult-one')
+                    maybe-type-needs-check(param/type)
+            hold
+              save any-tracked, true
+        fork test, maybe-type-needs-check(result)
+          hold
+            save any-tracked, true
       miss save nothing, 0
   save found
     make sole-found
       bind diagnostics, make list
       bind told, make hash
-  fork test, not(any-sole)
+  fork test, not(any-tracked)
     hold
       back found/diagnostics
-  walk program
-    take top
-    sift top
-      case function
-        link name
-        link params
-        save task-params/{name}, params
-      miss save nothing, 0
   save forms
     make sole-forms
       bind sole, sole-names
+      bind linear, linear-names
+      bind shared, shared-names
       bind fields, field-names
       bind tasks, task-params
   walk program
@@ -1272,24 +2625,48 @@ task check-sole-uses
                 bind forms, forms
                 bind found, found
                 bind from, from
-            save names, make list
+                bind parallel-depth, 0
+            save start, empty-path()
             walk params
               take param
-              push(names, param/name)
-            spend-body(walk-in, body, names)
+              save p-span, make some, span
+              sift param/span
+                case some
+                  link ps
+                  save p-span, make some, ps
+                case none
+                  save nothing, 0
+              save start
+                bind-typed start
+                  param/name
+                  0
+                  param/type
+                  is-linear-param(param, forms)
+                  p-span
+                  forms
+            spend-body-with(walk-in, body, start, span)
       miss save nothing, 0
   back found/diagnostics
 
 # ---- generics ----
-# a sole type as a type argument or an element, in a type written on a signature or
-# a form's field, `<>` for none
-task sole-inside
+# Composition by meet: `list<sole>`, `maybe<sole>`, `pair<sole, ...>`, `result`,
+# `loan<sole>`, `once<T>`, `linear<T>`, and non-`shared` user generic forms
+# propagate `sole`/linear ownership safely to the container.
+# ONLY unsafe generic instantiations are refused as `sole-generic`:
+# 1. a `mark shared` generic form instantiated with a `sole`/linear type argument
+#    (a shared reference aliases its payload across bindings)
+# 2. a `hash` / map keyed or valued by a `sole`/linear type (hash lookup copies)
+task unsafe-sole-generic
   take given, like type
   take sole
     like hash
       like text
       like boolean
-  take top, like boolean
+  take shared
+    like hash
+      like text
+      like boolean
+  take inside-unsafe, like boolean
 
   like text
 
@@ -1297,37 +2674,55 @@ task sole-inside
 
   sift given
     case named
-      fork test, and(not(top), sole/has(name))
+      link name
+      link args
+      fork test, is-loan-raw(given)
+        hold
+          back ''
+      fork test, and(inside-unsafe, or(sole/has(name), is-linear-carrier(name, args/length)))
         hold
           back name
+      save next-unsafe, or(inside-unsafe, shared/has(name))
+      fork test, is-equal(name, 'hash')
+        hold
+          save next-unsafe, true
       walk args
         take arg
-        save found, sole-inside(arg, sole, false)
+        save found, unsafe-sole-generic(arg, sole, shared, next-unsafe)
         fork test, is-unequal(found, '')
           hold
             back found
       back ''
     case array
-      back sole-inside(element, sole, false)
+      link element
+      back unsafe-sole-generic(element, sole, shared, inside-unsafe)
     case map
-      save found, sole-inside(key, sole, false)
+      link map-key
+      link map-value
+      save found, unsafe-sole-generic(map-key, sole, shared, true)
       fork test, is-unequal(found, '')
         hold
           back found
-      back sole-inside(value, sole, false)
+      back unsafe-sole-generic(map-value, sole, shared, true)
     case function
+      link params
+      link result
       walk params
         take param
-        save found, sole-inside(param, sole, true)
+        save found, unsafe-sole-generic(param, sole, shared, false)
         fork test, is-unequal(found, '')
           hold
             back found
-      back sole-inside(result, sole, true)
+      back unsafe-sole-generic(result, sole, shared, false)
     miss back ''
 
-task sole-inside-maybe
+task unsafe-sole-generic-maybe
   take given, like maybe, like type
   take sole
+    like hash
+      like text
+      like boolean
+  take shared
     like hash
       like text
       like boolean
@@ -1339,7 +2734,7 @@ task sole-inside-maybe
   sift given
     case some
       link held
-      back sole-inside(held, sole, true)
+      back unsafe-sole-generic(held, sole, shared, false)
     case none
       back ''
 
@@ -1357,9 +2752,9 @@ task refuse-generic
   save here, with-file(at, from)
 
   save message
-    '{where} holds the `mark sole` form "{found}" as a type argument or an element, and what a list, a hash or a generic form does with its elements is not one use'
+    '{where} holds the `mark sole` form "{found}" inside a `hash` or `mark shared` container, which can alias or duplicate its elements'
   save hint
-    'hold one {found} in a field of its own, or a form that is `mark sole` itself'
+    'hold {found} in a `list`, `maybe`, `pair`, or non-shared generic form so ownership propagates cleanly'
   save kind, make sole-generic
   push(out, single-refusal(kind, from, here, message, hint))
 
@@ -1370,6 +2765,7 @@ task check-sole-generics
   like list, like diagnostic
 
   save sole-names, make hash
+  save shared-names, make hash
   save any-sole, false
 
   walk program
@@ -1378,6 +2774,10 @@ task check-sole-generics
       case record-type
         link name
         link sole
+        link shared
+        fork test, shared
+          hold
+            save shared-names/{name}, true
         fork test, sole
           hold
             save any-sole, true
@@ -1410,7 +2810,7 @@ task check-sole-generics
             save shown, written-name(name)
             walk params
               take param
-              save found, sole-inside-maybe(param/type, sole-names)
+              save found, unsafe-sole-generic-maybe(param/type, sole-names, shared-names)
               fork test, is-unequal(found, '')
                 hold
                   refuse-generic out
@@ -1418,7 +2818,7 @@ task check-sole-generics
                     'the parameter "{param/name}" of "{shown}"'
                     span
                     from
-            save found, sole-inside-maybe(result, sole-names)
+            save found, unsafe-sole-generic-maybe(result, sole-names, shared-names)
             fork test, is-unequal(found, '')
               hold
                 refuse-generic(out, found, 'the result of "{shown}"', span, from)
@@ -1429,7 +2829,7 @@ task check-sole-generics
         link span
         walk fields
           take field
-          save found, sole-inside(field/type, sole-names, true)
+          save found, unsafe-sole-generic(field/type, sole-names, shared-names, false)
           fork test, is-unequal(found, '')
             hold
               refuse-generic out
@@ -1441,7 +2841,7 @@ task check-sole-generics
           take variant
           walk variant/fields
             take field
-            save found, sole-inside(field/type, sole-names, true)
+            save found, unsafe-sole-generic(field/type, sole-names, shared-names, false)
             fork test, is-unequal(found, '')
               hold
                 refuse-generic out

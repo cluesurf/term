@@ -62,6 +62,9 @@ load ./inequality
   find scale-linear
   find binding-equalities
   find field-atom
+  find condition-facts
+  find goal-provable
+  find goal-verdict
 
 load ./nonlinear
   find plain-path
@@ -86,15 +89,19 @@ load ./hold-facts
   find field-prefix
   find after-prefix
   find text-prefix
+  find contradiction
 
 load ./hold-reach
   find hold-walk
   find handles
+  find expression-handle-of
   find statement-handle-of
   find block-parts
   find statement-parts
   find expression-parts
   find impure-in
+  find impure-effect
+  find forget-writes
   find written-in-block
   find root-of
   find kind-of
@@ -114,6 +121,14 @@ load ./purity
   find read-names
   find reads-any
   find everything
+
+load ./oracle-bridge
+  find invariant-candidate
+  find counterexample-report
+  find no-counterexample
+  find find-counterexample
+  find suggest-loop-invariant
+  find make-candidate
 
 bind whole-float, take value, like float
   like boolean
@@ -1238,3 +1253,822 @@ bind digits-name, take value, like text
     text '(!$value.isEmpty && $value.allSatisfy(\{ $0.isASCII && $0.isNumber \}))'
   case kotlin
     text '($value.isNotEmpty() && $value.all \{ it in \'0\'..\'9\' \})'
+
+# ---- untrusted loop-invariant synthesis with mandatory certified replay ----
+# Every candidate from `oracle-bridge.suggest-loop-invariant` is UNTRUSTED and
+# MUST pass Term's own certified prover (`proves-in` -> `certificate.term`) for:
+#   1. Initiation:    pre => inv
+#   2. Consecution:   base && inv && cond && step(body) => inv'
+#   3. Postcondition: base && inv && !cond => post (when a postcondition is given)
+form certified-invariant-result
+  link certified, like boolean
+  link initiation-ok, like boolean
+  link consecution-ok, like boolean
+  link postcondition-ok, like boolean
+  link invariant, like list, like inequality
+  link label, like text
+  link counterexample, like counterexample-report
+
+form loop-step-paths
+  link ok, like boolean
+  link active, like list, like list, like inequality
+  link escaped, like list, like list, like inequality
+
+task empty-path-list
+  like list, like list, like inequality
+
+  mark private
+
+  back make list
+
+task one-text-list
+  take name, like text
+
+  like list, like text
+
+  mark private
+
+  save out, texts()
+  push(out, name)
+  back out
+
+task has-contradiction
+  take known, like list, like inequality
+
+  like boolean
+
+  mark private
+
+  walk known
+    take q
+    fork test, contradiction(q)
+      hold
+        back true
+  back false
+
+task rename-terms-for-step
+  take terms
+    like hash
+      like text
+      like float
+  take root, like text
+  take old, like text
+
+  like hash
+    like text
+    like float
+
+  mark private
+
+  save out, number-terms()
+
+  walk terms/keys()
+    take k
+    save out/{k}, terms/get(k)
+  save out/{old}, terms/get(root)
+  out/remove(root)
+  back out
+
+task rename-linear-for-step
+  take v, like linear
+  take root, like text
+  take old, like text
+
+  like linear
+
+  mark private
+
+  fork test, not(v/terms/has(root))
+    hold
+      back v
+  back
+    make linear
+      bind terms, rename-terms-for-step(v/terms, root, old)
+      bind constant, v/constant
+
+task rename-ineq-for-step
+  take q, like inequality
+  take root, like text
+  take old, like text
+
+  like inequality
+
+  mark private
+
+  fork test, not(q/linear/terms/has(root))
+    hold
+      back q
+  back
+    make inequality
+      bind linear, rename-linear-for-step(q/linear, root, old)
+      bind strict, q/strict
+
+task loop-cond-facts
+  take state, like hold-state
+  take calls, like hold-calls
+  take cond, like expression
+  take negated, like boolean
+  take side, like list, like inequality
+  take walk, like hold-walk
+  take known, like list, like inequality
+
+  like list, like inequality
+
+  mark private
+
+  back
+    call condition-facts, read state
+      read calls
+      read cond
+      read negated
+      read side
+      task
+        take e, like expression
+
+        like boolean
+
+        back impure-in(expression-parts(e), walk)
+      read known
+
+task step-one-statement
+  take state, like hold-state
+  take calls, like hold-calls
+  take stmt, like statement
+  take path, like list, like inequality
+  take walk, like hold-walk
+  take remaining-depth, like number
+
+  like loop-step-paths
+
+  mark private
+
+  save empty-a, empty-path-list()
+  save empty-e, empty-path-list()
+
+  fork test, has-contradiction(path)
+    hold
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+  sift stmt
+    case hold
+      # NEVER assume an unproven `hold` inside a loop body while certifying an invariant
+      save next-p, path
+      fork test, impure-in(statement-parts(stmt), walk)
+        hold
+          save start, handles()
+          push(start, statement-handle-of(stmt))
+          save next-p, impure-effect(state, path, start, statement-parts(stmt), walk, state/list-pushes)
+      save out-a, empty-path-list()
+      push(out-a, next-p)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+    case return
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+    case throw
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+    case exit
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, empty-e
+    case continue
+      save out-e, empty-path-list()
+      push(out-e, path)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, out-e
+    case break
+      save out-e, empty-path-list()
+      push(out-e, path)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, empty-a
+          bind escaped, out-e
+    case let
+      link let-name
+      link init
+      save cur, forget(path, one-text-list(let-name))
+      save def, defining-equalities(state, calls, let-name, init, walk)
+      save ali, binding-aliases(cur, let-name, init, walk)
+      save cur, both-facts(both-facts(cur, def), ali)
+      fork test, impure-in(statement-parts(stmt), walk)
+        hold
+          save start, handles()
+          push(start, statement-handle-of(stmt))
+          save cur, impure-effect(state, cur, start, statement-parts(stmt), walk, state/list-pushes)
+      save out-a, empty-path-list()
+      push(out-a, cur)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+    case assign
+      link target
+      link op
+      link value
+      save root, everything()
+      sift root-of(target)
+        case some
+          link known-root
+          save root, known-root
+        case none
+          save root, everything()
+      save is-var, false
+      sift target
+        case variable
+          save is-var, true
+        miss save is-var, false
+      save is-set, false
+      sift op
+        case set
+          save is-set, true
+        miss save is-set, false
+      save shifted, make none
+      fork test, is-var
+        hold
+          save shifted, shift-facts(state, calls, path, root, stmt, walk)
+      save not-shifted, true
+      sift shifted
+        case some
+          link mv
+          save not-shifted, false
+        case none
+          save not-shifted, true
+      save reread, false
+      fork test
+        and and(not-shifted, is-set)
+          and(is-var, not(walk/volatile/has(root)))
+        hold
+          save reread, reads-name(value, root)
+      save cur, path
+      save done, false
+      fork test, reread
+        hold
+          save old, '{root}#inv{state/mod-counter}'
+          save state/mod-counter, add(state/mod-counter, 1)
+          save side, facts()
+          sift to-linear(state, calls, value, side)
+            case some
+              link v
+              save now, atom-linear(root)
+              save new-val, rename-linear-for-step(v, root, old)
+              save gathered, facts()
+              walk path
+                take q
+                push(gathered, rename-ineq-for-step(q, root, old))
+              walk side
+                take q
+                push(gathered, rename-ineq-for-step(q, root, old))
+              push(gathered, at-most(now, new-val))
+              push(gathered, at-least(now, new-val))
+              save cur, forget(gathered, one-text-list(old))
+              save done, true
+            case none
+              save done, false
+      fork test, not(done)
+        hold
+          save is-mem, false
+          sift target
+            case member
+              save is-mem, true
+            miss save is-mem, false
+          fork test, is-mem
+            hold
+              save start, handles()
+              push(start, statement-handle-of(stmt))
+              save cur, forget-writes(path, start)
+            miss
+              sift shifted
+                case some
+                  link moved
+                  save cur, moved
+                case none
+                  save cur, forget(path, one-text-list(root))
+          fork test, and(is-mem, is-set)
+            hold
+              save cur, both-facts(cur, field-write-equalities(state, calls, target, value, walk))
+          fork test, and(and(not-shifted, is-set), is-var)
+            hold
+              save cur, both-facts(cur, defining-equalities(state, calls, root, value, walk))
+      fork test, impure-in(statement-parts(stmt), walk)
+        hold
+          save start, handles()
+          push(start, statement-handle-of(stmt))
+          save cur, impure-effect(state, cur, start, statement-parts(stmt), walk, state/list-pushes)
+      save out-a, empty-path-list()
+      push(out-a, cur)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+    case if
+      link branches
+      link otherwise
+      fork test, is-maximum(remaining-depth, 0)
+        hold
+          back
+            make loop-step-paths
+              bind ok, false
+              bind active, empty-a
+              bind escaped, empty-e
+      save cur, path
+      walk branches
+        take br
+        save start, handles()
+        push(start, expression-handle-of(br/cond))
+        save cur, impure-effect(state, cur, start, expression-parts(br/cond), walk, state/list-pushes)
+      save negs, facts()
+      save all-active, empty-path-list()
+      save all-escaped, empty-path-list()
+      walk branches
+        take br
+        save side, facts()
+        save conds, loop-cond-facts(state, calls, br/cond, false, side, walk, both-facts(cur, negs))
+        save branch-start, both-facts(both-facts(both-facts(cur, negs), side), conds)
+        save branch-res, step-loop-body(state, calls, br/body, branch-start, walk, subtract(remaining-depth, 1))
+        fork test, not(branch-res/ok)
+          hold
+            back branch-res
+        walk branch-res/active
+          take p
+          push(all-active, p)
+        walk branch-res/escaped
+          take p
+          push(all-escaped, p)
+        walk loop-cond-facts(state, calls, br/cond, true, facts(), walk, both-facts(cur, negs))
+          take nq
+          push(negs, nq)
+      sift otherwise
+        case some
+          link else-body
+          save else-res, step-loop-body(state, calls, else-body, both-facts(cur, negs), walk, subtract(remaining-depth, 1))
+          fork test, not(else-res/ok)
+            hold
+              back else-res
+          walk else-res/active
+            take p
+            push(all-active, p)
+          walk else-res/escaped
+            take p
+            push(all-escaped, p)
+        case none
+          push(all-active, both-facts(cur, negs))
+      fork test, is-above(add(all-active/length, all-escaped/length), 8)
+        hold
+          back
+            make loop-step-paths
+              bind ok, false
+              bind active, empty-a
+              bind escaped, empty-e
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, all-active
+          bind escaped, all-escaped
+    miss
+      # conservative sound over-approximation for nested loops / match / expression / guard
+      save cur, forget(path, written-names(statement-parts(stmt)))
+      fork test, impure-in(statement-parts(stmt), walk)
+        hold
+          save start, handles()
+          push(start, statement-handle-of(stmt))
+          save cur, impure-effect(state, cur, start, statement-parts(stmt), walk, state/list-pushes)
+      save out-a, empty-path-list()
+      push(out-a, cur)
+      back
+        make loop-step-paths
+          bind ok, true
+          bind active, out-a
+          bind escaped, empty-e
+
+# sound symbolic transition over a loop body, returning all reachable end-of-turn
+# and early-exit paths (or `ok: false` if path bound or nesting limit is exceeded)
+task step-loop-body
+  take state, like hold-state
+  take calls, like hold-calls
+  take body, like list, like statement
+  take start-facts, like list, like inequality
+  take walk, like hold-walk
+  take remaining-depth, like number
+
+  like loop-step-paths
+
+  save active, empty-path-list()
+  save escaped, empty-path-list()
+  push(active, start-facts)
+
+  walk body
+    take stmt
+    save next-active, empty-path-list()
+    walk active
+      take path
+      save res, step-one-statement(state, calls, stmt, path, walk, remaining-depth)
+      fork test, not(res/ok)
+        hold
+          back res
+      walk res/active
+        take ap
+        push(next-active, ap)
+      walk res/escaped
+        take ep
+        push(escaped, ep)
+    save active, next-active
+    fork test, is-above(add(active/length, escaped/length), 8)
+      hold
+        back
+          make loop-step-paths
+            bind ok, false
+            bind active, empty-path-list()
+            bind escaped, empty-path-list()
+  back
+    make loop-step-paths
+      bind ok, true
+      bind active, active
+      bind escaped, escaped
+
+task candidate-safe-for-loop
+  take candidate, like list, like inequality
+  take body, like list, like statement
+  take walk, like hold-walk
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(candidate/length, 0)
+    hold
+      back false
+  save body-impure, or(impure-in(block-parts(body), walk), writes-through-member(body))
+
+  walk candidate
+    take q
+    fork test, not(whole-float(q/linear/constant))
+      hold
+        back false
+    walk q/linear/terms/keys()
+      take key
+      fork test, not(whole-float(q/linear/terms/get(key)))
+        hold
+          back false
+      fork test, walk/volatile/has(key-root(key))
+        hold
+          back false
+      fork test, and(body-impure, is-state-atom(key))
+        hold
+          back false
+  back true
+
+task goal-verdict-proven
+  take v, like goal-verdict
+
+  like boolean
+
+  mark private
+
+  sift v
+    case proven
+      back true
+    miss back false
+
+# MANDATORY CERTIFIED REPLAY FOR AN UNTRUSTED LOOP-INVARIANT CANDIDATE.
+# Checks initiation (`pre => inv`), consecution (`base && inv && cond && step => inv'`),
+# and postcondition (`base && inv && !cond => post`, when `post-opt` is `some`) strictly
+# through Term's own certified prover (`proves-in` / `certificate.term` / `goal-provable`).
+task certify-loop-invariant
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take cond, like expression
+  take body, like list, like statement
+  take candidate, like invariant-candidate
+  take post-opt, like maybe, like expression
+  take walk, like hold-walk
+
+  like certified-invariant-result
+
+  save inv, candidate/inequalities
+
+  # 0. reject empty, volatile, or unsafe candidates outright
+  fork test, not(candidate-safe-for-loop(inv, body, walk))
+    hold
+      back
+        make certified-invariant-result
+          bind certified, false
+          bind initiation-ok, false
+          bind consecution-ok, false
+          bind postcondition-ok, false
+          bind invariant, facts()
+          bind label, candidate/label
+          bind counterexample, no-counterexample()
+  # 1. INITIATION: `pre => inv` (every inequality certified via `proves-in` / `certificate.term`)
+  save init-ok, true
+
+  walk inv
+    take q
+    fork test, not(proves-in(calls/provers/refine, pre, q))
+      hold
+        save init-ok, false
+        halt
+  fork test, not(init-ok)
+    hold
+      back
+        make certified-invariant-result
+          bind certified, false
+          bind initiation-ok, false
+          bind consecution-ok, false
+          bind postcondition-ok, false
+          bind invariant, facts()
+          bind label, candidate/label
+          bind counterexample, no-counterexample()
+  # 2. CONSECUTION: `base && inv && cond && step(body) => inv'` on EVERY reachable path
+  save side, facts()
+  save start-known, both-facts(base-facts, inv)
+  save cond-facts, loop-cond-facts(state, calls, cond, false, side, walk, start-known)
+  save turn-start, both-facts(both-facts(start-known, side), cond-facts)
+  save stepped, step-loop-body(state, calls, body, turn-start, walk, 6)
+  save step-ok, stepped/ok
+
+  fork test, step-ok
+    hold
+      walk stepped/active
+        take end-path
+        walk inv
+          take q
+          fork test, not(proves-in(calls/provers/refine, end-path, q))
+            hold
+              save step-ok, false
+              halt
+        fork test, not(step-ok)
+          hold
+            halt
+  fork test, step-ok
+    hold
+      walk stepped/escaped
+        take esc-path
+        walk inv
+          take q
+          fork test, not(proves-in(calls/provers/refine, esc-path, q))
+            hold
+              save step-ok, false
+              halt
+        fork test, not(step-ok)
+          hold
+            halt
+  fork test, not(step-ok)
+    hold
+      back
+        make certified-invariant-result
+          bind certified, false
+          bind initiation-ok, true
+          bind consecution-ok, false
+          bind postcondition-ok, false
+          bind invariant, facts()
+          bind label, candidate/label
+          bind counterexample, no-counterexample()
+  # 3. POSTCONDITION: `base && inv && !cond => post` (when `post-opt` is `some`)
+  save post-ok, true
+  save ce, no-counterexample()
+
+  sift post-opt
+    case some
+      link post-expr
+      save exit-facts, both-facts(base-facts, inv)
+      fork test, not(exits-early(body))
+        hold
+          save ended, loop-cond-facts(state, calls, cond, true, facts(), walk, exit-facts)
+          save exit-facts, both-facts(exit-facts, ended)
+      save post-ok, goal-verdict-proven(goal-provable(state, calls, post-expr, exit-facts))
+      fork test, not(post-ok)
+        hold
+          save ce, find-counterexample(exit-facts, post-expr, state/small-tasks)
+    case none
+      save post-ok, true
+  back
+    make certified-invariant-result
+      bind certified, post-ok
+      bind initiation-ok, true
+      bind consecution-ok, true
+      bind postcondition-ok, post-ok
+      bind invariant, inv
+      bind label, candidate/label
+      bind counterexample, ce
+
+# Synthesize candidate loop invariants via the untrusted oracle bridge and accept
+# ONLY those that pass Term's own certified checker (Initiation + Consecution).
+task synthesized-invariants
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take statement, like statement
+  take post-hints, like list, like expression
+  take walk, like hold-walk
+
+  like list, like inequality
+
+  sift statement
+    case while
+      link cond
+      link body
+      save candidates
+        suggest-loop-invariant state
+          calls
+          pre
+          cond
+          body
+          post-hints
+          walk
+      save accepted, facts()
+      save working, base-facts
+      save no-post, make none
+      # pass 1: certify each individual candidate incrementally (certified facts
+      # immediately become available to support subsequent candidates!)
+      save rejected, make list
+      walk candidates
+        take cand
+        save res
+          certify-loop-invariant state
+            calls
+            pre
+            working
+            cond
+            body
+            cand
+            no-post
+            walk
+        fork test, res/certified
+          hold
+            save accepted, both-facts(accepted, res/invariant)
+            save working, both-facts(working, res/invariant)
+          miss
+            fork test, and(res/initiation-ok, is-below(rejected/length, 6))
+              hold
+                push(rejected, cand)
+      # pass 2: try pairwise simultaneous induction for mutually supporting candidates
+      # whose initiation held individually
+      walk rejected
+        take a
+        take i
+        walk rejected
+          take b
+          take j
+          fork test, is-maximum(j, i)
+            hold
+              turn next
+          save joint
+            make-candidate '{a/label} && {b/label}'
+              both-facts(a/inequalities, b/inequalities)
+              'cegis-joint'
+          save res
+            certify-loop-invariant state
+              calls
+              pre
+              working
+              cond
+              body
+              joint
+              no-post
+              walk
+          fork test, res/certified
+            hold
+              save accepted, both-facts(accepted, res/invariant)
+              save working, both-facts(working, res/invariant)
+      back accepted
+    miss back facts()
+
+# Full oracle-assisted certified loop check against a required postcondition:
+# synthesizes candidates via `oracle-bridge`, certifies Initiation + Consecution
+# + Postcondition via Term's own prover, and on failure reports any verified
+# concrete counterexample.
+task certify-loop-with-oracle
+  take state, like hold-state
+  take calls, like hold-calls
+  take pre, like list, like inequality
+  take base-facts, like list, like inequality
+  take cond, like expression
+  take body, like list, like statement
+  take post, like expression
+  take walk, like hold-walk
+
+  like certified-invariant-result
+
+  save hints, make list
+  push(hints, post)
+  save candidates
+    suggest-loop-invariant state
+      calls
+      pre
+      cond
+      body
+      hints
+      walk
+  save working, base-facts
+  save accumulated, facts()
+  save labels, texts()
+  save no-post, make none
+  save some-post, make some, bind value, post
+
+  walk candidates
+    take cand
+    # first check if this single candidate (with already-certified facts) closes
+    # initiation + consecution + post
+    save direct
+      certify-loop-invariant state
+        calls
+        pre
+        working
+        cond
+        body
+        cand
+        some-post
+        walk
+    fork test, direct/certified
+      hold
+        fork test, is-equal(accumulated/length, 0)
+          hold
+            back direct
+        push(labels, cand/label)
+        back
+          make certified-invariant-result
+            bind certified, true
+            bind initiation-ok, true
+            bind consecution-ok, true
+            bind postcondition-ok, true
+            bind invariant, both-facts(accumulated, direct/invariant)
+            bind label, join-labels(labels)
+            bind counterexample, no-counterexample()
+    # otherwise if initiation + consecution held, accumulate it toward closing post
+    fork test, and(direct/initiation-ok, direct/consecution-ok)
+      hold
+        save accumulated, both-facts(accumulated, cand/inequalities)
+        save working, both-facts(working, cand/inequalities)
+        push(labels, cand/label)
+  # check if the accumulated certified invariant closes the postcondition
+  fork test, is-above(accumulated/length, 0)
+    hold
+      save combined, make-candidate(join-labels(labels), accumulated, 'certified-combined')
+      back
+        certify-loop-invariant state
+          calls
+          pre
+          base-facts
+          cond
+          body
+          combined
+          some-post
+          walk
+  # no candidate certified: report failure with any verified concrete counterexample
+  save exit-facts, base-facts
+
+  fork test, not(exits-early(body))
+    hold
+      save ended, loop-cond-facts(state, calls, cond, true, facts(), walk, exit-facts)
+      save exit-facts, both-facts(exit-facts, ended)
+  back
+    make certified-invariant-result
+      bind certified, false
+      bind initiation-ok, false
+      bind consecution-ok, false
+      bind postcondition-ok, false
+      bind invariant, facts()
+      bind label, ''
+      bind counterexample, find-counterexample(exit-facts, post, state/small-tasks)
+
+task join-labels
+  take parts, like list, like text
+
+  like text
+
+  mark private
+
+  save out, ''
+
+  walk parts
+    take part
+    fork test, is-equal(out, '')
+      hold
+        save out, part
+      miss
+        save out, '{out} && {part}'
+  back out
