@@ -4232,9 +4232,12 @@ task emit-let
       fork test, is-equal(kind, 'string')
         hold
           save primitive, 'string'
-      fork test, or(is-equal(kind, 'number'), is-equal(kind, 'float'))
+      fork test, is-equal(kind, 'number')
         hold
           save primitive, 'number'
+      fork test, is-equal(kind, 'float')
+        hold
+          save primitive, 'float'
       fork test, is-equal(kind, 'boolean')
         hold
           save primitive, 'boolean'
@@ -5231,6 +5234,94 @@ task ts-raise-identity
       back identity
     miss back ''
 
+# whether statements contain an unlabeled `break` outside nested loops (so a JS `switch` would hijack it)
+task ts-has-unlabeled-break
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  walk body
+    take one
+    sift one
+      case break
+        link br-label
+        fork test, is-equal(br-label, '')
+          hold
+            back true
+      case if
+        link br-branches
+        link br-otherwise
+        walk br-branches
+          take branch
+          fork test, ts-has-unlabeled-break(branch/body)
+            hold
+              back true
+        sift br-otherwise
+          case some
+            link other
+            fork test, ts-has-unlabeled-break(other)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case match
+        link m-subject
+        link m-cases
+        link m-otherwise
+        walk m-cases
+          take arm
+          fork test, ts-has-unlabeled-break(arm/body)
+            hold
+              back true
+        sift m-otherwise
+          case some
+            link other
+            fork test, ts-has-unlabeled-break(other)
+              hold
+                back true
+          case none
+            save nothing, 0
+      case guard
+        link g-body
+        link g-catch
+        fork test, ts-has-unlabeled-break(g-body)
+          hold
+            back true
+        sift g-catch
+          case some
+            link caught
+            fork test, ts-has-unlabeled-break(caught/body)
+              hold
+                back true
+          case none
+            save nothing, 0
+      miss save nothing, 0
+  back false
+
+# whether an arm's final statement leaves the switch on its own (`return`, `throw`, or `continue`)
+task ts-arm-exits
+  take body, like list, like statement
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(body/length, 0)
+    hold
+      back false
+  save last, get(body, subtract(body/length, 1))
+
+  sift last
+    case return
+      back true
+    case throw
+      back true
+    case continue
+      back true
+    miss back false
+
 task emit-match
   take node, like statement
   take depth, like number
@@ -5383,18 +5474,34 @@ task emit-match
           back out
       # THE SUBJECT IS EVALUATED ONCE, and a subject that is not already a NAME is
       # bound to one first
+      save match-subject-type, expression-type(match-subject)
+      sift match-subject
+        case await
+          link awaited-subject
+          sift match-subject-type
+            case none
+              save match-subject-type, expression-type(awaited-subject)
+            case some
+              save nothing, 0
+        miss save nothing, 0
+      save subject-kind, kind-of(match-subject-type)
+      save is-scalar-kind
+        or is-equal(subject-kind, 'string')
+          or(is-equal(subject-kind, 'number'), is-equal(subject-kind, 'boolean'))
       save is-name, is-dotted-name(raw)
       save root, root-text(raw)
       save shadowed, false
-      walk match-cases
-        take arm
-        walk
-          arm-locals field-names(case-fields(arm/label, match-subject, facts))
-            arm-binds(arm)
-          take pair
-          fork test, is-equal(to-camel(pair/local), root)
-            hold
-              save shadowed, true
+      fork test, not(is-scalar-kind)
+        hold
+          walk match-cases
+            take arm
+            walk
+              arm-locals field-names(case-fields(arm/label, match-subject, facts))
+                arm-binds(arm)
+              take pair
+              fork test, is-equal(to-camel(pair/local), root)
+                hold
+                  save shadowed, true
       save held, ''
       fork test, or(not(is-name), shadowed)
         hold
@@ -5407,6 +5514,84 @@ task emit-match
       walk match-cases
         take arm
         push(labels, arm/label)
+      # scalar text or number literal match: emit clean `switch` (falling back to
+      # `if`/`else if` only when an arm contains an unlabeled loop `break`)
+      fork test
+        and is-above(labels/length, 0)
+          or(is-equal(subject-kind, 'string'), is-equal(subject-kind, 'number'))
+        hold
+          save use-if, false
+          walk match-cases
+            take arm
+            fork test, ts-has-unlabeled-break(arm/body)
+              hold
+                save use-if, true
+          sift match-otherwise
+            case some
+              link other-check
+              fork test, ts-has-unlabeled-break(other-check)
+                hold
+                  save use-if, true
+            case none
+              save nothing, 0
+          save is-num, is-equal(subject-kind, 'number')
+          fork test, use-if
+            hold
+              save out, ''
+              save at, 0
+              walk match-cases
+                take arm
+                save case-lit, json-quote(arm/label)
+                fork test, is-num
+                  hold
+                    save case-lit, arm/label
+                save opener, ''
+                fork test, is-above(at, 0)
+                  hold
+                    save opener, ' else '
+                save out
+                  '{out}{opener}if ({subject} === {case-lit}) {emit-block(arm/body, depth, st, facts)}'
+                save at, add(at, 1)
+              sift match-otherwise
+                case some
+                  link other
+                  save out, '{out} else {emit-block(other, depth, st, facts)}'
+                case none
+                  save nothing, 0
+              back wrap-held(out, held, raw, depth)
+          save switch-arms, make list
+          save arm-body-pad, pad(add(depth, 2))
+          walk match-cases
+            take arm
+            save case-lit, json-quote(arm/label)
+            fork test, is-num
+              hold
+                save case-lit, arm/label
+            save arm-lines, statement-lines(arm/body, add(depth, 1), st, facts)
+            fork test, not(ts-arm-exits(arm/body))
+              hold
+                push(arm-lines, '{arm-body-pad}break')
+            fork test, is-equal(arm-lines/length, 0)
+              hold
+                push(switch-arms, '{inner-pad}case {case-lit}: \{\}')
+              miss
+                push switch-arms
+                  '{inner-pad}case {case-lit}: \{\n{join-texts(arm-lines, '\n')}\n{inner-pad}\}'
+          sift match-otherwise
+            case some
+              link other
+              save def-lines, statement-lines(other, add(depth, 1), st, facts)
+              fork test, is-equal(def-lines/length, 0)
+                hold
+                  push(switch-arms, '{inner-pad}default: \{\}')
+                miss
+                  push switch-arms
+                    '{inner-pad}default: \{\n{join-texts(def-lines, '\n')}\n{inner-pad}\}'
+            case none
+              save nothing, 0
+          save out
+            'switch ({subject}) \{\n{join-texts(switch-arms, '\n')}\n{pad(depth)}\}'
+          back wrap-held(out, held, raw, depth)
       save booleans, is-above(labels/length, 0)
       walk labels
         take label

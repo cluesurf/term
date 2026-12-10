@@ -47,9 +47,22 @@ load @term/base/list
 load @term/base/maybe
   find maybe
 
+load @term/base/text
+  find contains
+  find split
+
 load @term/compiler/parser/diagnostic
   find position
   find span
+
+load @term/compiler/parser/tree
+  find node, name cst-node
+  find root-node
+
+load @term/compiler/parser/words
+  find word-of
+  find head-word
+  find span-of-node
 
 load @term/compiler/compile/node
   find expression
@@ -128,6 +141,21 @@ form signature
   link params, like list, like param-type
   link result, like text
 
+# a concise property-head candidate on a call whose signature may live in an
+# imported module (`summary/signatures`)
+form property-candidate
+  link callee, like text
+  link name, like text
+  link span, like span
+
+form indexed-call
+  link callee, like text
+  link span, like span
+
+form indexed-record
+  link names, like list, like text
+  link span, like span
+
 form symbol-index
   link definitions
     like hash
@@ -140,6 +168,8 @@ form symbol-index
     like hash
       like text
       like signature
+  link properties, like list, like span
+  link property-candidates, like list, like property-candidate
 
 # what a position names, with the function whose scope holds it for a parameter or a
 # local
@@ -167,6 +197,22 @@ form index-build
       like text
       like definition
   link references, like list, like reference
+  link properties, like list, like span
+  link property-seen
+    like hash
+      like text
+      like boolean
+  link property-candidates, like list, like property-candidate
+  link groups-by-start
+    like hash
+      like text
+      like cst-node
+  link ast-starts
+    like hash
+      like text
+      like boolean
+  link record-sites, like list, like indexed-record
+  link call-sites, like list, like indexed-call
 
 # ---- finding a name in the text ----
 # a unit that may be part of a Term name: `[A-Za-z0-9-]`
@@ -522,6 +568,14 @@ task name-in
 
   back name-in-rows(build/rows, where, name, heads)
 
+# render compound `like` chains without commas inside hover/signature labels:
+# `list, like number` -> `list number`, `maybe, like text` -> `maybe text`
+task clean-type-text
+  take shown, like text
+  like text
+
+  back join(split(shown, ', like '), ' ')
+
 task closure-param-text
   take param, like closure-param
 
@@ -532,7 +586,7 @@ task closure-param-text
   sift param/type
     case some
       link given
-      back show-type(given)
+      back clean-type-text(show-type(given))
     case none
       back show-type(unknown-type())
 
@@ -546,7 +600,7 @@ task function-param-text
   sift param/type
     case some
       link given
-      back show-type(given)
+      back clean-type-text(show-type(given))
     case none
       back show-type(unknown-type())
 
@@ -573,7 +627,7 @@ task signature-of
       sift result
         case some
           link given
-          save result-text, show-type(given)
+          save result-text, clean-type-text(show-type(given))
         case none
           save kept, true
     miss save kept, true
@@ -680,6 +734,414 @@ task local-of
       bind span, where
       bind at, name-in(build, where, name, heads)
 
+# whether a function signature declares a parameter with `name`
+task signature-has-param
+  take sig, like signature
+  take name, like text
+
+  like boolean
+
+  walk sig/params
+    take param
+    fork test, is-equal(param/name, name)
+      hold
+        back true
+  back false
+
+task add-property
+  take build, like index-build
+  take where, like span
+
+  like void
+
+  mark private
+
+  fork test, is-unequal(where/start/line, where/end/line)
+    hold
+      send back
+  fork test, is-maximum(where/end/column, where/start/column)
+    hold
+      send back
+  save key, '{where/start/line}:{where/start/column}'
+
+  fork test, is-equal(build/property-seen/has(key), false)
+    hold
+      build/property-seen/set(key, true)
+      push(build/properties, where)
+
+task record-ast-start
+  take build, like index-build
+  take where, like span
+
+  like void
+
+  mark private
+
+  save key, '{where/start/line}:{where/start/column}'
+  build/ast-starts/set(key, true)
+
+task starts-with-name
+  take one, like cst-node
+
+  like boolean
+
+  mark private
+
+  sift one
+    case name
+      back true
+    case group
+      fork test, is-above(nodes/length, 0)
+        hold
+          save first, get(nodes, 0)
+          sift first
+            case name
+              back true
+            miss back false
+      back false
+    miss back false
+
+task is-plain-label-word
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  fork test, is-equal(word, '')
+    hold
+      back false
+  fork test, or(contains(word, '/'), contains(word, '\{'))
+    hold
+      back false
+  back true
+
+task index-cst-node
+  take build, like index-build
+  take one, like cst-node
+  take level, like number
+
+  like void
+
+  mark private
+  mark roam
+
+  sift one
+    case group
+      fork test, is-above(nodes/length, 0)
+        hold
+          save first, get(nodes, 0)
+          sift first
+            case name
+              sift span-of-node(first)
+                case some
+                  link head-span
+                  save key, '{head-span/start/line}:{head-span/start/column}'
+                  fork test, is-equal(build/groups-by-start/has(key), false)
+                    hold
+                      build/groups-by-start/set(key, one)
+                case none
+                  save nothing, 0
+              save head, ''
+              sift word-of(first)
+                case some
+                  link w
+                  save head, w
+                case none
+                  save nothing, 0
+              # explicit `bind <prop>, <value>` anywhere inside a top-level item
+              # (level >= 1; level 0 `bind name, take ...` is a host binding declaration)
+              fork test
+                and is-above(level, 0)
+                  and(is-equal(head, 'bind'), is-minimum(nodes/length, 2))
+                hold
+                  save prop-node, get(nodes, 1)
+                  fork test, starts-with-name(prop-node)
+                    hold
+                      sift word-of(prop-node)
+                        case some
+                          link prop-word
+                          fork test, is-plain-label-word(prop-word)
+                            hold
+                              sift span-of-node(prop-node)
+                                case some
+                                  link prop-span
+                                  add-property(build, prop-span)
+                                case none
+                                  save nothing, 0
+                        case none
+                          save nothing, 0
+            miss save nothing, 0
+          walk nodes
+            take child
+            index-cst-node(build, child, add(level, 1))
+    case name
+      walk parts
+        take part
+        index-cst-node(build, part, add(level, 1))
+    case text
+      walk parts
+        take part
+        index-cst-node(build, part, add(level, 1))
+    case interpolation
+      sift group
+        case some
+          link inner
+          index-cst-node(build, inner, add(level, 1))
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
+task index-cst-root
+  take build, like index-build
+  take tree, like root-node
+
+  like void
+
+  mark private
+
+  sift tree
+    case root
+      walk nodes
+        take top
+        index-cst-node(build, top, 0)
+
+task unwrap-wait-group
+  take one, like cst-node
+
+  like cst-node
+
+  mark private
+
+  sift one
+    case group
+      save head, ''
+      sift head-word(one)
+        case some
+          link w
+          save head, w
+        case none
+          save nothing, 0
+      fork test, and(is-equal(head, 'wait'), is-minimum(nodes/length, 2))
+        hold
+          save unwrapped, get(nodes, 1)
+          sift unwrapped
+            case group
+              link inner-nodes
+              link inner-opt
+              link inner-comments
+              back unwrapped
+            miss back one
+      back one
+    miss back one
+
+task push-tail-children
+  take one, like cst-node
+  take start, like number
+  take out, like list, like cst-node
+
+  like list, like cst-node
+
+  mark private
+
+  sift one
+    case group
+      save idx, start
+      walk test
+        hook test, is-below(idx, nodes/length)
+        hook hold
+          push(out, get(nodes, idx))
+          save idx, add(idx, 1)
+    miss save nothing, 0
+  back out
+
+task group-argument-children
+  take group-node, like cst-node
+
+  like list, like cst-node
+
+  mark private
+
+  save out, make list
+  save current, unwrap-wait-group(group-node)
+
+  sift current
+    case group
+      save head, ''
+      sift head-word(current)
+        case some
+          link w
+          save head, w
+        case none
+          save nothing, 0
+      save prefixed
+        or is-equal(head, 'make')
+          or(is-equal(head, 'call'), is-equal(head, 'tick'))
+      fork test, prefixed
+        hold
+          fork test, is-minimum(nodes/length, 2)
+            hold
+              save out, push-tail-children(get(nodes, 1), 1, out)
+          save out, push-tail-children(current, 2, out)
+        miss
+          save out, push-tail-children(current, 1, out)
+    miss save nothing, 0
+  back out
+
+task has-text-item
+  take items, like list, like text
+  take needle, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take one
+    fork test, is-equal(one, needle)
+      hold
+        back true
+  back false
+
+task is-call-modifier
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  fork test
+    or is-equal(word, 'bind')
+      or(is-equal(word, 'wait'), is-equal(word, 'halt'))
+    hold
+      back true
+  back or(is-equal(word, 'like'), is-equal(word, 'link'))
+
+task resolve-concise-properties
+  take build, like index-build
+  take signatures
+    like hash
+      like text
+      like signature
+
+  like void
+
+  mark private
+
+  walk build/record-sites
+    take rec
+    save key, '{rec/span/start/line}:{rec/span/start/column}'
+    fork test, build/groups-by-start/has(key)
+      hold
+        save grp, build/groups-by-start/get(key)
+        walk group-argument-children(grp)
+          take child
+          fork test, starts-with-name(child)
+            hold
+              sift word-of(child)
+                case some
+                  link w
+                  fork test
+                    and is-plain-label-word(w)
+                      and(is-unequal(w, 'bind'), has-text-item(rec/names, w))
+                    hold
+                      sift span-of-node(child)
+                        case some
+                          link prop-span
+                          save prop-key, '{prop-span/start/line}:{prop-span/start/column}'
+                          fork test, is-equal(build/ast-starts/has(prop-key), false)
+                            hold
+                              add-property(build, prop-span)
+                        case none
+                          save nothing, 0
+                case none
+                  save nothing, 0
+  walk build/call-sites
+    take site
+    save key, '{site/span/start/line}:{site/span/start/column}'
+    fork test, build/groups-by-start/has(key)
+      hold
+        save grp, build/groups-by-start/get(key)
+        walk group-argument-children(grp)
+          take child
+          fork test, starts-with-name(child)
+            hold
+              sift word-of(child)
+                case some
+                  link w
+                  fork test
+                    and is-plain-label-word(w)
+                      not(is-call-modifier(w))
+                    hold
+                      sift span-of-node(child)
+                        case some
+                          link prop-span
+                          save prop-key, '{prop-span/start/line}:{prop-span/start/column}'
+                          fork test, is-equal(build/ast-starts/has(prop-key), false)
+                            hold
+                              fork test, signatures/has(site/callee)
+                                hold
+                                  fork test, signature-has-param(signatures/get(site/callee), w)
+                                    hold
+                                      add-property(build, prop-span)
+                                miss
+                                  save cand
+                                    make property-candidate
+                                      bind callee, site/callee
+                                      bind name, w
+                                      bind span, prop-span
+                                  push(build/property-candidates, cand)
+                        case none
+                          save nothing, 0
+                case none
+                  save nothing, 0
+
+task record-expression-site
+  take build, like index-build
+  take node, like expression
+
+  like void
+
+  mark private
+
+  sift node
+    case variable
+      record-ast-start(build, span)
+    case hole
+      record-ast-start(build, span)
+    case binary
+      record-ast-start(build, span)
+    case unary
+      record-ast-start(build, span)
+    case member
+      record-ast-start(build, span)
+    case record
+      record-ast-start(build, span)
+      fork test, is-above(fields/length, 0)
+        hold
+          save field-names, make list
+          walk fields
+            take field
+            push(field-names, field/name)
+          save rec-site
+            make indexed-record
+              bind names, field-names
+              bind span, span
+          push(build/record-sites, rec-site)
+    case call
+      record-ast-start(build, span)
+      sift callee-name(callee)
+        case some
+          link called
+          save call-site-entry
+            make indexed-call
+              bind callee, called
+              bind span, span
+          push(build/call-sites, call-site-entry)
+        case none
+          save nothing, 0
+    miss save nothing, 0
+
 # references, and the parameters a task written as a value adds to the enclosing
 # function's scope
 task index-expression
@@ -690,6 +1152,8 @@ task index-expression
   like void
 
   mark private
+
+  record-expression-site(build, node)
 
   sift node
     case variable
@@ -874,12 +1338,38 @@ task build-index
 
   like symbol-index
 
+  save aliases, make hash
+  save parsed-tree, make none
+
+  fork test, is-unequal(text, '')
+    hold
+      save scanned
+        make scan-source
+          bind file, '\<index>'
+          bind text, text
+      save memo, fresh-parse-memo(4)
+      save parsed, parse-remembered(memo, scanned)
+      add-aliases(scan-parsed(parsed)/finds, aliases)
+      save parsed-tree, make some, parsed/tree
   save build
     make index-build
       bind rows, rows-of(text)
-      bind aliases, aliases-of(text)
+      bind aliases, aliases
       bind definitions, make hash
       bind references, make list
+      bind properties, make list
+      bind property-seen, make hash
+      bind property-candidates, make list
+      bind groups-by-start, make hash
+      bind ast-starts, make hash
+      bind record-sites, make list
+      bind call-sites, make list
+  sift parsed-tree
+    case some
+      link tree
+      index-cst-root(build, tree)
+    case none
+      save nothing, 0
   save functions, make list
   save scopes, make list
   save signatures, make hash
@@ -939,7 +1429,16 @@ task build-index
             bind span, span
             bind locals, locals
         push(scopes, scope)
+      case let
+        save one-stmt, make list
+        push(one-stmt, statement)
+        save exprs, make list
+        statements-in(one-stmt, exprs)
+        walk exprs
+          take expr
+          record-expression-site(build, expr)
       miss save nothing, 0
+  resolve-concise-properties(build, signatures)
   back
     make symbol-index
       bind definitions, build/definitions
@@ -947,6 +1446,8 @@ task build-index
       bind functions, functions
       bind scopes, scopes
       bind signatures, signatures
+      bind properties, build/properties
+      bind property-candidates, build/property-candidates
 
 # every function's signature. A signature is span-free, so this is safe over the
 # whole merged program: signature help

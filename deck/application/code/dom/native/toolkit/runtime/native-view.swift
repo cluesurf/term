@@ -9,14 +9,14 @@
 //
 // What a tag becomes:
 //
-//   a text node            a label (NSTextField label, UILabel)
-//   button                 a native button. Its title is the text of its children, which are never installed as views
+//   a text node            a wrapping label (NSTextField wrapping label, UILabel with numberOfLines = 0)
+//   button                 a native button. Text-only buttons set its native title; rich child views render inside a clickable stack
 //   input, textarea        a native text field, its value two-way
 //   switch                 the platform's switch (NSSwitch, UISwitch). `aria-checked` is its state, its change is `click`
 //   img                    NSImageView, UIImageView. `src` is a `data:` URI, a path or a URL, `alt` its accessibility label
 //   hr                     a hairline: NSBox's separator, a 1 point UIView. Vertical in a row
 //   scroll                 NSScrollView, UIScrollView, around a vertical stack the children go into
-//   span a b i em strong   a horizontal stack (an inline run)
+//   span a b i em strong   a wrapping attributed label for text/inline runs (promoting to a horizontal stack for non-inline views)
 //   swiftui                a SwiftUI view in a slot of the tree: its `name` picks a registered view, hosted in an
 //                          NSHostingView or a UIHostingController; its other attributes reach the view through an
 //                          observable `TermSlot`, and the view's events come back as the node's events
@@ -138,6 +138,7 @@ final class TermFieldDelegate: NSObject, NSTextFieldDelegate {
 final class TermNode {
     enum Kind {
         case text
+        case inline
         case container
         case button
         case field
@@ -160,7 +161,7 @@ final class TermNode {
     let key: Int
     let tag: String
     let kind: Kind
-    let view: TermPlatformView
+    var view: TermPlatformView
     var text: String
     var value = ""
     // whether the field holds text an input method has not committed yet (native-text-0003)
@@ -182,6 +183,10 @@ final class TermNode {
     var tapInstalled = false
     // a scroll's content: the stack its children go into, inside the scroll view, which is what the parent holds
     let inner: TermStack?
+    // a rich button's internal child stack (created lazily when non-text children are appended to a button)
+    var buttonContent: TermStack?
+    // true once an inline tag has been promoted from a wrapping attributed label to a horizontal stack container
+    var inlinePromoted = false
     // a divider's thickness, kept so a divider in a row can turn it into a width (a vertical line)
     var line: NSLayoutConstraint?
     // an image's loaded picture (NSImage, UIImage), kept so a change of fit can draw it again
@@ -204,14 +209,22 @@ final class TermNode {
     // the ratio constraints of this stack's growing children, each against the first, at 251 (D028)
     var shares: [NSLayoutConstraint] = []
 
+    var isRichButton: Bool {
+        kind == .button && buttonContent != nil
+    }
+
+    var isInlineText: Bool {
+        kind == .inline && !inlinePromoted
+    }
+
     // how many arranged views stand before the first child: the leading spacer, when there is one
     var leading: Int {
         spacers.isEmpty ? 0 : 1
     }
 
-    // the stack this node's children are installed in: its own view, or a scroll's content
+    // the stack this node's children are installed in: a scroll's content, a rich button's content, or its own stack view
     var box: TermStack? {
-        inner ?? view as? TermStack
+        inner ?? buttonContent ?? (view as? TermStack)
     }
 
     // how many nodes exist right now: counted here and in `deinit`, so a test can see a disposed branch's views freed
@@ -232,12 +245,31 @@ final class TermNode {
         if tag.isEmpty {
             kind = .text
             #if canImport(AppKit)
-            view = NSTextField(labelWithString: text)
+            let label = NSTextField(wrappingLabelWithString: text)
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            view = label
             #endif
             #if canImport(UIKit)
             let label = UILabel()
             label.text = text
             label.numberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            view = label
+            #endif
+        } else if INLINE_TAGS.contains(tag) {
+            kind = .inline
+            #if canImport(AppKit)
+            let label = NSTextField(wrappingLabelWithString: "")
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            view = label
+            #endif
+            #if canImport(UIKit)
+            let label = UILabel()
+            label.text = ""
+            label.numberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
             view = label
             #endif
         } else if tag == "button" {
@@ -428,6 +460,7 @@ final class TermNode {
         // process a UIButton reports none. Set here, a reader gets the same answer either way
         switch kind {
         case .text: view.accessibilityTraits = .staticText
+        case .inline: view.accessibilityTraits = tag == "a" ? [.staticText, .link] : .staticText
         case .button, .toggle, .choice: view.accessibilityTraits = .button
         case .range: view.accessibilityTraits = .adjustable
         case .image: view.accessibilityTraits = .image
@@ -436,17 +469,22 @@ final class TermNode {
         #endif
     }
 
-    // a text node takes its parent's meaning as traits: under `h1` to `h6` it is a header, under `a` a link, which is
-    // where UIKit puts both (native-accessibility-0007). AppKit and Android read the parent's role from the tree
+    // a text or inline node takes its parent's meaning as traits: under `h1` to `h6` it is a header, under `a` a link,
+    // which is where UIKit puts both (native-accessibility-0007). AppKit and Android read the parent's role from the tree
     func adoptTraits() {
         #if canImport(UIKit)
-        guard kind == .text, let parent else { return }
+        guard kind == .text || isInlineText else { return }
         var traits: UIAccessibilityTraits = .staticText
-        if parent.tag.count == 2, parent.tag.hasPrefix("h"), let level = Int(parent.tag.dropFirst()), (1...6).contains(level) {
-            traits.insert(.header)
-        }
-        if parent.tag == "a" {
+        if tag == "a" {
             traits.insert(.link)
+        }
+        if let parent {
+            if parent.tag.count == 2, parent.tag.hasPrefix("h"), let level = Int(parent.tag.dropFirst()), (1...6).contains(level) {
+                traits.insert(.header)
+            }
+            if parent.tag == "a" {
+                traits.insert(.link)
+            }
         }
         view.accessibilityTraits = traits
         #endif
@@ -457,16 +495,31 @@ final class TermNode {
         kind == .text ? text : children.map { $0.textContent }.joined()
     }
 
-    // the nearest node, this one or above, whose children are drawn by the node itself rather than installed
+    // the nearest node, this one or above, that is a plain text-only button drawing its children as its title
     var drawingAncestor: TermNode? {
         var at: TermNode? = self
         while let node = at {
             if node.kind == .button {
-                return node
+                return node.isRichButton ? nil : node
             }
             at = node.parent
         }
         return nil
+    }
+
+    // the outermost inline-text ancestor (including self) that renders this subtree as one wrapping attributed label
+    var inlineTextOwner: TermNode? {
+        var owner: TermNode? = isInlineText ? self : nil
+        var at = parent
+        while let node = at {
+            if node.isInlineText {
+                owner = node
+                at = node.parent
+            } else {
+                break
+            }
+        }
+        return owner
     }
 
     func fire(_ event: String) {
@@ -475,20 +528,28 @@ final class TermNode {
         }
     }
 
-    // a button draws its children's text as its title
+    // a simple text-only button draws its children's text as its title; a rich button renders its child view stack
     func refreshTitle() {
         guard kind == .button else { return }
+        let title = isRichButton ? "" : textContent
         #if canImport(AppKit)
-        (view as? NSButton)?.title = textContent
+        (view as? NSButton)?.title = title
+        if isRichButton && !attributes.contains(where: { $0.name == "aria-label" }) {
+            let spoken = textContent
+            view.setAccessibilityLabel(spoken)
+            (view as? NSControl)?.cell?.setAccessibilityLabel(spoken)
+        }
         #endif
         #if canImport(UIKit)
         // a system button animates a title change, so the drawn label kept the old count while `title(for:)` already
         // read the new one: the screenshot of 2026-10-02 showed `0` beside `high`. Set it unanimated and lay it out now
         if let button = view as? UIButton {
-            let title = textContent
             UIView.performWithoutAnimation {
                 button.setTitle(title, for: .normal)
                 button.layoutIfNeeded()
+            }
+            if isRichButton && !attributes.contains(where: { $0.name == "aria-label" }) {
+                button.accessibilityLabel = textContent
             }
         }
         #endif
@@ -553,6 +614,13 @@ struct TermStepperView: SwiftUI.View {
 }
 
 #if canImport(AppKit)
+// a rich button's internal layout stack: clicks pass through to the enclosing NSButton
+final class TermClickThroughStack: NSStackView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
 // a scroll's clip view, flipped so its content is laid from the top down as a page is
 final class TermTopClip: NSClipView {
     override var isFlipped: Bool { true }
@@ -687,6 +755,12 @@ enum nativeView {
     private static func holdContent(_ node: TermNode) {
         switch node.kind {
         case .container, .sheet, .hosted:
+            node.view.translatesAutoresizingMaskIntoConstraints = false
+            node.holds = [
+                node.view.widthAnchor.constraint(equalToConstant: 0),
+                node.view.heightAnchor.constraint(equalToConstant: 0),
+            ]
+        case .inline where node.inlinePromoted:
             node.view.translatesAutoresizingMaskIntoConstraints = false
             node.holds = [
                 node.view.widthAnchor.constraint(equalToConstant: 0),
@@ -886,6 +960,10 @@ enum nativeView {
             (node.view as? UILabel)?.text = value
             #endif
             node.drawingAncestor?.refreshTitle()
+            if let owner = node.inlineTextOwner {
+                refreshInlineText(owner)
+            }
+            refreshRichButtonLabel(node)
         }
     }
 
@@ -1136,7 +1214,16 @@ enum nativeView {
     private static func applyStyle(_ node: TermNode, _ property: String, _ value: String) {
         node.styles[property] = value
         let value = value.trimmingCharacters(in: .whitespaces)
-        // a scroll's layout words (direction, gap, padding) lay out its content
+        // an inline text tag explicitly given flex container layout promotes to a horizontal stack
+        if node.isInlineText && (
+            (property == "display" && value == "flex")
+            || property == "flex-direction"
+            || property == "gap"
+            || property == "justify-content"
+        ) {
+            promoteInlineToStack(node)
+        }
+        // a scroll's or rich button's layout words (direction, gap, padding) lay out its content
         let stack = node.box
 
         if drawLook(node, property, value) {
@@ -1304,6 +1391,10 @@ enum nativeView {
             break
         }
 
+        if node.kind == .button && ["flex-direction", "gap", "padding", "align-items", "justify-content"].contains(property) && stack == nil {
+            // stored in `node.styles` and applied automatically if rich child views are appended to this button
+            return
+        }
         if ["flex-direction", "gap", "padding"].contains(property) && stack == nil {
             unsupported.insert("\(property) on \(node.tag.isEmpty ? "text" : node.tag)")
         } else if !["flex-direction"].contains(property) {
@@ -1434,6 +1525,9 @@ enum nativeView {
             #else
             node.view.backgroundColor = fill
             #endif
+            if let owner = node.inlineTextOwner {
+                refreshInlineText(owner)
+            }
         case "border":
             let parts = value.split(separator: " ").map(String.init)
             guard parts.count == 3, parts[1] == "solid", let width = points(parts[0]), let edge = paint(parts[2]) else { return false }
@@ -1628,7 +1722,8 @@ enum nativeView {
             let field = node.view as? NSTextField
             let placeholder = field?.isEditable == true ? field?.placeholderString : nil
             let label = (cell?.accessibilityLabel() ?? node.view.accessibilityLabel()).flatMap { $0.isEmpty ? nil : $0 }
-            let name = label ?? placeholder ?? field?.stringValue ?? ""
+            let buttonText = node.isRichButton ? node.textContent : nil
+            let name = label ?? placeholder ?? field?.stringValue ?? buttonText ?? ""
             #else
             if node.view.accessibilityElementsHidden {
                 return "hidden|"
@@ -1641,8 +1736,10 @@ enum nativeView {
             let role = named.filter { traits.contains($0.0) }.map { $0.1 }.joined(separator: "+")
             // the label, else what VoiceOver speaks in its place: a field's placeholder, a button's title, a label's text
             let label = node.view.accessibilityLabel.flatMap { $0.isEmpty ? nil : $0 }
-            let name = label ?? (node.view as? UITextField)?.placeholder ?? (node.view as? UIButton)?.currentTitle
-                ?? (node.view as? UILabel)?.text ?? ""
+            let currentTitle = (node.view as? UIButton)?.currentTitle.flatMap { $0.isEmpty ? nil : $0 }
+            let buttonText = node.isRichButton ? node.textContent : nil
+            let name = label ?? (node.view as? UITextField)?.placeholder ?? currentTitle
+                ?? (node.view as? UILabel)?.text ?? buttonText ?? ""
             #endif
             return "\(role)|\(name)"
         }
@@ -1686,6 +1783,292 @@ enum nativeView {
         for child in node.children {
             restyleText(child)
         }
+        if let owner = node.inlineTextOwner {
+            refreshInlineText(owner)
+        }
+    }
+
+    // ---- rich inline text runs and rich button child hierarchies ----
+
+    private static func inlineFont(
+        family: String?,
+        size: CGFloat,
+        heft: Weight,
+        bold: Bool,
+        italic: Bool,
+        mono: Bool,
+        small: Bool
+    ) -> Typeface {
+        let scaled = small ? max(10, size * 0.85) : size
+        let finalWeight: Weight = bold ? .bold : heft
+        var face: Typeface
+        if mono && family == nil {
+            face = Typeface.monospacedSystemFont(ofSize: scaled, weight: finalWeight)
+        } else {
+            face = typefaceFor(family, scaled, finalWeight)
+        }
+        if italic {
+            #if canImport(AppKit)
+            face = NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask)
+            #else
+            if let descriptor = face.fontDescriptor.withSymbolicTraits(face.fontDescriptor.symbolicTraits.union(.traitItalic)) {
+                face = UIFont(descriptor: descriptor, size: scaled)
+            }
+            #endif
+        }
+        return face
+    }
+
+    private static func appendAttributed(
+        _ node: TermNode,
+        into out: NSMutableAttributedString,
+        bold: Bool,
+        italic: Bool,
+        mono: Bool,
+        small: Bool,
+        link: Bool,
+        paragraph: NSParagraphStyle
+    ) {
+        let nextBold = bold || node.tag == "b" || node.tag == "strong"
+        let nextItalic = italic || node.tag == "i" || node.tag == "em"
+        let nextMono = mono || node.tag == "code" || node.tag == "kbd"
+        let nextSmall = small || node.tag == "small"
+        let nextLink = link || node.tag == "a"
+
+        if node.kind == .text {
+            guard !node.text.isEmpty else { return }
+            let ink = inherited(node, "color").flatMap { paint($0) }
+            let size = inherited(node, "font-size").flatMap { points($0) }
+            let heft = inherited(node, "font-weight").flatMap { Double($0) }
+            let family = inherited(node, "font-family").map(firstFamily)
+            let bg = node.parent.flatMap { $0.isInlineText ? ($0.styles["background"] ?? $0.styles["background-color"]) : nil }.flatMap { paint($0) }
+
+            #if canImport(AppKit)
+            let defaultSize = NSFont.systemFontSize
+            let defaultInk: Paint = nextLink ? .linkColor : .labelColor
+            #else
+            let defaultSize: CGFloat = 17
+            let defaultInk: Paint = nextLink ? .link : .label
+            #endif
+            let face = inlineFont(
+                family: family,
+                size: size ?? defaultSize,
+                heft: heft.map(weight) ?? .regular,
+                bold: nextBold,
+                italic: nextItalic,
+                mono: nextMono,
+                small: nextSmall
+            )
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: face,
+                .foregroundColor: ink ?? defaultInk,
+                .paragraphStyle: paragraph,
+            ]
+            if nextLink {
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            if let bg {
+                attrs[.backgroundColor] = bg
+            }
+            out.append(NSAttributedString(string: node.text, attributes: attrs))
+            return
+        }
+
+        for child in node.children {
+            appendAttributed(
+                child,
+                into: out,
+                bold: nextBold,
+                italic: nextItalic,
+                mono: nextMono,
+                small: nextSmall,
+                link: nextLink,
+                paragraph: paragraph
+            )
+        }
+    }
+
+    // rebuild the wrapping attributed text on the outermost inline-text node from its text and inline descendants
+    private static func refreshInlineText(_ owner: TermNode) {
+        guard owner.isInlineText else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byWordWrapping
+        let built = NSMutableAttributedString()
+        appendAttributed(owner, into: built, bold: false, italic: false, mono: false, small: false, link: false, paragraph: paragraph)
+        #if canImport(AppKit)
+        if let label = owner.view as? NSTextField {
+            label.maximumNumberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            label.attributedStringValue = built
+        }
+        #else
+        if let label = owner.view as? UILabel {
+            label.numberOfLines = 0
+            label.lineBreakMode = .byWordWrapping
+            label.attributedText = built
+        }
+        #endif
+    }
+
+    private static func refreshRichButtonLabel(_ node: TermNode) {
+        var at = node.parent
+        while let current = at {
+            if current.isRichButton {
+                current.refreshTitle()
+                return
+            }
+            at = current.parent
+        }
+    }
+
+    // promote a button from plain native title mode to a clickable child-view stack when non-text children are added
+    private static func promoteRichButton(_ button: TermNode) {
+        guard button.kind == .button, !button.isRichButton else { return }
+        #if canImport(AppKit)
+        let stack = TermClickThroughStack()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        #else
+        let stack = TermStack()
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.isUserInteractionEnabled = false
+        #endif
+        stack.spacing = 0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        button.view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: button.view.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: button.view.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: button.view.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: button.view.bottomAnchor),
+        ])
+        button.buttonContent = stack
+        button.refreshTitle()
+        // apply any layout styles set on the button before its rich children arrived
+        for property in ["display", "flex-direction", "gap", "align-items", "justify-content", "padding"] {
+            if let raw = button.styles[property] {
+                applyStyle(button, property, raw)
+            }
+        }
+        // mount any existing children (such as text nodes appended before an icon) into the stack in order
+        for (idx, existing) in button.children.enumerated() where existing.view.superview !== stack {
+            restyleText(existing)
+            if existing.isInlineText {
+                refreshInlineText(existing)
+            }
+            stack.insertArrangedSubview(existing.view, at: arrangedIndex(button, installed: idx))
+            holdInsets(existing.view, in: stack)
+            if shouldFill(existing, in: button) {
+                fill(existing.view, in: stack)
+            }
+        }
+        settle(button)
+    }
+
+    // revert a rich button back to plain native title mode if all non-text children are removed
+    private static func demoteRichButtonIfPlain(_ button: TermNode) {
+        guard button.isRichButton else { return }
+        guard !button.children.contains(where: { $0.kind != .text }) else {
+            button.refreshTitle()
+            return
+        }
+        if let content = button.buttonContent {
+            for child in button.children {
+                child.view.removeFromSuperview()
+            }
+            content.removeFromSuperview()
+            button.buttonContent = nil
+        }
+        button.refreshTitle()
+    }
+
+    // promote an inline tag from a wrapping attributed label to a horizontal stack when it hosts non-inline views or flex layout
+    private static func promoteInlineToStack(_ node: TermNode) {
+        guard node.isInlineText else { return }
+        if let parent = node.parent, parent.isInlineText {
+            promoteInlineToStack(parent)
+        }
+        let oldView = node.view
+        let stack = TermStack()
+        #if canImport(AppKit)
+        stack.orientation = .horizontal
+        stack.alignment = .firstBaseline
+        #else
+        stack.axis = .horizontal
+        stack.alignment = .firstBaseline
+        #endif
+        stack.spacing = 0
+        node.inlinePromoted = true
+        node.view = stack
+        holdContent(node)
+        let rest = makeSpacer(stack, priority: 249)
+        stack.addArrangedSubview(rest.view)
+        node.rest = rest.view
+        node.restHold = rest.hold
+        node.restVertical = false
+
+        // swap in parent stack if already mounted
+        if let parent = node.parent, let parentBox = parent.box, let at = parentBox.arrangedSubviews.firstIndex(where: { $0 === oldView }) {
+            parentBox.removeArrangedSubview(oldView)
+            oldView.removeFromSuperview()
+            parentBox.insertArrangedSubview(stack, at: at)
+            holdInsets(stack, in: parentBox)
+            if shouldFill(node, in: parent) {
+                fill(stack, in: parentBox)
+            }
+            settle(parent)
+        } else {
+            oldView.removeFromSuperview()
+        }
+
+        // transfer tap listener if click handlers were registered before promotion
+        if node.tapInstalled {
+            node.tapInstalled = false
+            if let existing = node.listeners.first(where: { $0.event == "click" }) {
+                node.tapInstalled = true
+                let action = TermAction { [weak node] in node?.fire("click") }
+                node.keep.append(action)
+                #if canImport(AppKit)
+                stack.addGestureRecognizer(NSClickGestureRecognizer(target: action, action: #selector(TermAction.fire)))
+                #else
+                stack.isUserInteractionEnabled = true
+                stack.addGestureRecognizer(UITapGestureRecognizer(target: action, action: #selector(TermAction.fire)))
+                #endif
+                _ = existing
+            }
+        }
+
+        // re-apply visual/layout styles and mount existing children as views
+        let savedStyles = node.styles
+        for (prop, val) in savedStyles {
+            applyStyle(node, prop, val)
+        }
+        for (idx, child) in node.children.enumerated() where child.kind != .sheet {
+            restyleText(child)
+            if child.isInlineText {
+                refreshInlineText(child)
+            }
+            stack.insertArrangedSubview(child.view, at: arrangedIndex(node, installed: idx))
+            holdInsets(child.view, in: stack)
+            if shouldFill(child, in: node) {
+                fill(child.view, in: stack)
+            }
+        }
+        settle(node)
+    }
+
+    // bound a wrapping label's width to its vertical stack so multi-line wrapping works while short text keeps its intrinsic width
+    private static func constrainWrappingLabel(_ child: TermNode, in stack: TermStack) {
+        guard (child.kind == .text || child.isInlineText), vertical(stack), child.styles["width"] == nil else { return }
+        #if canImport(AppKit)
+        let across = stack.edgeInsets.left + stack.edgeInsets.right
+        #else
+        let margins = stack.isLayoutMarginsRelativeArrangement ? stack.directionalLayoutMargins : .zero
+        let across = margins.leading + margins.trailing
+        #endif
+        child.view.translatesAutoresizingMaskIntoConstraints = false
+        child.view.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor, constant: -across).isActive = true
     }
 
     private static func drawText(_ node: TermNode) {
@@ -2206,18 +2589,51 @@ enum nativeView {
     }
 
     // THE ONE TAIL of `append`, `insertBefore` and `replace`, so the three cannot drift apart again (beat-term-0049: a
-    // node `replace` swapped in was never filled, because only the other two did it). A node under a drawing ancestor
-    // refreshes the ancestor's title, a dialog's content is never in the page (the platform presents it when it opens),
-    // and any other goes in as the `installed`-th installed child, a divider turned across its stack and a node that
-    // fills its stack's cross axis pinned to it
+    // node `replace` swapped in was never filled, because only the other two did it). A plain text-only button refreshes
+    // its title, while a button given a non-text child promotes to a clickable child-view stack; an inline tag holding
+    // text/inline children updates its wrapping attributed label, promoting to a horizontal stack only for non-inline
+    // views; a dialog's content is never in the page (the platform presents it when it opens); any other child goes in
+    // as the `installed`-th installed child, a divider turned across its stack and a node that fills its stack's cross
+    // axis pinned to it
     private static func install(_ child: TermNode, in parent: TermNode, installed: Int) {
+        // if a non-text child enters a plain button, promote the button to host its child view hierarchy
+        if parent.kind == .button && !parent.isRichButton && child.kind != .text {
+            promoteRichButton(parent)
+            if child.view.superview === parent.box {
+                return
+            }
+        }
         if let drawing = parent.drawingAncestor {
             drawing.refreshTitle()
-        } else if child.kind == .sheet {
             return
-        } else if let stack = parent.box {
-            stack.insertArrangedSubview(child.view, at: arrangedIndex(parent, installed: installed))
+        }
+        // inline text run: text and unpromoted inline children render inside the outermost wrapping attributed label;
+        // any non-inline view child promotes the inline node to a horizontal stack container so child views render cleanly
+        if parent.isInlineText {
+            if child.kind == .text || child.isInlineText {
+                if let owner = parent.inlineTextOwner {
+                    refreshInlineText(owner)
+                }
+                refreshRichButtonLabel(parent)
+                return
+            } else {
+                promoteInlineToStack(parent)
+                if child.view.superview === parent.box {
+                    return
+                }
+            }
+        }
+        if child.kind == .sheet {
+            return
+        }
+        if let stack = parent.box {
+            if child.isInlineText {
+                refreshInlineText(child)
+            }
+            let targetIndex = min(arrangedIndex(parent, installed: installed), stack.arrangedSubviews.count)
+            stack.insertArrangedSubview(child.view, at: targetIndex)
             holdInsets(child.view, in: stack)
+            constrainWrappingLabel(child, in: stack)
             if child.kind == .divider {
                 orient(child, across: stack)
             }
@@ -2225,6 +2641,7 @@ enum nativeView {
                 fill(child.view, in: stack)
             }
             settle(parent)
+            refreshRichButtonLabel(parent)
         }
     }
 
@@ -2354,7 +2771,15 @@ enum nativeView {
         parent.children.removeAll { $0 === child }
         child.parent = nil
         child.view.removeFromSuperview()
-        parent.drawingAncestor?.refreshTitle()
+        if parent.isRichButton {
+            demoteRichButtonIfPlain(parent)
+        } else {
+            parent.drawingAncestor?.refreshTitle()
+        }
+        if let owner = parent.inlineTextOwner {
+            refreshInlineText(owner)
+        }
+        refreshRichButtonLabel(parent)
         settle(parent)
     }
 
@@ -2371,7 +2796,12 @@ enum nativeView {
             fresh.parent = parent
             old.parent = nil
             old.view.removeFromSuperview()
+            fresh.adoptTraits()
+            restyleText(fresh)
             install(fresh, in: parent, installed: installedBefore)
+            if parent.isRichButton {
+                demoteRichButtonIfPlain(parent)
+            }
         }
     }
 
@@ -2383,7 +2813,15 @@ enum nativeView {
                 child.view.removeFromSuperview()
             }
             node.children = []
-            node.drawingAncestor?.refreshTitle()
+            if node.isRichButton {
+                demoteRichButtonIfPlain(node)
+            } else {
+                node.drawingAncestor?.refreshTitle()
+            }
+            if let owner = node.inlineTextOwner {
+                refreshInlineText(owner)
+            }
+            refreshRichButtonLabel(node)
             // no child grows now: the rest spacer is back at 249
             settle(node)
         }
@@ -3037,7 +3475,25 @@ enum nativeView {
                 #else
                 return (node.view as? UILabel)?.text ?? ""
                 #endif
+            case .inline:
+                if node.isInlineText {
+                    #if canImport(AppKit)
+                    let drawn = (node.view as? NSTextField)?.attributedStringValue.string ?? ""
+                    #else
+                    let drawn = (node.view as? UILabel)?.attributedText?.string ?? (node.view as? UILabel)?.text ?? ""
+                    #endif
+                    if drawn.isEmpty && !node.textContent.isEmpty {
+                        return "<\(node.tag)></\(node.tag)>"
+                    }
+                    return "<\(node.tag)>\(serializeInlineChildren(node))</\(node.tag)>"
+                }
+                let installed = node.children.filter { $0.view.superview === node.view }
+                return "<\(node.tag)>\(installed.map { serialize($0) }.joined())</\(node.tag)>"
             case .button:
+                if node.isRichButton, let content = node.buttonContent {
+                    let installed = node.children.filter { $0.view.superview === content }
+                    return "<button>\(installed.map { serialize($0) }.joined())</button>"
+                }
                 #if canImport(AppKit)
                 let title = (node.view as? NSButton)?.title ?? ""
                 #else
@@ -3092,6 +3548,18 @@ enum nativeView {
                 return "<swiftui name=\"\(hostedName(node))\" size=\"\(Int(hosting.width.rounded())),\(Int(hosting.height.rounded()))\"></swiftui>"
             }
         }
+    }
+
+    private static func serializeInlineChildren(_ node: TermNode) -> String {
+        node.children.map { child in
+            if child.kind == .text {
+                return child.text
+            }
+            if child.isInlineText {
+                return "<\(child.tag)>\(serializeInlineChildren(child))</\(child.tag)>"
+            }
+            return serialize(child)
+        }.joined()
     }
 
     // a PNG of the window's content as drawn
