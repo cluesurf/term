@@ -66,6 +66,9 @@ load ./event
   find comma-after-leaf
   find build-events
 
+load ./member-path
+  find starts-with-member-separator
+
 # CST trivia: a comment written on a line above a node
 form comment
   link text, like text
@@ -347,6 +350,34 @@ task read-event
               lift(top(b), outer)
             miss unexpected(b, one)
         miss unexpected(b, one)
+    case chain-member-call
+      save here, base(b)
+      sift here/kind
+        case root-draft
+          fork test, last-is-group(here)
+            hold
+              save call, here/children/pop()
+              save outer, path-after-call(b, call, read(text), span, follows)
+              attach-chain-group(b, here, call, outer)
+            miss
+              unexpected(b, one)
+        case group-draft
+          fork test, last-is-group(here)
+            hold
+              save call, here/children/pop()
+              save outer, path-after-call(b, call, read(text), span, follows)
+              attach-chain-group(b, here, call, outer)
+            miss
+              unexpected(b, one)
+        case hole-draft
+          sift here/group
+            case some
+              save outer, path-after-call(b, value, read(text), span, follows)
+              save here/group, make some, outer
+              push(top(b)/line, outer)
+              lift(top(b), outer)
+            miss unexpected(b, one)
+        miss unexpected(b, one)
     case close-group
       close-on-line(b, one)
     case close-name
@@ -494,7 +525,7 @@ task is-glob-name
 
   back
     or contains(value, '*')
-      or(contains(value, '('), or(contains(value, '['), or(contains(value, '\\'), contains(value, '.'))))
+      or(contains(value, '('), or(contains(value, '['), contains(value, '\\')))
 
 task open-group-under
   take b, like tree-builder
@@ -563,21 +594,34 @@ task read-chunk-into
     case text-draft
       push(here/children, chunk-draft-of(b, read(text), span, follows))
       back
-    case group-draft
-      # a PATH AFTER A CALL, `greeting()/text`: the call just closed, and the chunk
-      # touching its parenthesis reads a
-      # field of what it returns. It is the same name `{greeting()}/text` builds, an
-      # interpolated segment rooted at
-      # the call, so every reader after this one sees a path it already reads.
-      # `call` makes the printer write it
-      # back the way it was written.
+    case root-draft
       fork test
         and is-equal(before-kind, 'close-group')
-          and(starts-with(read(text), '/'), last-is-group(here))
+          and(starts-with-member-separator(read(text)), last-is-group(here))
         hold
           save call, here/children/pop()
-          save head
-            path-after-call(b, call, chunk-draft-of(b, read(text), span, follows))
+          save head, path-after-call(b, call, read(text), span, follows)
+          push(here/children, head)
+          save levels, top(b)/levels
+          save found, index-of-draft(levels, call/id)
+          fork test, is-minimum(found, 0)
+            hold
+              save levels/{found}, head
+          back
+      unexpected(b, one)
+    case group-draft
+      # a PATH AFTER A CALL, `greeting()/text` or `greeting().text`: the call just
+      # closed, and the chunk touching its parenthesis reads a field of what it
+      # returns. It is the same name `{greeting()}/text` builds, an interpolated
+      # segment rooted at the call, so every reader after this one sees a path it
+      # already reads. `call` makes the printer write it back the way it was
+      # written.
+      fork test
+        and is-equal(before-kind, 'close-group')
+          and(starts-with-member-separator(read(text)), last-is-group(here))
+        hold
+          save call, here/children/pop()
+          save head, path-after-call(b, call, read(text), span, follows)
           push(here/children, head)
           # a comma later on the line pops back to a level, and the call may be one:
           # the path stands there now
@@ -587,11 +631,11 @@ task read-chunk-into
             hold
               save levels/{found}, head
           back
-      # a path after bare braces, `f(a, {k}/x)`: the rest of the name the braces
-      # opened
+      # a path after bare braces, `f(a, {k}/x)` or `f(a, {k}.x)`: the rest of the
+      # name the braces opened
       fork test
         and is-equal(before-kind, 'close-interpolation')
-          and(starts-with(read(text), '/'), last-is-bare-braces(here))
+          and(starts-with-member-separator(read(text)), last-is-bare-braces(here))
         hold
           save braces, get(here/children, subtract(here/children/length, 1))
           save name, get(braces/children, 0)
@@ -599,17 +643,14 @@ task read-chunk-into
           back
       unexpected(b, one)
     case hole-draft
-      # the same path inside a text's braces, `<{greeting()/text}>`, where the call
-      # is the braces' one group
+      # the same path inside a text's braces, `<{greeting()/text}>` or
+      # `<{greeting().text}>`, where the call is the braces' one group
       sift here/group
         case some
           fork test
-            and(is-equal(before-kind, 'close-group'), starts-with(read(text), '/'))
+            and(is-equal(before-kind, 'close-group'), starts-with-member-separator(read(text)))
             hold
-              save head
-                path-after-call b
-                  value
-                  chunk-draft-of(b, read(text), span, follows)
+              save head, path-after-call(b, value, read(text), span, follows)
               save here/group, make some, head
               back
         miss save nothing, 0
@@ -659,27 +700,59 @@ task place-number
         diagnose(make(invalid-nesting), input)
     miss unexpected(b, one)
 
-# `greeting()/text` as the name `{greeting()}/text`: a group holding one name, whose
-# parts are the call in braces and
-# the path chunk
+# `greeting()/text`, `greeting().text`, or `a.b(x).c(y)`: a group holding one
+# name, whose parts are the call in braces and the member chunk (with optional
+# `?` lifted onto the group when not a glob)
 task path-after-call
   take b, like tree-builder
   take call, like draft
-  take chunk, like draft
+  take text, like text
+  take span, like span
+  take follows, like maybe, like follows
 
   like draft
 
   mark private
 
+  save text-value, read text
+  save glob, is-glob-name(text-value)
+  save optional, and(not(glob), contains(text-value, '?'))
+  save written, text-value
+  fork test, optional
+    hold
+      save written, replace-all(text-value, '?', '')
   save hole, hole-draft-of(b, 1)
   save hole/group, make some, call
   save hole/call, true
   save name, blank-draft(fresh-id(b), make(name-draft))
   push(name/children, hole)
-  push(name/children, chunk)
+  push(name/children, chunk-draft-of(b, written, span, follows))
   save head, blank-draft(fresh-id(b), make(group-draft))
+  fork test, optional
+    hold
+      save head/optional, true
   push(head/children, name)
   back head
+
+# Attach a chained outer group in place of its inner call under `here` and keep
+# the open line and indent levels pointing at `outer`
+task attach-chain-group
+  take b, like tree-builder
+  take here, like draft
+  take call, like draft
+  take outer, like draft
+
+  mark private
+
+  push(here/children, outer)
+  push(top(b)/line, outer)
+  save levels, top(b)/levels
+  save found, index-of-draft(levels, call/id)
+  fork test, is-minimum(found, 0)
+    hold
+      save levels/{found}, outer
+    miss
+      lift(top(b), outer)
 
 # `f(a)(b)` (lean-0046) or `f(a)()`: the call just closed, and an opening
 # parenthesis immediately calls its result.
@@ -819,6 +892,10 @@ task span-of-event
   mark private
 
   sift one
+    case chain-call
+      back span
+    case chain-member-call
+      back span
     case open-text
       back span
     case close-text

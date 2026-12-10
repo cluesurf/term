@@ -75,6 +75,9 @@ load ./token
   find token-kind
   find token-list
 
+load ./member-path
+  find starts-with-member-separator
+
 # what a name's last token is followed by on its line: an opening parenthesis
 # (`f(a)`) or an empty pair (`f()`). The
 # mill reads it to tell `f()` from `f`, and a keyword's call from the keyword. It is
@@ -98,6 +101,11 @@ form event
   case chain-call
     link span, like span
     link empty, like boolean
+  case chain-member-call
+    link text, like text
+    link span, like span
+    link follows, like maybe, like follows
+      need false
   case close-group
   case open-name
   case close-name
@@ -316,11 +324,31 @@ task build-events
           read-chunk-event(b, token)
         case word
           save at-line-start, false
-          read-name b
-            token
-            opens-name-group(list, at)
-            kind-is-close-brace(list, subtract(at, 1))
-            follows-at(list, at)
+          save is-chained-member, false
+          sift leaf-before
+            case a-call
+              fork test
+                and kind-is-close-paren(list, subtract(at, 1))
+                  and(starts-with-member-separator(token/text), kind-is-open-paren(list, add(at, 1)))
+                hold
+                  save is-chained-member, true
+            miss save is-chained-member, false
+          fork test, is-chained-member
+            hold
+              validate-member-segments b
+                token
+                true
+                kind-is-open-brace(list, add(at, 1))
+              push(b/events, chain-member-event(token/text, token/span, follows-at(list, at)))
+              push b/contexts
+                frame-of(make(in-group), token/span)
+            miss
+              read-name b
+                token
+                opens-name-group(list, at)
+                or(kind-is-close-brace(list, subtract(at, 1)), kind-is-close-paren(list, subtract(at, 1)))
+                kind-is-open-brace(list, add(at, 1))
+                follows-at(list, at)
         case whole-number
           save at-line-start, false
           read-integer-event(b, token)
@@ -473,6 +501,29 @@ task chunk-event
     miss
       back
         make read-chunk
+          bind text, read text
+          bind span, at
+
+# a chained member-call event, with what follows it when there is something
+task chain-member-event
+  take text, like text
+  take at, like span
+  take after, like maybe, like follows
+
+  like event
+
+  mark private
+
+  sift after
+    case some
+      back
+        make chain-member-call
+          bind text, read text
+          bind span, at
+          bind follows, after
+    miss
+      back
+        make chain-member-call
           bind text, read text
           bind span, at
 
@@ -726,7 +777,7 @@ task kind-is-open-paren
 
   mark private
 
-  fork test, is-minimum(at, list/length)
+  fork test, or(is-below(at, 0), is-minimum(at, list/length))
     hold
       back false
   sift get(list, at)/kind
@@ -742,11 +793,27 @@ task kind-is-close-paren
 
   mark private
 
-  fork test, is-minimum(at, list/length)
+  fork test, or(is-below(at, 0), is-minimum(at, list/length))
     hold
       back false
   sift get(list, at)/kind
     case close-paren
+      back true
+    miss back false
+
+task kind-is-open-brace
+  take list, like list, like token
+  take at, like number
+
+  like boolean
+
+  mark private
+
+  fork test, or(is-below(at, 0), is-minimum(at, list/length))
+    hold
+      back false
+  sift get(list, at)/kind
+    case open-brace
       back true
     miss back false
 
@@ -755,6 +822,7 @@ task read-name
   take token, like token
   take opens, like boolean
   take follows-close, like boolean
+  take before-brace, like boolean
   take after, like maybe, like follows
 
   mark private
@@ -767,14 +835,46 @@ task read-name
       push(b/events, make(open-name))
       push b/contexts
         frame-of(make(in-name), zero-span())
-  fork test, and(contains(token/text, '/'), not(is-glob-path(token/text)))
+  validate-member-segments(b, token, follows-close, before-brace)
+  push(b/events, chunk-event(token/text, token/span, after))
+
+# Validate segments of `/` or `.` member paths: no leading `-` (except directly
+# after `}` or `)`), no mid-segment `?`, and no empty middle segments (`a..b`,
+# `a//b`). File/scoped paths (`./`, `../`, `/`, `@`, `..`, globs) and mixed
+# file paths (`foo/bar.term`) are excluded from `.` validation; a single trailing
+# `.` before `{` is allowed for dynamic index `map.{k}`.
+task validate-member-segments
+  take b, like builder
+  take token, like token
+  take follows-close, like boolean
+  take before-brace, like boolean
+
+  mark private
+
+  save value, token/text
+
+  fork test, is-glob-path(value)
     hold
-      save segments, split(token/text, '/')
+      back
+  fork test, contains(value, '/')
+    hold
+      save segments, split(value, '/')
+      save last-index, subtract(segments/length, 1)
+      save has-scheme, contains(value, '://')
       save at, 0
       walk test
         hook test, is-below(at, segments/length)
         hook hold
           save segment, get(segments, at)
+          fork test
+            and is-above(at, 0)
+              and(is-below(at, last-index), and(is-equal(segment/length, 0), not(has-scheme)))
+            hold
+              fail-with b
+                make(syntax-error)
+                token/span
+                'a path cannot have an empty segment'
+              halt
           fork test
             and(starts-with(segment, '-'), not(and(is-equal(at, 0), follows-close)))
             hold
@@ -794,7 +894,53 @@ task read-name
                 'the optional mark ? must be at the end of a segment'
               halt
           save at, add(at, 1)
-  push(b/events, chunk-event(token/text, token/span, after))
+      back
+  fork test
+    or not(contains(value, '.'))
+      or(starts-with(value, '@'), or(is-equal(value, '..'), and(is-equal(value, '.'), not(follows-close))))
+    hold
+      back
+  save segments, split(value, '.')
+  save last-index, subtract(segments/length, 1)
+  save at, 0
+  walk test
+    hook test, is-below(at, segments/length)
+    hook hold
+      save segment, get(segments, at)
+      fork test
+        and(is-above(at, 0), and(is-below(at, last-index), is-equal(segment/length, 0)))
+        hold
+          fail-with b
+            make(syntax-error)
+            token/span
+            'a path cannot have an empty segment'
+          halt
+      fork test
+        and(is-equal(at, last-index), and(is-equal(segment/length, 0), not(before-brace)))
+        hold
+          fail-with b
+            make(syntax-error)
+            token/span
+            'a path cannot have an empty segment'
+          halt
+      fork test
+        and(starts-with(segment, '-'), not(and(is-equal(at, 0), follows-close)))
+        hold
+          fail-with b
+            make(syntax-error)
+            token/span
+            'a path segment cannot start with a dash'
+          halt
+      save mark-at, index-of(segment, '?')
+      fork test
+        and(is-unequal(mark-at, -1), is-unequal(mark-at, subtract(segment/length, 1)))
+        hold
+          fail-with b
+            make(syntax-error)
+            token/span
+            'the optional mark ? must be at the end of a segment'
+          halt
+      save at, add(at, 1)
 
 # whether a bare path carries Zsh-glob constructs (`*`, `(`, `[`, `\`), where `?`,
 # `(`, `[`, and `-` are glob syntax

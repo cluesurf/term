@@ -112,11 +112,15 @@ module.exports = grammar({
   conflicts: $ => [
     [$._expr_atom, $.path_expression],
     [$.path_expression, $.call_expression],
+    [$._expr_atom, $.member_expression],
+    [$.member_expression, $.call_expression],
     [$.inline_expression, $.inline_clause],
     [$._decl_name, $._expr_atom],
     [$._decl_name, $.path_expression],
+    [$._decl_name, $.member_expression],
     [$._target, $._expr_atom],
     [$._target, $.path_expression],
+    [$._target, $.member_expression],
     [$.take_clause, $.inline_clause],
     [$.like_clause, $.inline_clause],
     [$.link_clause, $.inline_clause],
@@ -585,6 +589,7 @@ module.exports = grammar({
     ),
 
     _target: $ => choice(
+      $.member_expression,
       $.path_expression,
       $._ident,
       $.interpolated_identifier,
@@ -595,6 +600,7 @@ module.exports = grammar({
 
     _expression: $ => choice(
       $.call_expression,
+      $.member_expression,
       $.path_expression,
       $.parenthesized_expression,
       $._expr_atom,
@@ -616,6 +622,7 @@ module.exports = grammar({
       field('function', choice(
         $._ident,
         $.interpolated_identifier,
+        $.member_expression,
         $.path_expression,
         $.call_expression,
       )),
@@ -680,6 +687,26 @@ module.exports = grammar({
         token.immediate('/'),
         field('property', $._path_segment),
       )),
+    ),
+
+    member_expression: $ => prec.left(2, seq(
+      field('object', choice(
+        $._ident,
+        $.interpolated_identifier,
+        $.interpolation,
+        $.call_expression,
+        $.member_expression,
+        $.parenthesized_expression,
+      )),
+      token.immediate('.'),
+      field('property', $._member_property),
+    )),
+
+    _member_property: $ => choice(
+      $._ident,
+      $.interpolated_identifier,
+      alias($.immediate_interpolation, $.interpolation),
+      alias(token.immediate(/[0-9]+/), $.number_literal),
     ),
 
     _path_segment: $ => choice(

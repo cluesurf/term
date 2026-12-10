@@ -45,11 +45,19 @@
   head: (path_expression
     property: (identifier) @function.method.call))
 
+(statement
+  head: (member_expression
+    property: (identifier) @function.method.call))
+
 (call_expression
   function: (identifier) @function.call)
 
 (call_expression
   function: (path_expression
+    property: (identifier) @function.method.call))
+
+(call_expression
+  function: (member_expression
     property: (identifier) @function.method.call))
 
 ; ---- Declaration keywords & names ----
@@ -183,6 +191,8 @@
 (path_expression "/" @operator)
 (path_expression "@" @punctuation.special)
 (path_expression property: (identifier) @property)
+(member_expression "." @punctuation.delimiter)
+(member_expression property: (identifier) @property)
 (route_parameter) @variable.parameter
 
 ; ---- Punctuation ----

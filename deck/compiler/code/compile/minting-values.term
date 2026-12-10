@@ -58,6 +58,12 @@ load ../parser/diagnostic
   find diagnose
   find diagnostic-input
 
+load ../parser/member-path
+  find has-member-separator
+  find is-mixed-member-path
+  find member-separator-of
+  find split-member-path
+
 load ./node
   find expression
   find statement
@@ -971,10 +977,11 @@ task plain-name
   fork test, not(contains(name, '\{'))
     hold
       back name
+  save separator, member-separator-of(name)
   save out, make list
   save index, 0
 
-  walk split(name, '/')
+  walk split-member-path(name)
     take segment
     fork test, and(is-above(index, 0), is-braced-segment(segment))
       hold
@@ -982,7 +989,7 @@ task plain-name
       miss
         push(out, without-braces(segment))
     save index, add(index, 1)
-  back join(out, '/')
+  back join(out, separator)
 
 # `{x}` with no other brace inside: the original's /^\{[^{}]+\}$/
 task is-braced-segment
@@ -1053,6 +1060,20 @@ task close-after
       save index, add(index, 1)
   back -1
 
+# A member path must use one separator consistently during the `/` -> `.`
+# transition: mixing `.` and `/` in a single path (`a.b/c` or `a/b.c`) is refused.
+task check-mixed-member-path
+  take state, like mint-state
+  take path, like text
+  take where, like span
+
+  fork test, is-mixed-member-path(path)
+    hold
+      push-problem state
+        where
+        'cannot mix "." and "/" in member access "{path}": use "." throughout'
+        make none
+
 # `read a/b/c` is a member chain rooted at a variable, and `read x/{k}` a dynamic
 # index
 task read-path
@@ -1061,7 +1082,7 @@ task read-path
 
   like expression
 
-  save parts, split(path, '/')
+  save parts, split-member-path(path)
   save built, variable-at(get(parts, 0), where)
   save index, 0
 
@@ -1168,13 +1189,21 @@ task dynamic-path-of-name
   mark private
 
   save built, no-expression()
+  save seen-dot, false
+  save seen-slash, false
 
   walk parts-of(head)
     take part
     sift part
       case chunk
         link chunk-text
-        walk split(chunk-text, '/')
+        fork test, contains(chunk-text, '.')
+          hold
+            save seen-dot, true
+        fork test, contains(chunk-text, '/')
+          hold
+            save seen-slash, true
+        walk split-member-path(chunk-text)
           take segment
           fork test, is-above(char-count(segment), 0)
             hold
@@ -1203,6 +1232,13 @@ task dynamic-path-of-name
           case none
             save nothing, 0
       miss save nothing, 0
+  fork test, and(seen-dot, seen-slash)
+    hold
+      save raw-path, text-or-empty(word-of(head))
+      push-problem state
+        where
+        'cannot mix "." and "/" in member access "{raw-path}": use "." throughout'
+        make none
   back built
 
 task no-expression
@@ -1602,9 +1638,10 @@ task text-expression
                       case some
                         link head-text
                         fork test
-                          and contains(head-text, '/')
+                          and has-member-separator(head-text)
                             is-equal(group-nodes/length, 1)
                           hold
+                            check-mixed-member-path(state, head-text, where)
                             save path, read-path(head-text, where)
                             save inner, make some, path
                       case none
@@ -2862,7 +2899,7 @@ task lean-arguments
           case some
             link head
             fork test
-              and not(contains(head, '/'))
+              and not(has-member-separator(head))
                 and(not(contains(head, '\{')), not(modified))
               hold
                 save items, make list
@@ -2994,20 +3031,24 @@ task word-expression
       link one
       fork test, has-empty-parens(one)
         hold
-          save callee, read-path(plain-name(word), where)
+          save dynamic-callee, no-expression()
           sift name-node-of(from)
             case some
               link head
               fork test, has-interpolation(parts-of(head))
                 hold
-                  sift dynamic-path(state, value, where)
-                    case some
-                      link built
-                      save callee, built
-                    case none
-                      save nothing, 0
+                  save dynamic-callee, dynamic-path(state, value, where)
             case none
               save nothing, 0
+          save callee, unit-at(where)
+          sift dynamic-callee
+            case some
+              link built
+              save callee, built
+            case none
+              save plain, plain-name(word)
+              check-mixed-member-path(state, plain, where)
+              save callee, read-path(plain, where)
           save called, plain-call(callee, no-args(), where)
           back make some, called
     case none
@@ -3050,7 +3091,9 @@ task word-expression
               save nothing, 0
     case none
       save nothing, 0
-  save path, read-path(plain-name(word), where)
+  save plain, plain-name(word)
+  check-mixed-member-path(state, plain, where)
+  save path, read-path(plain, where)
   back make some, path
 
 # The method a call on a call's answer names when its arguments were lost: a name
@@ -3103,7 +3146,7 @@ task lost-call-method
           fork test, is-equal(to-text(follows-word), 'empty-parens')
             hold
               back make none
-          save pieces, split(chunk-text, '/')
+          save pieces, split-member-path(chunk-text)
           save method, get(pieces, subtract(pieces/length, 1))
           back make some, method
         case none
@@ -3190,6 +3233,7 @@ task form-expression
                   back make some, linked
                 case none
                   save nothing, 0
+          check-mixed-member-path(state, known, where)
           save linked, with-links(state, read-path(known, where), value)
           back make some, linked
   fork test, is-equal(form, 'seed-text')
@@ -3318,6 +3362,7 @@ task form-expression
       sift word-at(held, 'name')
         case some
           link moved
+          check-mixed-member-path(state, moved, where)
           save read, read-path(moved, where)
           back make some, read
         case none
@@ -3478,14 +3523,15 @@ task open-call-of
     hold
       save into, type-of(state, first-at(held, 'like'))
   save filled, is-some-type(into)
-  save target-callee, read-path(plain, where)
+  save target-callee, unit-at(where)
 
   sift dynamic-callee
     case some
       link built-callee
       save target-callee, built-callee
     case none
-      save nothing, 0
+      check-mixed-member-path(state, plain, where)
+      save target-callee, read-path(plain, where)
   # the lean surface: property heads among the arguments become labels, in written
   # order
   fork test, is-lean(state, 'seed-call-open')
@@ -3772,6 +3818,7 @@ task record-of
     case some
       save nothing, 0
   save name, text-or-empty(word-at(held, 'name'))
+  check-mixed-member-path(state, name, whole)
   refuse-split-make(state, value, name)
   save fields, make list
   save positional, make list
@@ -4394,6 +4441,7 @@ task call-of
   fork test, or(is-equal(name, 'fill'), is-equal(name, 'melt'))
     hold
       save into, type-of(state, first-at(held, 'like'))
+  check-mixed-member-path(state, name, where)
   save called, plain-call(read-path(name, where), args, where)
 
   sift folded
