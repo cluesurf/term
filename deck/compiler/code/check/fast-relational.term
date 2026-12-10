@@ -1,0 +1,3063 @@
+# Fast linear relational pre-filter over exact integers:
+# 1. Exact arbitrary-precision (`big-integer`) interval abstract domain
+#    propagating addition, subtraction, multiplication, floor division, modulo,
+#    minimum, maximum, and branch refinements in linear time.
+# 2. Labeled Union-Find (`x = y + c`) with iterative path compression, offset
+#    accumulation, consistency checks, difference queries, variable detachment,
+#    branch-scoped join, and compact telescoping witness steps.
+# 3. Decoupled difference constraint graph (`x - y <= c`) with exact SPFA
+#    shortest-path bound derivation and negative-cycle contradiction detection.
+# 4. Doubled-variable 2-SAT UTVPI solver (`±x ± y <= c`) with exact integer
+#    half-tightening (`2x <= 2k + 1 => x <= k`).
+# 5. Kahn acyclic linear peeling solver for single-definition linear chains with
+#    exact forward interval propagation and reverse-topological back-substitution.
+#
+# Strictly integer-guarded: every coefficient and constant must be an exact
+# finite integer inside IEEE-754 safe integer range so floating-point goals and
+# fractional constraints never slip through integer tightening.
+
+load @term/base/list
+  find list
+  find get
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/float
+  find is-finite
+  find truncate
+  find to-number
+  find absolute, name float-absolute
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+  find big-add
+  find big-subtract
+  find big-multiply
+  find big-divide
+  find big-remainder
+  find big-negate
+  find big-compare
+
+load ./certificate
+  find linear
+  find inequality
+
+# ---- public result form ----
+form fast-relational-result
+  link proved, like boolean
+  link refuted, like boolean
+  link reason, like text
+  link witness-steps, like list, like text
+
+task make-fast-result
+  take proved, like boolean
+  take refuted, like boolean
+  take reason, like text
+  take witness-steps, like list, like text
+
+  like fast-relational-result
+
+  mark private
+
+  back
+    make fast-relational-result
+      bind proved, proved
+      bind refuted, refuted
+      bind reason, reason
+      bind witness-steps, witness-steps
+
+task empty-steps
+  like list, like text
+
+  mark private
+
+  back make list
+
+task single-step
+  take message, like text
+
+  like list, like text
+
+  mark private
+
+  save steps, empty-steps()
+  push(steps, message)
+  back steps
+
+# ---- exact big-integer helpers ----
+task big-zero
+  like big-integer
+
+  back big-from-number(0)
+
+task big-one
+  like big-integer
+
+  back big-from-number(1)
+
+task big-two
+  like big-integer
+
+  back big-from-number(2)
+
+task big-minus-one
+  like big-integer
+
+  back big-from-number(-1)
+
+task big-is-zero
+  take value, like big-integer
+
+  like boolean
+
+  back is-equal(big-compare(value, big-zero()), 0)
+
+task big-is-equal
+  take left, like big-integer
+  take right, like big-integer
+
+  like boolean
+
+  back is-equal(big-compare(left, right), 0)
+
+task big-is-below
+  take left, like big-integer
+  take right, like big-integer
+
+  like boolean
+
+  back is-below(big-compare(left, right), 0)
+
+task big-is-at-most
+  take left, like big-integer
+  take right, like big-integer
+
+  like boolean
+
+  back is-maximum(big-compare(left, right), 0)
+
+task big-is-above
+  take left, like big-integer
+  take right, like big-integer
+
+  like boolean
+
+  back is-above(big-compare(left, right), 0)
+
+task big-is-at-least
+  take left, like big-integer
+  take right, like big-integer
+
+  like boolean
+
+  back is-minimum(big-compare(left, right), 0)
+
+task big-minimum
+  take left, like big-integer
+  take right, like big-integer
+
+  like big-integer
+
+  fork test, big-is-below(left, right)
+    hold
+      back left
+  back right
+
+task big-maximum
+  take left, like big-integer
+  take right, like big-integer
+
+  like big-integer
+
+  fork test, big-is-above(left, right)
+    hold
+      back left
+  back right
+
+task big-absolute
+  take value, like big-integer
+
+  like big-integer
+
+  fork test, big-is-below(value, big-zero())
+    hold
+      back big-negate(value)
+  back value
+
+# Exact mathematical floor division floor(numerator / denominator) for nonzero
+# denominator across all sign combinations.
+task big-floor-divide
+  take numerator, like big-integer
+  take denominator, like big-integer
+
+  like big-integer
+
+  save top, numerator
+  save bottom, denominator
+
+  fork test, big-is-below(bottom, big-zero())
+    hold
+      save top, big-negate(top)
+      save bottom, big-negate(bottom)
+  save quotient, big-divide(top, bottom)
+  save remainder, big-remainder(top, bottom)
+
+  fork test, big-is-below(remainder, big-zero())
+    hold
+      back big-subtract(quotient, big-one())
+  back quotient
+
+# Exact mathematical ceiling division ceil(numerator / denominator) for nonzero
+# denominator.
+task big-ceil-divide
+  take numerator, like big-integer
+  take denominator, like big-integer
+
+  like big-integer
+
+  back big-negate(big-floor-divide(big-negate(numerator), denominator))
+
+# ---- strict integer safety guards ----
+task is-exact-safe-integer
+  take value, like float
+
+  like boolean
+
+  back
+    and is-finite(value)
+      and(is-equal(truncate(value), value), is-maximum(float-absolute(value), 9007199254740991.0))
+
+task is-exact-integer-linear
+  take expression-linear, like linear
+
+  like boolean
+
+  fork test, not(is-exact-safe-integer(expression-linear/constant))
+    hold
+      back false
+  walk expression-linear/terms/values()
+    take coefficient
+    fork test, not(is-exact-safe-integer(coefficient))
+      hold
+        back false
+  back true
+
+task is-exact-integer-inequality
+  take constraint, like inequality
+
+  like boolean
+
+  back is-exact-integer-linear(constraint/linear)
+
+task float-to-big-integer
+  take value, like float
+
+  like big-integer
+
+  mark private
+
+  back big-from-number(to-number(value))
+
+# ---- 1. Exact arbitrary-precision interval abstract domain ----
+form exact-interval
+  link empty, like boolean
+  link has-lower, like boolean
+  link lower, like big-integer
+  link has-upper, like boolean
+  link upper, like big-integer
+
+task make-empty-interval
+  like exact-interval
+
+  back
+    make exact-interval
+      bind empty, true
+      bind has-lower, false
+      bind lower, big-zero()
+      bind has-upper, false
+      bind upper, big-zero()
+
+task make-unbounded-interval
+  like exact-interval
+
+  back
+    make exact-interval
+      bind empty, false
+      bind has-lower, false
+      bind lower, big-zero()
+      bind has-upper, false
+      bind upper, big-zero()
+
+task make-exact-interval
+  take has-lower, like boolean
+  take lower, like big-integer
+  take has-upper, like boolean
+  take upper, like big-integer
+
+  like exact-interval
+
+  fork test, and(and(has-lower, has-upper), big-is-above(lower, upper))
+    hold
+      back make-empty-interval()
+  back
+    make exact-interval
+      bind empty, false
+      bind has-lower, has-lower
+      bind lower, lower
+      bind has-upper, has-upper
+      bind upper, upper
+
+task make-point-interval
+  take value, like big-integer
+
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, value)
+      bind(has-upper, true)
+      bind(upper, value)
+
+task make-bounded-interval
+  take lower, like big-integer
+  take upper, like big-integer
+
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, true)
+      bind(upper, upper)
+
+task make-lower-interval
+  take lower, like big-integer
+
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, false)
+      bind(upper, big-zero())
+
+task make-upper-interval
+  take upper, like big-integer
+
+  like exact-interval
+
+  back
+    make-exact-interval
+      bind(has-lower, false)
+      bind(lower, big-zero())
+      bind(has-upper, true)
+      bind(upper, upper)
+
+task interval-is-empty
+  take target, like exact-interval
+
+  like boolean
+
+  back target/empty
+
+task interval-is-point-zero
+  take target, like exact-interval
+
+  like boolean
+
+  mark private
+
+  back
+    and not(target/empty)
+      and(and(target/has-lower, target/has-upper), and(big-is-zero(target/lower), big-is-zero(target/upper)))
+
+task interval-excludes-zero
+  take target, like exact-interval
+
+  like boolean
+
+  fork test, target/empty
+    hold
+      back true
+  fork test, and(target/has-lower, big-is-above(target/lower, big-zero()))
+    hold
+      back true
+  fork test, and(target/has-upper, big-is-below(target/upper, big-zero()))
+    hold
+      back true
+  back false
+
+task interval-is-within-range
+  take target, like exact-interval
+  take minimum-bound, like big-integer
+  take maximum-bound, like big-integer
+
+  like boolean
+
+  fork test, target/empty
+    hold
+      back true
+  back
+    and and(target/has-lower, target/has-upper)
+      and(big-is-at-least(target/lower, minimum-bound), big-is-at-most(target/upper, maximum-bound))
+
+task interval-join
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, left/empty
+    hold
+      back right
+  fork test, right/empty
+    hold
+      back left
+  save has-lower, and(left/has-lower, right/has-lower)
+  save lower, big-zero()
+
+  fork test, has-lower
+    hold
+      save lower, big-minimum(left/lower, right/lower)
+  save has-upper, and(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, has-upper
+    hold
+      save upper, big-maximum(left/upper, right/upper)
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-meet
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, or(left/empty, right/empty)
+    hold
+      back make-empty-interval()
+  save has-lower, or(left/has-lower, right/has-lower)
+  save lower, big-zero()
+
+  fork test, and(left/has-lower, right/has-lower)
+    hold
+      save lower, big-maximum(left/lower, right/lower)
+    miss
+      fork test, left/has-lower
+        hold
+          save lower, left/lower
+        miss
+          fork test, right/has-lower
+            hold
+              save lower, right/lower
+  save has-upper, or(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, and(left/has-upper, right/has-upper)
+    hold
+      save upper, big-minimum(left/upper, right/upper)
+    miss
+      fork test, left/has-upper
+        hold
+          save upper, left/upper
+        miss
+          fork test, right/has-upper
+            hold
+              save upper, right/upper
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-negate
+  take target, like exact-interval
+
+  like exact-interval
+
+  fork test, target/empty
+    hold
+      back make-empty-interval()
+  save next-lower, big-zero()
+
+  fork test, target/has-upper
+    hold
+      save next-lower, big-negate(target/upper)
+  save next-upper, big-zero()
+
+  fork test, target/has-lower
+    hold
+      save next-upper, big-negate(target/lower)
+  back
+    make-exact-interval
+      bind(has-lower, target/has-upper)
+      bind(lower, next-lower)
+      bind(has-upper, target/has-lower)
+      bind(upper, next-upper)
+
+task interval-add
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, or(left/empty, right/empty)
+    hold
+      back make-empty-interval()
+  save has-lower, and(left/has-lower, right/has-lower)
+  save lower, big-zero()
+
+  fork test, has-lower
+    hold
+      save lower, big-add(left/lower, right/lower)
+  save has-upper, and(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, has-upper
+    hold
+      save upper, big-add(left/upper, right/upper)
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-subtract
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  back interval-add(left, interval-negate(right))
+
+task interval-scale-positive
+  take target, like exact-interval
+  take factor, like big-integer
+
+  like exact-interval
+
+  mark private
+
+  save lower, big-zero()
+
+  fork test, target/has-lower
+    hold
+      save lower, big-multiply(target/lower, factor)
+  save upper, big-zero()
+
+  fork test, target/has-upper
+    hold
+      save upper, big-multiply(target/upper, factor)
+  back
+    make-exact-interval
+      bind(has-lower, target/has-lower)
+      bind(lower, lower)
+      bind(has-upper, target/has-upper)
+      bind(upper, upper)
+
+task interval-scale
+  take target, like exact-interval
+  take factor, like big-integer
+
+  like exact-interval
+
+  fork test, target/empty
+    hold
+      back make-empty-interval()
+  fork test, big-is-zero(factor)
+    hold
+      back make-point-interval(big-zero())
+  fork test, big-is-above(factor, big-zero())
+    hold
+      back interval-scale-positive(target, factor)
+  back interval-negate(interval-scale-positive(target, big-negate(factor)))
+
+task interval-multiply-nonnegative
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  mark private
+
+  save lower, big-multiply(left/lower, right/lower)
+  save has-upper, and(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, has-upper
+    hold
+      save upper, big-multiply(left/upper, right/upper)
+  back
+    make-exact-interval
+      bind(has-lower, true)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-multiply
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, or(left/empty, right/empty)
+    hold
+      back make-empty-interval()
+  fork test, or(interval-is-point-zero(left), interval-is-point-zero(right))
+    hold
+      back make-point-interval(big-zero())
+  fork test
+    and and(left/has-lower, left/has-upper)
+      and(right/has-lower, right/has-upper)
+    hold
+      save first, big-multiply(left/lower, right/lower)
+      save second, big-multiply(left/lower, right/upper)
+      save third, big-multiply(left/upper, right/lower)
+      save fourth, big-multiply(left/upper, right/upper)
+      save minimum-value, big-minimum(big-minimum(first, second), big-minimum(third, fourth))
+      save maximum-value, big-maximum(big-maximum(first, second), big-maximum(third, fourth))
+      back make-bounded-interval(minimum-value, maximum-value)
+  save left-nonnegative, and(left/has-lower, big-is-at-least(left/lower, big-zero()))
+  save left-nonpositive, and(left/has-upper, big-is-at-most(left/upper, big-zero()))
+  save right-nonnegative, and(right/has-lower, big-is-at-least(right/lower, big-zero()))
+  save right-nonpositive, and(right/has-upper, big-is-at-most(right/upper, big-zero()))
+
+  fork test, and(left-nonnegative, right-nonnegative)
+    hold
+      back interval-multiply-nonnegative(left, right)
+  fork test, and(left-nonpositive, right-nonpositive)
+    hold
+      back interval-multiply-nonnegative(interval-negate(left), interval-negate(right))
+  fork test, and(left-nonpositive, right-nonnegative)
+    hold
+      back interval-negate(interval-multiply-nonnegative(interval-negate(left), right))
+  fork test, and(left-nonnegative, right-nonpositive)
+    hold
+      back interval-negate(interval-multiply-nonnegative(left, interval-negate(right)))
+  back make-unbounded-interval()
+
+# Exact integer floor division interval propagation for divisor strictly
+# excluding zero.
+task interval-floor-divide-positive
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+
+  like exact-interval
+
+  mark private
+
+  # Here divisor/has-lower and divisor/lower >= 1
+  fork test
+    and and(dividend/has-lower, dividend/has-upper)
+      divisor/has-upper
+    hold
+      save first, big-floor-divide(dividend/lower, divisor/lower)
+      save second, big-floor-divide(dividend/lower, divisor/upper)
+      save third, big-floor-divide(dividend/upper, divisor/lower)
+      save fourth, big-floor-divide(dividend/upper, divisor/upper)
+      save minimum-value, big-minimum(big-minimum(first, second), big-minimum(third, fourth))
+      save maximum-value, big-maximum(big-maximum(first, second), big-maximum(third, fourth))
+      back make-bounded-interval(minimum-value, maximum-value)
+  # Unbounded upper divisor: divisor in [lower, +inf) with lower >= 1
+  fork test, and(dividend/has-lower, dividend/has-upper)
+    hold
+      fork test, big-is-at-least(dividend/lower, big-zero())
+        hold
+          back make-bounded-interval(big-zero(), big-floor-divide(dividend/upper, divisor/lower))
+      fork test, big-is-at-most(dividend/upper, big-zero())
+        hold
+          save upper-bound, big-zero()
+          fork test, big-is-below(dividend/upper, big-zero())
+            hold
+              save upper-bound, big-minus-one()
+          back make-bounded-interval(big-floor-divide(dividend/lower, divisor/lower), upper-bound)
+      back
+        make-bounded-interval big-floor-divide(dividend/lower, divisor/lower)
+          big-floor-divide(dividend/upper, divisor/lower)
+  # Half-bounded dividend >= 0 divided by positive divisor
+  fork test, and(dividend/has-lower, big-is-at-least(dividend/lower, big-zero()))
+    hold
+      save lower-bound, big-zero()
+      fork test, divisor/has-upper
+        hold
+          save lower-bound, big-floor-divide(dividend/lower, divisor/upper)
+      back make-lower-interval(lower-bound)
+  # Half-bounded dividend <= 0 divided by positive divisor
+  fork test, and(dividend/has-upper, big-is-at-most(dividend/upper, big-zero()))
+    hold
+      save upper-bound, big-zero()
+      fork test, divisor/has-upper
+        hold
+          save upper-bound, big-floor-divide(dividend/upper, divisor/upper)
+      back make-upper-interval(upper-bound)
+  back make-unbounded-interval()
+
+task interval-floor-divide
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+
+  like exact-interval
+
+  fork test, or(dividend/empty, divisor/empty)
+    hold
+      back make-empty-interval()
+  fork test, not(interval-excludes-zero(divisor))
+    hold
+      back make-unbounded-interval()
+  fork test, and(divisor/has-upper, big-is-below(divisor/upper, big-zero()))
+    hold
+      back interval-floor-divide-positive(interval-negate(dividend), interval-negate(divisor))
+  back interval-floor-divide-positive(dividend, divisor)
+
+# Exact integer remainder (truncating toward zero) interval propagation.
+task interval-modulo
+  take dividend, like exact-interval
+  take divisor, like exact-interval
+
+  like exact-interval
+
+  fork test, or(dividend/empty, divisor/empty)
+    hold
+      back make-empty-interval()
+  fork test, not(interval-excludes-zero(divisor))
+    hold
+      back make-unbounded-interval()
+  fork test, and(divisor/has-lower, divisor/has-upper)
+    hold
+      save maximum-divisor, big-maximum(big-absolute(divisor/lower), big-absolute(divisor/upper))
+      save maximum-remainder, big-subtract(maximum-divisor, big-one())
+      fork test, and(dividend/has-lower, big-is-at-least(dividend/lower, big-zero()))
+        hold
+          save upper-bound, maximum-remainder
+          fork test, dividend/has-upper
+            hold
+              save upper-bound, big-minimum(dividend/upper, maximum-remainder)
+          back make-bounded-interval(big-zero(), upper-bound)
+      fork test, and(dividend/has-upper, big-is-at-most(dividend/upper, big-zero()))
+        hold
+          save lower-bound, big-negate(maximum-remainder)
+          fork test, dividend/has-lower
+            hold
+              save lower-bound, big-maximum(dividend/lower, lower-bound)
+          back make-bounded-interval(lower-bound, big-zero())
+      back make-bounded-interval(big-negate(maximum-remainder), maximum-remainder)
+  fork test, and(dividend/has-lower, big-is-at-least(dividend/lower, big-zero()))
+    hold
+      back
+        make-exact-interval
+          bind(has-lower, true)
+          bind(lower, big-zero())
+          bind(has-upper, dividend/has-upper)
+          bind(upper, dividend/upper)
+  fork test, and(dividend/has-upper, big-is-at-most(dividend/upper, big-zero()))
+    hold
+      back
+        make-exact-interval
+          bind(has-lower, dividend/has-lower)
+          bind(lower, dividend/lower)
+          bind(has-upper, true)
+          bind(upper, big-zero())
+  back make-unbounded-interval()
+
+task interval-minimum
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, or(left/empty, right/empty)
+    hold
+      back make-empty-interval()
+  save has-lower, and(left/has-lower, right/has-lower)
+  save lower, big-zero()
+
+  fork test, has-lower
+    hold
+      save lower, big-minimum(left/lower, right/lower)
+  save has-upper, or(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, and(left/has-upper, right/has-upper)
+    hold
+      save upper, big-minimum(left/upper, right/upper)
+    miss
+      fork test, left/has-upper
+        hold
+          save upper, left/upper
+        miss
+          fork test, right/has-upper
+            hold
+              save upper, right/upper
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+task interval-maximum
+  take left, like exact-interval
+  take right, like exact-interval
+
+  like exact-interval
+
+  fork test, or(left/empty, right/empty)
+    hold
+      back make-empty-interval()
+  save has-lower, or(left/has-lower, right/has-lower)
+  save lower, big-zero()
+
+  fork test, and(left/has-lower, right/has-lower)
+    hold
+      save lower, big-maximum(left/lower, right/lower)
+    miss
+      fork test, left/has-lower
+        hold
+          save lower, left/lower
+        miss
+          fork test, right/has-lower
+            hold
+              save lower, right/lower
+  save has-upper, and(left/has-upper, right/has-upper)
+  save upper, big-zero()
+
+  fork test, has-upper
+    hold
+      save upper, big-maximum(left/upper, right/upper)
+  back
+    make-exact-interval
+      bind(has-lower, has-lower)
+      bind(lower, lower)
+      bind(has-upper, has-upper)
+      bind(upper, upper)
+
+# Branch refinement of an integer interval under comparison `subject operator bound`.
+task interval-refine-comparison
+  take subject, like exact-interval
+  take operator, like text
+  take bound, like exact-interval
+
+  like exact-interval
+
+  fork test, or(subject/empty, bound/empty)
+    hold
+      back make-empty-interval()
+  fork test, is-equal(operator, '\<')
+    hold
+      fork test, bound/has-upper
+        hold
+          back interval-meet(subject, make-upper-interval(big-subtract(bound/upper, big-one())))
+      back subject
+  fork test, is-equal(operator, '\<=')
+    hold
+      fork test, bound/has-upper
+        hold
+          back interval-meet(subject, make-upper-interval(bound/upper))
+      back subject
+  fork test, is-equal(operator, '\>')
+    hold
+      fork test, bound/has-lower
+        hold
+          back interval-meet(subject, make-lower-interval(big-add(bound/lower, big-one())))
+      back subject
+  fork test, is-equal(operator, '\>=')
+    hold
+      fork test, bound/has-lower
+        hold
+          back interval-meet(subject, make-lower-interval(bound/lower))
+      back subject
+  fork test, is-equal(operator, '==')
+    hold
+      back interval-meet(subject, bound)
+  fork test, is-equal(operator, '!=')
+    hold
+      fork test
+        and and(bound/has-lower, bound/has-upper)
+          big-is-equal(bound/lower, bound/upper)
+        hold
+          save forbidden, bound/lower
+          fork test, and(subject/has-lower, big-is-equal(subject/lower, forbidden))
+            hold
+              back
+                make-exact-interval
+                  bind(has-lower, true)
+                  bind(lower, big-add(subject/lower, big-one()))
+                  bind(has-upper, subject/has-upper)
+                  bind(upper, subject/upper)
+          fork test, and(subject/has-upper, big-is-equal(subject/upper, forbidden))
+            hold
+              back
+                make-exact-interval
+                  bind(has-lower, subject/has-lower)
+                  bind(lower, subject/lower)
+                  bind(has-upper, true)
+                  bind(upper, big-subtract(subject/upper, big-one()))
+      back subject
+  back subject
+
+task interval-text
+  take target, like exact-interval
+
+  like text
+
+  fork test, target/empty
+    hold
+      back 'empty'
+  save low-text, '-inf'
+
+  fork test, target/has-lower
+    hold
+      save low-text, target/lower/text()
+  save high-text, '+inf'
+
+  fork test, target/has-upper
+    hold
+      save high-text, target/upper/text()
+  back '[{low-text}, {high-text}]'
+
+# ---- 2. Labeled Union-Find (`left = right + delta`) ----
+form offset-edge
+  link left, like text
+  link right, like text
+  link delta, like big-integer
+
+form representative-entry
+  link representative, like text
+  link offset, like big-integer
+
+form union-offset-outcome
+  link consistent, like boolean
+  link merged, like boolean
+  link witness-steps, like list, like text
+
+form difference-query-outcome
+  link found, like boolean
+  link delta, like big-integer
+  link witness-steps, like list, like text
+
+form labeled-union-find
+  mark shared
+  link parents
+    like hash
+      like text
+      like text
+  link offsets
+    like hash
+      like text
+      like big-integer
+  link edges, like list, like offset-edge
+
+task make-labeled-union-find
+  like labeled-union-find
+
+  back
+    make labeled-union-find
+      bind parents, make hash
+      bind offsets, make hash
+      bind edges, make list
+
+task clone-labeled-union-find
+  take source, like labeled-union-find
+
+  like labeled-union-find
+
+  save parents, make hash
+  save offsets, make hash
+  save edges, make list
+
+  walk source/parents/keys()
+    take key
+    save parents/{key}, source/parents/get(key)
+    save offsets/{key}, source/offsets/get(key)
+  walk source/edges
+    take edge
+    push(edges, edge)
+  back
+    make labeled-union-find
+      bind parents, parents
+      bind offsets, offsets
+      bind edges, edges
+
+task labeled-union-find-equal
+  take left-table, like labeled-union-find
+  take right-table, like labeled-union-find
+
+  like boolean
+
+  save left-keys, left-table/parents/keys()
+  save right-keys, right-table/parents/keys()
+
+  fork test, is-unequal(left-keys/length, right-keys/length)
+    hold
+      back false
+  walk left-keys
+    take variable
+    fork test, not(right-table/parents/has(variable))
+      hold
+        back false
+    save left-entry, find-representative(left-table, variable)
+    save right-entry, find-representative(right-table, variable)
+    fork test, is-unequal(left-entry/representative, right-entry/representative)
+      hold
+        back false
+    fork test, not(big-is-equal(left-entry/offset, right-entry/offset))
+      hold
+        back false
+  back true
+
+task ensure-union-find-node
+  take table, like labeled-union-find
+  take variable, like text
+
+  mark private
+
+  fork test, not(table/parents/has(variable))
+    hold
+      save table/parents/{variable}, variable
+      save table/offsets/{variable}, big-zero()
+
+# Iterative path compression maintaining invariant:
+#   value(variable) = value(representative) + offset
+task find-representative
+  take table, like labeled-union-find
+  take variable, like text
+
+  like representative-entry
+
+  mark roam
+
+  ensure-union-find-node(table, variable)
+  save path, make list
+  save current, variable
+
+  walk test
+    hook test, is-unequal(table/parents/get(current), current)
+    hook hold
+      push(path, current)
+      save current, table/parents/get(current)
+  save root, current
+  save position, subtract(path/length, 1)
+
+  walk test
+    hook test, is-minimum(position, 0)
+    hook hold
+      save member, get(path, position)
+      save parent, table/parents/get(member)
+      save combined, big-add(table/offsets/get(member), table/offsets/get(parent))
+      save table/parents/{member}, root
+      save table/offsets/{member}, combined
+      save position, subtract(position, 1)
+  back
+    make representative-entry
+      bind representative, root
+      bind offset, table/offsets/get(variable)
+
+# Reconstruct a compact telescoping equality chain between `left` and `right`
+# over the recorded spanning forest edges.
+task build-telescoping-steps
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+
+  like list, like text
+
+  mark private
+
+  mark roam
+
+  fork test, is-equal(left, right)
+    hold
+      back single-step('telescoping: {left} - {right} = 0')
+  save adjacency, make hash
+
+  walk table/edges
+    take edge
+    fork test, not(adjacency/has(edge/left))
+      hold
+        save adjacency/{edge/left}, make list
+    fork test, not(adjacency/has(edge/right))
+      hold
+        save adjacency/{edge/right}, make list
+    push adjacency/get(edge/left)
+      make offset-edge
+        bind left, edge/left
+        bind right, edge/right
+        bind delta, edge/delta
+    push adjacency/get(edge/right)
+      make offset-edge
+        bind left, edge/right
+        bind right, edge/left
+        bind delta, big-negate(edge/delta)
+  save visited, make hash
+  save previous-node, make hash
+  save previous-edge, make hash
+  save queue, make list
+  save visited/{left}, true
+  push(queue, left)
+  save head, 0
+  save reached, false
+
+  walk test
+    hook test, is-below(head, queue/length)
+    hook hold
+      save node, get(queue, head)
+      save head, add(head, 1)
+      fork test, is-equal(node, right)
+        hold
+          save reached, true
+          halt
+      fork test, adjacency/has(node)
+        hold
+          walk adjacency/get(node)
+            take edge
+            fork test, not(visited/has(edge/right))
+              hold
+                save visited/{edge/right}, true
+                save previous-node/{edge/right}, node
+                save previous-edge/{edge/right}, edge
+                push(queue, edge/right)
+  fork test, not(reached)
+    hold
+      back empty-steps()
+  save reversed-steps, make list
+  save cursor, right
+
+  walk test
+    hook test, is-unequal(cursor, left)
+    hook hold
+      save edge, previous-edge/get(cursor)
+      push(reversed-steps, '{edge/left} - {edge/right} = {edge/delta/text()}')
+      save cursor, previous-node/get(cursor)
+  save steps, empty-steps()
+  save index, subtract(reversed-steps/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      push(steps, get(reversed-steps, index))
+      save index, subtract(index, 1)
+  back steps
+
+# Record `left = right + delta` (equivalently `left - right = delta`).
+task union-offset
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+  take delta, like big-integer
+
+  like union-offset-outcome
+
+  save left-entry, find-representative(table, left)
+  save right-entry, find-representative(table, right)
+
+  fork test, is-equal(left-entry/representative, right-entry/representative)
+    hold
+      save existing, big-subtract(left-entry/offset, right-entry/offset)
+      fork test, big-is-equal(existing, delta)
+        hold
+          back
+            make union-offset-outcome
+              bind consistent, true
+              bind merged, false
+              bind witness-steps, empty-steps()
+      save steps, build-telescoping-steps(table, left, right)
+      push(steps, 'conflict: {left} - {right} = {existing/text()} vs {delta/text()}')
+      back
+        make union-offset-outcome
+          bind consistent, false
+          bind merged, false
+          bind witness-steps, steps
+  save root-delta, big-subtract(big-add(delta, right-entry/offset), left-entry/offset)
+  save table/parents/{left-entry/representative}, right-entry/representative
+  save table/offsets/{left-entry/representative}, root-delta
+  push table/edges
+    make offset-edge
+      bind left, left
+      bind right, right
+      bind delta, delta
+  back
+    make union-offset-outcome
+      bind consistent, true
+      bind merged, true
+      bind witness-steps, empty-steps()
+
+# Query whether `left - right = delta` is implied by the union-find table.
+task query-difference
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+
+  like maybe, like big-integer
+
+  fork test, is-equal(left, right)
+    hold
+      save zero, big-zero()
+      back make some, zero
+  fork test, or(not(table/parents/has(left)), not(table/parents/has(right)))
+    hold
+      back make none
+  save left-entry, find-representative(table, left)
+  save right-entry, find-representative(table, right)
+
+  fork test, is-unequal(left-entry/representative, right-entry/representative)
+    hold
+      back make none
+  save delta, big-subtract(left-entry/offset, right-entry/offset)
+  back make some, delta
+
+task query-difference-with-steps
+  take table, like labeled-union-find
+  take left, like text
+  take right, like text
+
+  like difference-query-outcome
+
+  sift query-difference(table, left, right)
+    case some
+      link delta
+      save steps, build-telescoping-steps(table, left, right)
+      push(steps, 'derived: {left} - {right} = {delta/text()}')
+      back
+        make difference-query-outcome
+          bind found, true
+          bind delta, delta
+          bind witness-steps, steps
+    case none
+      back
+        make difference-query-outcome
+          bind found, false
+          bind delta, big-zero()
+          bind witness-steps, empty-steps()
+
+# Detach a variable from its equivalence class (used on mutable rebinding) while
+# preserving all remaining equalities among other class members.
+task detach-variable
+  take table, like labeled-union-find
+  take variable, like text
+
+  fork test, not(table/parents/has(variable))
+    hold
+      back
+  save target-entry, find-representative(table, variable)
+  save target-root, target-entry/representative
+  save siblings, make list
+  save sibling-offsets, make hash
+
+  walk table/parents/keys()
+    take member
+    fork test, is-unequal(member, variable)
+      hold
+        save entry, find-representative(table, member)
+        fork test, is-equal(entry/representative, target-root)
+          hold
+            push(siblings, member)
+            save sibling-offsets/{member}, entry/offset
+  fork test, is-above(siblings/length, 0)
+    hold
+      save replacement-root, get(siblings, 0)
+      save replacement-shift, sibling-offsets/get(replacement-root)
+      walk siblings
+        take member
+        save table/parents/{member}, replacement-root
+        save table/offsets/{member}, big-subtract(sibling-offsets/get(member), replacement-shift)
+  # Rebuild edge list excluding edges touching the detached variable
+  save kept-edges, make list
+
+  walk table/edges
+    take edge
+    fork test, and(is-unequal(edge/left, variable), is-unequal(edge/right, variable))
+      hold
+        push(kept-edges, edge)
+  save table/edges, kept-edges
+  save table/parents/{variable}, variable
+  save table/offsets/{variable}, big-zero()
+
+# Branch-scoped join (intersection of equivalence relations) in O(n * alpha(n)):
+# variables `u` and `v` stay related iff both tables relate them with the exact
+# same offset, i.e. same (root_left, root_right, offset_left - offset_right).
+task join-labeled-union-find
+  take left-table, like labeled-union-find
+  take right-table, like labeled-union-find
+
+  like labeled-union-find
+
+  save joined, make-labeled-union-find()
+  save bucket-anchor, make hash
+  save bucket-anchor-offset, make hash
+
+  walk left-table/parents/keys()
+    take variable
+    fork test, right-table/parents/has(variable)
+      hold
+        save left-entry, find-representative(left-table, variable)
+        save right-entry, find-representative(right-table, variable)
+        save signature-delta, big-subtract(left-entry/offset, right-entry/offset)
+        save signature, '{left-entry/representative}|{right-entry/representative}|{signature-delta/text()}'
+        fork test, bucket-anchor/has(signature)
+          hold
+            save anchor, bucket-anchor/get(signature)
+            save anchor-offset, bucket-anchor-offset/get(signature)
+            save relative-delta, big-subtract(left-entry/offset, anchor-offset)
+            union-offset
+              bind(table, joined)
+              bind(left, variable)
+              bind(right, anchor)
+              bind(delta, relative-delta)
+          miss
+            save bucket-anchor/{signature}, variable
+            save bucket-anchor-offset/{signature}, left-entry/offset
+            ensure-union-find-node(joined, variable)
+  back joined
+
+# ---- 3. Decoupled difference constraint graph (`target - source <= weight`) ----
+form difference-edge
+  link source, like text
+  link target, like text
+  link weight, like big-integer
+  link label, like text
+
+form difference-graph
+  mark shared
+  link nodes
+    like hash
+      like text
+      like boolean
+  link adjacency
+    like hash
+      like text
+      like list, like difference-edge
+  link edge-count, like number
+
+form difference-cycle-outcome
+  link has-negative-cycle, like boolean
+  link witness-steps, like list, like text
+
+form difference-path-outcome
+  link reachable, like boolean
+  link distance, like big-integer
+  link witness-steps, like list, like text
+
+task zero-node-name
+  like text
+
+  back '@zero'
+
+task make-difference-graph
+  like difference-graph
+
+  save graph
+    make difference-graph
+      bind nodes, make hash
+      bind adjacency, make hash
+      bind edge-count, 0
+  save graph/nodes/{zero-node-name()}, true
+  save graph/adjacency/{zero-node-name()}, make list
+  back graph
+
+task ensure-graph-node
+  take graph, like difference-graph
+  take node, like text
+
+  mark private
+
+  fork test, not(graph/nodes/has(node))
+    hold
+      save graph/nodes/{node}, true
+      save graph/adjacency/{node}, make list
+
+task difference-graph-add-edge
+  take graph, like difference-graph
+  take source, like text
+  take target, like text
+  take weight, like big-integer
+  take label, like text
+
+  ensure-graph-node(graph, source)
+  ensure-graph-node(graph, target)
+  push graph/adjacency/get(source)
+    make difference-edge
+      bind source, source
+      bind target, target
+      bind weight, weight
+      bind label, label
+  save graph/edge-count, add(graph/edge-count, 1)
+
+# Add `left - right <= bound` as directed edge `right -> left` of weight `bound`.
+task difference-graph-add-difference
+  take graph, like difference-graph
+  take left, like text
+  take right, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, right)
+    bind(target, left)
+    bind(weight, bound)
+    bind(label, label)
+
+task difference-graph-add-upper
+  take graph, like difference-graph
+  take variable, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, zero-node-name())
+    bind(target, variable)
+    bind(weight, bound)
+    bind(label, label)
+
+task difference-graph-add-lower
+  take graph, like difference-graph
+  take variable, like text
+  take bound, like big-integer
+  take label, like text
+
+  difference-graph-add-edge
+    bind(graph, graph)
+    bind(source, variable)
+    bind(target, zero-node-name())
+    bind(weight, big-negate(bound))
+    bind(label, label)
+
+task extract-negative-cycle-steps
+  take start-node, like text
+  take node-count, like number
+  take predecessor-edge
+    like hash
+      like text
+      like difference-edge
+
+  like list, like text
+
+  mark private
+
+  mark roam
+
+  save cursor, start-node
+  save walk-back, 0
+
+  walk test
+    hook test, and(is-below(walk-back, node-count), predecessor-edge/has(cursor))
+    hook hold
+      save cursor, predecessor-edge/get(cursor)/source
+      save walk-back, add(walk-back, 1)
+  save cycle-anchor, cursor
+  save reversed-steps, make list
+  save total-weight, big-zero()
+  save limit, 0
+
+  walk test
+    hook test, and(is-maximum(limit, node-count), predecessor-edge/has(cursor))
+    hook hold
+      save edge, predecessor-edge/get(cursor)
+      push(reversed-steps, '{edge/target} - {edge/source} <= {edge/weight/text()}')
+      save total-weight, big-add(total-weight, edge/weight)
+      save cursor, edge/source
+      save limit, add(limit, 1)
+      fork test, is-equal(cursor, cycle-anchor)
+        hold
+          halt
+  save steps, empty-steps()
+  save index, subtract(reversed-steps/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      push(steps, get(reversed-steps, index))
+      save index, subtract(index, 1)
+  push(steps, 'negative-cycle: sum = {total-weight/text()} < 0')
+  back steps
+
+# Detect any negative-weight cycle using queue-based SPFA from a super-source.
+task difference-graph-check-negative-cycle
+  take graph, like difference-graph
+
+  like difference-cycle-outcome
+
+  mark roam
+
+  save all-nodes, graph/nodes/keys()
+  save node-count, all-nodes/length
+
+  fork test, is-equal(graph/edge-count, 0)
+    hold
+      back
+        make difference-cycle-outcome
+          bind has-negative-cycle, false
+          bind witness-steps, empty-steps()
+  save distances, make hash
+  save in-queue, make hash
+  save relax-counts, make hash
+  save predecessor-edge, make hash
+  save queue, make list
+
+  walk all-nodes
+    take node
+    save distances/{node}, big-zero()
+    save in-queue/{node}, true
+    save relax-counts/{node}, 0
+    push(queue, node)
+  save head, 0
+
+  walk test
+    hook test, is-below(head, queue/length)
+    hook hold
+      save current, get(queue, head)
+      save head, add(head, 1)
+      save in-queue/{current}, false
+      save current-distance, distances/get(current)
+      walk graph/adjacency/get(current)
+        take edge
+        save candidate, big-add(current-distance, edge/weight)
+        fork test, big-is-below(candidate, distances/get(edge/target))
+          hold
+            save distances/{edge/target}, candidate
+            save predecessor-edge/{edge/target}, edge
+            save next-count, add(relax-counts/get(edge/target), 1)
+            save relax-counts/{edge/target}, next-count
+            fork test, is-minimum(next-count, node-count)
+              hold
+                save steps
+                  extract-negative-cycle-steps
+                    bind(start-node, edge/target)
+                    bind(node-count, node-count)
+                    bind(predecessor-edge, predecessor-edge)
+                back
+                  make difference-cycle-outcome
+                    bind has-negative-cycle, true
+                    bind witness-steps, steps
+            fork test, not(in-queue/get(edge/target))
+              hold
+                save in-queue/{edge/target}, true
+                push(queue, edge/target)
+  back
+    make difference-cycle-outcome
+      bind has-negative-cycle, false
+      bind witness-steps, empty-steps()
+
+# Shortest directed path from `source` to `target` in a consistent difference graph.
+# Proves `target - source <= distance` with exact edge witness steps.
+task difference-graph-shortest-path
+  take graph, like difference-graph
+  take source, like text
+  take target, like text
+
+  like difference-path-outcome
+
+  mark roam
+
+  fork test, is-equal(source, target)
+    hold
+      back
+        make difference-path-outcome
+          bind reachable, true
+          bind distance, big-zero()
+          bind witness-steps, single-step('{target} - {source} <= 0')
+  fork test, or(not(graph/nodes/has(source)), not(graph/nodes/has(target)))
+    hold
+      back
+        make difference-path-outcome
+          bind reachable, false
+          bind distance, big-zero()
+          bind witness-steps, empty-steps()
+  save node-count, graph/nodes/keys()/length
+  save distances, make hash
+  save in-queue, make hash
+  save relax-counts, make hash
+  save predecessor-edge, make hash
+  save queue, make list
+  save distances/{source}, big-zero()
+  save in-queue/{source}, true
+  save relax-counts/{source}, 0
+  push(queue, source)
+  save head, 0
+
+  walk test
+    hook test, is-below(head, queue/length)
+    hook hold
+      save current, get(queue, head)
+      save head, add(head, 1)
+      save in-queue/{current}, false
+      save current-distance, distances/get(current)
+      walk graph/adjacency/get(current)
+        take edge
+        save candidate, big-add(current-distance, edge/weight)
+        save improves, not(distances/has(edge/target))
+        fork test, not(improves)
+          hold
+            save improves, big-is-below(candidate, distances/get(edge/target))
+        fork test, improves
+          hold
+            save distances/{edge/target}, candidate
+            save predecessor-edge/{edge/target}, edge
+            save previous-count, 0
+            fork test, relax-counts/has(edge/target)
+              hold
+                save previous-count, relax-counts/get(edge/target)
+            save next-count, add(previous-count, 1)
+            save relax-counts/{edge/target}, next-count
+            fork test, is-minimum(next-count, node-count)
+              hold
+                back
+                  make difference-path-outcome
+                    bind reachable, false
+                    bind distance, big-zero()
+                    bind witness-steps, empty-steps()
+            save queued, false
+            fork test, in-queue/has(edge/target)
+              hold
+                save queued, in-queue/get(edge/target)
+            fork test, not(queued)
+              hold
+                save in-queue/{edge/target}, true
+                push(queue, edge/target)
+  fork test, not(distances/has(target))
+    hold
+      back
+        make difference-path-outcome
+          bind reachable, false
+          bind distance, big-zero()
+          bind witness-steps, empty-steps()
+  save reversed-steps, make list
+  save cursor, target
+  save guard-count, 0
+
+  walk test
+    hook test
+      and and(is-unequal(cursor, source), is-maximum(guard-count, node-count))
+        predecessor-edge/has(cursor)
+    hook hold
+      save edge, predecessor-edge/get(cursor)
+      push(reversed-steps, '{edge/target} - {edge/source} <= {edge/weight/text()}')
+      save cursor, edge/source
+      save guard-count, add(guard-count, 1)
+  save steps, empty-steps()
+  save index, subtract(reversed-steps/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      push(steps, get(reversed-steps, index))
+      save index, subtract(index, 1)
+  save final-distance, distances/get(target)
+  push(steps, 'shortest-path: {target} - {source} <= {final-distance/text()}')
+  back
+    make difference-path-outcome
+      bind reachable, true
+      bind distance, final-distance
+      bind witness-steps, steps
+
+# ---- exact normalized integer row representation ----
+# Represents `Σ terms[variable] * variable + constant <= 0` over integers.
+form exact-linear-row
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link label, like text
+
+task normalize-inequality-to-row
+  take constraint, like inequality
+  take label, like text
+
+  like exact-linear-row
+
+  mark private
+
+  save terms, make hash
+
+  walk constraint/linear/terms/keys()
+    take variable
+    save coefficient, constraint/linear/terms/get(variable)
+    fork test, is-unequal(coefficient, 0.0)
+      hold
+        save terms/{variable}, float-to-big-integer(coefficient)
+  save constant, float-to-big-integer(constraint/linear/constant)
+
+  fork test, constraint/strict
+    hold
+      save constant, big-add(constant, big-one())
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, label
+
+# Negate an integer constraint `Σ c x + k <= 0`:
+#   ¬(Σ c x + k <= 0)  <=>  Σ c x + k >= 1  <=>  -Σ c x - k + 1 <= 0.
+task negate-exact-row
+  take row, like exact-linear-row
+
+  like exact-linear-row
+
+  mark private
+
+  save terms, make hash
+
+  walk row/terms/keys()
+    take variable
+    save terms/{variable}, big-negate(row/terms/get(variable))
+  save negated-constant, big-add(big-negate(row/constant), big-one())
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, negated-constant
+      bind label, 'not({row/label})'
+
+task rows-are-opposite
+  take first, like exact-linear-row
+  take second, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  fork test, not(big-is-zero(big-add(first/constant, second/constant)))
+    hold
+      back false
+  save first-keys, first/terms/keys()
+  save second-keys, second/terms/keys()
+
+  fork test, is-unequal(first-keys/length, second-keys/length)
+    hold
+      back false
+  walk first-keys
+    take variable
+    fork test, not(second/terms/has(variable))
+      hold
+        back false
+    fork test, not(big-is-zero(big-add(first/terms/get(variable), second/terms/get(variable))))
+      hold
+        back false
+  back true
+
+# ---- 4. 2-SAT UTVPI solver (`±x ± y <= c` over integers) ----
+form utvpi-check-outcome
+  link unsatisfiable, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link witness-steps, like list, like text
+
+task positive-signed-node
+  take variable, like text
+
+  like text
+
+  mark private
+
+  back '+:{variable}'
+
+task negative-signed-node
+  take variable, like text
+
+  like text
+
+  mark private
+
+  back '-:{variable}'
+
+task is-utvpi-row
+  take row, like exact-linear-row
+
+  like boolean
+
+  save keys, row/terms/keys()
+
+  fork test, is-equal(keys/length, 0)
+    hold
+      back true
+  fork test, is-equal(keys/length, 1)
+    hold
+      save coefficient, big-absolute(row/terms/get(get(keys, 0)))
+      back or(big-is-equal(coefficient, big-one()), big-is-equal(coefficient, big-two()))
+  fork test, is-equal(keys/length, 2)
+    hold
+      save first-abs, big-absolute(row/terms/get(get(keys, 0)))
+      save second-abs, big-absolute(row/terms/get(get(keys, 1)))
+      back and(big-is-equal(first-abs, big-one()), big-is-equal(second-abs, big-one()))
+  back false
+
+task is-same-sign-utvpi-row
+  take row, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  save keys, row/terms/keys()
+
+  fork test, is-equal(keys/length, 2)
+    hold
+      save first, row/terms/get(get(keys, 0))
+      save second, row/terms/get(get(keys, 1))
+      back
+        and and(big-is-equal(big-absolute(first), big-one()), big-is-equal(big-absolute(second), big-one()))
+          big-is-equal(first, second)
+  fork test, is-equal(keys/length, 1)
+    hold
+      save first, big-absolute(row/terms/get(get(keys, 0)))
+      back big-is-equal(first, big-two())
+  back false
+
+task has-same-sign-utvpi-row
+  take rows, like list, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  walk rows
+    take row
+    fork test, is-same-sign-utvpi-row(row)
+      hold
+        back true
+  back false
+
+task add-utvpi-row-to-graph
+  take graph, like difference-graph
+  take variables
+    like hash
+      like text
+      like boolean
+  take row, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  save keys, row/terms/keys()
+
+  fork test, is-equal(keys/length, 0)
+    hold
+      # Pure constant `constant <= 0`
+      back big-is-at-most(row/constant, big-zero())
+  save bound, big-negate(row/constant)
+
+  fork test, is-equal(keys/length, 1)
+    hold
+      save variable, get(keys, 0)
+      save coefficient, row/terms/get(variable)
+      save variables/{variable}, true
+      save positive, positive-signed-node(variable)
+      save negative, negative-signed-node(variable)
+      fork test, big-is-equal(coefficient, big-one())
+        hold
+          # x <= bound  =>  (+x) - (-x) <= 2 * bound
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, negative)
+            bind(target, positive)
+            bind(weight, big-multiply(bound, big-two()))
+            bind(label, row/label)
+          back true
+      fork test, big-is-equal(coefficient, big-minus-one())
+        hold
+          # -x <= bound  =>  (-x) - (+x) <= 2 * bound
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, positive)
+            bind(target, negative)
+            bind(weight, big-multiply(bound, big-two()))
+            bind(label, row/label)
+          back true
+      fork test, big-is-equal(coefficient, big-two())
+        hold
+          # 2x <= bound  =>  (+x) - (-x) <= bound
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, negative)
+            bind(target, positive)
+            bind(weight, bound)
+            bind(label, row/label)
+          back true
+      fork test, big-is-equal(coefficient, big-negate(big-two()))
+        hold
+          # -2x <= bound  =>  (-x) - (+x) <= bound
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, positive)
+            bind(target, negative)
+            bind(weight, bound)
+            bind(label, row/label)
+          back true
+      back true
+  fork test, is-equal(keys/length, 2)
+    hold
+      save first-name, get(keys, 0)
+      save second-name, get(keys, 1)
+      save first-coeff, row/terms/get(first-name)
+      save second-coeff, row/terms/get(second-name)
+      fork test
+        or not(big-is-equal(big-absolute(first-coeff), big-one()))
+          not(big-is-equal(big-absolute(second-coeff), big-one()))
+        hold
+          back true
+      save variables/{first-name}, true
+      save variables/{second-name}, true
+      save first-pos, positive-signed-node(first-name)
+      save first-neg, negative-signed-node(first-name)
+      save second-pos, positive-signed-node(second-name)
+      save second-neg, negative-signed-node(second-name)
+      # a * x + b * y <= bound:
+      # (+x) + (+y) <= bound -> (-y -> +x, bound) and (-x -> +y, bound)
+      # (+x) - (+y) <= bound -> (+y -> +x, bound) and (-x -> -y, bound)
+      # (-x) + (+y) <= bound -> (+x -> +y, bound) and (-y -> -x, bound)
+      # (-x) - (+y) <= bound -> (+y -> -x, bound) and (+x -> -y, bound)
+      fork test, and(big-is-above(first-coeff, big-zero()), big-is-above(second-coeff, big-zero()))
+        hold
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, second-neg)
+            bind(target, first-pos)
+            bind(weight, bound)
+            bind(label, row/label)
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, first-neg)
+            bind(target, second-pos)
+            bind(weight, bound)
+            bind(label, row/label)
+          back true
+      fork test, and(big-is-above(first-coeff, big-zero()), big-is-below(second-coeff, big-zero()))
+        hold
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, second-pos)
+            bind(target, first-pos)
+            bind(weight, bound)
+            bind(label, row/label)
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, first-neg)
+            bind(target, second-neg)
+            bind(weight, bound)
+            bind(label, row/label)
+          back true
+      fork test, and(big-is-below(first-coeff, big-zero()), big-is-above(second-coeff, big-zero()))
+        hold
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, first-pos)
+            bind(target, second-pos)
+            bind(weight, bound)
+            bind(label, row/label)
+          difference-graph-add-edge
+            bind(graph, graph)
+            bind(source, second-neg)
+            bind(target, first-neg)
+            bind(weight, bound)
+            bind(label, row/label)
+          back true
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, second-pos)
+        bind(target, first-neg)
+        bind(weight, bound)
+        bind(label, row/label)
+      difference-graph-add-edge
+        bind(graph, graph)
+        bind(source, first-pos)
+        bind(target, second-neg)
+        bind(weight, bound)
+        bind(label, row/label)
+      back true
+  back true
+
+# Complete integer UTVPI satisfiability & bound tightening via doubled graph.
+task utvpi-solve-rows
+  take rows, like list, like exact-linear-row
+
+  like utvpi-check-outcome
+
+  save graph, make-difference-graph()
+  save variables, make hash
+  save derived-intervals, make hash
+
+  walk rows
+    take row
+    fork test, not(add-utvpi-row-to-graph(graph, variables, row))
+      hold
+        back
+          make utvpi-check-outcome
+            bind unsatisfiable, true
+            bind intervals, derived-intervals
+            bind witness-steps, single-step('utvpi constant contradiction: {row/constant/text()} <= 0')
+  save initial-cycle, difference-graph-check-negative-cycle(graph)
+
+  fork test, initial-cycle/has-negative-cycle
+    hold
+      back
+        make utvpi-check-outcome
+          bind unsatisfiable, true
+          bind intervals, derived-intervals
+          bind witness-steps, initial-cycle/witness-steps
+  save tightened, false
+
+  walk variables/keys()
+    take variable
+    save positive, positive-signed-node(variable)
+    save negative, negative-signed-node(variable)
+    save upper-path, difference-graph-shortest-path(graph, negative, positive)
+    save lower-path, difference-graph-shortest-path(graph, positive, negative)
+    save has-upper, upper-path/reachable
+    save upper-bound, big-zero()
+    fork test, has-upper
+      hold
+        save upper-bound, big-floor-divide(upper-path/distance, big-two())
+        save doubled-upper, big-multiply(upper-bound, big-two())
+        fork test, big-is-below(doubled-upper, upper-path/distance)
+          hold
+            save tightened, true
+            difference-graph-add-edge
+              bind(graph, graph)
+              bind(source, negative)
+              bind(target, positive)
+              bind(weight, doubled-upper)
+              bind(label, 'utvpi-tighten-upper:{variable}')
+    save has-lower, lower-path/reachable
+    save lower-bound, big-zero()
+    fork test, has-lower
+      hold
+        save negated-lower, big-floor-divide(lower-path/distance, big-two())
+        save lower-bound, big-negate(negated-lower)
+        save doubled-neg-lower, big-multiply(negated-lower, big-two())
+        fork test, big-is-below(doubled-neg-lower, lower-path/distance)
+          hold
+            save tightened, true
+            difference-graph-add-edge
+              bind(graph, graph)
+              bind(source, positive)
+              bind(target, negative)
+              bind(weight, doubled-neg-lower)
+              bind(label, 'utvpi-tighten-lower:{variable}')
+    fork test, and(and(has-lower, has-upper), big-is-above(lower-bound, upper-bound))
+      hold
+        save steps, empty-steps()
+        walk lower-path/witness-steps
+          take step
+          push(steps, step)
+        walk upper-path/witness-steps
+          take step
+          push(steps, step)
+        push(steps, 'utvpi-tighten-contradiction: {variable} >= {lower-bound/text()} and {variable} <= {upper-bound/text()}')
+        back
+          make utvpi-check-outcome
+            bind unsatisfiable, true
+            bind intervals, derived-intervals
+            bind witness-steps, steps
+    fork test, or(has-lower, has-upper)
+      hold
+        save derived-intervals/{variable}
+          make-exact-interval
+            bind(has-lower, has-lower)
+            bind(lower, lower-bound)
+            bind(has-upper, has-upper)
+            bind(upper, upper-bound)
+  fork test, tightened
+    hold
+      save final-cycle, difference-graph-check-negative-cycle(graph)
+      fork test, final-cycle/has-negative-cycle
+        hold
+          back
+            make utvpi-check-outcome
+              bind unsatisfiable, true
+              bind intervals, derived-intervals
+              bind witness-steps, final-cycle/witness-steps
+  back
+    make utvpi-check-outcome
+      bind unsatisfiable, false
+      bind intervals, derived-intervals
+      bind witness-steps, empty-steps()
+
+# ---- 5. Kahn acyclic linear solver ----
+form linear-definition
+  link variable, like text
+  link terms
+    like hash
+      like text
+      like big-integer
+  link constant, like big-integer
+  link label, like text
+
+form acyclic-solver-outcome
+  link contradiction, like boolean
+  link intervals
+    like hash
+      like text
+      like exact-interval
+  link ordered-definitions, like list, like linear-definition
+  link witness-steps, like list, like text
+
+task lookup-exact-interval
+  take intervals
+    like hash
+      like text
+      like exact-interval
+  take variable, like text
+
+  like exact-interval
+
+  mark private
+
+  fork test, intervals/has(variable)
+    hold
+      back intervals/get(variable)
+  back make-unbounded-interval()
+
+task evaluate-terms-on-intervals
+  take terms
+    like hash
+      like text
+      like big-integer
+  take constant, like big-integer
+  take intervals
+    like hash
+      like text
+      like exact-interval
+
+  like exact-interval
+
+  save accumulator, make-point-interval(constant)
+
+  walk terms/keys()
+    take variable
+    save coefficient, terms/get(variable)
+    save variable-interval, lookup-exact-interval(intervals, variable)
+    save scaled, interval-scale(variable-interval, coefficient)
+    save accumulator, interval-add(accumulator, scaled)
+  back accumulator
+
+task clone-interval-table
+  take source
+    like hash
+      like text
+      like exact-interval
+
+  like hash
+    like text
+    like exact-interval
+
+  mark private
+
+  save copied, make hash
+
+  walk source/keys()
+    take key
+    save copied/{key}, source/get(key)
+  back copied
+
+# Extract unit-pivot equalities `variable = Σ c_i * u_i + k`, peel the acyclic
+# dependency subgraph via Kahn topological sort, and propagate exact intervals.
+task solve-acyclic-linear
+  take rows, like list, like exact-linear-row
+  take initial-intervals
+    like hash
+      like text
+      like exact-interval
+
+  like acyclic-solver-outcome
+
+  mark roam
+
+  save intervals, clone-interval-table(initial-intervals)
+  save definitions, make hash
+  save paired, make hash
+  save row-index, 0
+
+  walk rows
+    take first
+    fork test, not(paired/has(row-index))
+      hold
+        save partner-index, add(row-index, 1)
+        walk test
+          hook test, is-below(partner-index, rows/length)
+          hook hold
+            fork test, not(paired/has(partner-index))
+              hold
+                save second, get(rows, partner-index)
+                fork test, rows-are-opposite(first, second)
+                  hold
+                    save paired/{row-index}, true
+                    save paired/{partner-index}, true
+                    # Find a unit-coefficient pivot variable not yet defined, preferring
+                    # variables without an existing bound so input roots stay fixed
+                    save keys, first/terms/keys()
+                    fork test, is-minimum(keys/length, 2)
+                      hold
+                        save chosen, ''
+                        save fallback, ''
+                        walk keys
+                          take candidate
+                          save coefficient, first/terms/get(candidate)
+                          fork test
+                            and not(definitions/has(candidate))
+                              or(big-is-equal(coefficient, big-one()), big-is-equal(coefficient, big-minus-one()))
+                            hold
+                              fork test, not(initial-intervals/has(candidate))
+                                hold
+                                  save chosen, candidate
+                                  halt
+                              fork test, is-equal(fallback, '')
+                                hold
+                                  save fallback, candidate
+                        fork test, is-equal(chosen, '')
+                          hold
+                            save chosen, fallback
+                        fork test, is-unequal(chosen, '')
+                          hold
+                            save pivot-coeff, first/terms/get(chosen)
+                            save rhs-terms, make hash
+                            walk keys
+                              take other
+                              fork test, is-unequal(other, chosen)
+                                hold
+                                  save coeff, first/terms/get(other)
+                                  fork test, big-is-equal(pivot-coeff, big-one())
+                                    hold
+                                      save rhs-terms/{other}, big-negate(coeff)
+                                    miss
+                                      save rhs-terms/{other}, coeff
+                            save rhs-constant, first/constant
+                            fork test, big-is-equal(pivot-coeff, big-one())
+                              hold
+                                save rhs-constant, big-negate(first/constant)
+                            save definitions/{chosen}
+                              make linear-definition
+                                bind variable, chosen
+                                bind terms, rhs-terms
+                                bind constant, rhs-constant
+                                bind label, first/label
+                    halt
+            save partner-index, add(partner-index, 1)
+    save row-index, add(row-index, 1)
+  save defined-names, definitions/keys()
+
+  fork test, is-equal(defined-names/length, 0)
+    hold
+      back
+        make acyclic-solver-outcome
+          bind contradiction, false
+          bind intervals, intervals
+          bind ordered-definitions, make list
+          bind witness-steps, empty-steps()
+  # Build Kahn in-degree table and reverse adjacency (dependency -> dependents)
+  save in-degree, make hash
+  save dependents, make hash
+
+  walk defined-names
+    take variable
+    save in-degree/{variable}, 0
+    save dependents/{variable}, make list
+  walk defined-names
+    take variable
+    save definition, definitions/get(variable)
+    walk definition/terms/keys()
+      take dependency
+      fork test, definitions/has(dependency)
+        hold
+          save in-degree/{variable}, add(in-degree/get(variable), 1)
+          push(dependents/get(dependency), variable)
+  save queue, make list
+
+  walk defined-names
+    take variable
+    fork test, is-equal(in-degree/get(variable), 0)
+      hold
+        push(queue, variable)
+  save ordered, make list
+  save steps, empty-steps()
+  save head, 0
+
+  walk test
+    hook test, is-below(head, queue/length)
+    hook hold
+      save current, get(queue, head)
+      save head, add(head, 1)
+      save definition, definitions/get(current)
+      push(ordered, definition)
+      save evaluated, evaluate-terms-on-intervals(definition/terms, definition/constant, intervals)
+      save existing, lookup-exact-interval(intervals, current)
+      save merged, interval-meet(existing, evaluated)
+      save intervals/{current}, merged
+      push(steps, 'acyclic: {current} in {interval-text(merged)}')
+      fork test, merged/empty
+        hold
+          push(steps, 'acyclic-contradiction: {current} interval became empty')
+          back
+            make acyclic-solver-outcome
+              bind contradiction, true
+              bind intervals, intervals
+              bind ordered-definitions, ordered
+              bind witness-steps, steps
+      walk dependents/get(current)
+        take dependent
+        save remaining, subtract(in-degree/get(dependent), 1)
+        save in-degree/{dependent}, remaining
+        fork test, is-equal(remaining, 0)
+          hold
+            push(queue, dependent)
+  back
+    make acyclic-solver-outcome
+      bind contradiction, false
+      bind intervals, intervals
+      bind ordered-definitions, ordered
+      bind witness-steps, steps
+
+# Back-substitute peeled acyclic definitions into a target linear row in reverse
+# topological order while keeping term count bounded at 64.
+task back-substitute-row
+  take row, like exact-linear-row
+  take ordered-definitions, like list, like linear-definition
+
+  like exact-linear-row
+
+  mark private
+
+  save terms, make hash
+
+  walk row/terms/keys()
+    take variable
+    save terms/{variable}, row/terms/get(variable)
+  save constant, row/constant
+  save index, subtract(ordered-definitions/length, 1)
+
+  walk test
+    hook test, is-minimum(index, 0)
+    hook hold
+      save definition, get(ordered-definitions, index)
+      fork test, terms/has(definition/variable)
+        hold
+          save factor, terms/get(definition/variable)
+          save next-terms, make hash
+          walk terms/keys()
+            take key
+            fork test, is-unequal(key, definition/variable)
+              hold
+                save next-terms/{key}, terms/get(key)
+          walk definition/terms/keys()
+            take dependency
+            save contribution, big-multiply(factor, definition/terms/get(dependency))
+            save existing, big-zero()
+            fork test, next-terms/has(dependency)
+              hold
+                save existing, next-terms/get(dependency)
+            save updated, big-add(existing, contribution)
+            fork test, big-is-zero(updated)
+              hold
+                next-terms/delete(dependency)
+              miss
+                save next-terms/{dependency}, updated
+          fork test, is-maximum(next-terms/keys()/length, 64)
+            hold
+              save terms, next-terms
+              save constant, big-add(constant, big-multiply(factor, definition/constant))
+      save index, subtract(index, 1)
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, row/label
+
+# ---- row rewriting through LUF ----
+task rewrite-row-with-union-find
+  take row, like exact-linear-row
+  take table, like labeled-union-find
+
+  like exact-linear-row
+
+  mark private
+
+  save terms, make hash
+  save constant, row/constant
+
+  walk row/terms/keys()
+    take variable
+    save coefficient, row/terms/get(variable)
+    fork test, table/parents/has(variable)
+      hold
+        save entry, find-representative(table, variable)
+        save constant, big-add(constant, big-multiply(coefficient, entry/offset))
+        save root, entry/representative
+        fork test, is-unequal(root, zero-node-name())
+          hold
+            save existing, big-zero()
+            fork test, terms/has(root)
+              hold
+                save existing, terms/get(root)
+            save updated, big-add(existing, coefficient)
+            fork test, big-is-zero(updated)
+              hold
+                terms/delete(root)
+              miss
+                save terms/{root}, updated
+      miss
+        save existing, big-zero()
+        fork test, terms/has(variable)
+          hold
+            save existing, terms/get(variable)
+        save updated, big-add(existing, coefficient)
+        fork test, big-is-zero(updated)
+          hold
+            terms/delete(variable)
+          miss
+            save terms/{variable}, updated
+  back
+    make exact-linear-row
+      bind terms, terms
+      bind constant, constant
+      bind label, row/label
+
+# Apply a single-variable inequality `c * x + k <= 0` onto `intervals`.
+task apply-single-variable-row
+  take intervals
+    like hash
+      like text
+      like exact-interval
+  take row, like exact-linear-row
+
+  like boolean
+
+  mark private
+
+  save keys, row/terms/keys()
+
+  fork test, is-unequal(keys/length, 1)
+    hold
+      back true
+  save variable, get(keys, 0)
+  save coefficient, row/terms/get(variable)
+  save current, lookup-exact-interval(intervals, variable)
+
+  fork test, big-is-above(coefficient, big-zero())
+    hold
+      # c * x <= -k  =>  x <= floor(-k / c)
+      save upper-bound, big-floor-divide(big-negate(row/constant), coefficient)
+      save merged, interval-meet(current, make-upper-interval(upper-bound))
+      save intervals/{variable}, merged
+      back not(merged/empty)
+  # -|c| * x <= -k  =>  |c| * x >= k  =>  x >= ceil(k / |c|)
+  save lower-bound, big-ceil-divide(row/constant, big-negate(coefficient))
+  save merged, interval-meet(current, make-lower-interval(lower-bound))
+  save intervals/{variable}, merged
+  back not(merged/empty)
+
+# Check if `row` is a 1-variable or 2-variable difference constraint and add it
+# into `graph`.
+task add-difference-row-to-graph
+  take graph, like difference-graph
+  take row, like exact-linear-row
+
+  mark private
+
+  save keys, row/terms/keys()
+
+  fork test, is-equal(keys/length, 1)
+    hold
+      save variable, get(keys, 0)
+      save coefficient, row/terms/get(variable)
+      fork test, big-is-above(coefficient, big-zero())
+        hold
+          save upper-bound, big-floor-divide(big-negate(row/constant), coefficient)
+          difference-graph-add-upper
+            bind(graph, graph)
+            bind(variable, variable)
+            bind(bound, upper-bound)
+            bind(label, row/label)
+        miss
+          save lower-bound, big-ceil-divide(row/constant, big-negate(coefficient))
+          difference-graph-add-lower
+            bind(graph, graph)
+            bind(variable, variable)
+            bind(bound, lower-bound)
+            bind(label, row/label)
+      back
+  fork test, is-equal(keys/length, 2)
+    hold
+      save first-name, get(keys, 0)
+      save second-name, get(keys, 1)
+      save first-coeff, row/terms/get(first-name)
+      save second-coeff, row/terms/get(second-name)
+      fork test, and(big-is-equal(first-coeff, big-one()), big-is-equal(second-coeff, big-minus-one()))
+        hold
+          # first - second + constant <= 0  =>  first - second <= -constant
+          difference-graph-add-difference
+            bind(graph, graph)
+            bind(left, first-name)
+            bind(right, second-name)
+            bind(bound, big-negate(row/constant))
+            bind(label, row/label)
+      fork test, and(big-is-equal(first-coeff, big-minus-one()), big-is-equal(second-coeff, big-one()))
+        hold
+          # second - first + constant <= 0  =>  second - first <= -constant
+          difference-graph-add-difference
+            bind(graph, graph)
+            bind(left, second-name)
+            bind(right, first-name)
+            bind(bound, big-negate(row/constant))
+            bind(label, row/label)
+
+# Extract `(left, right, bound)` for `left - right <= bound` when a row is a
+# 1-variable or 2-variable difference constraint.
+form difference-goal-shape
+  link matched, like boolean
+  link left, like text
+  link right, like text
+  link bound, like big-integer
+
+task classify-difference-goal
+  take row, like exact-linear-row
+
+  like difference-goal-shape
+
+  mark private
+
+  save keys, row/terms/keys()
+
+  fork test, is-equal(keys/length, 1)
+    hold
+      save variable, get(keys, 0)
+      save coefficient, row/terms/get(variable)
+      fork test, big-is-equal(coefficient, big-one())
+        hold
+          back
+            make difference-goal-shape
+              bind matched, true
+              bind left, variable
+              bind right, zero-node-name()
+              bind bound, big-negate(row/constant)
+      fork test, big-is-equal(coefficient, big-minus-one())
+        hold
+          back
+            make difference-goal-shape
+              bind matched, true
+              bind left, zero-node-name()
+              bind right, variable
+              bind bound, big-negate(row/constant)
+  fork test, is-equal(keys/length, 2)
+    hold
+      save first-name, get(keys, 0)
+      save second-name, get(keys, 1)
+      save first-coeff, row/terms/get(first-name)
+      save second-coeff, row/terms/get(second-name)
+      fork test, and(big-is-equal(first-coeff, big-one()), big-is-equal(second-coeff, big-minus-one()))
+        hold
+          back
+            make difference-goal-shape
+              bind matched, true
+              bind left, first-name
+              bind right, second-name
+              bind bound, big-negate(row/constant)
+      fork test, and(big-is-equal(first-coeff, big-minus-one()), big-is-equal(second-coeff, big-one()))
+        hold
+          back
+            make difference-goal-shape
+              bind matched, true
+              bind left, second-name
+              bind right, first-name
+              bind bound, big-negate(row/constant)
+  back
+    make difference-goal-shape
+      bind matched, false
+      bind left, ''
+      bind right, ''
+      bind bound, big-zero()
+
+# ---- Fast-path entry point ----
+# Decides `facts |= goal` over exact integers using 5 progressive sub-millisecond
+# domains: Intervals -> LUF -> DiffGraph -> 2-SAT UTVPI -> Kahn AcyclicLinear.
+# Strictly integer-guarded: rejects any constraint or goal with non-integer or
+# non-finite float coefficients/constants.
+task fast-relational-proves
+  take facts, like list, like inequality
+  take goal, like inequality
+
+  like fast-relational-result
+
+  mark roam
+
+  # 0. Strict integer guard
+  fork test, not(is-exact-integer-inequality(goal))
+    hold
+      back
+        make-fast-result
+          bind(proved, false)
+          bind(refuted, false)
+          bind(reason, 'non-integer-rejected')
+          bind(witness-steps, empty-steps())
+  save rows, make list
+  save fact-index, 0
+
+  walk facts
+    take fact
+    fork test, not(is-exact-integer-inequality(fact))
+      hold
+        back
+          make-fast-result
+            bind(proved, false)
+            bind(refuted, false)
+            bind(reason, 'non-integer-rejected')
+            bind(witness-steps, empty-steps())
+    save row, normalize-inequality-to-row(fact, 'fact#{fact-index}')
+    fork test, and(is-equal(row/terms/keys()/length, 0), big-is-above(row/constant, big-zero()))
+      hold
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'assumptions-constant-contradiction')
+            bind(witness-steps, single-step('assumption contradiction: {row/constant/text()} <= 0'))
+    push(rows, row)
+    save fact-index, add(fact-index, 1)
+  save goal-row, normalize-inequality-to-row(goal, 'goal')
+
+  save has-refuted, false
+  save refuted-reason, ''
+  save refuted-steps, empty-steps()
+
+  fork test, is-equal(goal-row/terms/keys()/length, 0)
+    hold
+      fork test, big-is-at-most(goal-row/constant, big-zero())
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'trivial-constant')
+              bind(witness-steps, single-step('constant holds: {goal-row/constant/text()} <= 0'))
+      save has-refuted, true
+      save refuted-reason, 'trivial-constant-refuted'
+      save refuted-steps, single-step('constant fails: {goal-row/constant/text()} > 0')
+  # 1. Exact big-integer interval abstract domain
+  save intervals, make hash
+
+  walk rows
+    take row
+    fork test, not(apply-single-variable-row(intervals, row))
+      hold
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'interval-assumptions-contradiction')
+            bind(witness-steps, single-step('interval contradiction from {row/label}'))
+  save direct-evaluation, evaluate-terms-on-intervals(goal-row/terms, goal-row/constant, intervals)
+
+  fork test, and(direct-evaluation/has-upper, big-is-at-most(direct-evaluation/upper, big-zero()))
+    hold
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'interval-bound')
+          bind(witness-steps, single-step('interval evaluation: goal in {interval-text(direct-evaluation)} <= 0'))
+  fork test
+    and not(has-refuted)
+      and(direct-evaluation/has-lower, big-is-above(direct-evaluation/lower, big-zero()))
+    hold
+      save has-refuted, true
+      save refuted-reason, 'interval-refuted'
+      save refuted-steps, single-step('interval evaluation: goal in {interval-text(direct-evaluation)} > 0')
+  # 2. Labeled Union-Find (`x = y + c` and `x = c` equalities)
+  save union-find, make-labeled-union-find()
+  save luf-paired, make hash
+  save first-index, 0
+
+  walk rows
+    take first
+    fork test, not(luf-paired/has(first-index))
+      hold
+        save first-keys, first/terms/keys()
+        fork test, or(is-equal(first-keys/length, 1), is-equal(first-keys/length, 2))
+          hold
+            save second-index, add(first-index, 1)
+            walk test
+              hook test, is-below(second-index, rows/length)
+              hook hold
+                fork test, not(luf-paired/has(second-index))
+                  hold
+                    save second, get(rows, second-index)
+                    fork test, rows-are-opposite(first, second)
+                      hold
+                        save luf-paired/{first-index}, true
+                        save luf-paired/{second-index}, true
+                        fork test, is-equal(first-keys/length, 1)
+                          hold
+                            save variable, get(first-keys, 0)
+                            save coeff, first/terms/get(variable)
+                            fork test, or(big-is-equal(coeff, big-one()), big-is-equal(coeff, big-minus-one()))
+                              hold
+                                save value, first/constant
+                                fork test, big-is-equal(coeff, big-one())
+                                  hold
+                                    save value, big-negate(value)
+                                save outcome
+                                  union-offset
+                                    bind(table, union-find)
+                                    bind(left, variable)
+                                    bind(right, zero-node-name())
+                                    bind(delta, value)
+                                fork test, not(outcome/consistent)
+                                  hold
+                                    back
+                                      make-fast-result
+                                        bind(proved, true)
+                                        bind(refuted, false)
+                                        bind(reason, 'luf-assumptions-contradiction')
+                                        bind(witness-steps, outcome/witness-steps)
+                          miss
+                            save left-var, get(first-keys, 0)
+                            save right-var, get(first-keys, 1)
+                            save left-coeff, first/terms/get(left-var)
+                            save right-coeff, first/terms/get(right-var)
+                            fork test, and(big-is-equal(left-coeff, big-one()), big-is-equal(right-coeff, big-minus-one()))
+                              hold
+                                # left - right + constant == 0  =>  left = right - constant
+                                save outcome
+                                  union-offset
+                                    bind(table, union-find)
+                                    bind(left, left-var)
+                                    bind(right, right-var)
+                                    bind(delta, big-negate(first/constant))
+                                fork test, not(outcome/consistent)
+                                  hold
+                                    back
+                                      make-fast-result
+                                        bind(proved, true)
+                                        bind(refuted, false)
+                                        bind(reason, 'luf-assumptions-contradiction')
+                                        bind(witness-steps, outcome/witness-steps)
+                            fork test, and(big-is-equal(left-coeff, big-minus-one()), big-is-equal(right-coeff, big-one()))
+                              hold
+                                # right - left + constant == 0  =>  right = left - constant
+                                save outcome
+                                  union-offset
+                                    bind(table, union-find)
+                                    bind(left, right-var)
+                                    bind(right, left-var)
+                                    bind(delta, big-negate(first/constant))
+                                fork test, not(outcome/consistent)
+                                  hold
+                                    back
+                                      make-fast-result
+                                        bind(proved, true)
+                                        bind(refuted, false)
+                                        bind(reason, 'luf-assumptions-contradiction')
+                                        bind(witness-steps, outcome/witness-steps)
+                        halt
+                save second-index, add(second-index, 1)
+    save first-index, add(first-index, 1)
+  # Pin @zero to [0, 0] and propagate intervals across every LUF equivalence class
+  save intervals/{zero-node-name()}, make-point-interval(big-zero())
+  save root-intervals, make hash
+
+  walk union-find/parents/keys()
+    take variable
+    save entry, find-representative(union-find, variable)
+    save current, lookup-exact-interval(intervals, variable)
+    save shifted, interval-subtract(current, make-point-interval(entry/offset))
+    save root-current, lookup-exact-interval(root-intervals, entry/representative)
+    save merged, interval-meet(root-current, shifted)
+    save root-intervals/{entry/representative}, merged
+    fork test, merged/empty
+      hold
+        back
+          make-fast-result
+            bind(proved, true)
+            bind(refuted, false)
+            bind(reason, 'luf-interval-contradiction')
+            bind(witness-steps, single-step('luf class interval contradiction on {entry/representative} via {variable}'))
+  walk union-find/parents/keys()
+    take variable
+    save entry, find-representative(union-find, variable)
+    save root-bound, lookup-exact-interval(root-intervals, entry/representative)
+    save member-bound, interval-add(root-bound, make-point-interval(entry/offset))
+    save intervals/{variable}, member-bound
+  # Rewrite goal using LUF representatives
+  save rewritten-goal, rewrite-row-with-union-find(goal-row, union-find)
+
+  fork test, is-equal(rewritten-goal/terms/keys()/length, 0)
+    hold
+      fork test, big-is-at-most(rewritten-goal/constant, big-zero())
+        hold
+          save goal-keys, goal-row/terms/keys()
+          save steps, single-step('luf telescoping reduces goal to {rewritten-goal/constant/text()} <= 0')
+          fork test, is-equal(goal-keys/length, 2)
+            hold
+              save detail, query-difference-with-steps(union-find, get(goal-keys, 0), get(goal-keys, 1))
+              fork test, detail/found
+                hold
+                  save steps, detail/witness-steps
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'luf-telescoping')
+              bind(witness-steps, steps)
+      fork test, not(has-refuted)
+        hold
+          save has-refuted, true
+          save refuted-reason, 'luf-telescoping-refuted'
+          save refuted-steps, single-step('luf telescoping reduces goal to {rewritten-goal/constant/text()} > 0')
+  save luf-evaluation, evaluate-terms-on-intervals(rewritten-goal/terms, rewritten-goal/constant, intervals)
+
+  fork test, and(luf-evaluation/has-upper, big-is-at-most(luf-evaluation/upper, big-zero()))
+    hold
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'luf-interval-bound')
+          bind(witness-steps, single-step('luf+interval evaluation: goal in {interval-text(luf-evaluation)} <= 0'))
+  fork test
+    and not(has-refuted)
+      and(luf-evaluation/has-lower, big-is-above(luf-evaluation/lower, big-zero()))
+    hold
+      save has-refuted, true
+      save refuted-reason, 'luf-interval-refuted'
+      save refuted-steps, single-step('luf+interval evaluation: goal in {interval-text(luf-evaluation)} > 0')
+  # 3. Decoupled difference constraint graph (`x - y <= c`)
+  save graph, make-difference-graph()
+
+  walk rows
+    take row
+    add-difference-row-to-graph(graph, row)
+  # Also add LUF equalities into the difference graph
+  walk union-find/edges
+    take edge
+    difference-graph-add-difference
+      bind(graph, graph)
+      bind(left, edge/left)
+      bind(right, edge/right)
+      bind(bound, edge/delta)
+      bind(label, 'luf-upper')
+    difference-graph-add-difference
+      bind(graph, graph)
+      bind(left, edge/right)
+      bind(right, edge/left)
+      bind(bound, big-negate(edge/delta))
+      bind(label, 'luf-lower')
+  save cycle, difference-graph-check-negative-cycle(graph)
+
+  fork test, cycle/has-negative-cycle
+    hold
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'difference-graph-assumptions-contradiction')
+          bind(witness-steps, cycle/witness-steps)
+  # Check goal directly in difference graph (both original and LUF-rewritten)
+  save goal-shape, classify-difference-goal(goal-row)
+
+  fork test, goal-shape/matched
+    hold
+      save direct-path, difference-graph-shortest-path(graph, goal-shape/right, goal-shape/left)
+      fork test, and(direct-path/reachable, big-is-at-most(direct-path/distance, goal-shape/bound))
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'difference-graph-shortest-path')
+              bind(witness-steps, direct-path/witness-steps)
+      fork test, not(has-refuted)
+        hold
+          save reverse-path, difference-graph-shortest-path(graph, goal-shape/left, goal-shape/right)
+          save negated-bound, big-subtract(big-negate(goal-shape/bound), big-one())
+          fork test, and(reverse-path/reachable, big-is-at-most(reverse-path/distance, negated-bound))
+            hold
+              save has-refuted, true
+              save refuted-reason, 'difference-graph-refuted'
+              save refuted-steps, reverse-path/witness-steps
+  save rewritten-shape, classify-difference-goal(rewritten-goal)
+
+  fork test, rewritten-shape/matched
+    hold
+      save rewritten-path, difference-graph-shortest-path(graph, rewritten-shape/right, rewritten-shape/left)
+      fork test, and(rewritten-path/reachable, big-is-at-most(rewritten-path/distance, rewritten-shape/bound))
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'difference-graph-shortest-path')
+              bind(witness-steps, rewritten-path/witness-steps)
+  # Extract sharpened single-variable bounds from difference graph into intervals
+  walk graph/nodes/keys()
+    take node
+    fork test, is-unequal(node, zero-node-name())
+      hold
+        save upper-path, difference-graph-shortest-path(graph, zero-node-name(), node)
+        fork test, upper-path/reachable
+          hold
+            save current, lookup-exact-interval(intervals, node)
+            save intervals/{node}, interval-meet(current, make-upper-interval(upper-path/distance))
+        save lower-path, difference-graph-shortest-path(graph, node, zero-node-name())
+        fork test, lower-path/reachable
+          hold
+            save current, lookup-exact-interval(intervals, node)
+            save intervals/{node}, interval-meet(current, make-lower-interval(big-negate(lower-path/distance)))
+  save graph-evaluation, evaluate-terms-on-intervals(rewritten-goal/terms, rewritten-goal/constant, intervals)
+
+  fork test, and(graph-evaluation/has-upper, big-is-at-most(graph-evaluation/upper, big-zero()))
+    hold
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'difference-graph-interval-bound')
+          bind(witness-steps, single-step('difference-graph interval bound: goal in {interval-text(graph-evaluation)} <= 0'))
+  # 4. 2-SAT UTVPI solver (`±x ± y <= c` via doubled signed variable graph)
+  # Only needed when at least one constraint or goal is same-sign UTVPI or ±2x;
+  # pure difference systems are already completely decided by DiffGraph above.
+  save goal-is-utvpi, is-utvpi-row(goal-row)
+  save needs-utvpi
+    or has-same-sign-utvpi-row(rows)
+      or(is-same-sign-utvpi-row(goal-row), is-same-sign-utvpi-row(rewritten-goal))
+
+  fork test, needs-utvpi
+    hold
+      save utvpi-assumptions, utvpi-solve-rows(rows)
+      fork test, utvpi-assumptions/unsatisfiable
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'utvpi-assumptions-contradiction')
+              bind(witness-steps, utvpi-assumptions/witness-steps)
+      # Tighten intervals with UTVPI bounds
+      walk utvpi-assumptions/intervals/keys()
+        take variable
+        save current, lookup-exact-interval(intervals, variable)
+        save merged, interval-meet(current, utvpi-assumptions/intervals/get(variable))
+        save intervals/{variable}, merged
+        fork test, merged/empty
+          hold
+            back
+              make-fast-result
+                bind(proved, true)
+                bind(refuted, false)
+                bind(reason, 'utvpi-interval-contradiction')
+                bind(witness-steps, single-step('utvpi+interval contradiction on {variable}'))
+      # Test `facts ∧ ¬goal` in UTVPI
+      fork test, goal-is-utvpi
+        hold
+          save with-negated, make list
+          walk rows
+            take row
+            push(with-negated, row)
+          push(with-negated, negate-exact-row(goal-row))
+          save check-proved, utvpi-solve-rows(with-negated)
+          fork test, check-proved/unsatisfiable
+            hold
+              back
+                make-fast-result
+                  bind(proved, true)
+                  bind(refuted, false)
+                  bind(reason, 'utvpi-closure')
+                  bind(witness-steps, check-proved/witness-steps)
+          fork test, not(has-refuted)
+            hold
+              save with-goal, make list
+              walk rows
+                take row
+                push(with-goal, row)
+              push(with-goal, goal-row)
+              save check-refuted, utvpi-solve-rows(with-goal)
+              fork test, check-refuted/unsatisfiable
+                hold
+                  save has-refuted, true
+                  save refuted-reason, 'utvpi-refuted'
+                  save refuted-steps, check-refuted/witness-steps
+      save utvpi-evaluation, evaluate-terms-on-intervals(rewritten-goal/terms, rewritten-goal/constant, intervals)
+      fork test, and(utvpi-evaluation/has-upper, big-is-at-most(utvpi-evaluation/upper, big-zero()))
+        hold
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'utvpi-interval-bound')
+              bind(witness-steps, single-step('utvpi interval bound: goal in {interval-text(utvpi-evaluation)} <= 0'))
+  # 5. Kahn acyclic linear solver
+  save acyclic, solve-acyclic-linear(rows, intervals)
+
+  fork test, acyclic/contradiction
+    hold
+      back
+        make-fast-result
+          bind(proved, true)
+          bind(refuted, false)
+          bind(reason, 'acyclic-linear-assumptions-contradiction')
+          bind(witness-steps, acyclic/witness-steps)
+  fork test, is-above(acyclic/ordered-definitions/length, 0)
+    hold
+      save substituted, back-substitute-row(goal-row, acyclic/ordered-definitions)
+      save acyclic-evaluation, evaluate-terms-on-intervals(substituted/terms, substituted/constant, acyclic/intervals)
+      fork test, and(acyclic-evaluation/has-upper, big-is-at-most(acyclic-evaluation/upper, big-zero()))
+        hold
+          save steps, acyclic/witness-steps
+          push(steps, 'acyclic-substituted-goal in {interval-text(acyclic-evaluation)} <= 0')
+          back
+            make-fast-result
+              bind(proved, true)
+              bind(refuted, false)
+              bind(reason, 'acyclic-linear-peeling')
+              bind(witness-steps, steps)
+      # If back-substitution simplified goal into a difference or UTVPI form, check it
+      save substituted-shape, classify-difference-goal(substituted)
+      fork test, substituted-shape/matched
+        hold
+          save sub-path, difference-graph-shortest-path(graph, substituted-shape/right, substituted-shape/left)
+          fork test, and(sub-path/reachable, big-is-at-most(sub-path/distance, substituted-shape/bound))
+            hold
+              save steps, acyclic/witness-steps
+              walk sub-path/witness-steps
+                take step
+                push(steps, step)
+              back
+                make-fast-result
+                  bind(proved, true)
+                  bind(refuted, false)
+                  bind(reason, 'acyclic-linear-difference')
+                  bind(witness-steps, steps)
+      fork test
+        and not(has-refuted)
+          and(acyclic-evaluation/has-lower, big-is-above(acyclic-evaluation/lower, big-zero()))
+        hold
+          save has-refuted, true
+          save refuted-reason, 'acyclic-linear-refuted'
+          save refuted-steps, single-step('acyclic-substituted-goal in {interval-text(acyclic-evaluation)} > 0')
+  fork test, has-refuted
+    hold
+      back
+        make-fast-result
+          bind(proved, false)
+          bind(refuted, true)
+          bind(reason, refuted-reason)
+          bind(witness-steps, refuted-steps)
+  back
+    make-fast-result
+      bind(proved, false)
+      bind(refuted, false)
+      bind(reason, 'undecided')
+      bind(witness-steps, empty-steps())

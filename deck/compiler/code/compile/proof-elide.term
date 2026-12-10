@@ -44,6 +44,24 @@ load @term/base/float
   find is-not-a-number
   find is-finite
 
+load @term/base/integer/big
+  find big-from-number
+  find big-add
+  find big-compare
+
+load @term/base/text/number
+  find parse-float
+
+load ../check/fast-relational
+  find labeled-union-find
+  find make-labeled-union-find
+  find clone-labeled-union-find
+  find union-offset
+  find query-difference
+  find detach-variable
+  find join-labeled-union-find
+  find labeled-union-find-equal
+
 load ../parser/diagnostic
   find span
 
@@ -149,6 +167,19 @@ task is-function-proven-overflow-free
   like boolean
 
   back facts/proven-functions/get-or-default(fn-name, false)
+
+task empty-elision-facts
+  like elision-facts
+
+  back
+    make elision-facts
+      bind safe-arith-keys, make hash
+      bind safe-index-keys, make hash
+      bind safe-div-keys, make hash
+      bind elided-arith-count, 0
+      bind elided-index-count, 0
+      bind elided-div-count, 0
+      bind proven-functions, make hash
 
 task plural-word
   take count, like number
@@ -706,6 +737,7 @@ form flow-env
     like hash
       like text
       like text
+  link offsets, like labeled-union-find
 
 task empty-env
   like flow-env
@@ -718,6 +750,7 @@ task empty-env
       bind intervals, make hash
       bind below-length, make hash
       bind length-aliases, make hash
+      bind offsets, make-labeled-union-find()
 
 task unreachable-env
   like flow-env
@@ -730,6 +763,7 @@ task unreachable-env
       bind intervals, make hash
       bind below-length, make hash
       bind length-aliases, make hash
+      bind offsets, make-labeled-union-find()
 
 task clone-env
   take env, like flow-env
@@ -759,6 +793,7 @@ task clone-env
       bind intervals, ivs
       bind below-length, below
       bind length-aliases, aliases
+      bind offsets, clone-labeled-union-find(env/offsets)
 
 task len-key
   take list-key, like text
@@ -851,6 +886,7 @@ task invalidate-var
 
   env/intervals/delete(name)
   env/length-aliases/delete(name)
+  detach-variable(env/offsets, name)
   save prefix, '{name}|'
   save drop-keys, make list
 
@@ -988,6 +1024,7 @@ task join-env
         is-equal(a/length-aliases/get(k), b/length-aliases/get(k))
       hold
         save out/length-aliases/{k}, a/length-aliases/get(k)
+  save out/offsets, join-labeled-union-find(a/offsets, b/offsets)
   back out
 
 task widen-env
@@ -1040,6 +1077,7 @@ task widen-env
         is-equal(before/length-aliases/get(k), after/length-aliases/get(k))
       hold
         save out/length-aliases/{k}, before/length-aliases/get(k)
+  save out/offsets, join-labeled-union-find(before/offsets, after/offsets)
   back out
 
 task env-equal
@@ -1081,7 +1119,7 @@ task env-equal
     fork test, is-unequal(a/below-length/get(k), b/below-length/get(k))
       hold
         back false
-  back true
+  back labeled-union-find-equal(a/offsets, b/offsets)
 
 # ---- AST shape helpers ----
 task type-kind-of
@@ -1672,7 +1710,7 @@ task is-index-proven-safe
           back true
     miss noop()
   # 2. check relational upper bound: var + margin < list/length with idx = var +
-  # offset and margin >= offset
+  # offset and margin >= offset, including LUF-equivalent variables (`j = i + c`)
   sift idx-expr
     case some
       link expr
@@ -1686,6 +1724,24 @@ task is-index-proven-safe
               fork test, is-minimum(margin, lv/offset)
                 hold
                   back true
+          # Check LUF offset chain against any variable bounded below `list-key`
+          save suffix, '|{list-key}'
+          walk env/below-length/keys()
+            take entry-key
+            fork test, ends-with(entry-key, suffix)
+              hold
+                save bounded-variable
+                  substring(entry-key, 0, subtract(entry-key/length, suffix/length))
+                sift query-difference(env/offsets, lv/name, bounded-variable)
+                  case some
+                    link relative-delta
+                    save total-offset, big-add(relative-delta, big-from-number(lv/offset))
+                    save margin-big, big-from-number(env/below-length/get(entry-key))
+                    fork test, is-maximum(big-compare(total-offset, margin-big), 0)
+                      hold
+                        back true
+                  case none
+                    noop()
         case none
           noop()
     case none
@@ -1752,6 +1808,15 @@ task new-collector
       bind continue-envs, make list
       bind top-consts, make hash
 
+task is-synthetic-span
+  take at, like span
+
+  like boolean
+
+  mark private
+
+  back and(is-maximum(at/start/line, 0), is-maximum(at/start/column, 0))
+
 task record-arith
   take col, like elision-collector
   take at, like span
@@ -1761,6 +1826,12 @@ task record-arith
 
   fork test, not(col/recording)
     hold
+      back
+  fork test, is-synthetic-span(at)
+    hold
+      fork test, not(safe)
+        hold
+          save col/fn-unsafe-arith, true
       back
   save key, span-key-of(at)
 
@@ -1783,6 +1854,12 @@ task record-div
   fork test, not(col/recording)
     hold
       back
+  fork test, is-synthetic-span(at)
+    hold
+      fork test, not(safe)
+        hold
+          save col/fn-unsafe-arith, true
+      back
   save key, span-key-of(at)
 
   fork test, safe
@@ -1802,6 +1879,9 @@ task record-index
   mark private
 
   fork test, not(col/recording)
+    hold
+      back
+  fork test, is-synthetic-span(at)
     hold
       back
   save key, span-key-of(at)
@@ -1944,6 +2024,36 @@ task narrow-subject-interval
         bind(env, env)
         bind(key, vname)
         bind(iv, narrowed)
+      # Propagate narrowed bounds across LUF offset peers (`peer = vname + delta`)
+      fork test, env/offsets/parents/has(vname)
+        hold
+          walk env/offsets/parents/keys()
+            take peer
+            fork test, is-unequal(peer, vname)
+              hold
+                sift query-difference(env/offsets, peer, vname)
+                  case some
+                    link delta-big
+                    save delta-float, parse-float(delta-big/text())
+                    fork test, and(is-finite(delta-float), is-maximum(abs-float(delta-float), safe-max()))
+                      hold
+                        save peer-bound
+                          interval-arith
+                            bind(op, '+')
+                            bind(a, narrowed)
+                            bind(b, point-range(delta-float))
+                        save peer-cur, lookup-interval(env, peer)
+                        save peer-narrowed
+                          narrow-interval
+                            bind(iv, peer-cur)
+                            bind(op, '==')
+                            bind(bound, peer-bound)
+                        set-interval
+                          bind(env, env)
+                          bind(key, peer)
+                          bind(iv, peer-narrowed)
+                  case none
+                    noop()
       # if vname aliases a list length, narrow @len:<list> too
       fork test, env/length-aliases/has(vname)
         hold
@@ -2791,6 +2901,17 @@ task bind-value-facts
         bind(target-name, name)
         bind(source-name, lv/name)
         bind(delta, lv/offset)
+      fork test, is-unequal(lv/name, name)
+        hold
+          save union-result
+            union-offset
+              bind(table, env/offsets)
+              bind(left, name)
+              bind(right, lv/name)
+              bind(delta, big-from-number(lv/offset))
+          fork test, not(union-result/consistent)
+            hold
+              save env/reachable, false
     case none
       invalidate-var(env, name)
   # invalidate `name` as a list before setting any fresh array length
@@ -3639,3 +3760,19 @@ task compute-elision-facts
       bind elided-index-count, index-count
       bind elided-div-count, div-count
       bind proven-functions, col/proven-functions
+
+# Single-statement entry point for per-function backend emission: seeds all
+# previously seen top-level immutable constants alongside `target`.
+task compute-statement-elision-facts
+  take top-constants, like list, like statement
+  take target, like statement
+
+  like elision-facts
+
+  save statements, make list
+
+  walk top-constants
+    take constant-stmt
+    push(statements, constant-stmt)
+  push(statements, target)
+  back compute-elision-facts(statements)

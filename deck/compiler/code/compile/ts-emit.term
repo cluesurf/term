@@ -54,6 +54,7 @@ load ./node
   find generic-param
   find type-index
   find expression-type
+  find expression-span
   find statement-span
 
 load ./ts-names
@@ -137,6 +138,13 @@ load ./frames
   find raise-frames
   find passes-raise
   find holds-passing-call
+
+load ./proof-elide
+  find elision-facts
+  find empty-elision-facts
+  find compute-statement-elision-facts
+  find is-arith-elided
+  find is-index-elided
 
 # ---- what the face hands in ----
 # one bound a loop's guard checks (ir/facts/bounds.ts `BoundCheck`): `base + offset`
@@ -497,6 +505,9 @@ form emit-state
       like hash
         like number
         like boolean
+  # proof-driven overflow and bounds elision state
+  link elision, like elision-facts
+  link top-elision-constants, like list, like statement
 
 task new-emit-state
   take fieldless
@@ -554,6 +565,8 @@ task new-emit-state
       bind erased-vars, make hash
       bind erased-masks, make hash
       bind erased-fn-params, make hash
+      bind elision, empty-elision-facts()
+      bind top-elision-constants, make list
 
 # ---- zero-cost proof / Prop / mult-0 erasure predicates ----
 task ts-is-erased-record-type
@@ -2864,6 +2877,13 @@ task emit-call
             and is-equal(target-kind, 'array')
               or(or(is-equal(member-name, 'get'), is-equal(member-name, 'set')), is-equal(member-name, 'at'))
             hold
+              fork test
+                and is-unequal(member-name, 'set')
+                  is-index-elided(st/elision, expression-span(node))
+                hold
+                  save target-safe, emit-expression(member-target, 0, st, facts)
+                  save index-safe, emit-expression(get(args, 0), 0, st, facts)
+                  back '{target-safe}[{index-safe}]!'
               save st/list-used, true
               save target, emit-expression(member-target, 0, st, facts)
               fork test, is-equal(member-name, 'set')
@@ -3481,12 +3501,18 @@ task emit-member
           fork test, st/hoisted/has(key)
             hold
               back st/hoisted/get(key)
-      # a DYNAMIC segment subscripts; on a list it is the checked read
+      # a DYNAMIC segment subscripts; on a list it is the checked read unless
+      # proven in bounds by proof-elide
       sift member-index
         case some
           link index-node
           fork test, is-equal(target-kind, 'array')
             hold
+              fork test, is-index-elided(st/elision, expression-span(node))
+                hold
+                  save xs-safe, emit-expression(member-target, 0, st, facts)
+                  save index-safe, emit-expression(index-node, 0, st, facts)
+                  back '{xs-safe}[{index-safe}]!'
               save st/list-used, true
               back read-at-node(member-target, index-node, st, facts)
           # A PROP OF A CAUGHT VALUE'S LINK BY ITS NAME (`problem/link/{key}`): the
@@ -3515,6 +3541,10 @@ task emit-member
         hold
           fork test, is-equal(target-kind, 'array')
             hold
+              fork test, is-index-elided(st/elision, expression-span(node))
+                hold
+                  save xs-safe, emit-expression(member-target, 0, st, facts)
+                  back '{xs-safe}[{digits-value(member-name)}]!'
               save st/list-used, true
               save xs, emit-expression(member-target, 0, st, facts)
               back
@@ -3705,9 +3735,10 @@ task emit-binary
               save written-op, '!=='
       save text, '{left-text} {written-op} {right-text}'
       # an integer quotient truncates toward zero
+      save elided-arith, is-arith-elided(st/elision, expression-span(node))
       fork test, and(is-equal(op, '/'), integer-division(node))
         hold
-          fork test, or(st/unchecked-ints, facts/is-proven(node))
+          fork test, or(or(st/unchecked-ints, facts/is-proven(node)), elided-arith)
             hold
               back 'Math.trunc({text})'
           save st/int-used, true
@@ -3716,7 +3747,7 @@ task emit-binary
       fork test
         and
           and(or(or(is-equal(op, '+'), is-equal(op, '-')), or(is-equal(op, '*'), is-equal(op, '%'))), integer-division(node))
-          and(not(facts/is-proven(node)), not(st/unchecked-ints))
+          and(and(not(facts/is-proven(node)), not(st/unchecked-ints)), not(elided-arith))
         hold
           save st/int-used, true
           back '__termInt({text})'
@@ -3874,6 +3905,9 @@ task emit-statement
 
   sift node
     case let
+      fork test, is-equal(depth, 0)
+        hold
+          push(st/top-elision-constants, node)
       back emit-let(node, st, facts)
     case assign
       back emit-assign(node, st, facts)
@@ -4436,11 +4470,12 @@ task emit-assign
                   save nothing, 0
               fork test, is-equal(op, '=')
                 hold
-                  # inside the guarded copy of a counted loop the slot is proven in
-                  # bounds
+                  # inside the guarded copy of a counted loop or when proof-elide
+                  # proves bounds, the slot write is unchecked
                   fork test
-                    and is-above(st/unchecked-lists/length, 0)
-                      has-text(st/unchecked-lists, key-of-list(slot-target))
+                    or
+                      and(is-above(st/unchecked-lists/length, 0), has-text(st/unchecked-lists, key-of-list(slot-target)))
+                      is-index-elided(st/elision, expression-span(assign-target))
                     hold
                       back '{list}[{at}] = {emit-expression(assign-value, 0, st, facts)}'
                   fork test
@@ -5805,6 +5840,10 @@ task emit-function
           save st/erased-fn-params/{fn-name}, erased-param-indices
       save previous-erased-vars, st/erased-vars
       save st/erased-vars, fn-erased-vars
+      save previous-elision, st/elision
+      fork test, is-equal(depth, 0)
+        hold
+          save st/elision, compute-statement-elision-facts(st/top-elision-constants, node)
       save previous, st/assigned-names
       save assigned, collect-assigned(fn-body)
       # a root a self store rebuilds is assigned (decision 115 2b)
@@ -5995,6 +6034,7 @@ task emit-function
       save st/current-fn, previous-fn
       save st/carrier-locals, previous-carriers
       save st/erased-vars, previous-erased-vars
+      save st/elision, previous-elision
       back out
     miss back ''
 
