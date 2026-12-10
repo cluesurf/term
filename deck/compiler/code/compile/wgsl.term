@@ -1218,3 +1218,650 @@ task emit-wgsl-shader
 
   save module, lower-to-shader-ir(input)
   back emit-wgsl-from-shader-ir(module)
+
+# ---- GPU Atomic CAS Error-Word Fail-Stop Protocol ----
+# Computes the next free `@binding(N)` slot in `@group(0)` so the atomic error
+# word never collides with user uniform or storage buffer bindings.
+task next-group-zero-binding
+  take bindings, like list, like shader-binding
+
+  like number
+
+  save next-slot, 0
+
+  walk bindings
+    take entry
+    fork test, is-equal(entry/group, 0)
+      hold
+        fork test, is-minimum(entry/binding, next-slot)
+          hold
+            save next-slot, add(entry/binding, 1)
+  back next-slot
+
+# Emit the WGSL atomic CAS error-word storage buffer and fail-stop trap helpers.
+# The first faulting lane atomically claims `term_error_code` via
+# `atomicCompareExchangeWeak(&term_error_code, 0u, code)` while subsequent lanes
+# observe `term_has_error()` and short-circuit without corrupting output buffers.
+task wgsl-fail-stop-prelude
+  take binding-index, like number
+
+  like text
+
+  save lines, make list
+  push(lines, 'const TERM_ERROR_NONE: u32 = 0u;')
+  push(lines, 'const TERM_ERROR_DIVISION_BY_ZERO: u32 = 1u;')
+  push(lines, 'const TERM_ERROR_INDEX_OUT_OF_BOUNDS: u32 = 2u;')
+  push(lines, 'const TERM_ERROR_TRAP: u32 = 3u;')
+  push(lines, '@group(0) @binding({binding-index}) var<storage, read_write> term_error_code: atomic<u32>;')
+  push(lines, '')
+  push(lines, 'fn term_record_error(code: u32) -> bool \{')
+  push(lines, '  let exchange = atomicCompareExchangeWeak(&term_error_code, 0u, code);')
+  push(lines, '  return exchange.exchanged;')
+  push(lines, '\}')
+  push(lines, '')
+  push(lines, 'fn term_has_error() -> bool \{')
+  push(lines, '  return atomicLoad(&term_error_code) != TERM_ERROR_NONE;')
+  push(lines, '\}')
+  push(lines, '')
+  push(lines, 'fn term_safe_divide_i32(numerator: i32, denominator: i32) -> i32 \{')
+  push(lines, '  if (denominator == 0) \{')
+  push(lines, '    term_record_error(TERM_ERROR_DIVISION_BY_ZERO);')
+  push(lines, '    return 0;')
+  push(lines, '  \}')
+  push(lines, '  return numerator / denominator;')
+  push(lines, '\}')
+  push(lines, '')
+  push(lines, 'fn term_safe_remainder_i32(numerator: i32, denominator: i32) -> i32 \{')
+  push(lines, '  if (denominator == 0) \{')
+  push(lines, '    term_record_error(TERM_ERROR_DIVISION_BY_ZERO);')
+  push(lines, '    return 0;')
+  push(lines, '  \}')
+  push(lines, '  return numerator % denominator;')
+  push(lines, '\}')
+  push(lines, '')
+  push(lines, 'fn term_check_bounds(index: u32, length: u32) -> bool \{')
+  push(lines, '  if (index >= length) \{')
+  push(lines, '    term_record_error(TERM_ERROR_INDEX_OUT_OF_BOUNDS);')
+  push(lines, '    return false;')
+  push(lines, '  \}')
+  push(lines, '  return true;')
+  push(lines, '\}')
+  back join(lines, '\n')
+
+task shader-expr-has-trap
+  take expr, like shader-expr
+
+  like boolean
+
+  mark private
+
+  mark roam
+
+  sift expr
+    case binary
+      save symbol, op-text(op)
+      fork test, or(is-equal(symbol, '/'), is-equal(symbol, '%'))
+        hold
+          back true
+      back or(shader-expr-has-trap(left), shader-expr-has-trap(right))
+    case unary
+      back shader-expr-has-trap(operand)
+    case field
+      back shader-expr-has-trap(target)
+    case index
+      back true
+    case construct
+      walk args
+        take argument
+        fork test, shader-expr-has-trap(argument)
+          hold
+            back true
+      back false
+    case builtin-call
+      walk args
+        take argument
+        fork test, shader-expr-has-trap(argument)
+          hold
+            back true
+      back false
+    case fn-call
+      walk args
+        take argument
+        fork test, shader-expr-has-trap(argument)
+          hold
+            back true
+      back false
+    case select
+      back or(shader-expr-has-trap(cond), or(shader-expr-has-trap(then-val), shader-expr-has-trap(else-val)))
+    miss back false
+
+task shader-block-has-trap
+  take statements, like list, like shader-stmt
+
+  like boolean
+
+  mark private
+
+  mark roam
+
+  walk statements
+    take current
+    sift current
+      case var-decl
+        fork test, shader-expr-has-trap(init)
+          hold
+            back true
+      case assign
+        fork test, or(shader-expr-has-trap(target), shader-expr-has-trap(value))
+          hold
+            back true
+      case expr-stmt
+        fork test, shader-expr-has-trap(expr)
+          hold
+            back true
+      case return-stmt
+        sift value
+          case some
+            link returned
+            fork test, shader-expr-has-trap(returned)
+              hold
+                back true
+          case none
+            save idle, 0
+      case if-stmt
+        walk branches
+          take branch
+          fork test, or(shader-expr-has-trap(branch/cond), shader-block-has-trap(branch/body))
+            hold
+              back true
+        sift otherwise
+          case some
+            link fallback-body
+            fork test, shader-block-has-trap(fallback-body)
+              hold
+                back true
+          case none
+            save idle, 0
+      case while-stmt
+        fork test, or(shader-expr-has-trap(cond), shader-block-has-trap(body))
+          hold
+            back true
+      miss save idle, 0
+  back false
+
+# True when any function or entrypoint in `module` contains division, remainder,
+# or indexed buffer accesses that benefit from atomic CAS fail-stop guards.
+task shader-needs-fail-stop
+  take module, like shader-module
+
+  like boolean
+
+  walk module/functions
+    take fn
+    fork test, shader-block-has-trap(fn/body)
+      hold
+        back true
+  walk module/entrypoints
+    take entrypoint
+    fork test, shader-block-has-trap(entrypoint/body)
+      hold
+        back true
+  back false
+
+task wgsl-guarded-ir-expr
+  take expr, like shader-expr
+
+  like text
+
+  mark private
+
+  mark roam
+
+  sift expr
+    case binary
+      link op
+      link left
+      link right
+      save symbol, op-text(op)
+      save left-text, wgsl-guarded-ir-expr(left)
+      save right-text, wgsl-guarded-ir-expr(right)
+      fork test, is-equal(symbol, '/')
+        hold
+          back 'term_safe_divide_i32({left-text}, {right-text})'
+      fork test, is-equal(symbol, '%')
+        hold
+          back 'term_safe_remainder_i32({left-text}, {right-text})'
+      back '({left-text} {symbol} {right-text})'
+    case unary
+      link op
+      link operand
+      back '{unary-text(op)}{wgsl-guarded-ir-expr(operand)}'
+    case field
+      link target
+      link name
+      back '{wgsl-guarded-ir-expr(target)}.{shader-snake(name)}'
+    case index
+      link target
+      link index
+      back '{wgsl-guarded-ir-expr(target)}[{wgsl-guarded-ir-expr(index)}]'
+    case construct
+      link value-type
+      link args
+      save parts, make list
+      walk args
+        take argument
+        push(parts, wgsl-guarded-ir-expr(argument))
+      back '{wgsl-ir-type(value-type)}({join(parts, ', ')})'
+    case builtin-call
+      link op
+      link args
+      save parts, make list
+      walk args
+        take argument
+        push(parts, wgsl-guarded-ir-expr(argument))
+      back '{wgsl-op-name(op)}({join(parts, ', ')})'
+    case fn-call
+      link name
+      link args
+      save parts, make list
+      walk args
+        take argument
+        push(parts, wgsl-guarded-ir-expr(argument))
+      back '{shader-snake(name)}({join(parts, ', ')})'
+    case select
+      link cond
+      link then-val
+      link else-val
+      back 'select({wgsl-guarded-ir-expr(else-val)}, {wgsl-guarded-ir-expr(then-val)}, {wgsl-guarded-ir-expr(cond)})'
+    miss back wgsl-ir-expr(expr)
+
+task wgsl-guarded-ir-block
+  take statements, like list, like shader-stmt
+  take depth, like number
+
+  like text
+
+  mark private
+
+  mark roam
+
+  save lines, make list
+
+  walk statements
+    take current
+    push(lines, '{pad(depth)}{wgsl-guarded-ir-stmt(current, depth)}')
+  back join(lines, '\n')
+
+task wgsl-guarded-ir-stmt
+  take stmt, like shader-stmt
+  take depth, like number
+
+  like text
+
+  mark private
+
+  mark roam
+
+  save indent, pad(depth)
+
+  sift stmt
+    case var-decl
+      link name
+      link mutable
+      link value-type
+      link init
+      save keyword, 'let'
+      fork test, mutable
+        hold
+          save keyword, 'var'
+      save local, shader-snake(name)
+      save init-text, wgsl-guarded-ir-expr(init)
+      sift value-type
+        case some
+          link declared
+          save type-text, wgsl-ir-type(declared)
+          fork test, is-unequal(type-text, '')
+            hold
+              back '{keyword} {local}: {type-text} = {init-text};'
+          back '{keyword} {local} = {init-text};'
+        case none
+          back '{keyword} {local} = {init-text};'
+    case assign
+      link target
+      link op
+      link value
+      save target-text, wgsl-guarded-ir-expr(target)
+      save value-text, wgsl-guarded-ir-expr(value)
+      save op-word, assign-text(op)
+      back 'if (!term_has_error()) \{ {target-text} {op-word} {value-text}; \}'
+    case expr-stmt
+      link expr
+      back '{wgsl-guarded-ir-expr(expr)};'
+    case return-stmt
+      link value
+      sift value
+        case some
+          link returned
+          back 'return {wgsl-guarded-ir-expr(returned)};'
+        case none
+          back 'return;'
+    case if-stmt
+      link branches
+      link otherwise
+      save lines, make list
+      walk branches
+        take branch
+        take index
+        save cond-text, wgsl-guarded-ir-expr(branch/cond)
+        save inner, wgsl-guarded-ir-block(branch/body, add(depth, 1))
+        save prefix, ''
+        fork test, is-above(index, 0)
+          hold
+            save prefix, ' else '
+        push(lines, '{prefix}if ({cond-text}) \{')
+        push(lines, inner)
+        push(lines, '{indent}\}')
+      sift otherwise
+        case some
+          link fallback-body
+          save inner, wgsl-guarded-ir-block(fallback-body, add(depth, 1))
+          push(lines, ' else \{')
+          push(lines, inner)
+          push(lines, '{indent}\}')
+        case none
+          save idle, 0
+      back join(lines, '\n')
+    case while-stmt
+      link cond
+      link body
+      save cond-text, wgsl-guarded-ir-expr(cond)
+      save inner, wgsl-guarded-ir-block(body, add(depth, 1))
+      save lines, make list
+      push(lines, 'while (!term_has_error() && ({cond-text})) \{')
+      push(lines, inner)
+      push(lines, '{indent}\}')
+      back join(lines, '\n')
+    case break-stmt
+      back 'break;'
+    case continue-stmt
+      back 'continue;'
+
+task emit-wgsl-guarded-fn
+  take fn, like shader-function
+  take short-circuit-entry, like boolean
+
+  like text
+
+  mark private
+
+  save header-lines, make list
+
+  sift fn/stage
+    case some
+      link stage-value
+      sift stage-value
+        case vertex
+          push(header-lines, '@vertex')
+        case fragment
+          push(header-lines, '@fragment')
+        case compute
+          link workgroup-x
+          link workgroup-y
+          link workgroup-z
+          push(header-lines, '@compute @workgroup_size({workgroup-x}, {workgroup-y}, {workgroup-z})')
+    case none
+      save idle, 0
+  save parameter-parts, make list
+
+  walk fn/params
+    take parameter
+    save attribute, ''
+    sift parameter/slot
+      case some
+        link slot
+        save attribute, '{wgsl-slot-attr(slot)} '
+      case none
+        save attribute, ''
+    push(parameter-parts, '{attribute}{shader-snake(parameter/name)}: {wgsl-ir-type(parameter/value-type)}')
+  save return-type-text, wgsl-ir-type(fn/return-type)
+  save return-clause, ''
+
+  fork test, is-unequal(return-type-text, '')
+    hold
+      save return-attribute, ''
+      sift fn/return-slot
+        case some
+          link return-slot
+          save return-attribute, '{wgsl-slot-attr(return-slot)} '
+        case none
+          save return-attribute, ''
+      save return-clause, ' -> {return-attribute}{return-type-text}'
+  push(header-lines, 'fn {shader-snake(fn/name)}({join(parameter-parts, ', ')}){return-clause} \{')
+  fork test, and(short-circuit-entry, is-equal(return-type-text, ''))
+    hold
+      push(header-lines, '  if (term_has_error()) \{ return; \}')
+  save body-text, wgsl-guarded-ir-block(fn/body, 1)
+
+  fork test, is-unequal(body-text, '')
+    hold
+      push(header-lines, body-text)
+  push(header-lines, '\}')
+  back join(header-lines, '\n')
+
+# Emit validated WebGPU WGSL with the atomic CAS error-word fail-stop protocol.
+task emit-wgsl-from-shader-ir-guarded
+  take module, like shader-module
+
+  like wgsl-result
+
+  save diagnostics, validate-shader-ir(module)
+
+  fork test, is-above(diagnostics/length, 0)
+    hold
+      back
+        make wgsl-result
+          bind ok, false
+          bind code, ''
+          bind diagnostics, diagnostics
+  save sections, make list
+
+  walk module/structs
+    take struct-def
+    push(sections, emit-wgsl-struct(struct-def))
+  save binding-lines, make list
+
+  walk module/bindings
+    take binding-entry
+    push(binding-lines, emit-wgsl-binding(binding-entry))
+  fork test, is-above(binding-lines/length, 0)
+    hold
+      push(sections, join(binding-lines, '\n'))
+  save error-binding, next-group-zero-binding(module/bindings)
+  push(sections, wgsl-fail-stop-prelude(error-binding))
+
+  walk module/functions
+    take fn
+    push(sections, emit-wgsl-guarded-fn(fn, false))
+  walk module/entrypoints
+    take entrypoint
+    push(sections, emit-wgsl-guarded-fn(entrypoint, true))
+  save raw, join(sections, '\n\n')
+  save formatted, format-emitted-code(raw, 96, false)
+
+  back
+    make wgsl-result
+      bind ok, true
+      bind code, '{formatted}\n'
+      bind diagnostics, diagnostics
+
+# Convenience entrypoint: lower a Term program into Shader IR and emit guarded
+# WGSL with atomic CAS error-word fail-stop protection.
+task emit-wgsl-shader-guarded
+  take input, like list, like statement
+
+  like wgsl-result
+
+  save module, lower-to-shader-ir(input)
+  back emit-wgsl-from-shader-ir-guarded(module)
+
+# Emit WGSL from AST statements with atomic CAS error-word fail-stop guards on
+# integer division and remainder operations.
+task wgsl-guarded-expression
+  take state, like wgsl-state
+  take node, like expression
+
+  like text
+
+  mark private
+
+  sift node
+    case binary
+      save symbol, op-text(op)
+      save left-text, wgsl-guarded-expression(state, left)
+      save right-text, wgsl-guarded-expression(state, right)
+      fork test, is-equal(symbol, '/')
+        hold
+          back 'term_safe_divide_i32({left-text}, {right-text})'
+      fork test, is-equal(symbol, '%')
+        hold
+          back 'term_safe_remainder_i32({left-text}, {right-text})'
+      back '({left-text} {symbol} {right-text})'
+    case unary
+      back '{unary-text(op)}{wgsl-guarded-expression(state, operand)}'
+    case call
+      save callee-text, wgsl-guarded-expression(state, callee)
+      save parts, make list
+      walk args
+        take argument
+        push(parts, wgsl-guarded-expression(state, argument))
+      back '{callee-text}({join(parts, ', ')})'
+    miss back wgsl-expression(state, node)
+
+task wgsl-guarded-block
+  take state, like wgsl-state
+  take body, like list, like statement
+  take depth, like number
+
+  like text
+
+  mark private
+
+  save lines, make list
+
+  walk body
+    take current
+    save line, '{pad(depth)}{wgsl-guarded-statement(state, current, depth)}'
+    fork test, is-unequal(line, '')
+      hold
+        push(lines, line)
+  back join(lines, '\n')
+
+task wgsl-guarded-statement
+  take state, like wgsl-state
+  take node, like statement
+  take depth, like number
+
+  like text
+
+  mark private
+
+  save indent, pad(depth)
+
+  sift node
+    case let
+      save keyword, 'let'
+      fork test, mutable
+        hold
+          save keyword, 'var'
+      back '{keyword} {snake(name)} = {wgsl-guarded-expression(state, init)};'
+    case assign
+      save target-text, wgsl-guarded-expression(state, target)
+      save value-text, wgsl-guarded-expression(state, read(value))
+      save op-word, assign-text(op)
+      back 'if (!term_has_error()) \{ {target-text} {op-word} {value-text}; \}'
+    case return
+      sift value
+        case some
+          link returned
+          back 'return {wgsl-guarded-expression(state, returned)};'
+        miss back 'return;'
+    case if
+      save lines, make list
+      walk branches
+        take branch
+        take index
+        save cond-text, wgsl-guarded-expression(state, branch/cond)
+        save inner, wgsl-guarded-block(state, branch/body, add(depth, 1))
+        save prefix, ''
+        fork test, is-above(index, 0)
+          hold
+            save prefix, ' else '
+        push(lines, '{prefix}if ({cond-text}) \{')
+        push(lines, inner)
+        push(lines, '{indent}\}')
+      sift otherwise
+        case some
+          link fallback
+          save inner, wgsl-guarded-block(state, fallback, add(depth, 1))
+          push(lines, ' else \{')
+          push(lines, inner)
+          push(lines, '{indent}\}')
+        case none
+          save idle, 0
+      back join(lines, '\n')
+    case while
+      save cond-text, wgsl-guarded-expression(state, cond)
+      save inner, wgsl-guarded-block(state, body, add(depth, 1))
+      save lines, make list
+      push(lines, 'while (!term_has_error() && ({cond-text})) \{')
+      push(lines, inner)
+      push(lines, '{indent}\}')
+      back join(lines, '\n')
+    case throw
+      back 'term_record_error(TERM_ERROR_TRAP); return;'
+    miss back wgsl-statement(state, node, depth)
+
+task emit-wgsl-guarded
+  take input, like list, like statement
+  take gaps, like list, like fragment-gap
+    fall make list
+
+  like text
+
+  save program, monomorphize(input)
+  save state, make wgsl-state, bind gaps, gaps
+  save sections, make list
+  push(sections, wgsl-fail-stop-prelude(0))
+
+  walk program
+    take current
+    sift current
+      case function
+        fork test, is-above(generics/length, 0)
+          hold
+            turn next
+        save parameter-parts, make list
+        walk params
+          take parameter
+          push(parameter-parts, '{snake(parameter/name)}: {wgsl-type(parameter/type)}')
+        save return-clause, ''
+        sift result
+          case some
+            link known
+            fork test, is-unequal(known/kind, 'unit')
+              hold
+                save shown, wgsl-type(result)
+                save return-clause, ' -> {shown}'
+          miss save return-clause, ''
+        save function-lines, make list
+        push(function-lines, 'fn {snake(name)}({join(parameter-parts, ', ')}){return-clause} \{')
+        save inner, wgsl-guarded-block(state, body, 1)
+        fork test, is-unequal(inner, '')
+          hold
+            push(function-lines, inner)
+        push(function-lines, '\}')
+        push(sections, join(function-lines, '\n'))
+      miss turn next
+  save banner, experimental-banner('wgsl', '//')
+  save body-text, join(sections, '\n\n')
+  back '{banner}{body-text}\n'
