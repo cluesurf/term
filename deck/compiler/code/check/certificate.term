@@ -64,6 +64,13 @@ load ../compile/node
   find binary-op
   find unary-op
 
+load ./cert-tcb
+  find sparse-row
+  find cutting-plane-step
+  find integer-domain-value
+  find make-sparse-row-from-terms
+  find verify-cutting-plane-exact
+
 # a linear expression: each variable's coefficient, and the constant
 form linear
   link terms
@@ -296,14 +303,44 @@ task tighten
     push(out, made)
   back make some, out
 
-# replay a derivation over the inputs, or none when any step is not a valid
-# inference
-task replay
+# convert a tightened safe-integer float row into an exact big-integer sparse row
+# for the isolated tiny-TCB verifier in `cert-tcb.term`
+task row-to-exact-sparse-row
+  take source-row, like row
+
+  like maybe, like sparse-row
+
+  mark private
+
+  fork test, not(is-safe(source-row/constant))
+    hold
+      back make none
+  save exact-terms, make hash
+
+  walk source-row/terms/keys()
+    take variable
+    save raw, source-row/terms/get(variable)
+    fork test, not(is-safe(raw))
+      hold
+        back make none
+    fork test, is-unequal(raw, 0.0)
+      hold
+        save exact-terms/{variable}, big-from-number(to-number(raw))
+  back
+    make some
+      make-sparse-row-from-terms
+        bind terms, exact-terms
+        bind constant, big-from-number(to-number(source-row/constant))
+        bind strict, false
+        bind domain, integer-domain-value()
+
+# convert a float-parameterized derivation step into an exact big-integer cutting-plane
+# step, refusing any non-integer or out-of-safe-range float before entering the TCB
+task step-to-exact-cutting-plane
   take given, like step
-  take inputs, like list, like row
   take depth, like number
 
-  like maybe, like row
+  like maybe, like cutting-plane-step
 
   mark private
 
@@ -312,151 +349,81 @@ task replay
       back make none
   sift given
     case input
-      fork test, or(is-below(at, 0), is-minimum(at, inputs/length))
-        hold
-          back make none
-      save one, get(inputs, at)
-      # an input whose numbers are not exact integers cannot be reasoned about
-      # exactly
-      fork test, or(not(is-safe(one/constant)), not(all-safe(one/terms)))
-        hold
-          back make none
-      save copied
-        make row
-          bind terms, copy-terms(one/terms)
-          bind constant, one/constant
-      back make some, copied
+      back
+        make some
+          make cutting-plane-step/load-input
+            bind row-index, at
     case sum
-      fork test
-        or not(is-whole(a))
-          or(not(is-whole(b)), or(is-maximum(a, 0.0), is-maximum(b, 0.0)))
+      fork test, or(not(is-safe(a)), not(is-safe(b)))
         hold
           back make none
-      save left, replay(first, inputs, add(depth, 1))
-      save right, replay(second, inputs, add(depth, 1))
-      sift left
+      save exact-first, step-to-exact-cutting-plane(first, add(depth, 1))
+      save exact-second, step-to-exact-cutting-plane(second, add(depth, 1))
+      sift exact-first
         case some
-          link first-row
-          sift right
+          link first-step
+          sift exact-second
             case some
-              link second-row
-              fork test, or(not(is-safe(a)), not(is-safe(b)))
-                hold
-                  back make none
-              save left-const, multiply(a, first-row/constant)
-              save right-const, multiply(b, second-row/constant)
-              fork test, or(not(is-safe(left-const)), not(is-safe(right-const)))
-                hold
-                  back make none
-              fork test
-                or not(all-products-safe(first-row/terms, a))
-                  not(all-products-safe(second-row/terms, b))
-                hold
-                  back make none
-              save terms, combine(first-row/terms, a, second-row/terms, b)
-              save constant, add(left-const, right-const)
-              # a step whose numbers left the safe integer range has rounded, and is
-              # not a valid inference
-              fork test, or(not(is-safe(constant)), not(all-safe(terms)))
-                hold
-                  back make none
-              save made
-                make row
-                  bind terms, terms
-                  bind constant, constant
-              back make some, made
+              link second-step
+              back
+                make some
+                  make cutting-plane-step/combine-rows
+                    bind first, first-step
+                    bind second, second-step
+                    bind first-weight, big-from-number(to-number(a))
+                    bind second-weight, big-from-number(to-number(b))
             case none
               back make none
         case none
           back make none
     case cut
-      save inner, replay(of, inputs, add(depth, 1))
-      sift inner
+      fork test, not(is-safe(g))
+        hold
+          back make none
+      save exact-inner, step-to-exact-cutting-plane(of, add(depth, 1))
+      sift exact-inner
         case some
-          link one
-          fork test, or(not(is-whole(g)), is-maximum(g, 0.0))
-            hold
-              back make none
-          save terms, make hash
-          walk one/terms/keys()
-            take v
-            save c, one/terms/get(v)
-            fork test, is-unequal(modulo(c, g), 0.0)
-              hold
-                back make none
-            save terms/{v}, divide(c, g)
-          # Σ c·x <= -k becomes Σ (c/g)·x <= floor(-k / g), so the new constant is
-          # -floor(-k / g)
-          save floored, round-down(divide(subtract(0.0, one/constant), g))
-          save made
-            make row
-              bind terms, terms
-              bind constant, subtract(0.0, floored)
-          back make some, made
+          link inner-step
+          back
+            make some
+              make cutting-plane-step/gomory-cut
+                bind inner, inner-step
+                bind divisor, big-from-number(to-number(g))
         case none
           back make none
     case split
-      fork test
-        or not(is-safe(bound))
-          or(not(is-safe(subtract(0.0, bound))), or(not(is-safe(add(bound, 1.0))), not(all-safe(terms))))
+      fork test, or(not(is-safe(bound)), not(all-safe(terms)))
         hold
           back make none
-      save low-terms, make hash
-      save high-terms, make hash
+      save exact-terms, make hash
       walk terms/keys()
-        take v
-        save c, terms/get(v)
-        save neg-c, subtract(0.0, c)
-        fork test, not(is-safe(neg-c))
+        take variable
+        save raw, terms/get(variable)
+        fork test, is-unequal(raw, 0.0)
           hold
-            back make none
-        fork test, is-unequal(c, 0.0)
-          hold
-            save low-terms/{v}, c
-            save high-terms/{v}, neg-c
-      save low-row
-        make row
-          bind terms, low-terms
-          bind constant, subtract(0.0, bound)
-      save high-row
-        make row
-          bind terms, high-terms
-          bind constant, add(bound, 1.0)
-      save low-inputs, make list
-      save high-inputs, make list
-      walk inputs
-        take existing
-        push(low-inputs, existing)
-        push(high-inputs, existing)
-      push(low-inputs, low-row)
-      push(high-inputs, high-row)
-      save low-out, replay(low, low-inputs, add(depth, 1))
-      sift low-out
+            save exact-terms/{variable}, big-from-number(to-number(raw))
+      save exact-low, step-to-exact-cutting-plane(low, add(depth, 1))
+      save exact-high, step-to-exact-cutting-plane(high, add(depth, 1))
+      sift exact-low
+        case some
+          link low-step
+          sift exact-high
+            case some
+              link high-step
+              back
+                make some
+                  make cutting-plane-step/integer-split
+                    bind terms, exact-terms
+                    bind bound, big-from-number(to-number(bound))
+                    bind low-branch, low-step
+                    bind high-branch, high-step
+            case none
+              back make none
         case none
           back make none
-        case some
-          link lr
-          fork test, or(is-unequal(term-count(lr/terms), 0), is-maximum(lr/constant, 0.0))
-            hold
-              back make none
-      save high-out, replay(high, high-inputs, add(depth, 1))
-      sift high-out
-        case none
-          back make none
-        case some
-          link hr
-          fork test, or(is-unequal(term-count(hr/terms), 0), is-maximum(hr/constant, 0.0))
-            hold
-              back make none
-      save empty-terms, make hash
-      save contra
-        make row
-          bind terms, empty-terms
-          bind constant, 1.0
-      back make some, contra
 
-# is this derivation a refutation of these inputs: does it replay, and end at `k <=
-# 0` with no variable and k > 0
+# is this derivation a refutation of these inputs: tighten safe integer inputs and
+# delegate exact BigInt replay to the isolated tiny-TCB verifier `cert-tcb.term`
 task check-refutation
   take inputs, like list, like inequality
   take given, like step
@@ -468,10 +435,19 @@ task check-refutation
       back false
     case some
       link tightened
-      sift replay(given, tightened, 0)
+      save exact-rows, make list
+      walk tightened
+        take source-row
+        sift row-to-exact-sparse-row(source-row)
+          case some
+            link converted
+            push(exact-rows, converted)
+          case none
+            back false
+      sift step-to-exact-cutting-plane(given, 0)
         case some
-          link one
-          back and(is-equal(term-count(one/terms), 0), is-above(one/constant, 0.0))
+          link exact-step
+          back verify-cutting-plane-exact(exact-rows, exact-step)
         case none
           back false
 

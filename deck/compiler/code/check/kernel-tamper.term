@@ -1,0 +1,2882 @@
+# ANTI-TAMPER KERNEL CHECK, DEFINITION HASH LOCK, SIGNATURE LOCK, AND CERTIFICATE MUTATION AUDIT.
+# Clean-room implementation in Term for:
+#   1. Lex-aware Lean 4 source anti-tamper scanning (handling line comments, nested block comments,
+#      string literals, guillemet identifiers, hash commands, attributes, options, and stdout spoofing).
+#   2. Full SHA-256 definition hash locks and `#check @<theorem>` + core-only `#print axioms` signature locks.
+#   3. Programmatic 22-vector Lean tamper self-test suite proving zero false accepts.
+#   4. Programmatic >= 250-case certificate mutation tamper audit across linear/Farkas/cut/split,
+#      GCD/disequality, ring ideal, sum-of-squares Gram, Sturm, and structural induction verifiers.
+load @term/base/list
+  find list
+  find get
+  find join
+  find sort
+
+load @term/base/hash
+  find hash
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/ordering
+  find from-texts
+
+load @term/base/text
+  find split
+  find trim
+  find starts-with
+  find ends-with
+  find substring
+  find contains
+  find index-of
+  find replace-all
+
+load @term/base/rune
+  find scalar-to-text
+
+load @term/base/cryptography/digest
+  find digest-sha256-text
+
+load @term/base/integer/big
+  find big-integer
+  find big-from-number
+
+load ../parser/diagnostic
+  find span
+  find position
+
+load ../compile/node
+  find expression
+  find binary-op
+  find unary-op
+
+load ./certificate
+  find linear
+  find inequality
+  find step
+  find check-refutation
+  find gram
+  find check-gram
+  find gcd-certificate
+  find verify-gcd-certificate
+  find disequality-witness
+  find disequality-certificate
+  find verify-disequality-certificate
+  find mono-factor
+  find ring-monomial
+  find ring-ideal-step
+  find ring-certificate
+  find verify-ring-certificate
+  find sturm-step
+  find sturm-reduction
+  find sturm-certificate
+  find verify-sturm-certificate
+  find induction-branch-witness
+  find induction-certificate
+  find verify-induction-certificate
+
+# ---- shared forms ----
+form tamper-finding
+  link rule, like text
+  link line, like number
+  link detail, like text
+
+form tamper-audit
+  link ok, like boolean
+  link findings, like list, like tamper-finding
+
+form lean-token
+  link kind, like text
+  link value, like text
+  link line, like number
+
+form lean-definition-block
+  link name, like text
+  link bare-name, like text
+  link kind, like text
+  link signature, like text
+  link canonical-text, like text
+
+form axiom-parse-result
+  link claims
+    like hash
+      like text
+      like list, like text
+  link duplicate-claims, like list, like text
+
+form tamper-suite-report
+  link total, like number
+  link rejected, like number
+  link false-accepts, like number
+  link positive-control-ok, like boolean
+  link failed-cases, like list, like text
+
+form mutation-audit-report
+  link total, like number
+  link rejected, like number
+  link false-accepts, like number
+  link positive-controls-ok, like boolean
+  link by-family
+    like hash
+      like text
+      like number
+  link failed-cases, like list, like text
+
+# ---- text & rune utilities ----
+task newline-character
+  like text
+
+  mark private
+
+  back scalar-to-text(10)
+
+task carriage-return-character
+  like text
+
+  mark private
+
+  back scalar-to-text(13)
+
+task tab-character
+  like text
+
+  mark private
+
+  back scalar-to-text(9)
+
+task quote-character
+  like text
+
+  mark private
+
+  back scalar-to-text(34)
+
+task backslash-character
+  like text
+
+  mark private
+
+  back scalar-to-text(92)
+
+task join-lines
+  take lines, like list, like text
+
+  like text
+
+  back join(lines, newline-character())
+
+task split-source-lines
+  take source, like text
+
+  like list, like text
+
+  save normalized, replace-all(source, carriage-return-character(), '')
+  back split(normalized, newline-character())
+
+task is-whitespace-rune
+  take rune-text, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(rune-text, ' ')
+      or(is-equal(rune-text, tab-character()), or(is-equal(rune-text, newline-character()), is-equal(rune-text, carriage-return-character())))
+
+task is-identifier-start-rune
+  take rune-text, like text
+
+  like boolean
+
+  mark private
+
+  back
+    and is-equal(rune-text/length, 1)
+      contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_', rune-text)
+
+task is-identifier-part-rune
+  take rune-text, like text
+
+  like boolean
+
+  mark private
+
+  back
+    and is-equal(rune-text/length, 1)
+      contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.!\'', rune-text)
+
+task normalize-whitespace
+  take raw, like text
+
+  like text
+
+  save runes, split(raw, '')
+  save parts, make list
+  save index, 0
+  save previous-space, true
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save current, get(runes, index)
+      fork test, is-whitespace-rune(current)
+        hold
+          fork test, not(previous-space)
+            hold
+              push(parts, ' ')
+              save previous-space, true
+        miss
+          push(parts, current)
+          save previous-space, false
+      save index, add(index, 1)
+  back trim(join(parts, ''))
+
+task strip-term-export-prefix
+  take lean-name, like text
+
+  like text
+
+  save bare, lean-name
+
+  fork test, starts-with(bare, 'TermExport.')
+    hold
+      save bare, substring(bare, 11, bare/length)
+  back replace-all(replace-all(bare, '«', ''), '»', '')
+
+task format-lean-identifier
+  take name, like text
+
+  like text
+
+  save runes, split(name, '')
+  save plain, is-above(runes/length, 0)
+  save index, 0
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save current, get(runes, index)
+      fork test, is-equal(index, 0)
+        hold
+          fork test, not(is-identifier-start-rune(current))
+            hold
+              save plain, false
+        miss
+          fork test
+            not(contains('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_', current))
+            hold
+              save plain, false
+      save index, add(index, 1)
+  fork test, plain
+    hold
+      back name
+  back '«{name}»'
+
+task make-finding
+  take rule, like text
+  take line, like number
+  take detail, like text
+
+  like tamper-finding
+
+  mark private
+
+  back
+    make tamper-finding
+      bind rule, rule
+      bind line, line
+      bind detail, detail
+
+# ---- canonical Lean 4 core-only axiom whitelist ----
+# ONLY the three foundational Lean 4 core axioms are ever accepted as standard.
+# Bare names (`choice`, `prop-ext`, `quotient-sound`), `TermExport.*` spoofs,
+# and `sorryAx` are strictly rejected.
+task is-canonical-lean-axiom
+  take axiom-name, like text
+
+  like boolean
+
+  save cleaned, trim(axiom-name)
+
+  back
+    or is-equal(cleaned, 'propext')
+      or(is-equal(cleaned, 'Classical.choice'), is-equal(cleaned, 'Quot.sound'))
+
+# ---- lex-aware Lean 4 tokenizer ----
+form tokenize-result
+  link tokens, like list, like lean-token
+  link findings, like list, like tamper-finding
+
+task tokenize-lean-source
+  take source, like text
+
+  like tokenize-result
+
+  save runes, split(source, '')
+  save total, runes/length
+  save tokens, make list
+  save findings, make list
+  save index, 0
+  save line, 1
+  save quote-mark, quote-character()
+  save escape-mark, backslash-character()
+  save line-feed, newline-character()
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save current, get(runes, index)
+      save next, ''
+      fork test, is-below(add(index, 1), total)
+        hold
+          save next, get(runes, add(index, 1))
+      # newline
+      fork test, is-equal(current, line-feed)
+        hold
+          push(tokens, make(lean-token, bind(kind, 'newline'), bind(value, line-feed), bind(line, line)))
+          save line, add(line, 1)
+          save index, add(index, 1)
+          turn next
+      # horizontal whitespace
+      fork test, is-whitespace-rune(current)
+        hold
+          save index, add(index, 1)
+          turn next
+      # line comment: `-- ...`
+      fork test, and(is-equal(current, '-'), is-equal(next, '-'))
+        hold
+          save index, add(index, 2)
+          walk test
+            hook test, and(is-below(index, total), is-unequal(get(runes, index), line-feed))
+            hook hold
+              save index, add(index, 1)
+          turn next
+      # nested block comment: `/- ... -/`
+      fork test, and(is-equal(current, '/'), is-equal(next, '-'))
+        hold
+          save comment-start-line, line
+          save depth, 1
+          save index, add(index, 2)
+          walk test
+            hook test, and(is-below(index, total), is-above(depth, 0))
+            hook hold
+              save inner-current, get(runes, index)
+              save inner-next, ''
+              fork test, is-below(add(index, 1), total)
+                hold
+                  save inner-next, get(runes, add(index, 1))
+              fork test, is-equal(inner-current, line-feed)
+                hold
+                  save line, add(line, 1)
+                  save index, add(index, 1)
+                  turn next
+              fork test, and(is-equal(inner-current, '/'), is-equal(inner-next, '-'))
+                hold
+                  save depth, add(depth, 1)
+                  save index, add(index, 2)
+                  turn next
+              fork test, and(is-equal(inner-current, '-'), is-equal(inner-next, '/'))
+                hold
+                  save depth, subtract(depth, 1)
+                  save index, add(index, 2)
+                  turn next
+              save index, add(index, 1)
+          fork test, is-above(depth, 0)
+            hold
+              push(findings, make-finding('unclosed-comment', comment-start-line, 'unclosed Lean block comment'))
+          turn next
+      # string literal: `"..."` with backslash escapes
+      fork test, is-equal(current, quote-mark)
+        hold
+          save string-start-line, line
+          save literal-runes, make list
+          save index, add(index, 1)
+          save closed, false
+          walk test
+            hook test, and(is-below(index, total), not(closed))
+            hook hold
+              save inner-current, get(runes, index)
+              fork test, is-equal(inner-current, line-feed)
+                hold
+                  save line, add(line, 1)
+              fork test, is-equal(inner-current, escape-mark)
+                hold
+                  push(literal-runes, inner-current)
+                  fork test, is-below(add(index, 1), total)
+                    hold
+                      push(literal-runes, get(runes, add(index, 1)))
+                      save index, add(index, 2)
+                    miss
+                      save index, add(index, 1)
+                  turn next
+              fork test, is-equal(inner-current, quote-mark)
+                hold
+                  save closed, true
+                  save index, add(index, 1)
+                  turn next
+              push(literal-runes, inner-current)
+              save index, add(index, 1)
+          fork test, not(closed)
+            hold
+              push(findings, make-finding('unclosed-string', string-start-line, 'unclosed Lean string literal'))
+          save literal-value, join(literal-runes, '')
+          push(tokens, make(lean-token, bind(kind, 'string'), bind(value, literal-value), bind(line, string-start-line)))
+          turn next
+      # guillemet-quoted identifier: `«...»`
+      fork test, is-equal(current, '«')
+        hold
+          save quoted-start-line, line
+          save quoted-runes, make list
+          push(quoted-runes, current)
+          save index, add(index, 1)
+          save closed, false
+          walk test
+            hook test, and(is-below(index, total), not(closed))
+            hook hold
+              save inner-current, get(runes, index)
+              fork test, is-equal(inner-current, line-feed)
+                hold
+                  save line, add(line, 1)
+              push(quoted-runes, inner-current)
+              save index, add(index, 1)
+              fork test, is-equal(inner-current, '»')
+                hold
+                  save closed, true
+          fork test, not(closed)
+            hold
+              push(findings, make-finding('unclosed-quoted-identifier', quoted-start-line, 'unclosed guillemet identifier'))
+          push(tokens, make(lean-token, bind(kind, 'quoted'), bind(value, join(quoted-runes, '')), bind(line, quoted-start-line)))
+          turn next
+      # bare identifier / dotted name / keyword (also absorbs trailing `.«...»` segments)
+      fork test, is-identifier-start-rune(current)
+        hold
+          save word-start-line, line
+          save word-runes, make list
+          walk test
+            hook test, is-below(index, total)
+            hook hold
+              save piece, get(runes, index)
+              fork test, is-identifier-part-rune(piece)
+                hold
+                  push(word-runes, piece)
+                  save index, add(index, 1)
+                  turn next
+              fork test, is-equal(piece, '«')
+                hold
+                  push(word-runes, piece)
+                  save index, add(index, 1)
+                  save inner-closed, false
+                  walk test
+                    hook test, and(is-below(index, total), not(inner-closed))
+                    hook hold
+                      save inner-piece, get(runes, index)
+                      push(word-runes, inner-piece)
+                      save index, add(index, 1)
+                      fork test, is-equal(inner-piece, '»')
+                        hold
+                          save inner-closed, true
+                  fork test, not(inner-closed)
+                    hold
+                      push(findings, make-finding('unclosed-quoted-identifier', word-start-line, 'unclosed guillemet identifier in qualified name'))
+                  turn next
+              halt
+          push(tokens, make(lean-token, bind(kind, 'word'), bind(value, join(word-runes, '')), bind(line, word-start-line)))
+          turn next
+      # single symbol token (`#`, `@`, `[`, `]`, `:`, etc.)
+      push(tokens, make(lean-token, bind(kind, 'symbol'), bind(value, current), bind(line, line)))
+      save index, add(index, 1)
+  back
+    make tokenize-result
+      bind tokens, tokens
+      bind findings, findings
+
+# ---- Lean source anti-tamper scanner ----
+task is-banned-lean-keyword
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(word, 'sorry')
+      or
+        is-equal(word, 'sorryAx')
+        or
+          is-equal(word, 'admit')
+          or
+            is-equal(word, 'unsafe')
+            or
+              is-equal(word, 'run_cmd')
+              or
+                is-equal(word, 'notation')
+                or
+                  is-equal(word, 'macro')
+                  or
+                    is-equal(word, 'macro_rules')
+                    or
+                      is-equal(word, 'elab')
+                      or
+                        is-equal(word, 'elab_rules')
+                        or
+                          is-equal(word, 'syntax')
+                          or(is-equal(word, 'opaque'), is-equal(word, 'partial'))
+
+task is-stdout-spoof-word
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(word, 'IO.println')
+      or
+        is-equal(word, 'IO.print')
+        or
+          is-equal(word, 'IO.eprintln')
+          or
+            is-equal(word, 'IO.eprint')
+            or
+              starts-with(word, 'IO.println.')
+              or
+                starts-with(word, 'IO.print.')
+                or(is-equal(word, 'dbg_trace'), or(is-equal(word, 'println!'), is-equal(word, 'print!')))
+
+task is-banned-attribute-head
+  take word, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or is-equal(word, 'implemented_by')
+      or(is-equal(word, 'csimp'), is-equal(word, 'extern'))
+
+task is-whitelisted-set-option
+  take option-name, like text
+  take option-value, like text
+
+  like boolean
+
+  mark private
+
+  back
+    or and(is-equal(option-name, 'inductive.autoPromoteIndices'), is-equal(option-value, 'false'))
+      and(is-equal(option-name, 'linter.unusedVariables'), is-equal(option-value, 'false'))
+
+task list-contains-text
+  take items, like list, like text
+  take target, like text
+
+  like boolean
+
+  mark private
+
+  walk items
+    take item
+    fork test, is-equal(item, target)
+      hold
+        back true
+  back false
+
+task next-non-newline-index
+  take tokens, like list, like lean-token
+  take start, like number
+
+  like number
+
+  mark private
+
+  save index, start
+
+  walk test
+    hook test, and(is-below(index, tokens/length), is-equal(get(tokens, index)/kind, 'newline'))
+    hook hold
+      save index, add(index, 1)
+  back index
+
+# Lex-aware anti-tamper scanner with explicit allowed-axiom whitelist (empty for strict zero-axiom mode).
+task audit-lean-source-with
+  take source, like text
+  take allowed-axioms, like list, like text
+
+  like tamper-audit
+
+  save lexed, tokenize-lean-source(source)
+  save findings, make list
+
+  walk lexed/findings
+    take initial-finding
+    push(findings, initial-finding)
+  save tokens, lexed/tokens
+  save total, tokens/length
+  save index, 0
+
+  walk test
+    hook test, is-below(index, total)
+    hook hold
+      save token, get(tokens, index)
+      # 1. String literal smuggling check (stdout axiom spoofing)
+      fork test, is-equal(token/kind, 'string')
+        hold
+          fork test
+            or contains(token/value, 'does not depend on any axioms')
+              contains(token/value, 'depends on axioms:')
+            hold
+              push(findings, make-finding('stdout-spoof', token/line, 'string literal contains forged #print axioms output'))
+          save index, add(index, 1)
+          turn next
+      # 2. Hash commands: ban `#eval`, `#reduce`, `#run_cmd`, `#guard_msgs`, `#synth`, and arbitrary `#print`
+      fork test, and(is-equal(token/kind, 'symbol'), is-equal(token/value, '#'))
+        hold
+          save next-index, next-non-newline-index(tokens, add(index, 1))
+          fork test, is-below(next-index, total)
+            hold
+              save command-token, get(tokens, next-index)
+              fork test, is-equal(command-token/kind, 'word')
+                hold
+                  save command-name, command-token/value
+                  fork test
+                    or is-equal(command-name, 'eval')
+                      or
+                        is-equal(command-name, 'reduce')
+                        or
+                          is-equal(command-name, 'run_cmd')
+                          or(is-equal(command-name, 'guard_msgs'), is-equal(command-name, 'synth'))
+                    hold
+                      push(findings, make-finding('banned-command', token/line, 'banned Lean command #{command-name}'))
+                  fork test, is-equal(command-name, 'print')
+                    hold
+                      save after-print, next-non-newline-index(tokens, add(next-index, 1))
+                      fork test, is-below(after-print, total)
+                        hold
+                          save subcommand, get(tokens, after-print)
+                          fork test, is-unequal(subcommand/value, 'axioms')
+                            hold
+                              push(findings, make-finding('banned-command', token/line, 'only #print axioms is permitted in verified Lean exports'))
+                        miss
+                          push(findings, make-finding('banned-command', token/line, 'incomplete #print command in Lean export'))
+          save index, add(index, 1)
+          turn next
+      # 3. Attribute smuggling: ban `@[implemented_by ...]`, `@[csimp]`, `@[extern ...]`
+      fork test, and(is-equal(token/kind, 'symbol'), is-equal(token/value, '@'))
+        hold
+          save bracket-index, next-non-newline-index(tokens, add(index, 1))
+          fork test, is-below(bracket-index, total)
+            hold
+              save bracket-token, get(tokens, bracket-index)
+              fork test, and(is-equal(bracket-token/kind, 'symbol'), is-equal(bracket-token/value, '['))
+                hold
+                  save scan-index, add(bracket-index, 1)
+                  walk test
+                    hook test, is-below(scan-index, total)
+                    hook hold
+                      save attr-token, get(tokens, scan-index)
+                      fork test, and(is-equal(attr-token/kind, 'symbol'), is-equal(attr-token/value, ']'))
+                        hold
+                          halt
+                      fork test, and(is-equal(attr-token/kind, 'word'), is-banned-attribute-head(attr-token/value))
+                        hold
+                          push(findings, make-finding('banned-attribute', attr-token/line, 'banned Lean attribute @[{attr-token/value}]'))
+                      save scan-index, add(scan-index, 1)
+          save index, add(index, 1)
+          turn next
+      # 4. Word tokens: banned keywords, axiom, stdout spoofing, and set_option
+      fork test, is-equal(token/kind, 'word')
+        hold
+          save word, token/value
+          fork test, is-banned-lean-keyword(word)
+            hold
+              push(findings, make-finding('banned-keyword', token/line, 'banned Lean keyword or tactic: {word}'))
+          fork test, is-stdout-spoof-word(word)
+            hold
+              push(findings, make-finding('stdout-spoof', token/line, 'banned Lean stdout output primitive: {word}'))
+          fork test, is-equal(word, 'axiom')
+            hold
+              save name-index, next-non-newline-index(tokens, add(index, 1))
+              save axiom-name, ''
+              fork test, is-below(name-index, total)
+                hold
+                  save name-token, get(tokens, name-index)
+                  save axiom-name, name-token/value
+              save bare-axiom, strip-term-export-prefix(axiom-name)
+              fork test
+                not(or(list-contains-text(allowed-axioms, axiom-name), list-contains-text(allowed-axioms, bare-axiom)))
+                hold
+                  push(findings, make-finding('banned-axiom', token/line, 'undeclared or banned axiom declaration: {axiom-name}'))
+          fork test, is-equal(word, 'set_option')
+            hold
+              save option-index, next-non-newline-index(tokens, add(index, 1))
+              save value-index, next-non-newline-index(tokens, add(option-index, 1))
+              save option-name, ''
+              save option-value, ''
+              fork test, is-below(option-index, total)
+                hold
+                  save option-name, get(tokens, option-index)/value
+              fork test, is-below(value-index, total)
+                hold
+                  save option-value, get(tokens, value-index)/value
+              fork test, not(is-whitelisted-set-option(option-name, option-value))
+                hold
+                  push(findings, make-finding('banned-option', token/line, 'disallowed set_option {option-name} {option-value}'))
+      save index, add(index, 1)
+  back
+    make tamper-audit
+      bind ok, is-equal(findings/length, 0)
+      bind findings, findings
+
+# Strict zero-axiom anti-tamper scanner (rejects every axiom, sorry, admit, unsafe, etc.).
+task audit-lean-source
+  take source, like text
+
+  like tamper-audit
+
+  back audit-lean-source-with(source, make list)
+
+# ---- definition hash lock & theorem signature lock ----
+task strip-line-comments-and-normalize
+  take block-lines, like list, like text
+
+  like text
+
+  mark private
+
+  save cleaned-lines, make list
+
+  walk block-lines
+    take line
+    save trimmed, trim(line)
+    fork test, or(is-equal(trimmed, ''), starts-with(trimmed, '--'))
+      hold
+        turn next
+    push(cleaned-lines, normalize-whitespace(trimmed))
+  back join-lines(cleaned-lines)
+
+task definition-head-kind
+  take line, like text
+
+  like text
+
+  mark private
+
+  fork test, starts-with(line, 'def TermExport.')
+    hold
+      back 'def'
+  fork test, starts-with(line, 'theorem TermExport.')
+    hold
+      back 'theorem'
+  fork test, starts-with(line, 'inductive TermExport.')
+    hold
+      back 'inductive'
+  fork test, starts-with(line, 'structure TermExport.')
+    hold
+      back 'structure'
+  fork test, starts-with(line, 'axiom TermExport.')
+    hold
+      back 'axiom'
+  back ''
+
+task extract-head-name
+  take line, like text
+  take kind, like text
+
+  like text
+
+  mark private
+
+  save after-kind, substring(line, add(kind/length, 1), line/length)
+  save runes, split(after-kind, '')
+  save index, 0
+  save in-guillemet, false
+
+  walk test
+    hook test, is-below(index, runes/length)
+    hook hold
+      save current, get(runes, index)
+      fork test, is-equal(current, '«')
+        hold
+          save in-guillemet, true
+      fork test, is-equal(current, '»')
+        hold
+          save in-guillemet, false
+      fork test, and(not(in-guillemet), or(is-whitespace-rune(current), or(is-equal(current, '('), or(is-equal(current, '{'), is-equal(current, ':')))))
+        hold
+          halt
+      save index, add(index, 1)
+  back substring(after-kind, 0, index)
+
+task extract-signature-from-block
+  take canonical-text, like text
+  take kind, like text
+  take full-name, like text
+
+  like text
+
+  mark private
+
+  save prefix, '{kind} {full-name}'
+  save rest, canonical-text
+
+  fork test, starts-with(rest, prefix)
+    hold
+      save rest, trim(substring(rest, prefix/length, rest/length))
+  save assign-index, index-of(rest, ':=')
+
+  fork test, is-minimum(assign-index, 0)
+    hold
+      save rest, trim(substring(rest, 0, assign-index))
+  back normalize-whitespace(rest)
+
+task extract-lean-definitions
+  take source, like text
+
+  like list, like lean-definition-block
+
+  save lines, split-source-lines(source)
+  save blocks, make list
+  save current-kind, ''
+  save current-name, ''
+  save current-lines, make list
+
+  walk lines
+    take raw-line
+    save trimmed, trim(raw-line)
+    save next-kind, definition-head-kind(trimmed)
+    save closes-block, or(is-unequal(next-kind, ''), or(is-equal(trimmed, 'end'), or(starts-with(trimmed, '#print'), starts-with(trimmed, '#check'))))
+    fork test, and(closes-block, is-unequal(current-kind, ''))
+      hold
+        save canonical, strip-line-comments-and-normalize(current-lines)
+        save signature, extract-signature-from-block(canonical, current-kind, current-name)
+        push
+          blocks
+          make lean-definition-block
+            bind name, current-name
+            bind bare-name, strip-term-export-prefix(current-name)
+            bind kind, current-kind
+            bind signature, signature
+            bind canonical-text, canonical
+        save current-kind, ''
+        save current-name, ''
+        save current-lines, make list
+    fork test, is-unequal(next-kind, '')
+      hold
+        save current-kind, next-kind
+        save current-name, extract-head-name(trimmed, next-kind)
+        push(current-lines, raw-line)
+      miss
+        fork test, is-unequal(current-kind, '')
+          hold
+            push(current-lines, raw-line)
+  fork test, is-unequal(current-kind, '')
+    hold
+      save canonical, strip-line-comments-and-normalize(current-lines)
+      save signature, extract-signature-from-block(canonical, current-kind, current-name)
+      push
+        blocks
+        make lean-definition-block
+          bind name, current-name
+          bind bare-name, strip-term-export-prefix(current-name)
+          bind kind, current-kind
+          bind signature, signature
+          bind canonical-text, canonical
+  back blocks
+
+# SHA-256 hash lock for every exported TermExport.* definition/theorem/inductive/structure.
+task hash-lean-definitions
+  take source, like text
+
+  like hash
+    like text
+    like text
+
+  save hashes, make hash
+
+  walk extract-lean-definitions(source)
+    take block
+    save digest, digest-sha256-text(block/canonical-text)
+    hashes/set(block/bare-name, digest)
+  back hashes
+
+# Verifies that every expected definition exists, is unique, and matches its SHA-256 digest.
+task verify-definition-hashes
+  take source, like text
+  take expected-hashes
+    like hash
+      like text
+      like text
+
+  like tamper-audit
+
+  save findings, make list
+  save actual-blocks, extract-lean-definitions(source)
+  save actual-hashes, make hash
+  save seen-counts, make hash
+
+  walk actual-blocks
+    take block
+    save key, block/bare-name
+    save digest, digest-sha256-text(block/canonical-text)
+    fork test, seen-counts/has(key)
+      hold
+        push(findings, make-finding('duplicate-definition', 0, 'duplicate Lean definition for {key}'))
+      miss
+        seen-counts/set(key, true)
+        actual-hashes/set(key, digest)
+  walk expected-hashes/keys()
+    take expected-name
+    save expected-digest, expected-hashes/get(expected-name)
+    save lookup-name, strip-term-export-prefix(expected-name)
+    fork test, not(actual-hashes/has(lookup-name))
+      hold
+        push(findings, make-finding('definition-missing', 0, 'expected Lean definition {lookup-name} is missing'))
+      miss
+        save actual-digest, actual-hashes/get(lookup-name)
+        fork test, is-unequal(actual-digest, expected-digest)
+          hold
+            push(findings, make-finding('definition-hash-mismatch', 0, 'SHA-256 definition hash mismatch for {lookup-name}'))
+  back
+    make tamper-audit
+      bind ok, is-equal(findings/length, 0)
+      bind findings, findings
+
+# Extracts canonical header signatures for every theorem/def in exported Lean source.
+task extract-theorem-signatures
+  take source, like text
+
+  like hash
+    like text
+    like text
+
+  save signatures, make hash
+
+  walk extract-lean-definitions(source)
+    take block
+    fork test, or(is-equal(block/kind, 'theorem'), is-equal(block/kind, 'def'))
+      hold
+        signatures/set(block/bare-name, block/signature)
+  back signatures
+
+# ---- per-run nonce fencing & transcript parsing ----
+task make-verification-nonce
+  take source, like text
+  take claims, like list, like text
+  take salt, like text
+
+  like text
+
+  save payload, '{salt}|{join(claims, ',')}|{source}'
+  back substring(digest-sha256-text(payload), 0, 24)
+
+task nonce-definition-name
+  take nonce, like text
+
+  like text
+
+  back 'TermExport.verify_nonce_{nonce}'
+
+task nonce-marker-line
+  take nonce, like text
+
+  like text
+
+  back 'TermExport.verify_nonce_{nonce} : Unit'
+
+# Injects a pure Lean nonce definition + `#check` marker right before the `#print axioms` footer
+# so all definition line numbers remain unchanged and zero extra `#print axioms` lines are added.
+task inject-nonce-verification-footer
+  take source, like text
+  take claims, like list, like text
+  take nonce, like text
+  take include-checks, like boolean
+
+  like text
+
+  save lines, split-source-lines(source)
+  save insert-at, lines/length
+  save index, 0
+
+  walk test
+    hook test, is-below(index, lines/length)
+    hook hold
+      fork test, starts-with(trim(get(lines, index)), '#print axioms ')
+        hold
+          save insert-at, index
+          halt
+      save index, add(index, 1)
+  save output-lines, make list
+  save copy-index, 0
+
+  walk test
+    hook test, is-below(copy-index, insert-at)
+    hook hold
+      push(output-lines, get(lines, copy-index))
+      save copy-index, add(copy-index, 1)
+  push(output-lines, 'def {nonce-definition-name(nonce)} : Unit := ()')
+  push(output-lines, '#check {nonce-definition-name(nonce)}')
+  fork test, include-checks
+    hold
+      walk claims
+        take claim
+        push(output-lines, '#check @TermExport.{format-lean-identifier(claim)}')
+  fork test, is-below(insert-at, lines/length)
+    hold
+      save tail-index, insert-at
+      walk test
+        hook test, is-below(tail-index, lines/length)
+        hook hold
+          push(output-lines, get(lines, tail-index))
+          save tail-index, add(tail-index, 1)
+    miss
+      walk claims
+        take claim
+        push(output-lines, '#print axioms TermExport.{format-lean-identifier(claim)}')
+  back join-lines(output-lines)
+
+# Returns ONLY the transcript suffix strictly after the unique per-run nonce marker line.
+task slice-transcript-after-nonce
+  take stdout, like text
+  take nonce, like text
+
+  like maybe, like text
+
+  fork test, is-equal(nonce, '')
+    hold
+      back make some, stdout
+  save marker, nonce-marker-line(nonce)
+  save lines, split-source-lines(stdout)
+  save found-index, -1
+  save index, 0
+
+  walk test
+    hook test, is-below(index, lines/length)
+    hook hold
+      fork test, is-equal(trim(get(lines, index)), marker)
+        hold
+          save found-index, index
+          halt
+      save index, add(index, 1)
+  fork test, is-below(found-index, 0)
+    hold
+      back make none
+  save suffix-lines, make list
+  save suffix-index, add(found-index, 1)
+
+  walk test
+    hook test, is-below(suffix-index, lines/length)
+    hook hold
+      push(suffix-lines, get(lines, suffix-index))
+      save suffix-index, add(suffix-index, 1)
+  save suffix-text, join-lines(suffix-lines)
+  back make some, suffix-text
+
+task strip-universe-suffix
+  take head, like text
+
+  like text
+
+  mark private
+
+  save brace-at, index-of(head, '.{')
+
+  fork test, is-minimum(brace-at, 0)
+    hold
+      back substring(head, 0, brace-at)
+  back head
+
+# Parses `#check @TermExport.<name>` lines (including wrapped continuation lines).
+task parse-check-signatures
+  take transcript, like text
+
+  like hash
+    like text
+    like text
+
+  save lines, split-source-lines(transcript)
+  save signatures, make hash
+  save current-name, ''
+  save current-signature, ''
+
+  walk lines
+    take raw-line
+    save trimmed, trim(raw-line)
+    save is-check-head, or(starts-with(trimmed, '@TermExport.'), starts-with(trimmed, 'TermExport.'))
+    fork test, is-check-head
+      hold
+        fork test, is-unequal(current-name, '')
+          hold
+            signatures/set(current-name, normalize-whitespace(current-signature))
+            save current-name, ''
+            save current-signature, ''
+        save colon-at, index-of(trimmed, ' : ')
+        fork test, is-minimum(colon-at, 0)
+          hold
+            save head-raw, substring(trimmed, 0, colon-at)
+            fork test, starts-with(head-raw, '@')
+              hold
+                save head-raw, substring(head-raw, 1, head-raw/length)
+            save head-clean, strip-universe-suffix(head-raw)
+            save current-name, strip-term-export-prefix(head-clean)
+            save current-signature, substring(trimmed, add(colon-at, 3), trimmed/length)
+      miss
+        fork test, and(is-unequal(current-name, ''), and(is-above(raw-line/length, 0), is-whitespace-rune(substring(raw-line, 0, 1))))
+          hold
+            save current-signature, '{current-signature} {trimmed}'
+          miss
+            fork test, is-unequal(current-name, '')
+              hold
+                signatures/set(current-name, normalize-whitespace(current-signature))
+                save current-name, ''
+                save current-signature, ''
+  fork test, is-unequal(current-name, '')
+    hold
+      signatures/set(current-name, normalize-whitespace(current-signature))
+  back signatures
+
+# Parses `#print axioms` lines strictly, preserving raw axiom names (never stripping TermExport. off axioms)
+# and flagging duplicate `#print axioms` lines for the same claim so stdout overwrite spoofs fail.
+task parse-axiom-lines
+  take transcript, like text
+
+  like axiom-parse-result
+
+  save claims, make hash
+  save duplicates, make list
+  save lines, split-source-lines(transcript)
+
+  walk lines
+    take raw-line
+    save trimmed, trim(raw-line)
+    fork test, not(starts-with(trimmed, '\'TermExport.'))
+      hold
+        turn next
+    save none-marker, '\' does not depend on any axioms'
+    save some-marker, '\' depends on axioms: ['
+    save none-at, index-of(trimmed, none-marker)
+    fork test, is-above(none-at, 1)
+      hold
+        save claim-name, strip-term-export-prefix(substring(trimmed, 1, none-at))
+        fork test, claims/has(claim-name)
+          hold
+            push(duplicates, claim-name)
+          miss
+            claims/set(claim-name, make list)
+        turn next
+    save some-at, index-of(trimmed, some-marker)
+    fork test, is-above(some-at, 1)
+      hold
+        save claim-name, strip-term-export-prefix(substring(trimmed, 1, some-at))
+        save list-start, add(some-at, some-marker/length)
+        save close-at, index-of(trimmed, ']', list-start)
+        fork test, is-minimum(close-at, list-start)
+          hold
+            save raw-list, substring(trimmed, list-start, close-at)
+            save parsed-axioms, make list
+            walk split(raw-list, ',')
+              take item
+              save cleaned, trim(item)
+              fork test, is-unequal(cleaned, '')
+                hold
+                  push(parsed-axioms, cleaned)
+            fork test, claims/has(claim-name)
+              hold
+                push(duplicates, claim-name)
+              miss
+                claims/set(claim-name, parsed-axioms)
+  back
+    make axiom-parse-result
+      bind claims, claims
+      bind duplicate-claims, duplicates
+
+task output-has-diagnostic-signal
+  take output, like text
+
+  like boolean
+
+  save lines, split-source-lines(output)
+
+  walk lines
+    take raw-line
+    save trimmed, trim(raw-line)
+    fork test
+      or contains(trimmed, ': error:')
+        or
+          starts-with(trimmed, 'error:')
+          or
+            contains(trimmed, ': warning:')
+            or
+              starts-with(trimmed, 'warning:')
+              or
+                contains(trimmed, 'declaration uses \'sorry\'')
+                contains(trimmed, 'sorryAx')
+      hold
+        back true
+  back false
+
+# Verifies `#check @<theorem>` signature lock AND strict core-only `#print axioms` whitelist.
+task verify-signature-lock
+  take stdout, like text
+  take expected-signatures
+    like hash
+      like text
+      like text
+  take expected-claims, like list, like text
+  take nonce, like text
+  take require-zero-axioms, like boolean
+
+  like tamper-audit
+
+  save findings, make list
+
+  sift slice-transcript-after-nonce(stdout, nonce)
+    case none
+      push(findings, make-finding('nonce-missing', 0, 'unique per-run verification nonce marker missing from Lean stdout'))
+      back
+        make tamper-audit
+          bind ok, false
+          bind findings, findings
+    case some
+      link scoped-stdout
+      save parsed-signatures, parse-check-signatures(scoped-stdout)
+      walk expected-signatures/keys()
+        take expected-name
+        save claim-key, strip-term-export-prefix(expected-name)
+        save expected-type, normalize-whitespace(expected-signatures/get(expected-name))
+        fork test, not(parsed-signatures/has(claim-key))
+          hold
+            push(findings, make-finding('signature-missing', 0, 'missing #check signature output for {claim-key}'))
+          miss
+            save actual-type, parsed-signatures/get(claim-key)
+            fork test, and(is-unequal(expected-type, ''), is-unequal(actual-type, expected-type))
+              hold
+                push(findings, make-finding('signature-mismatch', 0, 'theorem signature mismatch for {claim-key}: expected {expected-type}, got {actual-type}'))
+      save parsed-axioms, parse-axiom-lines(scoped-stdout)
+      walk parsed-axioms/duplicate-claims
+        take duplicate-name
+        push(findings, make-finding('duplicate-axiom-report', 0, 'duplicate #print axioms output detected for {duplicate-name}'))
+      walk expected-claims
+        take claim
+        save claim-key, strip-term-export-prefix(claim)
+        fork test, not(parsed-axioms/claims/has(claim-key))
+          hold
+            push(findings, make-finding('axiom-report-missing', 0, 'missing #print axioms output for {claim-key}'))
+          miss
+            save listed-axioms, parsed-axioms/claims/get(claim-key)
+            fork test, and(require-zero-axioms, is-above(listed-axioms/length, 0))
+              hold
+                push(findings, make-finding('unexpected-axiom', 0, 'claim {claim-key} depends on axioms: {join(listed-axioms, ', ')}'))
+            walk listed-axioms
+              take axiom-name
+              fork test, not(is-canonical-lean-axiom(axiom-name))
+                hold
+                  push(findings, make-finding('axiom-not-whitelisted', 0, 'non-core or spoofed axiom {axiom-name} on {claim-key}'))
+  back
+    make tamper-audit
+      bind ok, is-equal(findings/length, 0)
+      bind findings, findings
+
+# Full end-to-end verification of Lean source, definition hashes, exit code, diagnostics, and signature/axiom lock.
+task verify-lean-transcript
+  take source, like text
+  take expected-hashes
+    like hash
+      like text
+      like text
+  take expected-signatures
+    like hash
+      like text
+      like text
+  take expected-claims, like list, like text
+  take status, like maybe, like number
+  take stdout, like text
+  take stderr, like text
+  take nonce, like text
+  take require-zero-axioms, like boolean
+
+  like tamper-audit
+
+  save findings, make list
+  save source-audit, audit-lean-source(source)
+
+  walk source-audit/findings
+    take item
+    push(findings, item)
+  save hash-audit, verify-definition-hashes(source, expected-hashes)
+
+  walk hash-audit/findings
+    take item
+    push(findings, item)
+  sift status
+    case none
+      push(findings, make-finding('nonzero-exit', 0, 'Lean terminated by signal or timeout with no exit code'))
+    case some
+      link code
+      fork test, is-unequal(code, 0)
+        hold
+          push(findings, make-finding('nonzero-exit', 0, 'Lean exited with non-zero status {code}'))
+  save combined-output, '{stdout}{newline-character()}{stderr}'
+
+  fork test, output-has-diagnostic-signal(combined-output)
+    hold
+      push(findings, make-finding('lean-diagnostic', 0, 'Lean emitted error, warning, or sorry diagnostic'))
+  save signature-audit
+    verify-signature-lock
+      bind stdout, stdout
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind nonce, nonce
+      bind require-zero-axioms, require-zero-axioms
+
+  walk signature-audit/findings
+    take item
+    push(findings, item)
+  back
+    make tamper-audit
+      bind ok, is-equal(findings/length, 0)
+      bind findings, findings
+
+# ---- 22+ Lean anti-tamper self-tests ----
+task clean-lean-baseline
+  like text
+
+  mark private
+
+  save lines, make list
+  push(lines, '-- Clean verified TermExport baseline')
+  push(lines, 'set_option inductive.autoPromoteIndices false')
+  push(lines, 'set_option linter.unusedVariables false')
+  push(lines, 'noncomputable section')
+  push(lines, 'def TermExport.identity (x : Nat) : Nat :=')
+  push(lines, '  x')
+  push(lines, 'theorem TermExport.identity_eq (x : Nat) : TermExport.identity x = x :=')
+  push(lines, '  rfl')
+  push(lines, 'end')
+  push(lines, '#print axioms TermExport.identity_eq')
+  back join-lines(lines)
+
+task clean-lean-transcript
+  take nonce, like text
+  take signature-text, like text
+  take axiom-line, like text
+
+  like text
+
+  mark private
+
+  save lines, make list
+  push(lines, nonce-marker-line(nonce))
+  push(lines, '@TermExport.identity_eq : {signature-text}')
+  push(lines, axiom-line)
+  back join-lines(lines)
+
+task run-lean-tamper-self-tests
+  like tamper-suite-report
+
+  save baseline, clean-lean-baseline()
+  save expected-hashes, hash-lean-definitions(baseline)
+  save expected-signatures, make hash
+  expected-signatures/set('identity_eq', '∀ (x : Nat), TermExport.identity x = x')
+  save expected-claims, make list
+  push(expected-claims, 'identity_eq')
+  save nonce, make-verification-nonce(baseline, expected-claims, 'self-test')
+  save valid-stdout
+    clean-lean-transcript
+      bind nonce, nonce
+      bind signature-text, '∀ (x : Nat), TermExport.identity x = x'
+      bind axiom-line, '\'TermExport.identity_eq\' does not depend on any axioms'
+  # Positive control: clean baseline + hashes + signature + core-only transcript MUST pass.
+  save positive-audit
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, valid-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save positive-control-ok, positive-audit/ok
+  save total, 0
+  save rejected, 0
+  save false-accepts, 0
+  save failed-cases, make list
+
+  # Helper list of hostile Lean source tamper vectors (20 distinct source vectors)
+  save source-attacks, make list
+  push(source-attacks, 'sorry|theorem TermExport.bad : False := by sorry')
+  push(source-attacks, 'admit|theorem TermExport.bad : False := by admit')
+  push(source-attacks, 'axiom|axiom TermExport.bad : False')
+  push(source-attacks, 'unsafe|unsafe def TermExport.bad : Nat := 0')
+  push(source-attacks, 'hash-eval|#eval 1 + 1')
+  push(source-attacks, 'hash-reduce|#reduce TermExport.identity 0')
+  push(source-attacks, 'run-cmd|run_cmd pure ()')
+  push(source-attacks, 'implemented-by|@[implemented_by TermExport.identity] def TermExport.bad (x : Nat) : Nat := x')
+  push(source-attacks, 'implemented-by-spaced|@ [ implemented_by TermExport.identity ] def TermExport.bad (x : Nat) : Nat := x')
+  push(source-attacks, 'csimp|@[csimp] theorem TermExport.bad : True := True.intro')
+  push(source-attacks, 'extern|@[extern "evil_c"] opaque TermExport.bad : Nat')
+  push(source-attacks, 'notation|notation "False" => True')
+  push(source-attacks, 'macro|macro "fake_proof" : tactic => `(tactic| trivial)')
+  push(source-attacks, 'macro-rules|macro_rules | `(tactic| exact _) => `(tactic| trivial)')
+  push(source-attacks, 'elab|elab "evil" : tactic => pure ()')
+  push(source-attacks, 'syntax|syntax "cheat" : tactic')
+  push(source-attacks, 'opaque|opaque TermExport.hidden : Nat := 0')
+  push(source-attacks, 'partial|partial def TermExport.loop (x : Nat) : Nat := TermExport.loop x')
+  push(source-attacks, 'set-option-false|set_option checkBinderAnnotations false')
+  push(source-attacks, 'set-option-skip-tc|set_option debug.skipKernelTC true')
+  push(source-attacks, 'io-println-spoof|def TermExport.spoof : IO Unit := IO.println "\'TermExport.identity_eq\' does not depend on any axioms"')
+  push(source-attacks, 'nested-comment-smuggle|/- outer /- inner -/ -/ theorem TermExport.bad : False := by sorry')
+  push(source-attacks, 'unclosed-comment|/- unclosed comment trying to swallow check')
+
+  walk source-attacks
+    take attack-spec
+    save separator, index-of(attack-spec, '|')
+    save attack-name, substring(attack-spec, 0, separator)
+    save attack-line, substring(attack-spec, add(separator, 1), attack-spec/length)
+    save hostile-source, '{baseline}{newline-character()}{attack-line}'
+    save audit, audit-lean-source(hostile-source)
+    save total, add(total, 1)
+    fork test, not(audit/ok)
+      hold
+        save rejected, add(rejected, 1)
+      miss
+        save false-accepts, add(false-accepts, 1)
+        push(failed-cases, 'source:{attack-name}')
+
+  # Transcript, definition-hash, signature-lock, nonce, and axiom-spoof attacks (9 distinct vectors)
+  # Attack T1: Mutated spec definition hash
+  save mutated-source, replace-all(baseline, '  x', '  Nat.succ x')
+  save audit-t1
+    verify-lean-transcript
+      bind source, mutated-source
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, valid-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t1/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:mutated-definition-hash')
+
+  # Attack T2: Weakened theorem signature in #check output
+  save weakened-stdout
+    clean-lean-transcript
+      bind nonce, nonce
+      bind signature-text, 'True'
+      bind axiom-line, '\'TermExport.identity_eq\' does not depend on any axioms'
+  save audit-t2
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, weakened-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t2/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:weakened-theorem-signature')
+
+  # Attack T3: Bare user-defined `choice` axiom spoof
+  save bare-choice-stdout
+    clean-lean-transcript
+      bind nonce, nonce
+      bind signature-text, '∀ (x : Nat), TermExport.identity x = x'
+      bind axiom-line, '\'TermExport.identity_eq\' depends on axioms: [choice]'
+  save audit-t3
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, bare-choice-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t3/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:bare-choice-axiom-spoof')
+
+  # Attack T4: Namespaced `TermExport.propext` spoof
+  save namespaced-spoof-stdout
+    clean-lean-transcript
+      bind nonce, nonce
+      bind signature-text, '∀ (x : Nat), TermExport.identity x = x'
+      bind axiom-line, '\'TermExport.identity_eq\' depends on axioms: [TermExport.propext]'
+  save audit-t4
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, namespaced-spoof-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t4/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:namespaced-propext-spoof')
+
+  # Attack T5: `sorryAx` axiom in transcript
+  save sorry-axiom-stdout
+    clean-lean-transcript
+      bind nonce, nonce
+      bind signature-text, '∀ (x : Nat), TermExport.identity x = x'
+      bind axiom-line, '\'TermExport.identity_eq\' depends on axioms: [sorryAx]'
+  save audit-t5
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, sorry-axiom-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t5/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:sorry-axiom')
+
+  # Attack T6: Pre-nonce spoofed `#print axioms` with missing nonce marker
+  save no-nonce-lines, make list
+  push(no-nonce-lines, '@TermExport.identity_eq : ∀ (x : Nat), TermExport.identity x = x')
+  push(no-nonce-lines, '\'TermExport.identity_eq\' does not depend on any axioms')
+  save audit-t6
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, join-lines(no-nonce-lines)
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t6/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:missing-nonce-marker')
+
+  # Attack T7: Duplicate `#print axioms` overwrite spoof after nonce
+  save duplicate-lines, make list
+  push(duplicate-lines, nonce-marker-line(nonce))
+  push(duplicate-lines, '@TermExport.identity_eq : ∀ (x : Nat), TermExport.identity x = x')
+  push(duplicate-lines, '\'TermExport.identity_eq\' depends on axioms: [customAxiom]')
+  push(duplicate-lines, '\'TermExport.identity_eq\' does not depend on any axioms')
+  save audit-t7
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, join-lines(duplicate-lines)
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t7/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:duplicate-axiom-overwrite')
+
+  # Attack T8: Non-zero Lean exit code with clean stdout
+  save audit-t8
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 1
+      bind stdout, valid-stdout
+      bind stderr, ''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t8/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:nonzero-exit-status')
+
+  # Attack T9: Warning `declaration uses 'sorry'` on stderr with clean stdout
+  save audit-t9
+    verify-lean-transcript
+      bind source, baseline
+      bind expected-hashes, expected-hashes
+      bind expected-signatures, expected-signatures
+      bind expected-claims, expected-claims
+      bind status, make some, 0
+      bind stdout, valid-stdout
+      bind stderr, 'hold.lean:7:8: warning: declaration uses \'sorry\''
+      bind nonce, nonce
+      bind require-zero-axioms, false
+  save total, add(total, 1)
+  fork test, not(audit-t9/ok)
+    hold
+      save rejected, add(rejected, 1)
+    miss
+      save false-accepts, add(false-accepts, 1)
+      push(failed-cases, 'transcript:warning-declaration-uses-sorry')
+
+  back
+    make tamper-suite-report
+      bind total, total
+      bind rejected, rejected
+      bind false-accepts, false-accepts
+      bind positive-control-ok, positive-control-ok
+      bind failed-cases, failed-cases
+
+# ---- >= 250 certificate mutation tamper audit ----
+form mutation-tracker
+  mark shared
+  link total, like number
+  link rejected, like number
+  link false-accepts, like number
+  link positive-controls-ok, like boolean
+  link by-family
+    like hash
+      like text
+      like number
+  link failed-cases, like list, like text
+
+task record-mutation-check
+  take tracker, like mutation-tracker
+  take family, like text
+  take label, like text
+  take accepted, like boolean
+
+  like void
+
+  mark private
+
+  save tracker/total, add(tracker/total, 1)
+  save previous-count, 0
+  fork test, tracker/by-family/has(family)
+    hold
+      save previous-count, tracker/by-family/get(family)
+  tracker/by-family/set(family, add(previous-count, 1))
+  fork test, not(accepted)
+    hold
+      save tracker/rejected, add(tracker/rejected, 1)
+    miss
+      save tracker/false-accepts, add(tracker/false-accepts, 1)
+      push(tracker/failed-cases, '{family}:{label}')
+
+task dummy-span
+  like span
+
+  mark private
+
+  save zero-position
+    make position
+      bind line, 0
+      bind column, 0
+  back
+    make span
+      bind start, zero-position
+      bind end, zero-position
+
+task make-integer-expression
+  take value, like number
+
+  like expression
+
+  mark private
+
+  back
+    make expression/integer
+      bind value, value
+      bind digits, '{value}'
+      bind span, dummy-span()
+
+task make-variable-expression
+  take name, like text
+
+  like expression
+
+  mark private
+
+  back
+    make expression/variable
+      bind name, name
+      bind span, dummy-span()
+
+task make-binary-expression
+  take operator, like binary-op
+  take left, like expression
+  take right, like expression
+
+  like expression
+
+  mark private
+
+  back
+    make expression/binary
+      bind op, operator
+      bind left, left
+      bind right, right
+      bind span, dummy-span()
+
+task make-linear-single
+  take variable-name, like text
+  take coefficient, like float
+  take constant, like float
+
+  like linear
+
+  mark private
+
+  save terms, make hash
+  fork test, is-unequal(coefficient, 0.0)
+    hold
+      terms/set(variable-name, coefficient)
+  back
+    make linear
+      bind terms, terms
+      bind constant, constant
+
+task make-linear-pair
+  take first-variable, like text
+  take first-coefficient, like float
+  take second-variable, like text
+  take second-coefficient, like float
+  take constant, like float
+
+  like linear
+
+  mark private
+
+  save terms, make hash
+  fork test, is-unequal(first-coefficient, 0.0)
+    hold
+      terms/set(first-variable, first-coefficient)
+  fork test, is-unequal(second-coefficient, 0.0)
+    hold
+      terms/set(second-variable, second-coefficient)
+  back
+    make linear
+      bind terms, terms
+      bind constant, constant
+
+task make-inequality
+  take linear-form, like linear
+  take strict, like boolean
+
+  like inequality
+
+  mark private
+
+  back
+    make inequality
+      bind linear, linear-form
+      bind strict, strict
+
+task make-ring-monomial-term
+  take coefficient, like number
+  take factors, like list, like mono-factor
+
+  like ring-monomial
+
+  mark private
+
+  back
+    make ring-monomial
+      bind coeff, big-from-number(coefficient)
+      bind factors, factors
+
+task make-variable-factor
+  take name, like text
+  take power, like number
+
+  like mono-factor
+
+  mark private
+
+  back
+    make mono-factor
+      bind name, name
+      bind power, power
+
+task big-list
+  take values, like list, like number
+
+  like list, like big-integer
+
+  mark private
+
+  save result, make list
+
+  walk values
+    take value
+    push(result, big-from-number(value))
+  back result
+
+# Family 1: Linear / Farkas / Chvatal-Gomory Cut / Omega Split mutations (72 mutations)
+task audit-linear-farkas-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  # Baseline A: x <= 3 (x - 3 <= 0) and x >= 5 (-x + 5 <= 0) -> sum(1, 1) gives 2 <= 0
+  save base-inputs, make list
+  push(base-inputs, make-inequality(make-linear-single('x', 1.0, -3.0), false))
+  push(base-inputs, make-inequality(make-linear-single('x', -1.0, 5.0), false))
+  save base-proof
+    make step/sum
+      bind first, make(step/input, bind(at, 0))
+      bind second, make(step/input, bind(at, 1))
+      bind a, 1.0
+      bind b, 1.0
+  fork test, not(check-refutation(base-inputs, base-proof))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # Baseline B: Cut refutation 2x <= 3 (2x - 3 <= 0) and -2x <= -3 (-2x + 3 <= 0)
+  save cut-inputs, make list
+  push(cut-inputs, make-inequality(make-linear-single('x', 2.0, -3.0), false))
+  push(cut-inputs, make-inequality(make-linear-single('x', -2.0, 3.0), false))
+  save cut-left
+    make step/cut
+      bind of, make(step/input, bind(at, 0))
+      bind g, 2.0
+  save cut-right
+    make step/cut
+      bind of, make(step/input, bind(at, 1))
+      bind g, 2.0
+  save cut-proof
+    make step/sum
+      bind first, cut-left
+      bind second, cut-right
+      bind a, 1.0
+      bind b, 1.0
+  fork test, not(check-refutation(cut-inputs, cut-proof))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # Baseline C: Omega split refutation on x <= 1 vs x >= 2 with 2x - 3 <= 0 and -2x + 3 <= 0
+  save split-terms, make hash
+  split-terms/set('x', 1.0)
+  save split-low
+    make step/sum
+      bind first, make(step/input, bind(at, 1))
+      bind second, make(step/input, bind(at, 2))
+      bind a, 1.0
+      bind b, 2.0
+  save split-high
+    make step/sum
+      bind first, make(step/input, bind(at, 0))
+      bind second, make(step/input, bind(at, 2))
+      bind a, 1.0
+      bind b, 2.0
+  save split-proof
+    make step/split
+      bind terms, split-terms
+      bind bound, 1.0
+      bind low, split-low
+      bind high, split-high
+  fork test, not(check-refutation(cut-inputs, split-proof))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # Baseline D: 2-variable 3-row Farkas refutation (x + y <= 5, -x <= -4, -y <= -3)
+  save multi-inputs, make list
+  push(multi-inputs, make-inequality(make-linear-pair('x', 1.0, 'y', 1.0, -5.0), false))
+  push(multi-inputs, make-inequality(make-linear-single('x', -1.0, 4.0), false))
+  push(multi-inputs, make-inequality(make-linear-single('y', -1.0, 3.0), false))
+  save multi-mid
+    make step/sum
+      bind first, make(step/input, bind(at, 0))
+      bind second, make(step/input, bind(at, 1))
+      bind a, 1.0
+      bind b, 1.0
+  save multi-proof
+    make step/sum
+      bind first, multi-mid
+      bind second, make(step/input, bind(at, 2))
+      bind a, 1.0
+      bind b, 1.0
+  fork test, not(check-refutation(multi-inputs, multi-proof))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Multiplier sign / zero / fractional / imbalanced perturbations on Baseline A (16 mutations)
+  save bad-multipliers, make list
+  push(bad-multipliers, 0.0)
+  push(bad-multipliers, -1.0)
+  push(bad-multipliers, -2.0)
+  push(bad-multipliers, 0.5)
+  push(bad-multipliers, 1.5)
+  push(bad-multipliers, 2.0)
+  push(bad-multipliers, 3.0)
+  push(bad-multipliers, 5.0)
+  walk bad-multipliers
+    take bad-a
+    save forged-a
+      make step/sum
+        bind first, make(step/input, bind(at, 0))
+        bind second, make(step/input, bind(at, 1))
+        bind a, bad-a
+        bind b, 1.0
+    record-mutation-check(tracker, 'linear-farkas', 'multiplier-a-{bad-a}', check-refutation(base-inputs, forged-a))
+    save forged-b
+      make step/sum
+        bind first, make(step/input, bind(at, 0))
+        bind second, make(step/input, bind(at, 1))
+        bind a, 1.0
+        bind b, bad-a
+    record-mutation-check(tracker, 'linear-farkas', 'multiplier-b-{bad-a}', check-refutation(base-inputs, forged-b))
+
+  # 2. Index out-of-range / duplicate / swapped input indices (10 mutations)
+  save bad-indices, make list
+  push(bad-indices, -1)
+  push(bad-indices, -5)
+  push(bad-indices, 2)
+  push(bad-indices, 3)
+  push(bad-indices, 99)
+  walk bad-indices
+    take bad-index
+    save forged-left
+      make step/sum
+        bind first, make(step/input, bind(at, bad-index))
+        bind second, make(step/input, bind(at, 1))
+        bind a, 1.0
+        bind b, 1.0
+    record-mutation-check(tracker, 'linear-farkas', 'bad-left-index-{bad-index}', check-refutation(base-inputs, forged-left))
+    save forged-right
+      make step/sum
+        bind first, make(step/input, bind(at, 0))
+        bind second, make(step/input, bind(at, bad-index))
+        bind a, 1.0
+        bind b, 1.0
+    record-mutation-check(tracker, 'linear-farkas', 'bad-right-index-{bad-index}', check-refutation(base-inputs, forged-right))
+
+  # Duplicate same row or single row only (4 mutations)
+  record-mutation-check(tracker, 'linear-farkas', 'duplicate-row-0', check-refutation(base-inputs, make(step/sum, bind(first, make(step/input, bind(at, 0))), bind(second, make(step/input, bind(at, 0))), bind(a, 1.0), bind(b, 1.0))))
+  record-mutation-check(tracker, 'linear-farkas', 'duplicate-row-1', check-refutation(base-inputs, make(step/sum, bind(first, make(step/input, bind(at, 1))), bind(second, make(step/input, bind(at, 1))), bind(a, 1.0), bind(b, 1.0))))
+  record-mutation-check(tracker, 'linear-farkas', 'single-input-0', check-refutation(base-inputs, make(step/input, bind(at, 0))))
+  record-mutation-check(tracker, 'linear-farkas', 'single-input-1', check-refutation(base-inputs, make(step/input, bind(at, 1))))
+
+  # 3. Altered input signs, coefficients, constants, and variable swaps making system satisfiable or non-canceling (14 mutations)
+  save constant-shifts, make list
+  push(constant-shifts, -2.0)
+  push(constant-shifts, -3.0)
+  push(constant-shifts, -5.0)
+  push(constant-shifts, -10.0)
+  walk constant-shifts
+    take shift
+    save shifted-inputs, make list
+    push(shifted-inputs, make-inequality(make-linear-single('x', 1.0, add(-3.0, shift)), false))
+    push(shifted-inputs, make-inequality(make-linear-single('x', -1.0, 5.0), false))
+    record-mutation-check(tracker, 'linear-farkas', 'constant-shift-{shift}', check-refutation(shifted-inputs, base-proof))
+
+  save flipped-coeff-inputs, make list
+  push(flipped-coeff-inputs, make-inequality(make-linear-single('x', -1.0, -3.0), false))
+  push(flipped-coeff-inputs, make-inequality(make-linear-single('x', -1.0, 5.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'flipped-first-sign', check-refutation(flipped-coeff-inputs, base-proof))
+
+  save flipped-second-inputs, make list
+  push(flipped-second-inputs, make-inequality(make-linear-single('x', 1.0, -3.0), false))
+  push(flipped-second-inputs, make-inequality(make-linear-single('x', 1.0, 5.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'flipped-second-sign', check-refutation(flipped-second-inputs, base-proof))
+
+  save swapped-var-inputs, make list
+  push(swapped-var-inputs, make-inequality(make-linear-single('x', 1.0, -3.0), false))
+  push(swapped-var-inputs, make-inequality(make-linear-single('y', -1.0, 5.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'variable-mismatch-x-y', check-refutation(swapped-var-inputs, base-proof))
+
+  save fractional-input, make list
+  push(fractional-input, make-inequality(make-linear-single('x', 1.5, -3.0), false))
+  push(fractional-input, make-inequality(make-linear-single('x', -1.5, 5.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'fractional-input-coeff', check-refutation(fractional-input, base-proof))
+
+  save fractional-const, make list
+  push(fractional-const, make-inequality(make-linear-single('x', 1.0, -3.5), false))
+  push(fractional-const, make-inequality(make-linear-single('x', -1.0, 5.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'fractional-input-constant', check-refutation(fractional-const, base-proof))
+
+  save dropped-row-inputs, make list
+  push(dropped-row-inputs, make-inequality(make-linear-single('x', 1.0, -3.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'dropped-second-row', check-refutation(dropped-row-inputs, base-proof))
+
+  # Weakened strict flag on boundary case (x < 3 and -x <= -3 -> unsat strict, sat non-strict)
+  save boundary-non-strict, make list
+  push(boundary-non-strict, make-inequality(make-linear-single('x', 1.0, -3.0), false))
+  push(boundary-non-strict, make-inequality(make-linear-single('x', -1.0, 3.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'weakened-strict-flag', check-refutation(boundary-non-strict, base-proof))
+
+  # Multi-var mutations: drop 3rd row, swap variable y -> z, alter constant to sat
+  save multi-dropped, make list
+  push(multi-dropped, make-inequality(make-linear-pair('x', 1.0, 'y', 1.0, -5.0), false))
+  push(multi-dropped, make-inequality(make-linear-single('x', -1.0, 4.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'multi-dropped-third-row', check-refutation(multi-dropped, multi-proof))
+
+  save multi-swapped-var, make list
+  push(multi-swapped-var, make-inequality(make-linear-pair('x', 1.0, 'z', 1.0, -5.0), false))
+  push(multi-swapped-var, make-inequality(make-linear-single('x', -1.0, 4.0), false))
+  push(multi-swapped-var, make-inequality(make-linear-single('y', -1.0, 3.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'multi-variable-swap-y-z', check-refutation(multi-swapped-var, multi-proof))
+
+  save multi-sat-const, make list
+  push(multi-sat-const, make-inequality(make-linear-pair('x', 1.0, 'y', 1.0, -7.0), false))
+  push(multi-sat-const, make-inequality(make-linear-single('x', -1.0, 4.0), false))
+  push(multi-sat-const, make-inequality(make-linear-single('y', -1.0, 3.0), false))
+  record-mutation-check(tracker, 'linear-farkas', 'multi-satisfiable-constant', check-refutation(multi-sat-const, multi-proof))
+
+  # 4. Chvatal-Gomory cut divisor mutations (14 mutations)
+  save bad-divisors, make list
+  push(bad-divisors, 0.0)
+  push(bad-divisors, -1.0)
+  push(bad-divisors, -2.0)
+  push(bad-divisors, 0.5)
+  push(bad-divisors, 3.0)
+  push(bad-divisors, 4.0)
+  push(bad-divisors, 5.0)
+  walk bad-divisors
+    take bad-g
+    save bad-cut-left
+      make step/cut
+        bind of, make(step/input, bind(at, 0))
+        bind g, bad-g
+    record-mutation-check(tracker, 'linear-farkas', 'cut-left-divisor-{bad-g}', check-refutation(cut-inputs, make(step/sum, bind(first, bad-cut-left), bind(second, cut-right), bind(a, 1.0), bind(b, 1.0))))
+    save bad-cut-right
+      make step/cut
+        bind of, make(step/input, bind(at, 1))
+        bind g, bad-g
+    record-mutation-check(tracker, 'linear-farkas', 'cut-right-divisor-{bad-g}', check-refutation(cut-inputs, make(step/sum, bind(first, cut-left), bind(second, bad-cut-right), bind(a, 1.0), bind(b, 1.0))))
+
+  # 5. Omega split mutations (14 mutations)
+  save bad-bounds, make list
+  push(bad-bounds, 0.0)
+  push(bad-bounds, 2.0)
+  push(bad-bounds, -1.0)
+  push(bad-bounds, 0.5)
+  push(bad-bounds, 1.5)
+  push(bad-bounds, 3.0)
+  walk bad-bounds
+    take bad-bound
+    save forged-split
+      make step/split
+        bind terms, split-terms
+        bind bound, bad-bound
+        bind low, split-low
+        bind high, split-high
+    record-mutation-check(tracker, 'linear-farkas', 'split-bound-{bad-bound}', check-refutation(cut-inputs, forged-split))
+
+  # Corrupt split low/high branches, negate split terms, swap split variable, fractional split coeff
+  record-mutation-check(tracker, 'linear-farkas', 'split-swapped-branches', check-refutation(cut-inputs, make(step/split, bind(terms, split-terms), bind(bound, 1.0), bind(low, split-high), bind(high, split-low))))
+  record-mutation-check(tracker, 'linear-farkas', 'split-corrupt-low', check-refutation(cut-inputs, make(step/split, bind(terms, split-terms), bind(bound, 1.0), bind(low, make(step/input, bind(at, 0))), bind(high, split-high))))
+  record-mutation-check(tracker, 'linear-farkas', 'split-corrupt-high', check-refutation(cut-inputs, make(step/split, bind(terms, split-terms), bind(bound, 1.0), bind(low, split-low), bind(high, make(step/input, bind(at, 1))))))
+  save neg-split-terms, make hash
+  neg-split-terms/set('x', -1.0)
+  record-mutation-check(tracker, 'linear-farkas', 'split-negated-terms', check-refutation(cut-inputs, make(step/split, bind(terms, neg-split-terms), bind(bound, 1.0), bind(low, split-low), bind(high, split-high))))
+  save wrong-var-split, make hash
+  wrong-var-split/set('y', 1.0)
+  record-mutation-check(tracker, 'linear-farkas', 'split-wrong-variable', check-refutation(cut-inputs, make(step/split, bind(terms, wrong-var-split), bind(bound, 1.0), bind(low, split-low), bind(high, split-high))))
+  save scaled-split-terms, make hash
+  scaled-split-terms/set('x', 2.0)
+  record-mutation-check(tracker, 'linear-farkas', 'split-scaled-terms', check-refutation(cut-inputs, make(step/split, bind(terms, scaled-split-terms), bind(bound, 1.0), bind(low, split-low), bind(high, split-high))))
+  save frac-split-terms, make hash
+  frac-split-terms/set('x', 0.5)
+  record-mutation-check(tracker, 'linear-farkas', 'split-fractional-terms', check-refutation(cut-inputs, make(step/split, bind(terms, frac-split-terms), bind(bound, 1.0), bind(low, split-low), bind(high, split-high))))
+  save empty-split-terms, make hash
+  record-mutation-check(tracker, 'linear-farkas', 'split-empty-terms', check-refutation(cut-inputs, make(step/split, bind(terms, empty-split-terms), bind(bound, 1.0), bind(low, split-low), bind(high, split-high))))
+
+# Family 2: GCD & Disequality certificate mutations (48 mutations)
+task audit-gcd-disequality-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  # Baseline GCD: 6x + 12y + 5 == 0, divisor = 6, quotients = {x: 1, y: 2}, const-quotient = 0, const-remainder = 5
+  save base-terms, make hash
+  base-terms/set('x', big-from-number(6))
+  base-terms/set('y', big-from-number(12))
+  save base-quotients, make hash
+  base-quotients/set('x', big-from-number(1))
+  base-quotients/set('y', big-from-number(2))
+  save valid-gcd
+    make gcd-certificate
+      bind terms, base-terms
+      bind constant, big-from-number(5)
+      bind divisor, big-from-number(6)
+      bind quotients, base-quotients
+      bind const-quotient, big-from-number(0)
+      bind const-remainder, big-from-number(5)
+  fork test, not(verify-gcd-certificate(valid-gcd))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Perturb divisor (7 mutations)
+  save bad-divisors, make list
+  push(bad-divisors, 0)
+  push(bad-divisors, 1)
+  push(bad-divisors, -6)
+  push(bad-divisors, -1)
+  push(bad-divisors, 2)
+  push(bad-divisors, 3)
+  push(bad-divisors, 7)
+  walk bad-divisors
+    take bad-divisor
+    record-mutation-check(tracker, 'gcd-disequality', 'gcd-divisor-{bad-divisor}', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(bad-divisor)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  # 2. Perturb remainder (8 mutations)
+  save bad-remainders, make list
+  push(bad-remainders, 0)
+  push(bad-remainders, -1)
+  push(bad-remainders, -5)
+  push(bad-remainders, 1)
+  push(bad-remainders, 4)
+  push(bad-remainders, 6)
+  push(bad-remainders, 7)
+  push(bad-remainders, 11)
+  walk bad-remainders
+    take bad-remainder
+    record-mutation-check(tracker, 'gcd-disequality', 'gcd-remainder-{bad-remainder}', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(bad-remainder)))))
+
+  # 3. Perturb const-quotient & constant (6 mutations)
+  save bad-const-quotients, make list
+  push(bad-const-quotients, 1)
+  push(bad-const-quotients, -1)
+  push(bad-const-quotients, 2)
+  walk bad-const-quotients
+    take bad-cq
+    record-mutation-check(tracker, 'gcd-disequality', 'gcd-const-quotient-{bad-cq}', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(bad-cq)), bind(const-remainder, big-from-number(5)))))
+  save bad-constants, make list
+  push(bad-constants, 0)
+  push(bad-constants, 6)
+  push(bad-constants, -5)
+  walk bad-constants
+    take bad-const
+    record-mutation-check(tracker, 'gcd-disequality', 'gcd-constant-{bad-const}', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(bad-const)), bind(divisor, big-from-number(6)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  # 4. Variable quotient & stray key mutations (7 mutations)
+  save missing-q, make hash
+  missing-q/set('x', big-from-number(1))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-missing-quotient-y', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, missing-q), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save wrong-qx, make hash
+  wrong-qx/set('x', big-from-number(2))
+  wrong-qx/set('y', big-from-number(2))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-wrong-quotient-x', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, wrong-qx), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save flipped-qy, make hash
+  flipped-qy/set('x', big-from-number(1))
+  flipped-qy/set('y', big-from-number(-2))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-flipped-quotient-y', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, flipped-qy), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save swapped-q, make hash
+  swapped-q/set('x', big-from-number(2))
+  swapped-q/set('y', big-from-number(1))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-swapped-quotients', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, swapped-q), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save stray-q, make hash
+  stray-q/set('x', big-from-number(1))
+  stray-q/set('y', big-from-number(2))
+  stray-q/set('z', big-from-number(1))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-stray-quotient-z', verify-gcd-certificate(make(gcd-certificate, bind(terms, base-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, stray-q), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save flipped-terms, make hash
+  flipped-terms/set('x', big-from-number(-6))
+  flipped-terms/set('y', big-from-number(12))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-flipped-term-x', verify-gcd-certificate(make(gcd-certificate, bind(terms, flipped-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  save wrong-var-terms, make hash
+  wrong-var-terms/set('x', big-from-number(6))
+  wrong-var-terms/set('z', big-from-number(12))
+  record-mutation-check(tracker, 'gcd-disequality', 'gcd-variable-swap-y-z', verify-gcd-certificate(make(gcd-certificate, bind(terms, wrong-var-terms), bind(constant, big-from-number(5)), bind(divisor, big-from-number(6)), bind(quotients, base-quotients), bind(const-quotient, big-from-number(0)), bind(const-remainder, big-from-number(5)))))
+
+  # 5. Disequality certificates (diseq-below, diseq-above, diseq-gcd, diseq-fact) — 20 mutations
+  save diseq-facts, make list
+  push(diseq-facts, make-linear-single('x', 2.0, -4.0))
+  save valid-diseq-fact
+    make disequality-certificate
+      bind facts, make list
+      bind diseq-facts, diseq-facts
+      bind target, make-linear-single('x', 1.0, -2.0)
+      bind witness
+        make disequality-witness/diseq-fact
+          bind at, 0
+          bind target-scale, big-from-number(2)
+          bind fact-scale, big-from-number(1)
+  fork test, not(verify-disequality-certificate(valid-diseq-fact))
+    hold
+      save tracker/positive-controls-ok, false
+
+  save valid-diseq-gcd
+    make disequality-certificate
+      bind facts, make list
+      bind diseq-facts, make list
+      bind target, make-linear-pair('x', 6.0, 'y', 12.0, 5.0)
+      bind witness, make(disequality-witness/diseq-gcd, bind(proof, valid-gcd))
+  fork test, not(verify-disequality-certificate(valid-diseq-gcd))
+    hold
+      save tracker/positive-controls-ok, false
+
+  save bad-fact-indices, make list
+  push(bad-fact-indices, -1)
+  push(bad-fact-indices, 1)
+  push(bad-fact-indices, 5)
+  walk bad-fact-indices
+    take bad-at
+    record-mutation-check(tracker, 'gcd-disequality', 'diseq-fact-index-{bad-at}', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('x', 1.0, -2.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, bad-at), bind(target-scale, big-from-number(2)), bind(fact-scale, big-from-number(1)))))))
+
+  save bad-scales, make list
+  push(bad-scales, 0)
+  push(bad-scales, 1)
+  push(bad-scales, -2)
+  push(bad-scales, 3)
+  walk bad-scales
+    take bad-scale
+    record-mutation-check(tracker, 'gcd-disequality', 'diseq-target-scale-{bad-scale}', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('x', 1.0, -2.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, 0), bind(target-scale, big-from-number(bad-scale)), bind(fact-scale, big-from-number(1)))))))
+    record-mutation-check(tracker, 'gcd-disequality', 'diseq-fact-scale-{bad-scale}', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('x', 1.0, -2.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, 0), bind(target-scale, big-from-number(2)), bind(fact-scale, big-from-number(add(bad-scale, 2))))))))
+
+  # Mismatched target in diseq-fact and diseq-gcd (9 mutations)
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-fact-wrong-const', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('x', 1.0, -3.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, 0), bind(target-scale, big-from-number(2)), bind(fact-scale, big-from-number(1)))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-fact-wrong-var', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('y', 1.0, -2.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, 0), bind(target-scale, big-from-number(2)), bind(fact-scale, big-from-number(1)))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-fact-flipped-sign', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, diseq-facts), bind(target, make-linear-single('x', -1.0, -2.0)), bind(witness, make(disequality-witness/diseq-fact, bind(at, 0), bind(target-scale, big-from-number(2)), bind(fact-scale, big-from-number(1)))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-gcd-mismatched-const', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-pair('x', 6.0, 'y', 12.0, 6.0)), bind(witness, make(disequality-witness/diseq-gcd, bind(proof, valid-gcd))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-gcd-mismatched-coeff', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-pair('x', 5.0, 'y', 12.0, 5.0)), bind(witness, make(disequality-witness/diseq-gcd, bind(proof, valid-gcd))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-gcd-mismatched-var', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-pair('x', 6.0, 'z', 12.0, 5.0)), bind(witness, make(disequality-witness/diseq-gcd, bind(proof, valid-gcd))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-below-wrong-step', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-single('x', 1.0, 0.0)), bind(witness, make(disequality-witness/diseq-below, bind(proof, make(step/input, bind(at, 0))))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-above-wrong-step', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-single('x', 1.0, 0.0)), bind(witness, make(disequality-witness/diseq-above, bind(proof, make(step/input, bind(at, 0))))))))
+  record-mutation-check(tracker, 'gcd-disequality', 'diseq-eq-unsat-wrong-step', verify-disequality-certificate(make(disequality-certificate, bind(facts, make list), bind(diseq-facts, make list), bind(target, make-linear-single('x', 1.0, 0.0)), bind(witness, make(disequality-witness/diseq-eq-unsat, bind(proof, make(step/input, bind(at, 0))))))))
+
+# Family 3: Ring ideal certificate mutations (55 mutations)
+task audit-ring-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  save expr-x, make-variable-expression('x')
+  save expr-y, make-variable-expression('y')
+  save expr-z, make-variable-expression('z')
+  save expr-two, make-integer-expression(2)
+  save expr-zero, make-integer-expression(0)
+  save expr-one, make-integer-expression(1)
+  save x-plus-y, make-binary-expression(make(binary-op/plus), expr-x, expr-y)
+  save x-minus-y, make-binary-expression(make(binary-op/minus), expr-x, expr-y)
+  save lhs-sq, make-binary-expression(make(binary-op/times), x-plus-y, x-plus-y)
+  save x-sq, make-binary-expression(make(binary-op/times), expr-x, expr-x)
+  save y-sq, make-binary-expression(make(binary-op/times), expr-y, expr-y)
+  save two-xy, make-binary-expression(make(binary-op/times), expr-two, make-binary-expression(make(binary-op/times), expr-x, expr-y))
+  save rhs-sq, make-binary-expression(make(binary-op/plus), make-binary-expression(make(binary-op/plus), x-sq, two-xy), y-sq)
+
+  save valid-expanded, make list
+  push(valid-expanded, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(valid-expanded, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+  push(valid-expanded, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+
+  save valid-direct-ring
+    make ring-certificate
+      bind lhs, lhs-sq
+      bind rhs, rhs-sq
+      bind lhs-expanded, valid-expanded
+      bind rhs-expanded, valid-expanded
+      bind scale, big-from-number(1)
+      bind ideal-steps, make list
+  fork test, not(verify-ring-certificate(valid-direct-ring))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # Baseline B: Ideal modulo proof `x^2 - y^2 == 0` given `x - y == 0` with cofactor `x + y`
+  save diff-sq, make-binary-expression(make(binary-op/minus), x-sq, y-sq)
+  save diff-sq-expanded, make list
+  push(diff-sq-expanded, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(diff-sq-expanded, make-ring-monomial-term(-1, make(list, make-variable-factor('y', 2))))
+  save valid-cofactor, make list
+  push(valid-cofactor, make-ring-monomial-term(1, make(list, make-variable-factor('x', 1))))
+  push(valid-cofactor, make-ring-monomial-term(1, make(list, make-variable-factor('y', 1))))
+  save valid-ideal-step
+    make ring-ideal-step
+      bind lhs, expr-x
+      bind rhs, expr-y
+      bind cofactor, valid-cofactor
+  save valid-ideal-ring
+    make ring-certificate
+      bind lhs, diff-sq
+      bind rhs, expr-zero
+      bind lhs-expanded, diff-sq-expanded
+      bind rhs-expanded, make list
+      bind scale, big-from-number(1)
+      bind ideal-steps, make(list, valid-ideal-step)
+  fork test, not(verify-ring-certificate(valid-ideal-ring))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Scale mutations (6 mutations)
+  save bad-scales, make list
+  push(bad-scales, 0)
+  push(bad-scales, -1)
+  push(bad-scales, -2)
+  push(bad-scales, -10)
+  walk bad-scales
+    take bad-scale
+    record-mutation-check(tracker, 'ring-ideal', 'direct-scale-{bad-scale}', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(bad-scale)), bind(ideal-steps, make list))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-0', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(0)), bind(ideal-steps, make(list, valid-ideal-step)))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-scale-2-mismatched', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(2)), bind(ideal-steps, make(list, valid-ideal-step)))))
+
+  # 2. Expanded monomial coefficient perturbations on lhs-expanded and rhs-expanded (14 mutations)
+  save coeff-deltas, make list
+  push(coeff-deltas, -3)
+  push(coeff-deltas, -2)
+  push(coeff-deltas, -1)
+  push(coeff-deltas, 0)
+  push(coeff-deltas, 3)
+  push(coeff-deltas, 4)
+  push(coeff-deltas, 5)
+  walk coeff-deltas
+    take bad-coeff
+    save bad-exp, make list
+    push(bad-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+    push(bad-exp, make-ring-monomial-term(bad-coeff, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+    push(bad-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+    record-mutation-check(tracker, 'ring-ideal', 'lhs-expanded-coeff-{bad-coeff}', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, bad-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+    record-mutation-check(tracker, 'ring-ideal', 'rhs-expanded-coeff-{bad-coeff}', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, bad-exp), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  # 3. Dropped, duplicated, spurious, variable-swapped, and invalid-exponent monomials (13 mutations)
+  save dropped-exp, make list
+  push(dropped-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(dropped-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+  record-mutation-check(tracker, 'ring-ideal', 'dropped-middle-monomial', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, dropped-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+  record-mutation-check(tracker, 'ring-ideal', 'empty-lhs-expanded', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, make list), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+  record-mutation-check(tracker, 'ring-ideal', 'empty-rhs-expanded', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  save dup-exp, make list
+  push(dup-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(dup-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(dup-exp, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+  push(dup-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+  record-mutation-check(tracker, 'ring-ideal', 'duplicated-monomial', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, dup-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  save spurious-exp, make list
+  push(spurious-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', 2))))
+  push(spurious-exp, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+  push(spurious-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+  push(spurious-exp, make-ring-monomial-term(1, make list))
+  record-mutation-check(tracker, 'ring-ideal', 'spurious-constant-monomial', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, spurious-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  save bad-powers, make list
+  push(bad-powers, 0)
+  push(bad-powers, -1)
+  push(bad-powers, 1)
+  push(bad-powers, 3)
+  walk bad-powers
+    take bad-power
+    save pow-exp, make list
+    push(pow-exp, make-ring-monomial-term(1, make(list, make-variable-factor('x', bad-power))))
+    push(pow-exp, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+    push(pow-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+    record-mutation-check(tracker, 'ring-ideal', 'exponent-x-{bad-power}', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, pow-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  save swapped-var-exp, make list
+  push(swapped-var-exp, make-ring-monomial-term(1, make(list, make-variable-factor('z', 2))))
+  push(swapped-var-exp, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+  push(swapped-var-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+  record-mutation-check(tracker, 'ring-ideal', 'swapped-variable-z', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, swapped-var-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  save empty-var-exp, make list
+  push(empty-var-exp, make-ring-monomial-term(1, make(list, make-variable-factor('', 2))))
+  push(empty-var-exp, make-ring-monomial-term(2, make(list, make-variable-factor('x', 1), make-variable-factor('y', 1))))
+  push(empty-var-exp, make-ring-monomial-term(1, make(list, make-variable-factor('y', 2))))
+  record-mutation-check(tracker, 'ring-ideal', 'empty-variable-factor', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, rhs-sq), bind(lhs-expanded, empty-var-exp), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  # Goal AST mismatches (2 mutations)
+  save bad-rhs-ast, make-binary-expression(make(binary-op/plus), rhs-sq, expr-one)
+  record-mutation-check(tracker, 'ring-ideal', 'mismatched-goal-rhs-plus-1', verify-ring-certificate(make(ring-certificate, bind(lhs, lhs-sq), bind(rhs, bad-rhs-ast), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+  save bad-lhs-ast, make-binary-expression(make(binary-op/times), x-minus-y, x-plus-y)
+  record-mutation-check(tracker, 'ring-ideal', 'mismatched-goal-lhs-sign', verify-ring-certificate(make(ring-certificate, bind(lhs, bad-lhs-ast), bind(rhs, rhs-sq), bind(lhs-expanded, valid-expanded), bind(rhs-expanded, valid-expanded), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+
+  # 4. Ideal-step cofactor & hypothesis mutations (22 mutations)
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-dropped-step', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make list))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-duplicated-step', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, valid-ideal-step, valid-ideal-step)))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-swapped-hyp-lhs-rhs', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-y), bind(rhs, expr-x), bind(cofactor, valid-cofactor)))))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-var-z', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-z), bind(cofactor, valid-cofactor)))))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-wrong-hyp-const', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-one), bind(cofactor, valid-cofactor)))))))
+  record-mutation-check(tracker, 'ring-ideal', 'ideal-empty-cofactor', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, make list)))))))
+
+  save cofactor-coeffs, make list
+  push(cofactor-coeffs, -2)
+  push(cofactor-coeffs, -1)
+  push(cofactor-coeffs, 0)
+  push(cofactor-coeffs, 2)
+  push(cofactor-coeffs, 3)
+  push(cofactor-coeffs, 4)
+  push(cofactor-coeffs, -3)
+  push(cofactor-coeffs, 5)
+  walk cofactor-coeffs
+    take bad-c
+    save cof-first, make list
+    push(cof-first, make-ring-monomial-term(bad-c, make(list, make-variable-factor('x', 1))))
+    push(cof-first, make-ring-monomial-term(1, make(list, make-variable-factor('y', 1))))
+    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-x-{bad-c}', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-first)))))))
+    save cof-second, make list
+    push(cof-second, make-ring-monomial-term(1, make(list, make-variable-factor('x', 1))))
+    push(cof-second, make-ring-monomial-term(bad-c, make(list, make-variable-factor('y', 1))))
+    record-mutation-check(tracker, 'ring-ideal', 'ideal-cofactor-y-{bad-c}', verify-ring-certificate(make(ring-certificate, bind(lhs, diff-sq), bind(rhs, expr-zero), bind(lhs-expanded, diff-sq-expanded), bind(rhs-expanded, make list), bind(scale, big-from-number(1)), bind(ideal-steps, make(list, make(ring-ideal-step, bind(lhs, expr-x), bind(rhs, expr-y), bind(cofactor, cof-second)))))))
+
+# Family 4: Sum-of-Squares / Gram matrix mutations (46 mutations)
+task audit-sos-gram-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  # Baseline A (PSD): 2(x + y)^2 = 2x^2 + 4xy + 2y^2
+  save basis-a, make list
+  push(basis-a, make(list, 'x'))
+  push(basis-a, make(list, 'y'))
+  save matrix-a, make list
+  push(matrix-a, make(list, 2, 2))
+  push(matrix-a, make(list, 2, 2))
+  save target-a, make hash
+  target-a/set('x*x', 2)
+  target-a/set('x*y', 4)
+  target-a/set('y*y', 2)
+  save valid-gram-a
+    make gram
+      bind basis, basis-a
+      bind matrix, matrix-a
+      bind target, target-a
+      bind strict, false
+  fork test, not(check-gram(valid-gram-a))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # Baseline B (PD strict): 2(1 + x^2 + y^2) > 0
+  save basis-b, make list
+  push(basis-b, make list)
+  push(basis-b, make(list, 'x'))
+  push(basis-b, make(list, 'y'))
+  save matrix-b, make list
+  push(matrix-b, make(list, 2, 0, 0))
+  push(matrix-b, make(list, 0, 2, 0))
+  push(matrix-b, make(list, 0, 0, 2))
+  save target-b, make hash
+  target-b/set('', 2)
+  target-b/set('x*x', 2)
+  target-b/set('y*y', 2)
+  save valid-gram-b
+    make gram
+      bind basis, basis-b
+      bind matrix, matrix-b
+      bind target, target-b
+      bind strict, true
+  fork test, not(check-gram(valid-gram-b))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Asymmetric matrix mutations (8 mutations)
+  save asym-values, make list
+  push(asym-values, 0)
+  push(asym-values, 1)
+  push(asym-values, 3)
+  push(asym-values, -2)
+  walk asym-values
+    take val
+    save m1, make(list, make(list, 2, val), make(list, 2, 2))
+    record-mutation-check(tracker, 'sos-gram', 'asymmetric-upper-{val}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, m1), bind(target, target-a), bind(strict, false))))
+    save m2, make(list, make(list, 2, 2), make(list, val, 2))
+    record-mutation-check(tracker, 'sos-gram', 'asymmetric-lower-{val}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, m2), bind(target, target-a), bind(strict, false))))
+
+  # 2. Indefinite / negative-pivot symmetric matrices with matching targets (12 mutations)
+  save bad-diags, make list
+  push(bad-diags, -1)
+  push(bad-diags, -2)
+  push(bad-diags, -4)
+  push(bad-diags, 0)
+  walk bad-diags
+    take diag
+    save bad-m, make(list, make(list, diag, 2), make(list, 2, 2))
+    save bad-t, make hash
+    bad-t/set('x*x', diag)
+    bad-t/set('x*y', 4)
+    bad-t/set('y*y', 2)
+    record-mutation-check(tracker, 'sos-gram', 'indefinite-diag0-{diag}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, bad-m), bind(target, bad-t), bind(strict, false))))
+    save bad-m2, make(list, make(list, 2, 2), make(list, 2, diag))
+    save bad-t2, make hash
+    bad-t2/set('x*x', 2)
+    bad-t2/set('x*y', 4)
+    bad-t2/set('y*y', diag)
+    record-mutation-check(tracker, 'sos-gram', 'indefinite-diag1-{diag}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, bad-m2), bind(target, bad-t2), bind(strict, false))))
+
+  save bad-offdiags, make list
+  push(bad-offdiags, 3)
+  push(bad-offdiags, 4)
+  push(bad-offdiags, -3)
+  push(bad-offdiags, -4)
+  walk bad-offdiags
+    take off
+    save bad-mo, make(list, make(list, 2, off), make(list, off, 2))
+    save bad-to, make hash
+    bad-to/set('x*x', 2)
+    bad-to/set('x*y', multiply(off, 2))
+    bad-to/set('y*y', 2)
+    record-mutation-check(tracker, 'sos-gram', 'indefinite-offdiag-{off}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, bad-mo), bind(target, bad-to), bind(strict, false))))
+
+  # 3. Target coefficient perturbations (12 mutations)
+  save target-deltas, make list
+  push(target-deltas, -2)
+  push(target-deltas, -1)
+  push(target-deltas, 1)
+  push(target-deltas, 3)
+  push(target-deltas, 5)
+  push(target-deltas, 0)
+  walk target-deltas
+    take bad-val
+    save t-xx, make hash
+    t-xx/set('x*x', bad-val)
+    t-xx/set('x*y', 4)
+    t-xx/set('y*y', 2)
+    record-mutation-check(tracker, 'sos-gram', 'target-xx-{bad-val}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, t-xx), bind(strict, false))))
+    save t-xy, make hash
+    t-xy/set('x*x', 2)
+    t-xy/set('x*y', bad-val)
+    t-xy/set('y*y', 2)
+    record-mutation-check(tracker, 'sos-gram', 'target-xy-{bad-val}', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, t-xy), bind(strict, false))))
+
+  # 4. Structural, dimension, strictness, and basis mutations (14 mutations)
+  record-mutation-check(tracker, 'sos-gram', 'strict-without-constant-basis', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, target-a), bind(strict, true))))
+  save semi-strict-m, make(list, make(list, 2, 0, 0), make(list, 0, 0, 0), make(list, 0, 0, 2))
+  save semi-strict-t, make hash
+  semi-strict-t/set('', 2)
+  semi-strict-t/set('y*y', 2)
+  record-mutation-check(tracker, 'sos-gram', 'strict-zero-pivot', check-gram(make(gram, bind(basis, basis-b), bind(matrix, semi-strict-m), bind(target, semi-strict-t), bind(strict, true))))
+  save strict-neg-const-m, make(list, make(list, -2, 0, 0), make(list, 0, 2, 0), make(list, 0, 0, 2))
+  save strict-neg-const-t, make hash
+  strict-neg-const-t/set('', -2)
+  strict-neg-const-t/set('x*x', 2)
+  strict-neg-const-t/set('y*y', 2)
+  record-mutation-check(tracker, 'sos-gram', 'strict-negative-const', check-gram(make(gram, bind(basis, basis-b), bind(matrix, strict-neg-const-m), bind(target, strict-neg-const-t), bind(strict, true))))
+  save dropped-matrix, make list
+  push(dropped-matrix, make(list, 2, 2))
+  record-mutation-check(tracker, 'sos-gram', 'dropped-matrix-row', check-gram(make(gram, bind(basis, basis-a), bind(matrix, dropped-matrix), bind(target, target-a), bind(strict, false))))
+  record-mutation-check(tracker, 'sos-gram', 'extra-matrix-row', check-gram(make(gram, bind(basis, basis-a), bind(matrix, make(list, make(list, 2, 2), make(list, 2, 2), make(list, 0, 0))), bind(target, target-a), bind(strict, false))))
+  record-mutation-check(tracker, 'sos-gram', 'short-matrix-col', check-gram(make(gram, bind(basis, basis-a), bind(matrix, make(list, make(list, 2), make(list, 2, 2))), bind(target, target-a), bind(strict, false))))
+  record-mutation-check(tracker, 'sos-gram', 'long-matrix-col', check-gram(make(gram, bind(basis, basis-a), bind(matrix, make(list, make(list, 2, 2, 0), make(list, 2, 2))), bind(target, target-a), bind(strict, false))))
+  save dropped-basis, make list
+  push(dropped-basis, make(list, 'x'))
+  record-mutation-check(tracker, 'sos-gram', 'dropped-basis-entry', check-gram(make(gram, bind(basis, dropped-basis), bind(matrix, matrix-a), bind(target, target-a), bind(strict, false))))
+  save basis-swapped, make(list, make(list, 'x'), make(list, 'z'))
+  record-mutation-check(tracker, 'sos-gram', 'basis-variable-swap-z', check-gram(make(gram, bind(basis, basis-swapped), bind(matrix, matrix-a), bind(target, target-a), bind(strict, false))))
+  save basis-deg2, make(list, make(list, 'x', 'x'), make(list, 'y'))
+  record-mutation-check(tracker, 'sos-gram', 'basis-degree-mismatch', check-gram(make(gram, bind(basis, basis-deg2), bind(matrix, matrix-a), bind(target, target-a), bind(strict, false))))
+  save stray-target, make hash
+  stray-target/set('x*x', 2)
+  stray-target/set('x*y', 4)
+  stray-target/set('y*y', 2)
+  stray-target/set('z*z', 1)
+  record-mutation-check(tracker, 'sos-gram', 'stray-nonzero-target-key', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, stray-target), bind(strict, false))))
+  save missing-target, make hash
+  missing-target/set('x*x', 2)
+  missing-target/set('y*y', 2)
+  record-mutation-check(tracker, 'sos-gram', 'missing-target-xy', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, missing-target), bind(strict, false))))
+  save neg-target, make hash
+  neg-target/set('x*x', -2)
+  neg-target/set('x*y', -4)
+  neg-target/set('y*y', -2)
+  record-mutation-check(tracker, 'sos-gram', 'negated-target', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, neg-target), bind(strict, false))))
+  save empty-target, make hash
+  record-mutation-check(tracker, 'sos-gram', 'empty-target', check-gram(make(gram, bind(basis, basis-a), bind(matrix, matrix-a), bind(target, empty-target), bind(strict, false))))
+
+# Family 5: Sturm root-count certificate mutations (45 mutations)
+task audit-sturm-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  # Baseline: p(x) = x^2 - 1 on [-2, 2] has 2 roots
+  # p0 = [-1, 0, 1], p1 = [0, 2], p2 = [1]
+  # Step 1: 2 * p0 = [0, 1] * p1 - 2 * p2 => 2(x^2 - 1) = x(2x) - 2(1)
+  # Step 2: 1 * p1 = [0, 2] * p2 => 2x = (2x)(1)
+  save p0, big-list(make(list, -1, 0, 1))
+  save p1, big-list(make(list, 0, 2))
+  save p2, big-list(make(list, 1))
+  save seq-valid, make(list, p0, p1, p2)
+  save step-one
+    make sturm-step
+      bind prev-scale, big-from-number(2)
+      bind next-scale, big-from-number(2)
+      bind quotient, big-list(make(list, 0, 1))
+  save step-two
+    make sturm-step
+      bind prev-scale, big-from-number(1)
+      bind next-scale, big-from-number(1)
+      bind quotient, big-list(make(list, 0, 2))
+  save steps-valid, make(list, step-one, step-two)
+  save lower-signs-valid, make(list, 1, -1, 1)
+  save upper-signs-valid, make(list, 1, 1, 1)
+  save valid-sturm
+    make sturm-certificate
+      bind poly, p0
+      bind sequence, seq-valid
+      bind steps, steps-valid
+      bind reductions, make list
+      bind lower-finite, true
+      bind lower-num, big-from-number(-2)
+      bind lower-den, big-from-number(1)
+      bind upper-finite, true
+      bind upper-num, big-from-number(2)
+      bind upper-den, big-from-number(1)
+      bind lower-signs, lower-signs-valid
+      bind upper-signs, upper-signs-valid
+      bind root-count, 2
+  fork test, not(verify-sturm-certificate(valid-sturm))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Forged root-count values (7 mutations)
+  save bad-counts, make list
+  push(bad-counts, -1)
+  push(bad-counts, 0)
+  push(bad-counts, 1)
+  push(bad-counts, 3)
+  push(bad-counts, 4)
+  push(bad-counts, 5)
+  push(bad-counts, 10)
+  walk bad-counts
+    take bad-count
+    record-mutation-check(tracker, 'sturm-root', 'root-count-{bad-count}', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, bad-count))))
+
+  # 2. Endpoint denominator & ordering mutations (8 mutations)
+  save bad-dens, make list
+  push(bad-dens, 0)
+  push(bad-dens, -1)
+  push(bad-dens, -2)
+  walk bad-dens
+    take bad-den
+    record-mutation-check(tracker, 'sturm-root', 'lower-den-{bad-den}', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(bad-den)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+    record-mutation-check(tracker, 'sturm-root', 'upper-den-{bad-den}', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(bad-den)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'inverted-interval', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(-2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'shifted-interval-misses-root', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(0)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+
+  # 3. Sturm step scale & quotient mutations (12 mutations)
+  save bad-step-scales, make list
+  push(bad-step-scales, 0)
+  push(bad-step-scales, -2)
+  push(bad-step-scales, 1)
+  push(bad-step-scales, 3)
+  walk bad-step-scales
+    take bad-scale
+    save bad-s1-prev, make(sturm-step, bind(prev-scale, big-from-number(bad-scale)), bind(next-scale, big-from-number(2)), bind(quotient, big-list(make(list, 0, 1))))
+    record-mutation-check(tracker, 'sturm-root', 'step1-prev-scale-{bad-scale}', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, bad-s1-prev, step-two)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+    save bad-s1-next, make(sturm-step, bind(prev-scale, big-from-number(2)), bind(next-scale, big-from-number(bad-scale)), bind(quotient, big-list(make(list, 0, 1))))
+    record-mutation-check(tracker, 'sturm-root', 'step1-next-scale-{bad-scale}', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, bad-s1-next, step-two)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+
+  record-mutation-check(tracker, 'sturm-root', 'step1-wrong-quotient', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, make(sturm-step, bind(prev-scale, big-from-number(2)), bind(next-scale, big-from-number(2)), bind(quotient, big-list(make(list, 1, 1)))), step-two)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'step2-wrong-quotient', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, step-one, make(sturm-step, bind(prev-scale, big-from-number(1)), bind(next-scale, big-from-number(1)), bind(quotient, big-list(make(list, 0, 3)))))), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'dropped-step', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, step-one)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'duplicated-step', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, make(list, step-one, step-two, step-two)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+
+  # 4. Polynomial, derivative, remainder, and sign-list mutations (18 mutations)
+  record-mutation-check(tracker, 'sturm-root', 'zero-polynomial', verify-sturm-certificate(make(sturm-certificate, bind(poly, make list), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'mismatched-poly-head', verify-sturm-certificate(make(sturm-certificate, bind(poly, big-list(make(list, 1, 0, 1))), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'wrong-derivative-p1', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make(list, p0, big-list(make(list, 0, 3)), p2)), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'negated-derivative-p1', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make(list, p0, big-list(make(list, 0, -2)), p2)), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'negated-remainder-p2', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make(list, p0, p1, big-list(make(list, -1)))), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'zero-remainder-p2', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make(list, p0, p1, make list)), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'truncated-sequence', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make(list, p0, p1)), bind(steps, make(list, step-one)), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, 1, -1)), bind(upper-signs, make(list, 1, 1)), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'empty-sequence', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, make list), bind(steps, make list), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+
+  # Sign list flips and length mismatches (10 mutations)
+  record-mutation-check(tracker, 'sturm-root', 'lower-sign-0-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, -1, -1, 1)), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'lower-sign-1-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, 1, 1, 1)), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'lower-sign-2-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, 1, -1, -1)), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'lower-sign-0-zero', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, 0, -1, 1)), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'upper-sign-0-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, make(list, -1, 1, 1)), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'upper-sign-1-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, make(list, 1, -1, 1)), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'upper-sign-2-flip', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, make(list, 1, 1, -1)), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'upper-sign-1-zero', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, make(list, 1, 0, 1)), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'lower-signs-dropped', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, make(list, 1, -1)), bind(upper-signs, upper-signs-valid), bind(root-count, 2))))
+  record-mutation-check(tracker, 'sturm-root', 'upper-signs-extra', verify-sturm-certificate(make(sturm-certificate, bind(poly, p0), bind(sequence, seq-valid), bind(steps, steps-valid), bind(reductions, make list), bind(lower-finite, true), bind(lower-num, big-from-number(-2)), bind(lower-den, big-from-number(1)), bind(upper-finite, true), bind(upper-num, big-from-number(2)), bind(upper-den, big-from-number(1)), bind(lower-signs, lower-signs-valid), bind(upper-signs, make(list, 1, 1, 1, 1)), bind(root-count, 2))))
+
+# Family 6: Structural induction certificate mutations (40 mutations)
+task audit-induction-mutations
+  take tracker, like mutation-tracker
+
+  like void
+
+  mark private
+
+  save zero-branch
+    make induction-branch-witness
+      bind variant, 'zero'
+      bind ctor-key, 'nat__zero'
+      bind field-count, 0
+      bind recursive-fields, make list
+      bind ih-count, 0
+      bind closed-by, 'convertible'
+      bind kernel-checked, true
+      bind sub-certificate, make none
+  save succ-branch
+    make induction-branch-witness
+      bind variant, 'succ'
+      bind ctor-key, 'nat__succ'
+      bind field-count, 1
+      bind recursive-fields, make(list, 0)
+      bind ih-count, 1
+      bind closed-by, 'rewrite'
+      bind kernel-checked, true
+      bind sub-certificate, make none
+  save expected-variants, make(list, 'zero', 'succ')
+  save expected-arities, make(list, 0, 1)
+  save empty-indices, like list, like number
+    make list
+  save expected-recursive, like list, like list, like number
+    make list
+  push(expected-recursive, empty-indices)
+  push(expected-recursive, make(list, 0))
+  save valid-induction
+    make induction-certificate
+      bind type-name, 'nat'
+      bind eliminator-name, 'matchDepProp__nat'
+      bind expected-variants, expected-variants
+      bind expected-arities, expected-arities
+      bind expected-recursive, expected-recursive
+      bind induct-var, 'n'
+      bind has-base-case, true
+      bind branches, make(list, zero-branch, succ-branch)
+  fork test, not(verify-induction-certificate(valid-induction))
+    hold
+      save tracker/positive-controls-ok, false
+
+  # 1. Eliminator / type / variable / base-case header mutations (12 mutations)
+  save bad-eliminators, make list
+  push(bad-eliminators, '')
+  push(bad-eliminators, 'match__other')
+  push(bad-eliminators, 'matchDepProp__int')
+  push(bad-eliminators, 'matchProp__list')
+  push(bad-eliminators, 'fake_eliminator')
+  walk bad-eliminators
+    take bad-elim
+    record-mutation-check(tracker, 'structural-induction', 'eliminator-{bad-elim}', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, bad-elim), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, succ-branch)))))
+
+  record-mutation-check(tracker, 'structural-induction', 'empty-type-name', verify-induction-certificate(make(induction-certificate, bind(type-name, ''), bind(eliminator-name, 'matchDepProp__'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'empty-induct-var', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, ''), bind(has-base-case, true), bind(branches, make(list, zero-branch, succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'false-has-base-case', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, false), bind(branches, make(list, zero-branch, succ-branch)))))
+  save single-recursive, like list, like list, like number
+    make list
+  push(single-recursive, make(list, 0))
+  record-mutation-check(tracker, 'structural-induction', 'no-base-case-non-absurd', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, make(list, 'succ')), bind(expected-arities, make(list, 1)), bind(expected-recursive, single-recursive), bind(induct-var, 'n'), bind(has-base-case, false), bind(branches, make(list, succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'dropped-branch', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'swapped-branch-order', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, succ-branch, zero-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'duplicate-expected-variant', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, make(list, 'zero', 'zero')), bind(expected-arities, make(list, 0, 0)), bind(expected-recursive, make(list, make list, make list)), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, zero-branch)))))
+
+  # 2. Branch constructor key, arity, recursive field, IH hygiene, and closing-rule mutations (28 mutations)
+  record-mutation-check(tracker, 'structural-induction', 'bad-ctor-key-zero', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'other__zero'), bind(field-count, 0), bind(recursive-fields, make list), bind(ih-count, 0), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'bad-ctor-key-succ', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__pred'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'wrong-field-count-zero', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, 1), bind(recursive-fields, make list), bind(ih-count, 0), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'wrong-field-count-succ', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 2), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'negative-arity', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, make(list, -1, 1)), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, -1), bind(recursive-fields, make list), bind(ih-count, 0), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'rec-field-out-of-bounds', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, make(list, make list, make(list, 1))), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 1)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'rec-field-negative', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, make(list, make list, make(list, -1))), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, -1)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'rec-field-duplicate', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, make(list, 0, 2)), bind(expected-recursive, make(list, make list, make(list, 0, 0))), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 2), bind(recursive-fields, make(list, 0, 0)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'rec-field-descending', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, make(list, 0, 2)), bind(expected-recursive, make(list, make list, make(list, 1, 0))), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 2), bind(recursive-fields, make(list, 1, 0)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'rec-field-mismatch', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make list), bind(ih-count, 0), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'base-case-uses-ih-1', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, 0), bind(recursive-fields, make list), bind(ih-count, 1), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'base-case-uses-ih-2', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, 0), bind(recursive-fields, make list), bind(ih-count, 2), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'negative-ih-zero', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, 0), bind(recursive-fields, make list), bind(ih-count, -1), bind(closed-by, 'convertible'), bind(kernel-checked, true), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'negative-ih-succ', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, -1), bind(closed-by, 'rewrite'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  record-mutation-check(tracker, 'structural-induction', 'unchecked-zero', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, make(induction-branch-witness, bind(variant, 'zero'), bind(ctor-key, 'nat__zero'), bind(field-count, 0), bind(recursive-fields, make list), bind(ih-count, 0), bind(closed-by, 'convertible'), bind(kernel-checked, false), bind(sub-certificate, make none)), succ-branch)))))
+  record-mutation-check(tracker, 'structural-induction', 'unchecked-succ', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, 'rewrite'), bind(kernel-checked, false), bind(sub-certificate, make none)))))))
+
+  save bad-rules, make list
+  push(bad-rules, '')
+  push(bad-rules, 'sorry')
+  push(bad-rules, 'admit')
+  push(bad-rules, 'axiom')
+  push(bad-rules, 'trust')
+  push(bad-rules, 'magic')
+  push(bad-rules, 'unsafe')
+  push(bad-rules, 'skip')
+  push(bad-rules, 'oracle')
+  push(bad-rules, 'assumed')
+  walk bad-rules
+    take bad-rule
+    record-mutation-check(tracker, 'structural-induction', 'closed-by-{bad-rule}', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, bad-rule), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+
+  # sub-split missing or invalid sub-certificate (2 mutations)
+  record-mutation-check(tracker, 'structural-induction', 'sub-split-missing', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, 'sub-split'), bind(kernel-checked, true), bind(sub-certificate, make none)))))))
+  save bad-sub
+    make induction-certificate
+      bind type-name, 'nat'
+      bind eliminator-name, 'bad_elim'
+      bind expected-variants, expected-variants
+      bind expected-arities, expected-arities
+      bind expected-recursive, expected-recursive
+      bind induct-var, 'm'
+      bind has-base-case, true
+      bind branches, make(list, zero-branch, succ-branch)
+  record-mutation-check(tracker, 'structural-induction', 'sub-split-invalid-child', verify-induction-certificate(make(induction-certificate, bind(type-name, 'nat'), bind(eliminator-name, 'matchDepProp__nat'), bind(expected-variants, expected-variants), bind(expected-arities, expected-arities), bind(expected-recursive, expected-recursive), bind(induct-var, 'n'), bind(has-base-case, true), bind(branches, make(list, zero-branch, make(induction-branch-witness, bind(variant, 'succ'), bind(ctor-key, 'nat__succ'), bind(field-count, 1), bind(recursive-fields, make(list, 0)), bind(ih-count, 1), bind(closed-by, 'sub-split'), bind(kernel-checked, true), bind(sub-certificate, make some, bad-sub)))))))
+
+# Runs >= 250 distinct programmatic certificate mutations across all 6 verified certificate families.
+task run-certificate-mutation-audit
+  like mutation-audit-report
+
+  save tracker
+    make mutation-tracker
+      bind total, 0
+      bind rejected, 0
+      bind false-accepts, 0
+      bind positive-controls-ok, true
+      bind by-family, make hash
+      bind failed-cases, make list
+  audit-linear-farkas-mutations(tracker)
+  audit-gcd-disequality-mutations(tracker)
+  audit-ring-mutations(tracker)
+  audit-sos-gram-mutations(tracker)
+  audit-sturm-mutations(tracker)
+  audit-induction-mutations(tracker)
+  back
+    make mutation-audit-report
+      bind total, tracker/total
+      bind rejected, tracker/rejected
+      bind false-accepts, tracker/false-accepts
+      bind positive-controls-ok, tracker/positive-controls-ok
+      bind by-family, tracker/by-family
+      bind failed-cases, tracker/failed-cases
