@@ -1,0 +1,226 @@
+# Ambient structured logging context with automatic propagation across call
+# chains. Backed by Node AsyncLocalStorage on globalThis.__termLogContext,
+# Rust thread_local!, Swift/Kotlin thread-local stacks, and a Browser stack.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/log/event
+  find log-field
+
+load @term/base/native/{platform}/log
+  find context-pop
+  find context-push
+  find context-slot
+
+form log-context
+  link request-id, like text
+  link trace-id, like text
+  link span-id, like text
+  link scope, like text
+  link fields, like list, like log-field
+
+form context-table
+  mark shared
+  link next-slot, like number
+  link oldest-slot, like number
+  link limit, like number
+  link entries
+    like hash
+      like number
+      like log-context
+
+host context-store
+  make context-table
+    bind next-slot, 1
+    bind oldest-slot, 1
+    bind limit, 4096
+    bind entries, make hash
+
+task empty-context
+  like log-context
+
+  save empty-fields, like list, like log-field
+    make list
+
+  back
+    make log-context
+      bind request-id, ''
+      bind trace-id, ''
+      bind span-id, ''
+      bind scope, ''
+      bind fields, empty-fields
+
+task join-scope
+  take outer, like text
+  take inner, like text
+
+  like text
+
+  fork test, is-equal(outer, '')
+    hold
+      back inner
+  fork test, is-equal(inner, '')
+    hold
+      back outer
+  back '{outer}/{inner}'
+
+task merge-fields
+  take base-fields, like list, like log-field
+  take extra-fields, like list, like log-field
+
+  like list, like log-field
+
+  save merged, like list, like log-field
+    make list
+  walk base-fields
+    take entry
+    save replaced, false
+    walk extra-fields
+      take override
+      fork test, is-equal(override/key, entry/key)
+        hold
+          save replaced, true
+    fork test, not(replaced)
+      hold
+        merged/push(entry)
+  walk extra-fields
+    take entry
+    merged/push(entry)
+  back merged
+
+task merge-context
+  take outer, like log-context
+  take inner, like log-context
+
+  like log-context
+
+  save next-request, outer/request-id
+  fork test, is-unequal(inner/request-id, '')
+    hold
+      save next-request, inner/request-id
+
+  save next-trace, outer/trace-id
+  fork test, is-unequal(inner/trace-id, '')
+    hold
+      save next-trace, inner/trace-id
+
+  save next-span, outer/span-id
+  fork test, is-unequal(inner/span-id, '')
+    hold
+      save next-span, inner/span-id
+
+  back
+    make log-context
+      bind request-id, next-request
+      bind trace-id, next-trace
+      bind span-id, next-span
+      bind scope, join-scope(outer/scope, inner/scope)
+      bind fields, merge-fields(outer/fields, inner/fields)
+
+task allocate-slot
+  take value, like log-context
+
+  like number
+
+  mark private
+
+  save slot, context-store/next-slot
+  save context-store/next-slot, add(slot, 1)
+  context-store/entries/set(slot, value)
+  fork test, is-above(context-store/entries/length, context-store/limit)
+    hold
+      context-store/entries/remove(context-store/oldest-slot)
+      save context-store/oldest-slot, add(context-store/oldest-slot, 1)
+  back slot
+
+# Read the active log context for the current execution flow.
+task current-context
+  like log-context
+
+  save slot, context-slot()
+  fork test, is-maximum(slot, 0)
+    hold
+      back empty-context()
+  fork test, context-store/entries/has(slot)
+    hold
+      back context-store/entries/get-or-default(slot, empty-context())
+  back empty-context()
+
+# Enter `next-context` merged over the active context, returning the previous slot.
+task enter-context
+  take next-context, like log-context
+
+  like number
+
+  save merged, merge-context(current-context(), next-context)
+  save slot, allocate-slot(merged)
+  back context-push(slot)
+
+# Restore a context slot returned by `enter-context`.
+task leave-context
+  take previous, like number
+
+  like void
+
+  context-pop(previous)
+
+# Run `work` with `next-context` merged onto the active context, restoring the
+# previous context on both normal return and raised exceptions.
+task with-context
+  head t
+  take next-context, like log-context
+  take work, like task, like t
+
+  like t
+
+  save previous, enter-context(next-context)
+  fork
+    mark unsafe
+    save answer, call work
+    leave-context(previous)
+    back answer
+  halt take
+    take problem
+    leave-context(previous)
+    halt kink, read problem
+
+# Run `work` inside a nested slash-separated scope.
+task with-scope
+  head t
+  take name, like text
+  take work, like task, like t
+
+  like t
+
+  save empty-fields, like list, like log-field
+    make list
+  save delta
+    make log-context
+      bind request-id, ''
+      bind trace-id, ''
+      bind span-id, ''
+      bind scope, name
+      bind fields, empty-fields
+  back with-context(delta, work)
+
+# Run `work` with additional structured fields bound into ambient context.
+task with-fields
+  head t
+  take fields, like list, like log-field
+  take work, like task, like t
+
+  like t
+
+  save delta
+    make log-context
+      bind request-id, ''
+      bind trace-id, ''
+      bind span-id, ''
+      bind scope, ''
+      bind fields, fields
+  back with-context(delta, work)
